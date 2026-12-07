@@ -176,7 +176,7 @@ export function makeGatewayAiLayer(
               gateway: { zeroDataRetention: true },
             },
             prompt: [
-              "You are Almetia Ghostreader. Return a grounded @json-render/react Spec using only:",
+              "You are Almetia Reader AI. Return a grounded @json-render/react Spec using only:",
               "GhostreaderStack (root container with children), KeyTakeawaysCard, CitationCard, ConceptCompareCard, ActionPromptCard.",
               `User question: ${input.prompt}`,
               `Current Document: ${input.documentTitle}`,
@@ -191,7 +191,7 @@ export function makeGatewayAiLayer(
           new AiError({
             operation: "ghostreader",
             message:
-              err instanceof Error ? err.message : "Ghostreader call failed",
+              err instanceof Error ? err.message : "Reader AI call failed",
           }),
       });
     },
@@ -334,7 +334,7 @@ export const FakeAiLayer: Layer.Layer<AiService> = Layer.succeed(AiService, {
     elements.root = {
       type: "GhostreaderStack",
       props: {
-        title: `Ghostreader: ${input.prompt.slice(0, 80)}`,
+        title: `Reader AI: ${input.prompt.slice(0, 80)}`,
         subtitle: `Grounded in "${input.documentTitle}" and ${citedHighlightIds.length} related highlight(s)`,
       },
       children: childIds,

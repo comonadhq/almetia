@@ -1,6 +1,11 @@
 import type {
+  BrainState,
+  CaptureProvider,
+  DocumentKind,
   HighlightProjectMembership,
   HighlightProvenance,
+  SourceKind,
+  TriageState,
 } from "@almetia/schemas";
 import { ApiClientError } from "./api";
 
@@ -138,42 +143,40 @@ export function parseTargetConflict(error: unknown): TargetConflictInfo | null {
   return null;
 }
 
-const SOURCE_LABELS: Readonly<Record<string, string>> = {
-  kindle: "Kindle",
-  kindle_clippings: "Kindle",
-  kindle_usb: "Kindle",
+export type KnownSourceLabelKey = SourceKind | DocumentKind | CaptureProvider;
+
+const SOURCE_LABELS = {
   kindle_cloud: "Kindle",
+  kindle_usb: "Kindle",
+  kindle_clippings: "Kindle",
+  readwise: "Readwise",
+  readwise_import: "Readwise",
   apple_books: "Apple Books",
   kobo: "Kobo",
   google_play_books: "Google Play Books",
-  play_books: "Google Play Books",
-  readwise: "Readwise",
-  readwise_v2: "Readwise",
-  readwise_csv: "Readwise",
-  readwise_reader_v3: "Readwise",
   pocket: "Pocket",
   instapaper: "Instapaper",
   newsletter: "Newsletter",
-  email: "Newsletter",
-  email_alias: "Newsletter",
+  email: "Email",
   rss: "RSS Feed",
-  feed: "RSS Feed",
-  feeds: "RSS Feed",
   opml: "OPML Feed",
   telegram: "Telegram",
   web: "Web",
-  web_clipper: "Web",
-  url: "Web",
-  article: "Article",
+  web_clip: "Web",
+  ios_share: "iOS Share",
   book: "Book",
   pdf: "PDF",
   epub: "EPUB",
-  youtube: "YouTube",
   video: "Video",
   podcast: "Podcast",
   manual: "Standalone",
-  standalone: "Standalone",
-};
+  standalone_highlight: "Standalone",
+  highlight: "Highlight",
+  note: "Note",
+  api: "API",
+} satisfies Readonly<Record<KnownSourceLabelKey, string>>;
+
+const SOURCE_LABEL_MAP = new Map<string, string>(Object.entries(SOURCE_LABELS));
 
 function titleCaseToken(raw: string): string {
   return raw
@@ -184,17 +187,15 @@ function titleCaseToken(raw: string): string {
     .join(" ");
 }
 
-export function formatSourceLabel(raw: string): string {
+export function formatSourceLabel(
+  raw: KnownSourceLabelKey | (string & {}),
+): string {
   const normalized = raw.trim().toLowerCase();
-  const known = SOURCE_LABELS[normalized];
-  if (known !== undefined) {
-    return known;
-  }
-  return titleCaseToken(raw);
+  return SOURCE_LABEL_MAP.get(normalized) ?? titleCaseToken(raw);
 }
 
-export function formatReadingStatusLabel(status: string): string {
-  switch (status.trim().toLowerCase()) {
+export function formatReadingStatusLabel(status: TriageState): string {
+  switch (status) {
     case "inbox":
       return "Inbox";
     case "later":
@@ -203,24 +204,24 @@ export function formatReadingStatusLabel(status: string): string {
       return "Archived";
     case "discarded":
       return "Discarded";
-    default:
-      return titleCaseToken(status);
+    default: {
+      const exhaustive: never = status;
+      return exhaustive;
+    }
   }
 }
 
-export function formatBrainStatusLabel(status: string): string | null {
-  switch (status.trim().toLowerCase()) {
+export function formatBrainStatusLabel(status: BrainState): string | null {
+  switch (status) {
     case "evergreen":
       return "Evergreen";
     case "reference":
       return "Reference";
     case "none":
       return null;
-    default:
-      return titleCaseToken(status);
+    default: {
+      const exhaustive: never = status;
+      return exhaustive;
+    }
   }
-}
-
-export function formatDocumentKindLabel(kind: string): string {
-  return formatSourceLabel(kind);
 }

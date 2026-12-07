@@ -76,7 +76,16 @@ describe("@almetia/domain-ai", () => {
     );
     expect(ghost.spec.root).toBe("root");
     expect(ghost.citedHighlightIds).toEqual(["hl-1"]);
-    expect(ghost.spec.elements.root?.type).toBe("GhostreaderStack");
+    const rootElement = ghost.spec.elements.root;
+    expect(rootElement?.type).toBe("GhostreaderStack");
+    if (rootElement?.type === "GhostreaderStack") {
+      expect(rootElement.props.title).toBe(
+        "Reader AI: Connect this essay to my Kindle notes",
+      );
+      expect(rootElement.props.title.toLowerCase()).not.toContain(
+        "ghostreader",
+      );
+    }
     expect(ghost.spec.elements["citation-1"]?.type).toBe("CitationCard");
   });
 });

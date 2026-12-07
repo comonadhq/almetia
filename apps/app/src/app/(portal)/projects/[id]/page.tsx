@@ -91,9 +91,9 @@ import { createLatestRequestGuard } from "@/lib/latest-request";
 import {
   formatBrainStatusLabel,
   formatCount,
-  formatDocumentKindLabel,
   formatMembershipLabel,
   formatReadingStatusLabel,
+  formatSourceLabel,
   membershipBadgeVariant,
 } from "@/lib/portal-m2";
 import { downloadExportZip } from "@/lib/zip";
@@ -561,7 +561,7 @@ function ProjectDocumentsSection({
                           {formatReadingStatusLabel(doc.readingStatus)}
                         </Badge>
                         <Badge variant="outline">
-                          {formatDocumentKindLabel(doc.kind)}
+                          {formatSourceLabel(doc.kind)}
                         </Badge>
                       </div>
                     </div>

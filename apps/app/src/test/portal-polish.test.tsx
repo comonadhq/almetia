@@ -363,7 +363,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
               id: docId,
               title: "Unread Field Paper",
               author: "Ada Lovelace",
-              kind: "article",
+              kind: "web",
               readingStatus: "inbox",
               brainStatus: "none",
               fetchStatus: "ready",
@@ -415,7 +415,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     ).map((node) => node.textContent?.trim() ?? "");
     expect(badges).not.toContain("none");
     expect(badges).toContain("Inbox");
-    expect(badges).toContain("Article");
+    expect(badges).toContain("Web");
     assertValidHeadingHierarchy(container);
   });
 
@@ -680,7 +680,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     assertValidHeadingHierarchy(marginRender.container);
   });
 
-  test("All 10 portal route server layouts export metadata.title and render children [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-route-layouts]", async () => {
+  test("All 12 portal route server layouts export metadata.title and render children [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-route-layouts]", async () => {
     const routeLayouts = [
       {
         expectedTitle: "Inbox",
@@ -689,6 +689,10 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       {
         expectedTitle: "Library",
         mod: await import("@/app/(portal)/library/layout"),
+      },
+      {
+        expectedTitle: "Reader",
+        mod: await import("@/app/(portal)/documents/layout"),
       },
       {
         expectedTitle: "Highlights",
@@ -721,6 +725,10 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       {
         expectedTitle: "Settings",
         mod: await import("@/app/(portal)/settings/layout"),
+      },
+      {
+        expectedTitle: "Authorize",
+        mod: await import("@/app/(portal)/oauth/layout"),
       },
     ];
 
@@ -860,6 +868,63 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     ).toBeNull();
     expect(
       screen.getByRole("dialog", { name: "Capture Standalone Highlight" }),
+    ).toBeTruthy();
+  });
+
+  test("ReaderSurface normalizes Markdown headings starting at ## or skipping levels without breaking h1 to h3 order [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-reader-headings]", async () => {
+    const { projectMarkdownToReaderText } = await import("@almetia/schemas");
+    const { ReaderSurface } =
+      await import("@/components/reader/reader-surface");
+    const { createReaderPreferences } =
+      await import("@/components/reader/reader-preferences");
+    const { formatSourceLabel } = await import("@/lib/portal-m2");
+
+    expect(formatSourceLabel("readwise_import")).toBe("Readwise");
+    expect(formatSourceLabel("web_clip")).toBe("Web");
+    expect(formatSourceLabel("ios_share")).toBe("iOS Share");
+
+    const projection = projectMarkdownToReaderText(
+      [
+        "## First Section",
+        "",
+        "Intro paragraph.",
+        "",
+        "#### Deep Subsection",
+        "",
+        "Nested paragraph.",
+        "",
+        "### Sibling Subsection",
+        "",
+        "Trailing paragraph.",
+      ].join("\n"),
+    );
+
+    const { container } = render(
+      <article>
+        <h1>Document Heading</h1>
+        <ReaderSurface
+          snapshotId="50000000-0000-4000-8000-000000000001"
+          projection={projection}
+          preferences={createReaderPreferences("test-reader-headings")}
+          highlightSpans={[]}
+          findMatches={[]}
+          activeMatchIndex={-1}
+          focusedHighlightId={null}
+          savingSelection={false}
+          onSaveSelectionHighlight={async () => false}
+        />
+      </article>,
+    );
+
+    assertValidHeadingHierarchy(container);
+    expect(
+      screen.getByRole("heading", { level: 2, name: "First Section" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { level: 3, name: "Deep Subsection" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { level: 3, name: "Sibling Subsection" }),
     ).toBeTruthy();
   });
 });

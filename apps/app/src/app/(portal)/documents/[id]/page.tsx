@@ -84,8 +84,8 @@ import { internalPath } from "@/lib/auth/internal-path";
 import { createLatestRequestGuard } from "@/lib/latest-request";
 import {
   formatBrainStatusLabel,
-  formatDocumentKindLabel,
   formatReadingStatusLabel,
+  formatSourceLabel,
 } from "@/lib/portal-m2";
 
 type DocumentReaderLoadState =
@@ -1070,7 +1070,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                   )}
                 </Badge>
                 <Badge variant="outline">
-                  {formatDocumentKindLabel(loadState.detail.document.kind)}
+                  {formatSourceLabel(loadState.detail.document.kind)}
                 </Badge>
               </div>
               <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">

@@ -1104,8 +1104,11 @@ export default function HighlightsPage() {
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<string>(INITIAL_VIEW_KEY),
   );
-  const filtersByKeyRef = useRef<Map<string, HighlightViewFilter>>(
-    new Map([[INITIAL_VIEW_KEY, DEFAULT_FILTER]]),
+  const [filtersByKey] = useState(
+    () =>
+      new Map<string, HighlightViewFilter>([
+        [INITIAL_VIEW_KEY, DEFAULT_FILTER],
+      ]),
   );
   const editLookupSeqRef = useRef(0);
   const activeEditSessionRef = useRef(0);
@@ -1126,8 +1129,8 @@ export default function HighlightsPage() {
   }, [captureDialogOpen]);
 
   useEffect(() => {
-    filtersByKeyRef.current.set(activeViewKey, activeFilter);
-  }, [activeFilter, activeViewKey]);
+    filtersByKey.set(activeViewKey, activeFilter);
+  }, [activeFilter, activeViewKey, filtersByKey]);
 
   useEffect(() => {
     return () => {
@@ -1143,7 +1146,7 @@ export default function HighlightsPage() {
         return;
       }
       const { origin, provenance, projectId, query } =
-        filtersByKeyRef.current.get(viewKey) ?? DEFAULT_FILTER;
+        filtersByKey.get(viewKey) ?? DEFAULT_FILTER;
       setLoadPhase(isAppend ? "more" : "initial");
       try {
         const client = createApiClient();
@@ -1222,7 +1225,7 @@ export default function HighlightsPage() {
         );
       }
     },
-    [requestGuard],
+    [filtersByKey, requestGuard],
   );
 
   useEffect(() => {
@@ -1340,7 +1343,7 @@ export default function HighlightsPage() {
         nextFilter.origin === "document" ? "all" : nextFilter.provenance,
     };
     const nextKey = buildFilterKey(normalizedFilter);
-    filtersByKeyRef.current.set(nextKey, normalizedFilter);
+    filtersByKey.set(nextKey, normalizedFilter);
     requestGuard.setActiveView(nextKey);
     setLoadedPage((prev) => switchHighlightPage(prev, nextKey));
     setLoadPhase("initial");
