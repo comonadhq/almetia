@@ -1762,6 +1762,11 @@ export function makeDefaultWebFetchLayer(
   );
 }
 
+const guardedRenderedFallbackMeta = new WeakMap<
+  (url: string) => Promise<WebFetchHtmlResult>,
+  { readonly timeoutMs: number; readonly lookup: DnsLookupFn }
+>();
+
 /** Builds an SSRF-guarded renderedFallback callback for an optional configured renderer endpoint, validating both target and returned finalUrl. */
 export function createGuardedRenderedFallback(options: {
   readonly endpointUrl: string;
@@ -1787,7 +1792,7 @@ export function createGuardedRenderedFallback(options: {
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
 
-  return async (targetUrl: string): Promise<WebFetchHtmlResult> => {
+  const fallback = async (targetUrl: string): Promise<WebFetchHtmlResult> => {
     const deadlineMs = Date.now() + timeoutMs;
     const validatedTarget = await resolveAndValidateTargetWithDeadline(
       targetUrl,
@@ -1837,6 +1842,7 @@ export function createGuardedRenderedFallback(options: {
       `Rendered fallback timed out after ${String(timeoutMs)}ms`,
     );
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw new FetchFailed({
         url: targetUrl,
         code: "http_error",
@@ -1849,6 +1855,7 @@ export function createGuardedRenderedFallback(options: {
     if (contentLengthHeader !== null) {
       const declared = Number.parseInt(contentLengthHeader, 10);
       if (Number.isFinite(declared) && declared > maxBytes) {
+        void response.body?.cancel().catch(() => {});
         throw new FetchFailed({
           url: targetUrl,
           code: "body_too_large",
@@ -1967,6 +1974,8 @@ export function createGuardedRenderedFallback(options: {
 
     return { html: text };
   };
+  guardedRenderedFallbackMeta.set(fallback, { timeoutMs, lookup });
+  return fallback;
 }
 
 export function createGuardedRenderedFallbackFromEnv(
@@ -3804,7 +3813,12 @@ export function extractUrl(
     ) {
       const renderedOutcome = yield* Effect.promise(async () => {
         try {
-          const result = await fetcher.fetchRenderedHtml?.(resolvedBaseUrl);
+          const fallbackFn = fetcher.fetchRenderedHtml;
+          if (fallbackFn === undefined) return null;
+          const meta = guardedRenderedFallbackMeta.get(fallbackFn);
+          const fallbackTimeoutMs = meta?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+          const fallbackDeadlineMs = Date.now() + fallbackTimeoutMs;
+          const result = await fallbackFn(resolvedBaseUrl);
           if (result === undefined) return null;
           const html = typeof result === "string" ? result : result.html;
           const candidateFinalUrl =
@@ -3815,10 +3829,15 @@ export function extractUrl(
           if (candidateFinalUrl !== undefined && candidateFinalUrl.length > 0) {
             const syncCheck = resolveTargetSyncCheck(candidateFinalUrl);
             if (!syncCheck.ok) return null;
-            if (fetcher.lookup !== undefined) {
-              const checked = await resolveAndValidateTarget(
+            if (
+              fetcher.lookup !== undefined &&
+              meta?.lookup !== fetcher.lookup
+            ) {
+              const checked = await resolveAndValidateTargetWithDeadline(
                 candidateFinalUrl,
                 fetcher.lookup,
+                fallbackDeadlineMs,
+                fallbackTimeoutMs,
               );
               if (!checked.ok) return null;
               validatedBaseUrl = checked.target.url.toString();

@@ -1915,4 +1915,79 @@ describe("@almetia/domain-ingestion", () => {
     }
     expect(oversizedCancelCalls).toBe(1);
   });
+
+  test("cancels oversized Content-Length renderer streams and bounds post-fallback finalUrl DNS validation to the shared deadline", async () => {
+    let headerCancelCalls = 0;
+    const headerOversizedFallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.internal.example/render",
+      timeoutMs: 200,
+      maxBytes: 16,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull() {
+              return new Promise(() => {});
+            },
+            cancel() {
+              headerCancelCalls += 1;
+              return new Promise(() => {});
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/html",
+              "content-length": "999999",
+            },
+          },
+        ),
+    });
+
+    const headerOutcome = await Promise.race([
+      headerOversizedFallback("https://oversized-cl.example/page").then(
+        () => "resolved" as const,
+        (err) => err,
+      ),
+      new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 150)),
+    ]);
+    expect(headerOutcome).toBeInstanceOf(FetchFailed);
+    if (headerOutcome instanceof FetchFailed) {
+      expect(headerOutcome.code).toBe("body_too_large");
+    }
+    expect(headerCancelCalls).toBe(1);
+
+    const fastPublicLookup = async () => [
+      { address: "93.184.216.34", family: 4 },
+    ];
+    const slowSecondaryLookup = async (host: string) => {
+      if (host === "final-slow.example") {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return [{ address: "93.184.216.34", family: 4 }];
+    };
+    const renderedFallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.internal.example/render",
+      timeoutMs: 30,
+      lookup: fastPublicLookup,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            html: "<article><h1>Rendered</h1><p>Plenty of rendered words to exceed the minimum word count threshold in extraction tests easily.</p></article>",
+            finalUrl: "https://final-slow.example/article",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const layer = Layer.succeed(WebFetchService, {
+      lookup: slowSecondaryLookup,
+      fetchHtml: async () => "<html><body><p>JS shell</p></body></html>",
+      fetchRenderedHtml: renderedFallback,
+    });
+    const t0 = Date.now();
+    await Effect.runPromise(
+      extractUrl("https://shell.example/post").pipe(Effect.provide(layer)),
+    );
+    expect(Date.now() - t0).toBeLessThan(150);
+  });
 });
