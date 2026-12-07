@@ -1806,6 +1806,46 @@ describe("Review session skip-undo and per-mode counts [control:b03-skip-undo-co
     ).toBe(afterComplete);
     expect(afterComplete.skippedKeys).toContain(first.key);
   });
+
+  test("satisfies left and right identity laws for no-op applyReviewAction commands", () => {
+    const plan = makePlan();
+    const loaded = applyReviewAction(createInitialReviewSessionState(1_000), {
+      type: "load",
+      plan,
+      nowMs: 1_000,
+    });
+    const first = selectCurrentReviewItem(loaded);
+    if (first === null) throw new Error("Expected first review item");
+
+    const idCommand = { type: "set_mode", mode: loaded.modeFilter } as const;
+    const afterIdBeforeSkip = applyReviewAction(loaded, idCommand);
+    expect(afterIdBeforeSkip).toBe(loaded);
+
+    const skippedAfterId = applyReviewAction(afterIdBeforeSkip, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 1_500,
+    });
+    const skippedDirect = applyReviewAction(loaded, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 1_500,
+    });
+    expect(skippedAfterId).toEqual(skippedDirect);
+
+    const afterIdAfterSkip = applyReviewAction(skippedDirect, {
+      type: "set_mode",
+      mode: skippedDirect.modeFilter,
+    });
+    expect(afterIdAfterSkip).toBe(skippedDirect);
+    expect(
+      applyReviewAction(skippedDirect, {
+        type: "undo_skip",
+        key: "unknown-key",
+        skipToken: skippedDirect.skipToken,
+      }),
+    ).toBe(skippedDirect);
+  });
 });
 
 describe("Offline Reflect draft links and deleted-target recovery [control:b03-reflect-autolink]", () => {

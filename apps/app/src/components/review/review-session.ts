@@ -259,6 +259,9 @@ export function applyReviewAction(
         itemStartedAtMs: action.nowMs ?? Date.now(),
       };
     case "set_mode":
+      if (action.mode === state.modeFilter) {
+        return state;
+      }
       return {
         ...state,
         modeFilter: action.mode,

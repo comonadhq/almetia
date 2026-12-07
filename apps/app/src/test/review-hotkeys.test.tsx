@@ -448,7 +448,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     resetDefaultOfflineStoreForTests(null);
   });
 
-  test("/recall server-redirects 307 to /review preserving query params and safePostAuthPath preserves /recall?projectId through login", async () => {
+  test("/recall invokes non-permanent redirect to /review preserving query params and safePostAuthPath preserves /recall?projectId", async () => {
     expect(safePostAuthPath(`/recall?projectId=${PROJECT_1}`)).toBe(
       `/recall?projectId=${PROJECT_1}`,
     );

@@ -52,6 +52,26 @@
       "obligation": "B03-ROUTE-1"
     },
     {
+      "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/library/page.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/search/page.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/components/document-list-card.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
       "path": "apps/app/src/components/app-shell.tsx",
       "obligation": "B03-ROUTE-1"
     },
@@ -140,15 +160,15 @@
     ],
     "invariants": [
       {
-        "name": "Recall keys fire at most one grade per revealed card and pause under modals while Rediscover, Reflect, and Skip stay FSRS-neutral",
+        "name": "Recall keys fire at most one in-flight or completed grade per revealed card and stay FSRS-neutral for Rediscover, Reflect, and Skip",
         "modelRef": "SingleGradeAndModalPause"
       },
       {
-        "name": "Skip Undo invalidates on reset or completion and filtered mode tabs display exact per-mode remaining counts",
+        "name": "Skip Undo cannot mutate completed sessions after reset or completion and per-mode remaining counts stay conserved",
         "modelRef": "SkipUndoInvalidatedAndCountsExact"
       },
       {
-        "name": "Reflect save preserves source Highlight link across online submit, offline flush, and later body edits without losing text if target deletes",
+        "name": "Reflect target-delete recovery preserves Reflection text and healthy source or inline links while existing Note edits never strip links",
         "modelRef": "ReflectTextPreservedAcrossTargetDelete"
       }
     ],
@@ -201,7 +221,7 @@
       }
     ],
     "composites": [],
-    "equality": "Structural equality of ReviewSessionState values, skipToken guards, and deterministic per-mode counts",
+    "equality": "Structural and referential equality of ReviewSessionState values, monotonic skipToken guards, and deterministic per-mode counts",
     "laws": [
       {
         "law": "id-left",
@@ -211,23 +231,23 @@
       {
         "law": "id-right",
         "status": "witnessed",
-        "witness": "control:b03-reflect-autolink"
+        "witness": "control:b03-skip-undo-counts"
       }
     ],
     "typedWitness": "apps/app/src/components/review/review-session.ts"
   },
   "abstraction": {
-    "hides": "Reset-safe skip token validation, synchronous Recall single-grade locking, lazy mention request guarding, canonical Reflect source citations with deleted-target recovery, and validated Reader origin links behind pure session reducers and @almetia/ui primitives.",
+    "hides": "Reset-safe skip token validation, synchronous Recall single-grade locking, lazy mention request guarding, multi-stage Reflect deleted-target recovery with persisted idempotent retry operation IDs, and validated Reader origin links behind pure reducers and @almetia/ui primitives.",
     "callersKnow": [
-      "applyReviewAction handles skip_current and undo_skip with monotonic skipToken invalidation on reset, load, or completion while countRemainingForMode reports exact per-mode counts.",
-      "submitReflectWithCitation inserts a visible canonical [Source](almetia://highlight/<uuid>?rel=supports) citation and forwards explicit links through OfflineNoteDraftSchema and flushOfflineNoteDrafts with missing-target fallback.",
-      "/recall server-redirects 307 to /review preserving query params, Review registers REVIEW_HOTKEYS via useHotkeys and ShortcutHelpDialog, and Reader exposes Skeleton, 404 vs retryable error, origin Back link, Triage State controls, Collapsible inspector, and mod+f autofocus."
+      "applyReviewAction handles skip_current and undo_skip with monotonic skipToken invalidation on reset, load, or completion while countRemainingByMode reports exact per-mode counts.",
+      "submitReflectWithCitation validates cited body length, inserts a visible canonical [Source](almetia://highlight/<uuid>?rel=supports) or Note citation, handles subject_not_found without dropping Reflection text, and forwards links through OfflineNoteDraftSchema and flushOfflineNoteDrafts using computeNextReflectRecoveryStep with persisted recovery clientOpIds.",
+      "/recall server-redirects 307 to /review preserving query params, Review registers REVIEW_HOTKEYS via useHotkeys and AppShell's single ShortcutHelpDialog, and Reader validates document UUIDs, wires ?from= portal links, preserves inspector drafts with keepMounted, and focuses ReaderFindBar on mod+f."
     ],
-    "deletionTest": "Removing applyReviewAction skipToken checks, lazy mention guards, durable Reflect source citations, or Reader load/404 states breaks Skip Undo safety, fires 3 eager limit=100 queries on every mount, drops Reflect links offline or on body edit, and restores blank Reader states.",
+    "deletionTest": "Removing applyReviewAction skipToken checks, computeNextReflectRecoveryStep, persisted recovery clientOpIds, lazy mention guards, or Reader UUID/origin/keepMounted handling breaks Skip Undo safety, loses Reflection text or healthy links on deleted targets, creates replay conflicts, fires 3 eager limit=100 queries on every mount, and drops unsaved inspector drafts.",
     "alternatives": [
       {
         "name": "Store hidden explicit Reflect links without a visible canonical Markdown citation",
-        "rejectedBecause": "Decision D3 inserts a visible [Source](almetia://highlight/<uuid>?rel=supports) citation so subsequent body-only Note edits preserve the link through reconcileNoteLinks without changing server link reconciliation."
+        "rejectedBecause": "Decision D3 inserts a visible canonical Source citation and validates total cited length so later body-only Note edits preserve the link through reconcileNoteLinks."
       },
       {
         "name": "Keep Review at /recall or redirect on the client with router.replace",
@@ -254,18 +274,18 @@
           "path": "apps/app/src/components/review/reflect-card.tsx",
           "symbol": "submitReflectWithCitation"
         },
-        "modelAction": "QueueReflectDraft"
+        "modelAction": "EnqueueDraft"
       },
       {
         "concrete": {
           "path": "apps/app/src/lib/offline-store.ts",
-          "symbol": "flushOfflineNoteDrafts"
+          "symbol": "computeNextReflectRecoveryStep"
         },
         "modelAction": "FlushReflectDraft"
       }
     ],
     "omitted": [
-      "DOM keyboard event bubbling, Next.js App Router 307 wire headers, and dark/light visual layout are proved directly by mounted bun tests, next build, and headless Chromium verification rather than the discrete TLA+ model."
+      "DOM keyboard event bubbling, Next.js App Router 307 wire headers, and Reader CollapsiblePanel keepMounted DOM attributes are proved by committed bun unit tests and Playwright UI smoke specs rather than the discrete TLA+ model."
     ]
   },
   "model": {
@@ -273,7 +293,7 @@
     "config": "formal/B03ReviewReader.cfg",
     "dependencies": [],
     "bounds": [
-      "Finite B03 Review and Reflect state model covering single-grade Recall guard with modal pause, monotonic skipToken undo invalidation across reset or completion, and Reflect citation plus offline deleted-target recovery."
+      "Finite B03 Review and Reflect state model covering async single-grade Recall submission bounds, monotonic skipToken undo invalidation with per-mode remaining counts, and multi-stage Reflect vs existing-Note deleted-target recovery."
     ],
     "fairness": [],
     "invariants": [
@@ -287,16 +307,16 @@
   "negative": {
     "file": "formal/B03ReviewReader.tla",
     "action": "ClickUndoSkip",
-    "original": "  /\\ IF lastSkipped /\\ toastToken = activeSkipToken /\\ ~itemCompleted",
+    "original": "  /\\ IF lastSkipped /\\ toastToken = activeSkipToken /\\ ~rediscoverCompleted",
     "replacement": "  /\\ IF toastToken > 0",
-    "defect": "Omitting lastSkipped, skipToken, and completion guards in ClickUndoSkip allows a stale undo action after reset or completion to resurrect an invalidated entry.",
+    "defect": "Omitting lastSkipped, skipToken, and completion guards in ClickUndoSkip allows a stale undo click after reset or completion to resurrect a skipped card and break completed-session state.",
     "expect": {
       "kind": "invariant",
       "name": "SkipUndoInvalidatedAndCountsExact"
     }
   },
   "limits": [
-    "Finite TLA+ model verifies single-grade Recall bounds under modals, skipToken invalidation after reset or completion, and Reflect link citation plus text preservation on deleted targets.",
-    "Mounted DOM hotkey dispatch, server 307 query preservation, lazy mention request guarding, offline IndexedDB/localStorage fallback flushing, Reader 404/retryable/triage/Collapsible/mod+f behavior, and zero raw HTML controls are proved by bun test, oxlint, react-doctor, typecheck, next build, and Chromium screenshots."
+    "Finite TLA+ model checks async single-grade Recall bounds, skipToken invalidation with exact per-mode count conservation, and multi-stage Reflect vs existing-Note target-delete recovery with source and inline reference preservation.",
+    "Mounted DOM hotkey dispatch, AppShell single ShortcutHelpDialog sharing, lazy mention merging and stale-response guarding, persisted replay-safe offline recovery op IDs, online subject_not_found recovery, Reader UUID 404/origin/keepMounted/mod+f behavior, and live HTTP 307 redirects are proved by committed bun test suites, Playwright specs, oxlint, react-doctor, and typecheck."
   ]
 }
