@@ -2363,6 +2363,7 @@ export const appRouter = createTRPCRouter({
             documentKind: result.value.document.kind,
             documentMetadata: result.value.document.metadata,
             markdownContent: snap.markdownContent,
+            sanitizedHtml: snap.sanitizedHtml,
           }) > 0;
 
         if (canEnqueueBackfill && snap !== null) {
@@ -3369,6 +3370,7 @@ export const appRouter = createTRPCRouter({
               .select({
                 id: documentSnapshots.id,
                 markdownContent: documentSnapshots.markdownContent,
+                sanitizedHtml: documentSnapshots.sanitizedHtml,
               })
               .from(documentSnapshots)
               .where(
@@ -3404,6 +3406,7 @@ export const appRouter = createTRPCRouter({
           documentKind: loaded.doc.kind,
           documentMetadata: loaded.doc.metadata,
           markdownContent: loaded.snap.markdownContent,
+          sanitizedHtml: loaded.snap.sanitizedHtml,
         });
         if (externalCount === 0) {
           return {

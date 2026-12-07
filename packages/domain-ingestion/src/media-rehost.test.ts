@@ -16,6 +16,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { BlockedTarget, FetchFailed } from "./extract";
 import {
   claimSnapshotMediaRehost,
+  countExternalMediaCandidates,
   linkStagedEmbeddedMedia,
   markSnapshotMediaRehostDispatched,
   parseMediaRehostState,
@@ -888,6 +889,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     );
     const doc55 = await seedSpaceDocSnap({
       markdown: deadUrls.map((u, i) => `![d${String(i)}](${u})`).join("\n\n"),
+      sanitizedHtml: null,
     });
     const fetchCalls: string[] = [];
     const fetchDead = async (url: string) => {
@@ -940,6 +942,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
             `![img${String(n)}](https://cdn.example/batch-${String(n)}.png)`,
         )
         .join("\n\n"),
+      sanitizedHtml: null,
     });
     for (let step = 0; step < 4; step += 1) {
       const claim = await claimSnapshotMediaRehost(spaceDb, {
@@ -1224,5 +1227,74 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       );
     expect(mediaRows).toHaveLength(2);
     expect(mediaRows.every((row) => row.expiresAt === null)).toBe(true);
+  });
+
+  test("rehosts legacy HTML-only Snapshots with raw img src tags even when markdownContent has no Markdown image syntax", async () => {
+    const png = makeRealPng(12, 12, 0x55);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "Legacy article prose with no markdown image syntax.",
+      sanitizedHtml:
+        '<article><p>Legacy article prose.</p><p><img src="https://cdn.example/legacy-only.png" alt="Legacy Diagram"></p></article>',
+    });
+
+    expect(
+      countExternalMediaCandidates({
+        documentKind: "web",
+        documentMetadata: {},
+        markdownContent: "Legacy article prose with no markdown image syntax.",
+        sanitizedHtml:
+          '<article><p>Legacy article prose.</p><p><img src="https://cdn.example/legacy-only.png" alt="Legacy Diagram"></p></article>',
+      }),
+    ).toBe(1);
+
+    const claim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claim.claimed).toBe(true);
+    if (!claim.claimed) return;
+
+    const result = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png,
+        }),
+      },
+    );
+    expect(result.status).toBe("done");
+    if (result.status !== "done") return;
+    expect(result.rehostedCount).toBe(1);
+
+    const [snapAfter] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(snapAfter?.markdownContent).toBe(
+      "Legacy article prose with no markdown image syntax.",
+    );
+    expect(snapAfter?.sanitizedHtml).not.toContain("https://cdn.example/");
+    expect(snapAfter?.sanitizedHtml).toMatch(/data-almetia-media="[0-9a-f-]+"/);
+
+    const links = await spaceDb.db
+      .select({ id: documentMediaLinks.id })
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.snapshotId, doc.snapshotId));
+    expect(links).toHaveLength(1);
   });
 });

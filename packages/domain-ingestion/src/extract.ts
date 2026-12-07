@@ -2511,11 +2511,12 @@ function sanitizeAttribute(
 function serializeSanitizedChildren(
   node: SanitizeDomNode,
   scrubRemoteImages?: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
 ): string {
   if (node.childNodes === undefined) return "";
   let out = "";
   for (const child of node.childNodes) {
-    out += serializeSanitizedNode(child, scrubRemoteImages);
+    out += serializeSanitizedNode(child, scrubRemoteImages, preserveRemoteUrls);
   }
   return out;
 }
@@ -2523,6 +2524,7 @@ function serializeSanitizedChildren(
 function serializeSanitizedNode(
   node: SanitizeDomNode,
   scrubRemoteImages?: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
 ): string {
   if (node.nodeType === 3) {
     return escapeHtmlText(node.nodeValue ?? "");
@@ -2536,7 +2538,11 @@ function serializeSanitizedNode(
     return "";
   }
 
-  const childrenHtml = serializeSanitizedChildren(node, scrubRemoteImages);
+  const childrenHtml = serializeSanitizedChildren(
+    node,
+    scrubRemoteImages,
+    preserveRemoteUrls,
+  );
   if (!ALLOWED_HTML_TAGS.has(tag)) {
     return childrenHtml;
   }
@@ -2557,6 +2563,10 @@ function serializeSanitizedNode(
             if (mediaId !== null) {
               attrs.push(` data-almetia-media="${escapeHtmlAttr(mediaId)}"`);
             }
+            continue;
+          }
+          if (preserveRemoteUrls?.has(trimmed) === true) {
+            attrs.push(` src="${escapeHtmlAttr(trimmed)}"`);
             continue;
           }
           if (/^https?:\/\//i.test(trimmed)) {
@@ -2596,6 +2606,7 @@ function serializeSanitizedNode(
 function sanitizeHtmlFragment(
   html: string,
   scrubRemoteImages?: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
 ): string {
   const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
@@ -2603,7 +2614,44 @@ function sanitizeHtmlFragment(
   );
   const body: SanitizeDomNode | null = document.body;
   if (body === null) return "";
-  return serializeSanitizedChildren(body, scrubRemoteImages);
+  return serializeSanitizedChildren(
+    body,
+    scrubRemoteImages,
+    preserveRemoteUrls,
+  );
+}
+
+export function extractHtmlImageUrls(html: string): readonly string[] {
+  if (html.trim().length === 0) return [];
+  const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${withoutUnclosedRaw}</body></html>`,
+  );
+  const body: SanitizeDomNode | null = document.body;
+  if (body === null) return [];
+  const urls = new Set<string>();
+  const walk = (node: SanitizeDomNode) => {
+    if (node.nodeType !== 1 || node.tagName === undefined) return;
+    const tag = toAsciiLowerCase(node.tagName);
+    if (DROP_WITH_CONTENT_TAGS.has(tag)) return;
+    if (tag === "img" && node.attributes !== undefined) {
+      for (const attr of node.attributes) {
+        if (toAsciiLowerCase(attr.name) === "src") {
+          const trimmed = attr.value.trim();
+          if (/^https?:\/\//i.test(trimmed) && isSafeHtmlUrl(trimmed, false)) {
+            urls.add(trimmed);
+          }
+        }
+      }
+    }
+    if (node.childNodes !== undefined) {
+      for (const child of node.childNodes) {
+        walk(child);
+      }
+    }
+  };
+  walk(body);
+  return Array.from(urls);
 }
 
 export function sanitize(html: string): string {
@@ -3416,9 +3464,10 @@ async function runDefuddle(html: string, url: string) {
 export function scrubSanitizedHtmlRemoteImages(
   html: string,
   rewrites: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
 ): string {
   if (html.trim().length === 0) return html;
-  return sanitizeHtmlFragment(html, rewrites).trim();
+  return sanitizeHtmlFragment(html, rewrites, preserveRemoteUrls).trim();
 }
 
 const MIN_USABLE_WORDS = 25;

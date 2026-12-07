@@ -31,6 +31,7 @@ import {
   BlockedTarget,
   type DnsLookupFn,
   EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  extractHtmlImageUrls,
   extractMarkdownImageUrls,
   FetchFailed,
   fetchGuardedBinaryResource,
@@ -464,13 +465,25 @@ export function countExternalMediaCandidates(input: {
   readonly documentKind: string;
   readonly documentMetadata: unknown;
   readonly markdownContent: string;
+  readonly sanitizedHtml?: string | null | undefined;
 }): number {
-  const externalUrls = extractMarkdownImageUrls(input.markdownContent);
+  const externalUrls = new Set<string>(
+    extractMarkdownImageUrls(input.markdownContent),
+  );
+  if (
+    input.sanitizedHtml !== undefined &&
+    input.sanitizedHtml !== null &&
+    input.sanitizedHtml.length > 0
+  ) {
+    for (const url of extractHtmlImageUrls(input.sanitizedHtml)) {
+      externalUrls.add(url);
+    }
+  }
   const ytThumb = readYouTubeThumbnailUrl(
     input.documentKind,
     input.documentMetadata,
   );
-  return externalUrls.length + (ytThumb !== null ? 1 : 0);
+  return externalUrls.size + (ytThumb !== null ? 1 : 0);
 }
 
 function readPgErrorCode(err: unknown): string | null {
@@ -582,9 +595,10 @@ export async function claimSnapshotMediaRehost(
     const snapRows = await tx.execute<{
       readonly id: string;
       readonly markdown_content: string;
+      readonly sanitized_html: string | null;
       readonly content_hash: string;
     }>(sql`
-      select id, markdown_content, content_hash
+      select id, markdown_content, sanitized_html, content_hash
       from public.document_snapshots
       where space_id = ${input.spaceId}::uuid
         and document_id = ${input.documentId}::uuid
@@ -601,6 +615,7 @@ export async function claimSnapshotMediaRehost(
       documentKind: docRow.kind,
       documentMetadata: docRow.metadata,
       markdownContent: snapRow.markdown_content,
+      sanitizedHtml: snapRow.sanitized_html,
     });
     if (externalImageCount === 0) {
       return { claimed: false, reason: "no_external_media" };
@@ -1088,7 +1103,14 @@ export async function rehostSnapshotMedia(
     return { status: loaded.status, snapshotId: input.snapshotId };
   }
 
-  const allExternalUrls = extractMarkdownImageUrls(loaded.markdownContent);
+  const markdownUrls = extractMarkdownImageUrls(loaded.markdownContent);
+  const markdownUrlSet = new Set<string>(markdownUrls);
+  const htmlUrls =
+    loaded.sanitizedHtml !== null && loaded.sanitizedHtml.length > 0
+      ? extractHtmlImageUrls(loaded.sanitizedHtml)
+      : [];
+  const htmlUrlSet = new Set<string>(htmlUrls);
+  const allExternalUrls = Array.from(new Set([...markdownUrls, ...htmlUrls]));
   const ytThumbUrl = readYouTubeThumbnailUrl(
     loaded.docKind,
     loaded.docMetadata,
@@ -1383,10 +1405,17 @@ export async function rehostSnapshotMedia(
     terminalFailed.add(skippedUrl);
   }
 
+  const htmlOnlyAppliedUrls = new Set<string>();
   const hashesNeededForSnapshot = new Set<string>();
   for (const appliedUrl of parityCheck.applied.keys()) {
     const hash = urlToHash.get(appliedUrl);
     if (hash !== undefined) hashesNeededForSnapshot.add(hash);
+  }
+  for (const [url, hash] of urlToHash.entries()) {
+    if (!markdownUrlSet.has(url) && htmlUrlSet.has(url)) {
+      htmlOnlyAppliedUrls.add(url);
+      hashesNeededForSnapshot.add(hash);
+    }
   }
   const hashesNeededTotal = new Set<string>(hashesNeededForSnapshot);
   if (ytThumbnailHash !== null) {
@@ -1598,6 +1627,14 @@ export async function rehostSnapshotMedia(
           finalRewrites.set(appliedUrl, formatMediaRef(canonicalId));
         }
       }
+      for (const htmlUrl of htmlOnlyAppliedUrls) {
+        const hash = urlToHash.get(htmlUrl);
+        if (hash === undefined) continue;
+        const canonicalId = canonicalIdByHash.get(hash);
+        if (canonicalId !== undefined) {
+          finalRewrites.set(htmlUrl, formatMediaRef(canonicalId));
+        }
+      }
 
       const finalRewriteResult = rewriteMarkdownPreservingParity(
         snapRow.markdown_content,
@@ -1605,11 +1642,26 @@ export async function rehostSnapshotMedia(
       );
       const nextMarkdown = finalRewriteResult.markdown;
       const nextContentHash = sha256HexText(nextMarkdown);
+      const hasMoreWork = transientFailed.size > 0 || hadDeferredCandidates;
+      const preserveRemoteHtmlUrls = new Set<string>();
+      if (hasMoreWork) {
+        for (const retryUrl of transientFailed) {
+          preserveRemoteHtmlUrls.add(retryUrl);
+        }
+        for (const deferred of rawCandidates.slice(
+          candidatesToProcess.length,
+        )) {
+          preserveRemoteHtmlUrls.add(deferred.url);
+        }
+      }
       const nextSanitizedHtml =
         snapRow.sanitized_html !== null
           ? scrubSanitizedHtmlRemoteImages(
               snapRow.sanitized_html,
               finalRewrites,
+              preserveRemoteHtmlUrls.size > 0
+                ? preserveRemoteHtmlUrls
+                : undefined,
             )
           : null;
 
@@ -1643,8 +1695,9 @@ export async function rehostSnapshotMedia(
           ? (canonicalIdByHash.get(ytThumbnailHash) ?? null)
           : null;
       const rehostedCount =
-        finalRewriteResult.applied.size + (ytThumbCanonicalId !== null ? 1 : 0);
-      const hasMoreWork = transientFailed.size > 0 || hadDeferredCandidates;
+        finalRewriteResult.applied.size +
+        htmlOnlyAppliedUrls.size +
+        (ytThumbCanonicalId !== null ? 1 : 0);
       const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
       const nowIso = new Date(nowMs()).toISOString();
 
