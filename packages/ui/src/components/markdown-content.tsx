@@ -1,7 +1,9 @@
 "use client";
 
 import {
+  Children,
   createContext,
+  isValidElement,
   type MouseEvent,
   type ReactElement,
   type ReactNode,
@@ -133,6 +135,65 @@ function defaultAlmetiaHref(
       return unhandled;
     }
   }
+}
+
+function defaultAlmetiaTypeLabel(toType: MarkdownAlmetiaEntityType): string {
+  switch (toType) {
+    case "document":
+      return "Document";
+    case "highlight":
+      return "Highlight";
+    case "note":
+      return "Note";
+    default: {
+      const unhandled: never = toType;
+      return unhandled;
+    }
+  }
+}
+
+function defaultAlmetiaRelationLabel(
+  relation: MarkdownAlmetiaRelation,
+): string {
+  switch (relation) {
+    case "supports":
+      return "Supports";
+    case "contradicts":
+      return "Contradicts";
+    case "backlink":
+      return "Backlink";
+    default: {
+      const unhandled: never = relation;
+      return unhandled;
+    }
+  }
+}
+
+function extractPlainLinkLabel(node: ReactNode): string {
+  let result = "";
+  for (const child of Children.toArray(node)) {
+    if (typeof child === "string" || typeof child === "number") {
+      result += String(child);
+    } else if (isValidElement<{ readonly children?: ReactNode }>(child)) {
+      result += extractPlainLinkLabel(child.props.children);
+    }
+  }
+  return result.trim();
+}
+
+function buildDefaultAlmetiaPreview(
+  link: MarkdownAlmetiaLink,
+  children: ReactNode,
+): MarkdownAlmetiaLinkPreview {
+  const typeLabel = defaultAlmetiaTypeLabel(link.toType);
+  const label = extractPlainLinkLabel(children);
+  return {
+    href: defaultAlmetiaHref(link.toType, link.toId),
+    typeLabel,
+    title: label.length > 0 ? label : typeLabel,
+    subtitle: `Open ${typeLabel.toLowerCase()} in Almetia`,
+    relationLabel: defaultAlmetiaRelationLabel(link.relation),
+  };
 }
 
 function parseEntityType(
@@ -363,9 +424,10 @@ function createMarkdownComponents(options: {
       }
       const almetia = parseAlmetiaMarkdownUri(safeHref);
       if (almetia !== null) {
-        const preview = options.resolveAlmetiaLink?.(almetia) ?? null;
-        const resolvedHref =
-          preview?.href ?? defaultAlmetiaHref(almetia.toType, almetia.toId);
+        const preview =
+          options.resolveAlmetiaLink?.(almetia) ??
+          buildDefaultAlmetiaPreview(almetia, children);
+        const resolvedHref = preview.href;
         const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
           options.onAlmetiaLinkClick?.(almetia, event);
         };
@@ -374,50 +436,36 @@ function createMarkdownComponents(options: {
             {children}
           </InsideMarkdownLinkContext.Provider>
         );
-        if (preview !== null) {
-          return (
-            <HoverCard delay={150} closeDelay={100}>
-              <HoverCardTrigger
-                href={resolvedHref}
-                onClick={handleClick}
-                data-almetia-target={`${almetia.toType}:${almetia.toId}`}
-                data-almetia-relation={almetia.relation}
-                className="inline-flex items-center gap-1 rounded-sm bg-gray-alpha-100 px-1.5 py-0.5 text-xs font-medium text-foreground no-underline transition-colors hover:bg-gray-alpha-200"
-              >
-                {linkChildren}
-              </HoverCardTrigger>
-              <HoverCardContent render={<span />}>
-                <HoverCardArrow />
-                <span className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="default">{preview.typeLabel}</Badge>
-                  {preview.relationLabel !== undefined &&
-                  preview.relationLabel.length > 0 ? (
-                    <Badge variant="outline">{preview.relationLabel}</Badge>
-                  ) : null}
-                </span>
-                <span className="block text-sm font-medium text-foreground">
-                  {preview.title}
-                </span>
-                {preview.subtitle !== undefined &&
-                preview.subtitle.length > 0 ? (
-                  <span className="line-clamp-3 block text-xs text-muted-foreground">
-                    {preview.subtitle}
-                  </span>
-                ) : null}
-              </HoverCardContent>
-            </HoverCard>
-          );
-        }
         return (
-          <a
-            href={resolvedHref}
-            onClick={handleClick}
-            data-almetia-target={`${almetia.toType}:${almetia.toId}`}
-            data-almetia-relation={almetia.relation}
-            className="inline-flex items-center gap-1 rounded-sm bg-gray-alpha-100 px-1.5 py-0.5 text-xs font-medium text-foreground no-underline transition-colors hover:bg-gray-alpha-200"
-          >
-            {linkChildren}
-          </a>
+          <HoverCard delay={150} closeDelay={100}>
+            <HoverCardTrigger
+              href={resolvedHref}
+              onClick={handleClick}
+              data-almetia-target={`${almetia.toType}:${almetia.toId}`}
+              data-almetia-relation={almetia.relation}
+              className="inline-flex items-center gap-1 rounded-sm bg-gray-alpha-100 px-1.5 py-0.5 text-xs font-medium text-foreground no-underline transition-colors hover:bg-gray-alpha-200"
+            >
+              {linkChildren}
+            </HoverCardTrigger>
+            <HoverCardContent render={<span />}>
+              <HoverCardArrow render={<span />} />
+              <span className="flex flex-wrap items-center gap-1.5">
+                <Badge variant="default">{preview.typeLabel}</Badge>
+                {preview.relationLabel !== undefined &&
+                preview.relationLabel.length > 0 ? (
+                  <Badge variant="outline">{preview.relationLabel}</Badge>
+                ) : null}
+              </span>
+              <span className="block text-sm font-medium text-foreground">
+                {preview.title}
+              </span>
+              {preview.subtitle !== undefined && preview.subtitle.length > 0 ? (
+                <span className="line-clamp-3 block text-xs text-muted-foreground">
+                  {preview.subtitle}
+                </span>
+              ) : null}
+            </HoverCardContent>
+          </HoverCard>
         );
       }
       const isExternal = isHttpUrl(safeHref);

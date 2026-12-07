@@ -162,6 +162,23 @@ describe("MarkdownContent and URL safety [criterion:B04-CONTENT-1] [control:b04-
       container.querySelector('a[href="https://example.invalid/image.png"]'),
     ).toBeNull();
   });
+
+  test("renders default HoverCard previews for almetia:// links even without a custom resolver", async () => {
+    const user = userEvent.setup();
+    render(
+      <MarkdownContent
+        content={`See [Spaced Repetition](almetia://note/${NOTE_ID}?rel=supports).`}
+      />,
+    );
+
+    const citationLink = screen.getByRole("link", {
+      name: "Spaced Repetition",
+    });
+    expect(citationLink.getAttribute("href")).toBe(`/notes/${NOTE_ID}`);
+    await user.hover(citationLink);
+    expect(await screen.findByText("Note")).toBeTruthy();
+    expect(screen.getByText("Supports")).toBeTruthy();
+  });
 });
 
 describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criterion:B04-EDITOR-1] [control:b04-tiptap-roundtrip]", () => {

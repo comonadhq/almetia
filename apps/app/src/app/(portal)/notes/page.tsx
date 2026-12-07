@@ -9,6 +9,8 @@ import {
   Field,
   FieldLabel,
   Input,
+  type MarkdownAlmetiaLink,
+  type MarkdownAlmetiaLinkPreview,
   MarkdownContent,
   toast,
 } from "@almetia/ui";
@@ -27,6 +29,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -162,13 +165,64 @@ function OfflineDraftsBanner({
   );
 }
 
+function formatAlmetiaTypeLabel(toType: MarkdownAlmetiaLink["toType"]): string {
+  switch (toType) {
+    case "document":
+      return "Document";
+    case "highlight":
+      return "Highlight";
+    case "note":
+      return "Note";
+    default: {
+      const unhandled: never = toType;
+      return unhandled;
+    }
+  }
+}
+
+function formatAlmetiaRelationLabel(
+  relation: MarkdownAlmetiaLink["relation"],
+): string {
+  switch (relation) {
+    case "supports":
+      return "Supports";
+    case "contradicts":
+      return "Contradicts";
+    case "backlink":
+      return "Backlink";
+    default: {
+      const unhandled: never = relation;
+      return unhandled;
+    }
+  }
+}
+
+function formatAlmetiaPortalHref(link: MarkdownAlmetiaLink): string {
+  switch (link.toType) {
+    case "document":
+      return `/documents/${link.toId}`;
+    case "highlight":
+      return `/highlights?edit=${encodeURIComponent(link.toId)}`;
+    case "note":
+      return `/notes/${link.toId}`;
+    default: {
+      const unhandled: never = link.toType;
+      return unhandled;
+    }
+  }
+}
+
 function NotesCardGrid({
   notes,
   loading,
+  resolveAlmetiaLink,
   onOpenComposer,
 }: {
   readonly notes: readonly NoteItem[];
   readonly loading: boolean;
+  readonly resolveAlmetiaLink: (
+    link: MarkdownAlmetiaLink,
+  ) => MarkdownAlmetiaLinkPreview | null;
   readonly onOpenComposer: () => void;
 }) {
   if (loading && notes.length === 0) {
@@ -212,6 +266,7 @@ function NotesCardGrid({
                   <MarkdownContent
                     content={note.bodyMarkdown}
                     variant="compact"
+                    resolveAlmetiaLink={resolveAlmetiaLink}
                     className="mt-1 line-clamp-3 text-sm text-muted-foreground"
                   />
                 ) : (
@@ -435,6 +490,31 @@ export default function NotesIndexPage() {
     [activeNewDraft?.draftKey, spaceId],
   );
 
+  const targetByKey = useMemo(() => {
+    const map = new Map<string, NoteMentionTarget>();
+    for (const target of linkTargets) {
+      map.set(`${target.toType}:${target.toId.toLowerCase()}`, target);
+    }
+    return map;
+  }, [linkTargets]);
+
+  const resolveAlmetiaLink = useCallback(
+    (link: MarkdownAlmetiaLink): MarkdownAlmetiaLinkPreview | null => {
+      const target = targetByKey.get(`${link.toType}:${link.toId}`);
+      if (target === undefined) {
+        return null;
+      }
+      return {
+        href: formatAlmetiaPortalHref(link),
+        typeLabel: formatAlmetiaTypeLabel(link.toType),
+        title: target.label,
+        subtitle: target.subtitle.length > 0 ? target.subtitle : undefined,
+        relationLabel: formatAlmetiaRelationLabel(link.relation),
+      };
+    },
+    [targetByKey],
+  );
+
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -578,6 +658,7 @@ export default function NotesIndexPage() {
       <NotesCardGrid
         notes={notes}
         loading={loading}
+        resolveAlmetiaLink={resolveAlmetiaLink}
         onOpenComposer={openFreshComposer}
       />
     </div>
