@@ -392,4 +392,24 @@ describe("Inbound newsletter connector", () => {
       "![Lazy Hero](https://cdn.example/lazy-fallback.png)",
     );
   });
+
+  test("preserves commas inside srcset URLs and parses scientific-notation density descriptors", () => {
+    const html = [
+      '<p><img src="https://cdn.example/fallback.jpg" srcset="https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg 2x, https://res.cloudinary.com/demo/image/upload/w_200,h_200/sample.jpg 1x" alt="Cloudinary" /></p>',
+      '<p><img srcset="https://cdn.example/one.png 1x, https://cdn.example/two.png 2e0x" alt="Sci Density" /></p>',
+    ].join("\n");
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Comma and Sci Srcset",
+      html,
+      messageId: "<msg-comma-sci-srcset@example.com>",
+    });
+    expect(parsed.markdownBody).toContain(
+      "![Cloudinary](https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Sci Density](https://cdn.example/two.png)",
+    );
+  });
 });

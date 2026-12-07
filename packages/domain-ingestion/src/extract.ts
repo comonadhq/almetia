@@ -6,6 +6,7 @@ import net from "node:net";
 import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import { parseRankedSrcsetUrls } from "@almetia/connectors";
 import {
   parseMediaRef,
   RenderedFallbackJsonSchema,
@@ -3595,65 +3596,6 @@ export function sanitizeMarkdown(
     }
   }
   return out.trim();
-}
-
-function parseRankedSrcsetUrls(rawSrcset: string | null): readonly string[] {
-  if (rawSrcset === null) return [];
-  const input = rawSrcset.trim();
-  if (input.length === 0) return [];
-  const candidates: {
-    readonly url: string;
-    readonly score: number;
-    readonly index: number;
-  }[] = [];
-  let i = 0;
-  let idx = 0;
-  while (i < input.length) {
-    while (
-      i < input.length &&
-      (input[i] === "," || /\s/.test(input[i] ?? ""))
-    ) {
-      i += 1;
-    }
-    if (i >= input.length) break;
-    const urlStart = i;
-    while (i < input.length && !/\s/.test(input[i] ?? "")) {
-      i += 1;
-    }
-    let url = input.slice(urlStart, i);
-    let score = 1;
-    if (url.endsWith(",")) {
-      url = url.replace(/,+$/, "");
-    } else {
-      const descStart = i;
-      while (i < input.length && input[i] !== ",") {
-        i += 1;
-      }
-      const desc = input.slice(descStart, i).trim();
-      const widthMatch = /^([1-9]\d*)w$/i.exec(desc);
-      const densityMatch =
-        widthMatch === null
-          ? /^((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)x$/i.exec(desc)
-          : null;
-      if (widthMatch !== null) {
-        const num = Number.parseFloat(widthMatch[1] ?? "1");
-        if (Number.isFinite(num) && num > 0) {
-          score = num;
-        }
-      } else if (densityMatch !== null) {
-        const num = Number.parseFloat(densityMatch[1] ?? "1");
-        if (Number.isFinite(num) && num > 0) {
-          score = num * 1000;
-        }
-      }
-    }
-    if (url.length > 0) {
-      candidates.push({ url, score, index: idx });
-      idx += 1;
-    }
-  }
-  candidates.sort((a, b) => b.score - a.score || a.index - b.index);
-  return candidates.map((c) => c.url);
 }
 
 function resolveSafeHttpUrlForDefuddle(

@@ -599,37 +599,107 @@ function escapeMarkdownLiteralText(text: string): string {
   return text.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
 }
 
-function extractRankedSrcsetUrls(rawSrcset: string | null): readonly string[] {
+/** Parses a srcset attribute per WHATWG §4.8.4.2.1 without splitting commas inside candidate URLs. */
+export function parseRankedSrcsetUrls(
+  rawSrcset: string | null,
+): readonly string[] {
   if (rawSrcset === null) return [];
-  const trimmed = rawSrcset.trim();
-  if (trimmed.length === 0) return [];
-  const candidates: {
+  const input = rawSrcset.trim();
+  if (input.length === 0) return [];
+  const parsed: {
     readonly url: string;
-    readonly score: number;
+    readonly unit: "w" | "x" | "none" | "invalid";
+    readonly value: number;
     readonly index: number;
   }[] = [];
-  const regex = /(\S+?)(?:\s+(\d+(?:\.\d+)?)(w|x))?(?:\s*,\s*|\s*$)/g;
-  let match: RegExpExecArray | null;
+  let i = 0;
   let idx = 0;
-  while ((match = regex.exec(trimmed)) !== null) {
-    if (match[0].length === 0) break;
-    const rawUrl = (match[1] ?? "").replace(/,+$/, "");
-    if (rawUrl.length === 0) continue;
-    const num = match[2] !== undefined ? Number.parseFloat(match[2]) : 1;
-    const unit = match[3];
-    const score =
-      unit === "w"
-        ? num
-        : unit === "x"
-          ? num * 1000
-          : Number.isFinite(num)
-            ? num
-            : 1;
-    candidates.push({ url: rawUrl, score, index: idx });
-    idx += 1;
+  while (i < input.length) {
+    while (
+      i < input.length &&
+      (input[i] === "," || /\s/.test(input[i] ?? ""))
+    ) {
+      i += 1;
+    }
+    if (i >= input.length) break;
+    const urlStart = i;
+    while (i < input.length && !/\s/.test(input[i] ?? "")) {
+      i += 1;
+    }
+    let url = input.slice(urlStart, i);
+    let unit: "w" | "x" | "none" | "invalid" = "none";
+    let value = 1;
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+    } else {
+      let parenDepth = 0;
+      const descStart = i;
+      while (i < input.length) {
+        const ch = input[i];
+        if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")" && parenDepth > 0) {
+          parenDepth -= 1;
+        } else if (ch === "," && parenDepth === 0) {
+          break;
+        }
+        i += 1;
+      }
+      const desc = input.slice(descStart, i).trim();
+      if (desc.length > 0) {
+        const widthMatch = /^([1-9]\d*)w$/i.exec(desc);
+        const densityMatch =
+          widthMatch === null
+            ? /^((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)x$/i.exec(desc)
+            : null;
+        if (widthMatch !== null) {
+          const num = Number.parseFloat(widthMatch[1] ?? "0");
+          if (Number.isFinite(num) && num > 0) {
+            unit = "w";
+            value = num;
+          } else {
+            unit = "invalid";
+            value = 0;
+          }
+        } else if (densityMatch !== null) {
+          const num = Number.parseFloat(densityMatch[1] ?? "0");
+          if (Number.isFinite(num) && num > 0) {
+            unit = "x";
+            value = num;
+          } else {
+            unit = "invalid";
+            value = 0;
+          }
+        } else {
+          unit = "invalid";
+          value = 0;
+        }
+      }
+    }
+    if (url.length > 0) {
+      parsed.push({ url, unit, value, index: idx });
+      idx += 1;
+    }
   }
-  candidates.sort((a, b) => b.score - a.score || a.index - b.index);
-  return candidates.map((c) => c.url);
+  const hasWidth = parsed.some((c) => c.unit === "w");
+  const scoreOf = (c: (typeof parsed)[number]): number => {
+    switch (c.unit) {
+      case "w":
+        return c.value;
+      case "x":
+        return c.value * 1000;
+      case "none":
+        return hasWidth ? 1 : 1000;
+      case "invalid":
+        return 0;
+      default: {
+        const exhaustive: never = c.unit;
+        return exhaustive;
+      }
+    }
+  };
+  parsed.sort((a, b) => scoreOf(b) - scoreOf(a) || a.index - b.index);
+  return parsed.map((c) => c.url);
 }
 
 function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
@@ -657,25 +727,19 @@ function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
       ) {
         const typeAttr = (sibling.getAttribute("type") ?? "").toLowerCase();
         if (typeAttr.includes("svg")) continue;
-        for (const u of extractRankedSrcsetUrls(
-          sibling.getAttribute("srcset"),
-        )) {
-          pushUnique(u);
-        }
-        for (const u of extractRankedSrcsetUrls(
-          sibling.getAttribute("data-srcset"),
-        )) {
-          pushUnique(u);
+        for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+          for (const u of parseRankedSrcsetUrls(sibling.getAttribute(attr))) {
+            pushUnique(u);
+          }
         }
       }
     }
   }
 
-  for (const u of extractRankedSrcsetUrls(node.getAttribute("srcset"))) {
-    pushUnique(u);
-  }
-  for (const u of extractRankedSrcsetUrls(node.getAttribute("data-srcset"))) {
-    pushUnique(u);
+  for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+    for (const u of parseRankedSrcsetUrls(node.getAttribute(attr))) {
+      pushUnique(u);
+    }
   }
 
   for (const attr of [

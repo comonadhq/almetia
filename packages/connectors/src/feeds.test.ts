@@ -465,4 +465,30 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(body).toContain("![](https://cdn.example.com/group-thumb.webp)");
     expect(body).not.toContain("podcast.mp3");
   });
+
+  test("preserves commas inside srcset candidate URLs in RSS HTML without resolving broken fragments", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Cloudinary Feed</title>
+          <link>https://blog.example.com/</link>
+          <item>
+            <title>Transform URL</title>
+            <link>https://blog.example.com/posts/transform</link>
+            <guid>urn:cloudinary:1</guid>
+            <content:encoded><![CDATA[
+              <p><img src="https://blog.example.com/fallback.jpg" srcset="https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg 2x" alt="Hero" /></p>
+              <p>${filler}</p>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://blog.example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain(
+      "![Hero](https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg)",
+    );
+    expect(body).not.toContain("https://blog.example.com/posts/h_500");
+  });
 });
