@@ -1236,5 +1236,42 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(transport.runs).toHaveLength(1);
       expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
     });
+
+    test("merges distinct feed cover images even when extracted page already contains other images without duplicating shared URLs", async () => {
+      const url = "https://fixtures.almetia.test/b07-feed-merge/article";
+      const documentId = await seedPending("Feed Merge Story", url, {
+        feedEntryKey: "guid-feed-merge-1",
+        feedUrl: "https://fixtures.almetia.test/rss.xml",
+        feedMediaUrls: [
+          "https://cdn.example/distinct-cover.png",
+          "https://cdn.example/shared-inline.png",
+        ],
+      });
+      const transport = createInMemoryJobTransport();
+      const htmlWithInline = `<!doctype html><html><head><title>Feed Merge Story</title></head><body><article><h1>Feed Merge Story</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><img src="https://cdn.example/shared-inline.png" alt="Shared Inline" /></p></article></body></html>`;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithInline),
+          jobTransport: transport,
+        },
+      );
+
+      expect(settled.status).toBe("ready");
+      if (settled.status !== "ready") return;
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, settled.snapshotId ?? ""));
+      expect(snap?.markdownContent).toContain(
+        "![](https://cdn.example/distinct-cover.png)",
+      );
+      const sharedMatches = snap?.markdownContent.match(
+        /https:\/\/cdn\.example\/shared-inline\.png/g,
+      );
+      expect(sharedMatches).toHaveLength(1);
+    });
   });
 });

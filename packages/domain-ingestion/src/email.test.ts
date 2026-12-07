@@ -409,4 +409,22 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(downloads).toBeLessThanOrEqual(30);
     expect(built.batch.documents[0]?.embeddedMedia ?? []).toHaveLength(0);
   });
+
+  test("preserves alt text when an inline cid: image cannot be resolved", async () => {
+    const parsed = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Missing CID Alt Text",
+      html: '<p>Before <img src="cid:missing-chart@example" alt="Visible chart" /> after</p>',
+      messageId: "<cid-missing-alt@trusted.example>",
+    });
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_cid_missing_alt",
+      attachments: [],
+    });
+    expect(built.batch.documents[0]?.htmlContent).toBe(
+      "Before Visible chart after",
+    );
+  });
 });

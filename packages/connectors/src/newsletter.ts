@@ -703,11 +703,16 @@ function formatMarkdownImage(
       break;
     }
   }
-  if (safeSrc === null) return "";
   const alt = (node.getAttribute("alt") ?? "")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/([[\]])/g, "\\$1");
+  if (safeSrc === null) {
+    if (alt.length > 0 && candidates.some((c) => /^cid:/i.test(c))) {
+      return alt;
+    }
+    return "";
+  }
   return `![${alt}](${safeSrc})`;
 }
 

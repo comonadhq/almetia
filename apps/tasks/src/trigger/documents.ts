@@ -805,31 +805,43 @@ export async function executeCacheDocumentUrl(
     let snapshotMarkdown = extracted.markdown;
     let snapshotContentHash = extracted.contentHash;
     let prependedFeedMediaCount = 0;
-    if (extracted.imageUrls.length === 0) {
-      const parsedFeedMedia = z
-        .array(z.string().url())
-        .max(10)
-        .safeParse(existingMetadata.feedMediaUrls);
-      if (parsedFeedMedia.success) {
-        const safeFeedUrls = parsedFeedMedia.data.filter(
-          (url) => url.startsWith("https://") || url.startsWith("http://"),
+    const parsedFeedMedia = z
+      .array(z.string().url())
+      .max(10)
+      .safeParse(existingMetadata.feedMediaUrls);
+    if (parsedFeedMedia.success) {
+      const existingImageUrls = new Set<string>();
+      for (const existingUrl of extracted.imageUrls) {
+        existingImageUrls.add(existingUrl);
+        existingImageUrls.add(
+          existingUrl.replace(/\(/g, "%28").replace(/\)/g, "%29"),
         );
-        if (safeFeedUrls.length > 0) {
-          const prefix = safeFeedUrls
-            .map(
-              (url) =>
-                `![](${url.replace(/\(/g, "%28").replace(/\)/g, "%29")})`,
-            )
-            .join("\n\n");
-          snapshotMarkdown =
-            snapshotMarkdown.length > 0
-              ? `${prefix}\n\n${snapshotMarkdown}`
-              : prefix;
-          snapshotContentHash = createHash("sha256")
-            .update(snapshotMarkdown, "utf8")
-            .digest("hex");
-          prependedFeedMediaCount = safeFeedUrls.length;
+      }
+      const missingFeedUrls: string[] = [];
+      for (const url of parsedFeedMedia.data) {
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+          continue;
         }
+        const escaped = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+        if (existingImageUrls.has(url) || existingImageUrls.has(escaped)) {
+          continue;
+        }
+        existingImageUrls.add(url);
+        existingImageUrls.add(escaped);
+        missingFeedUrls.push(escaped);
+      }
+      if (missingFeedUrls.length > 0) {
+        const prefix = missingFeedUrls
+          .map((escapedUrl) => `![](${escapedUrl})`)
+          .join("\n\n");
+        snapshotMarkdown =
+          snapshotMarkdown.length > 0
+            ? `${prefix}\n\n${snapshotMarkdown}`
+            : prefix;
+        snapshotContentHash = createHash("sha256")
+          .update(snapshotMarkdown, "utf8")
+          .digest("hex");
+        prependedFeedMediaCount = missingFeedUrls.length;
       }
     }
 
