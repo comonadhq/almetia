@@ -784,4 +784,89 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       snapB.id,
     );
   });
+
+  test("rejects PNG payloads with truncated scanlines or invalid filter bytes and validates Adam7 interlaced PNGs", () => {
+    const buildPngWithRawIdat = (
+      width: number,
+      height: number,
+      colorType: number,
+      interlace: number,
+      rawScanlines: Buffer,
+    ): Uint8Array => {
+      const u32 = (n: number) => [
+        (n >>> 24) & 0xff,
+        (n >>> 16) & 0xff,
+        (n >>> 8) & 0xff,
+        n & 0xff,
+      ];
+      const ihdr = Buffer.from([
+        ...u32(width),
+        ...u32(height),
+        8,
+        colorType,
+        0,
+        0,
+        interlace,
+      ]);
+      const idat = zlib.deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const out = Buffer.alloc(12 + data.length);
+        out.writeUInt32BE(data.length, 0);
+        out.write(type, 4, 4, "ascii");
+        data.copy(out, 8);
+        out.writeUInt32BE(0, 8 + data.length);
+        return out;
+      };
+      const buf = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    };
+
+    const truncatedPng = buildPngWithRawIdat(2, 2, 2, 0, Buffer.from([0x00]));
+    expect(verifyRehostImageBytes(truncatedPng).ok).toBe(false);
+
+    const badFilter = Buffer.alloc(2 * (1 + 2 * 3), 0);
+    badFilter[0] = 5;
+    expect(
+      verifyRehostImageBytes(buildPngWithRawIdat(2, 2, 2, 0, badFilter)).ok,
+    ).toBe(false);
+
+    const adam7Passes = [
+      [0, 0, 8, 8],
+      [4, 0, 8, 8],
+      [0, 4, 4, 8],
+      [2, 0, 4, 4],
+      [0, 2, 2, 4],
+      [1, 0, 2, 2],
+      [0, 1, 1, 2],
+    ] as const;
+    let expectedAdam7Bytes = 0;
+    for (const [x0, y0, xs, ys] of adam7Passes) {
+      const pw = Math.floor((3 - x0 + xs - 1) / xs);
+      const ph = Math.floor((3 - y0 + ys - 1) / ys);
+      if (pw > 0 && ph > 0) {
+        expectedAdam7Bytes += ph * (1 + pw * 4);
+      }
+    }
+    const validAdam7 = buildPngWithRawIdat(
+      3,
+      3,
+      6,
+      1,
+      Buffer.alloc(expectedAdam7Bytes, 0),
+    );
+    expect(verifyRehostImageBytes(validAdam7).ok).toBe(true);
+    const shortAdam7 = buildPngWithRawIdat(
+      3,
+      3,
+      6,
+      1,
+      Buffer.alloc(expectedAdam7Bytes - 1, 0),
+    );
+    expect(verifyRehostImageBytes(shortAdam7).ok).toBe(false);
+  });
 });
