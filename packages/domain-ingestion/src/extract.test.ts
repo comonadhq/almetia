@@ -2012,4 +2012,23 @@ describe("@almetia/domain-ingestion", () => {
       "![Density Photo](https://cdn.example/large.png)",
     );
   });
+
+  test("extractUrl parses scientific-notation srcset density descriptors and prevents data-src previews from displacing normalized 2x images", async () => {
+    const html = `<!doctype html><html><head><title>Sci Srcset Essay</title></head><body><article><h1>Sci Srcset Essay</h1><p>This article has plenty of body words so Defuddle keeps the full content and every image element intact without discarding paragraphs or falling back.</p><p><img srcset="https://cdn.example/sci-1x.png 1x, https://cdn.example/sci-2x.png 2e0x" alt="Sci Density" /></p><p><img src="https://cdn.example/low.png" data-src="https://cdn.example/preview.png" srcset="https://cdn.example/hi-1x.png 1x, https://cdn.example/hi-2x.png 2x" alt="No Preview Override" /></p></article></body></html>`;
+    const layer = Layer.succeed(WebFetchService, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 as const }],
+      fetchHtml: async () => html,
+    });
+
+    const extracted = await Effect.runPromise(
+      extractUrl("https://article.example/sci-srcset").pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(extracted.imageUrls).toContain("https://cdn.example/sci-2x.png");
+    expect(extracted.imageUrls).toContain("https://cdn.example/hi-2x.png");
+    expect(extracted.imageUrls).not.toContain(
+      "https://cdn.example/preview.png",
+    );
+  });
 });

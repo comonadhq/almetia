@@ -3630,12 +3630,20 @@ function parseRankedSrcsetUrls(rawSrcset: string | null): readonly string[] {
         i += 1;
       }
       const desc = input.slice(descStart, i).trim();
-      const match = /^(\d+(?:\.\d+)?)(w|x)$/i.exec(desc);
-      if (match !== null) {
-        const num = Number.parseFloat(match[1] ?? "1");
-        const unit = (match[2] ?? "").toLowerCase();
+      const widthMatch = /^([1-9]\d*)w$/i.exec(desc);
+      const densityMatch =
+        widthMatch === null
+          ? /^((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)x$/i.exec(desc)
+          : null;
+      if (widthMatch !== null) {
+        const num = Number.parseFloat(widthMatch[1] ?? "1");
         if (Number.isFinite(num) && num > 0) {
-          score = unit === "w" ? num : num * 1000;
+          score = num;
+        }
+      } else if (densityMatch !== null) {
+        const num = Number.parseFloat(densityMatch[1] ?? "1");
+        if (Number.isFinite(num) && num > 0) {
+          score = num * 1000;
         }
       }
     }
@@ -3719,9 +3727,23 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
         break;
       }
     }
-    if (chosen !== null && chosen !== existingSrc) {
-      img.setAttribute("src", chosen);
-      changed = true;
+    if (chosen !== null) {
+      if (chosen !== existingSrc) {
+        img.setAttribute("src", chosen);
+        changed = true;
+      }
+      for (const staleAttr of [
+        "srcset",
+        "data-srcset",
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+      ] as const) {
+        if (img.hasAttribute(staleAttr)) {
+          img.removeAttribute(staleAttr);
+          changed = true;
+        }
+      }
     }
   }
   return changed ? document.toString() : html;
