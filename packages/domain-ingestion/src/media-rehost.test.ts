@@ -1486,7 +1486,8 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     if (run1.status !== "partial") return;
     expect(run1.rehostedCount).toBe(1);
     expect(run1.skippedCount).toBe(0);
-    expect(run1.transientFailureCount).toBe(1);
+    expect(run1.transientFailureCount).toBe(0);
+    expect(run1.deferredCount).toBe(1);
 
     const claim2 = await claimSnapshotMediaRehost(spaceDb, {
       spaceId: doc.spaceId,
@@ -1736,7 +1737,8 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(uploadCalls).toBe(0);
     expect(outTimeout.status).toBe("partial");
     if (outTimeout.status === "partial") {
-      expect(outTimeout.transientFailureCount).toBe(1);
+      expect(outTimeout.transientFailureCount).toBe(0);
+      expect(outTimeout.deferredCount).toBe(1);
     }
     const danglingPending = await spaceDb.db
       .select({ id: documentMedia.id })
@@ -2223,5 +2225,102 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(updatedSnap?.sanitizedHtml).toMatch(
       /data-almetia-media="[0-9a-f-]+"/,
     );
+  });
+
+  test("excludes productive byte-budget deferrals from retryCount across more than MAX_REHOST_ATTEMPTS runs while still charging zero-progress budget stalls", async () => {
+    const pngs = Array.from({ length: 5 }, (_, i) =>
+      makeRealPng(12, 12, 0xa0 + i),
+    );
+    const urls = pngs.map(
+      (_, i) => `https://cdn.example/budget-multi-${i}.png`,
+    );
+    const storage = createInMemoryStorage();
+    const seed = await seedSpaceDocSnap({
+      markdown: urls.map((u, i) => `![Img ${i}](${u})`).join("\n\n"),
+      sanitizedHtml: null,
+    });
+    const oneImageBudget = (pngs[0]?.byteLength ?? 128) + 16;
+
+    for (let pass = 0; pass < 5; pass += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: seed.spaceId,
+        documentId: seed.documentId,
+        snapshotId: seed.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: seed.spaceId,
+          documentId: seed.documentId,
+          snapshotId: seed.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          concurrency: 1,
+          maxTotalBytes: oneImageBudget,
+          fetchBinary: async (url) => {
+            const idx = urls.indexOf(url);
+            const bytes = pngs[idx];
+            if (bytes === undefined) throw new Error(`Unexpected url ${url}`);
+            return {
+              statusCode: 200,
+              finalUrl: url,
+              contentType: "image/png",
+              bytes,
+            };
+          },
+        },
+      );
+      expect(out.status).toBe(pass < 4 ? "partial" : "done");
+      const [docRow] = await spaceDb.db
+        .select({ metadata: documents.metadata })
+        .from(documents)
+        .where(eq(documents.id, seed.documentId));
+      const state = parseMediaRehostState(docRow?.metadata);
+      expect(state?.retryCount).toBe(0);
+    }
+
+    const stalledSeed = await seedSpaceDocSnap({
+      markdown: "![TooBigForRun](https://cdn.example/stalled-budget.png)",
+      sanitizedHtml: null,
+    });
+    const stalledOut = await rehostSnapshotMedia(
+      {
+        spaceId: stalledSeed.spaceId,
+        documentId: stalledSeed.documentId,
+        snapshotId: stalledSeed.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        maxTotalBytes: 8,
+        fetchBinary: async (url, opts) => {
+          const bytes = pngs[0] ?? makeRealPng(12, 12, 0xaf);
+          if (opts.maxBytes < bytes.byteLength) {
+            throw new FetchFailed({
+              url,
+              code: "body_too_large",
+              reason: "exceeded run budget",
+              retryable: false,
+            });
+          }
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes,
+          };
+        },
+      },
+    );
+    expect(stalledOut.status).toBe("partial");
+    const [stalledDoc] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, stalledSeed.documentId));
+    expect(parseMediaRehostState(stalledDoc?.metadata)?.retryCount).toBe(1);
   });
 });

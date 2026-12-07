@@ -926,6 +926,7 @@ export type RehostSnapshotMediaOutcome =
       readonly skippedCount: number;
       readonly paritySkippedCount: number;
       readonly transientFailureCount: number;
+      readonly deferredCount: number;
       readonly contentHash: string;
     }
   | {
@@ -1182,6 +1183,7 @@ export async function rehostSnapshotMedia(
   let remainingBytes = maxTotalBytes;
   const terminalFailed = new Set<string>(loaded.priorFailedSet);
   const transientFailed = new Set<string>();
+  const budgetDeferred = new Set<string>();
   const validatedDownloads: ValidatedDownload[] = [];
 
   await runWithConcurrency(
@@ -1190,7 +1192,7 @@ export async function rehostSnapshotMedia(
     async (candidate) => {
       const remainingMs = hardDeadlineMs - nowMs();
       if (remainingMs <= 250 || remainingBytes <= 0) {
-        transientFailed.add(candidate.url);
+        budgetDeferred.add(candidate.url);
         return;
       }
       const perFetchTimeout = Math.min(imageTimeoutMs, remainingMs);
@@ -1218,7 +1220,7 @@ export async function rehostSnapshotMedia(
         });
       } catch (err) {
         if (budgetExhausted) {
-          transientFailed.add(candidate.url);
+          budgetDeferred.add(candidate.url);
           return;
         }
         if (err instanceof BlockedTarget) {
@@ -1228,7 +1230,9 @@ export async function rehostSnapshotMedia(
         if (err instanceof FetchFailed) {
           const cappedByRunBudget =
             err.code === "body_too_large" && allowedBytes < MAX_MEDIA_BYTES;
-          if (err.retryable || cappedByRunBudget) {
+          if (cappedByRunBudget) {
+            budgetDeferred.add(candidate.url);
+          } else if (err.retryable) {
             transientFailed.add(candidate.url);
           } else {
             terminalFailed.add(candidate.url);
@@ -1245,7 +1249,7 @@ export async function rehostSnapshotMedia(
       );
       remainingBytes -= unchargedBytes;
       if (remainingBytes < 0) {
-        transientFailed.add(candidate.url);
+        budgetDeferred.add(candidate.url);
         return;
       }
 
@@ -1288,7 +1292,7 @@ export async function rehostSnapshotMedia(
     const remainingMs = hardDeadlineMs - nowMs();
     if (remainingMs <= 250) {
       for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) transientFailed.add(dl.url);
+        if (dl.contentHash === contentHash) budgetDeferred.add(dl.url);
       }
       continue;
     }
@@ -1397,7 +1401,7 @@ export async function rehostSnapshotMedia(
         "rejected",
       );
       for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) transientFailed.add(dl.url);
+        if (dl.contentHash === contentHash) budgetDeferred.add(dl.url);
       }
       continue;
     }
@@ -1719,6 +1723,7 @@ export async function rehostSnapshotMedia(
         postCommitLinkCount >= MAX_MEDIA_PER_DOCUMENT;
       const effectiveTerminalFailed = new Set<string>(terminalFailed);
       const effectiveTransientFailed = new Set<string>(transientFailed);
+      const effectiveBudgetDeferred = new Set<string>(budgetDeferred);
       if (docMediaCapExhausted) {
         for (const overflow of unprocessedCandidates) {
           effectiveTerminalFailed.add(overflow.url);
@@ -1726,7 +1731,11 @@ export async function rehostSnapshotMedia(
         for (const blockedRetry of effectiveTransientFailed) {
           effectiveTerminalFailed.add(blockedRetry);
         }
+        for (const blockedDeferred of effectiveBudgetDeferred) {
+          effectiveTerminalFailed.add(blockedDeferred);
+        }
         effectiveTransientFailed.clear();
+        effectiveBudgetDeferred.clear();
       }
       const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
       for (const failedUrl of effectiveTerminalFailed) {
@@ -1736,17 +1745,21 @@ export async function rehostSnapshotMedia(
         allTerminalHashes.size >= MAX_REHOST_FAILED_URL_HASHES_STORED;
       if (terminalHashCapExhausted) {
         effectiveTransientFailed.clear();
+        effectiveBudgetDeferred.clear();
       }
       const hadDeferredCandidates =
         !docMediaCapExhausted &&
         !terminalHashCapExhausted &&
-        unprocessedCandidates.length > 0;
+        (unprocessedCandidates.length > 0 || effectiveBudgetDeferred.size > 0);
       const hasMoreWork =
         effectiveTransientFailed.size > 0 || hadDeferredCandidates;
       const preserveRemoteHtmlUrls = new Set<string>();
       if (hasMoreWork) {
         for (const retryUrl of effectiveTransientFailed) {
           preserveRemoteHtmlUrls.add(retryUrl);
+        }
+        for (const deferredUrl of effectiveBudgetDeferred) {
+          preserveRemoteHtmlUrls.add(deferredUrl);
         }
         for (const deferred of unprocessedCandidates) {
           preserveRemoteHtmlUrls.add(deferred.url);
@@ -1800,10 +1813,15 @@ export async function rehostSnapshotMedia(
       const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
       const nowIso = new Date(nowMs()).toISOString();
 
-      const nextRetryCount =
-        effectiveTransientFailed.size > 0
-          ? loaded.priorRetryCount + 1
-          : loaded.priorRetryCount;
+      const madeDurableProgress =
+        rehostedCount > 0 ||
+        allTerminalHashes.size > loaded.priorFailedHashes.size;
+      const shouldIncrementRetryCount =
+        effectiveTransientFailed.size > 0 ||
+        (effectiveBudgetDeferred.size > 0 && !madeDurableProgress);
+      const nextRetryCount = shouldIncrementRetryCount
+        ? loaded.priorRetryCount + 1
+        : loaded.priorRetryCount;
 
       const finalState: SnapshotMediaRehostState = {
         snapshotId: input.snapshotId,
@@ -1857,6 +1875,11 @@ export async function rehostSnapshotMedia(
         skippedCount: effectiveTerminalFailed.size,
         paritySkippedCount: parityCheck.paritySkipped.length,
         transientFailureCount: effectiveTransientFailed.size,
+        deferredCount:
+          effectiveBudgetDeferred.size +
+          (!docMediaCapExhausted && !terminalHashCapExhausted
+            ? unprocessedCandidates.length
+            : 0),
         contentHash: nextContentHash,
       };
     });
