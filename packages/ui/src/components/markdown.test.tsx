@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { useState } from "react";
 import {
   act,
   cleanup,
@@ -499,5 +500,65 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     });
     await user.click(screen.getByRole("button", { name: "Insert @ citation" }));
     expect(screen.queryByRole("option", { name: /Deep Modules/ })).toBeNull();
+  });
+
+  test("preserves rapid controlled typing without echo-queue loss, opens @ mentions at document start, and syncs aria-disabled [control:b04-mention-adapter]", async () => {
+    const user = userEvent.setup();
+    const mentions: MarkdownEditorMentionConfig = {
+      items: [
+        {
+          value: `note:${NOTE_ID}`,
+          label: "Spaced Repetition Notes",
+          badge: "Note",
+        },
+      ],
+      formatInsert: (item) => ({
+        label: item.label,
+        href: `almetia://note/${NOTE_ID}`,
+      }),
+    };
+
+    let latestValue = "";
+    function ControlledHarness({ disabled }: { readonly disabled: boolean }) {
+      const [val, setVal] = useState("");
+      return (
+        <MarkdownEditor
+          aria-label="Controlled body"
+          documentKey="rapid-doc"
+          value={val}
+          disabled={disabled}
+          mentions={mentions}
+          onChange={(next) => {
+            latestValue = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const { rerender } = render(<ControlledHarness disabled={false} />);
+    const box = await screen.findByRole("textbox", { name: "Controlled body" });
+    await user.click(box);
+    await user.type(box, "@Spaced");
+    const option = await screen.findByRole("option", {
+      name: /Spaced Repetition Notes/i,
+    });
+    await user.click(option);
+    await user.type(box, "Spacing multiplies retrieval strength.", {
+      skipClick: true,
+    });
+
+    await waitFor(() => {
+      expect(latestValue).toContain(
+        `[Spaced Repetition Notes](almetia://note/${NOTE_ID})`,
+      );
+      expect(latestValue).toContain("Spacing multiplies retrieval strength.");
+    });
+
+    rerender(<ControlledHarness disabled={true} />);
+    await waitFor(() => {
+      expect(box.getAttribute("aria-disabled")).toBe("true");
+      expect(box.getAttribute("contenteditable")).toBe("false");
+    });
   });
 });

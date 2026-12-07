@@ -325,6 +325,7 @@ export function createTiptapTriggerAdapter(options: {
         return null;
       }
       const { $from } = selection;
+      const blockStart = $from.start();
       const blockText = $from.parent.textBetween(
         0,
         $from.parentOffset,
@@ -332,10 +333,14 @@ export function createTiptapTriggerAdapter(options: {
         "\uFFFC",
       );
       const sliceStart = Math.max(0, blockText.length - length);
-      const text = blockText.slice(sliceStart);
+      const sliced = blockText.slice(sliceStart);
+      const needsBlockBoundary =
+        sliceStart === 0 && blockStart > 1 && sliced.length < length;
+      const text = needsBlockBoundary ? `\n${sliced}` : sliced;
+      const caretOffset = Math.max(0, $from.pos - 1);
       return {
         text,
-        offset: $from.pos - text.length,
+        offset: Math.max(0, caretOffset - text.length),
       };
     },
     selection() {
@@ -350,8 +355,8 @@ export function createTiptapTriggerAdapter(options: {
         return null;
       }
       return {
-        start: editor.state.selection.from,
-        end: editor.state.selection.to,
+        start: Math.max(0, editor.state.selection.from - 1),
+        end: Math.max(0, editor.state.selection.to - 1),
       };
     },
     rectAt(offset) {
@@ -360,7 +365,7 @@ export function createTiptapTriggerAdapter(options: {
       }
       const clamped = Math.max(
         0,
-        Math.min(offset, editor.state.doc.content.size),
+        Math.min(offset + 1, editor.state.doc.content.size),
       );
       try {
         const coords = editor.view.coordsAtPos(clamped);
@@ -385,8 +390,8 @@ export function createTiptapTriggerAdapter(options: {
         return;
       }
       const docSize = editor.state.doc.content.size;
-      const from = Math.max(0, Math.min(range.start, docSize));
-      const to = Math.max(from, Math.min(range.end, docSize));
+      const from = Math.max(0, Math.min(range.start + 1, docSize));
+      const to = Math.max(from, Math.min(range.end + 1, docSize));
       const textContent = typeof content === "string" ? content : content.label;
       const parsedLink = parseSerializedLinkPayload(textContent);
       const linkMarkType = editor.state.schema.marks.link;
@@ -448,10 +453,13 @@ export function createTiptapTriggerAdapter(options: {
               : "";
           const range =
             oldStart <= oldEnd
-              ? { start: oldStart, end: oldEnd }
+              ? {
+                  start: Math.max(0, oldStart - 1),
+                  end: Math.max(0, oldEnd - 1),
+                }
               : {
-                  start: transaction.selection.from,
-                  end: transaction.selection.to,
+                  start: Math.max(0, transaction.selection.from - 1),
+                  end: Math.max(0, transaction.selection.to - 1),
                 };
           const change: EditorChange = {
             type: "input",

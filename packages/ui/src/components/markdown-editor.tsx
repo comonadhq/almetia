@@ -726,6 +726,8 @@ function useMarkdownTiptapEditor(params: {
   const isProgrammaticSyncRef = useRef(true);
   const lastEmittedRef = useRef(params.value);
   const hydratedValueRef = useRef(params.value);
+  const hydratedDocumentKeyRef = useRef(params.documentKey);
+  const pendingEmittedValuesRef = useRef<string[]>([]);
 
   useEffect(() => {
     onChangeRef.current = params.onChange;
@@ -757,6 +759,8 @@ function useMarkdownTiptapEditor(params: {
       attributes: {
         role: "textbox",
         "aria-multiline": "true",
+        ...(params.disabled ? { "aria-disabled": "true" } : {}),
+        ...(params.readOnly ? { "aria-readonly": "true" } : {}),
         ...(params.id !== undefined ? { id: params.id } : {}),
         ...(params.ariaLabel !== undefined
           ? { "aria-label": params.ariaLabel }
@@ -778,6 +782,8 @@ function useMarkdownTiptapEditor(params: {
         }
         hydratedValueRef.current = params.value;
         lastEmittedRef.current = params.value;
+        hydratedDocumentKeyRef.current = params.documentKey;
+        pendingEmittedValuesRef.current = [];
       } finally {
         isProgrammaticSyncRef.current = false;
       }
@@ -797,6 +803,7 @@ function useMarkdownTiptapEditor(params: {
       }
       lastEmittedRef.current = bounded;
       hydratedValueRef.current = bounded;
+      pendingEmittedValuesRef.current.push(bounded);
       onChangeRef.current(bounded);
     },
   });
@@ -809,17 +816,52 @@ function useMarkdownTiptapEditor(params: {
     if (editor.isEditable !== nextEditable) {
       editor.setEditable(nextEditable, false);
     }
+    if (params.disabled) {
+      editor.view.dom.setAttribute("aria-disabled", "true");
+    } else {
+      editor.view.dom.removeAttribute("aria-disabled");
+    }
+    if (params.readOnly) {
+      editor.view.dom.setAttribute("aria-readonly", "true");
+    } else {
+      editor.view.dom.removeAttribute("aria-readonly");
+    }
   }, [editor, params.disabled, params.readOnly]);
 
   useEffect(() => {
     if (
       editor === null ||
       editor.isDestroyed ||
-      params.effectiveMode !== "wysiwyg" ||
-      params.value === hydratedValueRef.current
+      params.effectiveMode !== "wysiwyg"
     ) {
       return;
     }
+    const documentChanged =
+      params.documentKey !== hydratedDocumentKeyRef.current;
+    if (documentChanged) {
+      hydratedDocumentKeyRef.current = params.documentKey;
+      pendingEmittedValuesRef.current = [];
+      if (params.value !== hydratedValueRef.current) {
+        syncEditorMarkdownContent(editor, params.value, {
+          isProgrammaticSyncRef,
+          hydratedValueRef,
+          lastEmittedRef,
+        });
+      }
+      return;
+    }
+    if (params.value === hydratedValueRef.current) {
+      pendingEmittedValuesRef.current = [];
+      return;
+    }
+    const echoIndex = pendingEmittedValuesRef.current.indexOf(params.value);
+    if (echoIndex !== -1) {
+      pendingEmittedValuesRef.current = pendingEmittedValuesRef.current.slice(
+        echoIndex + 1,
+      );
+      return;
+    }
+    pendingEmittedValuesRef.current = [];
     syncEditorMarkdownContent(editor, params.value, {
       isProgrammaticSyncRef,
       hydratedValueRef,
@@ -840,6 +882,7 @@ function useMarkdownTiptapEditor(params: {
   const recordRawValue = useCallback((next: string) => {
     lastEmittedRef.current = next;
     hydratedValueRef.current = next;
+    pendingEmittedValuesRef.current = [];
   }, []);
 
   const syncIntoWysiwyg = useCallback(
@@ -847,6 +890,7 @@ function useMarkdownTiptapEditor(params: {
       if (editor === null || editor.isDestroyed) {
         return;
       }
+      pendingEmittedValuesRef.current = [];
       syncEditorMarkdownContent(editor, markdown, {
         isProgrammaticSyncRef,
         hydratedValueRef,
