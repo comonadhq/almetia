@@ -8,6 +8,7 @@ import {
   type SpaceDb,
   withSpaceTransaction,
 } from "@almetia/db";
+import { logWarn } from "@almetia/logger";
 import {
   type DocumentMedia,
   DocumentMediaSchema,
@@ -530,22 +531,36 @@ function toDocumentMedia(
 
 async function retirePendingMediaRow(
   spaceDb: SpaceDb,
-  spaceId: string,
+  principal: Pick<SpacePrincipal, "spaceId" | "userId">,
   mediaId: string,
   reason: "upload_sign_failed" | "rejected" | "expired_pending",
   nowDate: Date,
-): Promise<void> {
-  await spaceDb.client`
-    update public.document_media
+): Promise<boolean> {
+  const clearUploadWindow = reason === "upload_sign_failed";
+  const retired = await spaceDb.client<{ readonly id: string }[]>`
+    update public.document_media m
        set deleted_at = ${nowDate.toISOString()}::timestamptz,
            expires_at = null,
+           upload_url_expires_at = case
+             when ${clearUploadWindow}::boolean then null
+             else m.upload_url_expires_at
+           end,
            pending_document_id = null,
            pending_snapshot_id = null,
            retirement_reason = ${reason}
-     where space_id = ${spaceId}::uuid
-       and id = ${mediaId}::uuid
-       and deleted_at is null
+     where m.space_id = ${principal.spaceId}::uuid
+       and m.id = ${mediaId}::uuid
+       and m.status = 'pending'
+       and m.deleted_at is null
+       and exists (
+         select 1
+         from public.spaces s
+         where s.id = m.space_id
+           and s.owner_id = ${principal.userId}::uuid
+       )
+    returning m.id
   `;
+  return retired.length > 0;
 }
 
 async function enqueueSpaceDeletedOrphan(
@@ -556,16 +571,29 @@ async function enqueueSpaceDeletedOrphan(
   storageKey: string,
   nowDate: Date,
 ): Promise<void> {
+  const recheckAfter = new Date(
+    nowDate.getTime() + FALLBACK_SIGNED_UPLOAD_URL_TTL_MS,
+  );
   await spaceDb.client`
     select private.enqueue_media_purge(
       ${spaceId}::uuid,
       ${mediaId}::uuid,
       ${storageKey},
       'space_deleted_during_finalize',
-      ${nowDate.toISOString()}::timestamptz
+      ${nowDate.toISOString()}::timestamptz,
+      ${recheckAfter.toISOString()}::timestamptz
     )
   `;
-  await deleteStorageObject(config, storageKey).catch(() => undefined);
+  const deleteOutcome = await deleteStorageObject(config, storageKey);
+  if (!deleteOutcome.ok) {
+    logWarn("media.orphan_immediate_delete_failed", {
+      spaceId,
+      mediaId,
+      storageKey,
+      status: deleteOutcome.status,
+      error: deleteOutcome.message,
+    });
+  }
 }
 
 async function checkDocumentTargetAndCap(
@@ -708,7 +736,7 @@ export async function reserveMediaUpload(
   if (!signed.ok) {
     await retirePendingMediaRow(
       spaceDb,
-      principal.spaceId,
+      principal,
       mediaId,
       "upload_sign_failed",
       nowDate,
@@ -918,7 +946,7 @@ export async function finalizeMediaUpload(
   if (row.expiresAt !== null && row.expiresAt.getTime() <= nowDate.getTime()) {
     await retirePendingMediaRow(
       spaceDb,
-      principal.spaceId,
+      principal,
       row.id,
       "expired_pending",
       nowDate,
@@ -971,7 +999,7 @@ export async function finalizeMediaUpload(
       case "too_large":
         await retirePendingMediaRow(
           spaceDb,
-          principal.spaceId,
+          principal,
           row.id,
           "rejected",
           nowDate,
@@ -988,7 +1016,7 @@ export async function finalizeMediaUpload(
   if (!inspection.ok) {
     await retirePendingMediaRow(
       spaceDb,
-      principal.spaceId,
+      principal,
       row.id,
       "rejected",
       nowDate,
@@ -1000,7 +1028,7 @@ export async function finalizeMediaUpload(
   if (inspection.mimeType !== declaredMime) {
     await retirePendingMediaRow(
       spaceDb,
-      principal.spaceId,
+      principal,
       row.id,
       "rejected",
       nowDate,
@@ -1020,7 +1048,7 @@ export async function finalizeMediaUpload(
   ) {
     await retirePendingMediaRow(
       spaceDb,
-      principal.spaceId,
+      principal,
       row.id,
       "rejected",
       nowDate,
@@ -1337,7 +1365,7 @@ export async function finalizeMediaUpload(
     case "expired":
       await retirePendingMediaRow(
         spaceDb,
-        principal.spaceId,
+        principal,
         row.id,
         "expired_pending",
         nowDate,
@@ -1354,7 +1382,7 @@ export async function finalizeMediaUpload(
     case "target_unavailable":
       await retirePendingMediaRow(
         spaceDb,
-        principal.spaceId,
+        principal,
         row.id,
         "rejected",
         nowDate,
@@ -1363,7 +1391,7 @@ export async function finalizeMediaUpload(
     case "cap_exceeded":
       await retirePendingMediaRow(
         spaceDb,
-        principal.spaceId,
+        principal,
         row.id,
         "rejected",
         nowDate,

@@ -1,6 +1,62 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import type { SpacePrincipal } from "../auth/jwks";
+import { finalizeMediaUpload, reserveMediaUpload } from "./media";
+
+function u32BE(n: number): number[] {
+  return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+}
+
+function ascii(text: string): number[] {
+  return Array.from(text, (ch) => ch.charCodeAt(0));
+}
+
+function makeValidPng(width: number, height: number, tag: number): Uint8Array {
+  const ihdr = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
+  const idat = [0x78, 0x9c, 0x63, tag & 0xff, 0x00, 0x00, 0x02, 0x00, 0x01];
+  return new Uint8Array([
+    0x89,
+    0x50,
+    0x4e,
+    0x47,
+    0x0d,
+    0x0a,
+    0x1a,
+    0x0a,
+    ...u32BE(13),
+    ...ascii("IHDR"),
+    ...ihdr,
+    0,
+    0,
+    0,
+    0,
+    ...u32BE(idat.length),
+    ...ascii("IDAT"),
+    ...idat,
+    0,
+    0,
+    0,
+    0,
+    ...u32BE(0),
+    ...ascii("IEND"),
+    0,
+    0,
+    0,
+    0,
+  ]);
+}
+
+function makeOwnerPrincipal(userId: string, spaceId: string): SpacePrincipal {
+  return {
+    kind: "jwt",
+    userId,
+    spaceId,
+    scopes: [],
+    plan: "trial",
+    trialEndsAt: new Date(Date.now() + 7 * 86_400_000),
+  };
+}
 
 const DATABASE_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -147,5 +203,100 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
         and id = ${mediaId}::uuid
     `;
     expect(mediaRow[0]?.deleted_at).not.toBeNull();
+  });
+
+  test("concurrent rejected finalize cannot retire or purge a media row already published as ready", async () => {
+    const { userId, spaceId, documentId, snapshotId } =
+      await seedSpaceDocSnapshot();
+    const principal = makeOwnerPrincipal(userId, spaceId);
+    const pngBytes = makeValidPng(120, 80, 7);
+    const actualSha = createHash("sha256").update(pngBytes).digest("hex");
+
+    const reserveRes = await reserveMediaUpload(
+      spaceDb,
+      principal,
+      {
+        mimeType: "image/png",
+        byteSize: pngBytes.byteLength,
+        origin: "upload",
+        documentId,
+        snapshotId,
+      },
+      {
+        supabaseUrl: "http://storage.local",
+        supabaseServiceRoleKey: "service-key",
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              url: "/object/upload/sign/document-media/key?token=tok1",
+              token: "tok1",
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    expect(reserveRes.kind).toBe("ok");
+    if (reserveRes.kind !== "ok") return;
+    const { mediaId, storageKey } = reserveRes.value;
+    createdStorageKeys.push(storageKey);
+
+    let markBadDownloadStarted: (() => void) | null = null;
+    const badDownloadStarted = new Promise<void>((resolve) => {
+      markBadDownloadStarted = resolve;
+    });
+    let releaseBadDownload: (() => void) | null = null;
+    const allowBadDownloadFinish = new Promise<void>((resolve) => {
+      releaseBadDownload = resolve;
+    });
+
+    const badFinalizePromise = finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId, expectedSha256: "f".repeat(64) },
+      {
+        supabaseUrl: "http://storage.local",
+        supabaseServiceRoleKey: "service-key",
+        fetchFn: async () => {
+          if (markBadDownloadStarted !== null) markBadDownloadStarted();
+          await allowBadDownloadFinish;
+          return new Response(new Uint8Array(pngBytes), { status: 200 });
+        },
+      },
+    );
+
+    await badDownloadStarted;
+
+    const goodFinalize = await finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId, expectedSha256: actualSha },
+      {
+        supabaseUrl: "http://storage.local",
+        supabaseServiceRoleKey: "service-key",
+        fetchFn: async () =>
+          new Response(new Uint8Array(pngBytes), { status: 200 }),
+      },
+    );
+    expect(goodFinalize.kind).toBe("ok");
+
+    if (releaseBadDownload !== null) releaseBadDownload();
+    const badFinalize = await badFinalizePromise;
+    expect(badFinalize.kind).toBe("bad_request");
+
+    const rowAfter = await spaceDb.client<
+      { readonly status: string; readonly deleted_at: Date | null }[]
+    >`
+      select status, deleted_at
+      from public.document_media
+      where space_id = ${spaceId}::uuid and id = ${mediaId}::uuid
+    `;
+    expect(rowAfter[0]).toEqual({ status: "ready", deleted_at: null });
+
+    const purgeRows = await spaceDb.client<{ readonly count: number }[]>`
+      select count(*)::int as count
+      from private.document_media_purge_queue
+      where storage_key = ${storageKey}
+    `;
+    expect(purgeRows[0]?.count).toBe(0);
   });
 });
