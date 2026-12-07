@@ -777,6 +777,8 @@ function useMarkdownTiptapEditor(params: {
   );
   const hydratedDocumentKeyRef = useRef(params.documentKey);
   const historyNeedsResetRef = useRef(false);
+  const lastPropValueRef = useRef(params.value);
+  const emissionSeqRef = useRef(0);
   const pendingEmittedValuesRef = useRef<string[]>([]);
 
   useEffect(() => {
@@ -784,6 +786,10 @@ function useMarkdownTiptapEditor(params: {
     onSubmitRef.current = params.onSubmitShortcut;
     maxLengthRef.current = params.maxLength;
   }, [params.maxLength, params.onChange, params.onSubmitShortcut]);
+
+  useEffect(() => {
+    lastPropValueRef.current = params.value;
+  }, [params.value]);
 
   const isProgrammaticSync = useCallback(
     () => isProgrammaticSyncRef.current,
@@ -855,7 +861,19 @@ function useMarkdownTiptapEditor(params: {
       }
       lastEmittedRef.current = bounded;
       prosemirrorValueRef.current = bounded;
+      emissionSeqRef.current += 1;
+      const capturedSeq = emissionSeqRef.current;
       pendingEmittedValuesRef.current.push(bounded);
+      if (bounded === lastPropValueRef.current) {
+        queueMicrotask(() => {
+          if (
+            emissionSeqRef.current === capturedSeq &&
+            prosemirrorValueRef.current === lastPropValueRef.current
+          ) {
+            pendingEmittedValuesRef.current = [];
+          }
+        });
+      }
       onChangeRef.current(bounded);
     },
   });

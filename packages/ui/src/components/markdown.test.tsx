@@ -754,4 +754,61 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(container.querySelector(".ProseMirror")?.textContent).toBe("Beta");
     expect(docBChanges).toEqual([]);
   });
+
+  test("applies an external reset to a previously emitted value after a batched a -> ab -> a round-trip", async () => {
+    const user = userEvent.setup();
+    const emitted: string[] = [];
+    function ResetHarness() {
+      const [val, setVal] = useState("a");
+      return (
+        <div>
+          <MarkdownEditor
+            aria-label="Resettable note"
+            documentKey="reset-doc"
+            value={val}
+            onChange={(next) => {
+              emitted.push(next);
+              if (next === "a") {
+                setVal(next);
+              }
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              setVal("ab");
+            }}
+          >
+            Reset to ab
+          </button>
+        </div>
+      );
+    }
+
+    const { container } = render(<ResetHarness />);
+    const box = await screen.findByRole("textbox", { name: "Resettable note" });
+    await user.click(box);
+
+    const textNode = box.querySelector("p")?.firstChild;
+    const sel = window.getSelection();
+    if (sel !== null && textNode !== null && textNode !== undefined) {
+      const range = document.createRange();
+      range.setStart(textNode, textNode.textContent?.length ?? 0);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    await user.type(box, "b", { skipClick: true });
+    fireEvent.keyDown(box, { key: "z", code: "KeyZ", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(emitted).toEqual(["ab", "a"]);
+      expect(container.querySelector(".ProseMirror")?.textContent).toBe("a");
+    });
+
+    await user.click(screen.getByRole("button", { name: "Reset to ab" }));
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")?.textContent).toBe("ab");
+    });
+  });
 });
