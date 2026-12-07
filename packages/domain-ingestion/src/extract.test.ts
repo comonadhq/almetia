@@ -1751,4 +1751,63 @@ describe("@almetia/domain-ingestion", () => {
     expect(stripped).not.toContain("almetia-epub-asset:");
     expect(stripped).not.toContain("almetia-cid:");
   });
+
+  test("createGuardedRenderedFallback enforces one shared deadline across target DNS, HTTP stream, and finalUrl DNS", async () => {
+    const slowTargetFallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.internal.example/render",
+      timeoutMs: 25,
+      lookup: () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () => resolve([{ address: "93.184.216.34", family: 4 }]),
+            250,
+          ),
+        ),
+      fetchFn: async () => new Response("<html></html>"),
+    });
+    const t0 = Date.now();
+    let targetErr: unknown;
+    try {
+      await slowTargetFallback("https://slow-target.example/page");
+    } catch (err) {
+      targetErr = err;
+    }
+    expect(Date.now() - t0).toBeLessThan(150);
+    expect(targetErr).toBeInstanceOf(FetchFailed);
+
+    let lookupCount = 0;
+    const slowFinalFallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.internal.example/render",
+      timeoutMs: 25,
+      lookup: () => {
+        lookupCount += 1;
+        if (lookupCount === 1) {
+          return Promise.resolve([{ address: "93.184.216.34", family: 4 }]);
+        }
+        return new Promise((resolve) =>
+          setTimeout(
+            () => resolve([{ address: "93.184.216.34", family: 4 }]),
+            250,
+          ),
+        );
+      },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            html: "<p>ok</p>",
+            finalUrl: "https://slow-final.example/article",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const t1 = Date.now();
+    let finalErr: unknown;
+    try {
+      await slowFinalFallback("https://fast-target.example/page");
+    } catch (err) {
+      finalErr = err;
+    }
+    expect(Date.now() - t1).toBeLessThan(150);
+    expect(finalErr).toBeInstanceOf(FetchFailed);
+  });
 });

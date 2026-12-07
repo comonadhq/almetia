@@ -1416,6 +1416,57 @@ export type GuardedResourceResult =
       readonly body: string;
     };
 
+async function raceWithDeadline<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+  url: string,
+  timeoutMessage: string,
+): Promise<T> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new FetchFailed({
+      url,
+      code: "network_error",
+      reason: timeoutMessage,
+      retryable: true,
+    });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new FetchFailed({
+            url,
+            code: "network_error",
+            reason: timeoutMessage,
+            retryable: true,
+          }),
+        );
+      }, remainingMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
+}
+
+async function resolveAndValidateTargetWithDeadline(
+  rawUrl: string,
+  lookup: DnsLookupFn,
+  deadlineMs: number,
+  totalTimeoutMs: number,
+): Promise<TargetValidationResult> {
+  return raceWithDeadline(
+    resolveAndValidateTarget(rawUrl, lookup),
+    deadlineMs,
+    rawUrl,
+    `DNS lookup timed out after ${String(totalTimeoutMs)}ms`,
+  );
+}
+
 async function fetchGuardedResourceInternal(
   initialUrl: string,
   options: GuardedResourceRequestOptions = {},
@@ -1456,35 +1507,12 @@ async function fetchGuardedResourceInternal(
 
   let currentUrl = initialUrl;
   for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
-    const dnsRemainingMs = deadlineMs - Date.now();
-    if (dnsRemainingMs <= 0) {
-      throw new FetchFailed({
-        url: currentUrl,
-        code: "network_error",
-        reason: `DNS lookup timed out after ${String(timeoutMs)}ms`,
-        retryable: true,
-      });
-    }
-    let dnsTimer: ReturnType<typeof setTimeout> | undefined;
-    const validated = await Promise.race([
-      resolveAndValidateTarget(currentUrl, lookup),
-      new Promise<never>((_resolve, reject) => {
-        dnsTimer = setTimeout(() => {
-          reject(
-            new FetchFailed({
-              url: currentUrl,
-              code: "network_error",
-              reason: `DNS lookup timed out after ${String(timeoutMs)}ms`,
-              retryable: true,
-            }),
-          );
-        }, dnsRemainingMs);
-      }),
-    ]).finally(() => {
-      if (dnsTimer !== undefined) {
-        clearTimeout(dnsTimer);
-      }
-    });
+    const validated = await resolveAndValidateTargetWithDeadline(
+      currentUrl,
+      lookup,
+      deadlineMs,
+      timeoutMs,
+    );
     if (!validated.ok) {
       switch (validated.kind) {
         case "blocked_target":
@@ -1760,7 +1788,13 @@ export function createGuardedRenderedFallback(options: {
   const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
 
   return async (targetUrl: string): Promise<WebFetchHtmlResult> => {
-    const validatedTarget = await resolveAndValidateTarget(targetUrl, lookup);
+    const deadlineMs = Date.now() + timeoutMs;
+    const validatedTarget = await resolveAndValidateTargetWithDeadline(
+      targetUrl,
+      lookup,
+      deadlineMs,
+      timeoutMs,
+    );
     if (!validatedTarget.ok) {
       throw new BlockedTarget({
         url: targetUrl,
@@ -1777,16 +1811,31 @@ export function createGuardedRenderedFallback(options: {
       headers.Authorization = `Bearer ${token}`;
     }
 
-    const response = await fetchFn(parsedEndpoint.toString(), {
-      method: "POST",
-      headers,
-      redirect: "error",
-      body: JSON.stringify({
-        url: validatedTarget.target.url.toString(),
-        blockPrivateNetwork: true,
+    const fetchRemainingMs = deadlineMs - Date.now();
+    if (fetchRemainingMs <= 0) {
+      throw new FetchFailed({
+        url: targetUrl,
+        code: "network_error",
+        reason: `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+        retryable: true,
+      });
+    }
+
+    const response = await raceWithDeadline(
+      fetchFn(parsedEndpoint.toString(), {
+        method: "POST",
+        headers,
+        redirect: "error",
+        body: JSON.stringify({
+          url: validatedTarget.target.url.toString(),
+          blockPrivateNetwork: true,
+        }),
+        signal: AbortSignal.timeout(fetchRemainingMs),
       }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+      deadlineMs,
+      targetUrl,
+      `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+    );
     if (!response.ok) {
       throw new FetchFailed({
         url: targetUrl,
@@ -1811,7 +1860,14 @@ export function createGuardedRenderedFallback(options: {
 
     const readBoundedResponseBytes = async (): Promise<Uint8Array> => {
       if (response.body === null) {
-        const buf = new Uint8Array(await response.arrayBuffer());
+        const buf = new Uint8Array(
+          await raceWithDeadline(
+            response.arrayBuffer(),
+            deadlineMs,
+            targetUrl,
+            `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+          ),
+        );
         if (buf.byteLength > maxBytes) {
           throw new FetchFailed({
             url: targetUrl,
@@ -1827,7 +1883,12 @@ export function createGuardedRenderedFallback(options: {
       let total = 0;
       try {
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await raceWithDeadline(
+            reader.read(),
+            deadlineMs,
+            targetUrl,
+            `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+          );
           if (done) break;
           if (value === undefined || value.byteLength === 0) continue;
           total += value.byteLength;
@@ -1842,6 +1903,9 @@ export function createGuardedRenderedFallback(options: {
           }
           chunks.push(value);
         }
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
       } finally {
         reader.releaseLock();
       }
@@ -1870,9 +1934,11 @@ export function createGuardedRenderedFallback(options: {
         });
       }
       if (parsed.data.finalUrl !== undefined) {
-        const validatedFinal = await resolveAndValidateTarget(
+        const validatedFinal = await resolveAndValidateTargetWithDeadline(
           parsed.data.finalUrl,
           lookup,
+          deadlineMs,
+          timeoutMs,
         );
         if (!validatedFinal.ok) {
           throw new BlockedTarget({
