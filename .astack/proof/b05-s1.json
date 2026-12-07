@@ -223,10 +223,10 @@
         }
       },
       {
-        "name": "HighlightFilter",
+        "name": "ListHighlightsInput",
         "link": {
-          "path": "apps/app/src/lib/api.ts",
-          "symbol": "HighlightFilter"
+          "path": "packages/schemas/src/highlights.ts",
+          "symbol": "ListHighlightsInput"
         }
       }
     ],
@@ -248,16 +248,6 @@
         "link": {
           "path": "packages/schemas/src/highlights.ts",
           "symbol": "decodeHighlightListCursor"
-        },
-        "effects": []
-      },
-      {
-        "name": "formatSourceLabel",
-        "from": "HighlightFilter",
-        "to": "HighlightFilter",
-        "link": {
-          "path": "apps/app/src/lib/portal-m2.ts",
-          "symbol": "formatSourceLabel"
         },
         "effects": []
       }

@@ -314,7 +314,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await applyTheme(page, "light");
         const modKey = await resolveModKey(page);
 
-        // Stage 1: Sidebar Mod+B collapse persists via cookie across full reload
         const collapseBtn = page.getByRole("button", {
           name: "Collapse sidebar",
         });
@@ -337,7 +336,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           page.getByRole("button", { name: "Collapse sidebar" }),
         ).toHaveAttribute("aria-expanded", "true");
 
-        // Stage 2: Today real Review counts match /review
         await expect(
           page.getByRole("heading", { level: 1, name: "Today" }),
         ).toBeVisible();
@@ -363,7 +361,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         expect(todayRecallCount).toBeGreaterThanOrEqual(1);
         await assertValidHeadingOrder(page, "/");
 
-        // Stage 3: /review parity + hotkeys (Shift+?, Space, 3, s, Reflect WYSIWYG + Mod-Enter)
         await page.getByRole("link", { name: "Open Review" }).click();
         await page.waitForURL("**/review", { timeout: 15_000 });
         await expect(page).toHaveTitle("Review · Almetia");
@@ -444,7 +441,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           }),
         ).toBeVisible();
 
-        // Stage 4: /highlights Dialog capture, hydrated Document titles, paging, Project/search filter, off-page ?edit=
         await page.goto("/highlights", { waitUntil: "networkidle" });
         await expect(page).toHaveTitle("Highlights · Almetia");
         await expect(
@@ -526,7 +522,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await page.keyboard.press("Escape");
         await expect(offPageDialog).toBeHidden();
 
-        // Stage 5: /notes WYSIWYG default save, @ citation + 1-step undo, zero raw slugs
         await page.goto("/notes", { waitUntil: "networkidle" });
         await expect(page).toHaveTitle("Notes · Almetia");
         await expect(
@@ -575,7 +570,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         );
         await assertValidHeadingOrder(page, "/notes/[id]");
 
-        // Stage 6: /projects/[id] linked Evergreen Notes + zero raw none pills
         await page.goto(`/projects/${savedProject.project.id}`, {
           waitUntil: "networkidle",
         });
@@ -600,7 +594,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           timeout: 15_000,
         });
 
-        // Stage 7: /import, /settings, /search, /documents/[id] Reader AI, /inbox, /library, /feeds + axe
         await page.goto("/import", { waitUntil: "networkidle" });
         await expect(page).toHaveTitle("Import · Almetia");
         const importTabList = page.getByRole("tablist", {
@@ -675,7 +668,6 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           await assertValidHeadingOrder(page, route);
         }
 
-        // Axe accessibility check in light & dark themes on polished routes
         for (const route of [
           "/highlights",
           "/notes",
