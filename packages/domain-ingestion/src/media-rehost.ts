@@ -1143,8 +1143,7 @@ export async function rehostSnapshotMedia(
   );
   const effectiveCap = Math.min(maxCandidates, remainingLinkBudget);
   const candidatesToProcess = rawCandidates.slice(0, effectiveCap);
-  const hadDeferredCandidates =
-    rawCandidates.length > candidatesToProcess.length;
+  const unprocessedCandidates = rawCandidates.slice(candidatesToProcess.length);
 
   let remainingBytes = maxTotalBytes;
   const terminalFailed = new Set<string>(loaded.priorFailedSet);
@@ -1642,15 +1641,36 @@ export async function rehostSnapshotMedia(
       );
       const nextMarkdown = finalRewriteResult.markdown;
       const nextContentHash = sha256HexText(nextMarkdown);
-      const hasMoreWork = transientFailed.size > 0 || hadDeferredCandidates;
+      const linkCountRows = await tx.execute<{ readonly cnt: number }>(sql`
+        select count(*)::int as cnt
+        from public.document_media_links
+        where space_id = ${input.spaceId}::uuid
+          and document_id = ${input.documentId}::uuid
+      `);
+      const postCommitLinkCount = linkCountRows[0]?.cnt ?? 0;
+      const docMediaCapExhausted =
+        postCommitLinkCount >= MAX_MEDIA_PER_DOCUMENT;
+      const effectiveTerminalFailed = new Set<string>(terminalFailed);
+      const effectiveTransientFailed = new Set<string>(transientFailed);
+      if (docMediaCapExhausted) {
+        for (const overflow of unprocessedCandidates) {
+          effectiveTerminalFailed.add(overflow.url);
+        }
+        for (const blockedRetry of effectiveTransientFailed) {
+          effectiveTerminalFailed.add(blockedRetry);
+        }
+        effectiveTransientFailed.clear();
+      }
+      const hadDeferredCandidates =
+        !docMediaCapExhausted && unprocessedCandidates.length > 0;
+      const hasMoreWork =
+        effectiveTransientFailed.size > 0 || hadDeferredCandidates;
       const preserveRemoteHtmlUrls = new Set<string>();
       if (hasMoreWork) {
-        for (const retryUrl of transientFailed) {
+        for (const retryUrl of effectiveTransientFailed) {
           preserveRemoteHtmlUrls.add(retryUrl);
         }
-        for (const deferred of rawCandidates.slice(
-          candidatesToProcess.length,
-        )) {
+        for (const deferred of unprocessedCandidates) {
           preserveRemoteHtmlUrls.add(deferred.url);
         }
       }
@@ -1702,11 +1722,11 @@ export async function rehostSnapshotMedia(
       const nowIso = new Date(nowMs()).toISOString();
 
       const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
-      for (const failedUrl of terminalFailed) {
+      for (const failedUrl of effectiveTerminalFailed) {
         allTerminalHashes.add(hashFailedUrl(failedUrl));
       }
       const nextRetryCount =
-        transientFailed.size > 0
+        effectiveTransientFailed.size > 0
           ? loaded.priorRetryCount + 1
           : loaded.priorRetryCount;
 
@@ -1724,7 +1744,7 @@ export async function rehostSnapshotMedia(
             ? currentState.rehostedCount
             : 0) + rehostedCount,
         skippedCount: allTerminalHashes.size,
-        failedUrls: Array.from(terminalFailed).slice(
+        failedUrls: Array.from(effectiveTerminalFailed).slice(
           0,
           MAX_REHOST_FAILED_URLS_STORED,
         ),
@@ -1759,9 +1779,9 @@ export async function rehostSnapshotMedia(
         snapshotId: input.snapshotId,
         rehostedCount,
         deduplicatedCount,
-        skippedCount: terminalFailed.size,
+        skippedCount: effectiveTerminalFailed.size,
         paritySkippedCount: parityCheck.paritySkipped.length,
-        transientFailureCount: transientFailed.size,
+        transientFailureCount: effectiveTransientFailed.size,
         contentHash: nextContentHash,
       };
     });

@@ -1305,4 +1305,67 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documentMediaLinks.snapshotId, doc.snapshotId));
     expect(links).toHaveLength(1);
   });
+
+  test("terminates rehosting as done when Document reaches MAX_MEDIA_PER_DOCUMENT so backfill does not loop", async () => {
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![Over 1](https://cdn.example/over-cap-1.png)\n\n![Over 2](https://cdn.example/over-cap-2.png)",
+      sanitizedHtml: null,
+    });
+
+    const mediaValues = Array.from({ length: 200 }, (_, i) => {
+      const id = randomUUID();
+      return {
+        id,
+        spaceId: doc.spaceId,
+        storageKey: `${doc.spaceId}/${id}`,
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 16,
+        height: 16,
+        contentHash: `${String(i + 1).padStart(64, "0")}`,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(mediaValues);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      mediaValues.map((m) => ({
+        spaceId: doc.spaceId,
+        mediaId: m.id,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      })),
+    );
+
+    let fetchCalls = 0;
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async () => {
+          fetchCalls += 1;
+          throw new Error("should not fetch when Document cap is reached");
+        },
+      },
+    );
+    expect(fetchCalls).toBe(0);
+    expect(out.status).toBe("done");
+    if (out.status === "done") {
+      expect(out.skippedCount).toBe(2);
+    }
+
+    const nextClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(nextClaim).toEqual({ claimed: false, reason: "already_done" });
+  });
 });
