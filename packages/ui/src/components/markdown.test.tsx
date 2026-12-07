@@ -656,4 +656,55 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     });
     expect(asyncChanges).toEqual([]);
   });
+
+  test("requires explicit confirmation naming the loss before switching a lossy document to rich mode", async () => {
+    const user = userEvent.setup();
+    const changes: string[] = [];
+    const { container } = render(
+      <MarkdownEditor
+        aria-label="Image note"
+        documentKey="lossy-confirm-doc"
+        value="Hello ![diagram](https://example.com/a.png)"
+        onChange={(next) => changes.push(next)}
+      />,
+    );
+
+    expect(
+      container
+        .querySelector('[data-slot="markdown-editor"]')
+        ?.getAttribute("data-mode"),
+    ).toBe("raw");
+
+    await user.click(screen.getByRole("button", { name: "Rich editor" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("image syntax");
+    expect(
+      container
+        .querySelector('[data-slot="markdown-editor"]')
+        ?.getAttribute("data-mode"),
+    ).toBe("raw");
+
+    await user.click(
+      screen.getByRole("button", { name: "Stay in raw Markdown" }),
+    );
+    expect(
+      container
+        .querySelector('[data-slot="markdown-editor"]')
+        ?.getAttribute("data-mode"),
+    ).toBe("raw");
+
+    await user.click(screen.getByRole("button", { name: "Rich editor" }));
+    await screen.findByRole("alertdialog");
+    await user.click(
+      screen.getByRole("button", { name: "Switch to rich editor" }),
+    );
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-slot="markdown-editor"]')
+          ?.getAttribute("data-mode"),
+      ).toBe("wysiwyg");
+    });
+    expect(changes).toEqual([]);
+  });
 });

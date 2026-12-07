@@ -43,6 +43,7 @@ import {
   createTiptapTriggerAdapter,
   detectLossyMarkdown,
   formatLossyMarkdownNotice,
+  formatLossySwitchWarning,
   isEditorSelectionInCodeOrLink,
   isRawCursorInCode,
   type LossyMarkdownReason,
@@ -50,6 +51,14 @@ import {
   serializeMarkdownLink,
 } from "../lib/markdown-editor-helpers";
 import { cn } from "../lib/utils";
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "./alert-dialog";
 import { Button } from "./button";
 import { Field, FieldError, FieldLabel } from "./field";
 import { Input, Textarea } from "./input";
@@ -1049,6 +1058,7 @@ export function MarkdownEditor({
     readonly key: string;
     readonly mode: MarkdownEditorMode;
   } | null>(null);
+  const [lossyConfirmOpen, setLossyConfirmOpen] = useState(false);
   const [mentionController] = useState(createTriggerMenuController);
   const [rawAdapter, setRawAdapter] = useState<TextEditorAdapter | undefined>(
     undefined,
@@ -1107,10 +1117,20 @@ export function MarkdownEditor({
     });
   }, []);
 
+  const confirmSwitchToWysiwyg = () => {
+    setLossyConfirmOpen(false);
+    syncIntoWysiwyg(value);
+    latchMode("wysiwyg");
+  };
+
   const handleModeToggle = () => {
     const nextMode: MarkdownEditorMode =
       effectiveMode === "raw" ? "wysiwyg" : "raw";
     if (nextMode === "wysiwyg") {
+      if (lossyReason !== null) {
+        setLossyConfirmOpen(true);
+        return;
+      }
       syncIntoWysiwyg(value);
     }
     latchMode(nextMode);
@@ -1218,6 +1238,29 @@ export function MarkdownEditor({
       ) : (
         editorBody
       )}
+
+      {lossyReason !== null ? (
+        <AlertDialog
+          open={lossyConfirmOpen && effectiveMode === "raw" && !disabled}
+          onOpenChange={setLossyConfirmOpen}
+        >
+          <AlertDialogBackdrop />
+          <AlertDialogContent>
+            <AlertDialogTitle>Switch to rich editor?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {formatLossySwitchWarning(lossyReason)}
+            </AlertDialogDescription>
+            <div className="flex items-center justify-end gap-2">
+              <AlertDialogClose variant="outline">
+                Stay in raw Markdown
+              </AlertDialogClose>
+              <Button type="button" onClick={confirmSwitchToWysiwyg}>
+                Switch to rich editor
+              </Button>
+            </div>
+          </AlertDialogContent>
+        </AlertDialog>
+      ) : null}
     </div>
   );
 }

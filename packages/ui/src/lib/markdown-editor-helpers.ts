@@ -202,19 +202,42 @@ export function detectLossyMarkdown(
 export function formatLossyMarkdownNotice(reason: LossyMarkdownReason): string {
   switch (reason) {
     case "crlf":
-      return "Opened in raw Markdown to keep CRLF line endings intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep CRLF line endings intact. Switching to rich mode normalizes CRLF to LF on edit.";
     case "tilde_fence":
-      return "Opened in raw Markdown to keep tilde code fences intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep tilde code fences intact. Switching to rich mode converts tilde fences on edit.";
     case "image":
-      return "Opened in raw Markdown to keep image syntax intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep image syntax intact. Switching to rich mode flattens image syntax on edit.";
     case "html":
-      return "Opened in raw Markdown to keep raw HTML intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep raw HTML intact. Switching to rich mode drops or converts raw HTML on edit.";
     case "footnote":
-      return "Opened in raw Markdown to keep footnotes intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep footnotes intact. Switching to rich mode removes footnote syntax on edit.";
     case "reference_link":
-      return "Opened in raw Markdown to keep reference links intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep reference links intact. Switching to rich mode flattens reference definitions on edit.";
     case "task_list":
-      return "Opened in raw Markdown to keep task list checkboxes intact. Switch to rich mode to format.";
+      return "Opened in raw Markdown to keep task list checkboxes intact. Switching to rich mode drops task checkboxes on edit.";
+    default: {
+      const unhandled: never = reason;
+      return unhandled;
+    }
+  }
+}
+
+export function formatLossySwitchWarning(reason: LossyMarkdownReason): string {
+  switch (reason) {
+    case "crlf":
+      return "Rich mode normalizes CRLF line endings to LF when you edit. Stay in raw Markdown to keep CRLF line endings intact.";
+    case "tilde_fence":
+      return "Rich mode converts tilde code fences to backtick fences when you edit. Stay in raw Markdown to keep tilde fences intact.";
+    case "image":
+      return "Rich mode cannot preserve Markdown image syntax and will flatten images to alt text when you edit. Stay in raw Markdown to keep image syntax intact.";
+    case "html":
+      return "Rich mode strips or converts raw HTML tags when you edit. Stay in raw Markdown to keep raw HTML intact.";
+    case "footnote":
+      return "Rich mode removes footnote syntax when you edit. Stay in raw Markdown to keep footnotes intact.";
+    case "reference_link":
+      return "Rich mode flattens reference link definitions when you edit. Stay in raw Markdown to keep reference links intact.";
+    case "task_list":
+      return "Rich mode drops task list checkboxes when you edit. Stay in raw Markdown to keep task list checkboxes intact.";
     default: {
       const unhandled: never = reason;
       return unhandled;
