@@ -3,7 +3,7 @@ import { parseNoteReferences, type ReviewEventInput } from "@almetia/schemas";
 import {
   type ReflectDraftInput,
   type SavedReflectNote,
-  saveReflectNote,
+  submitReflectWithCitation,
 } from "@/components/review/reflect-card";
 import {
   applyQueuedEventsToPlan,
@@ -136,7 +136,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
   test("advanceReviewSession blocks rating unrevealed Recall cards and orders Rediscover -> Recall -> Reflect", () => {
     const reflectArrow: (
       input: ReflectDraftInput,
-    ) => Promise<SavedReflectNote> = saveReflectNote;
+    ) => Promise<SavedReflectNote> = submitReflectWithCitation;
     const flushArrow: (params: {
       readonly spaceId: string;
       readonly pushSyncOps: Parameters<
@@ -303,7 +303,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     const user = userEvent.setup();
 
     const firstRender = render(<DailyRecallPage />);
@@ -448,7 +448,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     await act(async () => {
       render(<DailyRecallPage />);
     });
@@ -514,7 +514,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     const firstRender = render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -614,7 +614,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -700,7 +700,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -833,7 +833,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -938,7 +938,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText(/Learning enrolment is paused/i);
@@ -1012,7 +1012,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1043,7 +1043,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
   });
 
   test("does not repopulate offline review cache or UI when sign-out clears storage while initial load is in flight", async () => {
-    let resolveDocuments: ((res: Response) => void) | null = null;
+    let resolveProjects: ((res: Response) => void) | null = null;
     let spaceMeResolved = false;
     let reviewDailyResolved = false;
 
@@ -1070,7 +1070,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         return trpcOk(makePlan());
       }
       if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
+        return new Promise<Response>((resolve) => {
+          resolveProjects = resolve;
+        });
       }
       if (url.includes("/trpc/highlights.list")) {
         return trpcOk({ highlights: [] });
@@ -1079,22 +1081,20 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         return trpcOk({ notes: [] });
       }
       if (url.includes("/trpc/documents.list")) {
-        return new Promise<Response>((resolve) => {
-          resolveDocuments = resolve;
-        });
+        return trpcOk({ documents: [] });
       }
       return trpcOk({});
     };
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await waitFor(() => {
       expect(spaceMeResolved).toBe(true);
       expect(reviewDailyResolved).toBe(true);
-      expect(resolveDocuments).not.toBeNull();
+      expect(resolveProjects).not.toBeNull();
     });
 
     await act(async () => {
@@ -1102,7 +1102,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     });
 
     await act(async () => {
-      resolveDocuments?.(trpcOk({ documents: [] }));
+      resolveProjects?.(trpcOk({ projects: [] }));
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
 
@@ -1194,7 +1194,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1279,7 +1279,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }
 
     await expect(
-      saveReflectNote({
+      submitReflectWithCitation({
         spaceId: SPACE_A,
         ownerId: OWNER_A,
         item: reflectItem,
@@ -1366,7 +1366,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1487,7 +1487,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1595,7 +1595,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");

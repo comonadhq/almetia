@@ -128,7 +128,7 @@ function DueReviewSection({
           </Badge>
         </div>
         <Link
-          href="/recall"
+          href="/review"
           className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
         >
           <span>Open Review</span>
@@ -176,7 +176,7 @@ function DueReviewSection({
                 </span>
               </CardTitle>
               <Link
-                href="/recall"
+                href="/review"
                 className={buttonVariants({ variant: "evergreen", size: "sm" })}
               >
                 Start Review

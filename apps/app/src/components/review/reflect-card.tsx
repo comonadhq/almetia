@@ -4,6 +4,7 @@ import {
   allocateAvailableNoteSlug,
   NOTE_BODY_MAX_LENGTH,
   NOTE_TITLE_MAX_LENGTH,
+  type NoteLinkInput,
   NoteSlugSchema,
   parseNoteReferences,
   type ReflectReviewEventInput,
@@ -13,6 +14,7 @@ import {
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
 import {
+  ariaKeyshortcuts,
   Badge,
   Button,
   Card,
@@ -22,6 +24,7 @@ import {
   Field,
   FieldControl,
   FieldLabel,
+  type HotkeyCatalog,
   Input,
   Select,
   SelectContent,
@@ -36,6 +39,8 @@ import {
   TriggerMenuItem,
   TriggerMenuList,
   TriggerMenuStatus,
+  useHotkeys,
+  useShortcutHint,
 } from "@almetia/ui";
 import { PenLine, Save, SkipForward } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
@@ -55,12 +60,23 @@ import {
   type BrowserSessionIdentity,
   enqueueOfflineReviewEvent,
   getOfflineStoreGeneration,
+  isMissingLinkTargetError,
   isOfflineOwnerAuthorized,
   type OfflineNoteDraft,
   OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
   saveOfflineNoteDraft,
+  stripNoteReferences,
 } from "@/lib/offline-store";
+
+const REFLECT_HOTKEYS = {
+  saveReflect: {
+    keys: "mod+enter",
+    description: "Save reflection Note",
+    group: "Review",
+    allowInInput: true,
+  },
+} as const satisfies HotkeyCatalog;
 
 const RELATION_OPTIONS: {
   value: UserKnowledgeRelation;
@@ -139,7 +155,151 @@ function buildDisambiguatedSlug(
   return parsed.success ? parsed.data : `reflection-${suffix}`;
 }
 
-export async function saveReflectNote(
+export function buildReflectSourceLink(
+  subject: DailyReviewReflectItem["subject"],
+): NoteLinkInput {
+  switch (subject.kind) {
+    case "highlight":
+      return {
+        toType: "highlight",
+        toId: subject.highlightId.toLowerCase(),
+        relation: "supports",
+      };
+    case "note":
+      return {
+        toType: "note",
+        toId: subject.noteId.toLowerCase(),
+        relation: "supports",
+      };
+    default: {
+      const unhandled: never = subject;
+      return unhandled;
+    }
+  }
+}
+
+export function ensureReflectSourceCitation(
+  bodyMarkdown: string,
+  subject: DailyReviewReflectItem["subject"],
+): {
+  readonly bodyMarkdown: string;
+  readonly sourceLink: NoteLinkInput;
+  readonly citationInserted: boolean;
+} {
+  const sourceLink = buildReflectSourceLink(subject);
+  const existingRefs = parseNoteReferences(bodyMarkdown);
+  const alreadyCited = existingRefs.some(
+    (ref) => ref.toType === sourceLink.toType && ref.toId === sourceLink.toId,
+  );
+  if (alreadyCited) {
+    return {
+      bodyMarkdown,
+      sourceLink,
+      citationInserted: false,
+    };
+  }
+  const citation = serializeNoteReference({
+    label: "Source",
+    toType: sourceLink.toType,
+    toId: sourceLink.toId,
+    relation: sourceLink.relation,
+  });
+  const trimmedEnd = bodyMarkdown.trimEnd();
+  return {
+    bodyMarkdown:
+      trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${citation}` : citation,
+    sourceLink,
+    citationInserted: true,
+  };
+}
+
+async function createReflectNoteWithRecovery(params: {
+  readonly client: ReturnType<typeof createApiClient>;
+  readonly title: string;
+  readonly slug: string;
+  readonly bodyMarkdown: string;
+  readonly links?: readonly NoteLinkInput[] | undefined;
+  readonly sourceLink: NoteLinkInput;
+  readonly clientEventId: string;
+  readonly assertActiveSaveSession: () => Promise<void>;
+}): Promise<NoteDetailResponse> {
+  const createWithSlugRetry = async (
+    bodyMarkdown: string,
+    links?: readonly NoteLinkInput[] | undefined,
+  ): Promise<NoteDetailResponse> => {
+    try {
+      return await createNote(params.client, {
+        title: params.title,
+        slug: params.slug,
+        bodyMarkdown,
+        ...(links !== undefined && links.length > 0 ? { links } : {}),
+      });
+    } catch (firstErr) {
+      if (firstErr instanceof ApiClientError && firstErr.status === 409) {
+        await params.assertActiveSaveSession();
+        const retrySlug = buildDisambiguatedSlug(
+          params.slug,
+          params.clientEventId,
+        );
+        return createNote(params.client, {
+          title: params.title,
+          slug: retrySlug,
+          bodyMarkdown,
+          ...(links !== undefined && links.length > 0 ? { links } : {}),
+        });
+      }
+      throw firstErr;
+    }
+  };
+
+  try {
+    return await createWithSlugRetry(params.bodyMarkdown, params.links);
+  } catch (err) {
+    const hasLinks =
+      (params.links?.length ?? 0) > 0 ||
+      parseNoteReferences(params.bodyMarkdown).length > 0;
+    if (
+      !(err instanceof ApiClientError) ||
+      err.status !== 404 ||
+      !isMissingLinkTargetError(
+        { reason: "not_found", message: err.message },
+        { hasLinks, isNewNote: true },
+      )
+    ) {
+      throw err;
+    }
+
+    await params.assertActiveSaveSession();
+    const sourceTargets = new Set([
+      `${params.sourceLink.toType}:${params.sourceLink.toId}`,
+    ]);
+    const withoutSource = stripNoteReferences(
+      params.bodyMarkdown,
+      sourceTargets,
+    );
+    try {
+      return await createWithSlugRetry(withoutSource);
+    } catch (secondErr) {
+      const stillHasRefs = parseNoteReferences(withoutSource).length > 0;
+      if (
+        !stillHasRefs ||
+        !(secondErr instanceof ApiClientError) ||
+        secondErr.status !== 404 ||
+        !isMissingLinkTargetError(
+          { reason: "not_found", message: secondErr.message },
+          { hasLinks: true, isNewNote: true },
+        )
+      ) {
+        throw secondErr;
+      }
+      await params.assertActiveSaveSession();
+      const withoutAnyRefs = stripNoteReferences(withoutSource);
+      return createWithSlugRetry(withoutAnyRefs);
+    }
+  }
+}
+
+export async function submitReflectWithCitation(
   input: ReflectDraftInput,
 ): Promise<SavedReflectNote> {
   const title = input.title.trim();
@@ -159,6 +319,17 @@ export async function saveReflectNote(
       `Note Markdown body must be ${NOTE_BODY_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`,
     );
   }
+
+  const cited = ensureReflectSourceCitation(
+    input.bodyMarkdown,
+    input.item.subject,
+  );
+  const bodyMarkdownWithCitation =
+    cited.bodyMarkdown.length <= NOTE_BODY_MAX_LENGTH
+      ? cited.bodyMarkdown
+      : input.bodyMarkdown;
+  const explicitLinks: readonly NoteLinkInput[] | undefined =
+    cited.citationInserted ? [cited.sourceLink] : undefined;
 
   const event: ReflectReviewEventInput = input.event ?? {
     mode: "reflect",
@@ -185,7 +356,8 @@ export async function saveReflectNote(
       noteId: null,
       title,
       slug,
-      bodyMarkdown: input.bodyMarkdown,
+      bodyMarkdown: bodyMarkdownWithCitation,
+      ...(explicitLinks !== undefined ? { links: explicitLinks } : {}),
       autoAllocateSlug: true,
       ...(input.existingSlugs !== undefined
         ? { extraOccupiedSlugs: input.existingSlugs }
@@ -260,29 +432,16 @@ export async function saveReflectNote(
     }
 
     await assertActiveSaveSession();
-    let noteDetail: NoteDetailResponse;
-    try {
-      noteDetail = await createNote(client, {
-        title,
-        slug,
-        bodyMarkdown: input.bodyMarkdown,
-      });
-    } catch (firstNoteErr) {
-      if (
-        firstNoteErr instanceof ApiClientError &&
-        firstNoteErr.status === 409
-      ) {
-        await assertActiveSaveSession();
-        const retrySlug = buildDisambiguatedSlug(slug, event.clientEventId);
-        noteDetail = await createNote(client, {
-          title,
-          slug: retrySlug,
-          bodyMarkdown: input.bodyMarkdown,
-        });
-      } else {
-        throw firstNoteErr;
-      }
-    }
+    const noteDetail = await createReflectNoteWithRecovery({
+      client,
+      title,
+      slug,
+      bodyMarkdown: bodyMarkdownWithCitation,
+      links: explicitLinks,
+      sourceLink: cited.sourceLink,
+      clientEventId: event.clientEventId,
+      assertActiveSaveSession,
+    });
 
     await assertActiveSaveSession();
     await pruneCachedDailyReviewPlans({
@@ -439,9 +598,9 @@ export function ReflectCard({
     () => parseNoteReferences(bodyMarkdown).length,
     [bodyMarkdown],
   );
+  const saveShortcut = useShortcutHint("mod+enter");
 
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submitReflection() {
     if (isSaving) {
       return;
     }
@@ -471,7 +630,7 @@ export function ReflectCard({
         durationMs,
       };
       notifyDraft({ pendingEvent: pendingEventRef.current });
-      const saved = await saveReflectNote({
+      const saved = await submitReflectWithCitation({
         spaceId,
         ownerId,
         item,
@@ -518,6 +677,20 @@ export function ReflectCard({
         setLocalSaving(false);
       }
     }
+  }
+
+  useHotkeys(REFLECT_HOTKEYS, {
+    saveReflect:
+      !isSaving && spaceId !== null
+        ? () => {
+            void submitReflection();
+          }
+        : false,
+  });
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await submitReflection();
   }
 
   return (
@@ -659,19 +832,33 @@ export function ReflectCard({
                 type="button"
                 variant="ghost"
                 size="sm"
+                aria-keyshortcuts={ariaKeyshortcuts("s")}
                 disabled={isSaving}
                 onClick={onSkip}
               >
                 <SkipForward className="size-3.5" aria-hidden="true" />
                 <span>Skip</span>
+                <kbd
+                  aria-hidden="true"
+                  className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+                >
+                  s
+                </kbd>
               </Button>
               <Button
                 type="submit"
                 variant="evergreen"
+                aria-keyshortcuts={saveShortcut.ariaKeyshortcuts}
                 disabled={isSaving || spaceId === null}
               >
                 <Save className="size-4" aria-hidden="true" />
                 <span>{isSaving ? "Saving..." : "Save Reflection Note"}</span>
+                <kbd
+                  aria-hidden="true"
+                  className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+                >
+                  {saveShortcut.text}
+                </kbd>
               </Button>
             </div>
           </div>

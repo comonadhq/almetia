@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ariaKeyshortcuts,
   Badge,
   Button,
   Card,
@@ -72,15 +73,23 @@ export function RediscoverCard({
               type="button"
               variant="ghost"
               size="sm"
+              aria-keyshortcuts={ariaKeyshortcuts("s")}
               disabled={submitting}
               onClick={onSkip}
             >
               <SkipForward className="size-3.5" aria-hidden="true" />
               <span>Skip</span>
+              <kbd
+                aria-hidden="true"
+                className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+              >
+                s
+              </kbd>
             </Button>
             <Button
               type="button"
               variant="evergreen"
+              aria-keyshortcuts={ariaKeyshortcuts("space")}
               disabled={submitting}
               onClick={onContinue}
             >

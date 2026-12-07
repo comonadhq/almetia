@@ -2,10 +2,10 @@ import { expect } from "@playwright/test";
 import { signInPortal, smokeRoutes, smokeTest } from "./ui-smoke-helpers";
 
 smokeTest.describe(
-  "Almetia UI axe smoke: recall, brain, import, and settings routes",
+  "Almetia UI axe smoke: review, feeds, search, import, and settings routes",
   () => {
     smokeTest(
-      "seeded user visits recall, brain, import, and settings routes in light and dark with zero serious axe issues and zero /v1 calls",
+      "seeded user visits review, feeds, search, import, and settings routes in light and dark with zero serious axe issues and zero /v1 calls",
       async ({ page, seeded }) => {
         const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
         await signInPortal(page, seeded.email);
@@ -19,13 +19,25 @@ smokeTest.describe(
         });
 
         await smokeRoutes(
-          ["/recall", "/feeds", "/search", "/import", "/settings"],
+          ["/review", "/feeds", "/search", "/import", "/settings"],
           {
             page,
             screenshotDir,
             checkSidewaysScroll: true,
           },
         );
+
+        await page.goto("/recall?projectId=smoke-project", {
+          waitUntil: "networkidle",
+        });
+        const redirectedReviewUrl = new URL(page.url());
+        expect(redirectedReviewUrl.pathname).toBe("/review");
+        expect(redirectedReviewUrl.searchParams.get("projectId")).toBe(
+          "smoke-project",
+        );
+        await expect(
+          page.getByRole("heading", { name: "Daily Review" }),
+        ).toBeVisible();
 
         await page.goto("/brain", { waitUntil: "networkidle" });
         expect(new URL(page.url()).pathname).toBe("/search");

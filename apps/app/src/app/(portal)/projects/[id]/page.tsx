@@ -1318,7 +1318,7 @@ export default function ProjectDetailPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <Link
-            href={`/recall?projectId=${detail.project.id}`}
+            href={`/review?projectId=${detail.project.id}`}
             className={buttonVariants({ variant: "evergreen", size: "sm" })}
           >
             <Sparkles className="size-3.5" aria-hidden="true" />

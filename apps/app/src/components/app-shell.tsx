@@ -134,7 +134,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       {
         id: "review",
-        href: "/recall",
+        href: "/review",
         label: "Review",
         icon: Sparkles,
         keywords: ["recall", "rediscover", "reflect", "fsrs", "daily review"],
@@ -241,6 +241,13 @@ export function resolveShellNav(pathname: string, item: NavItem): boolean {
       pathname === "/search" ||
       pathname.startsWith("/search/") ||
       pathname === "/brain"
+    );
+  }
+  if (item.href === "/review") {
+    return (
+      pathname === "/review" ||
+      pathname.startsWith("/review/") ||
+      pathname === "/recall"
     );
   }
   return pathname === item.href || pathname.startsWith(`${item.href}/`);

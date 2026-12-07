@@ -165,9 +165,9 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
       .getAllByRole("link")
       .map((link) => link.getAttribute("href"));
     expect(hrefs).toContain("/feeds");
-    expect(hrefs).not.toContain("/review");
+    expect(hrefs).toContain("/review");
     expect(hrefs).toContain("/search");
-    expect(hrefs).toContain("/recall");
+    expect(hrefs).not.toContain("/recall");
     expect(hrefs).not.toContain("/brain");
     expect(hrefs).toContain("/import");
 
