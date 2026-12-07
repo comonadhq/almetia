@@ -1614,11 +1614,13 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
         });
       }
       if (url.includes("/trpc/documents.triage")) {
-        const parsed = readTrpcInput(url, init) as {
-          documentId: string;
-          readingStatus?: "inbox" | "later" | "archived";
-          brainStatus?: "none" | "evergreen";
-        };
+        const parsed = z
+          .object({
+            documentId: z.string(),
+            readingStatus: z.enum(["inbox", "later", "archived"]).optional(),
+            brainStatus: z.enum(["none", "evergreen"]).optional(),
+          })
+          .parse(readTrpcInput(url, init));
         triagePayloads.push(parsed);
         if (parsed.readingStatus !== undefined) {
           readingStatus = parsed.readingStatus;

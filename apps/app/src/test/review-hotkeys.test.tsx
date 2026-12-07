@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { parseNoteReferences } from "@almetia/schemas";
+import { z } from "zod";
 import { AppShell } from "@/components/app-shell";
 import type { DailyReviewPlan } from "@/lib/api";
 import { safePostAuthPath } from "@/lib/auth/internal-path";
@@ -31,6 +32,38 @@ const CARD_1 = "44444444-4444-4444-8444-444444444401";
 const PROJECT_1 = "55555555-5555-4555-8555-555555555501";
 
 const originalFetch = globalThis.fetch;
+
+const RecordEventsInputSchema = z.object({
+  events: z.array(
+    z.object({
+      clientEventId: z.string(),
+      mode: z.string(),
+      rating: z.number().optional(),
+    }),
+  ),
+});
+
+const CreateNoteInputSchema = z.object({
+  title: z.string(),
+  slug: z.string(),
+  bodyMarkdown: z.string(),
+  links: z.array(z.unknown()).optional(),
+});
+
+function installFetchMock(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): void {
+  const mocked = async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return handler(url, init);
+  };
+  Reflect.set(globalThis, "fetch", mocked);
+}
 
 function makeMultiItemPlan(projectId: string | null = null): DailyReviewPlan {
   return {
@@ -124,16 +157,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
     }[] = [];
     let resolveRecallRecord: (() => void) | null = null;
 
-    globalThis.fetch = (async (
-      input: RequestInfo | URL,
-      init?: RequestInit,
-    ): Promise<Response> => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+    installFetchMock((url, init) => {
       if (url.includes("/trpc/space.me")) {
         return trpcOk({
           id: SPACE_A,
@@ -154,13 +178,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
         return trpcOk({ items: [] });
       }
       if (url.includes("/trpc/review.recordEvents")) {
-        const parsed = readTrpcInput(url, init) as {
-          events: readonly {
-            clientEventId: string;
-            mode: string;
-            rating?: number;
-          }[];
-        };
+        const parsed = RecordEventsInputSchema.parse(readTrpcInput(url, init));
         for (const ev of parsed.events) {
           recordEventsPayloads.push({
             mode: ev.mode,
@@ -190,7 +208,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
         });
       }
       return trpcOk({});
-    }) as typeof fetch;
+    });
 
     const { default: DailyReviewPage } =
       await import("@/app/(portal)/review/page");
@@ -296,16 +314,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       readonly links?: readonly unknown[];
     }[] = [];
 
-    globalThis.fetch = (async (
-      input: RequestInfo | URL,
-      init?: RequestInit,
-    ): Promise<Response> => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+    installFetchMock((url, init) => {
       if (url.includes("/trpc/space.me")) {
         return trpcOk({
           id: SPACE_A,
@@ -335,9 +344,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
         return trpcOk({ documents: [] });
       }
       if (url.includes("/trpc/review.recordEvents")) {
-        const parsed = readTrpcInput(url, init) as {
-          events: readonly { clientEventId: string }[];
-        };
+        const parsed = RecordEventsInputSchema.parse(readTrpcInput(url, init));
         return trpcOk({
           outcomes: parsed.events.map((ev) => ({
             clientEventId: ev.clientEventId,
@@ -347,12 +354,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
         });
       }
       if (url.includes("/trpc/notes.create")) {
-        const parsed = readTrpcInput(url, init) as {
-          title: string;
-          slug: string;
-          bodyMarkdown: string;
-          links?: readonly unknown[];
-        };
+        const parsed = CreateNoteInputSchema.parse(readTrpcInput(url, init));
         createdNotes.push(parsed);
         return trpcOk({
           note: {
@@ -371,7 +373,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
         });
       }
       return trpcOk({});
-    }) as typeof fetch;
+    });
 
     const { default: DailyReviewPage } =
       await import("@/app/(portal)/review/page");
@@ -473,16 +475,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     const mentionRequests: string[] = [];
     let failMentions = true;
 
-    globalThis.fetch = (async (
-      input: RequestInfo | URL,
-      init?: RequestInit,
-    ): Promise<Response> => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+    installFetchMock((url, init) => {
       if (url.includes("/trpc/space.me")) {
         return trpcOk({
           id: SPACE_A,
@@ -543,9 +536,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         return trpcOk({ highlights: [], notes: [], documents: [] });
       }
       if (url.includes("/trpc/review.recordEvents")) {
-        const parsed = readTrpcInput(url, init) as {
-          events: readonly { clientEventId: string }[];
-        };
+        const parsed = RecordEventsInputSchema.parse(readTrpcInput(url, init));
         return trpcOk({
           outcomes: parsed.events.map((ev) => ({
             clientEventId: ev.clientEventId,
@@ -555,12 +546,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         });
       }
       if (url.includes("/trpc/notes.create")) {
-        const parsed = readTrpcInput(url, init) as {
-          title: string;
-          slug: string;
-          bodyMarkdown: string;
-          links?: readonly unknown[];
-        };
+        const parsed = CreateNoteInputSchema.parse(readTrpcInput(url, init));
         if (
           parsed.bodyMarkdown.includes(HIGHLIGHT_1) ||
           (parsed.links?.length ?? 0) > 0
@@ -595,7 +581,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         });
       }
       return trpcOk({});
-    }) as typeof fetch;
+    });
 
     const { default: DailyReviewPage } =
       await import("@/app/(portal)/review/page");
@@ -631,13 +617,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     const user = userEvent.setup();
     let resolveStaleHighlights: ((value: Response) => void) | null = null;
 
-    globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+    installFetchMock((url) => {
       if (url.includes("/trpc/space.me")) {
         return trpcOk({
           id: SPACE_A,
@@ -669,7 +649,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         return trpcOk({ documents: [] });
       }
       return trpcOk({});
-    }) as typeof fetch;
+    });
 
     const { default: DailyReviewPage } =
       await import("@/app/(portal)/review/page");
@@ -712,13 +692,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     const user = userEvent.setup();
     let offline = false;
 
-    globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+    installFetchMock((url) => {
       if (offline) {
         throw new TypeError("Failed to fetch");
       }
@@ -769,7 +743,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         return trpcOk({ documents: [] });
       }
       return trpcOk({});
-    }) as typeof fetch;
+    });
 
     const { default: DailyReviewPage } =
       await import("@/app/(portal)/review/page");

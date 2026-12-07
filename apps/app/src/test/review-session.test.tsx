@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseNoteReferences, type ReviewEventInput } from "@almetia/schemas";
+import {
+  parseNoteReferences,
+  type ReviewEventInput,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
 import {
   type ReflectDraftInput,
   type SavedReflectNote,
@@ -1830,12 +1834,12 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     });
     expect(OfflineNoteDraftSchema.parse(saved).links).toEqual([sourceLink]);
 
-    const pushedOps: Record<string, unknown>[] = [];
+    const pushedOps: SyncPushOpInput[] = [];
     const result = await flushOfflineNoteDrafts({
       spaceId: SPACE_A,
       pushSyncOps: async (ops) => {
         for (const op of ops) {
-          pushedOps.push(op as Record<string, unknown>);
+          pushedOps.push(op);
         }
         return {
           results: ops.map((op) => ({
@@ -1850,7 +1854,11 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     expect(result.flushedCount).toBe(1);
     expect(result.errorCount).toBe(0);
     expect(pushedOps).toHaveLength(1);
-    expect(pushedOps[0]?.links).toEqual([sourceLink]);
+    const firstOp = pushedOps[0];
+    expect(firstOp?.kind).toBe("note.upsert");
+    if (firstOp?.kind === "note.upsert") {
+      expect(firstOp.links).toEqual([sourceLink]);
+    }
     expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
   });
 
