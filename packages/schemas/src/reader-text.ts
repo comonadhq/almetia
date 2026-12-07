@@ -112,6 +112,72 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
+function extractMarkdownLinkDestination(
+  source: string,
+  openParenIdx: number,
+): string {
+  let i = openParenIdx + 1;
+  while (i < source.length && (source[i] === " " || source[i] === "\t")) {
+    i += 1;
+  }
+  if (i >= source.length) {
+    return "";
+  }
+  if (source[i] === "<") {
+    let j = i + 1;
+    let out = "";
+    while (j < source.length) {
+      const ch = source[j];
+      if (ch === "\\" && j + 1 < source.length && source[j + 1] !== "\n") {
+        out += source[j + 1] ?? "";
+        j += 2;
+        continue;
+      }
+      if (ch === ">") {
+        return out.trim();
+      }
+      if (ch === "\n") {
+        return "";
+      }
+      out += ch ?? "";
+      j += 1;
+    }
+    return "";
+  }
+  let j = i;
+  let parenDepth = 0;
+  let out = "";
+  while (j < source.length) {
+    const ch = source[j];
+    if (ch === "\\" && j + 1 < source.length && source[j + 1] !== "\n") {
+      out += source[j + 1] ?? "";
+      j += 2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\n") {
+      break;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      out += ch;
+      j += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth === 0) {
+        break;
+      }
+      parenDepth -= 1;
+      out += ch;
+      j += 1;
+      continue;
+    }
+    out += ch ?? "";
+    j += 1;
+  }
+  return out.trim();
+}
+
 function sanitizeReaderLinkHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (
@@ -319,7 +385,12 @@ function projectInlineMarkdown(raw: string): {
     /\[([^\]]+)\]\(([^)]*)\)/g,
     (match, matchMeta) => {
       const label = match[1] ?? "";
-      const safeHref = sanitizeReaderLinkHref(match[2] ?? "");
+      const openParenIdx = match.index + 1 + label.length + 1;
+      const rawDestination = extractMarkdownLinkDestination(
+        state.text,
+        openParenIdx,
+      );
+      const safeHref = sanitizeReaderLinkHref(rawDestination);
       const slice = matchMeta.slice(1, 1 + label.length);
       return {
         text: label,

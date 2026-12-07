@@ -1807,7 +1807,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     const styledMarkdown = [
       "# Inline **Styled** Title",
       "",
-      "Study **bold 🧪 notes**, *italic recall*, ~~old draft~~, `code span`, [Evergreen](almetia://note/11111111-1111-4111-8111-111111111111), [Ref](https://example.com/guide), and [Blocked](javascript:void).",
+      'Study **bold 🧪 notes**, *italic recall*, ~~old draft~~, `code span`, [Evergreen](almetia://note/11111111-1111-4111-8111-111111111111), [Ref](HTTPS://example.com/guide "Guide"), and [Blocked](javascript:void).',
     ].join("\n");
     const projection = projectMarkdownToReaderText(styledMarkdown);
     const hlTarget = "bold 🧪 notes, italic recall";
@@ -1920,8 +1920,10 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     const anchors = Array.from(block1.querySelectorAll("a"));
     expect(anchors.map((el) => el.getAttribute("href"))).toEqual([
       "/notes/11111111-1111-4111-8111-111111111111",
-      "https://example.com/guide",
+      "HTTPS://example.com/guide",
     ]);
+    expect(anchors[1]?.getAttribute("target")).toBe("_blank");
+    expect(anchors[1]?.getAttribute("rel")).toBe("noopener noreferrer");
     expect(block1.textContent).toBe(projection.blocks[1]?.text ?? "");
 
     const walker = document.createTreeWalker(block1, NodeFilter.SHOW_TEXT);

@@ -66,8 +66,13 @@ function resolveReaderSegmentHref(rawHref: string | null): {
   if (safeUrl.length === 0) {
     return null;
   }
-  const external =
-    safeUrl.startsWith("http://") || safeUrl.startsWith("https://");
+  let external = false;
+  try {
+    const parsed = new URL(safeUrl);
+    external = parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    external = false;
+  }
   return { href: safeUrl, external };
 }
 
