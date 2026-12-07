@@ -6,7 +6,6 @@ import {
   NOTE_TITLE_MAX_LENGTH,
   NoteSlugSchema,
   parseNoteReferences,
-  serializeNoteReference,
   slugifyNoteTitle,
   USER_KNOWLEDGE_RELATIONS,
   type UserKnowledgeRelation,
@@ -26,31 +25,23 @@ import {
   CardHeader,
   CardTitle,
   Field,
-  FieldControl,
   FieldLabel,
   HoverCard,
   HoverCardArrow,
   HoverCardContent,
   HoverCardTrigger,
   Input,
+  MarkdownEditor,
+  type MarkdownEditorMentionConfig,
+  type MarkdownMentionItem,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Switch,
-  SwitchThumb,
-  TriggerMenu,
-  TriggerMenuContent,
-  type TriggerMenuDataItem,
-  TriggerMenuEmpty,
-  TriggerMenuInput,
-  TriggerMenuItem,
-  TriggerMenuList,
-  TriggerMenuStatus,
   toast,
 } from "@almetia/ui";
-import { CloudOff, Eye, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
+import { CloudOff, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -96,19 +87,6 @@ const RELATION_OPTIONS: {
   { value: "supports", label: "Supports" },
   { value: "contradicts", label: "Contradicts" },
 ];
-
-function isTriggerMenuDataItem(
-  item: unknown,
-): item is TriggerMenuDataItem<string> {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "value" in item &&
-    typeof item.value === "string" &&
-    "label" in item &&
-    typeof item.label === "string"
-  );
-}
 
 function isUserKnowledgeRelation(
   value: unknown,
@@ -197,223 +175,6 @@ function validateNoteDraftFields(
   return { ok: true, title: cleanTitle, slug: slugResult.data };
 }
 
-function InlineMarkdownWithLinks({
-  text,
-  targetByKey,
-}: {
-  readonly text: string;
-  readonly targetByKey: ReadonlyMap<string, NoteMentionTarget>;
-}) {
-  const refs = parseNoteReferences(text);
-  if (refs.length === 0) {
-    return <>{text}</>;
-  }
-  const segments: React.ReactNode[] = [];
-  let cursor = 0;
-  for (const ref of refs) {
-    if (ref.startOffset > cursor) {
-      segments.push(
-        <span key={`txt-${cursor}`}>
-          {text.slice(cursor, ref.startOffset)}
-        </span>,
-      );
-    }
-    const target = targetByKey.get(`${ref.toType}:${ref.toId}`);
-    segments.push(
-      <HoverCard key={`ref-${ref.startOffset}`} delay={150} closeDelay={100}>
-        <HoverCardTrigger
-          href={targetHref(ref.toType, ref.toId)}
-          className="inline-flex items-center gap-1 rounded-sm bg-muted px-1.5 py-0.5 font-medium text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
-        >
-          <span>{ref.label}</span>
-        </HoverCardTrigger>
-        <HoverCardContent className="max-w-xs">
-          <HoverCardArrow />
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-foreground">
-                {target?.label ?? ref.label}
-              </span>
-              <Badge variant={relationBadgeVariant(ref.relation)}>
-                {formatRelationLabel(ref.relation)}
-              </Badge>
-            </div>
-            <p className="text-[11px] text-muted-foreground">
-              {entityTypeBadgeLabel(ref.toType)}
-              {target !== undefined && target.subtitle.length > 0
-                ? ` · ${target.subtitle}`
-                : ""}
-            </p>
-          </div>
-        </HoverCardContent>
-      </HoverCard>,
-    );
-    cursor = ref.endOffset;
-  }
-  if (cursor < text.length) {
-    segments.push(<span key={`txt-tail-${cursor}`}>{text.slice(cursor)}</span>);
-  }
-  return <>{segments}</>;
-}
-
-function MarkdownPreview({
-  markdown,
-  targetByKey,
-}: {
-  readonly markdown: string;
-  readonly targetByKey: ReadonlyMap<string, NoteMentionTarget>;
-}) {
-  const blocks = useMemo(() => {
-    const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-    const parsed: (
-      | {
-          readonly kind: "code";
-          readonly key: string;
-          readonly content: string;
-        }
-      | {
-          readonly kind: "heading";
-          readonly key: string;
-          readonly level: 1 | 2 | 3;
-          readonly text: string;
-        }
-      | {
-          readonly kind: "paragraph";
-          readonly key: string;
-          readonly text: string;
-        }
-    )[] = [];
-
-    let inFence = false;
-    let fenceLines: string[] = [];
-    let fenceStart = 0;
-
-    lines.forEach((line, index) => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-        if (!inFence) {
-          inFence = true;
-          fenceLines = [];
-          fenceStart = index;
-        } else {
-          inFence = false;
-          parsed.push({
-            kind: "code",
-            key: `code-${fenceStart}`,
-            content: fenceLines.join("\n"),
-          });
-          fenceLines = [];
-        }
-        return;
-      }
-      if (inFence) {
-        fenceLines.push(line);
-        return;
-      }
-      if (trimmed.length === 0) return;
-      if (line.startsWith("### ")) {
-        parsed.push({
-          kind: "heading",
-          key: `h3-${index}`,
-          level: 3,
-          text: line.slice(4),
-        });
-      } else if (line.startsWith("## ")) {
-        parsed.push({
-          kind: "heading",
-          key: `h2-${index}`,
-          level: 2,
-          text: line.slice(3),
-        });
-      } else if (line.startsWith("# ")) {
-        parsed.push({
-          kind: "heading",
-          key: `h1-${index}`,
-          level: 1,
-          text: line.slice(2),
-        });
-      } else {
-        parsed.push({
-          kind: "paragraph",
-          key: `p-${index}`,
-          text: line,
-        });
-      }
-    });
-
-    if (inFence && fenceLines.length > 0) {
-      parsed.push({
-        kind: "code",
-        key: `code-${fenceStart}`,
-        content: fenceLines.join("\n"),
-      });
-    }
-    return parsed;
-  }, [markdown]);
-
-  if (blocks.length === 0) {
-    return (
-      <p className="text-sm text-muted-foreground">
-        Nothing to preview yet. Write Markdown or type @ to link a Document,
-        Highlight, or Note.
-      </p>
-    );
-  }
-
-  return (
-    <div className="flex flex-col gap-3 text-sm leading-relaxed text-foreground">
-      {blocks.map((block) => {
-        switch (block.kind) {
-          case "code":
-            return (
-              <pre
-                key={block.key}
-                className="overflow-x-auto rounded-material-base border border-gray-alpha-200 bg-background-subtle p-3 font-mono text-xs text-foreground"
-              >
-                <code>{block.content}</code>
-              </pre>
-            );
-          case "heading":
-            return block.level === 1 ? (
-              <h2
-                key={block.key}
-                className="text-lg font-semibold tracking-tight text-foreground"
-              >
-                <InlineMarkdownWithLinks
-                  text={block.text}
-                  targetByKey={targetByKey}
-                />
-              </h2>
-            ) : (
-              <h3
-                key={block.key}
-                className="text-base font-semibold tracking-tight text-foreground"
-              >
-                <InlineMarkdownWithLinks
-                  text={block.text}
-                  targetByKey={targetByKey}
-                />
-              </h3>
-            );
-          case "paragraph":
-            return (
-              <p key={block.key} className="whitespace-pre-wrap">
-                <InlineMarkdownWithLinks
-                  text={block.text}
-                  targetByKey={targetByKey}
-                />
-              </p>
-            );
-          default: {
-            const unhandled: never = block;
-            return unhandled;
-          }
-        }
-      })}
-    </div>
-  );
-}
-
 function OutgoingLinksStrip({
   outgoingLinks,
 }: {
@@ -458,121 +219,67 @@ function OutgoingLinksStrip({
 }
 
 function NoteMentionBodyField({
-  initialBodyMarkdown,
+  documentKey,
   bodyMarkdown,
   mentionRelation,
-  showPreview,
   linkTargets,
   targetByKey,
   onBodyChange,
 }: {
-  readonly initialBodyMarkdown: string;
+  readonly documentKey: string;
   readonly bodyMarkdown: string;
   readonly mentionRelation: UserKnowledgeRelation;
-  readonly showPreview: boolean;
   readonly linkTargets: readonly NoteMentionTarget[];
   readonly targetByKey: ReadonlyMap<string, NoteMentionTarget>;
   readonly onBodyChange: (next: string) => void;
 }) {
-  const mentionItems = useMemo<TriggerMenuDataItem<string>[]>(
+  const mentionItems = useMemo<readonly MarkdownMentionItem[]>(
     () =>
       linkTargets.map((target) => ({
         value: `${target.toType}:${target.toId}`,
         label: target.label,
+        subtitle: target.subtitle.length > 0 ? target.subtitle : undefined,
+        badge: entityTypeBadgeLabel(target.toType),
+        keywords: [target.toType, target.subtitle],
       })),
     [linkTargets],
   );
 
-  const triggers = useMemo(
-    () => [
-      {
-        char: "@",
-        items: mentionItems,
-        insert: (item: TriggerMenuDataItem<string>) => {
-          const target = targetByKey.get(item.value);
-          if (target === undefined) {
-            return `@${item.label} `;
-          }
-          return `${serializeNoteReference({
-            label: target.label,
-            toType: target.toType,
-            toId: target.toId,
-            relation: mentionRelation,
-          })} `;
-        },
+  const mentions = useMemo<MarkdownEditorMentionConfig>(
+    () => ({
+      items: mentionItems,
+      emptyMessage: "No matching Documents, Highlights, or Notes",
+      formatInsert: (item) => {
+        const target = targetByKey.get(item.value);
+        if (target === undefined) {
+          return { label: item.label, href: "" };
+        }
+        const normalizedId = target.toId.toLowerCase();
+        const query =
+          mentionRelation === "backlink" ? "" : `?rel=${mentionRelation}`;
+        return {
+          label: target.label,
+          href: `almetia://${target.toType}/${normalizedId}${query}`,
+        };
       },
-    ],
+    }),
     [mentionItems, mentionRelation, targetByKey],
   );
 
   return (
-    <div
-      className={
-        showPreview ? "grid gap-4 lg:grid-cols-2" : "flex flex-col gap-4"
-      }
-    >
-      <TriggerMenu triggers={triggers}>
-        <Field>
-          <FieldLabel>Note body</FieldLabel>
-          <FieldControl
-            render={
-              <TriggerMenuInput
-                rows={12}
-                defaultValue={initialBodyMarkdown}
-                onChange={(event) => onBodyChange(event.currentTarget.value)}
-                placeholder="Write canonical Markdown or type @ to cite a source..."
-                className="min-h-60 font-mono text-sm"
-              />
-            }
-          />
-        </Field>
-        <TriggerMenuStatus />
-        <TriggerMenuContent>
-          <TriggerMenuEmpty>
-            No matching Documents, Highlights, or Notes
-          </TriggerMenuEmpty>
-          <TriggerMenuList>
-            {(state) =>
-              (Array.isArray(state.items) ? state.items : [])
-                .filter(isTriggerMenuDataItem)
-                .map((item) => {
-                  const target = targetByKey.get(item.value);
-                  return (
-                    <TriggerMenuItem
-                      key={item.value}
-                      value={item.value}
-                      label={item.label}
-                    >
-                      <div className="flex w-full items-center justify-between gap-2">
-                        <span className="truncate font-medium">
-                          {item.label}
-                        </span>
-                        {target !== undefined ? (
-                          <Badge variant="default">
-                            {entityTypeBadgeLabel(target.toType)}
-                          </Badge>
-                        ) : null}
-                      </div>
-                    </TriggerMenuItem>
-                  );
-                })
-            }
-          </TriggerMenuList>
-        </TriggerMenuContent>
-      </TriggerMenu>
-
-      {showPreview ? (
-        <div
-          data-testid="note-markdown-preview"
-          className="flex flex-col gap-2 rounded-material-base border border-gray-alpha-200 bg-background-subtle p-4"
-        >
-          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <Eye className="size-3.5" aria-hidden="true" />
-            <span>Preview</span>
-          </div>
-          <MarkdownPreview markdown={bodyMarkdown} targetByKey={targetByKey} />
-        </div>
-      ) : null}
+    <div className="flex flex-col gap-1.5">
+      <span className="text-sm font-medium text-foreground">Note body</span>
+      <MarkdownEditor
+        documentKey={documentKey}
+        value={bodyMarkdown}
+        onChange={onBodyChange}
+        aria-label="Note body"
+        toolbar="full"
+        maxLength={NOTE_BODY_MAX_LENGTH}
+        minHeightClassName="min-h-60"
+        placeholder="Write canonical Markdown or type @ to cite a source..."
+        mentions={mentions}
+      />
     </div>
   );
 }
@@ -735,6 +442,14 @@ export function NoteEditor({
     | ((result: FlushOfflineNoteDraftsResult, meta: NoteFlushMeta) => void)
     | undefined;
 }) {
+  const [initialNoteId] = useState(noteId);
+  const [editorSessionKey] = useState(
+    () => noteId ?? offlineDraft?.draftKey ?? "create",
+  );
+  const editorDocumentKey =
+    noteId !== null && initialNoteId !== null && noteId !== editorSessionKey
+      ? noteId
+      : editorSessionKey;
   const [title, setTitle] = useState(offlineDraft?.title ?? initialTitle);
   const [slug, setSlug] = useState(offlineDraft?.slug ?? initialSlug);
   const slugEditedRef = useRef(
@@ -766,7 +481,6 @@ export function NoteEditor({
   );
   const [mentionRelation, setMentionRelation] =
     useState<UserKnowledgeRelation>("backlink");
-  const [showPreview, setShowPreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -1073,34 +787,24 @@ export function NoteEditor({
               ? "Resume Offline Note Draft"
               : "New Evergreen Note"}
         </CardTitle>
-        <div className="flex flex-wrap items-center gap-3">
-          {effectiveActiveDraft !== null ? (
-            <Badge
-              variant={
-                effectiveActiveDraft.status === "queued"
-                  ? "primary"
-                  : "destructive"
-              }
-            >
-              <CloudOff className="mr-1 size-3" aria-hidden="true" />
-              <span>
-                {effectiveActiveDraft.status === "queued"
-                  ? "Offline draft queued"
-                  : effectiveActiveDraft.status === "conflict"
-                    ? "Sync conflict"
-                    : "Sync error"}
-              </span>
-            </Badge>
-          ) : null}
-          <Field className="flex-row items-center gap-2">
-            <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
-              Live Markdown preview
-            </FieldLabel>
-            <Switch checked={showPreview} onCheckedChange={setShowPreview}>
-              <SwitchThumb />
-            </Switch>
-          </Field>
-        </div>
+        {effectiveActiveDraft !== null ? (
+          <Badge
+            variant={
+              effectiveActiveDraft.status === "queued"
+                ? "primary"
+                : "destructive"
+            }
+          >
+            <CloudOff className="mr-1 size-3" aria-hidden="true" />
+            <span>
+              {effectiveActiveDraft.status === "queued"
+                ? "Offline draft queued"
+                : effectiveActiveDraft.status === "conflict"
+                  ? "Sync conflict"
+                  : "Sync error"}
+            </span>
+          </Badge>
+        ) : null}
       </CardHeader>
 
       <CardContent>
@@ -1191,10 +895,9 @@ export function NoteEditor({
           </div>
 
           <NoteMentionBodyField
-            initialBodyMarkdown={startingBodyMarkdown}
+            documentKey={editorDocumentKey}
             bodyMarkdown={bodyMarkdown}
             mentionRelation={mentionRelation}
-            showPreview={showPreview}
             linkTargets={linkTargets}
             targetByKey={targetByKey}
             onBodyChange={(nextBody) => {

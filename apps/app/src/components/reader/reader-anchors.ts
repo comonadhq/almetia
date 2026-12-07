@@ -2,6 +2,7 @@ import {
   buildHighlightAnchor,
   type HighlightAnchor,
   type ReaderBlock,
+  type ReaderInlineStyleSpan,
   type ReaderProjection,
   type ReaderTextMatch,
   type ResolvedHighlightAnchor,
@@ -37,6 +38,11 @@ export interface ReaderBlockSegment {
   readonly highlightStatus: "exact" | "reanchored" | null;
   readonly findMatchIndex: number | null;
   readonly isActiveMatch: boolean;
+  readonly bold: boolean;
+  readonly italic: boolean;
+  readonly strike: boolean;
+  readonly code: boolean;
+  readonly href: string | null;
 }
 
 export function mapSelectionToAnchor(
@@ -177,9 +183,26 @@ export function buildBlockSegments(
     }
   }
 
+  const blockInlineSpans: ReaderInlineStyleSpan[] = [];
+  if (block.inlineSpans !== undefined) {
+    for (const span of block.inlineSpans) {
+      const start = Math.max(block.startOffset, span.startOffset);
+      const end = Math.min(block.endOffset, span.endOffset);
+      if (start < end) {
+        blockInlineSpans.push(span);
+        points.add(start);
+        points.add(end);
+      }
+    }
+    if (blockInlineSpans.length > 1) {
+      blockInlineSpans.sort((a, b) => a.startOffset - b.startOffset);
+    }
+  }
+
   const sorted = Array.from(points).sort((a, b) => a - b);
   const segments: ReaderBlockSegment[] = [];
   let matchCursor = 0;
+  let inlineCursor = 0;
 
   for (let i = 0; i < sorted.length - 1; i += 1) {
     const segStart = sorted[i];
@@ -211,6 +234,35 @@ export function buildBlockSegments(
           );
     const coveringHighlight = coveringHighlights[0];
 
+    while (inlineCursor < blockInlineSpans.length) {
+      const candidate = blockInlineSpans[inlineCursor];
+      if (candidate === undefined || candidate.endOffset > segStart) {
+        break;
+      }
+      inlineCursor += 1;
+    }
+
+    let bold = false;
+    let italic = false;
+    let strike = false;
+    let code = false;
+    let href: string | null = null;
+    for (let j = inlineCursor; j < blockInlineSpans.length; j += 1) {
+      const span = blockInlineSpans[j];
+      if (span === undefined || span.startOffset >= segEnd) {
+        break;
+      }
+      if (span.startOffset <= segStart && span.endOffset >= segEnd) {
+        if (span.bold === true) bold = true;
+        if (span.italic === true) italic = true;
+        if (span.strike === true) strike = true;
+        if (span.code === true) code = true;
+        if (href === null && span.href !== undefined) {
+          href = span.href;
+        }
+      }
+    }
+
     segments.push({
       startOffset: segStart,
       endOffset: segEnd,
@@ -224,6 +276,11 @@ export function buildBlockSegments(
       findMatchIndex: coveringMatch?.index ?? null,
       isActiveMatch:
         coveringMatch !== undefined && coveringMatch.index === activeMatchIndex,
+      bold,
+      italic,
+      strike,
+      code,
+      href,
     });
   }
 

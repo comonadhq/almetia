@@ -278,6 +278,139 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     );
   });
 
+  test("emits zero-drift inline style spans for bold, italic, strike, code, safe links, and nested styles while blocking unsafe link hrefs [control:b04-reader-offset-parity]", () => {
+    const md = [
+      "# Heading 🧪 with **bold**",
+      "",
+      "Read **bold**, *italic*, ~~cut~~, `code()`, **[bold link](https://almetia.com/guide)**, **`bold code`**, [bad](javascript:void), and [proto](//evil.example) 👩‍🔬.",
+    ].join("\n");
+    const projected = projectMarkdownToReaderText(md);
+
+    expect(projected.plainText).toBe(
+      "Heading 🧪 with bold\n\nRead bold, italic, cut, code(), bold link, bold code, bad, and proto 👩‍🔬.",
+    );
+
+    const heading = projected.blocks[0];
+    const para = projected.blocks[1];
+    expect(heading).toBeDefined();
+    expect(para).toBeDefined();
+    if (heading === undefined || para === undefined) return;
+
+    const headingSpans = heading.inlineSpans ?? [];
+    expect(
+      headingSpans.map((span) => ({
+        text: projected.plainText.slice(span.startOffset, span.endOffset),
+        bold: span.bold ?? false,
+      })),
+    ).toEqual([{ text: "bold", bold: true }]);
+
+    const paraSpans = para.inlineSpans ?? [];
+    expect(
+      paraSpans.map((span) => ({
+        text: projected.plainText.slice(span.startOffset, span.endOffset),
+        bold: span.bold ?? false,
+        italic: span.italic ?? false,
+        strike: span.strike ?? false,
+        code: span.code ?? false,
+        href: span.href ?? null,
+      })),
+    ).toEqual([
+      {
+        text: "bold",
+        bold: true,
+        italic: false,
+        strike: false,
+        code: false,
+        href: null,
+      },
+      {
+        text: "italic",
+        bold: false,
+        italic: true,
+        strike: false,
+        code: false,
+        href: null,
+      },
+      {
+        text: "cut",
+        bold: false,
+        italic: false,
+        strike: true,
+        code: false,
+        href: null,
+      },
+      {
+        text: "code()",
+        bold: false,
+        italic: false,
+        strike: false,
+        code: true,
+        href: null,
+      },
+      {
+        text: "bold link",
+        bold: true,
+        italic: false,
+        strike: false,
+        code: false,
+        href: "https://almetia.com/guide",
+      },
+      {
+        text: "bold code",
+        bold: true,
+        italic: false,
+        strike: false,
+        code: true,
+        href: null,
+      },
+    ]);
+  });
+
+  test("extracts titled, angle-bracket, uppercase-scheme, escaped, and balanced-parenthesis Reader link hrefs without shifting plainText offsets", () => {
+    const md =
+      '[guide](https://example.invalid/docs "Title"), [angled](<https://example.invalid/spec>), [upper](HTTPS://EXAMPLE.INVALID/path), [escaped](https://example.invalid/a\\_b), and [wiki](https://en.wikipedia.org/wiki/Foo_(bar))';
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.plainText).toBe(
+      "guide, angled, upper, escaped, and wiki)",
+    );
+
+    const spans = projected.blocks[0]?.inlineSpans ?? [];
+    expect(
+      spans.map((span) => ({
+        text: projected.plainText.slice(span.startOffset, span.endOffset),
+        href: span.href ?? null,
+      })),
+    ).toEqual([
+      { text: "guide", href: "https://example.invalid/docs" },
+      { text: "angled", href: "https://example.invalid/spec" },
+      { text: "upper", href: "HTTPS://EXAMPLE.INVALID/path" },
+      { text: "escaped", href: "https://example.invalid/a_b" },
+      {
+        text: "wiki",
+        href: "https://en.wikipedia.org/wiki/Foo_(bar)",
+      },
+    ]);
+  });
+
+  test("projects thousands of inline code spans in a single block in linear time with exact spans", () => {
+    const count = 4_000;
+    const md = Array.from({ length: count }, (_, idx) => `\`c${idx}\``).join(
+      " ",
+    );
+    const projected = projectMarkdownToReaderText(md);
+    const block = projected.blocks[0];
+    expect(block).toBeDefined();
+    expect(block?.inlineSpans).toHaveLength(count);
+    const lastSpan = block?.inlineSpans?.at(-1);
+    expect(lastSpan).toBeDefined();
+    if (lastSpan !== undefined) {
+      expect(
+        projected.plainText.slice(lastSpan.startOffset, lastSpan.endOffset),
+      ).toBe(`c${count - 1}`);
+      expect(lastSpan.code).toBe(true);
+    }
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({

@@ -13,6 +13,7 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  MarkdownContent,
   toast,
 } from "@almetia/ui";
 import { Bot, Check, X } from "lucide-react";
@@ -118,14 +119,24 @@ function PendingAgentGradeRow({
             <dt className="text-xs font-medium text-muted-foreground">
               Question asked
             </dt>
-            <dd className="mt-0.5 text-foreground">{item.evidence.prompt}</dd>
+            <dd className="mt-0.5 text-foreground">
+              <MarkdownContent
+                content={item.evidence.prompt}
+                variant="compact"
+                allowRemoteImages={false}
+              />
+            </dd>
           </div>
           <div>
             <dt className="text-xs font-medium text-muted-foreground">
               Your response
             </dt>
             <dd className="mt-0.5 text-foreground">
-              {item.evidence.userResponse}
+              <MarkdownContent
+                content={item.evidence.userResponse}
+                variant="compact"
+                allowRemoteImages={false}
+              />
             </dd>
           </div>
           <div>
@@ -133,7 +144,11 @@ function PendingAgentGradeRow({
               Agent rationale
             </dt>
             <dd className="mt-0.5 text-muted-foreground">
-              {item.evidence.rationale}
+              <MarkdownContent
+                content={item.evidence.rationale}
+                variant="compact"
+                allowRemoteImages={false}
+              />
             </dd>
           </div>
         </dl>

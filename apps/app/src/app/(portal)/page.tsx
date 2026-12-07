@@ -18,6 +18,7 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  MarkdownContent,
   Progress,
   ProgressIndicator,
   ProgressTrack,
@@ -444,9 +445,11 @@ function RecentHighlightsSection({
                   </blockquote>
 
                   {item.note ? (
-                    <p className="line-clamp-2 text-xs text-muted-foreground">
-                      {item.note}
-                    </p>
+                    <MarkdownContent
+                      content={item.note}
+                      variant="compact"
+                      className="line-clamp-2 text-xs text-muted-foreground"
+                    />
                   ) : null}
                 </CardContent>
               </Card>
@@ -518,9 +521,11 @@ function ActiveProjectsSection({
                     <Badge variant="evergreen">active</Badge>
                   </div>
                   {project.descriptionMarkdown.trim().length > 0 ? (
-                    <p className="line-clamp-2 text-xs text-muted-foreground">
-                      {project.descriptionMarkdown}
-                    </p>
+                    <MarkdownContent
+                      content={project.descriptionMarkdown}
+                      variant="compact"
+                      className="line-clamp-2 text-xs text-muted-foreground"
+                    />
                   ) : null}
                   <div className="flex flex-wrap gap-1.5">
                     <Badge variant="outline">

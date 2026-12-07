@@ -53,17 +53,22 @@ smokeTest.describe("Almetia UI axe smoke: evergreen notes", () => {
       await expect(mentionOption).toBeVisible();
       await mentionOption.click();
 
-      await expect(editor).toHaveValue(
+      await expect(
+        editor.locator(`a[href="almetia://document/${seeded.documentId}"]`),
+      ).toHaveText("Spaced Memory and Commonplace Reading");
+
+      await expect(
+        page.getByRole("switch", { name: "Live Markdown preview" }),
+      ).toHaveCount(0);
+      await page.getByRole("button", { name: "Raw Markdown" }).click();
+      await expect(
+        page.getByRole("textbox", { name: "Note body" }),
+      ).toHaveValue(
         new RegExp(
           `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
         ),
       );
-
-      const previewSwitch = page.getByRole("switch", {
-        name: "Live Markdown preview",
-      });
-      await previewSwitch.click();
-      await expect(page.getByTestId("note-markdown-preview")).toBeVisible();
+      await page.getByRole("button", { name: "Rich editor" }).click();
 
       for (const theme of ["light", "dark"] as const) {
         await applyTheme(page, theme);
@@ -101,12 +106,10 @@ smokeTest.describe("Almetia UI axe smoke: evergreen notes", () => {
       await page.reload({ waitUntil: "networkidle" });
       await expect(page.getByText("Offline draft queued")).toBeVisible();
       await expect(
-        page.getByRole("textbox", { name: "Note body" }),
-      ).toHaveValue(
-        new RegExp(
-          `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
-        ),
-      );
+        page
+          .getByRole("textbox", { name: "Note body" })
+          .locator(`a[href="almetia://document/${seeded.documentId}"]`),
+      ).toHaveText("Spaced Memory and Commonplace Reading");
 
       await page.getByRole("button", { name: "Sync Queued Drafts" }).click();
       await expect(page.getByText("Offline draft queued")).toBeHidden();

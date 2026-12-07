@@ -22,6 +22,7 @@ import {
   FieldDescription,
   FieldLabel,
   Input,
+  MarkdownContent,
   Select,
   SelectContent,
   SelectItem,
@@ -328,7 +329,24 @@ function DigestPreviewPanel({
                   (item.kind === "note" ? "Evergreen Note" : "Highlight")}
                 {item.author !== null ? ` — ${item.author}` : ""}
               </p>
-              <p className="mt-1 text-sm text-foreground">{item.text}</p>
+              {item.kind === "note" ? (
+                <MarkdownContent
+                  content={item.text}
+                  variant="compact"
+                  className="mt-1 text-sm text-foreground"
+                />
+              ) : (
+                <>
+                  <p className="mt-1 text-sm text-foreground">{item.text}</p>
+                  {item.note !== null && item.note.trim().length > 0 ? (
+                    <MarkdownContent
+                      content={item.note}
+                      variant="compact"
+                      className="mt-1 text-xs text-muted-foreground"
+                    />
+                  ) : null}
+                </>
+              )}
             </li>
           ))}
         </ul>

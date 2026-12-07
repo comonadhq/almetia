@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "specs": ["formal/b04-markdown-contract.md"],
+  "tests": [
+    "packages/ui/src/components/markdown.test.tsx",
+    "apps/app/src/test/web-reader.test.tsx",
+    "apps/app/src/test/markdown-surfaces.test.tsx",
+    "tooling/ui-controls.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B04-CONTENT-1",
+      "controls": ["b04-markdown-xss-gfm"]
+    },
+    {
+      "criterion": "B04-EDITOR-1",
+      "controls": [
+        "b04-tiptap-roundtrip",
+        "b04-mention-adapter",
+        "b04-echo-queue-mentions",
+        "raw-controls"
+      ]
+    },
+    {
+      "criterion": "B04-EDIT-1",
+      "controls": ["b04-edit-surfaces"]
+    },
+    {
+      "criterion": "B04-RENDER-1",
+      "controls": ["b04-render-surfaces", "b04-reader-offset-parity"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b09-reader-selection-marks",
+      "kind": "regression",
+      "reason": "Preserves the existing Web Reader selection anchoring suite in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b09-trpc-reader",
+      "kind": "regression",
+      "reason": "Preserves the existing Web Reader reading-progress sync suite in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b03-reader-polish",
+      "kind": "regression",
+      "reason": "Preserves the existing B03 Web Reader polish suite in apps/app/src/test/web-reader.test.tsx."
+    }
+  ]
+}

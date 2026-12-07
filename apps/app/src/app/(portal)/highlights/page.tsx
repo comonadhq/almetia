@@ -25,6 +25,8 @@ import {
   Field,
   FieldLabel,
   Input,
+  MarkdownContent,
+  MarkdownEditor,
   SegmentedControl,
   SegmentedControlIndicator,
   SegmentedControlItem,
@@ -166,11 +168,13 @@ function StandaloneHighlightFields({
   onChange,
   disabled = false,
   passagePlaceholder,
+  noteDocumentKey,
 }: {
   readonly draft: StandaloneDraft;
   readonly onChange: React.Dispatch<React.SetStateAction<StandaloneDraft>>;
   readonly disabled?: boolean;
   readonly passagePlaceholder?: string;
+  readonly noteDocumentKey: string;
 }) {
   return (
     <>
@@ -186,6 +190,22 @@ function StandaloneHighlightFields({
           placeholder={passagePlaceholder}
         />
       </Field>
+
+      <div className="flex flex-col gap-1.5">
+        <span className="text-sm font-medium text-foreground">
+          Reflection note
+        </span>
+        <MarkdownEditor
+          documentKey={noteDocumentKey}
+          value={draft.note}
+          onChange={(value) => onChange((prev) => ({ ...prev, note: value }))}
+          aria-label="Reflection note"
+          toolbar="compact"
+          disabled={disabled}
+          minHeightClassName="min-h-20"
+          placeholder="Optional reflection note"
+        />
+      </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
         <Field>
@@ -211,18 +231,6 @@ function StandaloneHighlightFields({
               ))}
             </SelectContent>
           </Select>
-        </Field>
-
-        <Field>
-          <FieldLabel>Reflection note</FieldLabel>
-          <Input
-            disabled={disabled}
-            value={draft.note}
-            onValueChange={(value) =>
-              onChange((prev) => ({ ...prev, note: value }))
-            }
-            placeholder="Optional reflection note"
-          />
         </Field>
 
         <Field>
@@ -363,7 +371,11 @@ function HighlightCard({
         </blockquote>
 
         {item.note ? (
-          <p className="text-sm text-muted-foreground">{item.note}</p>
+          <MarkdownContent
+            content={item.note}
+            variant="compact"
+            className="text-sm text-muted-foreground"
+          />
         ) : null}
 
         <HighlightAttributionMeta item={item} />
@@ -602,23 +614,30 @@ function EditStandaloneDialog({
                   }
                 />
               </Field>
-              <Field>
-                <FieldLabel>Reflection note</FieldLabel>
-                <Input
-                  disabled={saving}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-sm font-medium text-foreground">
+                  Reflection note
+                </span>
+                <MarkdownEditor
+                  documentKey={`edit-hl:${highlight?.id ?? "none"}`}
                   value={draft.note}
-                  onValueChange={(value) =>
+                  onChange={(value) =>
                     setDraft((prev) => ({ ...prev, note: value }))
                   }
+                  aria-label="Reflection note"
+                  toolbar="compact"
+                  disabled={saving}
+                  minHeightClassName="min-h-20"
                   placeholder="Optional reflection note"
                 />
-              </Field>
+              </div>
             </>
           ) : (
             <StandaloneHighlightFields
               draft={draft}
               onChange={setDraft}
               disabled={saving}
+              noteDocumentKey={`edit-standalone:${highlight?.id ?? "none"}`}
             />
           )}
 
@@ -790,6 +809,7 @@ function StandaloneCaptureCard({
               draft={draft}
               onChange={onDraftChange}
               disabled={saving}
+              noteDocumentKey="capture-standalone"
               passagePlaceholder="Save a quote, excerpt, or passage without needing a full Document..."
             />
 

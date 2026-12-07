@@ -29,13 +29,14 @@ import {
   Field,
   FieldLabel,
   Input,
+  MarkdownContent,
+  MarkdownEditor,
   Switch,
   SwitchThumb,
   Tabs,
   TabsList,
   TabsPanel,
   TabsTab,
-  Textarea,
   toast,
 } from "@almetia/ui";
 import {
@@ -461,14 +462,20 @@ function EditProjectDialog({
               onValueChange={setName}
             />
           </Field>
-          <Field>
-            <FieldLabel>Description</FieldLabel>
-            <Textarea
-              disabled={saving}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-foreground">
+              Description
+            </span>
+            <MarkdownEditor
+              documentKey={`edit-project:${projectId}`}
               value={description}
-              onValueChange={setDescription}
+              onChange={setDescription}
+              aria-label="Description"
+              toolbar="compact"
+              disabled={saving}
+              minHeightClassName="min-h-24"
             />
-          </Field>
+          </div>
           <div className="flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
             <Button type="submit" disabled={saving}>
@@ -670,7 +677,11 @@ function ProjectHighlightsSection({
                     </blockquote>
 
                     {hl.note ? (
-                      <p className="text-sm text-muted-foreground">{hl.note}</p>
+                      <MarkdownContent
+                        content={hl.note}
+                        variant="compact"
+                        className="text-sm text-muted-foreground"
+                      />
                     ) : null}
 
                     <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
@@ -752,9 +763,11 @@ function ProjectNotesSection({
                           <span>{note.title}</span>
                         </p>
                         {note.bodyMarkdown.trim().length > 0 ? (
-                          <p className="mt-1 line-clamp-3 text-sm text-muted-foreground">
-                            {note.bodyMarkdown}
-                          </p>
+                          <MarkdownContent
+                            content={note.bodyMarkdown}
+                            variant="compact"
+                            className="mt-1 line-clamp-3 text-sm text-muted-foreground"
+                          />
                         ) : null}
                       </div>
                       <Button
@@ -1422,9 +1435,10 @@ export default function ProjectDetailPage() {
           </Badge>
         </div>
         {detail.project.descriptionMarkdown.trim().length > 0 ? (
-          <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">
-            {detail.project.descriptionMarkdown}
-          </p>
+          <MarkdownContent
+            content={detail.project.descriptionMarkdown}
+            className="max-w-3xl text-sm leading-relaxed text-muted-foreground"
+          />
         ) : null}
         <div className="mt-1 flex flex-wrap gap-1.5">
           <Badge variant="outline">

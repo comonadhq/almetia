@@ -242,11 +242,12 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       expect(switchBounds.insideTrack).toBe(true);
 
       const passageField = page.getByLabel("Passage text");
-      const noteField = page.getByLabel("Reflection note");
+      const noteField = page.getByRole("textbox", { name: "Reflection note" });
       await passageField.fill(
         "A commonplace book turns fleeting passages into durable synthesis.",
       );
-      await noteField.fill("Conflicting draft reflection");
+      await noteField.click();
+      await noteField.pressSequentially("Conflicting draft reflection");
       await page
         .getByRole("button", { name: "Save Standalone Highlight" })
         .click();
@@ -255,7 +256,7 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await expect(passageField).toHaveValue(
         "A commonplace book turns fleeting passages into durable synthesis.",
       );
-      await expect(noteField).toHaveValue("Conflicting draft reflection");
+      await expect(noteField).toContainText("Conflicting draft reflection");
       const editLink = page.getByRole("link", {
         name: "Edit existing Highlight",
       });

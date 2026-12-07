@@ -15,6 +15,8 @@ import {
   FieldLabel,
   Input,
   Preferences,
+  parseAlmetiaMarkdownUri,
+  transformMarkdownUrl,
   usePreference,
 } from "@almetia/ui";
 import { Highlighter, X } from "lucide-react";
@@ -35,6 +37,79 @@ import {
   readerMeasureClass,
 } from "./reader-preferences";
 
+function resolveReaderSegmentHref(rawHref: string | null): {
+  readonly href: string;
+  readonly external: boolean;
+} | null {
+  if (rawHref === null) {
+    return null;
+  }
+  const almetiaLink = parseAlmetiaMarkdownUri(rawHref);
+  if (almetiaLink !== null) {
+    switch (almetiaLink.toType) {
+      case "document":
+        return { href: `/documents/${almetiaLink.toId}`, external: false };
+      case "highlight":
+        return {
+          href: `/highlights?edit=${encodeURIComponent(almetiaLink.toId)}`,
+          external: false,
+        };
+      case "note":
+        return { href: `/notes/${almetiaLink.toId}`, external: false };
+      default: {
+        const exhaustive: never = almetiaLink.toType;
+        return exhaustive;
+      }
+    }
+  }
+  const safeUrl = transformMarkdownUrl(rawHref);
+  if (safeUrl.length === 0) {
+    return null;
+  }
+  let external = false;
+  try {
+    const parsed = new URL(safeUrl);
+    external = parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    external = false;
+  }
+  return { href: safeUrl, external };
+}
+
+function renderStyledSegmentText(segment: ReaderBlockSegment): React.ReactNode {
+  let content: React.ReactNode = segment.text;
+  if (segment.code) {
+    content = (
+      <code className="rounded-xs bg-gray-alpha-100 px-1 py-0.5 font-mono text-[0.875em]">
+        {content}
+      </code>
+    );
+  }
+  if (segment.strike) {
+    content = <del className="line-through">{content}</del>;
+  }
+  if (segment.italic) {
+    content = <em className="italic">{content}</em>;
+  }
+  if (segment.bold) {
+    content = <strong className="font-semibold">{content}</strong>;
+  }
+  const resolvedHref = resolveReaderSegmentHref(segment.href);
+  if (resolvedHref !== null) {
+    return (
+      <a
+        href={resolvedHref.href}
+        target={resolvedHref.external ? "_blank" : undefined}
+        rel={resolvedHref.external ? "noopener noreferrer" : undefined}
+        className="font-medium text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
+      >
+        {content}
+      </a>
+    );
+  }
+  return content;
+}
+
 function ReaderBlockContent({
   segments,
   focusedHighlightId,
@@ -53,6 +128,7 @@ function ReaderBlockContent({
         const isFocusedHighlight =
           focusedHighlightId !== null &&
           segment.highlightIds.includes(focusedHighlightId);
+        const styledContent = renderStyledSegmentText(segment);
         if (segment.findMatchIndex !== null) {
           return (
             <mark
@@ -66,7 +142,7 @@ function ReaderBlockContent({
                 segment.isActiveMatch && "bg-amber-400 ring-1 ring-foreground",
               )}
             >
-              {segment.text}
+              {styledContent}
             </mark>
           );
         }
@@ -82,11 +158,11 @@ function ReaderBlockContent({
                 isFocusedHighlight && "ring-1 ring-foreground",
               )}
             >
-              {segment.text}
+              {styledContent}
             </mark>
           );
         }
-        return <span key={key}>{segment.text}</span>;
+        return <span key={key}>{styledContent}</span>;
       })}
     </>
   );

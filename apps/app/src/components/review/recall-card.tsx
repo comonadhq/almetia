@@ -9,6 +9,7 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  MarkdownContent,
 } from "@almetia/ui";
 import { Eye, SkipForward, Sparkles } from "lucide-react";
 import type { DailyReviewRecallItem } from "@/lib/api";
@@ -100,7 +101,7 @@ export function RecallCard({
           {card.mode === "cloze" ? (
             <ClozePrompt text={card.front} revealed={revealed} />
           ) : (
-            card.front
+            <MarkdownContent content={card.front} className="text-xl" />
           )}
         </div>
 
@@ -144,7 +145,11 @@ export function RecallCard({
         {revealed && card.back !== null && card.back.trim().length > 0 ? (
           <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
             <p className="font-medium text-foreground">Answer</p>
-            <p className="mt-1">{card.back}</p>
+            <MarkdownContent
+              content={card.back}
+              variant="compact"
+              className="mt-1"
+            />
           </div>
         ) : null}
 

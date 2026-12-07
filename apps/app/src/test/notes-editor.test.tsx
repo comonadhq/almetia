@@ -25,6 +25,33 @@ import {
 
 const ORIGINAL_FETCH = globalThis.fetch;
 
+async function appendInEditor(
+  user: ReturnType<typeof userEvent.setup>,
+  editor: HTMLElement,
+  text: string,
+): Promise<void> {
+  await user.click(editor);
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  let lastText: Text | null = null;
+  let current = walker.nextNode();
+  while (current !== null) {
+    if (current instanceof Text) {
+      lastText = current;
+    }
+    current = walker.nextNode();
+  }
+  if (lastText !== null) {
+    const range = document.createRange();
+    range.setStart(lastText, lastText.data.length);
+    range.collapse(true);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  }
+  await user.type(editor, text, { skipClick: true });
+}
+
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const SPACE_B = "22222222-2222-4222-8222-222222222222";
 const NOTE_ID = "33333333-3333-4333-8333-333333333333";
@@ -189,19 +216,22 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
 
     const expectedLink = `[Spaced Repetition Systems](almetia://document/${DOC_ID}?rel=supports)`;
     await waitFor(() => {
-      if (!(editor instanceof HTMLTextAreaElement)) {
-        throw new Error("Expected textarea");
-      }
-      expect(editor.value).toContain(expectedLink);
+      const insertedAnchor = editor.querySelector(
+        `a[href="almetia://document/${DOC_ID}?rel=supports"]`,
+      );
+      expect(insertedAnchor?.textContent).toBe("Spaced Repetition Systems");
     });
 
-    const previewSwitch = screen.getByRole("switch", {
-      name: "Live Markdown preview",
-    });
-    await user.click(previewSwitch);
-    await waitFor(() => {
-      expect(screen.getByTestId("note-markdown-preview")).toBeTruthy();
-    });
+    expect(
+      screen.queryByRole("switch", { name: "Live Markdown preview" }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Raw Markdown" }));
+    const rawBody = screen.getByRole("textbox", { name: "Note body" });
+    expect(rawBody).toHaveProperty(
+      "value",
+      expect.stringContaining(expectedLink),
+    );
+    await user.click(screen.getByRole("button", { name: "Rich editor" }));
 
     await user.click(screen.getByRole("button", { name: "Save Note" }));
     await waitFor(() => {
@@ -297,10 +327,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       name: "Note body",
     });
     await waitFor(() => {
-      if (!(reloadedEditor instanceof HTMLTextAreaElement)) {
-        throw new Error("Expected textarea");
-      }
-      expect(reloadedEditor.value).toContain("Offline edit saved.");
+      expect(reloadedEditor.textContent).toContain("Offline edit saved.");
       expect(screen.getByText("Offline draft queued")).toBeTruthy();
     });
 
@@ -488,10 +515,9 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
 
     const editor = await screen.findByRole("textbox", { name: "Note body" });
     await waitFor(() => {
-      if (!(editor instanceof HTMLTextAreaElement)) {
-        throw new Error("Expected textarea");
-      }
-      expect(editor.value).toBe("Draft preserved while API is unreachable.");
+      expect(editor.textContent).toBe(
+        "Draft preserved while API is unreachable.",
+      );
       expect(screen.getByText("Offline draft queued")).toBeTruthy();
     });
     detailRender.unmount();
@@ -595,10 +621,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
 
     const editor = await screen.findByRole("textbox", { name: "Note body" });
     await waitFor(() => {
-      if (!(editor instanceof HTMLTextAreaElement)) {
-        throw new Error("Expected textarea");
-      }
-      expect(editor.value).toBe("Draft based on rev A.");
+      expect(editor.textContent).toBe("Draft based on rev A.");
     });
 
     await user.click(editor);
@@ -620,10 +643,9 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     );
     await waitFor(() => {
       const reconciled = screen.getByRole("textbox", { name: "Note body" });
-      if (!(reconciled instanceof HTMLTextAreaElement)) {
-        throw new Error("Expected textarea");
-      }
-      expect(reconciled.value).toBe("Server revision B from another device.");
+      expect(reconciled.textContent).toBe(
+        "Server revision B from another device.",
+      );
     });
 
     await user.click(
@@ -728,8 +750,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     const editor = await screen.findByRole("textbox", { name: "Note body" });
     expect(notesGetCalls).toBe(1);
 
-    await user.click(editor);
-    await user.type(editor, " Unsaved local typing.");
+    await appendInEditor(user, editor, " Unsaved local typing.");
 
     await act(async () => {
       window.dispatchEvent(new Event("online"));
@@ -737,10 +758,9 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
     expect(notesGetCalls).toBe(1);
     const afterEmptyOnline = screen.getByRole("textbox", { name: "Note body" });
-    if (!(afterEmptyOnline instanceof HTMLTextAreaElement)) {
-      throw new Error("Expected textarea");
-    }
-    expect(afterEmptyOnline.value).toBe("Initial text. Unsaved local typing.");
+    expect(afterEmptyOnline.textContent).toBe(
+      "Initial text. Unsaved local typing.",
+    );
 
     await saveOfflineNoteDraft({
       spaceId: SPACE_A,
@@ -760,10 +780,9 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     const afterForeignFlush = screen.getByRole("textbox", {
       name: "Note body",
     });
-    if (!(afterForeignFlush instanceof HTMLTextAreaElement)) {
-      throw new Error("Expected textarea");
-    }
-    expect(afterForeignFlush.value).toBe("Initial text. Unsaved local typing.");
+    expect(afterForeignFlush.textContent).toBe(
+      "Initial text. Unsaved local typing.",
+    );
 
     await user.click(
       screen.getByRole("button", { name: "Save Offline Draft" }),
@@ -773,8 +792,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
 
     const editorAfterDraft = screen.getByRole("textbox", { name: "Note body" });
-    await user.click(editorAfterDraft);
-    await user.type(editorAfterDraft, " Even newer unsaved text.");
+    await appendInEditor(user, editorAfterDraft, " Even newer unsaved text.");
 
     await act(async () => {
       window.dispatchEvent(new Event("online"));
@@ -783,10 +801,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
     });
     const afterDirtyFlush = screen.getByRole("textbox", { name: "Note body" });
-    if (!(afterDirtyFlush instanceof HTMLTextAreaElement)) {
-      throw new Error("Expected textarea");
-    }
-    expect(afterDirtyFlush.value).toBe(
+    expect(afterDirtyFlush.textContent).toBe(
       "Initial text. Unsaved local typing. Even newer unsaved text.",
     );
   });
@@ -913,15 +928,14 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     const reopenedBody = screen.getByRole("textbox", { name: "Note body" });
     expect(reopenedTitle).toHaveProperty("value", "Offline New Draft");
     expect(reopenedSlug).toHaveProperty("value", "offline-new-draft");
-    expect(reopenedBody).toHaveProperty("value", "First draft paragraph.");
+    expect(reopenedBody.textContent).toBe("First draft paragraph.");
     expect(screen.getByRole("alert").textContent).toContain(
       "A Note with this slug already exists",
     );
 
     await user.clear(reopenedSlug);
     await user.type(reopenedSlug, "offline-new-draft-2");
-    await user.click(reopenedBody);
-    await user.type(reopenedBody, " Resumed offline.");
+    await appendInEditor(user, reopenedBody, " Resumed offline.");
     await user.click(
       screen.getByRole("button", { name: "Save Offline Draft" }),
     );
@@ -1047,10 +1061,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     const saveNoteButton = await screen.findByRole("button", {
       name: "Save Note",
     });
-    expect(bodyInput).toHaveProperty(
-      "value",
-      "First line. Second unsaved line.",
-    );
+    expect(bodyInput.textContent).toBe("First line. Second unsaved line.");
 
     await user.click(
       screen.getByRole("button", { name: "Save Offline Draft" }),
@@ -1376,8 +1387,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(screen.getByRole("button", { name: "Save Note" })).toBeTruthy();
     });
     const survivingBody = screen.getByRole("textbox", { name: "Note body" });
-    expect(survivingBody).toHaveProperty(
-      "value",
+    expect(survivingBody.textContent).toBe(
       "Initial saved line. Typed while flushing.",
     );
     indexRender.unmount();
@@ -1455,8 +1465,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     const detailBody = await screen.findByRole("textbox", {
       name: "Note body",
     });
-    await user.click(detailBody);
-    await user.type(detailBody, " Draft edit.");
+    await appendInEditor(user, detailBody, " Draft edit.");
     await user.click(
       screen.getByRole("button", { name: "Save Offline Draft" }),
     );
@@ -1469,8 +1478,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     );
     await detailPushStarted;
 
-    await user.click(detailBody);
-    await user.type(detailBody, " Typed during detail flush.");
+    await appendInEditor(user, detailBody, " Typed during detail flush.");
 
     await act(async () => {
       resolveDetailPush?.();
@@ -1482,8 +1490,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     const survivingDetailBody = screen.getByRole("textbox", {
       name: "Note body",
     });
-    expect(survivingDetailBody).toHaveProperty(
-      "value",
+    expect(survivingDetailBody.textContent).toBe(
       "Server line. Draft edit. Typed during detail flush.",
     );
   });
@@ -1638,8 +1645,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(screen.getByText("Edit Evergreen Note")).toBeTruthy();
     });
     expect(testNavigation.pushed).toEqual([]);
-    expect(screen.getByRole("textbox", { name: "Note body" })).toHaveProperty(
-      "value",
+    expect(screen.getByRole("textbox", { name: "Note body" }).textContent).toBe(
       "Initial line. Typed while creating.",
     );
 

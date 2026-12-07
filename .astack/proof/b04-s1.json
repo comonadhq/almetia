@@ -1,0 +1,361 @@
+{
+  "version": 1,
+  "change": "b04-s1",
+  "base": "4a72b0980098dffc829fccd00406df60b183ab39",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "formal/B04Markdown.tla",
+      "obligation": "B04-EDITOR-1"
+    },
+    {
+      "path": "formal/B04Markdown.cfg",
+      "obligation": "B04-EDITOR-1"
+    },
+    {
+      "path": "formal/b04-markdown-contract.md",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "formal/b04-markdown-links.json",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "packages/ui/package.json",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "packages/ui/src/index.ts",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "packages/ui/src/components/markdown-content.tsx",
+      "obligation": "B04-CONTENT-1"
+    },
+    {
+      "path": "packages/ui/src/components/markdown-editor.tsx",
+      "obligation": "B04-EDITOR-1"
+    },
+    {
+      "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
+      "obligation": "B04-EDITOR-1"
+    },
+    {
+      "path": "packages/ui/src/components/markdown.test.tsx",
+      "obligation": "B04-EDITOR-1"
+    },
+    {
+      "path": "packages/ui/src/test/setup.ts",
+      "obligation": "B04-EDITOR-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.ts",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.test.ts",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/notes/note-editor.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/components/notes/note-backlinks.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/review/reflect-card.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/components/review/recall-card.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/review/rediscover-card.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/review/pending-agent-grades.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/digest-preferences-card.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/ghostreader/ghostreader-renderer.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/ghostreader/reader-margin-intelligence.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-anchors.ts",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/page.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/page.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/test/setup.ts",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/test/notes-editor.test.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/test/portal-m2.test.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/test/review-session.test.tsx",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "apps/app/src/test/markdown-surfaces.test.tsx",
+      "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-evergreen-notes.spec.ts",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "B04-EDIT-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/ui/src/components/markdown-editor.tsx",
+      "symbol": "MarkdownEditor"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Project",
+      "Evergreen Note",
+      "Recall Card"
+    ],
+    "invariants": [
+      {
+        "name": "MarkdownEditor always hydrates ProseMirror on entry to rich mode, settles to the controlled prop value, and never enters rich mode on lossy Markdown without explicit confirmation",
+        "modelRef": "RichEditorHydratedAndNoSilentLoss"
+      },
+      {
+        "name": "MarkdownEditor resets ProseMirror undo history across documentKey switches even when switching through raw mode",
+        "modelRef": "NoCrossDocumentUndo"
+      },
+      {
+        "name": "MarkdownEditor avoids no-op writes on mount or external sync and suppresses @ mentions outside prose",
+        "modelRef": "NoOpMountAndCodeSafeMention"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D5"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b04-markdown-links.json",
+      "criteria": [
+        "B04-CONTENT-1",
+        "B04-EDITOR-1",
+        "B04-EDIT-1",
+        "B04-RENDER-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "MarkdownContentProps",
+        "link": {
+          "path": "packages/ui/src/components/markdown-content.tsx",
+          "symbol": "MarkdownContentProps"
+        }
+      },
+      {
+        "name": "MarkdownEditorProps",
+        "link": {
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "MarkdownEditorProps"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "roundTripWysiwyg",
+        "from": "MarkdownEditorProps",
+        "to": "MarkdownContentProps",
+        "link": {
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "roundTripWysiwyg"
+        },
+        "effects": []
+      },
+      {
+        "name": "renderMarkdownAst",
+        "from": "MarkdownContentProps",
+        "to": "MarkdownContentProps",
+        "link": {
+          "path": "packages/ui/src/components/markdown-content.tsx",
+          "symbol": "renderMarkdownAst"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Normalized Markdown equality across safe WYSIWYG round-trips and byte-identical UTF-16 plainText and DOM offset equality across styled ReaderSurface segments",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b04-tiptap-roundtrip"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b04-markdown-xss-gfm"
+      }
+    ],
+    "typedWitness": "packages/ui/src/index.ts"
+  },
+  "abstraction": {
+    "hides": "Custom allowlist URL sanitization with destination encoding across react-markdown and Tiptap, D3 remote-image blocking without nested anchors, lossy-syntax raw fallback with confirmation dialog, mode latching across raw edits, ProseMirror history reset on documentKey switch, filterTransaction maxLength enforcement, settled echo-queue cleanup, code- and link-safe TriggerMenu adapters, and single-pass linear inline style span projection inside reader-text.ts.",
+    "callersKnow": [
+      "MarkdownContent renders GFM Markdown with zero dangerouslySetInnerHTML, renders default and resolver-enriched HoverCards for canonical almetia:// links, blocks unsafe or protocol-relative URLs, and blocks remote images by default without nested anchors.",
+      "MarkdownEditor opens in Geist WYSIWYG mode by default for clean Markdown (H1-H6), falls back to raw mode with confirmation before switching lossy documents to rich mode, hydrates ProseMirror on raw-to-rich entry, isolates undo history per documentKey, enforces maxLength at the ProseMirror transaction boundary, suppresses @ mentions in code or links, and guards Mod-Enter against IME composition, repeat, and disabled states.",
+      "projectMarkdownToReaderText emits non-overlapping global UTF-16 inlineSpans in linear time without changing plainText or block offsets, and ReaderSurface renders semantic inline styles inside Highlight and Find marks with exact DOM offset parity."
+    ],
+    "deletionTest": "Removing raw-to-rich ProseMirror hydration, lossy switch confirmation, EditorState history reset on documentKey change, filterTransaction maxLength enforcement, transformMarkdownUrl destination encoding, or linear literal restoration reintroduces blank rich editors, silent lossy conversion, cross-document undo corruption, over-limit divergence, broken links, or quadratic Reader stalls.",
+    "alternatives": [
+      {
+        "name": "Use react-markdown defaultUrlTransform or rehype-raw with dangerouslySetInnerHTML",
+        "rejectedBecause": "Decision D1 rejects defaultUrlTransform because it strips almetia:// links and permits protocol-relative //host URLs, and rejects raw HTML injection under react-doctor."
+      },
+      {
+        "name": "Replace ReaderSurface with react-markdown instead of extending reader-text.ts with inlineSpans",
+        "rejectedBecause": "Decision D2 preserves ReaderSurface so stored Highlight UTF-16 offsets and Find mark segmentation remain byte-identical across existing Snapshots."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "MarkdownEditor"
+        },
+        "modelAction": "SwitchRawToRichClean"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "MarkdownEditor"
+        },
+        "modelAction": "ConfirmSwitchRawToRichLossy"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "MarkdownEditor"
+        },
+        "modelAction": "SwitchDocument"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
+          "symbol": "createTiptapTriggerAdapter"
+        },
+        "modelAction": "TriggerMention"
+      }
+    ],
+    "omitted": [
+      "Full ProseMirror DOM reconciliation, URL allowlist sanitization, ReaderSurface UTF-16 offset parity, and Geist typography are verified by mounted jsdom bun tests, react-doctor, oxlint, and live headless Chromium runs rather than the discrete TLA+ editor state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B04Markdown.tla",
+    "config": "formal/B04Markdown.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B04 MarkdownEditor state model over 2 document keys, clean/lossy syntax transitions, raw/wysiwyg mode latching, explicit lossy confirmation, 2-deep in-flight echo queues, deferred history reset, and prose/code/link cursor contexts."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "RichEditorHydratedAndNoSilentLoss",
+      "NoCrossDocumentUndo",
+      "NoOpMountAndCodeSafeMention"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B04Markdown.tla",
+    "action": "SwitchRawToRichClean",
+    "original": "  /\\ pmVal' = propVal",
+    "replacement": "  /\\ pmVal' = pmVal",
+    "defect": "Skipping ProseMirror hydration on SwitchRawToRichClean leaves pmVal stale (-1) after raw edits removed lossy syntax, reproducing a blank rich editor that wipes the draft on the next keystroke.",
+    "expect": {
+      "kind": "invariant",
+      "name": "RichEditorHydratedAndNoSilentLoss"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks ProseMirror hydration across raw-to-rich switches, explicit lossy-switch confirmation, cross-document undo history isolation, no-op mount writes, and code-safe @ mentions.",
+    "URL allowlist sanitization, remote-image blocking, GFM tables, XSS DOM checks, B15 corpus round-trips, maxLength boundary enforcement, Mod-Enter shortcut guards, Reader UTF-16 offset parity, zero raw HTML controls, and real browser layout are proved by committed bun test suites, react-doctor, oxlint, typecheck, and live Chromium verification."
+  ]
+}
