@@ -7,6 +7,7 @@ import {
 } from "@almetia/schemas";
 import { z } from "zod";
 import {
+  ensureReflectSourceCitation,
   type ReflectDraftInput,
   type SavedReflectNote,
   submitReflectWithCitation,
@@ -44,6 +45,7 @@ import {
   readOfflineStoreSpaceId,
   resetDefaultOfflineStoreForTests,
   saveOfflineNoteDraft,
+  stripNoteReferences,
 } from "@/lib/offline-store";
 import {
   act,
@@ -2663,5 +2665,29 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       "Cites Also Deleted.",
     ]);
     expect(pushedLinks).toEqual([undefined, undefined]);
+  });
+
+  test("inserts the Reflect source citation outside an unclosed Markdown code fence so parseNoteReferences and recovery still see it", () => {
+    const bodyWithUnclosedFence = "Notes:\n```ts\nconst spacing = true;";
+    const cited = ensureReflectSourceCitation(bodyWithUnclosedFence, {
+      kind: "highlight",
+      highlightId: HIGHLIGHT_1,
+    });
+
+    expect(cited.citationInserted).toBe(true);
+    expect(parseNoteReferences(cited.bodyMarkdown)).toEqual([
+      expect.objectContaining({
+        label: "Source",
+        toType: "highlight",
+        toId: HIGHLIGHT_1,
+        relation: "supports",
+      }),
+    ]);
+
+    const stripped = stripNoteReferences(cited.bodyMarkdown, {
+      targetKeys: new Set([`highlight:${HIGHLIGHT_1}`]),
+      removeTrailingAutoSourceKey: `highlight:${HIGHLIGHT_1}`,
+    });
+    expect(stripped).toBe(bodyWithUnclosedFence);
   });
 });

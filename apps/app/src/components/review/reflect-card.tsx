@@ -214,9 +214,13 @@ export function ensureReflectSourceCitation(
     relation: sourceLink.relation,
   });
   const trimmedEnd = bodyMarkdown.trimEnd();
+  const appended =
+    trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${citation}` : citation;
+  const appendedParsed = parseNoteReferences(appended).some(
+    (ref) => ref.toType === sourceLink.toType && ref.toId === sourceLink.toId,
+  );
   return {
-    bodyMarkdown:
-      trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${citation}` : citation,
+    bodyMarkdown: appendedParsed ? appended : `${citation}\n\n${bodyMarkdown}`,
     sourceLink,
     citationInserted: true,
   };

@@ -336,13 +336,19 @@ export function stripNoteReferences(
     const lineStart = markdown.lastIndexOf("\n", ref.startOffset - 1) + 1;
     const beforeOnLine = markdown.slice(lineStart, ref.startOffset);
     const afterRef = markdown.slice(ref.endOffset);
-    const isTrailingAutoSource =
+    const isAutoSourceRef =
       removeTrailingAutoSourceKey !== undefined &&
       key === removeTrailingAutoSourceKey &&
       ref.label === "Source" &&
-      ref.relation === "supports" &&
+      ref.relation === "supports";
+    const isTrailingAutoSource =
+      isAutoSourceRef &&
       beforeOnLine.length === 0 &&
       afterRef.trim().length === 0;
+    const isLeadingAutoSource =
+      isAutoSourceRef &&
+      ref.startOffset === 0 &&
+      (afterRef.startsWith("\n\n") || afterRef.startsWith("\n"));
 
     if (isTrailingAutoSource) {
       let cutStart = lineStart;
@@ -353,6 +359,10 @@ export function stripNoteReferences(
       }
       output += markdown.slice(cursor, Math.max(cursor, cutStart));
       cursor = markdown.length;
+    } else if (isLeadingAutoSource) {
+      cursor = afterRef.startsWith("\n\n")
+        ? ref.endOffset + 2
+        : ref.endOffset + 1;
     } else {
       output += markdown.slice(cursor, ref.startOffset) + ref.label;
       cursor = ref.endOffset;
