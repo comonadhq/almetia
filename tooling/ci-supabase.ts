@@ -306,6 +306,7 @@ export async function waitForStorageBucketReady(
   const deadline = Date.now() + timeoutMs;
   let lastError = "storage not ready";
   while (Date.now() < deadline) {
+    let bucketPublicViolation = false;
     try {
       const response = await fetch(endpoint, {
         headers: {
@@ -320,24 +321,23 @@ export async function waitForStorageBucketReady(
         );
         if (parsed.success && parsed.data.id === bucketId) {
           if (parsed.data.public) {
-            throw new Error(
-              `Storage container ${bucketId} must be private (public=false)`,
-            );
+            bucketPublicViolation = true;
+          } else {
+            return;
           }
-          return;
+        } else {
+          lastError = "unexpected bucket metadata response";
         }
-        lastError = "unexpected bucket metadata response";
       } else {
         lastError = `HTTP ${String(response.status)}`;
       }
     } catch (err) {
-      if (
-        err instanceof Error &&
-        err.message.includes("must be private (public=false)")
-      ) {
-        throw err;
-      }
       lastError = err instanceof Error ? err.message : "network error";
+    }
+    if (bucketPublicViolation) {
+      throw new Error(
+        `Storage container ${bucketId} must be private (public=false)`,
+      );
     }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 500));
   }

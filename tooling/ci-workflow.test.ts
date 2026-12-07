@@ -171,6 +171,17 @@ describe("tooling/ci-workflow", () => {
     expect(normalizeNeeds(parsed.jobs["test-storage"]?.needs)).toEqual([
       "select-tests",
     ]);
+    const storageSteps = parsed.jobs["test-storage"]?.steps ?? [];
+    const storageSkipStep = storageSteps.find((step) =>
+      step.name?.includes("Skip storage suite"),
+    );
+    expect(storageSkipStep?.if ?? "").toContain("mode != 'full'");
+    const storageFailStep = storageSteps.find(
+      (step) =>
+        (step.if ?? "").includes("mode == 'full'") &&
+        (step.if ?? "").includes("run_storage != 'true'"),
+    );
+    expect(storageFailStep?.run ?? "").toContain("exit 1");
     expect(normalizeNeeds(parsed.jobs["test-ui-shard"]?.needs)).toEqual([
       "select-tests",
     ]);

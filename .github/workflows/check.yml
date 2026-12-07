@@ -213,8 +213,13 @@ jobs:
       SUPABASE_JWKS_URL: http://127.0.0.1:24921/auth/v1/.well-known/jwks.json
     steps:
       - name: Skip storage suite when no storage tests are affected
-        if: ${{ needs.select-tests.outputs.run_storage != 'true' }}
+        if: ${{ needs.select-tests.outputs.run_storage != 'true' && needs.select-tests.outputs.mode != 'full' }}
         run: echo "No storage tests affected on this pull_request (${{ needs.select-tests.outputs.reason }})."
+      - name: Fail if full run selected zero storage tests
+        if: ${{ needs.select-tests.outputs.run_storage != 'true' && needs.select-tests.outputs.mode == 'full' }}
+        run: |
+          echo "Full CI run selected 0 storage tests." >&2
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
         with:

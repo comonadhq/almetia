@@ -85,6 +85,16 @@ export type AffectedSelectionResult =
       readonly dbFiles: readonly string[];
       readonly uiFiles: readonly string[];
       readonly storageFiles: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly mode: "full";
+      readonly reason: "empty-storage-suite";
+      readonly unmatchedSourceFiles: readonly string[];
+      readonly unitFiles: readonly string[];
+      readonly dbFiles: readonly string[];
+      readonly uiFiles: readonly string[];
+      readonly storageFiles: readonly string[];
     };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -445,16 +455,32 @@ export function selectAffectedTests(
   input: AffectedSelectionInput,
 ): AffectedSelectionResult {
   const allStorageFiles = input.allStorageFiles ?? [];
-  if (input.eventName !== "pull_request") {
+  const makeFullResult = (reason: string): AffectedSelectionResult => {
+    if (allStorageFiles.length === 0) {
+      return {
+        ok: false,
+        mode: "full",
+        reason: "empty-storage-suite",
+        unmatchedSourceFiles: [],
+        unitFiles: [...input.allUnitFiles].sort(),
+        dbFiles: [...input.allDbFiles].sort(),
+        uiFiles: [...input.allUiFiles].sort(),
+        storageFiles: [],
+      };
+    }
     return {
       ok: true,
       mode: "full",
-      reason: `event:${input.eventName}`,
+      reason,
       unitFiles: [...input.allUnitFiles].sort(),
       dbFiles: [...input.allDbFiles].sort(),
       uiFiles: [...input.allUiFiles].sort(),
       storageFiles: [...allStorageFiles].sort(),
     };
+  };
+
+  if (input.eventName !== "pull_request") {
+    return makeFullResult(`event:${input.eventName}`);
   }
 
   const normalizedChanged = [
@@ -463,15 +489,7 @@ export function selectAffectedTests(
 
   for (const changedFile of normalizedChanged) {
     if (matchesAnyGlob(changedFile, input.config.fullSuiteGlobs)) {
-      return {
-        ok: true,
-        mode: "full",
-        reason: `full-suite-trigger:${changedFile}`,
-        unitFiles: [...input.allUnitFiles].sort(),
-        dbFiles: [...input.allDbFiles].sort(),
-        uiFiles: [...input.allUiFiles].sort(),
-        storageFiles: [...allStorageFiles].sort(),
-      };
+      return makeFullResult(`full-suite-trigger:${changedFile}`);
     }
   }
 
@@ -645,9 +663,11 @@ if (import.meta.main) {
   process.stdout.write(`${JSON.stringify(selection, null, 2)}\n`);
 
   if (!selection.ok) {
-    process.stderr.write(
-      `FAIL-SAFE GUARD: source files changed (${selection.unmatchedSourceFiles.join(", ")}) selected 0 tests. Add test coverage or add the path to tooling/ci/full-suite-inputs.json.\n`,
-    );
+    const detail =
+      selection.reason === "empty-storage-suite"
+        ? "FAIL-SAFE GUARD: full CI run discovered 0 storage test files under tooling/storage/*.storage.test.ts.\n"
+        : `FAIL-SAFE GUARD: source files changed (${selection.unmatchedSourceFiles.join(", ")}) selected 0 tests. Add test coverage or add the path to tooling/ci/full-suite-inputs.json.\n`;
+    process.stderr.write(detail);
     process.exit(1);
   }
 

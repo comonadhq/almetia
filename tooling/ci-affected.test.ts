@@ -446,6 +446,16 @@ describe("tooling/ci-affected", () => {
       rmSync(tempRepo, { recursive: true, force: true });
     }
 
+    const emptyFullStorage = selectAffectedTests({
+      eventName: "merge_group",
+      changedFiles: [],
+      ...graph,
+      allStorageFiles: [],
+      config,
+    });
+    expect(emptyFullStorage.ok).toBe(false);
+    expect(emptyFullStorage.reason).toBe("empty-storage-suite");
+
     const isolatedDir = mkdtempSync(join(tmpdir(), "almetia-ci-no-nm-"));
     try {
       const isolatedTooling = join(isolatedDir, "tooling");
