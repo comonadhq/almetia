@@ -2690,4 +2690,91 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     });
     expect(stripped).toBe(bodyWithUnclosedFence);
   });
+
+  test("preserves Reflect recovery metadata across offline NoteEditor edits and recomputes recovery body from edited text", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const sourceLink = {
+      toType: "highlight" as const,
+      toId: HIGHLIGHT_1,
+      relation: "supports" as const,
+    };
+    const deletedNoteId = "77777777-7777-4777-8777-777777777725";
+
+    const queuedNormal = await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Queued reflection",
+      slug: "queued-reflection",
+      bodyMarkdown: `Initial thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+    });
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      draftKey: queuedNormal.draftKey,
+      noteId: null,
+      title: "Queued reflection",
+      slug: queuedNormal.slug,
+      bodyMarkdown: `Edited thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+    });
+
+    const queuedSourceDeleted = await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Source-deleted reflection",
+      slug: "source-deleted-reflection",
+      bodyMarkdown: `Draft.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+      initialRecovery: {
+        stage: "stripped_all",
+        bodyMarkdown: "Draft.",
+        includeLinks: false,
+      },
+    });
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      draftKey: queuedSourceDeleted.draftKey,
+      noteId: null,
+      title: "Source-deleted reflection",
+      slug: queuedSourceDeleted.slug,
+      bodyMarkdown: `Edited draft with [Broken](almetia://note/${deletedNoteId}).`,
+    });
+
+    const appliedBodiesBySlug = new Map<string, string>();
+    const flush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          if (
+            parseNoteReferences(bodyMarkdown).length > 0 ||
+            (op.links?.length ?? 0) > 0
+          ) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          appliedBodiesBySlug.set(op.slug, bodyMarkdown);
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId:
+              op.slug === queuedNormal.slug
+                ? "99999999-9999-4999-8999-999999999925"
+                : "99999999-9999-4999-8999-999999999926",
+          };
+        }),
+      }),
+    });
+
+    expect(flush.flushedCount).toBe(2);
+    expect(flush.errorCount).toBe(0);
+    expect(appliedBodiesBySlug.get(queuedNormal.slug)).toBe("Edited thought.");
+    expect(appliedBodiesBySlug.get(queuedSourceDeleted.slug)).toBe(
+      "Edited draft with Broken.",
+    );
+  });
 });

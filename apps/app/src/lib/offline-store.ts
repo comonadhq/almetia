@@ -1684,17 +1684,72 @@ export function createOfflineStore(options?: {
           }
           resolvedSlug = allocateAvailableNoteSlug(resolvedSlug, occupiedSlugs);
         }
-        const parsedLinks =
-          input.links !== undefined
-            ? OfflineNoteLinksSchema.parse(input.links)
+        const existingDraft = existingDrafts.find(
+          (existing) =>
+            existing.spaceId === input.spaceId &&
+            existing.draftKey === draftKey,
+        );
+        const existingReflectLinks =
+          existingDraft !== undefined &&
+          existingDraft.noteId === null &&
+          (input.noteId ?? null) === null &&
+          existingDraft.links !== undefined &&
+          existingDraft.links.length > 0
+            ? existingDraft.links
             : undefined;
-        const parsedRecovery =
-          input.initialRecovery !== undefined
-            ? OfflineNoteDraftRecoverySchema.parse({
-                ...input.initialRecovery,
-                clientOpId: createDraftOpId(),
-              })
-            : undefined;
+        const existingSourceDeleted =
+          existingDraft?.recovery?.stage === "stripped_source_deleted" ||
+          (existingDraft?.recovery?.stage === "stripped_all" &&
+            !existingDraft.recovery.includeLinks);
+
+        let parsedLinks: NoteLinkInput[] | undefined;
+        if (input.links !== undefined) {
+          parsedLinks = OfflineNoteLinksSchema.parse(input.links);
+        } else if (existingReflectLinks !== undefined) {
+          if (existingSourceDeleted) {
+            parsedLinks = [...existingReflectLinks];
+          } else {
+            const editedRefs = parseNoteReferences(input.bodyMarkdown);
+            const stillCited = existingReflectLinks.filter((link) =>
+              editedRefs.some(
+                (ref) =>
+                  ref.toType === link.toType &&
+                  ref.toId === link.toId.toLowerCase(),
+              ),
+            );
+            parsedLinks = stillCited.length > 0 ? [...stillCited] : undefined;
+          }
+        }
+
+        let parsedRecovery: OfflineNoteDraftRecovery | undefined;
+        if (input.initialRecovery !== undefined) {
+          parsedRecovery = OfflineNoteDraftRecoverySchema.parse({
+            ...input.initialRecovery,
+            clientOpId: createDraftOpId(),
+          });
+        } else if (
+          existingReflectLinks !== undefined &&
+          existingSourceDeleted &&
+          parsedLinks !== undefined &&
+          parsedLinks.length > 0
+        ) {
+          const candidate = computeNextReflectRecoveryStep({
+            originalBodyMarkdown: input.bodyMarkdown,
+            sourceLinks: parsedLinks,
+            currentStage: "initial",
+          });
+          if (candidate !== null) {
+            parsedRecovery = OfflineNoteDraftRecoverySchema.parse({
+              stage:
+                candidate.stage === "stripped_all"
+                  ? "stripped_all"
+                  : "stripped_source_deleted",
+              clientOpId: createDraftOpId(),
+              bodyMarkdown: candidate.bodyMarkdown,
+              includeLinks: false,
+            });
+          }
+        }
         const draft: OfflineNoteDraft = {
           draftKey,
           spaceId: input.spaceId,
