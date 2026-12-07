@@ -1901,7 +1901,7 @@ export const appRouter = createTRPCRouter({
           tool: "documents_list",
           title: "List Documents",
           description:
-            "Lists Documents in the active Space, newest update first, filtered by readingStatus and brainStatus. Set excludeDiscarded to drop discarded Documents. Pass nextCursor back as cursor to read the next page.",
+            "Lists Documents in the active Space, newest update first, filtered by readingStatus, brainStatus, and kind. Set excludeDiscarded to drop discarded Documents. Pass nextCursor back as cursor to read the next page.",
           readOnly: true,
         },
         scope: "documents:read",
@@ -1935,6 +1935,9 @@ export const appRouter = createTRPCRouter({
               }
               if (input.brainStatus !== undefined) {
                 conditions.push(eq(documents.brainStatus, input.brainStatus));
+              }
+              if (input.kind !== undefined) {
+                conditions.push(eq(documents.kind, input.kind));
               }
               if (input.excludeDiscarded === true) {
                 conditions.push(ne(documents.readingStatus, "discarded"));

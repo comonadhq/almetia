@@ -1947,19 +1947,26 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       jobTransport: createInMemoryJobTransport(),
     });
     const inserted = await spaceDb.client<
-      { id: string; reading_status: string }[]
+      { id: string; reading_status: string; kind: string }[]
     >`
       insert into public.documents (space_id, kind, title, reading_status)
-      select ${librarySpaceId}, 'web', 'Library ' || n,
+      select ${librarySpaceId},
+        case when n > 105 then 'pdf' else 'web' end,
+        'Library ' || n,
         case when n <= 5 then 'discarded' when n % 3 = 0 then 'later' else 'inbox' end
       from generate_series(1, 110) as n
-      returning id, reading_status
+      returning id, reading_status, kind
     `;
     const expectedIds = inserted
       .filter((row) => row.reading_status !== "discarded")
       .map((row) => row.id)
       .sort();
+    const expectedPdfIds = inserted
+      .filter((row) => row.reading_status !== "discarded" && row.kind === "pdf")
+      .map((row) => row.id)
+      .sort();
     expect(expectedIds).toHaveLength(105);
+    expect(expectedPdfIds).toHaveLength(5);
 
     const PageSchema = z.object({
       documents: z.array(
@@ -2096,5 +2103,15 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         .map((doc) => doc.id)
         .sort(),
     ).toEqual(expectedIds);
+
+    const pdfResp = await app.request(
+      "/v1/documents?excludeDiscarded=true&kind=pdf&limit=25",
+      { headers: { authorization: `Bearer ${jwtLibrary}` } },
+    );
+    expect(pdfResp.status).toBe(200);
+    const pdfPage = PageSchema.parse(await pdfResp.json());
+    expect(pdfPage.documents.map((doc) => doc.id).sort()).toEqual(
+      expectedPdfIds,
+    );
   });
 });

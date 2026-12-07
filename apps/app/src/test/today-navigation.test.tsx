@@ -352,6 +352,25 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
         if (
           typeof input === "object" &&
           input !== null &&
+          "kind" in input &&
+          input.kind === "pdf"
+        ) {
+          return trpcOk({
+            documents: [
+              makeDocument({
+                id: DOC_3_ID,
+                kind: "pdf",
+                title: "Server Filtered PDF",
+                readingStatus: "archived",
+                brainStatus: "none",
+              }),
+            ],
+            nextCursor: null,
+          });
+        }
+        if (
+          typeof input === "object" &&
+          input !== null &&
           "cursor" in input &&
           input.cursor === "cursor-page-2"
         ) {
@@ -434,6 +453,17 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
 
     await user.click(screen.getByRole("button", { name: "Load more" }));
     await screen.findByText("Page Two Document");
+
+    await user.click(screen.getByRole("combobox", { name: "Format" }));
+    await user.click(await screen.findByRole("option", { name: "PDF" }));
+    await screen.findByText("Server Filtered PDF");
+    await waitFor(() => {
+      expect(listInputs.at(-1)).toMatchObject({
+        excludeDiscarded: true,
+        brainStatus: "none",
+        kind: "pdf",
+      });
+    });
   });
 
   test("Standalone /feeds route loads FeedsPanel, /search drops pgvector and duplicate Note form, and /brain redirects to /search", async () => {

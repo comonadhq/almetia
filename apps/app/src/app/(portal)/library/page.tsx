@@ -1,6 +1,6 @@
 "use client";
 
-import type { BrainState, TriageState } from "@almetia/schemas";
+import type { BrainState, DocumentKind, TriageState } from "@almetia/schemas";
 import {
   Button,
   Card,
@@ -36,8 +36,19 @@ import {
 
 type LibraryTierFilter = "all" | BrainState;
 type LibraryReadingFilter = "all" | "inbox" | "later" | "archived";
-type LibraryKindFilter =
-  "all" | "web" | "book" | "pdf" | "epub" | "newsletter" | "video";
+type LibraryKindFilter = "all" | DocumentKind;
+
+interface LibraryFilter {
+  readonly tier: LibraryTierFilter;
+  readonly reading: LibraryReadingFilter;
+  readonly kind: LibraryKindFilter;
+}
+
+const INITIAL_LIBRARY_FILTER: LibraryFilter = {
+  tier: "all",
+  reading: "all",
+  kind: "all",
+};
 
 const LIBRARY_TIER_OPTIONS: readonly {
   readonly value: LibraryTierFilter;
@@ -70,40 +81,16 @@ const LIBRARY_KIND_OPTIONS: readonly {
   { value: "epub", label: "EPUB" },
   { value: "newsletter", label: "Newsletter" },
   { value: "video", label: "Video" },
+  { value: "podcast", label: "Podcast" },
 ];
 
 const LIBRARY_PAGE_SIZE = 50;
 
 interface LibraryViewState {
-  readonly view: string;
+  readonly view: LibraryFilter;
   readonly loaded: boolean;
   readonly items: readonly DocumentItem[];
   readonly nextCursor: string | null;
-}
-
-function buildLibraryViewKey(
-  tier: LibraryTierFilter,
-  reading: LibraryReadingFilter,
-): string {
-  return `${tier}::${reading}`;
-}
-
-function parseLibraryViewKey(key: string): {
-  readonly tier: LibraryTierFilter;
-  readonly reading: LibraryReadingFilter;
-} {
-  const [rawTier, rawReading] = key.split("::");
-  const tier: LibraryTierFilter =
-    rawTier === "evergreen" || rawTier === "reference" || rawTier === "none"
-      ? rawTier
-      : "all";
-  const reading: LibraryReadingFilter =
-    rawReading === "inbox" ||
-    rawReading === "later" ||
-    rawReading === "archived"
-      ? rawReading
-      : "all";
-  return { tier, reading };
 }
 
 function LibraryLoadingSkeleton() {
@@ -214,7 +201,8 @@ function LibraryFilterCard({
                   value === "pdf" ||
                   value === "epub" ||
                   value === "newsletter" ||
-                  value === "video"
+                  value === "video" ||
+                  value === "podcast"
                 ) {
                   onKindChange(value);
                 }
@@ -239,13 +227,9 @@ function LibraryFilterCard({
 }
 
 export default function LibraryPage() {
-  const [tierFilter, setTierFilter] = useState<LibraryTierFilter>("all");
-  const [readingFilter, setReadingFilter] =
-    useState<LibraryReadingFilter>("all");
-  const [kindFilter, setKindFilter] = useState<LibraryKindFilter>("all");
-  const initialKey = buildLibraryViewKey("all", "all");
+  const [filter, setFilter] = useState<LibraryFilter>(INITIAL_LIBRARY_FILTER);
   const [viewState, setViewState] = useState<LibraryViewState>({
-    view: initialKey,
+    view: INITIAL_LIBRARY_FILTER,
     loaded: false,
     items: [],
     nextCursor: null,
@@ -254,15 +238,13 @@ export default function LibraryPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [requestGuard] = useState(() =>
-    createLatestRequestGuard<string>(initialKey),
+    createLatestRequestGuard<LibraryFilter>(INITIAL_LIBRARY_FILTER),
   );
 
-  const activeViewKey = buildLibraryViewKey(tierFilter, readingFilter);
-
   const loadLibrary = useCallback(
-    async (viewKey: string, cursor?: string) => {
-      const token = requestGuard.begin(viewKey);
-      if (!requestGuard.isCurrent(token, viewKey)) {
+    async (targetFilter: LibraryFilter, cursor?: string) => {
+      const token = requestGuard.begin(targetFilter);
+      if (!requestGuard.isCurrent(token, targetFilter)) {
         return;
       }
       const isLoadMore = cursor !== undefined;
@@ -271,41 +253,45 @@ export default function LibraryPage() {
       } else {
         setLoading(true);
       }
-      const { tier, reading } = parseLibraryViewKey(viewKey);
       try {
         const client = createApiClient();
         const res = await fetchTriageQueue(client, {
           excludeDiscarded: true,
-          ...(tier !== "all" ? { brainStatus: tier } : {}),
-          ...(reading !== "all" ? { readingStatus: reading } : {}),
+          ...(targetFilter.tier !== "all"
+            ? { brainStatus: targetFilter.tier }
+            : {}),
+          ...(targetFilter.reading !== "all"
+            ? { readingStatus: targetFilter.reading }
+            : {}),
+          ...(targetFilter.kind !== "all" ? { kind: targetFilter.kind } : {}),
           ...(cursor !== undefined ? { cursor } : {}),
           limit: LIBRARY_PAGE_SIZE,
         });
-        if (!requestGuard.isCurrent(token, viewKey)) {
+        if (!requestGuard.isCurrent(token, targetFilter)) {
           return;
         }
         setViewState((prev) => {
-          if (isLoadMore && prev.view === viewKey) {
+          if (isLoadMore && prev.view === targetFilter) {
             const seen = new Set(prev.items.map((item) => item.id));
             const appended = res.documents.filter((doc) => !seen.has(doc.id));
             return {
-              view: viewKey,
+              view: targetFilter,
               loaded: true,
               items: [...prev.items, ...appended],
               nextCursor: res.nextCursor,
             };
           }
           return {
-            view: viewKey,
+            view: targetFilter,
             loaded: true,
             items: res.documents,
             nextCursor: res.nextCursor,
           };
         });
       } catch (err) {
-        if (requestGuard.isCurrent(token, viewKey)) {
+        if (requestGuard.isCurrent(token, targetFilter)) {
           setViewState((prev) =>
-            prev.view === viewKey ? { ...prev, loaded: true } : prev,
+            prev.view === targetFilter ? { ...prev, loaded: true } : prev,
           );
           toast.error(
             err instanceof Error
@@ -315,10 +301,10 @@ export default function LibraryPage() {
         }
       } finally {
         setLoading((prev) =>
-          requestGuard.isCurrent(token, viewKey) ? false : prev,
+          requestGuard.isCurrent(token, targetFilter) ? false : prev,
         );
         setLoadingMore((prev) =>
-          requestGuard.isCurrent(token, viewKey) ? false : prev,
+          requestGuard.isCurrent(token, targetFilter) ? false : prev,
         );
       }
     },
@@ -326,26 +312,34 @@ export default function LibraryPage() {
   );
 
   useEffect(() => {
-    requestGuard.setActiveView(activeViewKey);
-    void loadLibrary(activeViewKey);
+    requestGuard.setActiveView(filter);
+    void loadLibrary(filter);
     return () => {
       requestGuard.invalidate();
     };
-  }, [activeViewKey, loadLibrary, requestGuard]);
+  }, [filter, loadLibrary, requestGuard]);
 
-  function switchFilter(
-    nextTier: LibraryTierFilter,
-    nextReading: LibraryReadingFilter,
-  ) {
-    const nextKey = buildLibraryViewKey(nextTier, nextReading);
-    requestGuard.setActiveView(nextKey);
-    setViewState((prev) =>
-      prev.view === nextKey
-        ? prev
-        : { view: nextKey, loaded: false, items: [], nextCursor: null },
-    );
-    setTierFilter(nextTier);
-    setReadingFilter(nextReading);
+  function switchFilter(next: Partial<LibraryFilter>) {
+    const nextFilter: LibraryFilter = {
+      tier: next.tier ?? filter.tier,
+      reading: next.reading ?? filter.reading,
+      kind: next.kind ?? filter.kind,
+    };
+    if (
+      nextFilter.tier === filter.tier &&
+      nextFilter.reading === filter.reading &&
+      nextFilter.kind === filter.kind
+    ) {
+      return;
+    }
+    requestGuard.setActiveView(nextFilter);
+    setViewState({
+      view: nextFilter,
+      loaded: false,
+      items: [],
+      nextCursor: null,
+    });
+    setFilter(nextFilter);
   }
 
   async function handleTriage(
@@ -390,12 +384,8 @@ export default function LibraryPage() {
     }
   }
 
-  const isReady = viewState.view === activeViewKey && viewState.loaded;
-  const loadedItems = isReady ? viewState.items : [];
-  const visibleItems =
-    kindFilter === "all"
-      ? loadedItems
-      : loadedItems.filter((doc) => doc.kind === kindFilter);
+  const isReady = viewState.view === filter && viewState.loaded;
+  const visibleItems = isReady ? viewState.items : [];
   const nextCursor = isReady ? viewState.nextCursor : null;
 
   return (
@@ -414,7 +404,7 @@ export default function LibraryPage() {
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => void loadLibrary(activeViewKey)}
+          onClick={() => void loadLibrary(filter)}
           disabled={loading}
         >
           <RefreshCw className="size-3.5" aria-hidden="true" />
@@ -423,12 +413,12 @@ export default function LibraryPage() {
       </header>
 
       <LibraryFilterCard
-        tierFilter={tierFilter}
-        readingFilter={readingFilter}
-        kindFilter={kindFilter}
-        onTierChange={(nextTier) => switchFilter(nextTier, readingFilter)}
-        onReadingChange={(nextReading) => switchFilter(tierFilter, nextReading)}
-        onKindChange={setKindFilter}
+        tierFilter={filter.tier}
+        readingFilter={filter.reading}
+        kindFilter={filter.kind}
+        onTierChange={(tier) => switchFilter({ tier })}
+        onReadingChange={(reading) => switchFilter({ reading })}
+        onKindChange={(kind) => switchFilter({ kind })}
       />
 
       {!isReady ? (
@@ -460,7 +450,7 @@ export default function LibraryPage() {
                 type="button"
                 variant="outline"
                 disabled={loadingMore}
-                onClick={() => void loadLibrary(activeViewKey, nextCursor)}
+                onClick={() => void loadLibrary(filter, nextCursor)}
               >
                 <span>{loadingMore ? "Loading..." : "Load more"}</span>
               </Button>

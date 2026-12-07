@@ -159,6 +159,7 @@ const QueryBooleanSchema = z.union([
 export const ListDocumentsInputSchema = z.strictObject({
   readingStatus: TriageStateSchema.optional(),
   brainStatus: BrainStateSchema.optional(),
+  kind: DocumentKindSchema.optional(),
   excludeDiscarded: QueryBooleanSchema.optional(),
   cursor: DocumentListCursorSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(25),

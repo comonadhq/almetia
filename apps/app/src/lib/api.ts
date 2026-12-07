@@ -28,6 +28,7 @@ import {
   DigestSendTestResultSchema,
   type DismissSuggestionOutput,
   DismissSuggestionOutputSchema,
+  type DocumentKind,
   type ExportBundleV1,
   ExportBundleV1Schema,
   type ExportManifestV1,
@@ -867,6 +868,7 @@ async function runTrpc<T>(
 export interface TriageFilter {
   readonly readingStatus?: TriageState;
   readonly brainStatus?: BrainState;
+  readonly kind?: DocumentKind;
   readonly excludeDiscarded?: boolean;
   readonly cursor?: string;
   readonly limit?: number;
@@ -883,6 +885,7 @@ export function fetchTriageQueue(
     ...(filter.brainStatus !== undefined
       ? { brainStatus: filter.brainStatus }
       : {}),
+    ...(filter.kind !== undefined ? { kind: filter.kind } : {}),
     ...(filter.excludeDiscarded !== undefined
       ? { excludeDiscarded: filter.excludeDiscarded }
       : {}),
