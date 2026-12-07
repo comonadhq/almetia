@@ -1042,7 +1042,7 @@ export async function finalizeMediaUpload(
             const snapLock = await tx.execute<{
               readonly deleted_at: Date | null;
             }>(
-              sql`select deleted_at from public.document_snapshots where space_id = ${principal.spaceId}::uuid and document_id = ${targetDocumentId}::uuid and id = ${targetSnapshotId}::uuid for key share`,
+              sql`select deleted_at from public.document_snapshots where space_id = ${principal.spaceId}::uuid and document_id = ${targetDocumentId}::uuid and id = ${targetSnapshotId}::uuid for share`,
             );
             const lockedSnap = snapLock[0];
             if (lockedSnap === undefined || lockedSnap.deleted_at !== null) {

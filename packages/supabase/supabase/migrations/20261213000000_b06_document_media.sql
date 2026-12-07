@@ -443,7 +443,7 @@ begin
      where s.space_id = new.space_id
        and s.document_id = new.document_id
        and s.id = new.snapshot_id
-     for key share;
+     for share;
 
     if not found then
       return new;
