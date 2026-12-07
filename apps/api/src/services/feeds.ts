@@ -15,7 +15,9 @@ import {
   FEED_ACCEPT_HEADER,
   FetchFailed,
   type FeedFetcherFn,
+  type FeedSnapshotRehostTarget,
   fetchGuardedResource,
+  finalizePersistedSnapshotMedia,
   insertOpmlFeedSourcesInTx,
   normalizeFeedUrl,
   pollFeedSourceCore,
@@ -119,6 +121,52 @@ async function dispatchDocumentCacheJobs(
     });
   }
   return succeededIds.length;
+}
+
+async function dispatchFeedSnapshotRehostJobs(
+  spaceDb: SpaceDb,
+  jobTransport: JobTransport,
+  input: {
+    readonly spaceId: string;
+    readonly sourceId: string;
+    readonly rehostSnapshots: readonly FeedSnapshotRehostTarget[];
+  },
+): Promise<void> {
+  if (input.rehostSnapshots.length === 0) return;
+  try {
+    await finalizePersistedSnapshotMedia(spaceDb, {
+      spaceId: input.spaceId,
+      snapshots: input.rehostSnapshots.map((snap) => ({
+        documentId: snap.documentId,
+        snapshotId: snap.snapshotId,
+        hasExternalMedia: true,
+      })),
+      storage: null,
+      dispatchRehost: async (payload) => {
+        const res = await dispatchJobResult(
+          jobTransport,
+          "document.rehost_media",
+          payload,
+          { retryNonce: payload.claimToken },
+        );
+        if (!res.ok) {
+          logError("feeds.dispatch_rehost_media_failed", {
+            spaceId: input.spaceId,
+            sourceId: input.sourceId,
+            documentId: payload.documentId,
+            snapshotId: payload.snapshotId,
+          });
+        }
+        return res.ok;
+      },
+    });
+  } catch (err) {
+    logError("feeds.dispatch_rehost_media_error", {
+      spaceId: input.spaceId,
+      sourceId: input.sourceId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 export async function listFeeds(
@@ -458,6 +506,13 @@ export async function subscribeFeed(
           documentIds: pollCore.documentIdsToCache,
         })
       : 0;
+  if (pollCore.kind === "ok" && pollCore.rehostSnapshots.length > 0) {
+    await dispatchFeedSnapshotRehostJobs(spaceDb, jobTransport, {
+      spaceId: principal.spaceId,
+      sourceId: upsert.sourceId,
+      rehostSnapshots: pollCore.rehostSnapshots,
+    });
+  }
 
   const pollOutcome: FeedPollOutcome =
     pollCore.kind === "ok"
@@ -683,6 +738,13 @@ export async function pollFeed(
       documentIds: result.documentIdsToCache,
     },
   );
+  if (result.rehostSnapshots.length > 0) {
+    await dispatchFeedSnapshotRehostJobs(spaceDb, jobTransport, {
+      spaceId: principal.spaceId,
+      sourceId: input.id,
+      rehostSnapshots: result.rehostSnapshots,
+    });
+  }
   return {
     kind: "ok",
     poll: { ...result.outcome, cacheJobsDispatched },

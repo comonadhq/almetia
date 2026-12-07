@@ -404,4 +404,38 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(body).not.toContain("javascript:");
     expect(parsed.entries[0]?.needsFullFetch).toBe(false);
   });
+
+  test("extracts RSS media:content, media:thumbnail, and image enclosures without duplicating inline images [criterion:B07-SOURCES-1]", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Media Feed</title>
+          <link>https://media.example.com/</link>
+          <item>
+            <title>Visual Dispatch</title>
+            <link>https://media.example.com/posts/1</link>
+            <guid>urn:media:1</guid>
+            <media:content url="https://cdn.example.com/banner.jpg" medium="image" type="image/jpeg" />
+            <media:thumbnail url="https://cdn.example.com/thumb.png" />
+            <enclosure url="https://cdn.example.com/audio.mp3" type="audio/mpeg" length="1234" />
+            <enclosure url="/images/enclosure-cover.webp" type="image/webp" length="5678" />
+            <content:encoded><![CDATA[
+              <p>Already includes <img src="https://cdn.example.com/thumb.png" alt="Thumb" /> inline.</p>
+              <p>${filler}</p>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://media.example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain("![](https://cdn.example.com/banner.jpg)");
+    expect(body).toContain(
+      "![](https://media.example.com/images/enclosure-cover.webp)",
+    );
+    expect(body).not.toContain("audio.mp3");
+    const thumbMatches = body.match(/https:\/\/cdn\.example\.com\/thumb\.png/g);
+    expect(thumbMatches).toHaveLength(1);
+  });
 });

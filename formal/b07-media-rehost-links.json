@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "specs": ["formal/b07-media-rehost-contract.md"],
+  "tests": [
+    "tooling/parity/doors.test.ts",
+    "packages/domain-ingestion/src/media-rehost.test.ts",
+    "tooling/storage/rehost.storage.test.ts",
+    "packages/schemas/src/media.test.ts",
+    "packages/jobs/src/dispatch.test.ts",
+    "apps/tasks/src/trigger/media.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B07-EXTRACT-1",
+      "controls": ["b07-live-storage-rehost", "b07-rehost-engine"]
+    },
+    {
+      "criterion": "B07-VALIDATE-1",
+      "controls": ["b07-validate-png", "b07-rehost-engine"]
+    },
+    {
+      "criterion": "B07-REHOST-1",
+      "controls": [
+        "b07-rehost-engine",
+        "b07-rehost-safety",
+        "b07-live-storage-rehost"
+      ]
+    },
+    {
+      "criterion": "B07-PARITY-1",
+      "controls": ["b07-parity-guard", "b07-live-storage-rehost"]
+    },
+    {
+      "criterion": "B07-SOURCES-1",
+      "controls": ["b07-live-storage-rehost"]
+    },
+    {
+      "criterion": "B07-ONDEMAND-1",
+      "controls": ["parity-doors", "b07-live-storage-rehost"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "trigger-ids-only",
+      "kind": "regression",
+      "reason": "Preserves existing ADR 0005 IDs-only Trigger.dev payload assertions in packages/jobs/src/dispatch.test.ts."
+    },
+    {
+      "control": "b06-media-purge-queue",
+      "kind": "regression",
+      "reason": "Preserves existing B06 media purge sweep assertions in apps/tasks/src/trigger/media.test.ts."
+    }
+  ]
+}

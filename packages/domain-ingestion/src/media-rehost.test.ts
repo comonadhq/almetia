@@ -245,7 +245,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     });
   });
 
-  test("rewriteMarkdownPreservingParity skips parenthesized URL that shifts UTF-16 offsets while rewriting safe sibling images [prop:b07-zero-drift-rewrite]", () => {
+  test("rewriteMarkdownPreservingParity skips parenthesized URL that shifts UTF-16 offsets while rewriting safe sibling images [prop:b07-zero-drift-rewrite] [control:b07-parity-guard]", () => {
     const md = [
       "[![alt](https://a/(b))](https://x) tail",
       "[![](https://substackcdn.com/img.png)](https://substackcdn.com/full.png)",
@@ -276,7 +276,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(nextProj.blocks).toEqual(baseProj.blocks);
   });
 
-  test("rehosts images atomically, deduplicates Space-wide, scrubs sanitizedHtml hotlinks, rejects SVG/1px/404, and links YouTube thumbnails Document-wide [prop:b07-extract-rehost-safety]", async () => {
+  test("rehosts images atomically, deduplicates Space-wide, scrubs sanitizedHtml hotlinks, rejects SVG/1px/404, and links YouTube thumbnails Document-wide [prop:b07-extract-rehost-safety] [control:b07-rehost-engine]", async () => {
     const pngHero = makeRealPng(40, 30, 0x11);
     const png1x1 = makeRealPng(1, 1, 0x22);
     const svgBytes = new TextEncoder().encode(
@@ -487,7 +487,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     });
   });
 
-  test("rejects lapsed Spaces, fences stale claims, retires pending media on CAS loss, and enqueues purge on Space delete [prop:b07-media-storage-safety]", async () => {
+  test("rejects lapsed Spaces, fences stale claims, retires pending media on CAS loss, and enqueues purge on Space delete [prop:b07-media-storage-safety] [control:b07-rehost-safety]", async () => {
     const lapsed = await seedSpaceDocSnap({ lapsed: true });
     const lapsedClaim = await claimSnapshotMediaRehost(spaceDb, {
       spaceId: lapsed.spaceId,

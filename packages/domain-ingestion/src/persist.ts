@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { domainToUnicode } from "node:url";
 import {
   type CanonicalContentFormat,
+  type CanonicalEmbeddedMedia,
   type CanonicalImportBatch,
   computeHighlightHash,
+  htmlToCleanMarkdown,
   normalizeBookKey,
   normalizeBookTitle,
   normalizeImportBatch,
@@ -16,12 +18,25 @@ import {
   highlights,
   sources,
 } from "@almetia/db";
-import { and, asc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import {
   canonicalizeUrl,
+  EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  extractMarkdownImageUrls,
   sanitize,
   sanitizeMarkdown,
   sanitizePlainTextSnapshot,
+  scanMarkdownImageOccurrences,
 } from "./extract";
 
 export interface CanonicalUrlDocumentRow {
@@ -179,10 +194,18 @@ export type EmbedTextsFn = (
   texts: readonly string[],
 ) => Promise<readonly (readonly number[])[]>;
 
+export interface PersistedSnapshotMediaTarget {
+  readonly documentId: string;
+  readonly snapshotId: string;
+  readonly hasExternalMedia: boolean;
+  readonly embeddedMedia: readonly CanonicalEmbeddedMedia[];
+}
+
 export interface PersistImportBatchOptions {
   readonly bodyFormat?: CanonicalContentFormat;
   readonly onFirstDocumentId?: (documentId: string) => void;
   readonly onDocumentId?: (documentId: string, isDeleted: boolean) => void;
+  readonly onSnapshotCreated?: (target: PersistedSnapshotMediaTarget) => void;
   readonly embedTexts?: EmbedTextsFn;
 }
 
@@ -596,6 +619,43 @@ export async function persistImportBatch(
           sourceId,
           doc.externalId,
         );
+        if (
+          options?.onSnapshotCreated !== undefined &&
+          doc.embeddedMedia !== undefined &&
+          doc.embeddedMedia.length > 0
+        ) {
+          const pendingSnaps = await tx
+            .select({
+              id: documentSnapshots.id,
+              markdownContent: documentSnapshots.markdownContent,
+            })
+            .from(documentSnapshots)
+            .where(
+              and(
+                eq(documentSnapshots.spaceId, spaceId),
+                eq(documentSnapshots.documentId, matched.id),
+                isNull(documentSnapshots.deletedAt),
+              ),
+            )
+            .orderBy(desc(documentSnapshots.capturedAt))
+            .limit(1);
+          const pendingSnap = pendingSnaps[0];
+          if (
+            pendingSnap !== undefined &&
+            scanMarkdownImageOccurrences(pendingSnap.markdownContent, {
+              includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+            }).length > 0
+          ) {
+            options.onSnapshotCreated({
+              documentId: matched.id,
+              snapshotId: pendingSnap.id,
+              hasExternalMedia:
+                extractMarkdownImageUrls(pendingSnap.markdownContent).length >
+                0,
+              embeddedMedia: doc.embeddedMedia,
+            });
+          }
+        }
       }
     } else {
       const insertedDocs = await tx
@@ -650,29 +710,68 @@ export async function persistImportBatch(
         documentsCreated += 1;
 
         if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
+          const embeddedMedia = doc.embeddedMedia ?? [];
+          const allowEmbeddedPlaceholders = embeddedMedia.length > 0;
           const bodyFormat: CanonicalContentFormat =
             options?.bodyFormat ??
             doc.contentFormat ??
             (normalizedBatch.sourceKind === "newsletter" ? "text" : "html");
-          const snapshotContent =
-            bodyFormat === "text"
-              ? sanitizePlainTextSnapshot(doc.htmlContent)
-              : {
-                  sanitizedHtml: sanitize(doc.htmlContent),
-                  markdownContent: sanitizeMarkdown(doc.htmlContent),
-                };
+          let snapshotContent: {
+            readonly sanitizedHtml: string;
+            readonly markdownContent: string;
+          };
+          if (bodyFormat === "text") {
+            snapshotContent = sanitizePlainTextSnapshot(doc.htmlContent, {
+              allowEmbeddedPlaceholders,
+            });
+          } else if (
+            normalizedBatch.sourceKind === "readwise_import" &&
+            options?.bodyFormat === undefined
+          ) {
+            const converted = htmlToCleanMarkdown(
+              doc.htmlContent,
+              normalizedUrl ?? undefined,
+            );
+            snapshotContent = {
+              sanitizedHtml: sanitize(doc.htmlContent),
+              markdownContent: sanitizeMarkdown(
+                converted.length > 0 ? converted : doc.htmlContent,
+                { allowEmbeddedPlaceholders },
+              ),
+            };
+          } else {
+            snapshotContent = {
+              sanitizedHtml: sanitize(doc.htmlContent),
+              markdownContent: sanitizeMarkdown(doc.htmlContent, {
+                allowEmbeddedPlaceholders,
+              }),
+            };
+          }
           const { sanitizedHtml, markdownContent } = snapshotContent;
           const snapshotHash = createHash("sha256")
             .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
             .digest("hex");
-          await tx.insert(documentSnapshots).values({
-            spaceId,
-            documentId,
-            markdownContent,
-            sanitizedHtml,
-            contentHash: snapshotHash,
-            extractedWith: normalizedBatch.sourceKind,
-          });
+          const insertedSnap = await tx
+            .insert(documentSnapshots)
+            .values({
+              spaceId,
+              documentId,
+              markdownContent,
+              sanitizedHtml,
+              contentHash: snapshotHash,
+              extractedWith: normalizedBatch.sourceKind,
+            })
+            .returning({ id: documentSnapshots.id });
+          const createdSnapshotId = insertedSnap[0]?.id;
+          if (createdSnapshotId !== undefined) {
+            options?.onSnapshotCreated?.({
+              documentId,
+              snapshotId: createdSnapshotId,
+              hasExternalMedia:
+                extractMarkdownImageUrls(markdownContent).length > 0,
+              embeddedMedia,
+            });
+          }
           const docVectors = await embedTexts([
             `${doc.title}\n\n${markdownContent.slice(0, 6_000)}`,
           ]);

@@ -21,6 +21,7 @@ export interface ParsedNewsletterResult {
   readonly inboxSlug: string | null;
   readonly projectAlias: string | null;
   readonly markdownBody: string;
+  readonly rawHtml?: string | null;
   readonly batch: CanonicalImportBatch;
 }
 
@@ -584,13 +585,105 @@ interface DomNodeLike {
   readonly nodeType?: number;
   readonly nodeValue?: string | null;
   readonly tagName?: string;
+  readonly parentNode?: DomNodeLike | null;
   readonly childNodes?: Iterable<DomNodeLike>;
   getAttribute?(name: string): string | null;
 }
 
-function formatMarkdownImage(node: DomNodeLike, baseUrl?: string): string {
+export interface HtmlToCleanMarkdownOptions {
+  readonly resolveImageSrc?: (rawSrc: string) => string | null;
+}
+
+function extractLargestSrcFromSrcset(rawSrcset: string | null): string | null {
+  if (rawSrcset === null) return null;
+  const trimmed = rawSrcset.trim();
+  if (trimmed.length === 0) return null;
+  const candidates: { readonly url: string; readonly score: number }[] = [];
+  const regex = /(\S+?)(?:\s+(\d+(?:\.\d+)?)(w|x))?(?:\s*,\s*|\s*$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(trimmed)) !== null) {
+    if (match[0].length === 0) break;
+    const rawUrl = (match[1] ?? "").replace(/,+$/, "");
+    if (rawUrl.length === 0) continue;
+    const num = match[2] !== undefined ? Number.parseFloat(match[2]) : 1;
+    const unit = match[3];
+    const score =
+      unit === "w"
+        ? num
+        : unit === "x"
+          ? num * 1000
+          : Number.isFinite(num)
+            ? num
+            : 1;
+    candidates.push({ url: rawUrl, score });
+  }
+  let best: { readonly url: string; readonly score: number } | null = null;
+  for (const candidate of candidates) {
+    if (best === null || candidate.score > best.score) {
+      best = candidate;
+    }
+  }
+  return best?.url ?? null;
+}
+
+function pickBestImageRawSrc(node: DomNodeLike): string | null {
+  if (typeof node.getAttribute !== "function") return null;
+  const parent = node.parentNode;
+  if (
+    parent !== null &&
+    parent !== undefined &&
+    typeof parent.tagName === "string" &&
+    toAsciiLowerCase(parent.tagName) === "picture" &&
+    parent.childNodes !== undefined
+  ) {
+    for (const sibling of parent.childNodes) {
+      if (
+        typeof sibling.tagName === "string" &&
+        toAsciiLowerCase(sibling.tagName) === "source" &&
+        typeof sibling.getAttribute === "function"
+      ) {
+        const typeAttr = (sibling.getAttribute("type") ?? "").toLowerCase();
+        if (typeAttr.includes("svg")) continue;
+        const fromSource =
+          extractLargestSrcFromSrcset(sibling.getAttribute("srcset")) ??
+          extractLargestSrcFromSrcset(sibling.getAttribute("data-srcset"));
+        if (fromSource !== null) return fromSource;
+      }
+    }
+  }
+
+  const fromSrcset =
+    extractLargestSrcFromSrcset(node.getAttribute("srcset")) ??
+    extractLargestSrcFromSrcset(node.getAttribute("data-srcset"));
+  if (fromSrcset !== null) return fromSrcset;
+
+  for (const attr of [
+    "data-src",
+    "data-original",
+    "data-lazy-src",
+    "src",
+  ] as const) {
+    const val = node.getAttribute(attr)?.trim();
+    if (val !== undefined && val.length > 0) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function formatMarkdownImage(
+  node: DomNodeLike,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): string {
   if (typeof node.getAttribute !== "function") return "";
-  const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
+  const rawSrc = pickBestImageRawSrc(node);
+  if (rawSrc === null) return "";
+  const customResolved = options?.resolveImageSrc?.(rawSrc) ?? null;
+  const safeSrc =
+    customResolved !== null
+      ? customResolved
+      : resolveSafeInlineHref(rawSrc, baseUrl);
   if (safeSrc === null) return "";
   const alt = (node.getAttribute("alt") ?? "")
     .replace(/\s+/g, " ")
@@ -603,6 +696,7 @@ function renderInlineMarkdown(
   node: DomNodeLike,
   baseUrl?: string,
   insideLink = false,
+  options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (node.nodeType === 3) {
     const text = node.nodeValue ?? "";
@@ -614,19 +708,19 @@ function renderInlineMarkdown(
     return " ";
   }
   if (tag === "img") {
-    return formatMarkdownImage(node, baseUrl);
+    return formatMarkdownImage(node, baseUrl, options);
   }
   const children = node.childNodes ? Array.from(node.childNodes) : [];
   if (tag === "a" && typeof node.getAttribute === "function") {
     const inner = children
-      .map((child) => renderInlineMarkdown(child, baseUrl, true))
+      .map((child) => renderInlineMarkdown(child, baseUrl, true, options))
       .join("");
     const label = inner.replace(/\s+/g, " ").trim();
     if (label.length === 0) return "";
     const safeHref = resolveSafeInlineHref(node.getAttribute("href"), baseUrl);
     if (safeHref === null) {
       return children
-        .map((child) => renderInlineMarkdown(child, baseUrl, false))
+        .map((child) => renderInlineMarkdown(child, baseUrl, false, options))
         .join("")
         .replace(/\s+/g, " ")
         .trim();
@@ -634,12 +728,18 @@ function renderInlineMarkdown(
     return `[${label}](${safeHref})`;
   }
   return children
-    .map((child) => renderInlineMarkdown(child, baseUrl, insideLink))
+    .map((child) => renderInlineMarkdown(child, baseUrl, insideLink, options))
     .join("");
 }
 
-function renderInlineBlockText(node: DomNodeLike, baseUrl?: string): string {
-  return renderInlineMarkdown(node, baseUrl).replace(/\s+/g, " ").trim();
+function renderInlineBlockText(
+  node: DomNodeLike,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): string {
+  return renderInlineMarkdown(node, baseUrl, false, options)
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function formatMarkdownTable(
@@ -649,12 +749,16 @@ function formatMarkdownTable(
     }>;
   },
   baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
 ): string {
   const rows: string[][] = [];
   for (const tr of tableNode.querySelectorAll("tr")) {
     const cells: string[] = [];
     for (const cell of tr.querySelectorAll("th, td")) {
-      const text = renderInlineBlockText(cell, baseUrl).replace(/\|/g, "\\|");
+      const text = renderInlineBlockText(cell, baseUrl, options).replace(
+        /\|/g,
+        "\\|",
+      );
       cells.push(text);
     }
     if (cells.length > 0) {
@@ -689,7 +793,11 @@ const INLINE_IMAGE_ANCESTOR_TAGS = new Set([
   "figcaption",
 ]);
 
-export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
+export function htmlToCleanMarkdown(
+  html: string,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): string {
   const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${safeInput}</body></html>`,
@@ -728,7 +836,7 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
       const tag = toAsciiLowerCase(node.tagName);
       if (tag === "img") {
         if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
-        const imageMd = formatMarkdownImage(node, baseUrl);
+        const imageMd = formatMarkdownImage(node, baseUrl, options);
         if (imageMd.length > 0) blocks.push(imageMd);
         continue;
       }
@@ -738,11 +846,11 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
         continue;
       }
       if (tag === "table") {
-        const tableMd = formatMarkdownTable(node, baseUrl);
+        const tableMd = formatMarkdownTable(node, baseUrl, options);
         if (tableMd.length > 0) blocks.push(tableMd);
         continue;
       }
-      const raw = renderInlineBlockText(node, baseUrl);
+      const raw = renderInlineBlockText(node, baseUrl, options);
       if (raw.length === 0) continue;
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
@@ -758,7 +866,9 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
     return blocks.join("\n\n");
   }
 
-  return document.body ? renderInlineBlockText(document.body, baseUrl) : "";
+  return document.body
+    ? renderInlineBlockText(document.body, baseUrl, options)
+    : "";
 }
 
 export function parseInboundNewsletter(
@@ -816,6 +926,7 @@ export function parseInboundNewsletter(
     inboxSlug,
     projectAlias,
     markdownBody,
+    rawHtml: parsed.html && parsed.html.trim().length > 0 ? parsed.html : null,
     batch,
   };
 }

@@ -49,13 +49,16 @@ import {
   type DownloadAttachmentBytesFn,
   type FetchEmailAttachmentsFn,
   fetchResendEmailAttachments,
+  finalizePersistedSnapshotMedia,
   findDocumentByCanonicalUrl,
   insertOpmlFeedSourcesInTx,
   materializeFeedEntryDocumentInTx,
   materializeTelegramTextHighlightInTx,
   materializeTelegramUrlsInTx,
   parseResendEmailAttachmentList,
+  type PersistedSnapshotMediaTarget,
   persistImportBatch,
+  type RehostStorageClient,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
@@ -128,6 +131,7 @@ export interface CaptureReplayDeps extends CacheDocumentDeps {
   readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn;
   readonly resendApiKey?: string;
   readonly jobTransport?: JobTransport;
+  readonly mediaStorage?: RehostStorageClient | null | undefined;
 }
 
 export type CaptureReplayResult =
@@ -1983,6 +1987,33 @@ export async function executeCaptureReplay(
             deps,
           );
         }
+      } else if (
+        replayed.hasExternalMedia &&
+        replayed.documentId !== null &&
+        replayed.snapshotId !== null &&
+        deps.jobTransport !== undefined
+      ) {
+        const transport = deps.jobTransport;
+        await finalizePersistedSnapshotMedia(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          snapshots: [
+            {
+              documentId: replayed.documentId,
+              snapshotId: replayed.snapshotId,
+              hasExternalMedia: true,
+            },
+          ],
+          storage: null,
+          dispatchRehost: async (rehostPayload) => {
+            const dispatched = await dispatchJobResult(
+              transport,
+              "document.rehost_media",
+              rehostPayload,
+              { retryNonce: rehostPayload.claimToken },
+            );
+            return dispatched.ok;
+          },
+        });
       }
 
       return {
@@ -2417,9 +2448,16 @@ export async function executeCaptureReplay(
             : [];
         const explicitlyEmpty =
           rawRawAttachments !== undefined && rawRawAttachments.length === 0;
+        const htmlForCid = fetched?.html ?? parsedEmail.html ?? null;
+        const hasCidRefs = htmlForCid !== null && /cid:/i.test(htmlForCid);
         const inlineNeedsFetch = rawInline.some(
           (item) =>
-            detectAttachmentFormat(item.filename, item.content_type) !== null &&
+            (detectAttachmentFormat(item.filename, item.content_type) !==
+              null ||
+              (hasCidRefs &&
+                (item.content_id != null ||
+                  item.content_type?.toLowerCase().startsWith("image/") ===
+                    true))) &&
             item.download_url == null &&
             item.content == null,
         );
@@ -2522,10 +2560,31 @@ export async function executeCaptureReplay(
         throw err;
       }
 
-      return await withSpaceTransaction(
+      const hasEmbeddedMedia = built.batch.documents.some(
+        (doc) => (doc.embeddedMedia?.length ?? 0) > 0,
+      );
+      const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+      const persistedEmail = await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
+          if (hasEmbeddedMedia) {
+            const locked = await tx
+              .select({ id: captureEvents.id })
+              .from(captureEvents)
+              .where(
+                and(
+                  eq(captureEvents.spaceId, payload.spaceId),
+                  eq(captureEvents.id, payload.captureEventId),
+                  eq(captureEvents.state, "processing"),
+                  eq(captureEvents.claimToken, payload.claimToken),
+                ),
+              )
+              .limit(1);
+            if (locked[0] === undefined) {
+              throw new CaptureFencedOutError();
+            }
+          }
           let activeProjectId: string | null = null;
           let resolvedToInbox = loaded.resolvedToInbox;
           if (loaded.destinationProjectId !== null) {
@@ -2564,6 +2623,9 @@ export async function executeCaptureReplay(
                   activeDocumentIds.push(docId);
                 }
               },
+              onSnapshotCreated: (target) => {
+                createdSnapshots.push(target);
+              },
               embedTexts: embedTextsWithFallback,
             },
           );
@@ -2573,29 +2635,81 @@ export async function executeCaptureReplay(
             activeProjectId,
             activeDocumentIds,
           );
-          const ok = await finishCaptureComplete(tx, {
-            spaceId: payload.spaceId,
-            eventId: payload.captureEventId,
-            claimToken: payload.claimToken,
-            resultDocumentId: firstDocumentId,
-            resultSummary: {
-              ...persisted,
-              attachmentsExtracted: built.attachmentsExtracted,
-              attachmentsSkipped: built.attachmentsSkipped,
-              projectId: activeProjectId,
-            },
-            resolvedToInbox,
-          });
-          if (!ok) {
-            throw new CaptureFencedOutError();
+          const resultSummary = {
+            ...persisted,
+            attachmentsExtracted: built.attachmentsExtracted,
+            attachmentsSkipped: built.attachmentsSkipped,
+            projectId: activeProjectId,
+          };
+          if (!hasEmbeddedMedia) {
+            const ok = await finishCaptureComplete(tx, {
+              spaceId: payload.spaceId,
+              eventId: payload.captureEventId,
+              claimToken: payload.claimToken,
+              resultDocumentId: firstDocumentId,
+              resultSummary,
+              resolvedToInbox,
+            });
+            if (!ok) {
+              throw new CaptureFencedOutError();
+            }
           }
           return {
-            outcome: "completed",
-            captureEventId: payload.captureEventId,
-            resultDocumentId: firstDocumentId,
+            firstDocumentId,
+            resultSummary,
+            resolvedToInbox,
           };
         },
       );
+
+      if (createdSnapshots.length > 0) {
+        const transport = deps.jobTransport;
+        await finalizePersistedSnapshotMedia(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          snapshots: createdSnapshots,
+          ...(deps.mediaStorage !== undefined
+            ? { storage: deps.mediaStorage }
+            : {}),
+          ...(transport !== undefined
+            ? {
+                dispatchRehost: async (rehostPayload) => {
+                  const dispatched = await dispatchJobResult(
+                    transport,
+                    "document.rehost_media",
+                    rehostPayload,
+                    { retryNonce: rehostPayload.claimToken },
+                  );
+                  return dispatched.ok;
+                },
+              }
+            : {}),
+        });
+      }
+
+      if (hasEmbeddedMedia) {
+        const completed = await withSpaceTransaction(
+          deps.spaceDb,
+          { userId: ownerId, role: "authenticated" },
+          (tx) =>
+            finishCaptureComplete(tx, {
+              spaceId: payload.spaceId,
+              eventId: payload.captureEventId,
+              claimToken: payload.claimToken,
+              resultDocumentId: persistedEmail.firstDocumentId,
+              resultSummary: persistedEmail.resultSummary,
+              resolvedToInbox: persistedEmail.resolvedToInbox,
+            }),
+        );
+        if (!completed) {
+          throw new CaptureFencedOutError();
+        }
+      }
+
+      return {
+        outcome: "completed",
+        captureEventId: payload.captureEventId,
+        resultDocumentId: persistedEmail.firstDocumentId,
+      };
     }
 
     const batch = await parseImportBatchFromCapture(
@@ -2606,7 +2720,8 @@ export async function executeCaptureReplay(
     if (batch === null) {
       throw new Error(`Unsupported capture replay provider: ${provider}`);
     }
-    return await withSpaceTransaction(
+    const createdBatchSnapshots: PersistedSnapshotMediaTarget[] = [];
+    const batchOutcome = await withSpaceTransaction(
       deps.spaceDb,
       { userId: ownerId, role: "authenticated" },
       async (tx) => {
@@ -2614,6 +2729,9 @@ export async function executeCaptureReplay(
         const persisted = await persistImportBatch(tx, payload.spaceId, batch, {
           onFirstDocumentId: (docId) => {
             firstDocumentId = docId;
+          },
+          onSnapshotCreated: (target) => {
+            createdBatchSnapshots.push(target);
           },
           embedTexts: embedTextsWithFallback,
         });
@@ -2629,12 +2747,32 @@ export async function executeCaptureReplay(
           throw new CaptureFencedOutError();
         }
         return {
-          outcome: "completed",
+          outcome: "completed" as const,
           captureEventId: payload.captureEventId,
           resultDocumentId: firstDocumentId,
         };
       },
     );
+    if (createdBatchSnapshots.length > 0 && deps.jobTransport !== undefined) {
+      const transport = deps.jobTransport;
+      await finalizePersistedSnapshotMedia(deps.spaceDb, {
+        spaceId: payload.spaceId,
+        snapshots: createdBatchSnapshots,
+        ...(deps.mediaStorage !== undefined
+          ? { storage: deps.mediaStorage }
+          : {}),
+        dispatchRehost: async (rehostPayload) => {
+          const dispatched = await dispatchJobResult(
+            transport,
+            "document.rehost_media",
+            rehostPayload,
+            { retryNonce: rehostPayload.claimToken },
+          );
+          return dispatched.ok;
+        },
+      });
+    }
+    return batchOutcome;
   } catch (err) {
     if (err instanceof CaptureFencedOutError) {
       return {

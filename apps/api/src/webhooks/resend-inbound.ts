@@ -6,18 +6,22 @@ import {
   matchesEmailAllowlist,
   parseInboundNewsletter,
 } from "@almetia/connectors";
-import type { SpaceDb } from "@almetia/db";
+import { captureEvents, type SpaceDb } from "@almetia/db";
 import {
   attachDocumentsToProjectInTx,
   buildEmailImportBatchWithAttachments,
   type DownloadAttachmentBytesFn,
   type FetchEmailAttachmentsFn,
   fetchResendEmailAttachments,
+  finalizePersistedSnapshotMedia,
   parseResendEmailAttachmentList,
+  type PersistedSnapshotMediaTarget,
+  type RehostStorageClient,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
 } from "@almetia/domain-ingestion";
+import { dispatchJobResult, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
 import {
   isSpaceEntitled,
@@ -26,6 +30,7 @@ import {
   SpacePlanSchema,
   type SpaceSettings,
 } from "@almetia/schemas";
+import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -105,6 +110,8 @@ export interface InboundWebhookOptions {
   readonly fetchReceivedEmail?: FetchReceivedEmailFn | undefined;
   readonly fetchEmailAttachments?: FetchEmailAttachmentsFn | undefined;
   readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn | undefined;
+  readonly jobTransport?: JobTransport | undefined;
+  readonly mediaStorage?: RehostStorageClient | null | undefined;
   readonly nowMs?: (() => number) | undefined;
 }
 
@@ -880,9 +887,17 @@ export function createInboundWebhookApp(
           : [];
       const explicitlyEmpty =
         resendRawAttachments !== undefined && resendRawAttachments.length === 0;
+      const hasCidRefs =
+        parsed.rawHtml !== undefined &&
+        parsed.rawHtml !== null &&
+        /cid:/i.test(parsed.rawHtml);
       const inlineNeedsFetch = rawInline.some(
         (item) =>
-          detectAttachmentFormat(item.filename, item.content_type) !== null &&
+          (detectAttachmentFormat(item.filename, item.content_type) !== null ||
+            (hasCidRefs &&
+              (item.content_id != null ||
+                item.content_type?.toLowerCase().startsWith("image/") ===
+                  true))) &&
           item.download_url == null &&
           item.content == null,
       );
@@ -977,7 +992,14 @@ export function createInboundWebhookApp(
       readonly attachmentsSkipped: number;
       readonly projectId: string | null;
       readonly resolvedToInbox: boolean;
+      readonly firstDocumentId: string | null;
+      readonly resultSummary: Readonly<Record<string, unknown>>;
     };
+
+    const hasEmbeddedMedia = built.batch.documents.some(
+      (doc) => (doc.embeddedMedia?.length ?? 0) > 0,
+    );
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
 
     let fenced: Awaited<
       ReturnType<typeof runFencedCaptureMutation<InboundPersistOutcome>>
@@ -987,6 +1009,23 @@ export function createInboundWebhookApp(
         eventId: claimedCapture.eventId,
         claimToken: claimedCapture.claimToken,
         mutate: async (tx) => {
+          if (hasEmbeddedMedia) {
+            const locked = await tx
+              .select({ id: captureEvents.id })
+              .from(captureEvents)
+              .where(
+                and(
+                  eq(captureEvents.spaceId, spaceId),
+                  eq(captureEvents.id, claimedCapture.eventId),
+                  eq(captureEvents.state, "processing"),
+                  eq(captureEvents.claimToken, claimedCapture.claimToken),
+                ),
+              )
+              .limit(1);
+            if (locked[0] === undefined) {
+              throw new Error("capture_fenced_out");
+            }
+          }
           const aliasResolution = await resolveEmailProjectAliasInTx(
             tx,
             spaceId,
@@ -1003,6 +1042,9 @@ export function createInboundWebhookApp(
                 activeDocumentIds.push(docId);
               }
             },
+            onSnapshotCreated: (target) => {
+              createdSnapshots.push(target);
+            },
           });
           await attachDocumentsToProjectInTx(
             tx,
@@ -1010,28 +1052,47 @@ export function createInboundWebhookApp(
             aliasResolution.activeProjectId,
             activeDocumentIds,
           );
+          const resultSummary = {
+            ...persisted,
+            attachmentsExtracted: built.attachmentsExtracted,
+            attachmentsSkipped: built.attachmentsSkipped,
+            projectId: aliasResolution.activeProjectId,
+          };
           const summaryValue: InboundPersistOutcome = {
             ...persisted,
             attachmentsExtracted: built.attachmentsExtracted,
             attachmentsSkipped: built.attachmentsSkipped,
             projectId: aliasResolution.activeProjectId,
             resolvedToInbox: aliasResolution.resolvedToInbox,
+            firstDocumentId,
+            resultSummary,
           };
+          if (hasEmbeddedMedia) {
+            return {
+              complete: false,
+              value: summaryValue,
+            };
+          }
           return {
             complete: true,
             value: summaryValue,
             resultDocumentId: firstDocumentId,
-            resultSummary: {
-              ...persisted,
-              attachmentsExtracted: built.attachmentsExtracted,
-              attachmentsSkipped: built.attachmentsSkipped,
-              projectId: aliasResolution.activeProjectId,
-            },
+            resultSummary,
             resolvedToInbox: aliasResolution.resolvedToInbox,
           };
         },
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.message === "capture_fenced_out") {
+        return c.json(
+          {
+            error: "conflict",
+            message: "Capture Event claim is no longer active",
+            captureEventId,
+          },
+          409,
+        );
+      }
       await transitionCaptureEvent(spaceDb, actor, {
         kind: "fail",
         eventId: claimedCapture.eventId,
@@ -1059,11 +1120,69 @@ export function createInboundWebhookApp(
       );
     }
 
+    if (createdSnapshots.length > 0) {
+      const transport = options.jobTransport;
+      try {
+        await finalizePersistedSnapshotMedia(spaceDb, {
+          spaceId,
+          snapshots: createdSnapshots,
+          ...(options.mediaStorage !== undefined
+            ? { storage: options.mediaStorage }
+            : {}),
+          ...(transport !== undefined
+            ? {
+                dispatchRehost: async (rehostPayload) => {
+                  const dispatched = await dispatchJobResult(
+                    transport,
+                    "document.rehost_media",
+                    rehostPayload,
+                    { retryNonce: rehostPayload.claimToken },
+                  );
+                  return dispatched.ok;
+                },
+              }
+            : {}),
+        });
+      } catch (err) {
+        logError("webhooks.resend_media_finalize_failed", {
+          spaceId,
+          captureEventId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (hasEmbeddedMedia) {
+      const completed = await transitionCaptureEvent(spaceDb, actor, {
+        kind: "complete",
+        eventId: claimedCapture.eventId,
+        claimToken: claimedCapture.claimToken,
+        resultDocumentId: fenced.value.firstDocumentId,
+        resultSummary: fenced.value.resultSummary,
+        resolvedToInbox: fenced.value.resolvedToInbox,
+      });
+      if (completed.kind === "fenced_out") {
+        return c.json(
+          {
+            error: "conflict",
+            message: "Capture Event claim is no longer active",
+            captureEventId,
+          },
+          409,
+        );
+      }
+    }
+
+    const {
+      firstDocumentId: _firstDocId,
+      resultSummary: _summary,
+      ...responsePayload
+    } = fenced.value;
     return c.json({
       ok: true,
       inboxSlug: parsed.inboxSlug,
       captureEventId,
-      ...fenced.value,
+      ...responsePayload,
     });
   });
 

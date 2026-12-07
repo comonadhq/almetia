@@ -3,6 +3,7 @@ import { type AiService, embedTextsWithFallback } from "@almetia/domain-ai";
 import {
   acknowledgeFeedCacheDispatches,
   type FeedFetcherFn,
+  finalizePersistedSnapshotMedia,
   pollFeedSourceCore,
 } from "@almetia/domain-ingestion";
 import {
@@ -114,6 +115,36 @@ export async function executePollFeedSource(
         dispatchedDocumentIds: succeededCacheIds,
       });
     }
+  }
+
+  if (result.rehostSnapshots.length > 0 && deps.jobTransport !== undefined) {
+    const transport = deps.jobTransport;
+    await finalizePersistedSnapshotMedia(deps.spaceDb, {
+      spaceId: payload.spaceId,
+      snapshots: result.rehostSnapshots.map((snap) => ({
+        documentId: snap.documentId,
+        snapshotId: snap.snapshotId,
+        hasExternalMedia: true,
+      })),
+      storage: null,
+      dispatchRehost: async (rehostPayload) => {
+        const dispatched = await dispatchJobResult(
+          transport,
+          "document.rehost_media",
+          rehostPayload,
+          { retryNonce: rehostPayload.claimToken },
+        );
+        if (!dispatched.ok) {
+          logError("task.feeds.poll_source.rehost_dispatch_failed", {
+            spaceId: payload.spaceId,
+            sourceId: payload.sourceId,
+            documentId: rehostPayload.documentId,
+            snapshotId: rehostPayload.snapshotId,
+          });
+        }
+        return dispatched.ok;
+      },
+    });
   }
 
   return {

@@ -340,4 +340,32 @@ describe("Inbound newsletter connector", () => {
     );
     expect(parsedInsideStyle.markdownBody).not.toContain("<script");
   });
+
+  test("extracts largest raster candidate from picture, srcset, and lazy data-src attributes while preserving rawHtml [criterion:B07-SOURCES-1]", () => {
+    const html = [
+      "<article>",
+      '<picture><source type="image/svg+xml" srcset="https://cdn.example/icon.svg" /><source type="image/webp" srcset="https://cdn.example/hero-400.webp 400w, https://cdn.example/hero-1200.webp 1200w" /><img src="https://cdn.example/fallback.jpg" alt="Hero" /></picture>',
+      '<p><img data-src="https://cdn.example/lazy.png" alt="Lazy Chart" /></p>',
+      '<p><img srcset="https://cdn.example/sm.png 1x, https://cdn.example/hi.png 2x" src="https://cdn.example/sm.png" alt="Retina" /></p>',
+      "</article>",
+    ].join("\n");
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Picture and Srcset Support",
+      html,
+      messageId: "<msg-picture-srcset@example.com>",
+    });
+    expect(parsed.rawHtml).toBe(html);
+    expect(parsed.markdownBody).toContain(
+      "![Hero](https://cdn.example/hero-1200.webp)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Lazy Chart](https://cdn.example/lazy.png)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Retina](https://cdn.example/hi.png)",
+    );
+    expect(parsed.markdownBody).not.toContain("icon.svg");
+  });
 });

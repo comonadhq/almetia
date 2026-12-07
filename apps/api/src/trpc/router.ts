@@ -34,12 +34,24 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import {
+  claimSnapshotMediaRehost,
+  countExternalMediaCandidates,
+  finalizePersistedSnapshotMedia,
+  markSnapshotMediaRehostDispatched,
+  MAX_REHOST_ATTEMPTS,
+  parseMediaRehostState,
   parseYouTubeVideoUrl,
+  type PersistedSnapshotMediaTarget,
   TITLE_SOURCE_URL_FALLBACK,
   TITLE_SOURCE_USER,
 } from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
-import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
+import {
+  dispatchJob,
+  dispatchJobResult,
+  type JobError,
+  type JobTransport,
+} from "@almetia/jobs";
 import { logError } from "@almetia/logger";
 import {
   makeSpaceDbLayer,
@@ -80,6 +92,8 @@ import {
   DigestSendTestInputSchema,
   DismissSuggestionInputSchema,
   DocumentProgressUpdateInputSchema,
+  DocumentRehostMediaInputSchema,
+  type DocumentRehostMediaResult,
   encodeDocumentListCursor,
   encodeHighlightListCursor,
   ExportCreateInputSchema,
@@ -94,6 +108,7 @@ import {
   HighlightProvenanceSchema,
   HighlightUpdateInputSchema,
   ImportSummarySchema,
+  isSpaceEntitled,
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
@@ -804,6 +819,7 @@ async function resolveUploadOrCompletedReplay(
 async function runCapturedImport(input: {
   readonly spaceDb: SpaceDb;
   readonly principal: { readonly userId: string; readonly spaceId: string };
+  readonly jobTransport?: JobTransport | undefined;
   readonly provider: CaptureProvider;
   readonly payload: Readonly<Record<string, unknown>>;
   readonly uploadId?: string | null;
@@ -833,7 +849,38 @@ async function runCapturedImport(input: {
     recorded,
   );
 
+  const finalizeCreatedSnapshots = async (
+    createdSnapshots: readonly PersistedSnapshotMediaTarget[],
+  ) => {
+    if (createdSnapshots.length === 0 || input.jobTransport === undefined) {
+      return;
+    }
+    const transport = input.jobTransport;
+    try {
+      await finalizePersistedSnapshotMedia(input.spaceDb, {
+        spaceId: input.principal.spaceId,
+        snapshots: createdSnapshots,
+        dispatchRehost: async (rehostPayload) => {
+          const res = await dispatchJobResult(
+            transport,
+            "document.rehost_media",
+            rehostPayload,
+            { retryNonce: rehostPayload.claimToken },
+          );
+          return res.ok;
+        },
+      });
+    } catch (err) {
+      logError("ingestion.import.media_finalize_failed", {
+        spaceId: input.principal.spaceId,
+        provider: input.provider,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   if (activeCapture.kind === "claimed") {
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
     let fenced: Awaited<
       ReturnType<
         typeof runFencedCaptureMutation<
@@ -854,6 +901,9 @@ async function runCapturedImport(input: {
             {
               onFirstDocumentId: (docId) => {
                 firstDocumentId = docId;
+              },
+              onSnapshotCreated: (target) => {
+                createdSnapshots.push(target);
               },
             },
           );
@@ -884,6 +934,7 @@ async function runCapturedImport(input: {
         message: "Capture Event claim is no longer active",
       });
     }
+    await finalizeCreatedSnapshots(createdSnapshots);
     return {
       ...fenced.value,
       captureEventId: activeCapture.event.id,
@@ -907,12 +958,18 @@ async function runCapturedImport(input: {
     );
   }
 
+  const fallbackCreatedSnapshots: PersistedSnapshotMediaTarget[] = [];
   let persisted: Awaited<ReturnType<typeof persistImportBatch>>;
   try {
     persisted = await withSpaceTransaction(
       input.spaceDb,
       sessionClaimsForPrincipal(input.principal),
-      (tx) => persistImportBatch(tx, input.principal.spaceId, input.batch),
+      (tx) =>
+        persistImportBatch(tx, input.principal.spaceId, input.batch, {
+          onSnapshotCreated: (target) => {
+            fallbackCreatedSnapshots.push(target);
+          },
+        }),
     );
   } catch {
     throw new TRPCError({
@@ -920,6 +977,7 @@ async function runCapturedImport(input: {
       message: input.errorMessage,
     });
   }
+  await finalizeCreatedSnapshots(fallbackCreatedSnapshots);
   return {
     ...persisted,
     captureEventId: activeCapture.event.id,
@@ -2287,6 +2345,80 @@ export const appRouter = createTRPCRouter({
             message: "Document not found",
           });
         }
+
+        const nowMs = (ctx.nowMs ?? Date.now)();
+        const snap = result.value.snapshot;
+        const canEnqueueBackfill =
+          ctx.principal.grantId === undefined &&
+          principalHasScope(ctx.principal, "documents:write") &&
+          isSpaceEntitled(
+            {
+              plan: ctx.principal.plan,
+              trialEndsAt: ctx.principal.trialEndsAt,
+            },
+            nowMs,
+          ) &&
+          snap !== null &&
+          countExternalMediaCandidates({
+            documentKind: result.value.document.kind,
+            documentMetadata: result.value.document.metadata,
+            markdownContent: snap.markdownContent,
+          }) > 0;
+
+        if (canEnqueueBackfill && snap !== null) {
+          const existingRehost = parseMediaRehostState(
+            result.value.document.metadata,
+          );
+          const skipClaim =
+            existingRehost !== null &&
+            existingRehost.snapshotId === snap.id &&
+            (existingRehost.status === "done" ||
+              (existingRehost.status === "partial" &&
+                existingRehost.retryCount >= MAX_REHOST_ATTEMPTS) ||
+              ((existingRehost.status === "running" ||
+                (existingRehost.status === "queued" &&
+                  existingRehost.dispatchConfirmed)) &&
+                Date.parse(existingRehost.leaseExpiresAt) > nowMs));
+
+          if (!skipClaim) {
+            try {
+              const claim = await claimSnapshotMediaRehost(ctx.spaceDb, {
+                spaceId: ctx.principal.spaceId,
+                documentId: result.value.document.id,
+                snapshotId: snap.id,
+                nowMs: ctx.nowMs,
+              });
+              if (claim.claimed) {
+                const dispatched = await dispatchJobResult(
+                  ctx.jobTransport,
+                  "document.rehost_media",
+                  {
+                    spaceId: ctx.principal.spaceId,
+                    documentId: result.value.document.id,
+                    snapshotId: snap.id,
+                    claimToken: claim.claimToken,
+                  },
+                  { retryNonce: claim.claimToken },
+                );
+                if (dispatched.ok) {
+                  await markSnapshotMediaRehostDispatched(ctx.spaceDb, {
+                    spaceId: ctx.principal.spaceId,
+                    documentId: result.value.document.id,
+                    claimToken: claim.claimToken,
+                  });
+                }
+              }
+            } catch (err) {
+              logError("documents.get.media_rehost_enqueue_failed", {
+                spaceId: ctx.principal.spaceId,
+                documentId: result.value.document.id,
+                snapshotId: snap.id,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        }
+
         return result.value;
       }),
 
@@ -3193,6 +3325,200 @@ export const appRouter = createTRPCRouter({
         }
         return result.value;
       }),
+
+    rehostMedia: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/documents/rehost-media" },
+        mcp: {
+          tool: "documents_rehost_media",
+          title: "Rehost remote images for a Document",
+          description:
+            "Claims and enqueues background server-side rehosting of remote images in a Document's latest active Snapshot into private Storage.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: DocumentRehostMediaInputSchema,
+      })
+      .input(DocumentRehostMediaInputSchema)
+      .mutation(async ({ ctx, input }): Promise<DocumentRehostMediaResult> => {
+        const loaded = await withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          async (tx) => {
+            const docRows = await tx
+              .select({
+                id: documents.id,
+                kind: documents.kind,
+                metadata: documents.metadata,
+              })
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, ctx.principal.spaceId),
+                  eq(documents.id, input.documentId),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .limit(1);
+            const doc = docRows[0];
+            if (doc === undefined) return null;
+
+            const snapRows = await tx
+              .select({
+                id: documentSnapshots.id,
+                markdownContent: documentSnapshots.markdownContent,
+              })
+              .from(documentSnapshots)
+              .where(
+                and(
+                  eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                  eq(documentSnapshots.documentId, doc.id),
+                  isNull(documentSnapshots.deletedAt),
+                ),
+              )
+              .orderBy(desc(documentSnapshots.capturedAt))
+              .limit(1);
+            return { doc, snap: snapRows[0] ?? null };
+          },
+        );
+
+        if (loaded === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Document not found",
+          });
+        }
+        if (loaded.snap === null) {
+          return {
+            queued: false,
+            reason: "no_external_media",
+            documentId: loaded.doc.id,
+            snapshotId: null,
+            externalImageCount: 0,
+          };
+        }
+
+        const externalCount = countExternalMediaCandidates({
+          documentKind: loaded.doc.kind,
+          documentMetadata: loaded.doc.metadata,
+          markdownContent: loaded.snap.markdownContent,
+        });
+        if (externalCount === 0) {
+          return {
+            queued: false,
+            reason: "no_external_media",
+            documentId: loaded.doc.id,
+            snapshotId: loaded.snap.id,
+            externalImageCount: 0,
+          };
+        }
+
+        const claim = await claimSnapshotMediaRehost(ctx.spaceDb, {
+          spaceId: ctx.principal.spaceId,
+          documentId: loaded.doc.id,
+          snapshotId: loaded.snap.id,
+          force: input.force === true,
+          nowMs: ctx.nowMs,
+        });
+
+        if (!claim.claimed) {
+          switch (claim.reason) {
+            case "space_not_entitled":
+              throw new TRPCError({
+                code: "PAYMENT_REQUIRED",
+                message:
+                  "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
+              });
+            case "space_not_found":
+            case "document_not_found":
+            case "snapshot_not_found":
+              throw new TRPCError({
+                code: "NOT_FOUND",
+                message: "Document not found",
+              });
+            case "no_external_media":
+              return {
+                queued: false,
+                reason: "no_external_media",
+                documentId: loaded.doc.id,
+                snapshotId: loaded.snap.id,
+                externalImageCount: 0,
+              };
+            case "already_done":
+              return {
+                queued: false,
+                reason: "already_done",
+                documentId: loaded.doc.id,
+                snapshotId: loaded.snap.id,
+                externalImageCount: externalCount,
+              };
+            case "retries_exhausted":
+              return {
+                queued: false,
+                reason: "retries_exhausted",
+                documentId: loaded.doc.id,
+                snapshotId: loaded.snap.id,
+                externalImageCount: externalCount,
+              };
+            case "in_flight":
+              return {
+                queued: false,
+                reason: "in_flight",
+                documentId: loaded.doc.id,
+                snapshotId: loaded.snap.id,
+                externalImageCount: externalCount,
+              };
+            default: {
+              const unhandled: never = claim.reason;
+              return unhandled;
+            }
+          }
+        }
+
+        const dispatched = await dispatchJobResult(
+          ctx.jobTransport,
+          "document.rehost_media",
+          {
+            spaceId: ctx.principal.spaceId,
+            documentId: loaded.doc.id,
+            snapshotId: loaded.snap.id,
+            claimToken: claim.claimToken,
+          },
+          { retryNonce: claim.claimToken },
+        );
+        if (!dispatched.ok) {
+          logError("documents.rehost_media.dispatch_failed", {
+            spaceId: ctx.principal.spaceId,
+            documentId: loaded.doc.id,
+            snapshotId: loaded.snap.id,
+          });
+          return {
+            queued: false,
+            reason: "dispatch_unavailable",
+            documentId: loaded.doc.id,
+            snapshotId: loaded.snap.id,
+            externalImageCount: claim.externalImageCount,
+          };
+        }
+
+        await markSnapshotMediaRehostDispatched(ctx.spaceDb, {
+          spaceId: ctx.principal.spaceId,
+          documentId: loaded.doc.id,
+          claimToken: claim.claimToken,
+        });
+
+        return {
+          queued: true,
+          reason: claim.reusedPendingDispatch
+            ? "reused_pending_dispatch"
+            : "queued",
+          documentId: loaded.doc.id,
+          snapshotId: loaded.snap.id,
+          externalImageCount: claim.externalImageCount,
+        };
+      }),
   }),
 
   ingestion: createTRPCRouter({
@@ -3280,6 +3606,7 @@ export const appRouter = createTRPCRouter({
         return runCapturedImport({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
+          jobTransport: ctx.jobTransport,
           provider: "readwise",
           payload: capturePayload,
           uploadId: input.uploadId ?? null,
@@ -3941,6 +4268,7 @@ export const appRouter = createTRPCRouter({
         const imported = await runCapturedImport({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
+          jobTransport: ctx.jobTransport,
           provider: "newsletter",
           payload: capturePayload,
           uploadId: input.uploadId ?? null,

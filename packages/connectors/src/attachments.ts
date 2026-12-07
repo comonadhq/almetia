@@ -1,7 +1,8 @@
 import { posix as posixPath } from "node:path";
 import { inflateRawSync, inflateSync } from "node:zlib";
-import type { DocumentKind } from "@almetia/schemas";
+import { MAX_MEDIA_PER_DOCUMENT, type DocumentKind } from "@almetia/schemas";
 import { DOMParser } from "linkedom";
+import type { CanonicalEmbeddedMedia } from "./canonical";
 import { htmlToCleanMarkdown } from "./newsletter";
 
 export const MAX_EMAIL_ATTACHMENTS = 5 as const;
@@ -29,6 +30,7 @@ export interface ExtractedAttachmentDocument {
   readonly author: string | null;
   readonly markdownBody: string;
   readonly wordCount: number;
+  readonly embeddedMedia?: readonly CanonicalEmbeddedMedia[];
 }
 
 export type AttachmentFailureCode =
@@ -3535,10 +3537,10 @@ function extractEpubAttachment(
   }
 
   let totalDecompressed = 0;
-  const readEntryUtf8 = (
+  const readEntryBytes = (
     name: string,
   ):
-    | { readonly ok: true; readonly text: string }
+    | { readonly ok: true; readonly data: Buffer }
     | FailedAttachmentExtraction => {
     const entry = entryMap.get(name);
     if (entry === undefined) {
@@ -3562,7 +3564,17 @@ function extractEpubAttachment(
         message: "EPUB decompressed size exceeds 20 MB limit",
       };
     }
-    return { ok: true, text: inflated.data.toString("utf8") };
+    return { ok: true, data: inflated.data };
+  };
+
+  const readEntryUtf8 = (
+    name: string,
+  ):
+    | { readonly ok: true; readonly text: string }
+    | FailedAttachmentExtraction => {
+    const bytesRes = readEntryBytes(name);
+    if (!bytesRes.ok) return bytesRes;
+    return { ok: true, text: bytesRes.data.toString("utf8") };
   };
 
   const containerRes = readEntryUtf8("META-INF/container.xml");
@@ -3637,6 +3649,7 @@ function extractEpubAttachment(
 
   const opfDir = posixPath.dirname(opfPathRaw);
   const chapterMarkdowns: string[] = [];
+  const embeddedMediaByPlaceholder = new Map<string, CanonicalEmbeddedMedia>();
 
   for (const idref of spineIds) {
     const manifestItem = manifestMap.get(idref);
@@ -3657,7 +3670,47 @@ function extractEpubAttachment(
     }
     const chapterRes = readEntryUtf8(resolvedPath);
     if (!chapterRes.ok) return chapterRes;
-    const chapterMd = htmlToCleanMarkdown(chapterRes.text);
+    const chapterDir = posixPath.dirname(resolvedPath);
+    const chapterMd = htmlToCleanMarkdown(chapterRes.text, undefined, {
+      resolveImageSrc: (rawSrc) => {
+        const trimmed = rawSrc.trim();
+        if (
+          trimmed.length === 0 ||
+          /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+          trimmed.startsWith("//")
+        ) {
+          return null;
+        }
+        const strippedQuery = trimmed.split(/[?#]/)[0] ?? "";
+        const assetPath = resolveOpfRelativePath(chapterDir, strippedQuery);
+        if (assetPath === null || !entryMap.has(assetPath)) {
+          return null;
+        }
+        const encodedAssetPath = encodeURIComponent(assetPath).replace(
+          /[()]/g,
+          (ch) => (ch === "(" ? "%28" : "%29"),
+        );
+        const placeholderUri = `almetia-epub-asset:${encodedAssetPath}`;
+        if (embeddedMediaByPlaceholder.has(placeholderUri)) {
+          return placeholderUri;
+        }
+        if (embeddedMediaByPlaceholder.size >= MAX_MEDIA_PER_DOCUMENT) {
+          return null;
+        }
+        const assetBytesRes = readEntryBytes(assetPath);
+        if (!assetBytesRes.ok) {
+          return null;
+        }
+        const assetCopy = new Uint8Array(assetBytesRes.data.byteLength);
+        assetCopy.set(assetBytesRes.data);
+        embeddedMediaByPlaceholder.set(placeholderUri, {
+          placeholderUri,
+          bytes: assetCopy,
+          sourceUrl: null,
+        });
+        return placeholderUri;
+      },
+    });
     if (chapterMd.length > 0) {
       chapterMarkdowns.push(chapterMd);
     }
@@ -3672,6 +3725,7 @@ function extractEpubAttachment(
     };
   }
 
+  const embeddedMedia = Array.from(embeddedMediaByPlaceholder.values());
   return {
     ok: true,
     format: "epub",
@@ -3680,6 +3734,7 @@ function extractEpubAttachment(
     author,
     markdownBody,
     wordCount: countWords(markdownBody),
+    ...(embeddedMedia.length > 0 ? { embeddedMedia } : {}),
   };
 }
 

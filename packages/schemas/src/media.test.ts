@@ -523,7 +523,7 @@ describe("Document Media schemas and binary inspection", () => {
     });
   });
 
-  test("rejects PNG payloads with invalid zlib IDAT data, invalid IHDR fields, or pixel area exceeding 40 MP [criterion:B07-VALIDATE-1]", () => {
+  test("rejects PNG payloads with invalid zlib IDAT data, invalid IHDR fields, or pixel area exceeding 40 MP [criterion:B07-VALIDATE-1] [control:b07-validate-png]", () => {
     const buildPngWithIdat = (
       width: number,
       height: number,

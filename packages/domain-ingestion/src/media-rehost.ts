@@ -28,12 +28,14 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   BlockedTarget,
   type DnsLookupFn,
+  EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
   extractMarkdownImageUrls,
   FetchFailed,
   fetchGuardedBinaryResource,
   type PinnedSocketConnectFn,
   rewriteMarkdownImageUrls,
   scrubSanitizedHtmlRemoteImages,
+  stripUnresolvedEmbeddedImagePlaceholders,
 } from "./extract";
 
 export const MAX_REHOST_CANDIDATES_PER_RUN = 50;
@@ -336,6 +338,19 @@ function readYouTubeThumbnailUrl(
   return /^https:\/\//i.test(trimmed) ? trimmed : null;
 }
 
+export function countExternalMediaCandidates(input: {
+  readonly documentKind: string;
+  readonly documentMetadata: unknown;
+  readonly markdownContent: string;
+}): number {
+  const externalUrls = extractMarkdownImageUrls(input.markdownContent);
+  const ytThumb = readYouTubeThumbnailUrl(
+    input.documentKind,
+    input.documentMetadata,
+  );
+  return externalUrls.length + (ytThumb !== null ? 1 : 0);
+}
+
 function readPgErrorCode(err: unknown): string | null {
   if (typeof err !== "object" || err === null) return null;
   if ("code" in err && typeof err.code === "string") return err.code;
@@ -460,9 +475,11 @@ export async function claimSnapshotMediaRehost(
       return { claimed: false, reason: "snapshot_not_found" };
     }
 
-    const externalUrls = extractMarkdownImageUrls(snapRow.markdown_content);
-    const ytThumb = readYouTubeThumbnailUrl(docRow.kind, docRow.metadata);
-    const externalImageCount = externalUrls.length + (ytThumb !== null ? 1 : 0);
+    const externalImageCount = countExternalMediaCandidates({
+      documentKind: docRow.kind,
+      documentMetadata: docRow.metadata,
+      markdownContent: snapRow.markdown_content,
+    });
     if (externalImageCount === 0) {
       return { claimed: false, reason: "no_external_media" };
     }
@@ -1555,6 +1572,55 @@ export interface RehostEmbeddedAssetsResult {
   readonly skippedCount: number;
 }
 
+export async function stripSnapshotEmbeddedPlaceholders(
+  spaceDb: SpaceDb,
+  input: {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly snapshotId: string;
+  },
+): Promise<boolean> {
+  return spaceDb.db.transaction(async (tx) => {
+    const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+    if (spaceCheck.kind !== "ok") return false;
+    const rows = await tx.execute<{
+      readonly id: string;
+      readonly markdown_content: string;
+    }>(sql`
+      select id, markdown_content
+      from public.document_snapshots
+      where space_id = ${input.spaceId}::uuid
+        and document_id = ${input.documentId}::uuid
+        and id = ${input.snapshotId}::uuid
+        and deleted_at is null
+      for update
+    `);
+    const snap = rows[0];
+    if (snap === undefined) return false;
+    const stripped = stripUnresolvedEmbeddedImagePlaceholders(
+      snap.markdown_content,
+    );
+    if (stripped === snap.markdown_content) return false;
+    const nextHash = createHash("sha256")
+      .update(stripped, "utf8")
+      .digest("hex");
+    await tx
+      .update(documentSnapshots)
+      .set({
+        markdownContent: stripped,
+        contentHash: nextHash,
+      })
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, input.spaceId),
+          eq(documentSnapshots.id, input.snapshotId),
+          isNull(documentSnapshots.deletedAt),
+        ),
+      );
+    return true;
+  });
+}
+
 /** Validates, reserves, uploads, deduplicates, and links embedded binary assets (EPUB chapters, newsletter CIDs) for a Snapshot. */
 export async function rehostEmbeddedAssets(
   input: {
@@ -1562,6 +1628,7 @@ export async function rehostEmbeddedAssets(
     readonly documentId: string;
     readonly snapshotId: string | null;
     readonly assets: readonly EmbeddedMediaAsset[];
+    readonly rewriteSnapshot?: boolean | undefined;
   },
   deps: {
     readonly spaceDb: SpaceDb;
@@ -1569,6 +1636,8 @@ export async function rehostEmbeddedAssets(
     readonly nowMs?: (() => number) | undefined;
   },
 ): Promise<RehostEmbeddedAssetsResult> {
+  const shouldRewriteSnapshot =
+    input.snapshotId !== null && (input.rewriteSnapshot ?? true);
   if (input.assets.length === 0) {
     return { rewrites: new Map(), mediaIds: [], skippedCount: 0 };
   }
@@ -1604,6 +1673,13 @@ export async function rehostEmbeddedAssets(
   }
 
   if (validAssets.length === 0) {
+    if (shouldRewriteSnapshot && input.snapshotId !== null) {
+      await stripSnapshotEmbeddedPlaceholders(deps.spaceDb, {
+        spaceId: input.spaceId,
+        documentId: input.documentId,
+        snapshotId: input.snapshotId,
+      });
+    }
     return { rewrites: new Map(), mediaIds: [], skippedCount };
   }
 
@@ -1748,6 +1824,13 @@ export async function rehostEmbeddedAssets(
 
   const sortedHashes = Array.from(preparedByHash.keys()).sort();
   if (sortedHashes.length === 0) {
+    if (shouldRewriteSnapshot && input.snapshotId !== null) {
+      await stripSnapshotEmbeddedPlaceholders(deps.spaceDb, {
+        spaceId: input.spaceId,
+        documentId: input.documentId,
+        snapshotId: input.snapshotId,
+      });
+    }
     return { rewrites: new Map(), mediaIds: [], skippedCount };
   }
 
@@ -1781,16 +1864,29 @@ export async function rehostEmbeddedAssets(
         throw new PublishAbortError("snapshot_not_found");
       }
 
+      let lockedSnap:
+        | {
+            readonly id: string;
+            readonly markdown_content: string;
+            readonly sanitized_html: string | null;
+          }
+        | undefined;
       if (input.snapshotId !== null) {
-        const snapRows = await tx.execute<{ readonly id: string }>(sql`
-          select id from public.document_snapshots
+        const snapRows = await tx.execute<{
+          readonly id: string;
+          readonly markdown_content: string;
+          readonly sanitized_html: string | null;
+        }>(sql`
+          select id, markdown_content, sanitized_html
+          from public.document_snapshots
           where space_id = ${input.spaceId}::uuid
             and document_id = ${input.documentId}::uuid
             and id = ${input.snapshotId}::uuid
             and deleted_at is null
-          for share
+          for update
         `);
-        if (snapRows[0] === undefined) {
+        lockedSnap = snapRows[0];
+        if (lockedSnap === undefined) {
           throw new PublishAbortError("snapshot_not_found");
         }
       }
@@ -1872,6 +1968,49 @@ export async function rehostEmbeddedAssets(
           })
           .onConflictDoNothing();
       }
+
+      if (shouldRewriteSnapshot && lockedSnap !== undefined) {
+        const txRewrites = new Map<string, string>();
+        for (const asset of validAssets) {
+          const cid = map.get(asset.contentHash);
+          if (cid !== undefined) {
+            txRewrites.set(asset.placeholderUri, formatMediaRef(cid));
+          }
+        }
+        const rewrittenMd = rewriteMarkdownImageUrls(
+          lockedSnap.markdown_content,
+          txRewrites,
+          { includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES },
+        );
+        const cleanedMd = stripUnresolvedEmbeddedImagePlaceholders(rewrittenMd);
+        if (cleanedMd !== lockedSnap.markdown_content) {
+          const nextHash = createHash("sha256")
+            .update(cleanedMd, "utf8")
+            .digest("hex");
+          const nextHtml =
+            lockedSnap.sanitized_html !== null
+              ? scrubSanitizedHtmlRemoteImages(
+                  lockedSnap.sanitized_html,
+                  txRewrites,
+                )
+              : null;
+          await tx
+            .update(documentSnapshots)
+            .set({
+              markdownContent: cleanedMd,
+              ...(nextHtml !== null ? { sanitizedHtml: nextHtml } : {}),
+              contentHash: nextHash,
+            })
+            .where(
+              and(
+                eq(documentSnapshots.spaceId, input.spaceId),
+                eq(documentSnapshots.id, lockedSnap.id),
+                isNull(documentSnapshots.deletedAt),
+              ),
+            );
+        }
+      }
+
       return map;
     });
 
@@ -1922,4 +2061,99 @@ export async function rehostEmbeddedAssets(
     }
     throw err;
   }
+}
+
+export type DispatchMediaRehostFn = (payload: {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly snapshotId: string;
+  readonly claimToken: string;
+}) => Promise<boolean>;
+
+export interface FinalizePersistedSnapshotMediaInput {
+  readonly spaceId: string;
+  readonly snapshots: readonly {
+    readonly documentId: string;
+    readonly snapshotId: string;
+    readonly hasExternalMedia: boolean;
+    readonly embeddedMedia?: readonly EmbeddedMediaAsset[] | undefined;
+  }[];
+  readonly storage?: RehostStorageClient | null | undefined;
+  readonly dispatchRehost?: DispatchMediaRehostFn | undefined;
+}
+
+export interface FinalizePersistedSnapshotMediaResult {
+  readonly embeddedUploaded: number;
+  readonly rehostDispatched: number;
+}
+
+/** Uploads embedded Snapshot media (EPUB/CID), strips unresolved placeholders, and dispatches fenced rehost jobs for external image URLs. */
+export async function finalizePersistedSnapshotMedia(
+  spaceDb: SpaceDb,
+  input: FinalizePersistedSnapshotMediaInput,
+): Promise<FinalizePersistedSnapshotMediaResult> {
+  let embeddedUploaded = 0;
+  let rehostDispatched = 0;
+  if (input.snapshots.length === 0) {
+    return { embeddedUploaded, rehostDispatched };
+  }
+
+  let resolvedStorage: RehostStorageClient | null;
+  if (input.storage !== undefined) {
+    resolvedStorage = input.storage;
+  } else {
+    const cfg = resolveRehostStorageConfig();
+    resolvedStorage = cfg !== null ? createRehostStorageClient(cfg) : null;
+  }
+
+  for (const target of input.snapshots) {
+    const embedded = target.embeddedMedia ?? [];
+    if (embedded.length > 0) {
+      if (resolvedStorage !== null) {
+        const res = await rehostEmbeddedAssets(
+          {
+            spaceId: input.spaceId,
+            documentId: target.documentId,
+            snapshotId: target.snapshotId,
+            assets: embedded,
+            rewriteSnapshot: true,
+          },
+          { spaceDb, storage: resolvedStorage },
+        );
+        embeddedUploaded += res.mediaIds.length;
+      } else {
+        await stripSnapshotEmbeddedPlaceholders(spaceDb, {
+          spaceId: input.spaceId,
+          documentId: target.documentId,
+          snapshotId: target.snapshotId,
+        });
+      }
+    }
+
+    if (target.hasExternalMedia && input.dispatchRehost !== undefined) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: input.spaceId,
+        documentId: target.documentId,
+        snapshotId: target.snapshotId,
+      });
+      if (claim.claimed) {
+        const dispatched = await input.dispatchRehost({
+          spaceId: input.spaceId,
+          documentId: target.documentId,
+          snapshotId: target.snapshotId,
+          claimToken: claim.claimToken,
+        });
+        if (dispatched) {
+          rehostDispatched += 1;
+          await markSnapshotMediaRehostDispatched(spaceDb, {
+            spaceId: input.spaceId,
+            documentId: target.documentId,
+            claimToken: claim.claimToken,
+          });
+        }
+      }
+    }
+  }
+
+  return { embeddedUploaded, rehostDispatched };
 }

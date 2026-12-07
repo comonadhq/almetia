@@ -2120,6 +2120,39 @@ export function extractMarkdownImageUrls(markdown: string): string[] {
   return Array.from(urls);
 }
 
+export const EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES = [
+  "almetia-epub-asset:",
+  "almetia-cid:",
+] as const;
+
+export function isEmbeddedMediaPlaceholderUri(raw: string): boolean {
+  const trimmed = raw.trim();
+  const lower = toAsciiLowerCase(trimmed);
+  for (const prefix of EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES) {
+    if (lower.startsWith(prefix) && trimmed.length > prefix.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function stripUnresolvedEmbeddedImagePlaceholders(
+  markdown: string,
+): string {
+  const occurrences = scanMarkdownImageOccurrences(markdown, {
+    includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  });
+  if (occurrences.length === 0) return markdown;
+  let out = "";
+  let cursor = 0;
+  for (const occ of occurrences) {
+    out += markdown.slice(cursor, occ.fullStart);
+    cursor = occ.fullEnd;
+  }
+  out += markdown.slice(cursor);
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function rewriteMarkdownImageUrls(
   markdown: string,
   rewrites: ReadonlyMap<string, string>,
@@ -2280,7 +2313,11 @@ function normalizeSchemeProbe(value: string): string {
   return toAsciiLowerCase(out);
 }
 
-function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
+function isSafeHtmlUrl(
+  raw: string,
+  allowMailto: boolean,
+  allowEmbeddedPlaceholders = false,
+): boolean {
   const probe = normalizeSchemeProbe(raw);
   if (probe.length === 0) return false;
   if (
@@ -2310,6 +2347,13 @@ function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
   const scheme = probe.slice(0, colonIdx + 1);
   if (scheme === "http:" || scheme === "https:") return true;
   if (!allowMailto && parseMediaRef(raw.trim()) !== null) return true;
+  if (
+    !allowMailto &&
+    allowEmbeddedPlaceholders &&
+    isEmbeddedMediaPlaceholderUri(raw.trim())
+  ) {
+    return true;
+  }
   if (allowMailto && scheme === "mailto:") return true;
   return false;
 }
@@ -2950,7 +2994,10 @@ function extractMarkdownLinkTarget(rawDest: string): string {
 
 const AUTOLINK_URI_RE = /^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*)>/;
 
-function stripUnsafeMarkdownLinks(prose: string): string {
+function stripUnsafeMarkdownLinks(
+  prose: string,
+  allowEmbeddedPlaceholders = false,
+): string {
   let out = "";
   let i = 0;
   while (i < prose.length) {
@@ -2995,8 +3042,13 @@ function stripUnsafeMarkdownLinks(prose: string): string {
     const label = prose.slice(bracketStart + 1, closeBracket);
     const dest = prose.slice(closeBracket + 2, closeParen);
     const target = extractMarkdownLinkTarget(dest);
-    const sanitizedLabel = isImage ? label : stripUnsafeMarkdownLinks(label);
-    if (target.length > 0 && !isSafeHtmlUrl(target, !isImage)) {
+    const sanitizedLabel = isImage
+      ? label
+      : stripUnsafeMarkdownLinks(label, allowEmbeddedPlaceholders);
+    if (
+      target.length > 0 &&
+      !isSafeHtmlUrl(target, !isImage, isImage && allowEmbeddedPlaceholders)
+    ) {
       out += isImage ? "" : sanitizedLabel;
     } else if (isImage) {
       out += `![${sanitizedLabel}](${dest})`;
@@ -3124,8 +3176,14 @@ function sanitizeProseBlock(block: string): string {
   return `${leading}${cleaned}${trailing}`;
 }
 
-function sanitizeProseSegment(prose: string): string {
-  const withoutUnsafeLinks = stripUnsafeMarkdownLinks(prose);
+function sanitizeProseSegment(
+  prose: string,
+  allowEmbeddedPlaceholders = false,
+): string {
+  const withoutUnsafeLinks = stripUnsafeMarkdownLinks(
+    prose,
+    allowEmbeddedPlaceholders,
+  );
   if (!containsRawHtml(withoutUnsafeLinks)) {
     return withoutUnsafeLinks;
   }
@@ -3213,16 +3271,25 @@ export interface SanitizedSnapshotContent {
   readonly markdownContent: string;
 }
 
+export interface SanitizeMarkdownOptions {
+  readonly allowEmbeddedPlaceholders?: boolean | undefined;
+}
+
 export function sanitizePlainTextSnapshot(
   content: string,
+  options?: SanitizeMarkdownOptions,
 ): SanitizedSnapshotContent {
   return {
     sanitizedHtml: plainTextToSanitizedHtml(content),
-    markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content)),
+    markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content), options),
   };
 }
 
-export function sanitizeMarkdown(content: string): string {
+export function sanitizeMarkdown(
+  content: string,
+  options?: SanitizeMarkdownOptions,
+): string {
+  const allowEmbeddedPlaceholders = options?.allowEmbeddedPlaceholders ?? false;
   const segments = splitMarkdownCodeSegments(content);
   let out = "";
   for (const segment of segments) {
@@ -3231,7 +3298,7 @@ export function sanitizeMarkdown(content: string): string {
         out += segment.text;
         break;
       case "prose":
-        out += sanitizeProseSegment(segment.text);
+        out += sanitizeProseSegment(segment.text, allowEmbeddedPlaceholders);
         break;
       default: {
         const unhandled: never = segment.kind;

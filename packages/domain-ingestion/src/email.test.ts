@@ -303,4 +303,53 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(permanentSkipped.attachmentsSkipped).toBe(2);
     expect(permanentSkipped.batch.documents).toHaveLength(1);
   });
+
+  test("resolves message-bound inline cid: image attachments into parent embeddedMedia and ignores unreferenced CIDs [criterion:B07-SOURCES-1]", async () => {
+    const inlinePng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04,
+    ]);
+    const parsed = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Inline CID Dispatch",
+      html: '<p>See figure:</p><p><img src="cid:hero-chart@newsletter" alt="Hero Chart" /></p>',
+      messageId: "<cid-dispatch-1@trusted.example>",
+    });
+
+    const parsedList = parseResendEmailAttachmentList({
+      data: [
+        {
+          id: "att_cid_1",
+          filename: "",
+          content_id: "<hero-chart@newsletter>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: inlinePng.toString("base64"),
+        },
+        {
+          id: "att_cid_unused",
+          filename: "unused.png",
+          content_id: "<unreferenced@newsletter>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: inlinePng.toString("base64"),
+        },
+      ],
+    });
+    expect(parsedList).toHaveLength(2);
+    expect(parsedList[0]?.content_id).toBe("<hero-chart@newsletter>");
+
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_cid_1",
+      attachments: parsedList,
+    });
+    expect(built.batch.documents).toHaveLength(1);
+    const parent = built.batch.documents[0];
+    expect(parent?.embeddedMedia).toHaveLength(1);
+    const placeholder = parent?.embeddedMedia?.[0]?.placeholderUri ?? "";
+    expect(placeholder).toBe("almetia-cid:hero-chart%40newsletter");
+    expect(parent?.htmlContent).toContain(`![Hero Chart](${placeholder})`);
+    expect(built.attachmentsSkipped).toBe(1);
+  });
 });

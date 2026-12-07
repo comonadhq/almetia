@@ -3,11 +3,13 @@ import {
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
   parseKoboBookmarks,
+  parseReadwiseReaderV3,
   parseReadwiseV2Export,
 } from "@almetia/connectors";
 import {
   bootSpaceDb,
   chunks,
+  documentSnapshots,
   documents,
   highlights,
   type SpaceDb,
@@ -16,7 +18,10 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { and, eq, isNull } from "drizzle-orm";
-import { persistImportBatch } from "./persist";
+import {
+  type PersistedSnapshotMediaTarget,
+  persistImportBatch,
+} from "./persist";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -924,5 +929,47 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     );
     expect(skippedDeletedHl.highlightsCreated).toBe(0);
     expect(skippedDeletedHl.highlightsSkipped).toBe(1);
+  });
+
+  test("converts Readwise Reader v3 HTML into clean Markdown with preserved image URLs and emits onSnapshotCreated [criterion:B07-SOURCES-1]", async () => {
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-img-1",
+          title: "Mitochondria Reader Import",
+          source_url: "https://example.com/posts/mitochondria",
+          category: "article",
+          location: "new",
+          html_content:
+            '<article><p>Intro paragraph.</p><figure><img src="/img/heat.png" alt="Heat Map" /></figure></article>',
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    expect(createdSnapshots[0]?.hasExternalMedia).toBe(true);
+    const snapId = createdSnapshots[0]?.snapshotId ?? "";
+    const [snap] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, snapId)),
+    );
+    expect(snap?.markdownContent).toContain("Intro paragraph.");
+    expect(snap?.markdownContent).toContain(
+      "![Heat Map](https://example.com/img/heat.png)",
+    );
   });
 });

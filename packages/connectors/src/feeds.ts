@@ -362,6 +362,51 @@ function parseXmlRoot(xml: string): XmlElementLike | null {
   return root as XmlElementLike;
 }
 
+function extractFeedEntryMediaImageUrls(
+  element: XmlElementLike,
+  baseUrl: string,
+): readonly string[] {
+  const urls = new Set<string>();
+  const addSafe = (raw: string | null) => {
+    const normalized = normalizeHttpUrl(raw, baseUrl);
+    if (normalized !== null) {
+      urls.add(normalized.replace(/\(/g, "%28").replace(/\)/g, "%29"));
+    }
+  };
+  const children = element.children ? Array.from(element.children) : [];
+  for (const child of children) {
+    const tagLower = child.tagName.toLowerCase();
+    const localName = tagLower.includes(":")
+      ? (tagLower.split(":")[1] ?? tagLower)
+      : tagLower;
+    if (tagLower === "media:thumbnail" || localName === "thumbnail") {
+      addSafe(child.getAttribute("url"));
+    } else if (tagLower === "media:content") {
+      const medium = (child.getAttribute("medium") ?? "").toLowerCase();
+      const type = (child.getAttribute("type") ?? "").toLowerCase();
+      if (medium === "image" || type.startsWith("image/")) {
+        addSafe(child.getAttribute("url"));
+      }
+    } else if (localName === "enclosure") {
+      const type = (child.getAttribute("type") ?? "").toLowerCase();
+      if (type.startsWith("image/")) {
+        addSafe(child.getAttribute("url"));
+      }
+    }
+  }
+  return Array.from(urls);
+}
+
+function prependFeedMediaImages(
+  markdownBody: string,
+  mediaUrls: readonly string[],
+): string {
+  const toAdd = mediaUrls.filter((url) => !markdownBody.includes(url));
+  if (toAdd.length === 0) return markdownBody;
+  const imgLines = toAdd.map((url) => `![](${url})`).join("\n\n");
+  return markdownBody.length > 0 ? `${imgLines}\n\n${markdownBody}` : imgLines;
+}
+
 export function parseFeedDocument(
   xml: string,
   feedUrl: string,
@@ -407,10 +452,16 @@ export function parseFeedDocument(
       const fullContentRaw = firstChildText(item, ["content:encoded"]);
       const summaryRaw = firstChildText(item, ["description"]);
       const hasFullTag = fullContentRaw !== null && fullContentRaw.length > 0;
-      const markdownBody = normalizeEntryBody(
+      const baseForEntry = itemUrl ?? siteUrl ?? feedUrl;
+      const baseMarkdownBody = normalizeEntryBody(
         hasFullTag ? fullContentRaw : summaryRaw,
         "auto",
-        itemUrl ?? siteUrl ?? feedUrl,
+        baseForEntry,
+      );
+      const mediaImageUrls = extractFeedEntryMediaImageUrls(item, baseForEntry);
+      const markdownBody = prependFeedMediaImages(
+        baseMarkdownBody,
+        mediaImageUrls,
       );
       const wordCount = countWords(markdownBody);
       const entryKey = deriveEntryKey(guid, itemUrl, itemTitle, publishedAt);
@@ -508,10 +559,15 @@ export function parseFeedDocument(
         entryUrl ??
         siteUrl ??
         feedUrl;
-      const markdownBody =
+      const baseMarkdownBody =
         chosenBody !== null
           ? normalizeEntryBody(chosenBody.value, chosenBody.format, bodyBaseUrl)
           : "";
+      const mediaImageUrls = extractFeedEntryMediaImageUrls(entry, bodyBaseUrl);
+      const markdownBody = prependFeedMediaImages(
+        baseMarkdownBody,
+        mediaImageUrls,
+      );
       const wordCount = countWords(markdownBody);
       const entryKey = deriveEntryKey(
         entryId,

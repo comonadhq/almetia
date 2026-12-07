@@ -32,6 +32,7 @@ import {
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { chunkMarkdown } from "./chunker";
 import {
+  extractMarkdownImageUrls,
   FEED_ACCEPT_HEADER,
   FetchFailed,
   fetchGuardedResource,
@@ -192,16 +193,22 @@ export type MaterializeFeedEntryResult =
   | {
       readonly kind: "created";
       readonly documentId: string;
+      readonly snapshotId: string | null;
+      readonly hasExternalMedia: boolean;
       readonly shouldQueueCache: boolean;
     }
   | {
       readonly kind: "matched";
       readonly documentId: string;
+      readonly snapshotId: null;
+      readonly hasExternalMedia: false;
       readonly shouldQueueCache: false;
     }
   | {
       readonly kind: "skipped_deleted";
       readonly documentId: null;
+      readonly snapshotId: null;
+      readonly hasExternalMedia: false;
       readonly shouldQueueCache: false;
     };
 
@@ -270,6 +277,8 @@ export async function materializeFeedEntryDocumentInTx(
       return {
         kind: "skipped_deleted",
         documentId: null,
+        snapshotId: null,
+        hasExternalMedia: false,
         shouldQueueCache: false,
       };
     }
@@ -288,6 +297,8 @@ export async function materializeFeedEntryDocumentInTx(
     return {
       kind: "matched",
       documentId: matched.id,
+      snapshotId: null,
+      hasExternalMedia: false,
       shouldQueueCache: false,
     };
   }
@@ -372,6 +383,8 @@ export async function materializeFeedEntryDocumentInTx(
       return {
         kind: "skipped_deleted",
         documentId: null,
+        snapshotId: null,
+        hasExternalMedia: false,
         shouldQueueCache: false,
       };
     }
@@ -390,22 +403,29 @@ export async function materializeFeedEntryDocumentInTx(
     return {
       kind: "matched",
       documentId: conflicted.id,
+      snapshotId: null,
+      hasExternalMedia: false,
       shouldQueueCache: false,
     };
   }
 
+  let createdSnapshotId: string | null = null;
   if (cleanedMarkdown.length > 0) {
     const contentHash = createHash("sha256")
       .update(cleanedMarkdown, "utf8")
       .digest("hex");
-    await tx.insert(documentSnapshots).values({
-      spaceId: input.spaceId,
-      documentId: created.id,
-      markdownContent: cleanedMarkdown,
-      sanitizedHtml: renderFeedMarkdownToSafeHtml(cleanedMarkdown),
-      extractedWith: "rss",
-      contentHash,
-    });
+    const insertedSnap = await tx
+      .insert(documentSnapshots)
+      .values({
+        spaceId: input.spaceId,
+        documentId: created.id,
+        markdownContent: cleanedMarkdown,
+        sanitizedHtml: renderFeedMarkdownToSafeHtml(cleanedMarkdown),
+        extractedWith: "rss",
+        contentHash,
+      })
+      .returning({ id: documentSnapshots.id });
+    createdSnapshotId = insertedSnap[0]?.id ?? null;
 
     const chunkRows =
       input.precomputedChunks !== undefined
@@ -454,9 +474,16 @@ export async function materializeFeedEntryDocumentInTx(
       .onConflictDoNothing();
   }
 
+  const hasExternalMedia =
+    !shouldQueueCache &&
+    createdSnapshotId !== null &&
+    extractMarkdownImageUrls(cleanedMarkdown).length > 0;
+
   return {
     kind: "created",
     documentId: created.id,
+    snapshotId: createdSnapshotId,
+    hasExternalMedia,
     shouldQueueCache,
   };
 }
@@ -514,6 +541,8 @@ export interface IngestFeedEntryWithCaptureInput {
 export interface IngestFeedEntryWithCaptureResult {
   readonly status: "ingested" | "duplicate" | "skipped_deleted";
   readonly documentId: string | null;
+  readonly snapshotId: string | null;
+  readonly hasExternalMedia: boolean;
   readonly captureEventId: string;
   readonly shouldQueueCache: boolean;
 }
@@ -603,6 +632,8 @@ export async function ingestFeedEntryWithCaptureInTx(
       return {
         status: "duplicate",
         documentId: eventRow.result_document_id,
+        snapshotId: null,
+        hasExternalMedia: false,
         captureEventId: eventRow.id,
         shouldQueueCache: false,
       };
@@ -623,6 +654,8 @@ export async function ingestFeedEntryWithCaptureInTx(
     return {
       status: "duplicate",
       documentId: eventRow.result_document_id,
+      snapshotId: null,
+      hasExternalMedia: false,
       captureEventId: eventRow.id,
       shouldQueueCache: false,
     };
@@ -661,6 +694,8 @@ export async function ingestFeedEntryWithCaptureInTx(
     return {
       status: "skipped_deleted",
       documentId: null,
+      snapshotId: null,
+      hasExternalMedia: false,
       captureEventId: eventRow.id,
       shouldQueueCache: false,
     };
@@ -669,6 +704,8 @@ export async function ingestFeedEntryWithCaptureInTx(
   return {
     status: materialized.kind === "created" ? "ingested" : "duplicate",
     documentId: materialized.documentId,
+    snapshotId: materialized.snapshotId,
+    hasExternalMedia: materialized.hasExternalMedia,
     captureEventId: eventRow.id,
     shouldQueueCache: materialized.shouldQueueCache,
   };
@@ -786,12 +823,18 @@ export interface PollFeedSourceCoreInput {
   readonly nowMs?: (() => number) | undefined;
 }
 
+export interface FeedSnapshotRehostTarget {
+  readonly documentId: string;
+  readonly snapshotId: string;
+}
+
 export type PollFeedSourceCoreOutcome =
   | { readonly kind: "not_found" }
   | {
       readonly kind: "ok";
       readonly outcome: FeedPollOutcome;
       readonly documentIdsToCache: readonly string[];
+      readonly rehostSnapshots: readonly FeedSnapshotRehostTarget[];
     };
 
 function formatFeedFetchError(err: unknown): string {
@@ -1017,6 +1060,7 @@ export async function pollFeedSourceCore(
         error: null,
       },
       documentIdsToCache: [],
+      rehostSnapshots: [],
     };
   }
 
@@ -1141,6 +1185,7 @@ export async function pollFeedSourceCore(
             error: null,
           },
           documentIdsToCache: notModifiedResult.stillPending,
+          rehostSnapshots: [],
         };
       }
 
@@ -1183,6 +1228,7 @@ export async function pollFeedSourceCore(
           error: errorMessage,
         },
         documentIdsToCache: [],
+        rehostSnapshots: [],
       };
     }
   }
@@ -1459,6 +1505,7 @@ export async function pollFeedSourceCore(
       let entriesIngested = 0;
       let entriesDuplicate = liveSkippedCount;
       const documentIdsToCache: string[] = [];
+      const rehostSnapshots: FeedSnapshotRehostTarget[] = [];
 
       for (const entry of liveSelectedEntries) {
         const result = await ingestFeedEntryWithCaptureInTx(tx, {
@@ -1478,6 +1525,15 @@ export async function pollFeedSourceCore(
         }
         if (result.shouldQueueCache && result.documentId !== null) {
           documentIdsToCache.push(result.documentId);
+        } else if (
+          result.hasExternalMedia &&
+          result.documentId !== null &&
+          result.snapshotId !== null
+        ) {
+          rehostSnapshots.push({
+            documentId: result.documentId,
+            snapshotId: result.snapshotId,
+          });
         }
       }
 
@@ -1531,6 +1587,7 @@ export async function pollFeedSourceCore(
         entriesIngested,
         entriesDuplicate,
         documentIdsToCache: mergedPendingCacheIds,
+        rehostSnapshots,
       };
     },
   );
@@ -1551,5 +1608,6 @@ export async function pollFeedSourceCore(
       error: null,
     },
     documentIdsToCache: txResult.documentIdsToCache,
+    rehostSnapshots: txResult.rehostSnapshots,
   };
 }

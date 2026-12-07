@@ -1,16 +1,21 @@
 import { createHash } from "node:crypto";
 import {
   type CanonicalDocument,
+  type CanonicalEmbeddedMedia,
   type CanonicalImportBatch,
   detectAttachmentFormat,
   extractEmailAttachment,
+  htmlToCleanMarkdown,
   MAX_EMAIL_ATTACHMENT_DECOMPRESSED_BYTES,
   MAX_EMAIL_ATTACHMENT_WIRE_BYTES,
   MAX_EMAIL_ATTACHMENTS,
   type ParsedNewsletterResult,
 } from "@almetia/connectors";
 import { type AlmetiaDb, projectItems, projects } from "@almetia/db";
-import { ProjectEmailAliasSchema } from "@almetia/schemas";
+import {
+  MAX_MEDIA_PER_DOCUMENT,
+  ProjectEmailAliasSchema,
+} from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import {
   BlockedTarget,
@@ -59,6 +64,8 @@ export interface ResendEmailAttachmentMeta {
   readonly id?: string | undefined;
   readonly filename: string;
   readonly content_type?: string | null | undefined;
+  readonly content_id?: string | null | undefined;
+  readonly content_disposition?: string | null | undefined;
   readonly download_url?: string | null | undefined;
   readonly content?: string | null | undefined;
 }
@@ -69,25 +76,72 @@ export type FetchEmailAttachmentsFn = (
 
 export type DownloadAttachmentBytesFn = (url: string) => Promise<Uint8Array>;
 
+function normalizeContentId(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  let cleaned = raw.trim();
+  if (cleaned.toLowerCase().startsWith("cid:")) {
+    cleaned = cleaned.slice(4).trim();
+  }
+  while (
+    cleaned.startsWith("<") &&
+    cleaned.endsWith(">") &&
+    cleaned.length > 2
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  const normalized = cleaned.toLowerCase();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function encodeCidPlaceholder(normalizedCid: string): string {
+  return `almetia-cid:${encodeURIComponent(normalizedCid).replace(
+    /[()]/g,
+    (ch) => (ch === "(" ? "%28" : "%29"),
+  )}`;
+}
+
 function parseSingleAttachmentMeta(
   raw: unknown,
 ): ResendEmailAttachmentMeta | null {
   if (typeof raw !== "object" || raw === null) return null;
-  const filename = Reflect.get(raw, "filename");
-  if (typeof filename !== "string" || filename.trim().length === 0) {
+  const rawFilename = Reflect.get(raw, "filename");
+  const rawContentId = Reflect.get(raw, "content_id");
+  const normalizedCid =
+    typeof rawContentId === "string" ? normalizeContentId(rawContentId) : null;
+  const filename =
+    typeof rawFilename === "string" && rawFilename.trim().length > 0
+      ? rawFilename.trim()
+      : normalizedCid !== null
+        ? normalizedCid
+        : null;
+  if (filename === null) {
     return null;
   }
   const id = Reflect.get(raw, "id");
   const contentType = Reflect.get(raw, "content_type");
+  const contentDisposition = Reflect.get(raw, "content_disposition");
   const downloadUrl = Reflect.get(raw, "download_url");
   const content = Reflect.get(raw, "content");
+  const parsedContentId =
+    typeof rawContentId === "string" && rawContentId.trim().length > 0
+      ? rawContentId.trim()
+      : undefined;
+  const parsedDisposition =
+    typeof contentDisposition === "string" &&
+    contentDisposition.trim().length > 0
+      ? contentDisposition.trim()
+      : undefined;
   return {
     id: typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined,
-    filename: filename.trim(),
+    filename,
     content_type:
       typeof contentType === "string" && contentType.trim().length > 0
         ? contentType.trim()
         : null,
+    ...(parsedContentId !== undefined ? { content_id: parsedContentId } : {}),
+    ...(parsedDisposition !== undefined
+      ? { content_disposition: parsedDisposition }
+      : {}),
     download_url:
       typeof downloadUrl === "string" && downloadUrl.trim().length > 0
         ? downloadUrl.trim()
@@ -197,13 +251,121 @@ export async function buildEmailImportBatchWithAttachments(input: {
   }
 
   const downloadFn = input.downloadBytes ?? downloadAttachmentBytesGuarded;
+  const rawHtml = input.parsedNewsletter.rawHtml ?? null;
+  const referencedCids = new Set<string>();
+  if (rawHtml !== null && /cid:/i.test(rawHtml)) {
+    htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
+      resolveImageSrc: (rawSrc) => {
+        const trimmed = rawSrc.trim();
+        if (/^cid:/i.test(trimmed)) {
+          const norm = normalizeContentId(trimmed.slice(4));
+          if (norm !== null) {
+            referencedCids.add(norm);
+          }
+        }
+        return null;
+      },
+    });
+  }
+
+  const cidEmbeddedByNormId = new Map<string, CanonicalEmbeddedMedia>();
+  const documentAttachments: ResendEmailAttachmentMeta[] = [];
+
+  for (const meta of input.attachments) {
+    const normCid = normalizeContentId(meta.content_id);
+    const isImageMime =
+      meta.content_type !== null &&
+      meta.content_type !== undefined &&
+      meta.content_type
+        .split(";")[0]
+        ?.trim()
+        .toLowerCase()
+        .startsWith("image/");
+    const isReferencedCid = normCid !== null && referencedCids.has(normCid);
+
+    if (
+      isReferencedCid &&
+      detectAttachmentFormat(meta.filename, meta.content_type) === null &&
+      (isImageMime ||
+        meta.content_disposition?.toLowerCase() === "inline" ||
+        /\.(?:png|jpe?g|webp|gif|avif)$/i.test(meta.filename))
+    ) {
+      if (
+        cidEmbeddedByNormId.has(normCid) ||
+        cidEmbeddedByNormId.size >= MAX_MEDIA_PER_DOCUMENT
+      ) {
+        continue;
+      }
+      let bytes: Uint8Array | null = null;
+      try {
+        if (meta.content != null) {
+          bytes = decodeBase64Bounded(meta.content);
+        } else if (meta.download_url != null) {
+          bytes = await downloadFn(meta.download_url);
+        }
+      } catch (err) {
+        if (isRetryableAttachmentDownloadError(err)) {
+          const reason =
+            err instanceof FetchFailed
+              ? `${err.code}: ${err.reason}`
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          throw new RetryableAttachmentDownloadError(
+            meta.filename,
+            reason,
+            err,
+          );
+        }
+        continue;
+      }
+      if (bytes !== null && bytes.byteLength > 0) {
+        cidEmbeddedByNormId.set(normCid, {
+          placeholderUri: encodeCidPlaceholder(normCid),
+          bytes,
+          sourceUrl: null,
+        });
+      }
+      continue;
+    }
+
+    documentAttachments.push(meta);
+  }
+
+  let effectiveParentDoc: CanonicalDocument = parentDoc;
+  let effectiveParentMarkdown = input.parsedNewsletter.markdownBody;
+  if (cidEmbeddedByNormId.size > 0 && rawHtml !== null) {
+    const resolvedMarkdown = htmlToCleanMarkdown(
+      rawHtml,
+      parentDoc.canonicalUrl ?? undefined,
+      {
+        resolveImageSrc: (rawSrc) => {
+          const trimmed = rawSrc.trim();
+          if (/^cid:/i.test(trimmed)) {
+            const norm = normalizeContentId(trimmed.slice(4));
+            if (norm !== null) {
+              return cidEmbeddedByNormId.get(norm)?.placeholderUri ?? null;
+            }
+          }
+          return null;
+        },
+      },
+    );
+    effectiveParentMarkdown = resolvedMarkdown;
+    effectiveParentDoc = {
+      ...parentDoc,
+      htmlContent: resolvedMarkdown.length > 0 ? resolvedMarkdown : null,
+      embeddedMedia: Array.from(cidEmbeddedByNormId.values()),
+    };
+  }
+
   const attachmentDocs: CanonicalDocument[] = [];
   let attachmentsSkipped = 0;
   let totalExtractedBytes = 0;
 
-  const limited = input.attachments.slice(0, MAX_EMAIL_ATTACHMENTS);
-  if (input.attachments.length > MAX_EMAIL_ATTACHMENTS) {
-    attachmentsSkipped += input.attachments.length - MAX_EMAIL_ATTACHMENTS;
+  const limited = documentAttachments.slice(0, MAX_EMAIL_ATTACHMENTS);
+  if (documentAttachments.length > MAX_EMAIL_ATTACHMENTS) {
+    attachmentsSkipped += documentAttachments.length - MAX_EMAIL_ATTACHMENTS;
   }
 
   for (let idx = 0; idx < limited.length; idx += 1) {
@@ -276,7 +438,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
       externalId: `email-attachment:${digest}`,
       kind: extracted.documentKind,
       title: extracted.title,
-      author: extracted.author ?? parentDoc.author,
+      author: extracted.author ?? effectiveParentDoc.author,
       canonicalUrl: null,
       asin: null,
       readingStatus: "inbox",
@@ -285,14 +447,17 @@ export async function buildEmailImportBatchWithAttachments(input: {
       contentFormat: "text",
       tags: ["email-attachment", extracted.format],
       highlights: [],
+      ...(extracted.embeddedMedia !== undefined &&
+      extracted.embeddedMedia.length > 0
+        ? { embeddedMedia: extracted.embeddedMedia }
+        : {}),
     });
   }
 
   const includeParent =
-    input.parsedNewsletter.markdownBody.length > 0 ||
-    attachmentDocs.length === 0;
+    effectiveParentMarkdown.length > 0 || attachmentDocs.length === 0;
   const documents: CanonicalDocument[] = includeParent
-    ? [parentDoc, ...attachmentDocs]
+    ? [effectiveParentDoc, ...attachmentDocs]
     : attachmentDocs;
 
   return {
