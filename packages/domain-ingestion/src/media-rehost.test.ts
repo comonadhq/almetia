@@ -1694,4 +1694,119 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     );
     expect(otherTargets).toHaveLength(0);
   });
+
+  test("skips uploadObject and retires pending row if deadline expires after reservation, and terminates when failedUrlHashes reaches 800", async () => {
+    const png = makeRealPng(12, 12, 0x71);
+    let clock = 1_000_000;
+    let uploadCalls = 0;
+    const docTimeout = await seedSpaceDocSnap({
+      markdown: "![Slow](https://cdn.example/post-reserve-timeout.png)",
+      sanitizedHtml: null,
+    });
+    const outTimeout = await rehostSnapshotMedia(
+      {
+        spaceId: docTimeout.spaceId,
+        documentId: docTimeout.documentId,
+        snapshotId: docTimeout.snapshotId,
+      },
+      {
+        spaceDb,
+        deadlineMs: 5_000,
+        nowMs: () => {
+          clock += 1_500;
+          return clock;
+        },
+        storage: {
+          uploadObject: async () => {
+            uploadCalls += 1;
+            return { ok: true };
+          },
+          deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+        },
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png,
+        }),
+      },
+    );
+    expect(uploadCalls).toBe(0);
+    expect(outTimeout.status).toBe("partial");
+    if (outTimeout.status === "partial") {
+      expect(outTimeout.transientFailureCount).toBe(1);
+    }
+    const danglingPending = await spaceDb.db
+      .select({ id: documentMedia.id })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, docTimeout.spaceId),
+          eq(documentMedia.status, "pending"),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
+    expect(danglingPending).toHaveLength(0);
+
+    const prior799 = Array.from(
+      { length: 799 },
+      (_, i) => `dead${String(i).padStart(60, "0")}`,
+    );
+    const docCap = await seedSpaceDocSnap({
+      markdown: [1, 2, 3, 4, 5]
+        .map(
+          (n) =>
+            `![d${String(n)}](https://cdn.example/over800-${String(n)}.png)`,
+        )
+        .join("\n\n"),
+      sanitizedHtml: null,
+    });
+    const claimCap = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: docCap.spaceId,
+      documentId: docCap.documentId,
+      snapshotId: docCap.snapshotId,
+    });
+    expect(claimCap.claimed).toBe(true);
+    if (!claimCap.claimed) return;
+    const [curDoc] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, docCap.documentId));
+    const curState = parseMediaRehostState(curDoc?.metadata);
+    if (curState === null) throw new Error("Expected mediaRehost state");
+    await spaceDb.db
+      .update(documents)
+      .set({
+        metadata: {
+          mediaRehost: {
+            ...curState,
+            failedUrlHashes: prior799,
+          },
+        },
+      })
+      .where(eq(documents.id, docCap.documentId));
+
+    const outCap = await rehostSnapshotMedia(
+      {
+        spaceId: docCap.spaceId,
+        documentId: docCap.documentId,
+        snapshotId: docCap.snapshotId,
+        claimToken: claimCap.claimToken,
+      },
+      {
+        spaceDb,
+        maxCandidates: 2,
+        storage: createInMemoryStorage().client,
+        fetchBinary: async (url) => {
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 404",
+            retryable: false,
+          });
+        },
+      },
+    );
+    expect(outCap.status).toBe("done");
+  });
 });

@@ -1349,11 +1349,25 @@ export async function rehostSnapshotMedia(
       recheckAfterIso: uploadRecheckAfterIso,
     });
 
+    const uploadRemainingMs = hardDeadlineMs - nowMs();
+    if (uploadRemainingMs <= 250) {
+      await retirePendingMediaRows(
+        deps.spaceDb,
+        input.spaceId,
+        [mediaId],
+        "rejected",
+      );
+      for (const dl of validatedDownloads) {
+        if (dl.contentHash === contentHash) transientFailed.add(dl.url);
+      }
+      continue;
+    }
+
     const uploadOutcome = await deps.storage.uploadObject(
       storageKey,
       sample.bytes,
       sample.mimeType,
-      { timeoutMs: Math.max(250, hardDeadlineMs - nowMs()) },
+      { timeoutMs: uploadRemainingMs },
     );
     if (!uploadOutcome.ok) {
       await retirePendingMediaRows(
@@ -1663,8 +1677,19 @@ export async function rehostSnapshotMedia(
         }
         effectiveTransientFailed.clear();
       }
+      const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
+      for (const failedUrl of effectiveTerminalFailed) {
+        allTerminalHashes.add(hashFailedUrl(failedUrl));
+      }
+      const terminalHashCapExhausted =
+        allTerminalHashes.size >= MAX_REHOST_FAILED_URL_HASHES_STORED;
+      if (terminalHashCapExhausted) {
+        effectiveTransientFailed.clear();
+      }
       const hadDeferredCandidates =
-        !docMediaCapExhausted && unprocessedCandidates.length > 0;
+        !docMediaCapExhausted &&
+        !terminalHashCapExhausted &&
+        unprocessedCandidates.length > 0;
       const hasMoreWork =
         effectiveTransientFailed.size > 0 || hadDeferredCandidates;
       const preserveRemoteHtmlUrls = new Set<string>();
@@ -1723,10 +1748,6 @@ export async function rehostSnapshotMedia(
       const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
       const nowIso = new Date(nowMs()).toISOString();
 
-      const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
-      for (const failedUrl of effectiveTerminalFailed) {
-        allTerminalHashes.add(hashFailedUrl(failedUrl));
-      }
       const nextRetryCount =
         effectiveTransientFailed.size > 0
           ? loaded.priorRetryCount + 1
@@ -2636,11 +2657,25 @@ export async function stageEmbeddedMediaForBatch(
       recheckAfterIso: uploadRecheckAfterIso,
     });
 
+    const stageUploadRemainingMs = hardDeadlineMs - nowMs();
+    if (stageUploadRemainingMs <= 250) {
+      await retirePendingMediaRows(
+        spaceDb,
+        input.spaceId,
+        reservedMediaIds,
+        "rejected",
+      );
+      return {
+        kind: "storage_error",
+        message: "Embedded media staging exceeded deadline",
+      };
+    }
+
     const uploadOutcome = await resolvedStorage.uploadObject(
       storageKey,
       sample.bytes,
       sample.mimeType,
-      { timeoutMs: Math.max(250, hardDeadlineMs - nowMs()) },
+      { timeoutMs: stageUploadRemainingMs },
     );
     if (!uploadOutcome.ok) {
       await retirePendingMediaRows(
