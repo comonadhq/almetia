@@ -52,6 +52,7 @@ import {
   finalizePersistedSnapshotMedia,
   findDocumentByCanonicalUrl,
   insertOpmlFeedSourcesInTx,
+  linkStagedEmbeddedMedia,
   materializeFeedEntryDocumentInTx,
   materializeTelegramTextHighlightInTx,
   materializeTelegramUrlsInTx,
@@ -63,6 +64,8 @@ import {
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
   sanitizeMarkdown,
+  type StagedEmbeddedMediaBatch,
+  stageEmbeddedMediaForBatch,
   TelegramCapturePayloadSchema,
   TITLE_SOURCE_URL_FALLBACK,
   TITLE_SOURCE_USER,
@@ -2560,31 +2563,51 @@ export async function executeCaptureReplay(
         throw err;
       }
 
-      const hasEmbeddedMedia = built.batch.documents.some(
-        (doc) => (doc.embeddedMedia?.length ?? 0) > 0,
+      const allEmbeddedAssets = built.batch.documents.flatMap(
+        (doc) => doc.embeddedMedia ?? [],
       );
+      let stagedEmbeddedMedia: StagedEmbeddedMediaBatch | undefined;
+      if (allEmbeddedAssets.length > 0) {
+        const stagedOutcome = await stageEmbeddedMediaForBatch(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          assets: allEmbeddedAssets,
+          ...(deps.mediaStorage !== undefined
+            ? { storage: deps.mediaStorage }
+            : {}),
+        });
+        switch (stagedOutcome.kind) {
+          case "ok":
+            stagedEmbeddedMedia = stagedOutcome.staged;
+            break;
+          case "space_deleted":
+            throw new CaptureReplayRejectedError(
+              "space_deleted",
+              "Space is no longer active",
+            );
+          case "space_not_entitled":
+            throw new CaptureReplayRejectedError(
+              "space_not_entitled",
+              "Space plan does not allow media storage",
+            );
+          case "storage_error":
+            throw new CaptureReplayRejectedError(
+              "media_storage_upload_failed",
+              stagedOutcome.message,
+            );
+          default: {
+            const exhaustive: never = stagedOutcome;
+            return exhaustive;
+          }
+        }
+      }
+
+      const needsPostCommitMediaLink =
+        (stagedEmbeddedMedia?.uploadedCount ?? 0) > 0;
       const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
       const persistedEmail = await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
-          if (hasEmbeddedMedia) {
-            const locked = await tx
-              .select({ id: captureEvents.id })
-              .from(captureEvents)
-              .where(
-                and(
-                  eq(captureEvents.spaceId, payload.spaceId),
-                  eq(captureEvents.id, payload.captureEventId),
-                  eq(captureEvents.state, "processing"),
-                  eq(captureEvents.claimToken, payload.claimToken),
-                ),
-              )
-              .limit(1);
-            if (locked[0] === undefined) {
-              throw new CaptureFencedOutError();
-            }
-          }
           let activeProjectId: string | null = null;
           let resolvedToInbox = loaded.resolvedToInbox;
           if (loaded.destinationProjectId !== null) {
@@ -2626,6 +2649,9 @@ export async function executeCaptureReplay(
               onSnapshotCreated: (target) => {
                 createdSnapshots.push(target);
               },
+              ...(stagedEmbeddedMedia !== undefined
+                ? { stagedEmbeddedMedia }
+                : {}),
               embedTexts: embedTextsWithFallback,
             },
           );
@@ -2641,7 +2667,26 @@ export async function executeCaptureReplay(
             attachmentsSkipped: built.attachmentsSkipped,
             projectId: activeProjectId,
           };
-          if (!hasEmbeddedMedia) {
+          if (needsPostCommitMediaLink) {
+            const rawLinked = await tx.execute(sql`
+              select id::text as id
+              from public.link_capture_event_result(
+                ${payload.spaceId}::uuid,
+                ${payload.captureEventId}::uuid,
+                ${payload.claimToken}::uuid,
+                ${firstDocumentId}::uuid,
+                ${resolvedToInbox}::boolean,
+                ${activeProjectId === null && loaded.destinationProjectId !== null}::boolean,
+                300::integer
+              )
+            `);
+            const stillActive =
+              z.array(SqlUpdatedIdSchema).parse(Array.from(rawLinked)).length >
+              0;
+            if (!stillActive) {
+              throw new CaptureFencedOutError();
+            }
+          } else {
             const ok = await finishCaptureComplete(tx, {
               spaceId: payload.spaceId,
               eventId: payload.captureEventId,
@@ -2662,31 +2707,54 @@ export async function executeCaptureReplay(
         },
       );
 
-      if (createdSnapshots.length > 0) {
-        const transport = deps.jobTransport;
-        await finalizePersistedSnapshotMedia(deps.spaceDb, {
-          spaceId: payload.spaceId,
-          snapshots: createdSnapshots,
-          ...(deps.mediaStorage !== undefined
-            ? { storage: deps.mediaStorage }
-            : {}),
-          ...(transport !== undefined
-            ? {
-                dispatchRehost: async (rehostPayload) => {
-                  const dispatched = await dispatchJobResult(
-                    transport,
-                    "document.rehost_media",
-                    rehostPayload,
-                    { retryNonce: rehostPayload.claimToken },
-                  );
-                  return dispatched.ok;
-                },
-              }
-            : {}),
-        });
-      }
+      if (needsPostCommitMediaLink) {
+        const stagedLinks = createdSnapshots
+          .filter((snap) => (snap.stagedMediaIds?.length ?? 0) > 0)
+          .map((snap) => ({
+            documentId: snap.documentId,
+            snapshotId: snap.snapshotId,
+            mediaIds: snap.stagedMediaIds ?? [],
+          }));
+        if (stagedLinks.length > 0) {
+          let linkOutcome: Awaited<ReturnType<typeof linkStagedEmbeddedMedia>>;
+          try {
+            linkOutcome = await linkStagedEmbeddedMedia(deps.spaceDb, {
+              spaceId: payload.spaceId,
+              links: stagedLinks,
+              captureFence: {
+                eventId: payload.captureEventId,
+                claimToken: payload.claimToken,
+              },
+            });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            throw new CaptureReplayRejectedError(
+              "media_storage_link_failed",
+              message,
+            );
+          }
+          switch (linkOutcome.kind) {
+            case "ok":
+              break;
+            case "fenced_out":
+              throw new CaptureFencedOutError();
+            case "space_deleted":
+              throw new CaptureReplayRejectedError(
+                "space_deleted",
+                "Space is no longer active",
+              );
+            case "space_not_entitled":
+              throw new CaptureReplayRejectedError(
+                "space_not_entitled",
+                "Space plan does not allow media storage",
+              );
+            default: {
+              const exhaustive: never = linkOutcome;
+              return exhaustive;
+            }
+          }
+        }
 
-      if (hasEmbeddedMedia) {
         const completed = await withSpaceTransaction(
           deps.spaceDb,
           { userId: ownerId, role: "authenticated" },
@@ -2702,6 +2770,41 @@ export async function executeCaptureReplay(
         );
         if (!completed) {
           throw new CaptureFencedOutError();
+        }
+      }
+
+      const externalMediaSnapshots = createdSnapshots.filter(
+        (snap) => snap.hasExternalMedia,
+      );
+      if (externalMediaSnapshots.length > 0) {
+        const transport = deps.jobTransport;
+        try {
+          await finalizePersistedSnapshotMedia(deps.spaceDb, {
+            spaceId: payload.spaceId,
+            snapshots: externalMediaSnapshots,
+            ...(deps.mediaStorage !== undefined
+              ? { storage: deps.mediaStorage }
+              : {}),
+            ...(transport !== undefined
+              ? {
+                  dispatchRehost: async (rehostPayload) => {
+                    const dispatched = await dispatchJobResult(
+                      transport,
+                      "document.rehost_media",
+                      rehostPayload,
+                      { retryNonce: rehostPayload.claimToken },
+                    );
+                    return dispatched.ok;
+                  },
+                }
+              : {}),
+          });
+        } catch (err) {
+          logError("task.capture.replay.media_finalize_failed", {
+            spaceId: payload.spaceId,
+            captureEventId: payload.captureEventId,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
 

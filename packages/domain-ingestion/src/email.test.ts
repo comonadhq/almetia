@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, deflateSync } from "node:zlib";
 import { parseInboundNewsletter } from "@almetia/connectors";
 import {
   buildEmailImportBatchWithAttachments,
@@ -305,8 +305,28 @@ describe("@almetia/domain-ingestion email attachments", () => {
   });
 
   test("resolves message-bound inline cid: image attachments into parent embeddedMedia and ignores unreferenced CIDs [criterion:B07-SOURCES-1]", async () => {
-    const inlinePng = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04,
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0);
+    const idatData = deflateSync(rawScanlines);
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const inlinePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
     ]);
     const parsed = parseInboundNewsletter({
       from: '"Research Desk" <editor@trusted.example>',
@@ -351,5 +371,42 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(placeholder).toBe("almetia-cid:hero-chart%40newsletter");
     expect(parent?.htmlContent).toContain(`![Hero Chart](${placeholder})`);
     expect(built.attachmentsSkipped).toBe(1);
+  });
+
+  test("rejects corrupt CID images before retaining and caps CID attempts and total wire bytes", async () => {
+    const parsed = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "CID Bounds Test",
+      html: Array.from(
+        { length: 35 },
+        (_, i) =>
+          `<p><img src="cid:img-${String(i)}@example" alt="Img ${String(i)}" /></p>`,
+      ).join("\n"),
+      messageId: "<cid-bounds-1@trusted.example>",
+    });
+
+    let downloads = 0;
+    const attachments = Array.from({ length: 35 }, (_, i) => ({
+      id: `cid_${String(i)}`,
+      filename: `img-${String(i)}.png`,
+      content_id: `<img-${String(i)}@example>`,
+      content_disposition: "inline",
+      content_type: "image/png",
+      download_url: `https://files.example.com/img-${String(i)}.png`,
+    }));
+
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_cid_bounds",
+      attachments,
+      downloadBytes: async () => {
+        downloads += 1;
+        return new TextEncoder().encode("<svg><script>alert(1)</script></svg>");
+      },
+    });
+
+    expect(downloads).toBeLessThanOrEqual(30);
+    expect(built.batch.documents[0]?.embeddedMedia ?? []).toHaveLength(0);
   });
 });

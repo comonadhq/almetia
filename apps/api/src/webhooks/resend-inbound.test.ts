@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
+import { deflateSync } from "node:zlib";
 import {
   bootSpaceDb,
   captureEvents,
+  documentMediaLinks,
   documents,
   documentSnapshots,
   projectItems,
@@ -12,6 +14,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { and, eq, isNull } from "drizzle-orm";
+import { z } from "zod";
 import {
   createInboundWebhookApp,
   type ResendReceivedEmail,
@@ -737,5 +740,140 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
     const bodies = snaps.map((row) => row.markdownContent);
     expect(bodies).toContain("First quarterly report body");
     expect(bodies).toContain("Second quarterly report body");
+  });
+
+  test("returns retryable 502 and marks capture failed when embedded CID media upload fails, then succeeds on retry without leaving placeholders", async () => {
+    let shouldFailUpload = true;
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", idat),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: "cid-sender@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "CID Retry Resilience",
+        html: '<p>Chart below:</p><p><img src="cid:chart1@research.example" alt="Chart 1" /></p>',
+        text: null,
+        message_id: `<${emailId}@research.example>`,
+      }),
+      fetchEmailAttachments: async () => [
+        {
+          id: "att_cid_retry",
+          filename: "chart.png",
+          content_id: "<chart1@research.example>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+      mediaStorage: {
+        uploadObject: async () =>
+          shouldFailUpload
+            ? { ok: false, message: "storage outage" }
+            : { ok: true },
+        deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b07_cid_retry",
+        from: "cid-sender@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "CID Retry Resilience",
+        attachments: [
+          {
+            id: "att_cid_retry",
+            filename: "chart.png",
+            content_id: "<chart1@research.example>",
+            content_disposition: "inline",
+            content_type: "image/png",
+          },
+        ],
+      },
+    });
+
+    const failRes = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(body, "msg_b07_cid_1", nowSec),
+      body,
+    });
+    expect(failRes.status).toBe(502);
+    const failJson = z
+      .object({ captureEventId: z.string() })
+      .parse(await failRes.json());
+    const [failedCapture] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, failJson.captureEventId));
+    expect(failedCapture?.state).toBe("failed");
+    expect(failedCapture?.errorCode).toBe("media_storage_upload_failed");
+
+    shouldFailUpload = false;
+    const okRes = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(body, "msg_b07_cid_2", nowSec + 1),
+      body,
+    });
+    expect(okRes.status).toBe(200);
+    const [completedCapture] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, failJson.captureEventId));
+    expect(completedCapture?.state).toBe("completed");
+    expect(completedCapture?.resultDocumentId).toBeTruthy();
+
+    const [snap] = await spaceDb.db
+      .select({
+        id: documentSnapshots.id,
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(
+        eq(
+          documentSnapshots.documentId,
+          completedCapture?.resultDocumentId ?? "",
+        ),
+      );
+    expect(snap?.markdownContent).toContain("almetia-media:");
+    expect(snap?.markdownContent).not.toContain("almetia-cid:");
+    expect(snap?.sanitizedHtml ?? "").not.toContain("almetia-cid:");
+
+    const links = await spaceDb.db
+      .select({ id: documentMediaLinks.id })
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.snapshotId, snap?.id ?? ""));
+    expect(links).toHaveLength(1);
   });
 });

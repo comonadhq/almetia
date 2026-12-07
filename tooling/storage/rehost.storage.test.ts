@@ -543,6 +543,7 @@ describe("B07 live Supabase Storage server media rehost integration [control:b07
       .select({
         documentId: documentSnapshots.documentId,
         markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
       })
       .from(documentSnapshots)
       .where(eq(documentSnapshots.spaceId, spaceId));
@@ -550,6 +551,8 @@ describe("B07 live Supabase Storage server media rehost integration [control:b07
     for (const snap of emailSnaps) {
       expect(snap.markdownContent).not.toContain("almetia-cid:");
       expect(snap.markdownContent).not.toContain("almetia-epub-asset:");
+      expect(snap.sanitizedHtml ?? "").not.toContain("almetia-cid:");
+      expect(snap.sanitizedHtml ?? "").not.toContain("almetia-epub-asset:");
       expect(
         extractMediaIds(snap.markdownContent).length,
       ).toBeGreaterThanOrEqual(1);

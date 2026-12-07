@@ -3,25 +3,33 @@ import { randomUUID } from "node:crypto";
 import zlib from "node:zlib";
 import {
   bootSpaceDb,
+  captureEvents,
   documentMedia,
   documentMediaLinks,
   documentSnapshots,
   documents,
   type SpaceDb,
+  withSpaceTransaction,
 } from "@almetia/db";
 import { formatMediaRef, projectMarkdownToReaderText } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { BlockedTarget, FetchFailed } from "./extract";
 import {
   claimSnapshotMediaRehost,
+  linkStagedEmbeddedMedia,
   markSnapshotMediaRehostDispatched,
   parseMediaRehostState,
   type RehostStorageClient,
   rehostEmbeddedAssets,
   rehostSnapshotMedia,
   rewriteMarkdownPreservingParity,
+  stageEmbeddedMediaForBatch,
   verifyRehostImageBytes,
 } from "./media-rehost";
+import {
+  type PersistedSnapshotMediaTarget,
+  persistImportBatch,
+} from "./persist";
 
 const TEST_DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -1011,5 +1019,210 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(seenUploadTimeouts).toHaveLength(1);
     expect(seenUploadTimeouts[0]).toBeGreaterThan(0);
     expect(seenUploadTimeouts[0]).toBeLessThanOrEqual(5_000);
+  });
+
+  test("stages embedded media by content hash before Snapshot birth, clears placeholders in markdown and html, fences linking, and retires pending rows on storage failure", async () => {
+    const pngA = makeRealPng(10, 10, 0x11);
+    const pngB = makeRealPng(10, 10, 0x22);
+    const seed = await seedSpaceDocSnap({ markdown: "Seed doc" });
+    const failingStorage: RehostStorageClient = {
+      uploadObject: async () => ({
+        ok: false,
+        message: "simulated storage 503",
+      }),
+      deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+    };
+
+    const failedStage = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        {
+          placeholderUri: "almetia-epub-asset:OEBPS/images/cover.png",
+          bytes: pngA,
+        },
+      ],
+      storage: failingStorage,
+    });
+    expect(failedStage.kind).toBe("storage_error");
+    const remainingPending = await spaceDb.db
+      .select({ id: documentMedia.id })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, seed.spaceId),
+          eq(documentMedia.status, "pending"),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
+    expect(remainingPending).toHaveLength(0);
+
+    const storage = createInMemoryStorage();
+    const stagedOutcome = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        {
+          placeholderUri: "almetia-epub-asset:OEBPS/images/cover.png",
+          bytes: pngA,
+        },
+        {
+          placeholderUri: "almetia-epub-asset:OEBPS/images/cover.png",
+          bytes: pngB,
+        },
+        {
+          placeholderUri: "almetia-cid:bad@example",
+          bytes: new Uint8Array([1, 2, 3]),
+        },
+      ],
+      storage: storage.client,
+    });
+    expect(stagedOutcome.kind).toBe("ok");
+    if (stagedOutcome.kind !== "ok") return;
+    expect(stagedOutcome.staged.uploadedCount).toBe(2);
+    expect(stagedOutcome.staged.skippedCount).toBe(1);
+
+    const targets: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(
+          tx,
+          seed.spaceId,
+          {
+            sourceKind: "newsletter",
+            sourceName: "Embedded Test",
+            documents: [
+              {
+                kind: "book",
+                title: "EPUB A",
+                author: null,
+                canonicalUrl: null,
+                asin: null,
+                externalId: "epub-a",
+                readingStatus: "inbox",
+                brainStatus: "none",
+                contentFormat: "text",
+                htmlContent:
+                  "Intro ![Cover A](almetia-epub-asset:OEBPS/images/cover.png) ![Bad Alt](almetia-cid:bad@example)",
+                embeddedMedia: [
+                  {
+                    placeholderUri: "almetia-epub-asset:OEBPS/images/cover.png",
+                    bytes: pngA,
+                  },
+                  {
+                    placeholderUri: "almetia-cid:bad@example",
+                    bytes: new Uint8Array([1, 2, 3]),
+                  },
+                ],
+                tags: [],
+                highlights: [],
+              },
+              {
+                kind: "book",
+                title: "EPUB B",
+                author: null,
+                canonicalUrl: null,
+                asin: null,
+                externalId: "epub-b",
+                readingStatus: "inbox",
+                brainStatus: "none",
+                contentFormat: "text",
+                htmlContent:
+                  "Second ![Cover B](almetia-epub-asset:OEBPS/images/cover.png)",
+                embeddedMedia: [
+                  {
+                    placeholderUri: "almetia-epub-asset:OEBPS/images/cover.png",
+                    bytes: pngB,
+                  },
+                ],
+                tags: [],
+                highlights: [],
+              },
+            ],
+          },
+          {
+            stagedEmbeddedMedia: stagedOutcome.staged,
+            onSnapshotCreated: (target) => {
+              targets.push(target);
+            },
+          },
+        ),
+    );
+
+    expect(targets).toHaveLength(2);
+    const idA = targets[0]?.stagedMediaIds?.[0];
+    const idB = targets[1]?.stagedMediaIds?.[0];
+    expect(idA).toBeDefined();
+    expect(idB).toBeDefined();
+    expect(idA).not.toBe(idB);
+
+    for (const target of targets) {
+      const [snap] = await spaceDb.db
+        .select({
+          markdownContent: documentSnapshots.markdownContent,
+          sanitizedHtml: documentSnapshots.sanitizedHtml,
+        })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, target.snapshotId));
+      expect(snap?.markdownContent).not.toContain("almetia-epub-asset:");
+      expect(snap?.markdownContent).not.toContain("almetia-cid:");
+      expect(snap?.sanitizedHtml ?? "").not.toContain("almetia-epub-asset:");
+      expect(snap?.sanitizedHtml ?? "").not.toContain("almetia-cid:");
+    }
+    const [snapA] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, targets[0]?.snapshotId ?? ""));
+    expect(snapA?.markdownContent).toContain("Bad Alt");
+
+    const claimToken = randomUUID();
+    const [capture] = await spaceDb.db
+      .insert(captureEvents)
+      .values({
+        spaceId: seed.spaceId,
+        provider: "email",
+        idempotencyKey: `email:${randomUUID()}`,
+        payloadDigest: `digest:${randomUUID()}`,
+        payload: {},
+        state: "processing",
+        claimToken,
+      })
+      .returning({ id: captureEvents.id });
+    if (capture === undefined) throw new Error("Expected capture row");
+
+    const fenced = await linkStagedEmbeddedMedia(spaceDb, {
+      spaceId: seed.spaceId,
+      links: targets.map((t) => ({
+        documentId: t.documentId,
+        snapshotId: t.snapshotId,
+        mediaIds: t.stagedMediaIds ?? [],
+      })),
+      captureFence: { eventId: capture.id, claimToken: randomUUID() },
+    });
+    expect(fenced.kind).toBe("fenced_out");
+
+    const linked = await linkStagedEmbeddedMedia(spaceDb, {
+      spaceId: seed.spaceId,
+      links: targets.map((t) => ({
+        documentId: t.documentId,
+        snapshotId: t.snapshotId,
+        mediaIds: t.stagedMediaIds ?? [],
+      })),
+      captureFence: { eventId: capture.id, claimToken },
+    });
+    expect(linked).toEqual({ kind: "ok", linkedCount: 2 });
+
+    const mediaRows = await spaceDb.db
+      .select({ id: documentMedia.id, expiresAt: documentMedia.expiresAt })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, seed.spaceId),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
+    expect(mediaRows).toHaveLength(2);
+    expect(mediaRows.every((row) => row.expiresAt === null)).toBe(true);
   });
 });

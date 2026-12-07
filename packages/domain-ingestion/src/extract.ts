@@ -1739,7 +1739,9 @@ export function createGuardedRenderedFallback(options: {
   readonly endpointUrl: string;
   readonly bearerToken?: string | undefined;
   readonly lookup?: DnsLookupFn | undefined;
-  readonly fetchFn?: typeof fetch | undefined;
+  readonly fetchFn?:
+    | ((input: string | URL | Request, init?: RequestInit) => Promise<Response>)
+    | undefined;
   readonly timeoutMs?: number | undefined;
   readonly maxBytes?: number | undefined;
 }): (url: string) => Promise<WebFetchHtmlResult> {
@@ -2234,6 +2236,10 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
   let cursor = 0;
   for (const occ of occurrences) {
     out += markdown.slice(cursor, occ.fullStart);
+    const closeBracket = findMatchingCloseBracket(markdown, occ.fullStart + 1);
+    if (closeBracket !== -1 && closeBracket < occ.destStart) {
+      out += markdown.slice(occ.fullStart + 2, closeBracket);
+    }
     cursor = occ.fullEnd;
   }
   out += markdown.slice(cursor);

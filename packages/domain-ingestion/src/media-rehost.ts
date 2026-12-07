@@ -24,8 +24,9 @@ import {
   type SnapshotMediaRehostState,
   SnapshotMediaRehostStateSchema,
   storageKeyFor,
+  UNATTACHED_MEDIA_TTL_HOURS,
 } from "@almetia/schemas";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   BlockedTarget,
   type DnsLookupFn,
@@ -35,6 +36,7 @@ import {
   fetchGuardedBinaryResource,
   type PinnedSocketConnectFn,
   rewriteMarkdownImageUrls,
+  sanitizePlainTextSnapshot,
   scrubSanitizedHtmlRemoteImages,
   stripUnresolvedEmbeddedImagePlaceholders,
 } from "./extract";
@@ -1765,8 +1767,9 @@ export async function stripSnapshotEmbeddedPlaceholders(
     const rows = await tx.execute<{
       readonly id: string;
       readonly markdown_content: string;
+      readonly sanitized_html: string | null;
     }>(sql`
-      select id, markdown_content
+      select id, markdown_content, sanitized_html
       from public.document_snapshots
       where space_id = ${input.spaceId}::uuid
         and document_id = ${input.documentId}::uuid
@@ -1779,7 +1782,17 @@ export async function stripSnapshotEmbeddedPlaceholders(
     const stripped = stripUnresolvedEmbeddedImagePlaceholders(
       snap.markdown_content,
     );
-    if (stripped === snap.markdown_content) return false;
+    const hasLiteralPlaceholderInHtml =
+      snap.sanitized_html !== null &&
+      EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES.some((scheme) =>
+        (snap.sanitized_html ?? "").toLowerCase().includes(scheme),
+      );
+    if (stripped === snap.markdown_content && !hasLiteralPlaceholderInHtml) {
+      return false;
+    }
+    const nextHtml = hasLiteralPlaceholderInHtml
+      ? sanitizePlainTextSnapshot(stripped).sanitizedHtml
+      : snap.sanitized_html;
     const nextHash = createHash("sha256")
       .update(stripped, "utf8")
       .digest("hex");
@@ -1787,6 +1800,9 @@ export async function stripSnapshotEmbeddedPlaceholders(
       .update(documentSnapshots)
       .set({
         markdownContent: stripped,
+        ...(nextHtml !== snap.sanitized_html
+          ? { sanitizedHtml: nextHtml }
+          : {}),
         contentHash: nextHash,
       })
       .where(
@@ -2168,13 +2184,20 @@ export async function rehostEmbeddedAssets(
           const nextHash = createHash("sha256")
             .update(cleanedMd, "utf8")
             .digest("hex");
+          const hasLiteralPlaceholderInHtml =
+            lockedSnap.sanitized_html !== null &&
+            EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES.some((scheme) =>
+              (lockedSnap.sanitized_html ?? "").toLowerCase().includes(scheme),
+            );
           const nextHtml =
-            lockedSnap.sanitized_html !== null
-              ? scrubSanitizedHtmlRemoteImages(
-                  lockedSnap.sanitized_html,
-                  txRewrites,
-                )
-              : null;
+            lockedSnap.sanitized_html === null
+              ? null
+              : hasLiteralPlaceholderInHtml
+                ? sanitizePlainTextSnapshot(cleanedMd).sanitizedHtml
+                : scrubSanitizedHtmlRemoteImages(
+                    lockedSnap.sanitized_html,
+                    txRewrites,
+                  );
           await tx
             .update(documentSnapshots)
             .set({
@@ -2337,4 +2360,483 @@ export async function finalizePersistedSnapshotMedia(
   }
 
   return { embeddedUploaded, rehostDispatched };
+}
+
+const MAX_BATCH_EMBEDDED_MEDIA = 200;
+
+export interface StagedEmbeddedMediaBatch {
+  readonly mediaIdByContentHash: ReadonlyMap<string, string>;
+  readonly uploadedCount: number;
+  readonly skippedCount: number;
+}
+
+export type StageEmbeddedMediaOutcome =
+  | { readonly kind: "ok"; readonly staged: StagedEmbeddedMediaBatch }
+  | { readonly kind: "space_deleted" }
+  | { readonly kind: "space_not_entitled" }
+  | { readonly kind: "storage_error"; readonly message: string };
+
+/** Pre-stages EPUB and CID embedded images into private Storage as unattached ready Document Media before creating Snapshots. */
+export async function stageEmbeddedMediaForBatch(
+  spaceDb: SpaceDb,
+  input: {
+    readonly spaceId: string;
+    readonly assets: readonly EmbeddedMediaAsset[];
+    readonly storage?: RehostStorageClient | null | undefined;
+    readonly nowMs?: (() => number) | undefined;
+  },
+): Promise<StageEmbeddedMediaOutcome> {
+  const empty: StagedEmbeddedMediaBatch = {
+    mediaIdByContentHash: new Map(),
+    uploadedCount: 0,
+    skippedCount: 0,
+  };
+  if (input.assets.length === 0) {
+    return { kind: "ok", staged: empty };
+  }
+
+  let resolvedStorage: RehostStorageClient | null;
+  if (input.storage !== undefined) {
+    resolvedStorage = input.storage;
+  } else {
+    const cfg = resolveRehostStorageConfig();
+    resolvedStorage = cfg !== null ? createRehostStorageClient(cfg) : null;
+  }
+  if (resolvedStorage === null) {
+    return {
+      kind: "ok",
+      staged: { ...empty, skippedCount: input.assets.length },
+    };
+  }
+
+  const nowMs = input.nowMs ?? (() => Date.now());
+  const hardDeadlineMs = nowMs() + MAX_REHOST_DEADLINE_MS;
+  const validAssets: {
+    readonly placeholderUri: string;
+    readonly sourceUrl: string | null;
+    readonly bytes: Uint8Array;
+    readonly mimeType: MediaMime;
+    readonly width: number;
+    readonly height: number;
+    readonly byteSize: number;
+    readonly contentHash: string;
+  }[] = [];
+  let skippedCount = 0;
+
+  for (const asset of input.assets.slice(0, MAX_BATCH_EMBEDDED_MEDIA)) {
+    const inspected = verifyRehostImageBytes(asset.bytes);
+    if (!inspected.ok) {
+      skippedCount += 1;
+      continue;
+    }
+    validAssets.push({
+      placeholderUri: asset.placeholderUri,
+      sourceUrl: asset.sourceUrl ?? null,
+      bytes: asset.bytes,
+      mimeType: inspected.mimeType,
+      width: inspected.width,
+      height: inspected.height,
+      byteSize: inspected.byteSize,
+      contentHash: sha256HexBytes(asset.bytes),
+    });
+  }
+
+  if (validAssets.length === 0) {
+    return { kind: "ok", staged: { ...empty, skippedCount } };
+  }
+
+  const uniqueByHash = new Map<string, (typeof validAssets)[number]>();
+  for (const asset of validAssets) {
+    if (!uniqueByHash.has(asset.contentHash)) {
+      uniqueByHash.set(asset.contentHash, asset);
+    }
+  }
+
+  const preparedByHash = new Map<string, PreparedBlob>();
+  const reservedMediaIds: string[] = [];
+  const reservedForSpaceDelete: {
+    readonly mediaId: string;
+    readonly storageKey: string;
+    readonly recheckAfterIso: string;
+  }[] = [];
+
+  for (const [contentHash, sample] of uniqueByHash.entries()) {
+    const remainingMs = hardDeadlineMs - nowMs();
+    if (remainingMs <= 250) {
+      await retirePendingMediaRows(
+        spaceDb,
+        input.spaceId,
+        reservedMediaIds,
+        "rejected",
+      );
+      return {
+        kind: "storage_error",
+        message: "Embedded media staging exceeded deadline",
+      };
+    }
+
+    const existingRows = await spaceDb.db
+      .select({ id: documentMedia.id })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, input.spaceId),
+          eq(documentMedia.contentHash, contentHash),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (existingRows[0] !== undefined) {
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: existingRows[0].id,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
+      continue;
+    }
+
+    const mediaId = randomUUID();
+    const storageKey = storageKeyFor(input.spaceId, mediaId);
+    const nowDate = new Date(nowMs());
+    const pendingExpiresAt = new Date(
+      nowDate.getTime() + PENDING_MEDIA_TTL_MINUTES * 60 * 1000,
+    );
+    const uploadWindowExpiresAt = new Date(
+      nowDate.getTime() + REHOST_UPLOAD_WINDOW_MS,
+    );
+    const uploadRecheckAfterIso = new Date(
+      uploadWindowExpiresAt.getTime() + REHOST_UPLOAD_WINDOW_MS,
+    ).toISOString();
+
+    const reservedOutcome = await spaceDb.db.transaction(async (tx) => {
+      const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+      if (spaceCheck.kind !== "ok") return { kind: spaceCheck.kind } as const;
+      await tx.insert(documentMedia).values({
+        id: mediaId,
+        spaceId: input.spaceId,
+        storageKey,
+        mimeType: sample.mimeType,
+        byteSize: sample.byteSize,
+        origin: "rehost",
+        sourceUrl: sample.sourceUrl,
+        status: "pending",
+        expiresAt: pendingExpiresAt,
+        uploadUrlExpiresAt: uploadWindowExpiresAt,
+        pendingDocumentId: null,
+        pendingSnapshotId: null,
+      });
+      return { kind: "reserved" as const };
+    });
+
+    if (reservedOutcome.kind === "space_deleted") {
+      await enqueueSpaceDeletedOrphans(
+        spaceDb,
+        resolvedStorage,
+        input.spaceId,
+        reservedForSpaceDelete,
+      );
+      return { kind: "space_deleted" };
+    }
+    if (reservedOutcome.kind === "space_not_entitled") {
+      await retirePendingMediaRows(
+        spaceDb,
+        input.spaceId,
+        reservedMediaIds,
+        "rejected",
+      );
+      return { kind: "space_not_entitled" };
+    }
+
+    reservedMediaIds.push(mediaId);
+    reservedForSpaceDelete.push({
+      mediaId,
+      storageKey,
+      recheckAfterIso: uploadRecheckAfterIso,
+    });
+
+    const uploadOutcome = await resolvedStorage.uploadObject(
+      storageKey,
+      sample.bytes,
+      sample.mimeType,
+      { timeoutMs: Math.max(250, hardDeadlineMs - nowMs()) },
+    );
+    if (!uploadOutcome.ok) {
+      await retirePendingMediaRows(
+        spaceDb,
+        input.spaceId,
+        reservedMediaIds,
+        "rejected",
+      );
+      return {
+        kind: "storage_error",
+        message: uploadOutcome.message,
+      };
+    }
+
+    preparedByHash.set(contentHash, {
+      contentHash,
+      mimeType: sample.mimeType,
+      width: sample.width,
+      height: sample.height,
+      byteSize: sample.byteSize,
+      existingMediaId: null,
+      reservedMediaId: mediaId,
+      reservedStorageKey: storageKey,
+      uploadRecheckAfterIso,
+    });
+  }
+
+  const sortedHashes = Array.from(preparedByHash.keys()).sort();
+  try {
+    const canonicalByHash = await spaceDb.db.transaction(async (tx) => {
+      const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+      if (spaceCheck.kind === "space_deleted") {
+        throw new SpaceDeletedDuringPublishError();
+      }
+      if (spaceCheck.kind === "space_not_entitled") {
+        throw new PublishAbortError("space_not_entitled");
+      }
+      for (const hash of sortedHashes) {
+        await tx.execute(sql`
+          select pg_advisory_xact_lock(
+            pg_catalog.hashtext(${`almetia:media:dedup:${input.spaceId}`}),
+            pg_catalog.hashtext(${hash})
+          )
+        `);
+      }
+      const unattachedExpiresAt = new Date(
+        nowMs() + UNATTACHED_MEDIA_TTL_HOURS * 60 * 60 * 1000,
+      );
+      const map = new Map<string, string>();
+      for (const hash of sortedHashes) {
+        const prep = preparedByHash.get(hash);
+        if (prep === undefined) continue;
+        const readyRows = await tx.execute<{ readonly id: string }>(sql`
+          select id from public.document_media
+          where space_id = ${input.spaceId}::uuid
+            and content_hash = ${hash}
+            and status = 'ready'
+            and deleted_at is null
+          order by created_at asc, id asc
+          limit 1
+          for update
+        `);
+        if (readyRows[0] !== undefined) {
+          const winnerId = readyRows[0].id;
+          map.set(hash, winnerId);
+          if (prep.reservedMediaId !== null) {
+            await tx
+              .update(documentMedia)
+              .set({
+                deletedAt: new Date(nowMs()),
+                deduplicatedToMediaId: winnerId,
+                retirementReason: "dedup_loser",
+              })
+              .where(
+                and(
+                  eq(documentMedia.spaceId, input.spaceId),
+                  eq(documentMedia.id, prep.reservedMediaId),
+                  eq(documentMedia.status, "pending"),
+                  isNull(documentMedia.deletedAt),
+                ),
+              );
+          }
+        } else if (prep.reservedMediaId !== null) {
+          const promoted = await tx
+            .update(documentMedia)
+            .set({
+              status: "ready",
+              contentHash: prep.contentHash,
+              mimeType: prep.mimeType,
+              byteSize: prep.byteSize,
+              width: prep.width,
+              height: prep.height,
+              expiresAt: unattachedExpiresAt,
+            })
+            .where(
+              and(
+                eq(documentMedia.spaceId, input.spaceId),
+                eq(documentMedia.id, prep.reservedMediaId),
+                eq(documentMedia.status, "pending"),
+                isNull(documentMedia.deletedAt),
+              ),
+            )
+            .returning({ id: documentMedia.id });
+          if (promoted[0] !== undefined) {
+            map.set(hash, promoted[0].id);
+          }
+        }
+      }
+      return map;
+    });
+
+    const mediaIdByContentHash = new Map<string, string>();
+    const uniqueMediaIds = new Set<string>();
+    for (const asset of validAssets) {
+      const canonicalId = canonicalByHash.get(asset.contentHash);
+      if (canonicalId !== undefined) {
+        mediaIdByContentHash.set(asset.contentHash, canonicalId);
+        uniqueMediaIds.add(canonicalId);
+      } else {
+        skippedCount += 1;
+      }
+    }
+    return {
+      kind: "ok",
+      staged: {
+        mediaIdByContentHash,
+        uploadedCount: uniqueMediaIds.size,
+        skippedCount,
+      },
+    };
+  } catch (err) {
+    if (err instanceof SpaceDeletedDuringPublishError) {
+      await enqueueSpaceDeletedOrphans(
+        spaceDb,
+        resolvedStorage,
+        input.spaceId,
+        reservedForSpaceDelete,
+      );
+      return { kind: "space_deleted" };
+    }
+    await retirePendingMediaRows(
+      spaceDb,
+      input.spaceId,
+      reservedMediaIds,
+      "rejected",
+    );
+    if (
+      err instanceof PublishAbortError &&
+      err.reason === "space_not_entitled"
+    ) {
+      return { kind: "space_not_entitled" };
+    }
+    return {
+      kind: "storage_error",
+      message:
+        err instanceof Error ? err.message : "Failed to publish staged media",
+    };
+  }
+}
+
+export type LinkStagedEmbeddedMediaOutcome =
+  | { readonly kind: "ok"; readonly linkedCount: number }
+  | { readonly kind: "fenced_out" }
+  | { readonly kind: "space_deleted" }
+  | { readonly kind: "space_not_entitled" };
+
+/** Links staged ready Document Media rows to committed Documents and Snapshots and clears their unattached TTL. */
+export async function linkStagedEmbeddedMedia(
+  spaceDb: SpaceDb,
+  input: {
+    readonly spaceId: string;
+    readonly links: readonly {
+      readonly documentId: string;
+      readonly snapshotId: string;
+      readonly mediaIds: readonly string[];
+    }[];
+    readonly captureFence?:
+      | {
+          readonly eventId: string;
+          readonly claimToken: string;
+        }
+      | undefined;
+  },
+): Promise<LinkStagedEmbeddedMediaOutcome> {
+  const nonEmpty = input.links.filter((item) => item.mediaIds.length > 0);
+  if (nonEmpty.length === 0) {
+    return { kind: "ok", linkedCount: 0 };
+  }
+
+  return spaceDb.db.transaction(async (tx) => {
+    const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+    if (spaceCheck.kind !== "ok") {
+      return { kind: spaceCheck.kind } as const;
+    }
+
+    if (input.captureFence !== undefined) {
+      const fenceRows = await tx.execute<{ readonly id: string }>(sql`
+        select id from public.capture_events
+        where space_id = ${input.spaceId}::uuid
+          and id = ${input.captureFence.eventId}::uuid
+          and state = 'processing'
+          and claim_token = ${input.captureFence.claimToken}::uuid
+        limit 1
+        for share
+      `);
+      if (fenceRows[0] === undefined) {
+        return { kind: "fenced_out" as const };
+      }
+    }
+
+    let linkedCount = 0;
+    for (const target of nonEmpty) {
+      const docRows = await tx.execute<{ readonly id: string }>(sql`
+        select id from public.documents
+        where space_id = ${input.spaceId}::uuid
+          and id = ${target.documentId}::uuid
+          and deleted_at is null
+        for update
+      `);
+      if (docRows[0] === undefined) continue;
+
+      const snapRows = await tx.execute<{ readonly id: string }>(sql`
+        select id from public.document_snapshots
+        where space_id = ${input.spaceId}::uuid
+          and document_id = ${target.documentId}::uuid
+          and id = ${target.snapshotId}::uuid
+          and deleted_at is null
+        for share
+      `);
+      if (snapRows[0] === undefined) continue;
+
+      const sortedIds = Array.from(new Set(target.mediaIds)).sort();
+      const readyRows = await tx
+        .select({ id: documentMedia.id })
+        .from(documentMedia)
+        .where(
+          and(
+            eq(documentMedia.spaceId, input.spaceId),
+            inArray(documentMedia.id, sortedIds),
+            eq(documentMedia.status, "ready"),
+            isNull(documentMedia.deletedAt),
+          ),
+        )
+        .orderBy(asc(documentMedia.id))
+        .for("update");
+      const validIds = readyRows.map((row) => row.id);
+      if (validIds.length === 0) continue;
+
+      for (const mediaId of validIds) {
+        await tx
+          .insert(documentMediaLinks)
+          .values({
+            spaceId: input.spaceId,
+            mediaId,
+            documentId: target.documentId,
+            snapshotId: target.snapshotId,
+          })
+          .onConflictDoNothing();
+        linkedCount += 1;
+      }
+      await tx
+        .update(documentMedia)
+        .set({ expiresAt: null })
+        .where(
+          and(
+            eq(documentMedia.spaceId, input.spaceId),
+            inArray(documentMedia.id, validIds),
+            isNull(documentMedia.deletedAt),
+          ),
+        );
+    }
+    return { kind: "ok" as const, linkedCount };
+  });
 }

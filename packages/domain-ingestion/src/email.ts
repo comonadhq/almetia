@@ -23,6 +23,11 @@ import {
   fetchGuardedBinaryResource,
   type GuardedResourceRequestOptions,
 } from "./extract";
+import { verifyRehostImageBytes } from "./media-rehost";
+
+export const MAX_EMAIL_CID_ATTACHMENTS = 30 as const;
+export const MAX_EMAIL_CID_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_EMAIL_CID_DEADLINE_MS = 30_000;
 
 export class RetryableAttachmentDownloadError extends Error {
   readonly filename: string;
@@ -270,6 +275,9 @@ export async function buildEmailImportBatchWithAttachments(input: {
 
   const cidEmbeddedByNormId = new Map<string, CanonicalEmbeddedMedia>();
   const documentAttachments: ResendEmailAttachmentMeta[] = [];
+  let cidAttempts = 0;
+  let cidTotalBytes = 0;
+  const cidDeadlineMs = Date.now() + MAX_EMAIL_CID_DEADLINE_MS;
 
   for (const meta of input.attachments) {
     const normCid = normalizeContentId(meta.content_id);
@@ -292,10 +300,14 @@ export async function buildEmailImportBatchWithAttachments(input: {
     ) {
       if (
         cidEmbeddedByNormId.has(normCid) ||
-        cidEmbeddedByNormId.size >= MAX_MEDIA_PER_DOCUMENT
+        cidEmbeddedByNormId.size >= MAX_MEDIA_PER_DOCUMENT ||
+        cidAttempts >= MAX_EMAIL_CID_ATTACHMENTS ||
+        cidTotalBytes >= MAX_EMAIL_CID_TOTAL_BYTES ||
+        Date.now() >= cidDeadlineMs
       ) {
         continue;
       }
+      cidAttempts += 1;
       let bytes: Uint8Array | null = null;
       try {
         if (meta.content != null) {
@@ -319,13 +331,21 @@ export async function buildEmailImportBatchWithAttachments(input: {
         }
         continue;
       }
-      if (bytes !== null && bytes.byteLength > 0) {
-        cidEmbeddedByNormId.set(normCid, {
-          placeholderUri: encodeCidPlaceholder(normCid),
-          bytes,
-          sourceUrl: null,
-        });
+      if (bytes === null || bytes.byteLength === 0) {
+        continue;
       }
+      cidTotalBytes += bytes.byteLength;
+      if (cidTotalBytes > MAX_EMAIL_CID_TOTAL_BYTES) {
+        continue;
+      }
+      if (!verifyRehostImageBytes(bytes).ok) {
+        continue;
+      }
+      cidEmbeddedByNormId.set(normCid, {
+        placeholderUri: encodeCidPlaceholder(normCid),
+        bytes,
+        sourceUrl: null,
+      });
       continue;
     }
 

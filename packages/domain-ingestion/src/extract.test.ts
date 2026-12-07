@@ -35,6 +35,7 @@ import {
   sanitize,
   sanitizeMarkdown,
   sanitizePlainTextSnapshot,
+  stripUnresolvedEmbeddedImagePlaceholders,
   WebFetchService,
 } from "./extract";
 
@@ -1740,5 +1741,14 @@ describe("@almetia/domain-ingestion", () => {
       expect(dnsErr.retryable).toBe(true);
       expect(dnsErr.reason).toMatch(/DNS lookup timed out/i);
     }
+  });
+
+  test("stripUnresolvedEmbeddedImagePlaceholders preserves alt text so Reader offsets do not shift", () => {
+    const raw =
+      "Before ![Diagram One](almetia-epub-asset:images/missing.png) and ![](almetia-cid:empty) after.";
+    const stripped = stripUnresolvedEmbeddedImagePlaceholders(raw);
+    expect(stripped).toBe("Before Diagram One and  after.");
+    expect(stripped).not.toContain("almetia-epub-asset:");
+    expect(stripped).not.toContain("almetia-cid:");
   });
 });
