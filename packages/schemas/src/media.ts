@@ -181,6 +181,7 @@ export const SnapshotMediaRehostStateSchema = z.object({
     .max(MAX_REHOST_FAILED_URL_HASHES_STORED)
     .default([]),
   retryCount: z.number().int().nonnegative().default(0),
+  followUpFromClaimToken: z.uuid().nullable().optional(),
 });
 export type SnapshotMediaRehostState = z.infer<
   typeof SnapshotMediaRehostStateSchema

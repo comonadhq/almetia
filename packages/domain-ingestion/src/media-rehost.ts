@@ -732,6 +732,7 @@ export async function claimSnapshotMediaRehost(
         MAX_REHOST_FAILED_URL_HASHES_STORED,
       ),
       retryCount: nextRetryCount,
+      followUpFromClaimToken: input.expectedPriorClaimToken ?? null,
     };
 
     const nextMeta = {
@@ -787,7 +788,11 @@ export async function markSnapshotMediaRehostDispatched(
     if (state.dispatchConfirmed) return true;
     const nextMeta = {
       ...asPlainMetadata(row.metadata),
-      mediaRehost: { ...state, dispatchConfirmed: true },
+      mediaRehost: {
+        ...state,
+        dispatchConfirmed: true,
+        followUpFromClaimToken: null,
+      },
     };
     await tx
       .update(documents)
@@ -846,6 +851,7 @@ export async function revertUnconfirmedFollowUpClaim(
       leaseExpiresAt: nowIso,
       completedAt: nowIso,
       dispatchConfirmed: true,
+      followUpFromClaimToken: null,
     };
     await tx
       .update(documents)
@@ -1123,8 +1129,16 @@ export async function rehostSnapshotMedia(
     }
 
     const existingState = parseMediaRehostState(docRow.metadata);
+    const reclaimingUnconfirmedFollowUp =
+      input.claimToken !== undefined &&
+      existingState !== null &&
+      existingState.snapshotId === input.snapshotId &&
+      existingState.status === "queued" &&
+      !existingState.dispatchConfirmed &&
+      existingState.followUpFromClaimToken === input.claimToken;
     if (
       input.claimToken !== undefined &&
+      !reclaimingUnconfirmedFollowUp &&
       (existingState === null ||
         existingState.snapshotId !== input.snapshotId ||
         existingState.claimToken !== input.claimToken)
@@ -1244,6 +1258,7 @@ export async function rehostSnapshotMedia(
         existingState !== null && existingState.snapshotId === input.snapshotId
           ? existingState.retryCount
           : 0,
+      followUpFromClaimToken: null,
     };
 
     await tx
@@ -2042,6 +2057,7 @@ export async function rehostSnapshotMedia(
           MAX_REHOST_FAILED_URL_HASHES_STORED,
         ),
         retryCount: nextRetryCount,
+        followUpFromClaimToken: null,
       };
 
       const nextDocMeta: Record<string, unknown> = {

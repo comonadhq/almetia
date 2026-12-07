@@ -339,8 +339,8 @@ export async function executeRehostSnapshotMedia(
       snapshotId: payload.snapshotId,
       expectedPriorClaimToken: outcome.claimToken,
       nowMs: deps.nowMs,
-    }).catch(() => null);
-    if (followUpClaim !== null && followUpClaim.claimed) {
+    });
+    if (followUpClaim.claimed) {
       const dispatched = await dispatchJobResult(
         deps.jobTransport,
         "document.rehost_media",

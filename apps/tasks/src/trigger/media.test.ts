@@ -927,4 +927,226 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     }
     expect(recoveredTransport.runs).toHaveLength(0);
   });
+
+  test("recovers remaining images after follow-up claim DB failure and after dual enqueue+rollback failure", async () => {
+    const u32 = (n: number) => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+    const makePng = (fill: number) => {
+      const r = new Uint8Array(16 * (1 + 16 * 3));
+      r.fill(fill);
+      for (let y = 0; y < 16; y += 1) r[y * (1 + 16 * 3)] = 0;
+      const d = zlib.deflateSync(r);
+      return new Uint8Array([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...u32(13),
+        ...asc("IHDR"),
+        ...u32(16),
+        ...u32(16),
+        8,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ...u32(d.byteLength),
+        ...asc("IDAT"),
+        ...d,
+        0,
+        0,
+        0,
+        0,
+        ...u32(0),
+        ...asc("IEND"),
+        0,
+        0,
+        0,
+        0,
+      ]);
+    };
+    const storage = {
+      uploadObject: async () => ({ ok: true as const }),
+      deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+    };
+
+    const { spaceId: spaceId1 } = await seedSpace();
+    const docId1 = randomUUID();
+    const snapId1 = randomUUID();
+    await spaceDb.client`
+      insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${docId1}::uuid, ${spaceId1}::uuid, 'web', 'Follow-Up Claim Fail', 'inbox', 'none')
+    `;
+    await spaceDb.client`
+      insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+      values (${snapId1}::uuid, ${spaceId1}::uuid, ${docId1}::uuid, '![R1](https://cdn.example/r1.png)\n\n![R2](https://cdn.example/r2.png)', null, 'defuddle', 'hash-r1')
+    `;
+    const claim1 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: spaceId1,
+      documentId: docId1,
+      snapshotId: snapId1,
+    });
+    expect(claim1.claimed).toBe(true);
+    if (!claim1.claimed) return;
+
+    let txCount1 = 0;
+    const failClaimDb: SpaceDb = {
+      ...spaceDb,
+      db: new Proxy(spaceDb.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof target.transaction>) => {
+              txCount1 += 1;
+              if (txCount1 === 4) {
+                throw new Error("Transient DB error during follow-up claim");
+              }
+              return target.transaction(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    const fetch1 = async (url: string) => ({
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "image/png",
+      bytes: makePng(url.includes("r1") ? 0x71 : 0x72),
+    });
+
+    await expect(
+      executeRehostSnapshotMedia(
+        {
+          spaceId: spaceId1,
+          documentId: docId1,
+          snapshotId: snapId1,
+          claimToken: claim1.claimToken,
+        },
+        {
+          spaceDb: failClaimDb,
+          storage,
+          fetchBinary: fetch1,
+          maxCandidates: 1,
+          jobTransport: createInMemoryJobTransport(),
+        },
+      ),
+    ).rejects.toThrow(/Transient DB error/i);
+
+    const redeliver1 = await executeRehostSnapshotMedia(
+      {
+        spaceId: spaceId1,
+        documentId: docId1,
+        snapshotId: snapId1,
+        claimToken: claim1.claimToken,
+      },
+      {
+        spaceDb,
+        storage,
+        fetchBinary: fetch1,
+        maxCandidates: 1,
+        jobTransport: createInMemoryJobTransport(),
+      },
+    );
+    expect(redeliver1.status).toBe("done");
+
+    const { spaceId: spaceId2 } = await seedSpace();
+    const docId2 = randomUUID();
+    const snapId2 = randomUUID();
+    await spaceDb.client`
+      insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${docId2}::uuid, ${spaceId2}::uuid, 'web', 'Dual Outage', 'inbox', 'none')
+    `;
+    await spaceDb.client`
+      insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+      values (${snapId2}::uuid, ${spaceId2}::uuid, ${docId2}::uuid, '![D1](https://cdn.example/d1.png)\n\n![D2](https://cdn.example/d2.png)', null, 'defuddle', 'hash-d1')
+    `;
+    const claim2 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: spaceId2,
+      documentId: docId2,
+      snapshotId: snapId2,
+    });
+    expect(claim2.claimed).toBe(true);
+    if (!claim2.claimed) return;
+
+    let txCount2 = 0;
+    const failRollbackDb: SpaceDb = {
+      ...spaceDb,
+      db: new Proxy(spaceDb.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof target.transaction>) => {
+              txCount2 += 1;
+              if (txCount2 === 5) {
+                throw new Error("Transient DB error during rollback");
+              }
+              return target.transaction(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    const fetch2 = async (url: string) => ({
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "image/png",
+      bytes: makePng(url.includes("d1") ? 0x73 : 0x74),
+    });
+
+    await expect(
+      executeRehostSnapshotMedia(
+        {
+          spaceId: spaceId2,
+          documentId: docId2,
+          snapshotId: snapId2,
+          claimToken: claim2.claimToken,
+        },
+        {
+          spaceDb: failRollbackDb,
+          storage,
+          fetchBinary: fetch2,
+          maxCandidates: 1,
+          jobTransport: {
+            trigger: async () => {
+              throw new Error("Queue down");
+            },
+          },
+        },
+      ),
+    ).rejects.toThrow(/follow-up/i);
+    expect(txCount2).toBeGreaterThanOrEqual(5);
+
+    const redeliver2 = await executeRehostSnapshotMedia(
+      {
+        spaceId: spaceId2,
+        documentId: docId2,
+        snapshotId: snapId2,
+        claimToken: claim2.claimToken,
+      },
+      {
+        spaceDb,
+        storage,
+        fetchBinary: fetch2,
+        maxCandidates: 1,
+        jobTransport: createInMemoryJobTransport(),
+      },
+    );
+    expect(redeliver2.status).toBe("done");
+    if (redeliver2.status === "done") {
+      expect(redeliver2.rehostedCount).toBe(1);
+    }
+  });
 });
