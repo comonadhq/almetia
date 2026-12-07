@@ -133,5 +133,32 @@ describe("parity:doors [control:parity-doors]", () => {
       access: "owner_only",
     });
     expect(byPath.get("telegram.unlink")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("media.createUpload")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("media.createUpload")?.lapsedAccess).toBe("block");
+    expect(byPath.get("media.createUpload")?.rest).toEqual({
+      method: "POST",
+      path: "/media/uploads",
+    });
+    expect(byPath.get("media.finalize")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("media.finalize")?.lapsedAccess).toBe("block");
+    expect(byPath.get("media.finalize")?.rest).toEqual({
+      method: "POST",
+      path: "/media/finalize",
+    });
+    expect(byPath.get("media.resolve")?.agentPolicy).toEqual({
+      access: "granted",
+      operation: "source:read",
+      projectTarget: "rls",
+    });
+    expect(byPath.get("media.resolve")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("media.resolve")?.mcp.readOnly).toBe(true);
+    expect(byPath.get("media.resolve")?.rest).toEqual({
+      method: "POST",
+      path: "/media/resolve",
+    });
   });
 });

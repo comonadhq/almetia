@@ -13,11 +13,14 @@ const ROOT = resolve(import.meta.dir, "..");
 const SOURCE_SUPABASE_DIR = join(ROOT, "packages/supabase/supabase");
 const DEFAULT_CI_WORKDIR = "/tmp/almetia-supabase-ci";
 
-const DB_ONLY_EXCLUDES =
+export const DB_ONLY_EXCLUDES =
   "gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
 
-const UI_EXCLUDES =
-  "realtime,storage-api,imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
+export const STORAGE_AND_UI_EXCLUDES =
+  "realtime,imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
+
+const LOCAL_SUPABASE_SERVICE_ROLE_KEY =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU";
 
 const ParsedCiConfigSchema = z.object({
   project_id: z.string().min(1),
@@ -52,7 +55,7 @@ export function isInsideLinuxEphemeralRange(
   );
 }
 
-const DISABLED_SECTIONS = new Set(["realtime", "storage"]);
+const DISABLED_SECTIONS = new Set(["realtime"]);
 const SHIFTED_PORT_KEYS = new Set(["port", "shadow_port", "smtp_port"]);
 const SHIFTED_PORT_SECTIONS = new Set([
   "api",
@@ -98,6 +101,14 @@ export function buildCiSupabaseConfig(
       continue;
     }
 
+    if (
+      currentSection === "storage" &&
+      /^enabled\s*=\s*false\b/.test(trimmed)
+    ) {
+      outputLines.push(line.replace(/enabled\s*=\s*false\b/, "enabled = true"));
+      continue;
+    }
+
     if (portOffset !== 0 && SHIFTED_PORT_SECTIONS.has(currentSection)) {
       const portMatch = /^(\s*)([a-z_]+)(\s*=\s*)(\d+)(.*)$/.exec(line);
       const key = portMatch?.[2];
@@ -126,9 +137,12 @@ export function buildCiSupabaseConfig(
 
   const rendered = outputLines.join("\n");
   const parsed = ParsedCiConfigSchema.parse(Bun.TOML.parse(rendered));
-  if (parsed.realtime.enabled || parsed.storage.enabled) {
+  if (parsed.realtime.enabled) {
+    throw new Error("CI Supabase config must disable unused realtime service");
+  }
+  if (!parsed.storage.enabled) {
     throw new Error(
-      "CI Supabase config must disable unused realtime and storage services",
+      "CI Supabase config must keep storage enabled for schema parity",
     );
   }
   if (!parsed.auth.enabled) {
@@ -162,7 +176,8 @@ export function prepareCiSupabaseWorkdir(
   return workdir;
 }
 
-type SupabaseCliCommand = "start-db" | "start-ui" | "test-pgtap" | "stop";
+type SupabaseCliCommand =
+  "start-db" | "start-ui" | "start-storage" | "test-pgtap" | "stop";
 
 interface ParsedCliArgs {
   readonly command: SupabaseCliCommand;
@@ -180,13 +195,14 @@ export function parseSupabaseCliArgs(
   if (
     command !== "start-db" &&
     command !== "start-ui" &&
+    command !== "start-storage" &&
     command !== "test-pgtap" &&
     command !== "stop"
   ) {
     return {
       ok: false,
       reason:
-        "usage: bun tooling/ci-supabase.ts <start-db|start-ui|test-pgtap|stop> [--workdir <dir>] [--port-offset <n>] [--project-id <id>]",
+        "usage: bun tooling/ci-supabase.ts <start-db|start-ui|start-storage|test-pgtap|stop> [--workdir <dir>] [--port-offset <n>] [--project-id <id>]",
     };
   }
   let workdir = DEFAULT_CI_WORKDIR;
@@ -265,6 +281,62 @@ async function reserveLinuxSupabasePorts(portOffset: number): Promise<void> {
   await proc.exited;
 }
 
+const StorageBucketStatusSchema = z.object({
+  id: z.string(),
+  public: z.boolean(),
+});
+
+export async function waitForStorageBucketReady(
+  apiPort: number,
+  bucketId = "document-media",
+  serviceRoleKey: string = process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    LOCAL_SUPABASE_SERVICE_ROLE_KEY,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const endpoint = `http://127.0.0.1:${String(apiPort)}/storage/v1/bucket/${encodeURIComponent(bucketId)}`;
+  const deadline = Date.now() + timeoutMs;
+  let lastError = "storage not ready";
+  while (Date.now() < deadline) {
+    let bucketPublicViolation = false;
+    try {
+      const response = await fetch(endpoint, {
+        headers: {
+          Authorization: `Bearer ${serviceRoleKey}`,
+          apikey: serviceRoleKey,
+        },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (response.ok) {
+        const parsed = StorageBucketStatusSchema.safeParse(
+          await response.json(),
+        );
+        if (parsed.success && parsed.data.id === bucketId) {
+          if (parsed.data.public) {
+            bucketPublicViolation = true;
+          } else {
+            return;
+          }
+        } else {
+          lastError = "unexpected bucket metadata response";
+        }
+      } else {
+        lastError = `HTTP ${String(response.status)}`;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : "network error";
+    }
+    if (bucketPublicViolation) {
+      throw new Error(
+        `Storage container ${bucketId} must be private (public=false)`,
+      );
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 500));
+  }
+  throw new Error(
+    `Timed out waiting for Storage container ${bucketId} at ${endpoint}: ${lastError}`,
+  );
+}
+
 async function runSupabase(args: readonly string[]): Promise<number> {
   const proc = Bun.spawn(["supabase", ...args], {
     cwd: ROOT,
@@ -297,15 +369,26 @@ if (import.meta.main) {
         ]),
       );
     }
-    case "start-ui": {
+    case "start-ui":
+    case "start-storage": {
       await reserveLinuxSupabasePorts(portOffset);
       prepareCiSupabaseWorkdir(SOURCE_SUPABASE_DIR, workdir, {
         portOffset,
         projectId,
       });
-      process.exit(
-        await runSupabase(["start", "--workdir", workdir, "-x", UI_EXCLUDES]),
-      );
+      const exitCode = await runSupabase([
+        "start",
+        "--workdir",
+        workdir,
+        "-x",
+        STORAGE_AND_UI_EXCLUDES,
+      ]);
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+      const apiPort = 54_921 + portOffset;
+      await waitForStorageBucketReady(apiPort, "document-media");
+      process.exit(0);
     }
     case "test-pgtap": {
       process.exit(await runSupabase(["test", "db", "--workdir", workdir]));

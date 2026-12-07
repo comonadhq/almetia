@@ -62,6 +62,12 @@ describe("tooling/ci-budgets", () => {
           durationSeconds: 20,
         },
         {
+          name: "test-storage",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 85,
+        },
+        {
           name: "test-ui-shard (1)",
           status: "completed",
           conclusion: "skipped",
@@ -89,7 +95,7 @@ describe("tooling/ci-budgets", () => {
       config,
     );
     expect(passing.ok).toBe(true);
-    expect(passing.checked).toHaveLength(9);
+    expect(passing.checked).toHaveLength(10);
     expect(passing.skippedJobs).toEqual(["test-ui-shard (1)"]);
     expect(passing.missingJobs).toEqual([]);
 

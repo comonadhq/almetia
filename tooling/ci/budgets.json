@@ -25,6 +25,10 @@
       "maxSeconds": 55,
       "floorNote": "Shard artifact download and union coverage verification."
     },
+    "test-storage": {
+      "maxSeconds": 180,
+      "floorNote": "Measured floor on default 2-vCPU GitHub runner: ~55 to 95 s throwaway Supabase (postgres, gotrue, kong, storage-api), ~18 s setup, and ~15 to 30 s live Storage media/export/purge tests."
+    },
     "test-ui-shard": {
       "maxSeconds": 220,
       "floorNote": "Measured floor on default 2-vCPU GitHub runner: ~45 to 85 s throwaway Supabase (postgres, gotrue, kong) plus Playwright/Next.js prepare, and ~43 to 58 s sharded axe checks."

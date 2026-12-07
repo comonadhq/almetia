@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "lint": "bunx --no-install oxlint --deny-warnings .",
-    "test": "bun test --path-ignore-patterns='**/*.spec.ts'",
+    "test": "bun test --path-ignore-patterns='**/*.spec.ts' --path-ignore-patterns='**/*.storage.test.ts'",
     "typecheck": "bun check --no-script"
   },
   "dependencies": {

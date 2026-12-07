@@ -10,6 +10,7 @@ import type { BillingDeps } from "../services/billing";
 import type { DigestDeps } from "../services/digests";
 import type { SpaceDeleteDeps } from "../services/export";
 import type { FeedFetcherFn } from "../services/feeds";
+import type { MediaStorageDeps } from "../services/media";
 import type { TelegramDeps } from "../services/telegram";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
@@ -106,6 +107,7 @@ export function createRestApp(
   feedFetcher?: FeedFetcherFn,
   telegramDeps?: TelegramDeps,
   digestDeps?: DigestDeps,
+  mediaDeps?: MediaStorageDeps,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -205,6 +207,7 @@ export function createRestApp(
         digestDeps,
         feedFetcher,
         telegramDeps,
+        mediaDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: billingDeps?.nowMs,
       });

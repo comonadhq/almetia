@@ -6,8 +6,10 @@ import {
   buildCiSupabaseConfig,
   buildReservedPortRange,
   CI_NON_EPHEMERAL_PORT_OFFSET,
+  DB_ONLY_EXCLUDES,
   isInsideLinuxEphemeralRange,
   parseSupabaseCliArgs,
+  STORAGE_AND_UI_EXCLUDES,
 } from "./ci-supabase";
 
 const CONFIG_TOML_PATH = resolve(
@@ -103,6 +105,34 @@ describe("tooling/ci-supabase", () => {
       },
     });
     expect(
+      parseSupabaseCliArgs(["start-storage", "--port-offset", "-30000"]),
+    ).toEqual({
+      ok: true,
+      args: {
+        command: "start-storage",
+        workdir: "/tmp/almetia-supabase-ci",
+        portOffset: -30_000,
+        projectId: undefined,
+      },
+    });
+
+    const storageParsed = z
+      .object({
+        realtime: z.object({ enabled: z.boolean() }),
+        storage: z.object({ enabled: z.boolean() }),
+        auth: z.object({ enabled: z.boolean() }),
+      })
+      .parse(Bun.TOML.parse(rendered));
+    expect(storageParsed.realtime.enabled).toBe(false);
+    expect(storageParsed.storage.enabled).toBe(true);
+    expect(storageParsed.auth.enabled).toBe(true);
+    expect(DB_ONLY_EXCLUDES.split(",")).toContain("kong");
+    expect(DB_ONLY_EXCLUDES.split(",")).toContain("storage-api");
+    expect(DB_ONLY_EXCLUDES.split(",")).toContain("gotrue");
+    expect(STORAGE_AND_UI_EXCLUDES.split(",")).not.toContain("kong");
+    expect(STORAGE_AND_UI_EXCLUDES.split(",")).not.toContain("storage-api");
+    expect(STORAGE_AND_UI_EXCLUDES.split(",")).not.toContain("gotrue");
+    expect(
       parseSupabaseCliArgs(["start-db", "--port-offset", "-54000"]).ok,
     ).toBe(false);
     expect(
@@ -123,6 +153,11 @@ describe("tooling/ci-supabase", () => {
         wf: checkWf,
         job: "test-db-shard",
         cmd: "start-db --port-offset -30000",
+      },
+      {
+        wf: checkWf,
+        job: "test-storage",
+        cmd: "start-storage --port-offset -30000",
       },
       {
         wf: checkWf,

@@ -1,0 +1,474 @@
+{
+  "version": 1,
+  "change": "b06-s1",
+  "base": "77925c6c2b5d12af8f1440fa4e866a231034f775",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "formal/B06DocumentMedia.tla",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "formal/B06DocumentMedia.cfg",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "formal/b06-document-media-contract.md",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "formal/b06-document-media-links.json",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/04_sources_documents.sql",
+      "obligation": "B06-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/17_document_media.sql",
+      "obligation": "B06-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261213000000_b06_document_media.sql",
+      "obligation": "B06-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B06-SQL-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B06-SQL-1"
+    },
+    {
+      "path": "packages/schemas/src/media.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "packages/schemas/src/media.test.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "packages/schemas/src/index.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "packages/schemas/src/export.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "packages/schemas/src/export.test.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/api/src/services/media.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/services/media.test.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/services/export.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/app.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/serve.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/app/src/lib/zip.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/app/src/lib/zip.test.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/export-restore-card.tsx",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/app/src/test/export-delete.test.tsx",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/tasks/package.json",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/media.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/media.test.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    },
+    {
+      "path": "tooling/package.json",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/parity/doors.test.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
+      "path": "tooling/ci-supabase.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci-supabase.test.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci-shard.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci-shard.test.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci-affected.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci-affected.test.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/schema-drift.test.ts",
+      "obligation": "B06-SQL-1"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci-budgets.test.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci/budgets.json",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-api.ts",
+      "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/storage/media.storage.test.ts",
+      "obligation": "B06-EXPORT-PURGE-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/services/media.ts",
+      "symbol": "finalizeMediaUpload"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Document Media",
+      "Agent Grant",
+      "Project",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "Every Space holds at most one live ready Document Media row per SHA-256 content hash under concurrent deduplication",
+        "modelRef": "UniqueReadyHashPerSpace"
+      },
+      {
+        "name": "Live document_media_links rows reference only active Documents and ready non-retired Document Media inside an alive Space",
+        "modelRef": "NoDanglingLinks"
+      },
+      {
+        "name": "Every retired Document Media row whose Storage bytes still exist has an active pending or processing out-of-cascade purge entry",
+        "modelRef": "NoOrphanedStorageObject"
+      },
+      {
+        "name": "Deleting a Space retires all live media and durably queues every remaining Storage object for out-of-cascade purge",
+        "modelRef": "SpaceDeletePurgesAllLiveObjects"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0011-space-deletion-and-paid-trial-lifecycle.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b06-document-media-links.json",
+      "criteria": ["B06-SQL-1", "B06-DOORS-1", "B06-EXPORT-PURGE-1", "B06-CI-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "MediaServiceOutcome",
+      "observation": "Resolves to tagged ok, bad_request, forbidden, not_found, conflict, or upstream_error outcomes with durable Postgres and Storage side effects",
+      "rejection": "Expected domain, Storage, and RLS failures resolve into tagged MediaServiceOutcome variants; only unexpected internal faults reject"
+    },
+    "objects": [
+      {
+        "name": "MediaCreateUploadInput",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "MediaCreateUploadInput"
+        }
+      },
+      {
+        "name": "MediaCreateUploadResult",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "MediaCreateUploadResult"
+        }
+      },
+      {
+        "name": "MediaFinalizeInput",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "MediaFinalizeInput"
+        }
+      },
+      {
+        "name": "MediaFinalizeResult",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "MediaFinalizeResult"
+        }
+      },
+      {
+        "name": "MediaResolveInput",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "MediaResolveInput"
+        }
+      },
+      {
+        "name": "MediaResolveResult",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "MediaResolveResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "reserveMediaUpload",
+        "from": "MediaCreateUploadInput",
+        "to": "MediaCreateUploadResult",
+        "link": {
+          "path": "apps/api/src/services/media.ts",
+          "symbol": "reserveMediaUpload"
+        },
+        "effects": ["network", "clock", "random"]
+      },
+      {
+        "name": "finalizeMediaUpload",
+        "from": "MediaFinalizeInput",
+        "to": "MediaFinalizeResult",
+        "link": {
+          "path": "apps/api/src/services/media.ts",
+          "symbol": "finalizeMediaUpload"
+        },
+        "effects": ["network", "clock"]
+      },
+      {
+        "name": "resolveMediaUrls",
+        "from": "MediaResolveInput",
+        "to": "MediaResolveResult",
+        "link": {
+          "path": "apps/api/src/services/media.ts",
+          "symbol": "resolveMediaUrls"
+        },
+        "effects": ["network", "clock"]
+      }
+    ],
+    "composites": [],
+    "equality": "Idempotent canonical Document Media UUID convergence across repeat finalize calls and concurrent Space-wide deduplication, plus exact SHA-256 byte equality across signed Storage reads and binary ZIP exports",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b06-media-doors"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b06-media-export-purge"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b06-media-doors"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b06-media-export-purge"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b06-media-purge-queue"
+      }
+    ],
+    "typedWitness": "apps/api/src/services/media.ts"
+  },
+  "abstraction": {
+    "hides": "Private Supabase Storage REST signing and bounded streaming reads over native fetch, binary magic-byte and dimension parsers for JPEG/PNG/WebP/GIF/AVIF, Space-scoped advisory locking for concurrent SHA-256 deduplication, Postgres soft/hard delete link retirement triggers into private.document_media_purge_queue, and the test-storage CI split.",
+    "callersKnow": [
+      "media.createUpload, media.finalize, and media.resolve remain JSON-only across tRPC, REST /v1, and MCP with Space RLS, owner-only upload/finalize, and source:read Agent Grant isolation on resolve.",
+      "export.create returns ExportSnapshotSchema.mediaIds, ExportManifestV1Schema.media, and 600s signed mediaDownloads filtered to exported Snapshots, while downloadExportZip verifies SHA-256 bytes into binary ZIP entries and fails closed.",
+      "Deleting Documents or Spaces durably enqueues Storage keys in private.document_media_purge_queue so media.purge_scheduled physically deletes orphaned Storage objects without racing cascade deletes."
+    ],
+    "deletionTest": "Removing private.document_media_purge_queue triggers, advisory-locked Space deduplication, bounded binary verification, source:read RLS enforcement, or the test-storage CI split reintroduces orphaned Storage blobs after Space delete, cross-tenant or ungranted media leaks, SVG or 1px tracker uploads, or DB shard budget overruns.",
+    "alternatives": [
+      {
+        "name": "Store images per Document without document_media_links or purge inside Space cascade",
+        "rejectedBecause": "Decision D1 rejects per-Document cascades because shared images would duplicate bytes across Documents and Space cascades would erase purge keys before async Storage deletes run."
+      },
+      {
+        "name": "Inline base64 image blobs inside export.create JSON or run storage-api inside test-db-shard",
+        "rejectedBecause": "Decisions D2 and D4 keep export.create JSON-only under ADR 0005 and isolate storage-api in test-storage so test-db-shard stays within its 140s budget without kong."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/media.ts",
+          "symbol": "reserveMediaUpload"
+        },
+        "modelAction": "Reserve"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/media.ts",
+          "symbol": "finalizeMediaUpload"
+        },
+        "modelAction": "FinalizePublish"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/media.ts",
+          "symbol": "executeMediaPurgeSweep"
+        },
+        "modelAction": "CompletePurge"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "deleteOwnerSpace"
+        },
+        "modelAction": "DeleteSpace"
+      }
+    ],
+    "omitted": [
+      "Binary image header decoding for JPEG/PNG/WebP/GIF/AVIF, Storage HTTP status codes, Agent Grant source:read SQL RLS, and GitHub Actions YAML sharding are proved by committed unit, pgTAP, live Storage, and CI workflow tests rather than the discrete TLA+ lifecycle model."
+    ]
+  },
+  "model": {
+    "module": "formal/B06DocumentMedia.tla",
+    "config": "formal/B06DocumentMedia.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B06 Document Media lifecycle over 1 Space, 2 Documents, 2 Media slots, 2 Content hashes, bounded upload windows, concurrent dedup, soft Document delete, Space delete, and out-of-cascade purge worker claims/retries."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "UniqueReadyHashPerSpace",
+      "NoDanglingLinks",
+      "NoOrphanedStorageObject",
+      "SpaceDeletePurgesAllLiveObjects"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B06DocumentMedia.tla",
+    "action": "DeleteSpace",
+    "original": "  /\\ purgeQueue' = [s \\in Slots |->\n       IF slotStatus[s] /= \"unused\" /\\ purgeQueue[s] \\notin {\"pending\", \"processing\"}\n       THEN \"pending\"\n       ELSE purgeQueue[s]\n     ]",
+    "replacement": "  /\\ purgeQueue' = purgeQueue",
+    "defect": "Omitting out-of-cascade purge enqueueing during Space deletion leaves live Storage objects orphaned after public.document_media cascades away.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoOrphanedStorageObject"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks reservation, upload window closure, concurrent Space-wide dedup, bad-upload rejection, expiry, soft Document last-unlink retirement, Space delete out-of-cascade queueing, and purge completion/retry.",
+    "Live Supabase Storage REST signing, bounded streaming byte caps, magic-byte/dimension/SVG/1px verification, 3-door parity, Agent Grant source:read RLS, binary ZIP export integrity, and CI job budgets are proved by committed pgTAP, schema, task, live Storage, and CI tooling tests."
+  ]
+}

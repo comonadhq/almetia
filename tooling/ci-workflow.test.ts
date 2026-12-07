@@ -168,6 +168,20 @@ describe("tooling/ci-workflow", () => {
     expect(normalizeNeeds(parsed.jobs["test-db-shard"]?.needs)).toEqual([
       "select-tests",
     ]);
+    expect(normalizeNeeds(parsed.jobs["test-storage"]?.needs)).toEqual([
+      "select-tests",
+    ]);
+    const storageSteps = parsed.jobs["test-storage"]?.steps ?? [];
+    const storageSkipStep = storageSteps.find((step) =>
+      step.name?.includes("Skip storage suite"),
+    );
+    expect(storageSkipStep?.if ?? "").toContain("mode != 'full'");
+    const storageFailStep = storageSteps.find(
+      (step) =>
+        (step.if ?? "").includes("mode == 'full'") &&
+        (step.if ?? "").includes("run_storage != 'true'"),
+    );
+    expect(storageFailStep?.run ?? "").toContain("exit 1");
     expect(normalizeNeeds(parsed.jobs["test-ui-shard"]?.needs)).toEqual([
       "select-tests",
     ]);
@@ -232,6 +246,7 @@ describe("tooling/ci-workflow", () => {
       "select-tests",
       "test",
       "test-unit",
+      "test-storage",
       "test-ui",
       "build",
       "proof",
@@ -264,6 +279,7 @@ describe("tooling/ci-workflow", () => {
       "test-unit",
       "test-db-shard",
       "test",
+      "test-storage",
       "test-ui-shard",
       "test-ui",
       "build",
@@ -336,7 +352,7 @@ describe("tooling/ci-workflow", () => {
     expect(parsedToml.db.port).toBe(55022);
     expect(parsedToml.db.shadow_port).toBe(55020);
     expect(parsedToml.realtime.enabled).toBe(false);
-    expect(parsedToml.storage.enabled).toBe(false);
+    expect(parsedToml.storage.enabled).toBe(true);
     expect(parsedToml.auth.enabled).toBe(true);
     expect(buildReservedPortRange(0)).toBe("54920-54929");
     expect(buildReservedPortRange(100)).toBe("55020-55029");
@@ -352,7 +368,7 @@ describe("tooling/ci-workflow", () => {
         "utf8",
       );
       expect(writtenToml).toContain("[realtime]\nenabled = false");
-      expect(writtenToml).toContain("[storage]\nenabled = false");
+      expect(writtenToml).toContain("[storage]\nenabled = true");
       expect(
         lstatSync(join(tempWorkdir, "supabase/templates")).isSymbolicLink(),
       ).toBe(false);

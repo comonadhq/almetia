@@ -25,6 +25,7 @@ import { useRef, useState } from "react";
 import {
   createApiClient,
   createSpaceExport,
+  resolveMediaUrls,
   restoreSpaceExport,
 } from "@/lib/api";
 import { downloadExportZip } from "@/lib/zip";
@@ -74,8 +75,15 @@ export function ExportRestoreCard() {
     try {
       const client = createApiClient();
       const bundle = await createSpaceExport(client);
-      const { filename } = downloadExportZip(bundle);
-      setLastExport({ filename, fileCount: bundle.files.length });
+      const { filename, entryCount } = await downloadExportZip(bundle, {
+        refreshUrls: async (mediaIds) => {
+          const resolved = await resolveMediaUrls(client, mediaIds);
+          return new Map(
+            resolved.items.map((item) => [item.mediaId, item.url] as const),
+          );
+        },
+      });
+      setLastExport({ filename, fileCount: entryCount });
       toast.success(`Downloaded ${filename}.`);
     } catch (err) {
       const message =

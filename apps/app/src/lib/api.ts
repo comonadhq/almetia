@@ -59,6 +59,8 @@ import {
   type LearningSetEnrolmentInput,
   LearningSubjectSchema,
   type ListPendingAgentReviewsInput,
+  type MediaResolveResult,
+  MediaResolveResultSchema,
   type NoteBacklinkDto,
   NoteBacklinkDtoSchema,
   type NoteLinkInput,
@@ -2428,6 +2430,16 @@ export function createSpaceExport(
   return runTrpc(
     () => client.trpc.export.create.mutate(input),
     ExportBundleV1Schema,
+  );
+}
+
+export function resolveMediaUrls(
+  client: AlmetiaApiClient,
+  mediaIds: readonly string[],
+): Promise<MediaResolveResult> {
+  return runTrpc(
+    () => client.trpc.media.resolve.query({ mediaIds: [...mediaIds] }),
+    MediaResolveResultSchema,
   );
 }
 

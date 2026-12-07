@@ -31,7 +31,7 @@ Four milestones resolve these seams in order across Web, Media Storage, Extensio
 
 Goal. A daily reader triages, edits WYSIWYG Markdown, reads rehosted images, reviews via hotkeys, clips from browsers, and shares on Geist mobile.
 Decision. Is Almetia ready for daily use across web, extensions, and mobile without UX, image, Markdown, or share blockers?
-Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk. Today 0 of 4 pass.
+Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk. Today 1 of 4 pass.
 
 ## Scope
 
@@ -73,27 +73,19 @@ Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk.
 
 ### M1 Web portal navigation, Today, collapsible sidebar, Review hotkeys, and WYSIWYG Markdown
 
-State. now
+State. exited
 Ticket. 9
 Demo. A reader collapses the sidebar with `⌘B`, sees real Today counts, edits WYSIWYG Markdown by default, and finishes Review using `useHotkeys` and `shift+?`.
-Proof. `bun run test:e2e:experience-m1`
-Depends on. None.
-Blocks.
-- B01 Export `useHotkeys`, `ShortcutHelpDialog`, collapsible sidebar primitives, and Geist `AppShell` navigation shell. Lane. c. Brief. done. Ticket. 129.
-- B02 Add `today.summary`, redesign Today, Inbox, Library, `/feeds`, and `/search`, and fix URL-slug titles. Lane. c. Depends on. B01. Brief. done. Ticket. 130.
-- B03 Rebuild `/review` (`/recall` redirect) on `useHotkeys` with `shift+?` help, lazy Reflect mentions, Reflect auto-links, and Reader polish. Lane. c. Depends on. B01. Brief. done. Ticket. 131.
-- B04 Ship `@almetia/ui` `<MarkdownContent>` and Tiptap v3 `<MarkdownEditor>` WYSIWYG across Notes, Reflect, Projects, Highlights, Review, and AI cards. Lane. c. Depends on. B01, B03. Brief. done. Ticket. 132.
-- B05 Clean Highlights, Notes, Projects, Import, and Settings layouts, strip internal copy, and prove M1 end to end. Lane. c. Depends on. B02, B04. Brief. B05.md. Ticket. 133.
 
 ### M2 Imported Documents preserve images across storage, ingestion, Readers, and offline sync
 
-State. next
+State. now
 Ticket. 10
 Demo. A saved web Document, newsletter, feed entry, and EPUB each display rehosted images in Web Reader without hotlinks or shifted Highlight offsets.
 Proof. `bun run test:e2e:experience-m2`
 Depends on. M1.
 Blocks.
-- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. stub. Ticket. 134.
+- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. B06.md. Ticket. 134.
 - B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. stub. Ticket. 135.
 - B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. stub. Ticket. 136.
 
@@ -123,7 +115,7 @@ Blocks.
 
 ## Not yet specified
 
-- M2 to M4 block briefs (`B06` to `B14`) stay stubbed until M1 exits.
+- M2 (`B07` to `B08`) and M3 to M4 (`B09` to `B14`) block briefs stay stubbed until their preceding blocks exit.
 - Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, and Apple TestFlight remain at owner gates.
 
 ## Premises

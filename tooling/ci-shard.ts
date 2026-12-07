@@ -29,7 +29,7 @@ const IGNORED_DIRS = new Set([
   ".git",
 ]);
 
-export type ShardSuite = "unit" | "db" | "ui";
+export type ShardSuite = "unit" | "db" | "ui" | "storage";
 
 export const TestTimingsFileSchema = z.object({
   version: z.literal(1),
@@ -39,7 +39,7 @@ export const TestTimingsFileSchema = z.object({
 export type TestTimingsFile = z.infer<typeof TestTimingsFileSchema>;
 
 export const ShardReportSchema = z.object({
-  suite: z.enum(["unit", "db", "ui"]),
+  suite: z.enum(["unit", "db", "ui", "storage"]),
   shardIndex: z.number().int().positive(),
   shardCount: z.number().int().positive(),
   wallDurationMs: z.number().nonnegative(),
@@ -385,6 +385,21 @@ export function discoverSuiteFiles(
     return uiFiles.sort();
   }
 
+  if (suite === "storage") {
+    const storageDir = join(rootDir, "tooling/storage");
+    if (!existsSync(storageDir)) {
+      return [];
+    }
+    const storageFiles: string[] = [];
+    collectTestFilesUnder(
+      storageDir,
+      rootDir,
+      (name) => name.endsWith(".storage.test.ts"),
+      storageFiles,
+    );
+    return storageFiles.sort();
+  }
+
   const partition = partitionWorkspaceTestPackages(
     discoverTestableWorkspacePackages(rootDir),
   );
@@ -399,7 +414,9 @@ export function discoverSuiteFiles(
     collectTestFilesUnder(
       join(rootDir, relDir),
       rootDir,
-      (name) => name.endsWith(".test.ts") || name.endsWith(".test.tsx"),
+      (name) =>
+        !name.endsWith(".storage.test.ts") &&
+        (name.endsWith(".test.ts") || name.endsWith(".test.tsx")),
       files,
     );
   }
@@ -486,14 +503,14 @@ async function runWithConcurrency<T>(
 }
 
 export function resolveShardPackageConcurrency(
-  suite: "unit" | "db",
+  suite: "unit" | "db" | "storage",
   cpuCount?: number,
 ): number {
-  return suite === "db" ? 1 : resolveTurboTestConcurrency(cpuCount);
+  return suite === "unit" ? resolveTurboTestConcurrency(cpuCount) : 1;
 }
 
 async function runBunSuiteShard(options: {
-  readonly suite: "unit" | "db";
+  readonly suite: "unit" | "db" | "storage";
   readonly shardIndex: number;
   readonly shardCount: number;
   readonly timingsPath: string;
@@ -502,6 +519,12 @@ async function runBunSuiteShard(options: {
 }): Promise<number> {
   const allFiles =
     options.explicitFiles ?? discoverSuiteFiles(options.suite, ROOT);
+  if (options.suite === "storage" && allFiles.length === 0) {
+    process.stderr.write(
+      "[ci-shard] storage suite failed: 0 storage test files selected\n",
+    );
+    return 1;
+  }
   const timings = loadTimingsFile(options.timingsPath);
   const assignments = assignShards(
     allFiles,
@@ -738,8 +761,15 @@ if (import.meta.main) {
     case "plan": {
       const suiteRaw = readFlagValue(argv, "--suite");
       const shardCountRaw = readFlagValue(argv, "--shards") ?? "2";
-      if (suiteRaw !== "unit" && suiteRaw !== "db" && suiteRaw !== "ui") {
-        process.stderr.write("usage: plan --suite <unit|db|ui> --shards <n>\n");
+      if (
+        suiteRaw !== "unit" &&
+        suiteRaw !== "db" &&
+        suiteRaw !== "ui" &&
+        suiteRaw !== "storage"
+      ) {
+        process.stderr.write(
+          "usage: plan --suite <unit|db|ui|storage> --shards <n>\n",
+        );
         process.exit(2);
       }
       const files = discoverSuiteFiles(suiteRaw, ROOT);
@@ -752,7 +782,8 @@ if (import.meta.main) {
     }
     case "run-unit":
     case "run-db":
-    case "run-ui": {
+    case "run-ui":
+    case "run-storage": {
       const shardSpec = readFlagValue(argv, "--shard") ?? "1/1";
       const reportPath = readFlagValue(argv, "--report");
       const filesListPath = readFlagValue(argv, "--files-json");
@@ -776,7 +807,12 @@ if (import.meta.main) {
       }
       process.exit(
         await runBunSuiteShard({
-          suite: command === "run-db" ? "db" : "unit",
+          suite:
+            command === "run-db"
+              ? "db"
+              : command === "run-storage"
+                ? "storage"
+                : "unit",
           shardIndex,
           shardCount,
           timingsPath,
@@ -791,11 +827,14 @@ if (import.meta.main) {
       const expectedFilesPath = readFlagValue(argv, "--expected-files-json");
       const maxImbalanceRaw = readFlagValue(argv, "--max-imbalance") ?? "0.15";
       if (
-        (suiteRaw !== "unit" && suiteRaw !== "db" && suiteRaw !== "ui") ||
+        (suiteRaw !== "unit" &&
+          suiteRaw !== "db" &&
+          suiteRaw !== "ui" &&
+          suiteRaw !== "storage") ||
         reportsDir === undefined
       ) {
         process.stderr.write(
-          "usage: verify --suite <unit|db|ui> --reports-dir <dir> [--expected-files-json <path>]\n",
+          "usage: verify --suite <unit|db|ui|storage> --reports-dir <dir> [--expected-files-json <path>]\n",
         );
         process.exit(2);
       }
@@ -845,7 +884,7 @@ if (import.meta.main) {
     }
     default: {
       process.stderr.write(
-        "usage: bun tooling/ci-shard.ts <plan|run-unit|run-db|run-ui|verify|merge-timings> ...\n",
+        "usage: bun tooling/ci-shard.ts <plan|run-unit|run-db|run-ui|run-storage|verify|merge-timings> ...\n",
       );
       process.exit(2);
     }

@@ -1,6 +1,8 @@
 import {
   type AlmetiaDb,
   chunks,
+  documentMedia,
+  documentMediaLinks,
   documents,
   documentSnapshots,
   highlights,
@@ -28,6 +30,9 @@ import {
   type ExportLearningEnrolment,
   type ExportManifestV1,
   ExportManifestV1Schema,
+  type ExportMediaDownload,
+  type ExportMediaItem,
+  exportMediaPathFor,
   type ExportNote,
   type ExportProject,
   type ExportProjectItem,
@@ -41,14 +46,18 @@ import {
   filterExportManifestForProject,
   type KnowledgeEntityType,
   MAX_FEEDS_PER_SPACE,
+  MediaMimeSchema,
+  MediaOriginSchema,
   type RecallMode,
   renderExportBundle,
   type ReviewRating,
+  SIGNED_MEDIA_URL_TTL_SECONDS,
   SPACE_DELETE_CONFIRMATION,
   type SpaceDeleteInput,
   type SpaceDeleteResult,
+  storageKeyFor,
 } from "@almetia/schemas";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   type FetchLike,
   sessionClaimsForPrincipal,
@@ -56,6 +65,11 @@ import {
 } from "../auth/jwks";
 import { SPACE_BILLING_LOCK_NAMESPACE } from "./billing";
 import { embedBatchTexts } from "./brain";
+import {
+  createSignedReadUrls,
+  type MediaStorageDeps,
+  resolveMediaStorageConfig,
+} from "./media";
 
 export type CancelStripeSubscriptionResult =
   | { readonly ok: true; readonly cancelled: boolean }
@@ -177,11 +191,14 @@ export async function createSpaceExport(
     }
   }
 
+  const exportedAtDate = new Date(exportedAtIso);
   const [
     sourceRows,
     projectRows,
     docRows,
     snapshotRows,
+    mediaRows,
+    mediaLinkRows,
     highlightRows,
     noteRows,
     tagRows,
@@ -216,6 +233,26 @@ export async function createSpaceExport(
         ),
       )
       .orderBy(asc(documentSnapshots.id)),
+    tx
+      .select()
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, spaceId),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+          or(
+            isNull(documentMedia.expiresAt),
+            gt(documentMedia.expiresAt, exportedAtDate),
+          ),
+        ),
+      )
+      .orderBy(asc(documentMedia.id)),
+    tx
+      .select()
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.spaceId, spaceId))
+      .orderBy(asc(documentMediaLinks.id)),
     tx
       .select()
       .from(highlights)
@@ -296,6 +333,110 @@ export async function createSpaceExport(
     return false;
   };
 
+  const readyMediaById = new Map<string, ExportMediaItem>();
+  for (const row of mediaRows) {
+    if (row.contentHash === null || row.width === null || row.height === null) {
+      throw new Error(
+        `Invariant violation: ready Document Media ${row.id} is missing contentHash or dimensions`,
+      );
+    }
+    const mimeType = MediaMimeSchema.parse(row.mimeType);
+    readyMediaById.set(row.id, {
+      id: row.id,
+      path: exportMediaPathFor(row.id, mimeType),
+      contentHash: row.contentHash,
+      mimeType,
+      byteSize: row.byteSize,
+      width: row.width,
+      height: row.height,
+      origin: MediaOriginSchema.parse(row.origin),
+      sourceUrl: row.sourceUrl,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    });
+  }
+
+  const docWideMediaIdsByDoc = new Map<string, Set<string>>();
+  const snapMediaIdsBySnap = new Map<string, Set<string>>();
+  for (const link of mediaLinkRows) {
+    if (!readyMediaById.has(link.mediaId)) continue;
+    if (link.snapshotId === null) {
+      const existing = docWideMediaIdsByDoc.get(link.documentId);
+      if (existing !== undefined) {
+        existing.add(link.mediaId);
+      } else {
+        docWideMediaIdsByDoc.set(link.documentId, new Set([link.mediaId]));
+      }
+    } else {
+      const existing = snapMediaIdsBySnap.get(link.snapshotId);
+      if (existing !== undefined) {
+        existing.add(link.mediaId);
+      } else {
+        snapMediaIdsBySnap.set(link.snapshotId, new Set([link.mediaId]));
+      }
+    }
+  }
+
+  const exportedMediaIds = new Set<string>();
+  const exportedDocuments = docRows.map((row) => {
+    const mediaIds = Array.from(docWideMediaIdsByDoc.get(row.id) ?? []).sort();
+    for (const id of mediaIds) {
+      exportedMediaIds.add(id);
+    }
+    return {
+      id: row.id,
+      sourceId:
+        row.sourceId !== null && activeSourceIds.has(row.sourceId)
+          ? row.sourceId
+          : null,
+      kind: row.kind,
+      title: row.title,
+      author: row.author,
+      canonicalUrl: row.canonicalUrl,
+      asin: row.asin,
+      externalId: row.externalId,
+      readingStatus: row.readingStatus,
+      brainStatus: row.brainStatus,
+      fetchStatus: row.fetchStatus,
+      readingProgress: row.readingProgress,
+      lastReadAt: row.lastReadAt?.toISOString() ?? null,
+      wordCount: row.wordCount,
+      aiSummary: row.aiSummary,
+      metadata: row.metadata,
+      mediaIds,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  });
+
+  const exportedSnapshots = snapshotRows
+    .filter((row) => activeDocIds.has(row.documentId))
+    .map((row) => {
+      const mediaIds = Array.from(snapMediaIdsBySnap.get(row.id) ?? []).sort();
+      for (const id of mediaIds) {
+        exportedMediaIds.add(id);
+      }
+      return {
+        id: row.id,
+        documentId: row.documentId,
+        markdownContent: row.markdownContent,
+        sanitizedHtml: row.sanitizedHtml,
+        extractedWith: row.extractedWith,
+        contentHash: row.contentHash,
+        mediaIds,
+        capturedAt: row.capturedAt.toISOString(),
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      };
+    });
+
+  const exportedMedia = Array.from(exportedMediaIds)
+    .sort()
+    .flatMap((id) => {
+      const item = readyMediaById.get(id);
+      return item === undefined ? [] : [item];
+    });
+
   const rawManifest = {
     formatVersion: 1 as const,
     exportedAt: exportedAtIso,
@@ -324,42 +465,9 @@ export async function createSpaceExport(
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     })),
-    documents: docRows.map((row) => ({
-      id: row.id,
-      sourceId:
-        row.sourceId !== null && activeSourceIds.has(row.sourceId)
-          ? row.sourceId
-          : null,
-      kind: row.kind,
-      title: row.title,
-      author: row.author,
-      canonicalUrl: row.canonicalUrl,
-      asin: row.asin,
-      externalId: row.externalId,
-      readingStatus: row.readingStatus,
-      brainStatus: row.brainStatus,
-      fetchStatus: row.fetchStatus,
-      readingProgress: row.readingProgress,
-      lastReadAt: row.lastReadAt?.toISOString() ?? null,
-      wordCount: row.wordCount,
-      aiSummary: row.aiSummary,
-      metadata: row.metadata,
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
-    })),
-    snapshots: snapshotRows
-      .filter((row) => activeDocIds.has(row.documentId))
-      .map((row) => ({
-        id: row.id,
-        documentId: row.documentId,
-        markdownContent: row.markdownContent,
-        sanitizedHtml: row.sanitizedHtml,
-        extractedWith: row.extractedWith,
-        contentHash: row.contentHash,
-        capturedAt: row.capturedAt.toISOString(),
-        createdAt: row.createdAt.toISOString(),
-        updatedAt: row.updatedAt.toISOString(),
-      })),
+    documents: exportedDocuments,
+    snapshots: exportedSnapshots,
+    media: exportedMedia,
     highlights: activeHighlights.map((row) => ({
       id: row.id,
       documentId: row.documentId,
@@ -509,6 +617,83 @@ export async function createSpaceExport(
   }
 
   return { kind: "ok", value: renderExportBundle(fullManifest) };
+}
+
+export type AttachExportMediaDownloadsOutcome =
+  | { readonly kind: "ok"; readonly value: ExportBundleV1 }
+  | {
+      readonly kind: "upstream_error";
+      readonly status: 502 | 503;
+      readonly message: string;
+    };
+
+/** Signs short-lived 600s Storage download URLs for every media item in an exported bundle, failing closed if any object is unavailable. */
+export async function attachExportMediaDownloads(
+  bundle: ExportBundleV1,
+  spaceId: string,
+  deps?: MediaStorageDeps,
+): Promise<AttachExportMediaDownloadsOutcome> {
+  if (bundle.manifest.media.length === 0) {
+    return { kind: "ok", value: bundle };
+  }
+
+  const config = resolveMediaStorageConfig(deps);
+  if (config === null) {
+    return {
+      kind: "upstream_error",
+      status: 503,
+      message: "Document media storage is not configured for media export",
+    };
+  }
+
+  const nowMs = (deps?.nowMs ?? Date.now)();
+  const storageKeys = bundle.manifest.media.map((item) =>
+    storageKeyFor(spaceId, item.id),
+  );
+  const signed = await createSignedReadUrls(
+    config,
+    storageKeys,
+    SIGNED_MEDIA_URL_TTL_SECONDS,
+  );
+  if (!signed.ok) {
+    return {
+      kind: "upstream_error",
+      status: signed.status,
+      message: signed.message,
+    };
+  }
+
+  const expiresAtIso = new Date(
+    nowMs + SIGNED_MEDIA_URL_TTL_SECONDS * 1000,
+  ).toISOString();
+  const mediaDownloads: ExportMediaDownload[] = [];
+  for (const item of bundle.manifest.media) {
+    const key = storageKeyFor(spaceId, item.id);
+    const url = signed.urlsByKey.get(key);
+    if (url === undefined) {
+      return {
+        kind: "upstream_error",
+        status: 502,
+        message: `Missing signed export URL for Document Media ${item.id}`,
+      };
+    }
+    mediaDownloads.push({
+      mediaId: item.id,
+      path: item.path,
+      contentHash: item.contentHash,
+      byteSize: item.byteSize,
+      url,
+      expiresAt: expiresAtIso,
+    });
+  }
+
+  return {
+    kind: "ok",
+    value: {
+      ...bundle,
+      mediaDownloads,
+    },
+  };
 }
 
 async function fetchActiveIds(

@@ -140,6 +140,7 @@ export * from "./ghostreader";
 export * from "./grants";
 export * from "./highlights";
 export * from "./mcp-prompts";
+export * from "./media";
 export * from "./metrics";
 export * from "./notes";
 export * from "./projects";
