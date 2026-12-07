@@ -2851,17 +2851,33 @@ export async function linkStagedEmbeddedMedia(
       }
     }
 
-    let linkedCount = 0;
-    for (const target of nonEmpty) {
+    const sortedTargets = [...nonEmpty].sort(
+      (a, b) =>
+        a.documentId.localeCompare(b.documentId) ||
+        a.snapshotId.localeCompare(b.snapshotId),
+    );
+    const activeDocIds = new Set<string>();
+    for (const documentId of new Set(sortedTargets.map((t) => t.documentId))) {
       const docRows = await tx.execute<{ readonly id: string }>(sql`
         select id from public.documents
         where space_id = ${input.spaceId}::uuid
-          and id = ${target.documentId}::uuid
+          and id = ${documentId}::uuid
           and deleted_at is null
         for update
       `);
-      if (docRows[0] === undefined) continue;
+      if (docRows[0] !== undefined) {
+        activeDocIds.add(documentId);
+      }
+    }
 
+    const activeTargets: {
+      readonly documentId: string;
+      readonly snapshotId: string;
+      readonly mediaIdSet: ReadonlySet<string>;
+    }[] = [];
+    const allRequestedMediaIds = new Set<string>();
+    for (const target of sortedTargets) {
+      if (!activeDocIds.has(target.documentId)) continue;
       const snapRows = await tx.execute<{ readonly id: string }>(sql`
         select id from public.document_snapshots
         where space_id = ${input.spaceId}::uuid
@@ -2871,25 +2887,46 @@ export async function linkStagedEmbeddedMedia(
         for share
       `);
       if (snapRows[0] === undefined) continue;
+      const mediaIdSet = new Set(target.mediaIds);
+      for (const mediaId of mediaIdSet) {
+        allRequestedMediaIds.add(mediaId);
+      }
+      activeTargets.push({
+        documentId: target.documentId,
+        snapshotId: target.snapshotId,
+        mediaIdSet,
+      });
+    }
 
-      const sortedIds = Array.from(new Set(target.mediaIds)).sort();
-      const readyRows = await tx
-        .select({ id: documentMedia.id })
-        .from(documentMedia)
-        .where(
-          and(
-            eq(documentMedia.spaceId, input.spaceId),
-            inArray(documentMedia.id, sortedIds),
-            eq(documentMedia.status, "ready"),
-            isNull(documentMedia.deletedAt),
-          ),
-        )
-        .orderBy(asc(documentMedia.id))
-        .for("update");
-      const validIds = readyRows.map((row) => row.id);
-      if (validIds.length === 0) continue;
+    if (activeTargets.length === 0 || allRequestedMediaIds.size === 0) {
+      return { kind: "ok" as const, linkedCount: 0 };
+    }
 
-      for (const mediaId of validIds) {
+    const readyRows = await tx
+      .select({
+        id: documentMedia.id,
+        contentHash: documentMedia.contentHash,
+      })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, input.spaceId),
+          inArray(documentMedia.id, Array.from(allRequestedMediaIds)),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+        ),
+      )
+      .orderBy(asc(documentMedia.contentHash), asc(documentMedia.id))
+      .for("update");
+    const validIds = readyRows.map((row) => row.id);
+    if (validIds.length === 0) {
+      return { kind: "ok" as const, linkedCount: 0 };
+    }
+
+    let linkedCount = 0;
+    for (const mediaId of validIds) {
+      for (const target of activeTargets) {
+        if (!target.mediaIdSet.has(mediaId)) continue;
         await tx
           .insert(documentMediaLinks)
           .values({
@@ -2901,17 +2938,17 @@ export async function linkStagedEmbeddedMedia(
           .onConflictDoNothing();
         linkedCount += 1;
       }
-      await tx
-        .update(documentMedia)
-        .set({ expiresAt: null })
-        .where(
-          and(
-            eq(documentMedia.spaceId, input.spaceId),
-            inArray(documentMedia.id, validIds),
-            isNull(documentMedia.deletedAt),
-          ),
-        );
     }
+    await tx
+      .update(documentMedia)
+      .set({ expiresAt: null })
+      .where(
+        and(
+          eq(documentMedia.spaceId, input.spaceId),
+          inArray(documentMedia.id, validIds),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
     return { kind: "ok" as const, linkedCount };
   });
 }

@@ -1186,6 +1186,90 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documentSnapshots.id, targets[0]?.snapshotId ?? ""));
     expect(snapA?.markdownContent).toContain("Bad Alt");
 
+    const atomicLinks = await spaceDb.db
+      .select({ id: documentMediaLinks.id })
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.spaceId, seed.spaceId));
+    expect(atomicLinks).toHaveLength(2);
+    const atomicMediaRows = await spaceDb.db
+      .select({ id: documentMedia.id, expiresAt: documentMedia.expiresAt })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, seed.spaceId),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
+    expect(atomicMediaRows).toHaveLength(2);
+    expect(atomicMediaRows.every((row) => row.expiresAt === null)).toBe(true);
+
+    const pngExpired = makeRealPng(10, 10, 0x33);
+    const expiredStage = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        { placeholderUri: "almetia-cid:gone@example", bytes: pngExpired },
+      ],
+      storage: storage.client,
+    });
+    expect(expiredStage.kind).toBe("ok");
+    if (expiredStage.kind !== "ok") return;
+    await spaceDb.client`
+      select private.expire_stale_document_media(100, now() + interval '25 hours')
+    `;
+    let rollbackFailed = false;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: seed.userId, role: "authenticated" },
+        (tx) =>
+          persistImportBatch(
+            tx,
+            seed.spaceId,
+            {
+              sourceKind: "newsletter",
+              sourceName: "Rollback Test",
+              documents: [
+                {
+                  kind: "newsletter",
+                  title: "Must Roll Back",
+                  author: null,
+                  canonicalUrl: null,
+                  asin: null,
+                  externalId: "rollback-expired-1",
+                  readingStatus: "inbox",
+                  brainStatus: "none",
+                  contentFormat: "text",
+                  htmlContent: "Body ![Gone](almetia-cid:gone@example)",
+                  embeddedMedia: [
+                    {
+                      placeholderUri: "almetia-cid:gone@example",
+                      bytes: pngExpired,
+                    },
+                  ],
+                  tags: [],
+                  highlights: [],
+                },
+              ],
+            },
+            { stagedEmbeddedMedia: expiredStage.staged },
+          ),
+      );
+    } catch {
+      rollbackFailed = true;
+    }
+    expect(rollbackFailed).toBe(true);
+    const rolledBackDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, seed.spaceId),
+          eq(documents.externalId, "rollback-expired-1"),
+        ),
+      );
+    expect(rolledBackDocs).toHaveLength(0);
+
     const claimToken = randomUUID();
     const [capture] = await spaceDb.db
       .insert(captureEvents)
@@ -1222,19 +1306,6 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       captureFence: { eventId: capture.id, claimToken },
     });
     expect(linked).toEqual({ kind: "ok", linkedCount: 2 });
-
-    const mediaRows = await spaceDb.db
-      .select({ id: documentMedia.id, expiresAt: documentMedia.expiresAt })
-      .from(documentMedia)
-      .where(
-        and(
-          eq(documentMedia.spaceId, seed.spaceId),
-          eq(documentMedia.status, "ready"),
-          isNull(documentMedia.deletedAt),
-        ),
-      );
-    expect(mediaRows).toHaveLength(2);
-    expect(mediaRows.every((row) => row.expiresAt === null)).toBe(true);
   });
 
   test("rehosts legacy HTML-only Snapshots with raw img src tags even when markdownContent has no Markdown image syntax", async () => {
@@ -1512,6 +1583,9 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     const snapId = targets1[0]?.snapshotId ?? "";
     expect(oldMediaId).toBeDefined();
 
+    await spaceDb.db
+      .delete(documentMediaLinks)
+      .where(eq(documentMediaLinks.mediaId, oldMediaId ?? ""));
     await spaceDb.client`
       select private.expire_stale_document_media(100, now() + interval '25 hours')
     `;

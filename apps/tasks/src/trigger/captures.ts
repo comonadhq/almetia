@@ -52,7 +52,6 @@ import {
   finalizePersistedSnapshotMedia,
   findDocumentByCanonicalUrl,
   insertOpmlFeedSourcesInTx,
-  linkStagedEmbeddedMedia,
   materializeFeedEntryDocumentInTx,
   materializeTelegramTextHighlightInTx,
   materializeTelegramUrlsInTx,
@@ -2601,8 +2600,6 @@ export async function executeCaptureReplay(
         }
       }
 
-      const needsPostCommitMediaLink =
-        (stagedEmbeddedMedia?.uploadedCount ?? 0) > 0;
       const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
       const persistedEmail = await withSpaceTransaction(
         deps.spaceDb,
@@ -2667,37 +2664,16 @@ export async function executeCaptureReplay(
             attachmentsSkipped: built.attachmentsSkipped,
             projectId: activeProjectId,
           };
-          if (needsPostCommitMediaLink) {
-            const rawLinked = await tx.execute(sql`
-              select id::text as id
-              from public.link_capture_event_result(
-                ${payload.spaceId}::uuid,
-                ${payload.captureEventId}::uuid,
-                ${payload.claimToken}::uuid,
-                ${firstDocumentId}::uuid,
-                ${resolvedToInbox}::boolean,
-                ${activeProjectId === null && loaded.destinationProjectId !== null}::boolean,
-                300::integer
-              )
-            `);
-            const stillActive =
-              z.array(SqlUpdatedIdSchema).parse(Array.from(rawLinked)).length >
-              0;
-            if (!stillActive) {
-              throw new CaptureFencedOutError();
-            }
-          } else {
-            const ok = await finishCaptureComplete(tx, {
-              spaceId: payload.spaceId,
-              eventId: payload.captureEventId,
-              claimToken: payload.claimToken,
-              resultDocumentId: firstDocumentId,
-              resultSummary,
-              resolvedToInbox,
-            });
-            if (!ok) {
-              throw new CaptureFencedOutError();
-            }
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultDocumentId: firstDocumentId,
+            resultSummary,
+            resolvedToInbox,
+          });
+          if (!ok) {
+            throw new CaptureFencedOutError();
           }
           return {
             firstDocumentId,
@@ -2706,72 +2682,6 @@ export async function executeCaptureReplay(
           };
         },
       );
-
-      if (needsPostCommitMediaLink) {
-        const stagedLinks = createdSnapshots
-          .filter((snap) => (snap.stagedMediaIds?.length ?? 0) > 0)
-          .map((snap) => ({
-            documentId: snap.documentId,
-            snapshotId: snap.snapshotId,
-            mediaIds: snap.stagedMediaIds ?? [],
-          }));
-        if (stagedLinks.length > 0) {
-          let linkOutcome: Awaited<ReturnType<typeof linkStagedEmbeddedMedia>>;
-          try {
-            linkOutcome = await linkStagedEmbeddedMedia(deps.spaceDb, {
-              spaceId: payload.spaceId,
-              links: stagedLinks,
-              captureFence: {
-                eventId: payload.captureEventId,
-                claimToken: payload.claimToken,
-              },
-            });
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            throw new CaptureReplayRejectedError(
-              "media_storage_link_failed",
-              message,
-            );
-          }
-          switch (linkOutcome.kind) {
-            case "ok":
-              break;
-            case "fenced_out":
-              throw new CaptureFencedOutError();
-            case "space_deleted":
-              throw new CaptureReplayRejectedError(
-                "space_deleted",
-                "Space is no longer active",
-              );
-            case "space_not_entitled":
-              throw new CaptureReplayRejectedError(
-                "space_not_entitled",
-                "Space plan does not allow media storage",
-              );
-            default: {
-              const exhaustive: never = linkOutcome;
-              return exhaustive;
-            }
-          }
-        }
-
-        const completed = await withSpaceTransaction(
-          deps.spaceDb,
-          { userId: ownerId, role: "authenticated" },
-          (tx) =>
-            finishCaptureComplete(tx, {
-              spaceId: payload.spaceId,
-              eventId: payload.captureEventId,
-              claimToken: payload.claimToken,
-              resultDocumentId: persistedEmail.firstDocumentId,
-              resultSummary: persistedEmail.resultSummary,
-              resolvedToInbox: persistedEmail.resolvedToInbox,
-            }),
-        );
-        if (!completed) {
-          throw new CaptureFencedOutError();
-        }
-      }
 
       const externalMediaSnapshots = createdSnapshots.filter(
         (snap) => snap.hasExternalMedia,

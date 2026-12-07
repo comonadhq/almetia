@@ -14,7 +14,6 @@ import {
   type FetchEmailAttachmentsFn,
   fetchResendEmailAttachments,
   finalizePersistedSnapshotMedia,
-  linkStagedEmbeddedMedia,
   parseResendEmailAttachmentList,
   type PersistedSnapshotMediaTarget,
   type RehostStorageClient,
@@ -38,7 +37,6 @@ import { z } from "zod";
 import {
   discardClaimedSpaceCaptureEvent,
   discardSpaceCaptureEvent,
-  linkCaptureEventResultInTx,
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
   runFencedCaptureMutation,
@@ -1063,8 +1061,6 @@ export function createInboundWebhookApp(
       }
     }
 
-    const needsPostCommitMediaLink =
-      (stagedEmbeddedMedia?.uploadedCount ?? 0) > 0;
     const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
 
     let fenced: Awaited<
@@ -1119,21 +1115,6 @@ export function createInboundWebhookApp(
             firstDocumentId,
             resultSummary,
           };
-          if (needsPostCommitMediaLink) {
-            const linked = await linkCaptureEventResultInTx(tx, spaceId, {
-              eventId: claimedCapture.eventId,
-              claimToken: claimedCapture.claimToken,
-              resultDocumentId: firstDocumentId,
-              resolvedToInbox: aliasResolution.resolvedToInbox,
-            });
-            if (linked.kind === "fenced_out") {
-              throw new Error("capture_fenced_out");
-            }
-            return {
-              complete: false,
-              value: summaryValue,
-            };
-          }
           return {
             complete: true,
             value: summaryValue,
@@ -1144,29 +1125,31 @@ export function createInboundWebhookApp(
         },
       });
     } catch (err) {
-      if (err instanceof Error && err.message === "capture_fenced_out") {
-        return c.json(
-          {
-            error: "conflict",
-            message: "Capture Event claim is no longer active",
-            captureEventId,
-          },
-          409,
-        );
-      }
+      const errMessage = err instanceof Error ? err.message : String(err);
+      const isMediaLinkFault =
+        stagedEmbeddedMedia !== undefined &&
+        (errMessage.includes("document_media") ||
+          errMessage.includes("Document media"));
       await transitionCaptureEvent(spaceDb, actor, {
         kind: "fail",
         eventId: claimedCapture.eventId,
         claimToken: claimedCapture.claimToken,
-        errorCode: "inbound_persist_failed",
-        errorMessage: "Failed to persist inbound newsletter",
+        errorCode: isMediaLinkFault
+          ? "media_storage_link_failed"
+          : "inbound_persist_failed",
+        errorMessage: isMediaLinkFault
+          ? errMessage
+          : "Failed to persist inbound newsletter",
       });
       return c.json(
         {
-          error: "internal_error",
-          message: "Failed to persist inbound newsletter",
+          error: isMediaLinkFault ? "upstream_error" : "internal_error",
+          message: isMediaLinkFault
+            ? "Failed to link staged embedded media"
+            : "Failed to persist inbound newsletter",
+          ...(isMediaLinkFault ? { captureEventId } : {}),
         },
-        500,
+        isMediaLinkFault ? 502 : 500,
       );
     }
 
@@ -1179,112 +1162,6 @@ export function createInboundWebhookApp(
         },
         409,
       );
-    }
-
-    if (needsPostCommitMediaLink) {
-      const stagedLinks = createdSnapshots
-        .filter((snap) => (snap.stagedMediaIds?.length ?? 0) > 0)
-        .map((snap) => ({
-          documentId: snap.documentId,
-          snapshotId: snap.snapshotId,
-          mediaIds: snap.stagedMediaIds ?? [],
-        }));
-      if (stagedLinks.length > 0) {
-        let linkOutcome: Awaited<ReturnType<typeof linkStagedEmbeddedMedia>>;
-        try {
-          linkOutcome = await linkStagedEmbeddedMedia(spaceDb, {
-            spaceId,
-            links: stagedLinks,
-            captureFence: {
-              eventId: claimedCapture.eventId,
-              claimToken: claimedCapture.claimToken,
-            },
-          });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          logError("webhooks.resend_media_link_failed", {
-            spaceId,
-            captureEventId,
-            error: message,
-          });
-          await transitionCaptureEvent(spaceDb, actor, {
-            kind: "fail",
-            eventId: claimedCapture.eventId,
-            claimToken: claimedCapture.claimToken,
-            errorCode: "media_storage_link_failed",
-            errorMessage: message,
-          });
-          return c.json(
-            {
-              error: "upstream_error",
-              message: "Failed to link staged embedded media",
-              captureEventId,
-            },
-            502,
-          );
-        }
-        switch (linkOutcome.kind) {
-          case "ok":
-            break;
-          case "fenced_out":
-            return c.json(
-              {
-                error: "conflict",
-                message: "Capture Event claim is no longer active",
-                captureEventId,
-              },
-              409,
-            );
-          case "space_deleted":
-            return c.json(
-              {
-                error: "not_found",
-                message: "Space is no longer active",
-                captureEventId,
-              },
-              404,
-            );
-          case "space_not_entitled":
-            await transitionCaptureEvent(spaceDb, actor, {
-              kind: "fail",
-              eventId: claimedCapture.eventId,
-              claimToken: claimedCapture.claimToken,
-              errorCode: "space_not_entitled",
-              errorMessage: "Space plan does not allow media storage",
-            });
-            return c.json(
-              {
-                error: "payment_required",
-                message: "Space plan does not allow media storage",
-                captureEventId,
-              },
-              402,
-            );
-          default: {
-            const exhaustive: never = linkOutcome;
-            return exhaustive;
-          }
-        }
-      }
-
-      const completed = await transitionCaptureEvent(spaceDb, actor, {
-        kind: "complete",
-        eventId: claimedCapture.eventId,
-        claimToken: claimedCapture.claimToken,
-        resultDocumentId: fenced.value.firstDocumentId,
-        resultSummary: fenced.value.resultSummary,
-        resolvedToInbox: fenced.value.resolvedToInbox,
-      });
-      if (completed.kind === "fenced_out") {
-        return c.json(
-          {
-            error: "conflict",
-            message: "Capture Event claim is no longer active",
-            captureEventId,
-          },
-          409,
-        );
-      }
     }
 
     const externalMediaSnapshots = createdSnapshots.filter(

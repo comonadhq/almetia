@@ -14,6 +14,7 @@ import {
   type AlmetiaDb,
   chunks,
   documentMedia,
+  documentMediaLinks,
   documentSnapshots,
   documents,
   highlights,
@@ -582,6 +583,21 @@ function normalizeMediaRefTemplate(markdown: string): string {
   return markdown.replace(ALMETIA_MEDIA_REF_RE, "almetia-media:__MEDIA__");
 }
 
+interface StagedMediaEntry {
+  readonly mediaId: string;
+  readonly contentHash: string;
+}
+
+function sortStagedMediaEntries(
+  entries: readonly StagedMediaEntry[],
+): readonly StagedMediaEntry[] {
+  return [...entries].sort(
+    (a, b) =>
+      a.contentHash.localeCompare(b.contentHash) ||
+      a.mediaId.localeCompare(b.mediaId),
+  );
+}
+
 function buildSnapshotContentWithStagedMedia(input: {
   readonly rawHtmlContent: string;
   readonly bodyFormat: CanonicalContentFormat;
@@ -594,7 +610,7 @@ function buildSnapshotContentWithStagedMedia(input: {
 }): {
   readonly sanitizedHtml: string;
   readonly markdownContent: string;
-  readonly stagedMediaIds: readonly string[] | undefined;
+  readonly stagedMediaEntries: readonly StagedMediaEntry[] | undefined;
   readonly remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[];
 } {
   const allowEmbeddedPlaceholders =
@@ -633,19 +649,19 @@ function buildSnapshotContentWithStagedMedia(input: {
   }
 
   let { sanitizedHtml, markdownContent } = snapshotContent;
-  let stagedMediaIds: readonly string[] | undefined;
+  let stagedMediaEntries: readonly StagedMediaEntry[] | undefined;
   let remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[] =
     input.embeddedMedia;
 
   if (input.stagedBatch !== undefined && input.embeddedMedia.length > 0) {
     const docRewrites = new Map<string, string>();
-    const candidateIds = new Set<string>();
+    const hashByMediaId = new Map<string, string>();
     for (const asset of input.embeddedMedia) {
       const hash = createHash("sha256").update(asset.bytes).digest("hex");
       const mediaId = input.stagedBatch.mediaIdByContentHash.get(hash);
       if (mediaId !== undefined) {
         docRewrites.set(asset.placeholderUri, formatMediaRef(mediaId));
-        candidateIds.add(mediaId);
+        hashByMediaId.set(mediaId, hash);
       }
     }
     const rewrittenMd =
@@ -655,9 +671,13 @@ function buildSnapshotContentWithStagedMedia(input: {
           })
         : markdownContent;
     markdownContent = stripUnresolvedEmbeddedImagePlaceholders(rewrittenMd);
-    stagedMediaIds = Array.from(candidateIds).filter((mediaId) =>
-      markdownContent.includes(formatMediaRef(mediaId)),
-    );
+    const activeEntries: StagedMediaEntry[] = [];
+    for (const [mediaId, contentHash] of hashByMediaId.entries()) {
+      if (markdownContent.includes(formatMediaRef(mediaId))) {
+        activeEntries.push({ mediaId, contentHash });
+      }
+    }
+    stagedMediaEntries = sortStagedMediaEntries(activeEntries);
     remainingEmbeddedMedia = [];
     const htmlHasPlaceholder =
       input.bodyFormat === "text" ||
@@ -672,7 +692,7 @@ function buildSnapshotContentWithStagedMedia(input: {
   return {
     sanitizedHtml,
     markdownContent,
-    stagedMediaIds,
+    stagedMediaEntries,
     remainingEmbeddedMedia,
   };
 }
@@ -704,6 +724,12 @@ export async function persistImportBatch(
   let highlightsSkipped = 0;
   const recallCardsCreated = 0;
   let notifiedFirstDocument = false;
+  const pendingStagedMediaLinks: {
+    readonly documentId: string;
+    readonly snapshotId: string;
+    readonly mediaId: string;
+    readonly contentHash: string;
+  }[] = [];
 
   for (const doc of normalizedBatch.documents) {
     const normalizedUrl =
@@ -739,20 +765,19 @@ export async function persistImportBatch(
         );
         const stagedBatch = options?.stagedEmbeddedMedia;
         if (
-          options?.onSnapshotCreated !== undefined &&
           stagedBatch !== undefined &&
           doc.embeddedMedia !== undefined &&
           doc.embeddedMedia.length > 0
         ) {
-          const candidateMediaIds = new Set<string>();
+          const candidateHashByMediaId = new Map<string, string>();
           for (const asset of doc.embeddedMedia) {
             const hash = createHash("sha256").update(asset.bytes).digest("hex");
             const mediaId = stagedBatch.mediaIdByContentHash.get(hash);
             if (mediaId !== undefined) {
-              candidateMediaIds.add(mediaId);
+              candidateHashByMediaId.set(mediaId, hash);
             }
           }
-          if (candidateMediaIds.size > 0) {
+          if (candidateHashByMediaId.size > 0) {
             const latestSnaps = await tx
               .select({
                 id: documentSnapshots.id,
@@ -833,7 +858,7 @@ export async function persistImportBatch(
                         if (
                           !aliveSet.has(existingId) &&
                           replacementId !== undefined &&
-                          candidateMediaIds.has(replacementId)
+                          candidateHashByMediaId.has(replacementId)
                         ) {
                           return formatMediaRef(replacementId);
                         }
@@ -873,17 +898,31 @@ export async function persistImportBatch(
                 }
               }
 
-              const referencedMediaIds = Array.from(candidateMediaIds).filter(
-                (mediaId) =>
-                  effectiveMarkdown.includes(formatMediaRef(mediaId)),
-              );
-              if (referencedMediaIds.length > 0) {
-                options.onSnapshotCreated({
+              const referencedEntries: StagedMediaEntry[] = [];
+              for (const [
+                mediaId,
+                contentHash,
+              ] of candidateHashByMediaId.entries()) {
+                if (effectiveMarkdown.includes(formatMediaRef(mediaId))) {
+                  referencedEntries.push({ mediaId, contentHash });
+                }
+              }
+              const sortedEntries = sortStagedMediaEntries(referencedEntries);
+              if (sortedEntries.length > 0) {
+                for (const entry of sortedEntries) {
+                  pendingStagedMediaLinks.push({
+                    documentId: matched.id,
+                    snapshotId: latestSnap.id,
+                    mediaId: entry.mediaId,
+                    contentHash: entry.contentHash,
+                  });
+                }
+                options?.onSnapshotCreated?.({
                   documentId: matched.id,
                   snapshotId: latestSnap.id,
                   hasExternalMedia: false,
                   embeddedMedia: [],
-                  stagedMediaIds: referencedMediaIds,
+                  stagedMediaIds: sortedEntries.map((e) => e.mediaId),
                 });
               }
             }
@@ -950,7 +989,7 @@ export async function persistImportBatch(
           const {
             sanitizedHtml,
             markdownContent,
-            stagedMediaIds,
+            stagedMediaEntries,
             remainingEmbeddedMedia,
           } = buildSnapshotContentWithStagedMedia({
             rawHtmlContent: doc.htmlContent,
@@ -979,13 +1018,25 @@ export async function persistImportBatch(
             .returning({ id: documentSnapshots.id });
           const createdSnapshotId = insertedSnap[0]?.id;
           if (createdSnapshotId !== undefined) {
+            if (stagedMediaEntries !== undefined) {
+              for (const entry of stagedMediaEntries) {
+                pendingStagedMediaLinks.push({
+                  documentId,
+                  snapshotId: createdSnapshotId,
+                  mediaId: entry.mediaId,
+                  contentHash: entry.contentHash,
+                });
+              }
+            }
             options?.onSnapshotCreated?.({
               documentId,
               snapshotId: createdSnapshotId,
               hasExternalMedia:
                 extractMarkdownImageUrls(markdownContent).length > 0,
               embeddedMedia: remainingEmbeddedMedia,
-              ...(stagedMediaIds !== undefined ? { stagedMediaIds } : {}),
+              ...(stagedMediaEntries !== undefined
+                ? { stagedMediaIds: stagedMediaEntries.map((e) => e.mediaId) }
+                : {}),
             });
           }
           const docVectors = await embedTexts([
@@ -1278,6 +1329,27 @@ export async function persistImportBatch(
           });
         }
       }
+    }
+  }
+
+  if (pendingStagedMediaLinks.length > 0) {
+    pendingStagedMediaLinks.sort(
+      (a, b) =>
+        a.contentHash.localeCompare(b.contentHash) ||
+        a.mediaId.localeCompare(b.mediaId) ||
+        a.documentId.localeCompare(b.documentId) ||
+        a.snapshotId.localeCompare(b.snapshotId),
+    );
+    for (const link of pendingStagedMediaLinks) {
+      await tx
+        .insert(documentMediaLinks)
+        .values({
+          spaceId,
+          mediaId: link.mediaId,
+          documentId: link.documentId,
+          snapshotId: link.snapshotId,
+        })
+        .onConflictDoNothing();
     }
   }
 
