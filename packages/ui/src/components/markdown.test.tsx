@@ -900,4 +900,70 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(changes).toEqual([]);
     expect(container.querySelector("a")).toBeNull();
   });
+
+  test("seals undo history before mention insertion so one undo restores the typed @query", async () => {
+    const user = userEvent.setup();
+    const mentions: MarkdownEditorMentionConfig = {
+      items: [
+        {
+          value: `note:${NOTE_ID}`,
+          label: "Spaced Repetition Notes",
+          badge: "Note",
+        },
+      ],
+      formatInsert: (item) => ({
+        label: item.label,
+        href: `almetia://note/${NOTE_ID}`,
+      }),
+    };
+
+    function MentionUndoHarness() {
+      const [val, setVal] = useState("");
+      return (
+        <MarkdownEditor
+          aria-label="Mention undo body"
+          documentKey="mention-undo-doc"
+          value={val}
+          mentions={mentions}
+          onChange={setVal}
+        />
+      );
+    }
+
+    const { container } = render(<MentionUndoHarness />);
+    const box = await screen.findByRole("textbox", {
+      name: "Mention undo body",
+    });
+    await user.click(box);
+    await user.type(box, "See @Spaced");
+    const option = await screen.findByRole("option", {
+      name: /Spaced Repetition Notes/i,
+    });
+    await user.click(option);
+
+    await waitFor(() => {
+      expect(
+        container.querySelector(`a[href="almetia://note/${NOTE_ID}"]`),
+      ).not.toBeNull();
+    });
+
+    const proseMirror = container.querySelector(".ProseMirror");
+    expect(proseMirror).not.toBeNull();
+    if (proseMirror !== null) {
+      fireEvent.keyDown(proseMirror, {
+        key: "z",
+        code: "KeyZ",
+        ctrlKey: true,
+      });
+    }
+
+    await waitFor(() => {
+      expect(
+        container.querySelector(`a[href="almetia://note/${NOTE_ID}"]`),
+      ).toBeNull();
+      expect(container.querySelector(".ProseMirror")?.textContent).toBe(
+        "See @Spaced",
+      );
+    });
+  });
 });

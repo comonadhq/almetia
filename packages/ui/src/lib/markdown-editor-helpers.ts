@@ -1,5 +1,6 @@
 import type { Editor, JSONContent } from "@tiptap/react";
 import { Extension } from "@tiptap/react";
+import { closeHistory } from "@tiptap/pm/history";
 import {
   type EditorState,
   Plugin,
@@ -467,13 +468,14 @@ export function createTiptapTriggerAdapter(options: {
       if (editor.isDestroyed) {
         return;
       }
+      editor.view.dispatch(closeHistory(editor.state.tr));
       const docSize = editor.state.doc.content.size;
       const from = Math.max(0, Math.min(range.start + 1, docSize));
       const to = Math.max(from, Math.min(range.end + 1, docSize));
       const textContent = typeof content === "string" ? content : content.label;
       const parsedLink = parseSerializedLinkPayload(textContent);
       const linkMarkType = editor.state.schema.marks.link;
-      const tr = editor.state.tr;
+      const tr = closeHistory(editor.state.tr);
 
       if (parsedLink !== null && linkMarkType !== undefined) {
         const linkNode = editor.state.schema.text(parsedLink.label, [
