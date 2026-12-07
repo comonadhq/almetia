@@ -13,10 +13,10 @@ const ROOT = resolve(import.meta.dir, "..");
 const SOURCE_SUPABASE_DIR = join(ROOT, "packages/supabase/supabase");
 const DEFAULT_CI_WORKDIR = "/tmp/almetia-supabase-ci";
 
-const DB_ONLY_EXCLUDES =
+export const DB_ONLY_EXCLUDES =
   "gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
 
-const STORAGE_AND_UI_EXCLUDES =
+export const STORAGE_AND_UI_EXCLUDES =
   "realtime,imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
 
 const LOCAL_SUPABASE_SERVICE_ROLE_KEY =
@@ -44,7 +44,6 @@ const LINUX_EPHEMERAL_PORT_MAX = 60_999;
 export interface CiSupabaseOptions {
   readonly portOffset?: number | undefined;
   readonly projectId?: string | undefined;
-  readonly enableStorage?: boolean | undefined;
 }
 
 export function isInsideLinuxEphemeralRange(
@@ -56,7 +55,7 @@ export function isInsideLinuxEphemeralRange(
   );
 }
 
-const DISABLED_SECTIONS = new Set(["realtime", "storage"]);
+const DISABLED_SECTIONS = new Set(["realtime"]);
 const SHIFTED_PORT_KEYS = new Set(["port", "shadow_port", "smtp_port"]);
 const SHIFTED_PORT_SECTIONS = new Set([
   "api",
@@ -73,10 +72,6 @@ export function buildCiSupabaseConfig(
 ): string {
   const portOffset = options.portOffset ?? 0;
   const projectId = options.projectId;
-  const enableStorage = options.enableStorage === true;
-  const disabledSections = enableStorage
-    ? new Set(["realtime"])
-    : DISABLED_SECTIONS;
   let currentSection = "";
   const outputLines: string[] = [];
 
@@ -99,7 +94,7 @@ export function buildCiSupabaseConfig(
     }
 
     if (
-      disabledSections.has(currentSection) &&
+      DISABLED_SECTIONS.has(currentSection) &&
       /^enabled\s*=\s*true\b/.test(trimmed)
     ) {
       outputLines.push(line.replace(/enabled\s*=\s*true\b/, "enabled = false"));
@@ -107,7 +102,6 @@ export function buildCiSupabaseConfig(
     }
 
     if (
-      enableStorage &&
       currentSection === "storage" &&
       /^enabled\s*=\s*false\b/.test(trimmed)
     ) {
@@ -146,12 +140,9 @@ export function buildCiSupabaseConfig(
   if (parsed.realtime.enabled) {
     throw new Error("CI Supabase config must disable unused realtime service");
   }
-  if (enableStorage && !parsed.storage.enabled) {
-    throw new Error("CI Supabase storage profile must keep storage enabled");
-  }
-  if (!enableStorage && parsed.storage.enabled) {
+  if (!parsed.storage.enabled) {
     throw new Error(
-      "CI Supabase DB-only config must disable unused storage service",
+      "CI Supabase config must keep storage enabled for schema parity",
     );
   }
   if (!parsed.auth.enabled) {
@@ -367,7 +358,6 @@ if (import.meta.main) {
       prepareCiSupabaseWorkdir(SOURCE_SUPABASE_DIR, workdir, {
         portOffset,
         projectId,
-        enableStorage: false,
       });
       process.exit(
         await runSupabase([
@@ -385,7 +375,6 @@ if (import.meta.main) {
       prepareCiSupabaseWorkdir(SOURCE_SUPABASE_DIR, workdir, {
         portOffset,
         projectId,
-        enableStorage: true,
       });
       const exitCode = await runSupabase([
         "start",

@@ -352,7 +352,7 @@ describe("tooling/ci-workflow", () => {
     expect(parsedToml.db.port).toBe(55022);
     expect(parsedToml.db.shadow_port).toBe(55020);
     expect(parsedToml.realtime.enabled).toBe(false);
-    expect(parsedToml.storage.enabled).toBe(false);
+    expect(parsedToml.storage.enabled).toBe(true);
     expect(parsedToml.auth.enabled).toBe(true);
     expect(buildReservedPortRange(0)).toBe("54920-54929");
     expect(buildReservedPortRange(100)).toBe("55020-55029");
@@ -368,7 +368,7 @@ describe("tooling/ci-workflow", () => {
         "utf8",
       );
       expect(writtenToml).toContain("[realtime]\nenabled = false");
-      expect(writtenToml).toContain("[storage]\nenabled = false");
+      expect(writtenToml).toContain("[storage]\nenabled = true");
       expect(
         lstatSync(join(tempWorkdir, "supabase/templates")).isSymbolicLink(),
       ).toBe(false);

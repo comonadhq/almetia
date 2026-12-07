@@ -6,8 +6,10 @@ import {
   buildCiSupabaseConfig,
   buildReservedPortRange,
   CI_NON_EPHEMERAL_PORT_OFFSET,
+  DB_ONLY_EXCLUDES,
   isInsideLinuxEphemeralRange,
   parseSupabaseCliArgs,
+  STORAGE_AND_UI_EXCLUDES,
 } from "./ci-supabase";
 
 const CONFIG_TOML_PATH = resolve(
@@ -114,20 +116,22 @@ describe("tooling/ci-supabase", () => {
       },
     });
 
-    const storageRendered = buildCiSupabaseConfig(rawToml, {
-      portOffset: CI_NON_EPHEMERAL_PORT_OFFSET,
-      enableStorage: true,
-    });
     const storageParsed = z
       .object({
         realtime: z.object({ enabled: z.boolean() }),
         storage: z.object({ enabled: z.boolean() }),
         auth: z.object({ enabled: z.boolean() }),
       })
-      .parse(Bun.TOML.parse(storageRendered));
+      .parse(Bun.TOML.parse(rendered));
     expect(storageParsed.realtime.enabled).toBe(false);
     expect(storageParsed.storage.enabled).toBe(true);
     expect(storageParsed.auth.enabled).toBe(true);
+    expect(DB_ONLY_EXCLUDES.split(",")).toContain("kong");
+    expect(DB_ONLY_EXCLUDES.split(",")).toContain("storage-api");
+    expect(DB_ONLY_EXCLUDES.split(",")).toContain("gotrue");
+    expect(STORAGE_AND_UI_EXCLUDES.split(",")).not.toContain("kong");
+    expect(STORAGE_AND_UI_EXCLUDES.split(",")).not.toContain("storage-api");
+    expect(STORAGE_AND_UI_EXCLUDES.split(",")).not.toContain("gotrue");
     expect(
       parseSupabaseCliArgs(["start-db", "--port-offset", "-54000"]).ok,
     ).toBe(false);
