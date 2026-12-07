@@ -3681,34 +3681,18 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
         rawCandidates.push(val);
       }
     };
-    const parent = img.parentNode;
-    if (
-      parent !== null &&
-      "tagName" in parent &&
-      typeof parent.tagName === "string" &&
-      parent.tagName.toLowerCase() === "picture" &&
-      "childNodes" in parent
-    ) {
-      for (const sibling of Array.from(parent.childNodes)) {
-        if (
-          "tagName" in sibling &&
-          typeof sibling.tagName === "string" &&
-          sibling.tagName.toLowerCase() === "source" &&
-          "getAttribute" in sibling &&
-          typeof sibling.getAttribute === "function"
-        ) {
-          const typeAttr = (sibling.getAttribute("type") ?? "").toLowerCase();
-          if (typeAttr.includes("svg")) continue;
-          for (const u of parseRankedSrcsetUrls(
-            sibling.getAttribute("srcset"),
-          )) {
-            pushUnique(u);
-          }
-          for (const u of parseRankedSrcsetUrls(
-            sibling.getAttribute("data-srcset"),
-          )) {
-            pushUnique(u);
-          }
+    const parent = img.parentElement;
+    if (parent !== null && parent.tagName.toLowerCase() === "picture") {
+      for (const source of parent.querySelectorAll("source")) {
+        const typeAttr = (source.getAttribute("type") ?? "").toLowerCase();
+        if (typeAttr.includes("svg")) continue;
+        for (const u of parseRankedSrcsetUrls(source.getAttribute("srcset"))) {
+          pushUnique(u);
+        }
+        for (const u of parseRankedSrcsetUrls(
+          source.getAttribute("data-srcset"),
+        )) {
+          pushUnique(u);
         }
       }
     }
