@@ -137,3 +137,90 @@ export function parseTargetConflict(error: unknown): TargetConflictInfo | null {
   }
   return null;
 }
+
+const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  kindle: "Kindle",
+  kindle_clippings: "Kindle",
+  kindle_usb: "Kindle",
+  kindle_cloud: "Kindle",
+  apple_books: "Apple Books",
+  kobo: "Kobo",
+  google_play_books: "Google Play Books",
+  play_books: "Google Play Books",
+  readwise: "Readwise",
+  readwise_v2: "Readwise",
+  readwise_csv: "Readwise",
+  readwise_reader_v3: "Readwise",
+  pocket: "Pocket",
+  instapaper: "Instapaper",
+  newsletter: "Newsletter",
+  email: "Newsletter",
+  email_alias: "Newsletter",
+  rss: "RSS Feed",
+  feed: "RSS Feed",
+  feeds: "RSS Feed",
+  opml: "OPML Feed",
+  telegram: "Telegram",
+  web: "Web",
+  web_clipper: "Web",
+  url: "Web",
+  article: "Article",
+  book: "Book",
+  pdf: "PDF",
+  epub: "EPUB",
+  youtube: "YouTube",
+  video: "Video",
+  podcast: "Podcast",
+  manual: "Standalone",
+  standalone: "Standalone",
+};
+
+function titleCaseToken(raw: string): string {
+  return raw
+    .trim()
+    .split(/[_\s-]+/)
+    .filter((part) => part.length > 0)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}
+
+export function formatSourceLabel(raw: string): string {
+  const normalized = raw.trim().toLowerCase();
+  const known = SOURCE_LABELS[normalized];
+  if (known !== undefined) {
+    return known;
+  }
+  return titleCaseToken(raw);
+}
+
+export function formatReadingStatusLabel(status: string): string {
+  switch (status.trim().toLowerCase()) {
+    case "inbox":
+      return "Inbox";
+    case "later":
+      return "Later";
+    case "archived":
+      return "Archived";
+    case "discarded":
+      return "Discarded";
+    default:
+      return titleCaseToken(status);
+  }
+}
+
+export function formatBrainStatusLabel(status: string): string | null {
+  switch (status.trim().toLowerCase()) {
+    case "evergreen":
+      return "Evergreen";
+    case "reference":
+      return "Reference";
+    case "none":
+      return null;
+    default:
+      return titleCaseToken(status);
+  }
+}
+
+export function formatDocumentKindLabel(kind: string): string {
+  return formatSourceLabel(kind);
+}

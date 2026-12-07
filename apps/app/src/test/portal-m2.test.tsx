@@ -246,15 +246,21 @@ describe("B07 portal M2 regression guards", () => {
 
     await screen.findByText("Visible highlight B");
 
+    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    const captureDialog = await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
     await user.type(
-      screen.getByRole("textbox", { name: "Passage text" }),
+      within(captureDialog).getByRole("textbox", { name: "Passage text" }),
       hlA.text,
     );
     await user.click(
-      screen.getByRole("button", { name: "Save Standalone Highlight" }),
+      within(captureDialog).getByRole("button", {
+        name: "Save Standalone Highlight",
+      }),
     );
 
-    const editExistingLink = await screen.findByRole("link", {
+    const editExistingLink = await within(captureDialog).findByRole("link", {
       name: "Edit existing Highlight",
     });
     await user.click(editExistingLink);
@@ -313,10 +319,29 @@ describe("B07 portal M2 regression guards", () => {
       await import("../app/(portal)/highlights/page");
     render(<HighlightsPage />);
 
-    const passageInput = screen.getByRole("textbox", { name: "Passage text" });
+    await waitFor(() => {
+      expect(
+        screen.getAllByRole("button", { name: "New highlight" }).length,
+      ).toBeGreaterThan(0);
+    });
+    const newButtons = screen.getAllByRole("button", { name: "New highlight" });
+    const headerNewButton = newButtons[0];
+    if (headerNewButton === undefined) {
+      throw new Error("Expected New highlight button");
+    }
+    await user.click(headerNewButton);
+
+    const captureDialog = await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
+    const passageInput = within(captureDialog).getByRole("textbox", {
+      name: "Passage text",
+    });
     await user.type(passageInput, "Draft A");
     await user.click(
-      screen.getByRole("button", { name: "Save Standalone Highlight" }),
+      within(captureDialog).getByRole("button", {
+        name: "Save Standalone Highlight",
+      }),
     );
 
     await waitFor(() => {
@@ -341,9 +366,26 @@ describe("B07 portal M2 regression guards", () => {
     });
 
     await waitFor(() => {
-      expect(passageInput).toHaveProperty("disabled", false);
-      expect(passageInput).toHaveProperty("value", "");
+      expect(
+        screen.queryByRole("dialog", { name: "Capture Standalone Highlight" }),
+      ).toBeNull();
     });
+
+    const reopenButton = screen.getAllByRole("button", {
+      name: "New highlight",
+    })[0];
+    if (reopenButton === undefined) {
+      throw new Error("Expected New highlight button after close");
+    }
+    await user.click(reopenButton);
+    const reopenedDialog = await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
+    const reopenedPassage = within(reopenedDialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    expect(reopenedPassage).toHaveProperty("disabled", false);
+    expect(reopenedPassage).toHaveProperty("value", "");
   });
 
   test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows", async () => {
@@ -395,13 +437,21 @@ describe("B07 portal M2 regression guards", () => {
 
     await screen.findByText("Recent passage 1");
 
-    const passageInput = screen.getByRole("textbox", { name: "Passage text" });
+    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    const captureDialog = await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
+    const passageInput = within(captureDialog).getByRole("textbox", {
+      name: "Passage text",
+    });
     await user.click(passageInput);
     await user.paste(olderHighlight.text);
     await user.click(
-      screen.getByRole("button", { name: "Save Standalone Highlight" }),
+      within(captureDialog).getByRole("button", {
+        name: "Save Standalone Highlight",
+      }),
     );
-    const editLink = await screen.findByRole("link", {
+    const editLink = await within(captureDialog).findByRole("link", {
       name: "Edit existing Highlight",
     });
     await user.click(editLink);

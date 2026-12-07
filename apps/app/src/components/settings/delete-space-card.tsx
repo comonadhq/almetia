@@ -78,9 +78,14 @@ export function DeleteSpaceCard() {
   }
 
   return (
-    <Card className="border border-destructive/30">
+    <Card
+      id="danger-zone"
+      className="scroll-mt-20 border border-destructive/30"
+    >
       <CardHeader>
-        <CardTitle className="text-destructive">Danger Zone</CardTitle>
+        <CardTitle level={2} className="text-destructive">
+          Danger Zone
+        </CardTitle>
         <CardDescription>
           Permanently delete your Space, cancel any active subscription, wipe
           local offline caches, and remove your account. This action cannot be

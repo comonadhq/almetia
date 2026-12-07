@@ -47,7 +47,10 @@ export function RediscoverCard({
             {remaining} remaining in session
           </span>
         </div>
-        <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
+        <CardTitle
+          level={2}
+          className="mt-2 text-sm font-medium text-muted-foreground"
+        >
           {sourceLabel}
         </CardTitle>
       </CardHeader>

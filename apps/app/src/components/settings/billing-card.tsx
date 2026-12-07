@@ -104,9 +104,9 @@ export function LapsedSpaceBanner({
               Your Almetia plan has lapsed
             </p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              New saves, edits, sync pushes, and AI Ghostreader are paused. You
-              can still read your library, download a portable Space export,
-              upgrade billing, or delete your Space at any time.
+              New saves, edits, sync pushes, and Reader AI are paused. You can
+              still read your library, download a portable Space export, upgrade
+              billing, or delete your Space at any time.
             </p>
           </div>
         </div>
@@ -333,11 +333,11 @@ export function BillingCard({
   };
 
   return (
-    <Card id="billing">
+    <Card id="billing" className="scroll-mt-20">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <CardTitle>Billing &amp; Plan</CardTitle>
+            <CardTitle level={2}>Billing &amp; Plan</CardTitle>
             {state.kind === "ready" ? (
               <Badge
                 variant={

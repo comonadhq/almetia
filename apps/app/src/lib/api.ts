@@ -182,6 +182,8 @@ export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
 export const HighlightItemSchema = z.object({
   id: z.string(),
   documentId: z.string().nullable().optional().default(null),
+  documentTitle: z.string().nullable().optional().default(null),
+  documentAuthor: z.string().nullable().optional().default(null),
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable(),
@@ -200,6 +202,7 @@ export type HighlightItem = z.infer<typeof HighlightItemSchema>;
 
 export const HighlightListResponseSchema = z.object({
   highlights: z.array(HighlightItemSchema),
+  nextCursor: z.string().nullable().optional().default(null),
 });
 export type HighlightListResponse = z.infer<typeof HighlightListResponseSchema>;
 
@@ -999,8 +1002,11 @@ export function createHighlight(
 export interface HighlightFilter {
   readonly highlightId?: string;
   readonly documentId?: string;
+  readonly projectId?: string;
   readonly origin?: "document" | "standalone";
   readonly provenance?: HighlightProvenance;
+  readonly query?: string;
+  readonly cursor?: string;
   readonly limit?: number;
 }
 
@@ -1015,10 +1021,13 @@ export function listHighlights(
     ...(filter.documentId !== undefined
       ? { documentId: filter.documentId }
       : {}),
+    ...(filter.projectId !== undefined ? { projectId: filter.projectId } : {}),
     ...(filter.origin !== undefined ? { origin: filter.origin } : {}),
     ...(filter.provenance !== undefined
       ? { provenance: filter.provenance }
       : {}),
+    ...(filter.query !== undefined ? { query: filter.query } : {}),
+    ...(filter.cursor !== undefined ? { cursor: filter.cursor } : {}),
     ...(filter.limit !== undefined ? { limit: filter.limit } : {}),
   };
   return runTrpc(

@@ -88,6 +88,7 @@ import {
   recordReviewEvents,
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
+import { formatReadingStatusLabel } from "@/lib/portal-m2";
 import {
   cacheDailyReviewPlan,
   deleteOfflineReviewEvent,
@@ -573,7 +574,7 @@ function useLazyMentionTargets(params: {
             toType: "highlight",
             toId: hl.id,
             label: snippet,
-            subtitle: hl.attributedWork ?? "Highlight",
+            subtitle: hl.documentTitle ?? hl.attributedWork ?? "Highlight",
           });
         }
       }
@@ -583,7 +584,7 @@ function useLazyMentionTargets(params: {
             toType: "document",
             toId: doc.id,
             label: doc.title,
-            subtitle: doc.author ?? doc.readingStatus,
+            subtitle: doc.author ?? formatReadingStatusLabel(doc.readingStatus),
           });
         }
       }
@@ -594,7 +595,7 @@ function useLazyMentionTargets(params: {
             toType: "note",
             toId: note.id,
             label: note.title,
-            subtitle: `/${note.slug}`,
+            subtitle: "Evergreen Note",
           });
         }
       }

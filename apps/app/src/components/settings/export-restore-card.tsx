@@ -143,9 +143,9 @@ export function ExportRestoreCard() {
   }
 
   return (
-    <Card>
+    <Card id="export-restore" className="scroll-mt-20">
       <CardHeader>
-        <CardTitle>Export &amp; Restore</CardTitle>
+        <CardTitle level={2}>Export &amp; Restore</CardTitle>
         <CardDescription>
           Download your full Space as readable Markdown files plus a lossless{" "}
           <code>manifest.json</code>, or restore an existing{" "}

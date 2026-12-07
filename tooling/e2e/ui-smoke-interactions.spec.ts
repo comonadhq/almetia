@@ -241,23 +241,30 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       expect(switchBounds.marginLeft).toBe("0px");
       expect(switchBounds.insideTrack).toBe(true);
 
-      const passageField = page.getByLabel("Passage text");
-      const noteField = page.getByRole("textbox", { name: "Reflection note" });
+      await page.getByRole("button", { name: "New highlight" }).first().click();
+      const captureDialog = page.getByRole("dialog", {
+        name: "Capture Standalone Highlight",
+      });
+      await expect(captureDialog).toBeVisible();
+      const passageField = captureDialog.getByLabel("Passage text");
+      const noteField = captureDialog.getByRole("textbox", {
+        name: "Reflection note",
+      });
       await passageField.fill(
         "A commonplace book turns fleeting passages into durable synthesis.",
       );
       await noteField.click();
       await noteField.pressSequentially("Conflicting draft reflection");
-      await page
+      await captureDialog
         .getByRole("button", { name: "Save Standalone Highlight" })
         .click();
-      const conflictAlert = page.getByRole("alert").first();
+      const conflictAlert = captureDialog.getByRole("alert").first();
       await expect(conflictAlert).toBeVisible();
       await expect(passageField).toHaveValue(
         "A commonplace book turns fleeting passages into durable synthesis.",
       );
       await expect(noteField).toContainText("Conflicting draft reflection");
-      const editLink = page.getByRole("link", {
+      const editLink = captureDialog.getByRole("link", {
         name: "Edit existing Highlight",
       });
       await expect(editLink).toBeVisible();

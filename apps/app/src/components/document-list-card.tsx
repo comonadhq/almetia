@@ -14,6 +14,7 @@ import {
 import Link from "next/link";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import type { DocumentItem, ProjectRoutingSuggestion } from "@/lib/api";
+import { formatDocumentKindLabel } from "@/lib/portal-m2";
 
 export function buildDocumentReaderHref(
   documentId: string,
@@ -173,7 +174,9 @@ export function DocumentListCard({
                   <span>{brainBadgeLabel(doc.brainStatus)}</span>
                 </Badge>
               ) : null}
-              <Badge variant="outline">{doc.kind}</Badge>
+              <Badge variant="outline">
+                {formatDocumentKindLabel(doc.kind)}
+              </Badge>
               {doc.fetchStatus === "failed" ? (
                 <Badge variant="destructive">Cache failed</Badge>
               ) : null}

@@ -780,7 +780,7 @@ export function NoteEditor({
   return (
     <Card>
       <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <CardTitle className="text-base">
+        <CardTitle level={2} className="text-base">
           {mode === "edit"
             ? "Edit Evergreen Note"
             : effectiveActiveDraft !== null

@@ -49,6 +49,7 @@ import {
   createLatestRequestGuard,
   runWithViewRefresh,
 } from "@/lib/latest-request";
+import { formatSourceLabel } from "@/lib/portal-m2";
 
 type InboxTab = "inbox" | "later";
 
@@ -205,7 +206,7 @@ function FailedCapturesCard({
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between gap-2">
-        <CardTitle className="text-sm font-medium">
+        <CardTitle level={2} className="text-sm font-medium">
           Failed captures ({failedCaptures.length})
         </CardTitle>
         <Badge variant="destructive">Needs action</Badge>
@@ -221,7 +222,9 @@ function FailedCapturesCard({
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline">{capture.provider}</Badge>
+                    <Badge variant="outline">
+                      {formatSourceLabel(capture.provider)}
+                    </Badge>
                     <span className="text-xs text-muted-foreground">
                       Retries: {capture.retryCount}
                     </span>
@@ -295,7 +298,7 @@ function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-sm font-medium">
+        <CardTitle level={2} className="text-sm font-medium">
           Save link for background caching
         </CardTitle>
       </CardHeader>

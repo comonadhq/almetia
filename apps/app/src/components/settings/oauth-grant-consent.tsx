@@ -84,7 +84,7 @@ export function OAuthGrantConsent({
   return (
     <Card className="w-full max-w-3xl">
       <CardHeader>
-        <CardTitle>Authorize an MCP client</CardTitle>
+        <CardTitle level={2}>Authorize an MCP client</CardTitle>
         <CardDescription>
           Choose what this client can access in your Space.
         </CardDescription>

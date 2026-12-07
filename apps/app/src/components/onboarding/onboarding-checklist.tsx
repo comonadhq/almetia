@@ -108,7 +108,7 @@ export function OnboardingChecklist({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex flex-col gap-1">
             <div className="flex flex-wrap items-center gap-2">
-              <CardTitle>Get started with Almetia</CardTitle>
+              <CardTitle level={2}>Get started with Almetia</CardTitle>
               {billing.plan === "trial" && billing.entitlement === "active" ? (
                 <Badge variant="primary">
                   {billing.trialDaysRemaining === 1

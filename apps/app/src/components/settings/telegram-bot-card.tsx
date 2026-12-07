@@ -365,12 +365,12 @@ export function TelegramBotCard() {
   }
 
   return (
-    <Card id="telegram-bot">
+    <Card id="telegram-bot" className="scroll-mt-20">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Send className="size-4 text-muted-foreground" aria-hidden="true" />
-            <CardTitle>Telegram Bot</CardTitle>
+            <CardTitle level={2}>Telegram Bot</CardTitle>
           </div>
           {loadState.kind === "ready" ? (
             <TelegramStatusBadge status={loadState.data} />

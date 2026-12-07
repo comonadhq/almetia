@@ -250,7 +250,10 @@ export function ProjectSuggestedInboxCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-sm font-medium">
+        <CardTitle
+          level={2}
+          className="flex items-center gap-2 text-sm font-medium"
+        >
           <Sparkles className="size-4 text-foreground" aria-hidden="true" />
           <span>Suggested from Inbox ({items.length})</span>
         </CardTitle>

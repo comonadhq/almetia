@@ -193,7 +193,7 @@ export function YouTubeTranscriptCard({
               className="size-4 text-muted-foreground"
               aria-hidden="true"
             />
-            <CardTitle>Video Transcript</CardTitle>
+            <CardTitle level={2}>Video Transcript</CardTitle>
           </div>
           <Badge variant={hasTranscript ? "evergreen" : "outline"}>
             {hasTranscript ? "Transcript attached" : "No transcript yet"}

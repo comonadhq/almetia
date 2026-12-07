@@ -155,7 +155,7 @@ function NewTokenRevealCard({
     <Card className="bg-evergreen-surface">
       <CardHeader className="flex flex-row items-start justify-between gap-4">
         <div>
-          <CardTitle className="flex items-center gap-2 text-base">
+          <CardTitle level={2} className="flex items-center gap-2 text-base">
             <KeyRound className="size-4 text-evergreen" aria-hidden="true" />
             <span>Token created: {name}</span>
           </CardTitle>
@@ -256,7 +256,7 @@ function CreateTokenForm({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Create Personal Access Token</CardTitle>
+        <CardTitle level={2}>Create Personal Access Token</CardTitle>
         <CardDescription>
           Connect CLI scripts or the Almetia Desktop companion to{" "}
           <code>{DEFAULT_API_BASE_URL}</code>.
@@ -485,7 +485,7 @@ export function TokensManager() {
   }
 
   return (
-    <div className="space-y-6">
+    <div id="tokens" className="scroll-mt-20 space-y-6">
       {freshToken ? (
         <NewTokenRevealCard
           name={freshToken.name}
@@ -498,7 +498,7 @@ export function TokensManager() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Existing Tokens</CardTitle>
+          <CardTitle level={2}>Existing Tokens</CardTitle>
           <CardDescription>
             Revoked tokens stop working immediately on REST, tRPC, and MCP
             endpoints.

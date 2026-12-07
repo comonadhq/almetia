@@ -75,7 +75,7 @@ function ProjectSummaryCard({
     <Card className="flex h-full flex-col justify-between">
       <CardHeader>
         <div className="flex items-start justify-between gap-2">
-          <CardTitle className="min-w-0">
+          <CardTitle level={2} className="min-w-0">
             <Link
               href={`/projects/${project.id}`}
               className="inline-flex items-center gap-2 hover:underline"

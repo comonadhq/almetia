@@ -91,7 +91,10 @@ export function RecallCard({
             {remaining} remaining · {card.reps} prior reps
           </span>
         </div>
-        <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
+        <CardTitle
+          level={2}
+          className="mt-2 text-sm font-medium text-muted-foreground"
+        >
           {sourceTitle}
         </CardTitle>
       </CardHeader>

@@ -118,6 +118,8 @@ describe("B04 web Markdown edit and display surfaces [criterion:B04-EDIT-1] [cri
           {
             id: HL_ID,
             documentId: DOC_ID,
+            documentTitle: null,
+            documentAuthor: null,
             text: "Exact **verbatim** quote",
             note: "My **Markdown** reflection with `code`.",
             color: "amber",

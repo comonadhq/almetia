@@ -423,9 +423,9 @@ export function AgentGrantsManager() {
   }
 
   return (
-    <Card id="agent-grants">
+    <Card id="agent-grants" className="scroll-mt-20">
       <CardHeader>
-        <CardTitle>Agent Grants</CardTitle>
+        <CardTitle level={2}>Agent Grants</CardTitle>
         <CardDescription>
           Share selected Projects with an external agent. For MCP, connect to{" "}
           <code className="break-all">{DEFAULT_API_BASE_URL}/mcp</code> and sign

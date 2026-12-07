@@ -25,6 +25,22 @@ import {
   Lightbulb,
   Sparkles,
 } from "lucide-react";
+import { formatSourceLabel } from "@/lib/portal-m2";
+
+function formatActionPromptKind(kind: "cloze" | "qa" | "note"): string {
+  switch (kind) {
+    case "cloze":
+      return "Cloze";
+    case "qa":
+      return "Q&A";
+    case "note":
+      return "Evergreen Note";
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
 
 const ghostreaderCatalog = defineCatalog(schema, {
   components: {
@@ -108,7 +124,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
             </span>
             {props.sourceKind ? (
               <Badge variant="outline" className="text-[10px]">
-                {props.sourceKind}
+                {formatSourceLabel(props.sourceKind)}
               </Badge>
             ) : null}
           </div>
@@ -168,7 +184,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
               <span>{props.heading}</span>
             </CardTitle>
             <Badge variant="primary" className="text-[10px]">
-              {props.kind}
+              {formatActionPromptKind(props.kind)}
             </Badge>
           </div>
         </CardHeader>

@@ -208,7 +208,7 @@ function CaptureFilePicker({
       />
       <FieldDescription>
         {description ??
-          "Uploaded files stay inside your Space capture_uploads table (up to 20 MB) and purge automatically 30 days after completion."}
+          "Uploaded files stay private inside your Space (up to 20 MB) and are automatically removed after 30 days."}
       </FieldDescription>
       {selectedFile !== null ? (
         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -301,7 +301,7 @@ function JsonSourceForm({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{title}</CardTitle>
+        <CardTitle level={2}>{title}</CardTitle>
         <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent>
@@ -528,7 +528,7 @@ function NewsletterImportForm({
     <div className="flex flex-col gap-6">
       <Card>
         <CardHeader>
-          <CardTitle>Newsletter Issue Import</CardTitle>
+          <CardTitle level={2}>Newsletter Issue Import</CardTitle>
           <CardDescription>
             Subscribe with or forward newsletters and attachments (PDF, EPUB,
             HTML, Markdown, or text) to your personal{" "}
@@ -676,7 +676,7 @@ function PlayBooksImportForm({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Google Play Books Notes</CardTitle>
+        <CardTitle level={2}>Google Play Books Notes</CardTitle>
         <CardDescription>
           Export your Play Books Notes file from Google Docs as HTML, Markdown,
           or DOCX (up to 15 MB) and upload it directly without Google Drive
@@ -834,7 +834,7 @@ function BookmarkExportImportForm({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{title}</CardTitle>
+        <CardTitle level={2}>{title}</CardTitle>
         <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent>
@@ -1016,7 +1016,10 @@ export default function ImportSourcesPage() {
       ) : null}
 
       <Tabs defaultValue="readwise">
-        <TabsList aria-label="Import source tabs" className="h-auto flex-wrap">
+        <TabsList
+          aria-label="Import source tabs"
+          className="h-auto w-full flex-wrap justify-start gap-1"
+        >
           <TabsTab value="readwise">
             <Upload className="size-3.5" aria-hidden="true" />
             <span>Readwise</span>
@@ -1058,7 +1061,9 @@ export default function ImportSourcesPage() {
         <TabsPanel value="readwise">
           <Card>
             <CardHeader>
-              <CardTitle>Readwise v2 JSON, CSV, or Reader v3 JSON</CardTitle>
+              <CardTitle level={2}>
+                Readwise v2 JSON, CSV, or Reader v3 JSON
+              </CardTitle>
               <CardDescription>
                 Paste your exported Readwise payload below.
               </CardDescription>
@@ -1128,7 +1133,7 @@ export default function ImportSourcesPage() {
         <TabsPanel value="kindle">
           <Card>
             <CardHeader>
-              <CardTitle>Kindle USB My Clippings.txt</CardTitle>
+              <CardTitle level={2}>Kindle USB My Clippings.txt</CardTitle>
               <CardDescription>
                 Upload or paste contents of{" "}
                 <code>/Volumes/Kindle/documents/My Clippings.txt</code>.
@@ -1268,7 +1273,7 @@ export default function ImportSourcesPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Telegram Bot Capture</CardTitle>
+          <CardTitle level={2}>Telegram Bot Capture</CardTitle>
           <CardDescription>
             Link your Space to the shared Almetia Telegram bot to forward URLs
             and passages from private chats on{" "}
