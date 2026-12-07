@@ -662,9 +662,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     `;
     await spaceDb.client`
       insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash, captured_at)
-      values
-        (${snapAId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![A1](https://cdn.example/a1.png)\n\n![A2](https://cdn.example/a2.png)', null, 'defuddle', 'snap-a-hash', now() - interval '1 minute'),
-        (${snapBId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![B1](https://cdn.example/b1.png)', null, 'defuddle', 'snap-b-hash', now())
+      values (${snapAId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![A1](https://cdn.example/a1.png)\n\n![A2](https://cdn.example/a2.png)', null, 'defuddle', 'snap-a-hash', now() - interval '1 minute')
     `;
 
     const raw = new Uint8Array(16 * (1 + 16 * 3));
@@ -738,6 +736,10 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
           return async (...args: Parameters<typeof target.transaction>) => {
             txCount += 1;
             if (txCount === 4) {
+              await spaceDb.client`
+                insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash, captured_at)
+                values (${snapBId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![B1](https://cdn.example/b1.png)', null, 'defuddle', 'snap-b-hash', now())
+              `;
               const claimB = await claimSnapshotMediaRehost(spaceDb, {
                 spaceId,
                 documentId,

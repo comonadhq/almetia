@@ -617,6 +617,25 @@ export async function claimSnapshotMediaRehost(
       return { claimed: false, reason: "snapshot_not_found" };
     }
 
+    const existing = parseMediaRehostState(docRow.metadata);
+    const latestSnapRows = await tx.execute<{ readonly id: string }>(sql`
+      select id::text as id
+      from public.document_snapshots
+      where space_id = ${input.spaceId}::uuid
+        and document_id = ${input.documentId}::uuid
+        and deleted_at is null
+      order by captured_at desc, sync_seq desc, id desc
+      limit 1
+    `);
+    const latestSnapRow = latestSnapRows[0];
+    if (latestSnapRow !== undefined && latestSnapRow.id !== input.snapshotId) {
+      return {
+        claimed: false,
+        reason: "in_flight",
+        ...(existing !== null ? { claimToken: existing.claimToken } : {}),
+      };
+    }
+
     const externalImageCount = countExternalMediaCandidates({
       documentKind: docRow.kind,
       documentMetadata: docRow.metadata,
@@ -628,7 +647,6 @@ export async function claimSnapshotMediaRehost(
       return { claimed: false, reason: "no_external_media" };
     }
 
-    const existing = parseMediaRehostState(docRow.metadata);
     if (
       input.expectedPriorClaimToken !== undefined &&
       (existing === null ||

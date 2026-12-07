@@ -2144,7 +2144,11 @@ export const appRouter = createTRPCRouter({
                     isNull(documentSnapshots.deletedAt),
                   ),
                 )
-                .orderBy(desc(documentSnapshots.capturedAt))
+                .orderBy(
+                  desc(documentSnapshots.capturedAt),
+                  desc(documentSnapshots.syncSeq),
+                  desc(documentSnapshots.id),
+                )
                 .limit(1);
 
               const hlRows = await tx
@@ -3382,7 +3386,11 @@ export const appRouter = createTRPCRouter({
                   isNull(documentSnapshots.deletedAt),
                 ),
               )
-              .orderBy(desc(documentSnapshots.capturedAt))
+              .orderBy(
+                desc(documentSnapshots.capturedAt),
+                desc(documentSnapshots.syncSeq),
+                desc(documentSnapshots.id),
+              )
               .limit(1);
             return { doc, snap: snapRows[0] ?? null };
           },

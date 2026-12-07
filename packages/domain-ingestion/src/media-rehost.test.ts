@@ -691,6 +691,14 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       markdown: "![a](https://cdn.example/a.png)",
     });
 
+    const claimA = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claimA.claimed).toBe(true);
+    if (!claimA.claimed) return;
+
     const [snapB] = await spaceDb.db
       .insert(documentSnapshots)
       .values({
@@ -700,17 +708,10 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
         sanitizedHtml: "<p>b</p>",
         contentHash: "hash-snap-b",
         extractedWith: "defuddle",
+        capturedAt: new Date(Date.now() + 1_000),
       })
       .returning({ id: documentSnapshots.id });
     if (snapB === undefined) throw new Error("Expected snapB");
-
-    const claimA = await claimSnapshotMediaRehost(spaceDb, {
-      spaceId: doc.spaceId,
-      documentId: doc.documentId,
-      snapshotId: doc.snapshotId,
-    });
-    expect(claimA.claimed).toBe(true);
-    if (!claimA.claimed) return;
 
     const claimB = await claimSnapshotMediaRehost(spaceDb, {
       spaceId: doc.spaceId,
@@ -754,33 +755,48 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       claimB.claimToken,
     );
 
-    const claimA2 = await claimSnapshotMediaRehost(spaceDb, {
+    const claimB2 = await claimSnapshotMediaRehost(spaceDb, {
       spaceId: doc.spaceId,
       documentId: doc.documentId,
-      snapshotId: doc.snapshotId,
+      snapshotId: snapB.id,
       force: true,
     });
-    expect(claimA2.claimed).toBe(true);
-    if (!claimA2.claimed) return;
+    expect(claimB2.claimed).toBe(true);
+    if (!claimB2.claimed) return;
 
+    let snapCId = "";
     const staleAtPublish = await rehostSnapshotMedia(
       {
         spaceId: doc.spaceId,
         documentId: doc.documentId,
-        snapshotId: doc.snapshotId,
-        claimToken: claimA2.claimToken,
+        snapshotId: snapB.id,
+        claimToken: claimB2.claimToken,
       },
       {
         spaceDb,
         storage: storage.client,
         fetchBinary: async (url) => {
-          const midClaimB = await claimSnapshotMediaRehost(spaceDb, {
+          const [snapC] = await spaceDb.db
+            .insert(documentSnapshots)
+            .values({
+              spaceId: doc.spaceId,
+              documentId: doc.documentId,
+              markdownContent: "![c](https://cdn.example/c.png)",
+              sanitizedHtml: "<p>c</p>",
+              contentHash: "hash-snap-c",
+              extractedWith: "defuddle",
+              capturedAt: new Date(Date.now() + 2_000),
+            })
+            .returning({ id: documentSnapshots.id });
+          if (snapC === undefined) throw new Error("Expected snapC");
+          snapCId = snapC.id;
+          const midClaimC = await claimSnapshotMediaRehost(spaceDb, {
             spaceId: doc.spaceId,
             documentId: doc.documentId,
-            snapshotId: snapB.id,
+            snapshotId: snapC.id,
             force: true,
           });
-          expect(midClaimB.claimed).toBe(true);
+          expect(midClaimC.claimed).toBe(true);
           return {
             statusCode: 200,
             finalUrl: url,
@@ -792,7 +808,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     );
     expect(staleAtPublish).toEqual({
       status: "stale_claim",
-      snapshotId: doc.snapshotId,
+      snapshotId: snapB.id,
     });
 
     const [docAfterPublish] = await spaceDb.db
@@ -800,7 +816,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .from(documents)
       .where(eq(documents.id, doc.documentId));
     expect(parseMediaRehostState(docAfterPublish?.metadata)?.snapshotId).toBe(
-      snapB.id,
+      snapCId,
     );
   });
 
@@ -3099,5 +3115,70 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       expect(out.rehostedCount).toBe(2);
       expect(out.skippedCount).toBe(0);
     }
+  });
+
+  test("rejects delayed on-demand claims for older Snapshot A once newer Snapshot B is inserted and claimed", async () => {
+    const png = makeRealPng(20, 20, 0x42);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "![a](https://cdn.example/a.png)",
+    });
+
+    const [snapB] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        markdownContent: "![b](https://cdn.example/b.png)",
+        sanitizedHtml: "<p>b</p>",
+        contentHash: "hash-newer-snap-b",
+        extractedWith: "defuddle",
+        capturedAt: new Date(Date.now() + 1_000),
+      })
+      .returning({ id: documentSnapshots.id });
+    if (snapB === undefined) throw new Error("Expected snapB");
+
+    const claimB = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: snapB.id,
+    });
+    expect(claimB.claimed).toBe(true);
+    if (!claimB.claimed) return;
+
+    const delayedClaimA = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(delayedClaimA.claimed).toBe(false);
+
+    const delayedForcedClaimA = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      force: true,
+    });
+    expect(delayedForcedClaimA.claimed).toBe(false);
+
+    const outB = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: snapB.id,
+        claimToken: claimB.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png,
+        }),
+      },
+    );
+    expect(outB.status).toBe("done");
   });
 });
