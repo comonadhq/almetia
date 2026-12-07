@@ -840,7 +840,12 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       sel.addRange(range);
     }
     await user.type(box, "b", { skipClick: true });
-    fireEvent.keyDown(box, { key: "z", code: "KeyZ", ctrlKey: true });
+    await waitFor(() => {
+      expect(emitted).toEqual(["ab"]);
+    });
+    await act(async () => {
+      fireEvent.keyDown(box, { key: "z", code: "KeyZ", ctrlKey: true });
+    });
 
     await waitFor(() => {
       expect(emitted).toEqual(["ab", "a"]);
@@ -916,23 +921,27 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       fireEvent.mouseUp(box);
     }
 
-    await user.click(
-      screen.getByRole("button", { name: "Insert or edit link" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Insert link" }));
     const urlInput = await screen.findByRole("textbox", {
       name: "Link destination URL",
     });
-    await user.type(urlInput, "https://example.invalid/a b");
+    await act(async () => {
+      fireEvent.change(urlInput, {
+        target: { value: "https://example.invalid/a b" },
+      });
+    });
 
-    rerender(
-      <MarkdownEditor
-        aria-label="Link note"
-        documentKey="link-popover-doc"
-        value="hello"
-        disabled={true}
-        onChange={(next) => changes.push(next)}
-      />,
-    );
+    await act(async () => {
+      rerender(
+        <MarkdownEditor
+          aria-label="Link note"
+          documentKey="link-popover-doc"
+          value="hello"
+          disabled={true}
+          onChange={(next) => changes.push(next)}
+        />,
+      );
+    });
     await waitFor(() => {
       expect(
         screen.queryByRole("textbox", { name: "Link destination URL" }),
@@ -1116,7 +1125,9 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       cancelable: true,
     });
     Object.defineProperty(composingEvent, "isComposing", { value: true });
-    rawBox.dispatchEvent(composingEvent);
+    await act(async () => {
+      rawBox.dispatchEvent(composingEvent);
+    });
     expect(submitted).toBe(0);
 
     fireEvent.keyDown(rawBox, {

@@ -253,7 +253,7 @@ function MarkdownLinkPopover({
     <Popover open={effectiveOpen} onOpenChange={handleOpenChange}>
       <ToolbarButton
         render={<PopoverTrigger />}
-        aria-label="Insert or edit link"
+        aria-label="Insert link"
         disabled={disabled || editor === null}
         data-active={isActive ? "" : undefined}
         className="px-2 data-active:bg-background data-active:shadow-small dark:data-active:bg-gray-alpha-200"
