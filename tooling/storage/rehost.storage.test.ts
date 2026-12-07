@@ -195,6 +195,7 @@ describe("B07 live Supabase Storage server media rehost integration [control:b07
   let pinnedConnect: PinnedSocketConnectFn;
 
   const createdUserIds: string[] = [];
+  const createdSpaceIds: string[] = [];
   const uploadedKeysToClean: string[] = [];
 
   const pngHero = makeRealPng(64, 48, 0x22);
@@ -224,6 +225,7 @@ describe("B07 live Supabase Storage server media rehost integration [control:b07
       .from(spaces)
       .where(eq(spaces.ownerId, userId));
     if (space === undefined) throw new Error("Expected Space for test user");
+    createdSpaceIds.push(space.id);
     return {
       userId,
       spaceId: space.id,
@@ -320,6 +322,12 @@ describe("B07 live Supabase Storage server media rehost integration [control:b07
     }
     for (const userId of createdUserIds) {
       await spaceDb.client`delete from auth.users where id = ${userId}`;
+    }
+    if (createdSpaceIds.length > 0) {
+      await spaceDb.client`
+        delete from private.document_media_purge_queue
+        where space_id = any(${createdSpaceIds}::uuid[])
+      `;
     }
     await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
     await spaceDb.close();

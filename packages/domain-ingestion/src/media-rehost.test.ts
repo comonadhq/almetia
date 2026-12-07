@@ -122,6 +122,7 @@ function createInMemoryStorage(): {
 describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] [criterion:B07-PARITY-1] [criterion:B07-VALIDATE-1]", () => {
   let spaceDb: SpaceDb;
   const createdUserIds: string[] = [];
+  const createdSpaceIds: string[] = [];
 
   beforeAll(() => {
     spaceDb = bootSpaceDb({ connectionString: TEST_DB_URL, max: 4 });
@@ -130,6 +131,12 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
   afterAll(async () => {
     for (const userId of createdUserIds) {
       await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    }
+    if (createdSpaceIds.length > 0) {
+      await spaceDb.client`
+        delete from private.document_media_purge_queue
+        where space_id = any(${createdSpaceIds}::uuid[])
+      `;
     }
     await spaceDb.close();
   });
@@ -153,6 +160,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     `;
     const spaceId = spaceRows[0]?.id;
     if (spaceId === undefined) throw new Error("Expected Space");
+    createdSpaceIds.push(spaceId);
 
     if (options?.lapsed === true) {
       await spaceDb.client`

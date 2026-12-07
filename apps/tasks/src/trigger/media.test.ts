@@ -16,6 +16,7 @@ const DATABASE_URL =
 describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
   let spaceDb: SpaceDb;
   const createdUserIds: string[] = [];
+  const createdSpaceIds: string[] = [];
   const createdStorageKeys: string[] = [];
 
   beforeAll(() => {
@@ -23,14 +24,20 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
   });
 
   afterAll(async () => {
+    for (const userId of createdUserIds) {
+      await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    }
+    if (createdSpaceIds.length > 0) {
+      await spaceDb.client`
+        delete from private.document_media_purge_queue
+        where space_id = any(${createdSpaceIds}::uuid[])
+      `;
+    }
     if (createdStorageKeys.length > 0) {
       await spaceDb.client`
         delete from private.document_media_purge_queue
         where storage_key = any(${createdStorageKeys}::text[])
       `;
-    }
-    for (const userId of createdUserIds) {
-      await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
     }
     await spaceDb.close();
   });
@@ -52,6 +59,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     if (spaceId === undefined) {
       throw new Error("Expected trigger-created Space");
     }
+    createdSpaceIds.push(spaceId);
     return { userId, spaceId };
   }
 

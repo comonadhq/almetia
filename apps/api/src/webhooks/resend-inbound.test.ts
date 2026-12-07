@@ -73,6 +73,12 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
 
   afterAll(async () => {
     await spaceDb.client`delete from auth.users where id = ${USER_INBOUND}`;
+    if (spaceId.length > 0) {
+      await spaceDb.client`
+        delete from private.document_media_purge_queue
+        where space_id = ${spaceId}::uuid
+      `;
+    }
     await spaceDb.close();
   });
 
