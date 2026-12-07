@@ -1247,9 +1247,10 @@ export async function rehostSnapshotMedia(
           const cappedByRunBudget =
             err.code === "body_too_large" && allowedBytes < MAX_MEDIA_BYTES;
           const cappedByRunDeadline =
-            err.code === "timeout" &&
-            (perFetchTimeout < imageTimeoutMs ||
-              nowMs() >= hardDeadlineMs - 250);
+            (err.code === "network_error" || err.code === "stalled") &&
+            (nowMs() >= hardDeadlineMs - 250 ||
+              (perFetchTimeout < imageTimeoutMs &&
+                /timeout|timed out|abort/i.test(err.reason)));
           if (cappedByRunBudget || cappedByRunDeadline) {
             budgetDeferred.add(candidate.url);
           } else if (err.retryable) {

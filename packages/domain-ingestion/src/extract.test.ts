@@ -1958,13 +1958,13 @@ describe("@almetia/domain-ingestion", () => {
     expect(headerCancelCalls).toBe(1);
 
     const fastPublicLookup = async () => [
-      { address: "93.184.216.34", family: 4 },
+      { address: "93.184.216.34", family: 4 as const },
     ];
     const slowSecondaryLookup = async (host: string) => {
       if (host === "final-slow.example") {
         await new Promise((r) => setTimeout(r, 250));
       }
-      return [{ address: "93.184.216.34", family: 4 }];
+      return [{ address: "93.184.216.34", family: 4 as const }];
     };
     const renderedFallback = createGuardedRenderedFallback({
       endpointUrl: "https://renderer.internal.example/render",
