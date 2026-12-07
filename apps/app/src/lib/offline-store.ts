@@ -39,6 +39,7 @@ const OfflineNoteLinksSchema = z.array(NoteLinkInputSchema).max(50);
 
 export const OfflineNoteDraftRecoveryStageSchema = z.enum([
   "stripped_source",
+  "stripped_source_deleted",
   "stripped_non_source",
   "stripped_all",
 ]);
@@ -125,6 +126,8 @@ export interface SaveOfflineNoteDraftInput {
   readonly slug: string;
   readonly bodyMarkdown: string;
   readonly links?: readonly NoteLinkInput[] | undefined;
+  readonly initialRecovery?:
+    Omit<OfflineNoteDraftRecovery, "clientOpId"> | undefined;
   readonly baseSyncSeq?: number | undefined;
   readonly baseUpdatedAt?: string | undefined;
   readonly clientOpId?: string | undefined;
@@ -430,6 +433,7 @@ export function computeNextReflectRecoveryStep(params: {
         includeLinks: true,
       };
     }
+    case "stripped_source_deleted":
     case "stripped_non_source": {
       const strippedAll = stripNoteReferences(params.originalBodyMarkdown, {
         removeTrailingAutoSourceKey: autoSourceKey,
@@ -1674,6 +1678,13 @@ export function createOfflineStore(options?: {
           input.links !== undefined
             ? OfflineNoteLinksSchema.parse(input.links)
             : undefined;
+        const parsedRecovery =
+          input.initialRecovery !== undefined
+            ? OfflineNoteDraftRecoverySchema.parse({
+                ...input.initialRecovery,
+                clientOpId: createDraftOpId(),
+              })
+            : undefined;
         const draft: OfflineNoteDraft = {
           draftKey,
           spaceId: input.spaceId,
@@ -1683,6 +1694,7 @@ export function createOfflineStore(options?: {
           slug: resolvedSlug,
           bodyMarkdown: input.bodyMarkdown,
           ...(parsedLinks !== undefined ? { links: parsedLinks } : {}),
+          ...(parsedRecovery !== undefined ? { recovery: parsedRecovery } : {}),
           ...(input.baseSyncSeq !== undefined
             ? { baseSyncSeq: input.baseSyncSeq }
             : {}),

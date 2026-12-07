@@ -64,6 +64,7 @@ import {
   isMissingLinkTargetError,
   isOfflineOwnerAuthorized,
   type OfflineNoteDraft,
+  type OfflineNoteDraftRecovery,
   OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
   type ReflectRecoveryAttemptStage,
@@ -384,26 +385,16 @@ export async function submitReflectWithCitation(
 
   const saveDraftOffline = async (
     includeReviewEvent: boolean,
-    offlineBodyOverride?: {
-      readonly bodyMarkdown: string;
-      readonly links?: readonly NoteLinkInput[] | undefined;
-    },
+    initialRecovery?: Omit<OfflineNoteDraftRecovery, "clientOpId"> | undefined,
   ): Promise<SavedReflectNote> => {
-    const offlineBody =
-      offlineBodyOverride?.bodyMarkdown ?? bodyMarkdownWithCitation;
-    const offlineLinks =
-      offlineBodyOverride !== undefined
-        ? offlineBodyOverride.links
-        : explicitLinks;
     const offlineDraft = await saveOfflineNoteDraft({
       spaceId: input.spaceId,
       noteId: null,
       title,
       slug,
-      bodyMarkdown: offlineBody,
-      ...(offlineLinks !== undefined && offlineLinks.length > 0
-        ? { links: offlineLinks }
-        : {}),
+      bodyMarkdown: bodyMarkdownWithCitation,
+      links: explicitLinks,
+      ...(initialRecovery !== undefined ? { initialRecovery } : {}),
       autoAllocateSlug: true,
       ...(input.existingSlugs !== undefined
         ? { extraOccupiedSlugs: input.existingSlugs }
@@ -541,11 +532,19 @@ export async function submitReflectWithCitation(
           sourceLinks: [cited.sourceLink],
           currentStage: "initial",
         });
-        return saveDraftOffline(false, {
-          bodyMarkdown:
-            strippedCandidate?.bodyMarkdown ?? bodyMarkdownWithCitation,
-          links: undefined,
-        });
+        return saveDraftOffline(
+          false,
+          strippedCandidate !== null
+            ? {
+                stage:
+                  strippedCandidate.stage === "stripped_all"
+                    ? "stripped_all"
+                    : "stripped_source_deleted",
+                bodyMarkdown: strippedCandidate.bodyMarkdown,
+                includeLinks: false,
+              }
+            : undefined,
+        );
       }
       return saveDraftOffline(!eventAccepted);
     }

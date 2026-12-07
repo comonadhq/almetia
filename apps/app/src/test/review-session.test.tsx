@@ -2564,4 +2564,104 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       `Extends the earlier argument.\n\n[Source](almetia://note/${sourceNoteId}?rel=supports)`,
     );
   });
+
+  test("preserves Reflect recovery metadata when subject_not_found falls back offline and a secondary mention is also deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777724";
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "rejected",
+              reason: "subject_not_found",
+              message: "Learning subject not found",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          throw new TypeError("Failed to fetch");
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+        text: "Deleted source highlight",
+        note: null,
+        title: "Source Book",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Offline after subject_not_found",
+      bodyMarkdown: `Cites [Also Deleted](almetia://note/${deletedNoteId}).`,
+    });
+
+    expect(saved.mode).toBe("offline");
+    expect(saved.reviewEventStatus).toBe("skipped_subject_not_found");
+
+    const pushedBodies: string[] = [];
+    const pushedLinks: (readonly unknown[] | undefined)[] = [];
+    const flush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          pushedBodies.push(bodyMarkdown);
+          pushedLinks.push(op.links);
+          if (
+            parseNoteReferences(bodyMarkdown).length > 0 ||
+            (op.links?.length ?? 0) > 0
+          ) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999924",
+          };
+        }),
+      }),
+    });
+
+    expect(flush.flushedCount).toBe(1);
+    expect(flush.errorCount).toBe(0);
+    expect(pushedBodies).toEqual([
+      `Cites [Also Deleted](almetia://note/${deletedNoteId}).`,
+      "Cites Also Deleted.",
+    ]);
+    expect(pushedLinks).toEqual([undefined, undefined]);
+  });
 });
