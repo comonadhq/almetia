@@ -70,6 +70,7 @@ import {
   type Citation,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
+  decodeDocumentListCursor,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
   DismissSuggestionInputSchema,
@@ -1905,6 +1906,16 @@ export const appRouter = createTRPCRouter({
       })
       .input(ListDocumentsInputSchema.default({ limit: 25 }))
       .query(async ({ ctx, input }) => {
+        const decodedCursor =
+          input.cursor !== undefined
+            ? decodeDocumentListCursor(input.cursor)
+            : null;
+        if (input.cursor !== undefined && decodedCursor === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid Document list cursor",
+          });
+        }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
@@ -1924,9 +1935,9 @@ export const appRouter = createTRPCRouter({
               if (input.excludeDiscarded === true) {
                 conditions.push(ne(documents.readingStatus, "discarded"));
               }
-              if (input.cursor !== undefined) {
+              if (decodedCursor !== null) {
                 conditions.push(
-                  sql`(${documents.updatedAt}, ${documents.id}) < (${input.cursor.updatedAt}::timestamptz, ${input.cursor.id}::uuid)`,
+                  sql`(${documents.updatedAt}, ${documents.id}) < (${decodedCursor.updatedAt}::timestamptz, ${decodedCursor.id}::uuid)`,
                 );
               }
               return tx

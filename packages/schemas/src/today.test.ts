@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   countTodayReview,
+  decodeDocumentListCursor,
   encodeDocumentListCursor,
   ListDocumentsInputSchema,
   type ReviewEventInput,
@@ -102,23 +103,35 @@ describe("ListDocumentsInputSchema cursor and excludeDiscarded [control:b02-libr
     ).toBe(true);
   });
 
-  test("round-trips a microsecond cursor exactly", () => {
+  test("round-trips a microsecond cursor idempotently across double validation", () => {
     const cursor = {
       updatedAt: "2026-12-06T09:00:00.123456Z",
       id: DOC_ID,
     };
-    const parsed = ListDocumentsInputSchema.parse({
-      cursor: encodeDocumentListCursor(cursor),
+    const encoded = encodeDocumentListCursor(cursor);
+    const first = ListDocumentsInputSchema.parse({
+      cursor: encoded,
       limit: "100",
     });
-    expect(parsed.cursor).toEqual(cursor);
-    expect(parsed.limit).toBe(100);
+    const second = ListDocumentsInputSchema.parse(first);
+    expect(first.cursor).toBe(encoded);
+    expect(second.cursor).toBe(encoded);
+    expect(decodeDocumentListCursor(encoded)).toEqual(cursor);
+    expect(first.limit).toBe(100);
   });
 
   test.each([
     ["not base64 JSON", "%%%"],
     ["a non-UUID id", btoa(JSON.stringify(["2026-12-06T09:00:00Z", "x"]))],
     ["a free-text timestamp", btoa(JSON.stringify(["yesterday", DOC_ID]))],
+    [
+      "an impossible month and hour",
+      btoa(JSON.stringify(["2026-99-99T99:99:99Z", DOC_ID])),
+    ],
+    [
+      "an impossible calendar day",
+      btoa(JSON.stringify(["2026-02-30T12:00:00.123456Z", DOC_ID])),
+    ],
   ])("rejects a cursor with %s", (_label, cursor) => {
     expect(ListDocumentsInputSchema.safeParse({ cursor }).success).toBe(false);
   });

@@ -63,11 +63,53 @@ export const DocumentSummarySchema = z.strictObject({
 });
 export type DocumentSummary = z.infer<typeof DocumentSummarySchema>;
 
+const CURSOR_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|([+-])(\d{2}):?(\d{2}))$/;
+
+function isValidCursorTimestamp(value: string): boolean {
+  const match = CURSOR_TIMESTAMP_PATTERN.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return false;
+  }
+  if (match[8] !== undefined && match[9] !== undefined) {
+    const offsetHours = Number(match[8]);
+    const offsetMinutes = Number(match[9]);
+    if (
+      offsetHours > 14 ||
+      offsetMinutes > 59 ||
+      (offsetHours === 14 && offsetMinutes > 0)
+    ) {
+      return false;
+    }
+  }
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
 const PostgresTimestamptzTextSchema = z
   .string()
-  .regex(
-    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:?\d{2})?|Z)$/,
-  );
+  .refine(isValidCursorTimestamp, {
+    message: "Invalid cursor timestamp",
+  });
 
 const DocumentListCursorPayloadSchema = z.tuple([
   PostgresTimestamptzTextSchema,
@@ -86,7 +128,9 @@ export function encodeDocumentListCursor(cursor: DocumentListCursor): string {
     .replace(/=+$/, "");
 }
 
-function decodeDocumentListCursor(raw: string): DocumentListCursor | null {
+export function decodeDocumentListCursor(
+  raw: string,
+): DocumentListCursor | null {
   let payload: unknown;
   try {
     payload = JSON.parse(atob(raw.replaceAll("-", "+").replaceAll("_", "/")));
@@ -103,13 +147,8 @@ export const DocumentListCursorSchema = z
   .string()
   .min(1)
   .max(512)
-  .transform((raw, ctx) => {
-    const cursor = decodeDocumentListCursor(raw);
-    if (cursor === null) {
-      ctx.addIssue({ code: "custom", message: "Invalid Document list cursor" });
-      return z.NEVER;
-    }
-    return cursor;
+  .refine((raw) => decodeDocumentListCursor(raw) !== null, {
+    message: "Invalid Document list cursor",
   });
 
 const QueryBooleanSchema = z.union([

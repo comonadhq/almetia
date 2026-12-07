@@ -2011,5 +2011,90 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       headers: { authorization: `Bearer ${jwtLibrary}` },
     });
     expect(badCursor.status).toBe(400);
+
+    const impossibleDateCursor = Buffer.from(
+      JSON.stringify(["2026-99-99T99:99:99Z", expectedIds[0]]),
+      "utf8",
+    ).toString("base64url");
+    const impossibleCursorResp = await app.request(
+      `/v1/documents?cursor=${impossibleDateCursor}`,
+      { headers: { authorization: `Bearer ${jwtLibrary}` } },
+    );
+    expect(impossibleCursorResp.status).toBe(400);
+
+    const mcpSeen: string[] = [];
+    let mcpCursor: string | null = null;
+    let mcpReqId = 10;
+    do {
+      const mcpResp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtLibrary}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: mcpReqId++,
+          method: "tools/call",
+          params: {
+            name: "documents_list",
+            arguments: {
+              excludeDiscarded: true,
+              limit: 60,
+              ...(mcpCursor !== null ? { cursor: mcpCursor } : {}),
+            },
+          },
+        }),
+      });
+      expect(mcpResp.status).toBe(200);
+      const rpc = z
+        .object({
+          result: z.object({
+            isError: z.boolean().optional(),
+            structuredContent: PageSchema.optional(),
+          }),
+        })
+        .parse(await mcpResp.json());
+      expect(rpc.result.isError).not.toBe(true);
+      const page = PageSchema.parse(rpc.result.structuredContent);
+      mcpSeen.push(...page.documents.map((doc) => doc.id));
+      mcpCursor = page.nextCursor;
+    } while (mcpCursor !== null);
+    expect(mcpSeen.sort()).toEqual(expectedIds);
+
+    const trpcPage1Resp = await app.request(
+      `/trpc/documents.list?input=${encodeURIComponent(
+        JSON.stringify({ json: { excludeDiscarded: true, limit: 60 } }),
+      )}`,
+      { headers: { authorization: `Bearer ${jwtLibrary}` } },
+    );
+    expect(trpcPage1Resp.status).toBe(200);
+    const trpcPage1 = PageSchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcPage1Resp.json()).result.data.json,
+    );
+    expect(trpcPage1.documents).toHaveLength(60);
+    expect(trpcPage1.nextCursor).not.toBeNull();
+    const trpcPage2Resp = await app.request(
+      `/trpc/documents.list?input=${encodeURIComponent(
+        JSON.stringify({
+          json: {
+            excludeDiscarded: true,
+            limit: 60,
+            cursor: trpcPage1.nextCursor,
+          },
+        }),
+      )}`,
+      { headers: { authorization: `Bearer ${jwtLibrary}` } },
+    );
+    expect(trpcPage2Resp.status).toBe(200);
+    const trpcPage2 = PageSchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcPage2Resp.json()).result.data.json,
+    );
+    expect(
+      [...trpcPage1.documents, ...trpcPage2.documents]
+        .map((doc) => doc.id)
+        .sort(),
+    ).toEqual(expectedIds);
   });
 });
