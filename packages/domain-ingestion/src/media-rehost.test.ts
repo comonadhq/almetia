@@ -1996,6 +1996,9 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       stage3.staged.mediaIdByContentHash.values(),
     )[0];
     expect(newestCidId).toBeDefined();
+    if (newestCidId === undefined) {
+      throw new Error("Expected refreshed CID media id");
+    }
     expect(newestCidId).not.toBe(freshCidId);
 
     await withSpaceTransaction(
@@ -2088,7 +2091,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     const target = created[0];
     if (target === undefined) throw new Error("Expected persisted target");
 
-    let releaseRehostTx!: () => void;
+    let releaseRehostTx: () => void = () => {};
     const rehostHeldDoc = new Promise<void>((resolve) => {
       releaseRehostTx = resolve;
     });
@@ -2299,7 +2302,10 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
         maxTotalBytes: 8,
         fetchBinary: async (url, opts) => {
           const bytes = pngs[0] ?? makeRealPng(12, 12, 0xaf);
-          if (opts.maxBytes < bytes.byteLength) {
+          if (
+            opts?.maxBytes !== undefined &&
+            opts.maxBytes < bytes.byteLength
+          ) {
             throw new FetchFailed({
               url,
               code: "body_too_large",
