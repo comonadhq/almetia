@@ -369,6 +369,18 @@ function stripInlineCodeAndEscapes(text: string): string {
   return out;
 }
 
+function hasRawHtmlComment(text: string): boolean {
+  const start = text.indexOf("<!--");
+  if (start === -1) {
+    return false;
+  }
+  return (
+    text.indexOf("-->", start + 4) !== -1 ||
+    text.includes("<!-->") ||
+    text.includes("<!--->")
+  );
+}
+
 /** Detects Markdown syntax that Tiptap AST round-trip would alter or drop, so the editor opens in raw mode. */
 export function detectLossyMarkdown(
   markdown: string,
@@ -402,7 +414,7 @@ export function detectLossyMarkdown(
   if (FOOTNOTE_REF_RE.test(sanitized)) {
     return "footnote";
   }
-  if (RAW_HTML_TAG_RE.test(sanitized)) {
+  if (RAW_HTML_TAG_RE.test(sanitized) || hasRawHtmlComment(sanitized)) {
     return "html";
   }
 

@@ -220,6 +220,14 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     ).toBe("image");
     expect(detectLossyMarkdown("Note[^1]\n\n[^1]: Footnote")).toBe("footnote");
     expect(detectLossyMarkdown("<div>raw html</div>")).toBe("html");
+    expect(
+      detectLossyMarkdown(
+        "Text\n\n<!-- retain this annotation -->\n\nMore text",
+      ),
+    ).toBe("html");
+    expect(detectLossyMarkdown("<!--\nmultiline\ncomment\n-->")).toBe("html");
+    expect(detectLossyMarkdown("`<!-- code comment -->`")).toBeNull();
+    expect(detectLossyMarkdown("a\\<!-- escaped comment -->")).toBeNull();
     expect(detectLossyMarkdown("Hello \\[^1\\]")).toBeNull();
     expect(detectLossyMarkdown("a\\<b>literal")).toBeNull();
     expect(detectLossyMarkdown("> - [x] done")).toBe("task_list");
