@@ -2138,9 +2138,19 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       values (${hlSpaceId}, 'web', '100% Wildcard_Guide', 'Ada Lovelace', 'inbox')
       returning id
     `;
+    const [docWildcardDecoy] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, author, reading_status)
+      values (${hlSpaceId}, 'web', '100X WildcardXGuide', 'Decoy Author', 'inbox')
+      returning id
+    `;
     const [projectActive] = await spaceDb.client<{ id: string }[]>`
       insert into public.projects (space_id, name, description_markdown)
       values (${hlSpaceId}, 'Architecture Focus', 'Core systems reading')
+      returning id
+    `;
+    const [projectOther] = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name, description_markdown)
+      values (${hlSpaceId}, 'Private Ungranted Project', 'Not shared with agent')
       returning id
     `;
     const [projectDeleted] = await spaceDb.client<{ id: string }[]>`
@@ -2151,7 +2161,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     if (
       docA === undefined ||
       docB === undefined ||
+      docWildcardDecoy === undefined ||
       projectActive === undefined ||
+      projectOther === undefined ||
       projectDeleted === undefined
     ) {
       throw new Error("Expected seed rows for highlights.list test");
@@ -2168,6 +2180,11 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       insert into public.highlights (space_id, document_id, text, note, content_hash, created_at)
       select ${hlSpaceId}, ${docB.id}, 'Analytical engine quote ' || n, null, 'b05_docb_' || n, ${tiedTs}::timestamptz
       from generate_series(1, 2) as n
+      returning id
+    `;
+    const decoyHighlights = await spaceDb.client<{ id: string }[]>`
+      insert into public.highlights (space_id, document_id, text, note, content_hash, created_at)
+      values (${hlSpaceId}, ${docWildcardDecoy.id}, '100X WildcardXGuide decoy quote', null, 'b05_decoy_1', ${tiedTs}::timestamptz)
       returning id
     `;
     const standaloneHighlights = await spaceDb.client<{ id: string }[]>`
@@ -2203,15 +2220,17 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       values
         (${hlSpaceId}, ${projectActive.id}, ${docB.id}, null),
         (${hlSpaceId}, ${projectActive.id}, null, ${explicitStandaloneId}),
+        (${hlSpaceId}, ${projectOther.id}, ${docA.id}, null),
         (${hlSpaceId}, ${projectDeleted.id}, ${docA.id}, null)
     `;
 
     const allExpectedIds = [
       ...docAHighlights.map((row) => row.id),
       ...docBHighlights.map((row) => row.id),
+      ...decoyHighlights.map((row) => row.id),
       ...standaloneHighlights.map((row) => row.id),
     ].sort();
-    expect(allExpectedIds).toHaveLength(105);
+    expect(allExpectedIds).toHaveLength(106);
 
     const expectedDescIds = [...allExpectedIds].reverse();
 
@@ -2253,8 +2272,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     };
 
     for (const [limit, expectedSizes] of [
-      [100, [100, 5]],
-      [25, [25, 25, 25, 25, 5]],
+      [100, [100, 6]],
+      [25, [25, 25, 25, 25, 6]],
     ] as const) {
       const { seen, pageSizes } = await readAllRestPages({
         limit: String(limit),
@@ -2417,5 +2436,217 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       { headers: { authorization: `Bearer ${narrowHlPat}` } },
     );
     expect(narrowProjectDenied.status).toBe(403);
+
+    const agentScopedPat = "alm_pat_highlights_agent_grant_b05_123456";
+    const [agentToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${hlSpaceId},
+        'b05-agent-grant',
+        ${sha256Hex(agentScopedPat)},
+        ${["highlights:read", "projects:read", "documents:read"]}
+      )
+      returning id
+    `;
+    const grantCreateResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtHl}`,
+      },
+      body: JSON.stringify({
+        projectIds: [projectActive.id],
+        operations: ["highlights:read", "projects:read"],
+        label: "B05 highlights agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentToken?.id },
+      }),
+    });
+    expect(grantCreateResp.status).toBe(200);
+
+    const agentGrantedRest = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectActive.id)}&limit=25`,
+      { headers: { authorization: `Bearer ${agentScopedPat}` } },
+    );
+    expect(agentGrantedRest.status).toBe(200);
+    const agentRestPage = HighlightPageSchema.parse(
+      await agentGrantedRest.json(),
+    );
+    expect(agentRestPage.highlights.map((row) => row.id).sort()).toEqual(
+      projectExpectedIds,
+    );
+    expect(
+      agentRestPage.highlights.every((row) => row.documentTitle === null),
+    ).toBe(true);
+
+    const agentHiddenDocTitleMcp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentScopedPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 98,
+        method: "tools/call",
+        params: {
+          name: "highlights_list",
+          arguments: {
+            projectId: projectActive.id,
+            query: "100% Wildcard_Guide",
+          },
+        },
+      }),
+    });
+    expect(agentHiddenDocTitleMcp.status).toBe(200);
+    expect(
+      HighlightPageSchema.parse(
+        z
+          .object({ result: z.object({ structuredContent: z.unknown() }) })
+          .parse(await agentHiddenDocTitleMcp.json()).result.structuredContent,
+      ).highlights,
+    ).toEqual([]);
+
+    const agentGrantedMcp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentScopedPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: {
+          name: "highlights_list",
+          arguments: {
+            projectId: projectActive.id,
+            query: "Analytical engine",
+          },
+        },
+      }),
+    });
+    expect(agentGrantedMcp.status).toBe(200);
+    const agentMcpPage = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ structuredContent: z.unknown() }) })
+        .parse(await agentGrantedMcp.json()).result.structuredContent,
+    );
+    expect(agentMcpPage.highlights.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
+    );
+
+    const agentWithDocsPat = "alm_pat_highlights_agent_with_docs_b05_123456";
+    const [agentWithDocsToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${hlSpaceId},
+        'b05-agent-with-docs',
+        ${sha256Hex(agentWithDocsPat)},
+        ${["highlights:read", "projects:read", "documents:read"]}
+      )
+      returning id
+    `;
+    const docsGrantResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtHl}`,
+      },
+      body: JSON.stringify({
+        projectIds: [projectActive.id],
+        operations: ["highlights:read", "projects:read", "documents:read"],
+        label: "B05 highlights + docs agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentWithDocsToken?.id },
+      }),
+    });
+    expect(docsGrantResp.status).toBe(200);
+    const agentWithDocsMcp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentWithDocsPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "tools/call",
+        params: {
+          name: "highlights_list",
+          arguments: {
+            projectId: projectActive.id,
+            query: "100% Wildcard_Guide",
+          },
+        },
+      }),
+    });
+    expect(agentWithDocsMcp.status).toBe(200);
+    const agentWithDocsPage = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ structuredContent: z.unknown() }) })
+        .parse(await agentWithDocsMcp.json()).result.structuredContent,
+    );
+    expect(agentWithDocsPage.highlights.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
+    );
+    expect(agentWithDocsPage.highlights[0]?.documentTitle).toBe(
+      "100% Wildcard_Guide",
+    );
+
+    const agentUngrantedProject = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectOther.id)}&limit=25`,
+      { headers: { authorization: `Bearer ${agentScopedPat}` } },
+    );
+    expect(agentUngrantedProject.status).toBe(200);
+    expect(
+      HighlightPageSchema.parse(await agentUngrantedProject.json()).highlights,
+    ).toEqual([]);
+
+    const agentNoProjectsScopePat =
+      "alm_pat_highlights_agent_noproj_b05_123456";
+    const [agentNoProjToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${hlSpaceId},
+        'b05-agent-no-projects',
+        ${sha256Hex(agentNoProjectsScopePat)},
+        ${["highlights:read", "projects:read"]}
+      )
+      returning id
+    `;
+    const narrowGrantResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtHl}`,
+      },
+      body: JSON.stringify({
+        projectIds: [projectActive.id],
+        operations: ["highlights:read"],
+        label: "B05 narrow highlights agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentNoProjToken?.id },
+      }),
+    });
+    expect(narrowGrantResp.status).toBe(200);
+    const agentNarrowDenied = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectActive.id)}`,
+      { headers: { authorization: `Bearer ${agentNoProjectsScopePat}` } },
+    );
+    expect(agentNarrowDenied.status).toBe(403);
+
+    const trpcProjectQueryResp = await app.request(
+      `/trpc/highlights.list?input=${encodeURIComponent(
+        JSON.stringify({
+          json: {
+            projectId: projectActive.id,
+            query: "100% Wildcard_Guide",
+            limit: 25,
+          },
+        }),
+      )}`,
+      { headers: { authorization: `Bearer ${jwtHl}` } },
+    );
+    expect(trpcProjectQueryResp.status).toBe(200);
+    const trpcProjectQuery = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcProjectQueryResp.json()).result.data.json,
+    );
+    expect(trpcProjectQuery.highlights.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
+    );
   });
 });

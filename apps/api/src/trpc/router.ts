@@ -4456,7 +4456,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5420,7 +5423,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5519,7 +5525,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5856,7 +5865,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5985,7 +5997,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
