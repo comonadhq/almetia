@@ -65,9 +65,11 @@ jobs:
       run_unit: ${{ steps.select.outputs.run_unit }}
       run_db: ${{ steps.select.outputs.run_db }}
       run_ui: ${{ steps.select.outputs.run_ui }}
+      run_storage: ${{ steps.select.outputs.run_storage }}
       unit_files_b64: ${{ steps.select.outputs.unit_files_b64 }}
       db_files_b64: ${{ steps.select.outputs.db_files_b64 }}
       ui_files_b64: ${{ steps.select.outputs.ui_files_b64 }}
+      storage_files_b64: ${{ steps.select.outputs.storage_files_b64 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -199,6 +201,51 @@ jobs:
           set -eo pipefail
           printf '%s' "$DB_FILES_B64" | base64 -d > /tmp/selected-db.json
           bun tooling/ci-shard.ts verify --suite db --expected-files-json /tmp/selected-db.json --reports-dir /tmp/shard-reports
+
+  test-storage:
+    needs: [select-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ALMETIA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      SUPABASE_URL: http://127.0.0.1:24921
+      SUPABASE_JWKS_URL: http://127.0.0.1:24921/auth/v1/.well-known/jwks.json
+    steps:
+      - name: Skip storage suite when no storage tests are affected
+        if: ${{ needs.select-tests.outputs.run_storage != 'true' }}
+        run: echo "No storage tests affected on this pull_request (${{ needs.select-tests.outputs.reason }})."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-supabase-cli
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
+      - uses: ./.github/actions/setup-workspace
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
+      - name: Start throwaway Supabase with Storage
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
+        run: bun tooling/ci-supabase.ts start-storage --port-offset -30000
+      - name: Live Storage test suite
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
+        timeout-minutes: 10
+        env:
+          STORAGE_FILES_B64: ${{ needs.select-tests.outputs.storage_files_b64 }}
+        run: |
+          set -eo pipefail
+          printf '%s' "$STORAGE_FILES_B64" | base64 -d > /tmp/selected-storage.json
+          bun tooling/ci-shard.ts run-storage --shard 1/1 --files-json /tmp/selected-storage.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/storage-1.json
+      - name: Verify storage test file coverage
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' }}
+        run: bun tooling/ci-shard.ts verify --suite storage --expected-files-json /tmp/selected-storage.json --reports-dir /tmp/shard-reports
+      - name: Upload storage timing report
+        if: ${{ needs.select-tests.outputs.run_storage == 'true' && needs.select-tests.outputs.mode == 'full' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shard-report-storage-1
+          path: /tmp/shard-reports/storage-1.json
+          retention-days: 1
 
   test-ui-shard:
     needs: [select-tests]
@@ -367,7 +414,7 @@ jobs:
 
   update-test-timings:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [test, test-unit, test-ui]
+    needs: [test, test-unit, test-storage, test-ui]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -394,8 +441,18 @@ jobs:
 
   budgets:
     needs:
-      [static, typecheck, select-tests, test, test-unit, test-ui, build, proof]
-    if: ${{ !cancelled() && needs.static.result == 'success' && needs.typecheck.result == 'success' && needs.select-tests.result == 'success' && needs.test.result == 'success' && needs.test-unit.result == 'success' && needs.test-ui.result == 'success' && needs.build.result == 'success' && needs.proof.result == 'success' }}
+      [
+        static,
+        typecheck,
+        select-tests,
+        test,
+        test-unit,
+        test-storage,
+        test-ui,
+        build,
+        proof,
+      ]
+    if: ${{ !cancelled() && needs.static.result == 'success' && needs.typecheck.result == 'success' && needs.select-tests.result == 'success' && needs.test.result == 'success' && needs.test-unit.result == 'success' && needs.test-storage.result == 'success' && needs.test-ui.result == 'success' && needs.build.result == 'success' && needs.proof.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -422,6 +479,7 @@ jobs:
         select-tests,
         test,
         test-unit,
+        test-storage,
         test-ui,
         build,
         proof,
@@ -438,11 +496,12 @@ jobs:
              [ "${{ needs.select-tests.result }}" != "success" ] || \
              [ "${{ needs.test.result }}" != "success" ] || \
              [ "${{ needs.test-unit.result }}" != "success" ] || \
+             [ "${{ needs.test-storage.result }}" != "success" ] || \
              [ "${{ needs.test-ui.result }}" != "success" ] || \
              [ "${{ needs.build.result }}" != "success" ] || \
              [ "${{ needs.proof.result }}" != "success" ] || \
              [ "${{ needs.budgets.result }}" != "success" ]; then
-            echo "static=${{ needs.static.result }} typecheck=${{ needs.typecheck.result }} select-tests=${{ needs.select-tests.result }} test=${{ needs.test.result }} test-unit=${{ needs.test-unit.result }} test-ui=${{ needs.test-ui.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }} budgets=${{ needs.budgets.result }}"
+            echo "static=${{ needs.static.result }} typecheck=${{ needs.typecheck.result }} select-tests=${{ needs.select-tests.result }} test=${{ needs.test.result }} test-unit=${{ needs.test-unit.result }} test-storage=${{ needs.test-storage.result }} test-ui=${{ needs.test-ui.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }} budgets=${{ needs.budgets.result }}"
             exit 1
           fi
           echo "All check gates passed."

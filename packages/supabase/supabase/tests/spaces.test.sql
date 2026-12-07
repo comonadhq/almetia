@@ -3137,7 +3137,7 @@ select throws_ok(
 
 reset role;
 
--- [control:b06-media-rls] [control:b06-media-purge-queue] [criterion:B06-SQL-1] [criterion:B06-LINK-1] [criterion:B06-LINK-2] [criterion:B06-RLS-1] [criterion:B06-RLS-2] [criterion:B06-PURGE-1] [criterion:B06-PURGE-2] [criterion:B06-PURGE-3]
+-- [control:b06-media-rls] [criterion:B06-SQL-1] [criterion:B06-LINK-1] [criterion:B06-LINK-2] [criterion:B06-RLS-1] [criterion:B06-RLS-2] [criterion:B06-PURGE-1] [criterion:B06-PURGE-2] [criterion:B06-PURGE-3]
 select ok(
   exists (
     select 1

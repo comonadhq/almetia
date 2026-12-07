@@ -368,6 +368,30 @@
       "apps/app/src/test/routing-suggestions.test.tsx",
       "tooling/ui-controls.test.ts",
       "tooling/e2e/pilot-m8/index.test.ts"
-    ]
+    ],
+    "packages/schemas/src/media.ts": [
+      "packages/schemas/src/media.test.ts",
+      "tooling/storage/media.storage.test.ts"
+    ],
+    "packages/schemas/src/export.ts": [
+      "packages/schemas/src/export.test.ts",
+      "tooling/storage/media.storage.test.ts"
+    ],
+    "apps/api/src/services/media.ts": [
+      "tooling/parity/doors.test.ts",
+      "tooling/storage/media.storage.test.ts"
+    ],
+    "apps/api/src/services/export.ts": [
+      "tooling/storage/media.storage.test.ts"
+    ],
+    "apps/app/src/lib/zip.ts": [
+      "apps/app/src/lib/zip.test.ts",
+      "tooling/storage/media.storage.test.ts"
+    ],
+    "apps/tasks/src/trigger/media.ts": [
+      "apps/tasks/src/trigger/media.test.ts",
+      "tooling/storage/media.storage.test.ts"
+    ],
+    "tooling/storage/**": ["tooling/storage/media.storage.test.ts"]
   }
 }

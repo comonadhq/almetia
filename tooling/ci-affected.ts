@@ -60,6 +60,7 @@ export interface AffectedSelectionInput {
   readonly allUnitFiles: readonly string[];
   readonly allDbFiles: readonly string[];
   readonly allUiFiles: readonly string[];
+  readonly allStorageFiles?: readonly string[] | undefined;
   readonly config: FullSuiteInputsConfig;
   readonly reverseImportGraph: ReadonlyMap<string, ReadonlySet<string>>;
   readonly packageFilesByDir?: ReadonlyMap<string, readonly string[]>;
@@ -73,6 +74,7 @@ export type AffectedSelectionResult =
       readonly unitFiles: readonly string[];
       readonly dbFiles: readonly string[];
       readonly uiFiles: readonly string[];
+      readonly storageFiles: readonly string[];
     }
   | {
       readonly ok: false;
@@ -82,6 +84,7 @@ export type AffectedSelectionResult =
       readonly unitFiles: readonly string[];
       readonly dbFiles: readonly string[];
       readonly uiFiles: readonly string[];
+      readonly storageFiles: readonly string[];
     };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -329,6 +332,7 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
   readonly allUnitFiles: readonly string[];
   readonly allDbFiles: readonly string[];
   readonly allUiFiles: readonly string[];
+  readonly allStorageFiles: readonly string[];
   readonly packageFilesByDir: ReadonlyMap<string, readonly string[]>;
 } {
   const packages = discoverWorkspacePackages(rootDir);
@@ -336,6 +340,7 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
   const workspacePkgDirs = new Map<string, string>();
   const allUnitFiles: string[] = [];
   const allDbFiles: string[] = [];
+  const allStorageFiles: string[] = [];
   const allCodeFiles: string[] = [];
   const packageFilesByDir = new Map<string, readonly string[]>();
 
@@ -355,7 +360,11 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
       allCodeFiles.push(f);
     }
     const pkgTests = pkgCodeFiles
-      .filter((f) => f.endsWith(".test.ts") || f.endsWith(".test.tsx"))
+      .filter(
+        (f) =>
+          !f.endsWith(".storage.test.ts") &&
+          (f.endsWith(".test.ts") || f.endsWith(".test.tsx")),
+      )
       .sort();
     packageFilesByDir.set(pkg.relDir, pkgTests);
     if (pkg.hasTestScript) {
@@ -367,6 +376,13 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
       }
     }
   }
+
+  collectFiles(
+    join(rootDir, "tooling/storage"),
+    rootDir,
+    (name) => name.endsWith(".storage.test.ts"),
+    allStorageFiles,
+  );
 
   const allUiFiles: string[] = [];
   collectFiles(
@@ -420,6 +436,7 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
     allUnitFiles: allUnitFiles.sort(),
     allDbFiles: allDbFiles.sort(),
     allUiFiles: allUiFiles.sort(),
+    allStorageFiles: allStorageFiles.sort(),
     packageFilesByDir,
   };
 }
@@ -427,6 +444,7 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
 export function selectAffectedTests(
   input: AffectedSelectionInput,
 ): AffectedSelectionResult {
+  const allStorageFiles = input.allStorageFiles ?? [];
   if (input.eventName !== "pull_request") {
     return {
       ok: true,
@@ -435,6 +453,7 @@ export function selectAffectedTests(
       unitFiles: [...input.allUnitFiles].sort(),
       dbFiles: [...input.allDbFiles].sort(),
       uiFiles: [...input.allUiFiles].sort(),
+      storageFiles: [...allStorageFiles].sort(),
     };
   }
 
@@ -451,6 +470,7 @@ export function selectAffectedTests(
         unitFiles: [...input.allUnitFiles].sort(),
         dbFiles: [...input.allDbFiles].sort(),
         uiFiles: [...input.allUiFiles].sort(),
+        storageFiles: [...allStorageFiles].sort(),
       };
     }
   }
@@ -501,6 +521,7 @@ export function selectAffectedTests(
 
   const unitFiles = input.allUnitFiles.filter((f) => reachable.has(f)).sort();
   const dbFiles = input.allDbFiles.filter((f) => reachable.has(f)).sort();
+  const storageFiles = allStorageFiles.filter((f) => reachable.has(f)).sort();
 
   const reachableList = [...reachable];
   const triggersAllUi = reachableList.some((file) =>
@@ -520,13 +541,15 @@ export function selectAffectedTests(
     ...input.allUnitFiles,
     ...input.allDbFiles,
     ...input.allUiFiles,
+    ...allStorageFiles,
   ]);
   const changedSourceFiles = normalizedChanged.filter(
     (file) =>
       matchesAnyGlob(file, input.config.sourceCodeGlobs) &&
       !knownTestFiles.has(file),
   );
-  const totalSelected = unitFiles.length + dbFiles.length + uiFiles.length;
+  const totalSelected =
+    unitFiles.length + dbFiles.length + uiFiles.length + storageFiles.length;
 
   if (changedSourceFiles.length > 0 && totalSelected === 0) {
     return {
@@ -537,6 +560,7 @@ export function selectAffectedTests(
       unitFiles: [],
       dbFiles: [],
       uiFiles: [],
+      storageFiles: [],
     };
   }
 
@@ -547,6 +571,7 @@ export function selectAffectedTests(
     unitFiles,
     dbFiles,
     uiFiles,
+    storageFiles,
   };
 }
 
@@ -611,6 +636,7 @@ if (import.meta.main) {
     allUnitFiles: graph.allUnitFiles,
     allDbFiles: graph.allDbFiles,
     allUiFiles: graph.allUiFiles,
+    allStorageFiles: graph.allStorageFiles,
     config,
     reverseImportGraph: graph.reverseImportGraph,
     packageFilesByDir: graph.packageFilesByDir,
@@ -632,9 +658,11 @@ if (import.meta.main) {
       `run_unit=${selection.unitFiles.length > 0 ? "true" : "false"}`,
       `run_db=${selection.dbFiles.length > 0 ? "true" : "false"}`,
       `run_ui=${selection.uiFiles.length > 0 ? "true" : "false"}`,
+      `run_storage=${selection.storageFiles.length > 0 ? "true" : "false"}`,
       `unit_files_b64=${encodeFileList(selection.unitFiles)}`,
       `db_files_b64=${encodeFileList(selection.dbFiles)}`,
       `ui_files_b64=${encodeFileList(selection.uiFiles)}`,
+      `storage_files_b64=${encodeFileList(selection.storageFiles)}`,
     ];
     appendFileSync(githubOutputPath, `${lines.join("\n")}\n`, "utf8");
   }

@@ -103,6 +103,32 @@ describe("tooling/ci-supabase", () => {
       },
     });
     expect(
+      parseSupabaseCliArgs(["start-storage", "--port-offset", "-30000"]),
+    ).toEqual({
+      ok: true,
+      args: {
+        command: "start-storage",
+        workdir: "/tmp/almetia-supabase-ci",
+        portOffset: -30_000,
+        projectId: undefined,
+      },
+    });
+
+    const storageRendered = buildCiSupabaseConfig(rawToml, {
+      portOffset: CI_NON_EPHEMERAL_PORT_OFFSET,
+      enableStorage: true,
+    });
+    const storageParsed = z
+      .object({
+        realtime: z.object({ enabled: z.boolean() }),
+        storage: z.object({ enabled: z.boolean() }),
+        auth: z.object({ enabled: z.boolean() }),
+      })
+      .parse(Bun.TOML.parse(storageRendered));
+    expect(storageParsed.realtime.enabled).toBe(false);
+    expect(storageParsed.storage.enabled).toBe(true);
+    expect(storageParsed.auth.enabled).toBe(true);
+    expect(
       parseSupabaseCliArgs(["start-db", "--port-offset", "-54000"]).ok,
     ).toBe(false);
     expect(
@@ -123,6 +149,11 @@ describe("tooling/ci-supabase", () => {
         wf: checkWf,
         job: "test-db-shard",
         cmd: "start-db --port-offset -30000",
+      },
+      {
+        wf: checkWf,
+        job: "test-storage",
+        cmd: "start-storage --port-offset -30000",
       },
       {
         wf: checkWf,

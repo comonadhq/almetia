@@ -104,32 +104,38 @@ export async function assembleExportZipBytes(
       bundle.mediaDownloads.map((item) => [item.mediaId, item] as const),
     );
 
-    for (const item of bundle.manifest.media) {
-      const download = downloadByMediaId.get(item.id);
-      if (download === undefined) {
-        throw new Error(
-          `Export aborted: missing signed download URL for Document Media ${item.id}.`,
-        );
-      }
+    const mediaEntries = await Promise.all(
+      bundle.manifest.media.map(async (item) => {
+        const download = downloadByMediaId.get(item.id);
+        if (download === undefined) {
+          throw new Error(
+            `Export aborted: missing signed download URL for Document Media ${item.id}.`,
+          );
+        }
 
-      const blobBytes = await fetchMediaBlob(
-        item.id,
-        download.url,
-        fetchFn,
-        options.refreshUrls,
-      );
-      if (blobBytes.byteLength !== item.byteSize) {
-        throw new Error(
-          `Export aborted: Document Media ${item.id} byte size mismatch (expected ${String(item.byteSize)}, received ${String(blobBytes.byteLength)}).`,
+        const blobBytes = await fetchMediaBlob(
+          item.id,
+          download.url,
+          fetchFn,
+          options.refreshUrls,
         );
-      }
-      const actualHash = await sha256HexBytes(blobBytes);
-      if (actualHash !== item.contentHash) {
-        throw new Error(
-          `Export aborted: Document Media ${item.id} SHA-256 verification failed.`,
-        );
-      }
-      entries.push({ path: item.path, bytes: blobBytes });
+        if (blobBytes.byteLength !== item.byteSize) {
+          throw new Error(
+            `Export aborted: Document Media ${item.id} byte size mismatch (expected ${String(item.byteSize)}, received ${String(blobBytes.byteLength)}).`,
+          );
+        }
+        const actualHash = await sha256HexBytes(blobBytes);
+        if (actualHash !== item.contentHash) {
+          throw new Error(
+            `Export aborted: Document Media ${item.id} SHA-256 verification failed.`,
+          );
+        }
+        return { path: item.path, bytes: blobBytes };
+      }),
+    );
+
+    for (const entry of mediaEntries) {
+      entries.push(entry);
     }
   }
 

@@ -168,6 +168,9 @@ describe("tooling/ci-workflow", () => {
     expect(normalizeNeeds(parsed.jobs["test-db-shard"]?.needs)).toEqual([
       "select-tests",
     ]);
+    expect(normalizeNeeds(parsed.jobs["test-storage"]?.needs)).toEqual([
+      "select-tests",
+    ]);
     expect(normalizeNeeds(parsed.jobs["test-ui-shard"]?.needs)).toEqual([
       "select-tests",
     ]);
@@ -232,6 +235,7 @@ describe("tooling/ci-workflow", () => {
       "select-tests",
       "test",
       "test-unit",
+      "test-storage",
       "test-ui",
       "build",
       "proof",
@@ -264,6 +268,7 @@ describe("tooling/ci-workflow", () => {
       "test-unit",
       "test-db-shard",
       "test",
+      "test-storage",
       "test-ui-shard",
       "test-ui",
       "build",

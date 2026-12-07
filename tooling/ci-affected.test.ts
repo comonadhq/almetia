@@ -41,6 +41,10 @@ describe("tooling/ci-affected", () => {
       expect(res.unitFiles).toEqual(graph.allUnitFiles);
       expect(res.dbFiles).toEqual(graph.allDbFiles);
       expect(res.uiFiles).toEqual(graph.allUiFiles);
+      expect(res.storageFiles).toEqual(graph.allStorageFiles);
+      expect(res.storageFiles).toContain(
+        "tooling/storage/media.storage.test.ts",
+      );
     }
 
     for (const triggerFile of [
@@ -62,6 +66,7 @@ describe("tooling/ci-affected", () => {
       expect(res.unitFiles).toEqual(graph.allUnitFiles);
       expect(res.dbFiles).toEqual(graph.allDbFiles);
       expect(res.uiFiles).toEqual(graph.allUiFiles);
+      expect(res.storageFiles).toEqual(graph.allStorageFiles);
     }
   });
 
@@ -80,6 +85,21 @@ describe("tooling/ci-affected", () => {
     expect(docsRes.unitFiles).toContain("apps/docs/src/lib/origins.test.ts");
     expect(docsRes.dbFiles).toEqual(["tooling/ui-tokens.test.ts"]);
     expect(docsRes.uiFiles).toEqual([]);
+    expect(docsRes.storageFiles).toEqual([]);
+
+    expect(graph.allDbFiles.some((f) => f.endsWith(".storage.test.ts"))).toBe(
+      false,
+    );
+    const mediaServiceRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/api/src/services/media.ts"],
+      ...graph,
+      config,
+    });
+    expect(mediaServiceRes.ok).toBe(true);
+    expect(mediaServiceRes.storageFiles).toContain(
+      "tooling/storage/media.storage.test.ts",
+    );
 
     const recallRes = selectAffectedTests({
       eventName: "pull_request",
@@ -307,6 +327,7 @@ describe("tooling/ci-affected", () => {
     expect(docsOnly.unitFiles).toEqual([]);
     expect(docsOnly.dbFiles).toEqual([]);
     expect(docsOnly.uiFiles).toEqual([]);
+    expect(docsOnly.storageFiles).toEqual([]);
 
     const workflow = z
       .object({

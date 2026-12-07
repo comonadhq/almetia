@@ -176,8 +176,16 @@ describe("tooling/ci-shard", () => {
 
     const dbFiles = discoverSuiteFiles("db");
     const unitFiles = discoverSuiteFiles("unit");
+    const storageFiles = discoverSuiteFiles("storage");
     expect(dbFiles.length).toBeGreaterThan(30);
     expect(unitFiles.length).toBeGreaterThan(40);
+    expect(storageFiles).toContain("tooling/storage/media.storage.test.ts");
+    expect(dbFiles.some((file) => file.endsWith(".storage.test.ts"))).toBe(
+      false,
+    );
+    expect(unitFiles.some((file) => file.endsWith(".storage.test.ts"))).toBe(
+      false,
+    );
     const repoRoot = resolve(import.meta.dir, "..");
     const testToTestImports: string[] = [];
     for (const file of [...dbFiles, ...unitFiles]) {
@@ -241,6 +249,7 @@ describe("tooling/ci-shard", () => {
       "test-db-shard",
       "test",
       "test-unit",
+      "test-storage",
       "test-ui-shard",
       "test-ui",
       "build",

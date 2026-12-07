@@ -16,8 +16,11 @@ const DEFAULT_CI_WORKDIR = "/tmp/almetia-supabase-ci";
 const DB_ONLY_EXCLUDES =
   "gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
 
-const UI_EXCLUDES =
-  "realtime,storage-api,imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
+const STORAGE_AND_UI_EXCLUDES =
+  "realtime,imgproxy,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor";
+
+const LOCAL_SUPABASE_SERVICE_ROLE_KEY =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU";
 
 const ParsedCiConfigSchema = z.object({
   project_id: z.string().min(1),
@@ -41,6 +44,7 @@ const LINUX_EPHEMERAL_PORT_MAX = 60_999;
 export interface CiSupabaseOptions {
   readonly portOffset?: number | undefined;
   readonly projectId?: string | undefined;
+  readonly enableStorage?: boolean | undefined;
 }
 
 export function isInsideLinuxEphemeralRange(
@@ -69,6 +73,10 @@ export function buildCiSupabaseConfig(
 ): string {
   const portOffset = options.portOffset ?? 0;
   const projectId = options.projectId;
+  const enableStorage = options.enableStorage === true;
+  const disabledSections = enableStorage
+    ? new Set(["realtime"])
+    : DISABLED_SECTIONS;
   let currentSection = "";
   const outputLines: string[] = [];
 
@@ -91,10 +99,19 @@ export function buildCiSupabaseConfig(
     }
 
     if (
-      DISABLED_SECTIONS.has(currentSection) &&
+      disabledSections.has(currentSection) &&
       /^enabled\s*=\s*true\b/.test(trimmed)
     ) {
       outputLines.push(line.replace(/enabled\s*=\s*true\b/, "enabled = false"));
+      continue;
+    }
+
+    if (
+      enableStorage &&
+      currentSection === "storage" &&
+      /^enabled\s*=\s*false\b/.test(trimmed)
+    ) {
+      outputLines.push(line.replace(/enabled\s*=\s*false\b/, "enabled = true"));
       continue;
     }
 
@@ -126,9 +143,15 @@ export function buildCiSupabaseConfig(
 
   const rendered = outputLines.join("\n");
   const parsed = ParsedCiConfigSchema.parse(Bun.TOML.parse(rendered));
-  if (parsed.realtime.enabled || parsed.storage.enabled) {
+  if (parsed.realtime.enabled) {
+    throw new Error("CI Supabase config must disable unused realtime service");
+  }
+  if (enableStorage && !parsed.storage.enabled) {
+    throw new Error("CI Supabase storage profile must keep storage enabled");
+  }
+  if (!enableStorage && parsed.storage.enabled) {
     throw new Error(
-      "CI Supabase config must disable unused realtime and storage services",
+      "CI Supabase DB-only config must disable unused storage service",
     );
   }
   if (!parsed.auth.enabled) {
@@ -162,7 +185,8 @@ export function prepareCiSupabaseWorkdir(
   return workdir;
 }
 
-type SupabaseCliCommand = "start-db" | "start-ui" | "test-pgtap" | "stop";
+type SupabaseCliCommand =
+  "start-db" | "start-ui" | "start-storage" | "test-pgtap" | "stop";
 
 interface ParsedCliArgs {
   readonly command: SupabaseCliCommand;
@@ -180,13 +204,14 @@ export function parseSupabaseCliArgs(
   if (
     command !== "start-db" &&
     command !== "start-ui" &&
+    command !== "start-storage" &&
     command !== "test-pgtap" &&
     command !== "stop"
   ) {
     return {
       ok: false,
       reason:
-        "usage: bun tooling/ci-supabase.ts <start-db|start-ui|test-pgtap|stop> [--workdir <dir>] [--port-offset <n>] [--project-id <id>]",
+        "usage: bun tooling/ci-supabase.ts <start-db|start-ui|start-storage|test-pgtap|stop> [--workdir <dir>] [--port-offset <n>] [--project-id <id>]",
     };
   }
   let workdir = DEFAULT_CI_WORKDIR;
@@ -265,6 +290,62 @@ async function reserveLinuxSupabasePorts(portOffset: number): Promise<void> {
   await proc.exited;
 }
 
+const StorageBucketStatusSchema = z.object({
+  id: z.string(),
+  public: z.boolean(),
+});
+
+export async function waitForStorageBucketReady(
+  apiPort: number,
+  bucketId = "document-media",
+  serviceRoleKey: string = process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    LOCAL_SUPABASE_SERVICE_ROLE_KEY,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const endpoint = `http://127.0.0.1:${String(apiPort)}/storage/v1/bucket/${encodeURIComponent(bucketId)}`;
+  const deadline = Date.now() + timeoutMs;
+  let lastError = "storage not ready";
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(endpoint, {
+        headers: {
+          Authorization: `Bearer ${serviceRoleKey}`,
+          apikey: serviceRoleKey,
+        },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (response.ok) {
+        const parsed = StorageBucketStatusSchema.safeParse(
+          await response.json(),
+        );
+        if (parsed.success && parsed.data.id === bucketId) {
+          if (parsed.data.public) {
+            throw new Error(
+              `Storage container ${bucketId} must be private (public=false)`,
+            );
+          }
+          return;
+        }
+        lastError = "unexpected bucket metadata response";
+      } else {
+        lastError = `HTTP ${String(response.status)}`;
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.includes("must be private (public=false)")
+      ) {
+        throw err;
+      }
+      lastError = err instanceof Error ? err.message : "network error";
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 500));
+  }
+  throw new Error(
+    `Timed out waiting for Storage container ${bucketId} at ${endpoint}: ${lastError}`,
+  );
+}
+
 async function runSupabase(args: readonly string[]): Promise<number> {
   const proc = Bun.spawn(["supabase", ...args], {
     cwd: ROOT,
@@ -286,6 +367,7 @@ if (import.meta.main) {
       prepareCiSupabaseWorkdir(SOURCE_SUPABASE_DIR, workdir, {
         portOffset,
         projectId,
+        enableStorage: false,
       });
       process.exit(
         await runSupabase([
@@ -297,15 +379,27 @@ if (import.meta.main) {
         ]),
       );
     }
-    case "start-ui": {
+    case "start-ui":
+    case "start-storage": {
       await reserveLinuxSupabasePorts(portOffset);
       prepareCiSupabaseWorkdir(SOURCE_SUPABASE_DIR, workdir, {
         portOffset,
         projectId,
+        enableStorage: true,
       });
-      process.exit(
-        await runSupabase(["start", "--workdir", workdir, "-x", UI_EXCLUDES]),
-      );
+      const exitCode = await runSupabase([
+        "start",
+        "--workdir",
+        workdir,
+        "-x",
+        STORAGE_AND_UI_EXCLUDES,
+      ]);
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+      const apiPort = 54_921 + portOffset;
+      await waitForStorageBucketReady(apiPort, "document-media");
+      process.exit(0);
     }
     case "test-pgtap": {
       process.exit(await runSupabase(["test", "db", "--workdir", workdir]));
