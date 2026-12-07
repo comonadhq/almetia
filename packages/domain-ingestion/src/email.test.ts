@@ -461,4 +461,28 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(projected.plainText).toContain("# Literal heading");
     expect(projected.blocks[0]?.kind).toBe("paragraph");
   });
+
+  test("preserves legacy src-only fallback Document identity for srcset newsletters without Message-ID", () => {
+    const from = '"Research Desk" <editor@trusted.example>';
+    const subject = "Srcset No Message ID";
+    const html =
+      '<p><img src="https://cdn.example/small.png" srcset="https://cdn.example/large.png 1200w" alt="Hero" /></p><p>Body text.</p>';
+
+    const parsed = parseInboundNewsletter({
+      from,
+      to: ["abc2345678@inbox.almetia.com"],
+      subject,
+      html,
+    });
+
+    const legacyBody = "![Hero](https://cdn.example/small.png)\n\nBody text.";
+    const expectedLegacyKey = createHash("sha256")
+      .update(`${from}\0${subject}\0${legacyBody.slice(0, 500)}`, "utf8")
+      .digest("hex")
+      .slice(0, 24);
+    expect(parsed.batch.documents[0]?.externalId).toBe(
+      `newsletter:${expectedLegacyKey}`,
+    );
+    expect(parsed.markdownBody).toContain("https://cdn.example/large.png");
+  });
 });

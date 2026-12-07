@@ -592,7 +592,7 @@ interface DomNodeLike {
 
 export interface HtmlToCleanMarkdownOptions {
   readonly resolveImageSrc?: (rawSrc: string) => string | null;
-  readonly preserveUnresolvedCidAlt?: boolean | undefined;
+  readonly legacyImageRendering?: boolean | undefined;
 }
 
 function escapeMarkdownLiteralText(text: string): string {
@@ -695,6 +695,15 @@ function formatMarkdownImage(
   options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (typeof node.getAttribute !== "function") return "";
+  if (options?.legacyImageRendering === true) {
+    const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
+    if (safeSrc === null) return "";
+    const alt = (node.getAttribute("alt") ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/([[\]])/g, "\\$1");
+    return `![${alt}](${safeSrc})`;
+  }
   const candidates = collectImageRawSrcCandidates(node);
   let safeSrc: string | null = null;
   for (const rawSrc of candidates) {
@@ -711,11 +720,7 @@ function formatMarkdownImage(
   const rawAlt = (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim();
   const alt = rawAlt.replace(/([[\]])/g, "\\$1");
   if (safeSrc === null) {
-    if (
-      options?.preserveUnresolvedCidAlt !== false &&
-      rawAlt.length > 0 &&
-      candidates.some((c) => /^cid:/i.test(c))
-    ) {
+    if (rawAlt.length > 0 && candidates.some((c) => /^cid:/i.test(c))) {
       return escapeMarkdownLiteralText(rawAlt);
     }
     return "";
@@ -928,7 +933,7 @@ export function parseInboundNewsletter(
       ? ""
       : hasHtml
         ? htmlToCleanMarkdown(parsed.html ?? "", undefined, {
-            preserveUnresolvedCidAlt: false,
+            legacyImageRendering: true,
           })
         : markdownBody;
 
