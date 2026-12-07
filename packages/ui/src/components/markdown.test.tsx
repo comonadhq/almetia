@@ -170,6 +170,18 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     ).toBe("image");
     expect(detectLossyMarkdown("Note[^1]\n\n[^1]: Footnote")).toBe("footnote");
     expect(detectLossyMarkdown("<div>raw html</div>")).toBe("html");
+    expect(detectLossyMarkdown("Hello \\[^1\\]")).toBeNull();
+    expect(detectLossyMarkdown("a\\<b>literal")).toBeNull();
+    expect(detectLossyMarkdown("> - [x] done")).toBe("task_list");
+    expect(detectLossyMarkdown("  - [ ] nested task")).toBe("task_list");
+    expect(detectLossyMarkdown("![alt\nline](https://example.com/a.png)")).toBe(
+      "image",
+    );
+    expect(detectLossyMarkdown("![alt][img-ref]")).toBe("image");
+    expect(detectLossyMarkdown("#### Heading four")).toBeNull();
+    expect(roundTripWysiwyg("#### Heading four")).toBe("#### Heading four");
+    expect(roundTripWysiwyg("##### Heading five")).toBe("##### Heading five");
+    expect(roundTripWysiwyg("###### Heading six")).toBe("###### Heading six");
   });
 
   test("opens normal B15 corpus Markdown in WYSIWYG without no-op onChange and preserves links, tables, code, and Unicode across mode toggles", async () => {

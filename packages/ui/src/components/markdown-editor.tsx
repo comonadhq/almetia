@@ -124,7 +124,7 @@ export interface MarkdownEditorProps {
 function buildMarkdownBaseExtensions() {
   return [
     StarterKit.configure({
-      heading: { levels: [1, 2, 3] },
+      heading: { levels: [1, 2, 3, 4, 5, 6] },
       link: {
         openOnClick: false,
         autolink: true,
@@ -678,6 +678,9 @@ const WYSIWYG_PROSE_CLASSES = cn(
   "[&_.ProseMirror_h1]:mt-4 [&_.ProseMirror_h1]:mb-2 [&_.ProseMirror_h1]:text-lg [&_.ProseMirror_h1]:font-semibold [&_.ProseMirror_h1:first-child]:mt-0",
   "[&_.ProseMirror_h2]:mt-3.5 [&_.ProseMirror_h2]:mb-1.5 [&_.ProseMirror_h2]:text-base [&_.ProseMirror_h2]:font-semibold [&_.ProseMirror_h2:first-child]:mt-0",
   "[&_.ProseMirror_h3]:mt-3 [&_.ProseMirror_h3]:mb-1 [&_.ProseMirror_h3]:text-sm [&_.ProseMirror_h3]:font-semibold [&_.ProseMirror_h3:first-child]:mt-0",
+  "[&_.ProseMirror_h4]:mt-2.5 [&_.ProseMirror_h4]:mb-1 [&_.ProseMirror_h4]:text-sm [&_.ProseMirror_h4]:font-medium [&_.ProseMirror_h4:first-child]:mt-0",
+  "[&_.ProseMirror_h5]:mt-2 [&_.ProseMirror_h5]:mb-1 [&_.ProseMirror_h5]:text-xs [&_.ProseMirror_h5]:font-semibold [&_.ProseMirror_h5:first-child]:mt-0",
+  "[&_.ProseMirror_h6]:mt-2 [&_.ProseMirror_h6]:mb-1 [&_.ProseMirror_h6]:text-xs [&_.ProseMirror_h6]:font-medium [&_.ProseMirror_h6]:text-muted-foreground [&_.ProseMirror_h6:first-child]:mt-0",
   "[&_.ProseMirror_ul]:my-2 [&_.ProseMirror_ul]:list-disc [&_.ProseMirror_ul]:pl-5",
   "[&_.ProseMirror_ol]:my-2 [&_.ProseMirror_ol]:list-decimal [&_.ProseMirror_ol]:pl-5",
   "[&_.ProseMirror_blockquote]:my-2 [&_.ProseMirror_blockquote]:border-l-2 [&_.ProseMirror_blockquote]:border-border [&_.ProseMirror_blockquote]:pl-3 [&_.ProseMirror_blockquote]:text-muted-foreground",

@@ -31,11 +31,12 @@ interface CodeFence {
   readonly length: number;
 }
 
-const IMAGE_RE = /!\[[^\]]*\]\([^)]+\)/;
+const IMAGE_RE = /!\[[\s\S]*?\]\([^)\n]+\)|!\[[\s\S]*?\]\[[^\]]*\]/;
 const RAW_HTML_TAG_RE = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/;
-const FOOTNOTE_REF_RE = /\[\^[^\]]+\]/;
-const REF_LINK_DEF_RE = /^[ ]{0,3}\[[^\]^][^\]]*\]:[ \t]+\S+/;
-const TASK_LIST_RE = /^[ ]{0,3}(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]+/;
+const FOOTNOTE_REF_RE = /\[\^[^\]\s]+\]/;
+const REF_LINK_DEF_RE = /^(?: {0,3}> ?)*[ ]{0,3}\[[^\]^][^\]]*\]:[ \t]+\S+/;
+const TASK_LIST_RE =
+  /^(?: {0,3}> ?)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\](?:[ \t]+|$)/;
 
 function matchFenceStart(line: string): CodeFence | null {
   const stripped = line.replace(/^(?: {0,3}> ?)* {0,3}/, "");
@@ -68,27 +69,60 @@ function isFenceEnd(line: string, fence: CodeFence): boolean {
   return /^[ \t]*$/.test(stripped.slice(count));
 }
 
-function stripInlineCodeSpans(line: string): string {
-  let out = "";
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === "`" && (i === 0 || line[i - 1] !== "\\")) {
-      let ticks = 0;
-      while (i + ticks < line.length && line[i + ticks] === "`") {
-        ticks += 1;
+function findMatchingBacktickRun(
+  text: string,
+  from: number,
+  runLen: number,
+): number {
+  let i = from;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let count = 0;
+      while (i + count < text.length && text[i + count] === "`") {
+        count += 1;
       }
-      const closeMarker = "`".repeat(ticks);
-      const closeIdx = line.indexOf(closeMarker, i + ticks);
-      if (closeIdx !== -1) {
-        i = closeIdx + ticks;
-        out += " ";
-        continue;
+      if (count === runLen) {
+        return i;
       }
-      out += closeMarker;
-      i += ticks;
+      i += count;
       continue;
     }
-    out += line[i] ?? "";
+    i += 1;
+  }
+  return -1;
+}
+
+function stripInlineCodeAndEscapes(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next !== "\n") {
+        out += "  ";
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      let run = 0;
+      while (i + run < text.length && text[i + run] === "`") {
+        run += 1;
+      }
+      const closeIdx = findMatchingBacktickRun(text, i + run, run);
+      if (closeIdx !== -1) {
+        for (let k = i; k < closeIdx + run; k += 1) {
+          out += text[k] === "\n" ? "\n" : " ";
+        }
+        i = closeIdx + run;
+        continue;
+      }
+      out += "`".repeat(run);
+      i += run;
+      continue;
+    }
+    out += ch ?? "";
     i += 1;
   }
   return out;
@@ -103,13 +137,18 @@ export function detectLossyMarkdown(
   }
 
   const lines = markdown.split("\n");
+  const nonFencedLines: string[] = [];
   let activeFence: CodeFence | null = null;
+  let prevBlankOrStart = true;
+  let inIndentedCode = false;
 
   for (const line of lines) {
     if (activeFence !== null) {
       if (isFenceEnd(line, activeFence)) {
         activeFence = null;
+        prevBlankOrStart = false;
       }
+      nonFencedLines.push("");
       continue;
     }
 
@@ -119,8 +158,23 @@ export function detectLossyMarkdown(
         return "tilde_fence";
       }
       activeFence = opened;
+      inIndentedCode = false;
+      prevBlankOrStart = false;
+      nonFencedLines.push("");
       continue;
     }
+
+    const isBlank = /^[ \t]*$/.test(line);
+    const isIndented = /^(?: {4}|\t)/.test(line);
+    if (isIndented && (prevBlankOrStart || inIndentedCode)) {
+      inIndentedCode = true;
+      nonFencedLines.push("");
+      continue;
+    }
+    if (!isBlank) {
+      inIndentedCode = false;
+    }
+    prevBlankOrStart = isBlank;
 
     if (REF_LINK_DEF_RE.test(line)) {
       return "reference_link";
@@ -128,17 +182,18 @@ export function detectLossyMarkdown(
     if (TASK_LIST_RE.test(line)) {
       return "task_list";
     }
+    nonFencedLines.push(line);
+  }
 
-    const nonCode = stripInlineCodeSpans(line);
-    if (IMAGE_RE.test(nonCode)) {
-      return "image";
-    }
-    if (FOOTNOTE_REF_RE.test(nonCode)) {
-      return "footnote";
-    }
-    if (RAW_HTML_TAG_RE.test(nonCode)) {
-      return "html";
-    }
+  const sanitized = stripInlineCodeAndEscapes(nonFencedLines.join("\n"));
+  if (IMAGE_RE.test(sanitized)) {
+    return "image";
+  }
+  if (FOOTNOTE_REF_RE.test(sanitized)) {
+    return "footnote";
+  }
+  if (RAW_HTML_TAG_RE.test(sanitized)) {
+    return "html";
   }
 
   return null;
