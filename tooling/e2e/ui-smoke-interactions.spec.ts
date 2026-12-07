@@ -16,37 +16,40 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await signInPortal(page, seeded.email);
 
       await page.setViewportSize({ width: 375, height: 500 });
-      await page.route("**/trpc/highlights.list*", async (route) => {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            result: {
-              data: {
-                json: {
-                  highlights: [
-                    {
-                      id: "11111111-1111-4111-8111-111111111111",
-                      documentId: seeded.documentId,
-                      text: "In the half-hour from 09:30 GMT on Wed 25 Nov 2026, gas was Great Britain's largest source of electricity at 17.9 GW (41% of generation). Gas supplied 41% and nuclear supplied 12% of total demand across the national grid.",
-                      note: null,
-                      color: "yellow",
-                      locationStart: null,
-                      provenance: null,
-                      attributedTo: null,
-                      attributedWork: null,
-                      attributedUrl: null,
-                      attributedLocator: null,
-                      convertedFromDocumentId: null,
-                      anchor: null,
-                      isFavorite: false,
-                      createdAt: "2026-12-01T10:00:00.000Z",
-                    },
-                  ],
-                },
-              },
+      await page.route("**/trpc/today.summary*", async (route) => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        if (
+          typeof payload === "object" &&
+          payload !== null &&
+          "result" in payload &&
+          typeof payload.result === "object" &&
+          payload.result !== null &&
+          "data" in payload.result &&
+          typeof payload.result.data === "object" &&
+          payload.result.data !== null &&
+          "json" in payload.result.data &&
+          typeof payload.result.data.json === "object" &&
+          payload.result.data.json !== null
+        ) {
+          payload.result.data.json.recentHighlights = [
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              documentId: seeded.documentId,
+              sourceTitle: "National Grid Report",
+              text: "In the half-hour from 09:30 GMT on Wed 25 Nov 2026, gas was Great Britain's largest source of electricity at 17.9 GW (41% of generation). Gas supplied 41% and nuclear supplied 12% of total demand across the national grid.",
+              note: null,
+              provenance: null,
+              attributedTo: null,
+              attributedWork: null,
+              createdAt: "2026-12-01T10:00:00.000Z",
             },
-          }),
+          ];
+        }
+        await route.fulfill({
+          response,
+          contentType: "application/json",
+          body: JSON.stringify(payload),
         });
       });
       await page.goto("/", { waitUntil: "networkidle" });
@@ -84,7 +87,7 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       });
       expect(layoutMetrics.mainOverflow).toBe("visible/visible");
       expect(layoutMetrics.bleedsIntoBottomPadding).toBe(false);
-      await page.unroute("**/trpc/highlights.list*");
+      await page.unroute("**/trpc/today.summary*");
 
       const navTrigger = page.getByRole("button", { name: "Open navigation" });
       await expect(navTrigger).toBeVisible();
