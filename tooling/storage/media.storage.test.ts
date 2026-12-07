@@ -399,7 +399,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     );
     const app = buildApp();
 
-    // 1. REST /v1: reserve -> early finalize (409 retryable) -> PUT PNG -> finalize -> repeat finalize -> reuse URL blocked -> resolve
     const pngBytes = makePng(120, 80, 1);
     const pngHash = sha256Hex(pngBytes);
     const restReserve = await app.request("/v1/media/uploads", {
@@ -464,7 +463,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     expect(finalized.media.contentHash).toBe(pngHash);
     expect(finalized.media.expiresAt).toBeNull();
 
-    // Lost-response repeat finalize returns the exact same canonical ID.
     const repeatFinalize = await app.request("/v1/media/finalize", {
       method: "POST",
       headers: {
@@ -482,7 +480,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     );
     expect(repeated.media.id).toBe(reserved.mediaId);
 
-    // Reusing the signed upload URL after finalize cannot overwrite the ready object.
     const overwriteAttempt = await uploadToSignedUrl(
       reserved.uploadUrl,
       "image/png",
@@ -511,7 +508,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       Array.from(pngBytes),
     );
 
-    // 2. tRPC /trpc: verify JPEG, GIF, WebP, and AVIF uploads round-trip cleanly.
     const formats: readonly {
       readonly mimeType:
         "image/jpeg" | "image/gif" | "image/webp" | "image/avif";
@@ -590,7 +586,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       expect(finData.media.height).toBe(fmt.height);
     }
 
-    // 3. MCP /mcp: owner PAT exercises media_create_upload -> media_finalize -> media_resolve.
     const ownerPat = `alm_pat_b06_owner_${randomUUID().replaceAll("-", "")}`;
     await spaceDb.client`
       insert into private.api_tokens (space_id, name, token_hash, scopes)
@@ -665,7 +660,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     );
     expect(mcpResolvedData.items).toHaveLength(1);
 
-    // 4. Reject SVG, 1x1 tracker, MIME spoof, hash mismatch, truncated PNG -> purge deletes rejected Storage objects.
     const badPayloads: readonly {
       readonly declaredMime: "image/png" | "image/jpeg";
       readonly bytes: Uint8Array;
@@ -736,7 +730,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       expect(await storageObjectExists(key)).toBe(false);
     }
 
-    // 5. Lapsed Space: reserve + finalize return 402 PAYMENT_REQUIRED while resolve stays 200 OK.
     const preLapseReserve = await app.request("/v1/media/uploads", {
       method: "POST",
       headers: {
@@ -897,7 +890,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     const winnerKey = `${spaceA.spaceId}/${canonicalId}`;
     const loserKey = `${spaceA.spaceId}/${loserId}`;
 
-    // Repeat finalize on the losing media ID still returns the canonical ID.
     const normalApp = buildApp();
     const repeatLoser = await normalApp.request("/v1/media/finalize", {
       method: "POST",
@@ -930,7 +922,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     expect(await storageObjectExists(winnerKey)).toBe(true);
     expect(await storageObjectExists(loserKey)).toBe(false);
 
-    // Identical bytes in Space B get an independent canonical ID and cannot resolve Space A's media.
     const upBRes = await normalApp.request("/v1/media/uploads", {
       method: "POST",
       headers: {
@@ -1048,7 +1039,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       documentId: grantedDoc.documentId,
       snapshotId: grantedDoc.snapshotId,
     });
-    // Also link grantedMedia to sharedDoc via deduplication upload!
     const sharedMedia = await uploadAndFinalize(grantedBytes, "image/png", {
       documentId: sharedDoc.documentId,
       snapshotId: sharedDoc.snapshotId,
@@ -1066,7 +1056,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     );
     expect(unattachedMedia.media.expiresAt).not.toBeNull();
 
-    // Agent Grant A: documents:read ONLY -> denied media.resolve and omitted in MCP tools/list.
     const docsOnlyPat = `alm_pat_b06_docs_only_${randomUUID().replaceAll("-", "")}`;
     const docsOnlyTok = await spaceDb.client<{ readonly id: string }[]>`
       insert into private.api_tokens (space_id, name, token_hash, scopes)
@@ -1112,7 +1101,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       ).result?.tools?.map((t) => t.name) ?? [];
     expect(docsOnlyTools).not.toContain("media_resolve");
 
-    // Agent Grant B: source:read -> resolves ONLY grantedMedia (hides inboxMedia and unattachedMedia) and blocks write doors.
     const sourceReadPat = `alm_pat_b06_source_read_${randomUUID().replaceAll("-", "")}`;
     const sourceReadTok = await spaceDb.client<{ readonly id: string }[]>`
       insert into private.api_tokens (space_id, name, token_hash, scopes)
@@ -1180,7 +1168,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     });
     expect(revokedResolve.status).toBe(403);
 
-    // Space export vs Project export + binary ZIP integrity + legacy V1 restore.
     const spaceExportRes = await app.request("/v1/export", {
       method: "POST",
       headers: {
@@ -1198,7 +1185,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       [grantedMedia.media.id, inboxMedia.media.id].sort(),
     );
 
-    // Download each blob from real Storage, verify SHA-256, and encode binary ZIP.
     const zipEntries: (
       | { readonly path: string; readonly content: string }
       | { readonly path: string; readonly bytes: Uint8Array }
@@ -1225,7 +1211,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     );
     expect(manifestInZip).not.toContain("token=");
 
-    // Project export includes ONLY grantedMedia (zero leak of inboxMedia!).
     const projectExportRes = await app.request("/v1/export", {
       method: "POST",
       headers: {
@@ -1245,7 +1230,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       grantedMedia.media.id,
     ]);
 
-    // Legacy V1 restore (manifest missing media/mediaIds) succeeds without clobbering existing live links.
     const legacyManifest = {
       ...spaceBundle.manifest,
       snapshots: spaceBundle.manifest.snapshots.map(
@@ -1268,7 +1252,6 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
     `;
     expect(postRestoreLinks[0]?.count).toBe(2);
 
-    // Soft-delete first shared Document -> media stays alive in Storage; soft-delete second -> purged from Storage!
     const delDoc1 = await app.request("/v1/documents", {
       method: "DELETE",
       headers: {
@@ -1303,13 +1286,11 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
       false,
     );
 
-    // Space delete: remaining ready objects (inboxMedia + unattachedMedia) survive in purge queue and get physically deleted!
     expect(await storageObjectExists(inboxMedia.media.storageKey)).toBe(true);
     expect(await storageObjectExists(unattachedMedia.media.storageKey)).toBe(
       true,
     );
 
-    // Fail-closed export check: deleting an object out-of-band causes export.create to return 502 instead of shipping a partial export.
     const missingDoc = await seedDocumentAndSnapshot(
       owner.spaceId,
       "Missing Object Export Doc",

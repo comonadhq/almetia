@@ -3532,7 +3532,6 @@ select throws_ok(
 
 reset role;
 
--- Soft-delete shared Document 1: media_shared stays alive because Document 2 still links to it.
 update public.documents set deleted_at = now() where id = (select doc_granted from _b06);
 
 select is(
@@ -3555,7 +3554,6 @@ select throws_ok(
   'document_media_links rejects attaching media to a soft-deleted Document'
 );
 
--- Soft-delete Snapshot on Document 2: media_snap_only was linked only to that Snapshot -> retires + enqueues!
 update public.document_snapshots set deleted_at = now() where id = (select snap_shared from _b06);
 
 select is(
@@ -3610,7 +3608,6 @@ select throws_ok(
   'document_media_links rejects linking an already-retired document_media row'
 );
 
--- Lapsed Space: reads stay open, writes are blocked by restrictive entitlement policies.
 update public.spaces set plan = 'lapsed' where id = (select space_a from _b06);
 select set_config('request.jwt.claim.sub', 'b0600001-1111-4111-8111-111111111111', true);
 select set_config('request.jwt.claims', '{"sub":"b0600001-1111-4111-8111-111111111111","role":"authenticated"}', true);
@@ -3641,7 +3638,6 @@ select throws_ok(
 
 reset role;
 
--- Expiry sweeps (15m pending vs 24h unattached ready) + purge lease claiming, backoff, and terminal failure retention.
 select is(
   (select private.expire_stale_document_media(100, now() + interval '20 minutes')),
   2,
@@ -3666,7 +3662,6 @@ select is(
   'attached ready media stays live after +25h expiry sweep'
 );
 
--- Space C delete with a pending upload delays purge available_at until expires_at and respects transaction rollback.
 update public.document_media
    set deleted_at = null,
        retirement_reason = null,
@@ -3695,7 +3690,6 @@ select is(
   'rolling back Space C deletion also rolls back its private.document_media_purge_queue entry'
 );
 
--- Purge queue claiming, non-overlap, lease expiry reclaim, backoff, max_attempts failed retention, and completion.
 create temp table _b06_claimed as
 select * from private.claim_media_purge_batch(2, 120, now());
 
@@ -3767,7 +3761,6 @@ select is(
   'fail_media_purge transitions row to terminal failed status at max_attempts and retains it for inspection'
 );
 
--- Lease expiry reclaim: crashed worker processing row becomes reclaimable after leased_until elapses.
 do $b06_lease_reclaim$
 declare
   s_a uuid;
@@ -3800,7 +3793,6 @@ select is(
   'abandoned processing purge row is reclaimed cleanly once leased_until elapses'
 );
 
--- Expired unattached ready media rejects attachment before expiry cron runs, and 200-per-Document cap enforces 54000.
 do $b06_cap_seed$
 declare
   s_c uuid;
