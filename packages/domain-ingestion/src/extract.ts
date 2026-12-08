@@ -3345,7 +3345,7 @@ function escapePlainTextHtml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function plainTextToSanitizedHtml(content: string): string {
+export function plainTextToSanitizedHtml(content: string): string {
   const normalized = content.replace(/\r\n?/g, "\n").trim();
   if (normalized.length === 0) return "";
   return normalized

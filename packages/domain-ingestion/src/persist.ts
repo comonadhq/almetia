@@ -42,6 +42,7 @@ import {
   escapeMarkdownHtmlTags,
   extractHtmlImageUrls,
   extractMarkdownImageUrls,
+  plainTextToSanitizedHtml,
   rewriteMarkdownImageUrls,
   sanitize,
   sanitizeMarkdown,
@@ -718,11 +719,12 @@ function buildSnapshotContentWithStagedMedia(input: {
       input.rawHtmlContent,
       input.sourceBaseUrl ?? undefined,
     );
+    const cleanedMarkdown = sanitizeMarkdown(normalizedMixed, {
+      allowEmbeddedPlaceholders,
+    });
     snapshotContent = {
-      sanitizedHtml: sanitize(input.rawHtmlContent, input.sourceBaseUrl),
-      markdownContent: sanitizeMarkdown(normalizedMixed, {
-        allowEmbeddedPlaceholders,
-      }),
+      sanitizedHtml: plainTextToSanitizedHtml(cleanedMarkdown),
+      markdownContent: cleanedMarkdown,
     };
   } else {
     snapshotContent = {

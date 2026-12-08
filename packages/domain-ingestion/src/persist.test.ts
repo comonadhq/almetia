@@ -1603,4 +1603,81 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       'src="https://example.test/posts/relative-html/p.png"',
     );
   });
+
+  test("does not emit external media or live img tags in sanitizedHtml for literal HTML inside Readwise Markdown code blocks or code spans", async () => {
+    const fencedSample = [
+      "```html",
+      '<img src="https://example.test/sample.png">',
+      "```",
+    ].join("\n");
+    const indentedSample = [
+      "# Guide",
+      "",
+      '    <img src="https://example.test/indented.png">',
+    ].join("\n");
+    const inlineSample =
+      'Use `<img src="https://example.test/inline.png">` in HTML.';
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-fenced-code-img-1",
+          title: "Fenced HTML Image Sample",
+          source_url: "https://example.test/posts/fenced-img",
+          category: "article",
+          location: "new",
+          html_content: fencedSample,
+        },
+        {
+          id: "rw-v3-indented-code-img-1",
+          title: "Indented HTML Image Sample",
+          source_url: "https://example.test/posts/indented-img",
+          category: "article",
+          location: "new",
+          html_content: indentedSample,
+        },
+        {
+          id: "rw-v3-inline-code-img-1",
+          title: "Inline HTML Image Sample",
+          source_url: "https://example.test/posts/inline-img",
+          category: "article",
+          location: "new",
+          html_content: inlineSample,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(3);
+    for (const [idx, expectedMd] of [
+      fencedSample,
+      indentedSample,
+      inlineSample,
+    ].entries()) {
+      const target = createdSnapshots[idx];
+      if (target === undefined) throw new Error("Expected snapshot target");
+      expect(target.hasExternalMedia).toBe(false);
+      const [snap] = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({
+              markdownContent: documentSnapshots.markdownContent,
+              sanitizedHtml: documentSnapshots.sanitizedHtml,
+            })
+            .from(documentSnapshots)
+            .where(eq(documentSnapshots.id, target.snapshotId)),
+      );
+      expect(snap?.markdownContent).toBe(expectedMd);
+      expect(snap?.sanitizedHtml).not.toContain("<img");
+    }
+  });
 });
