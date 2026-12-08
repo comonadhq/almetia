@@ -243,10 +243,10 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
 
   test("preserves backslash-escaped Markdown delimiters before emphasis stripping", () => {
     const md =
-      "Compute \\*x\\* and \\_y\\_ and \\~\\~z\\~\\~ with *real italic* literally.";
+      "Compute \\*x\\* and \\_y\\_ and \\~\\~z\\~\\~ and \\<tag> and \\&copy; and \\=== with *real italic* literally.";
     const projected = projectMarkdownToReaderText(md);
     expect(projected.plainText).toBe(
-      "Compute *x* and _y_ and ~~z~~ with real italic literally.",
+      "Compute *x* and _y_ and ~~z~~ and <tag> and &copy; and === with real italic literally.",
     );
   });
 

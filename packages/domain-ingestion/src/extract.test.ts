@@ -2705,11 +2705,28 @@ describe("@almetia/domain-ingestion", () => {
 
     const cleanedEmail = sanitizeMarkdown(emailAngleCaption);
     expect(cleanedEmail).toBe(
-      "![x <42@example.com\\>](https://example.com/a.png)",
+      "![x \\<42@example.com>](https://example.com/a.png)",
     );
     expect(projectMarkdownToReaderText(cleanedEmail).plainText).toBe(
       "x <42@example.com>",
     );
     expect(sanitizeMarkdown(cleanedEmail)).toBe(cleanedEmail);
+
+    const entityInLinkCaption =
+      "![[x &amp;copy;](https://example.com)](https://example.com/a.png)";
+    const uriAutolinkInLinkCaption =
+      "![[x &lt;https://example.com&gt;](https://example.com)](https://example.com/a.png)";
+
+    const cleanedEntityInLink = sanitizeMarkdown(entityInLinkCaption);
+    expect(projectMarkdownToReaderText(cleanedEntityInLink).plainText).toBe(
+      "x &copy;",
+    );
+    expect(sanitizeMarkdown(cleanedEntityInLink)).toBe(cleanedEntityInLink);
+
+    const cleanedUriInLink = sanitizeMarkdown(uriAutolinkInLinkCaption);
+    expect(projectMarkdownToReaderText(cleanedUriInLink).plainText).toBe(
+      "x <https://example.com>",
+    );
+    expect(sanitizeMarkdown(cleanedUriInLink)).toBe(cleanedUriInLink);
   });
 });

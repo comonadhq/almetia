@@ -408,10 +408,14 @@ function projectInlineMarkdown(raw: string): {
       fillMeta(body.length, { ...EMPTY_INLINE_META, code: true }),
     );
   });
-  state = applyRegexWithMeta(state, /\\([\\`*_{}[\]()#+\-.!>~|])/g, (match) => {
-    const escaped = match[1] ?? "";
-    return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
-  });
+  state = applyRegexWithMeta(
+    state,
+    /\\([\\`*_{}[\]()#+\-.!>~|<&=])/g,
+    (match) => {
+      const escaped = match[1] ?? "";
+      return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
+    },
+  );
   state = applyRegexWithMeta(
     state,
     /!\[([^\]]*)\]\([^)]*\)/g,

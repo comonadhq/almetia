@@ -36,6 +36,14 @@
       "obligation": "B07-VALIDATE-1"
     },
     {
+      "path": "packages/schemas/src/reader-text.ts",
+      "obligation": "B07-PARITY-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.test.ts",
+      "obligation": "B07-PARITY-1"
+    },
+    {
       "path": "packages/domain-ingestion/src/extract.ts",
       "obligation": "B07-EXTRACT-1"
     },

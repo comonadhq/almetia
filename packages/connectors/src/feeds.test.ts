@@ -1597,7 +1597,7 @@ After.]]></description>
 
     expect(
       normalizeCommonMarkReferenceImages(autolinkAndEntity, () => true),
-    ).toBe("![A B <42@example.com\\> &amp;copy;](https://example.com/a.png)");
+    ).toBe("![A B \\<42@example.com> \\&copy;](https://example.com/a.png)");
   });
 
   test("classifies HTML with multiline quoted attributes and multiline comments as HTML without leaking attribute text as Markdown", () => {
