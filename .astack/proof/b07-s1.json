@@ -116,6 +116,14 @@
       "obligation": "B07-SOURCES-1"
     },
     {
+      "path": "packages/connectors/src/image-verify.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "packages/connectors/src/index.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
       "path": "packages/jobs/src/dispatch.ts",
       "obligation": "B07-REHOST-1"
     },
