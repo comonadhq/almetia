@@ -30,6 +30,9 @@ function installSidepanelMock(stored: Record<string, unknown>) {
       tab: WebExtTab,
     ) => void
   >();
+  const storageChangedListeners = new Set<
+    (changes: Record<string, WebExtStorageChange>, areaName: string) => void
+  >();
 
   const mockChrome: WebExtApi = {
     storage: {
@@ -49,6 +52,14 @@ function installSidepanelMock(stored: Record<string, unknown>) {
         async remove(keys) {
           const list = typeof keys === "string" ? [keys] : keys;
           for (const k of list) store.delete(k);
+        },
+      },
+      onChanged: {
+        addListener(fn) {
+          storageChangedListeners.add(fn);
+        },
+        removeListener(fn) {
+          storageChangedListeners.delete(fn);
         },
       },
     },
@@ -110,6 +121,13 @@ function installSidepanelMock(stored: Record<string, unknown>) {
     activateOtherWindowTab(tabId: number, windowId: number) {
       for (const fn of activatedListeners) {
         fn({ tabId, windowId });
+      }
+    },
+    removeConfig() {
+      const prev = store.get(STORAGE_KEY_CONFIG);
+      store.delete(STORAGE_KEY_CONFIG);
+      for (const fn of storageChangedListeners) {
+        fn({ [STORAGE_KEY_CONFIG]: { oldValue: prev } }, "local");
       }
     },
     navigateTab(nextTab: WebExtTab) {
@@ -592,5 +610,72 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
     } finally {
       Reflect.set(globalThis, "fetch", prevFetch);
     }
+  });
+
+  test("returns open Sidepanel to setup view and clears saved page state when disconnected elsewhere", async () => {
+    const mock = installSidepanelMock({
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_sidepanel_disconnect",
+      },
+    });
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                title: "Deep Work Essay",
+                canonicalUrl: "https://example.invalid/deep-work",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents/detail")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              title: "Deep Work Essay",
+              canonicalUrl: "https://example.invalid/deep-work",
+              readingStatus: "inbox",
+              fetchStatus: "ready",
+            },
+            highlights: [],
+            projects: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    render(<ClipperSidepanel fetchImpl={fetchImpl} />);
+    await waitFor(() => {
+      expect(screen.getByText("Deep Work Essay")).toBeTruthy();
+      expect(screen.getByText("Saved")).toBeTruthy();
+    });
+
+    mock.removeConfig();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Sign in with Almetia" }),
+      ).toBeTruthy();
+      expect(screen.queryByText("Deep Work Essay")).toBeNull();
+    });
   });
 });

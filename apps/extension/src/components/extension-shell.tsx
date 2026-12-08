@@ -577,9 +577,33 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       }
       if (STORAGE_KEY_CONFIG in changes) {
         void readExtensionConfig(webext.storage.local).then((nextConfig) => {
-          if (!cancelled) {
-            setActiveConfig(nextConfig);
-            activeConfigRef.current = nextConfig;
+          if (cancelled) return;
+          const prevConfig = activeConfigRef.current;
+          setActiveConfig(nextConfig);
+          activeConfigRef.current = nextConfig;
+          if (nextConfig === null) {
+            tabGenRef.current += 1;
+            setToken("");
+            setProjects([]);
+            setSelectedProjectId(INBOX_PROJECT_VALUE);
+            setExistingDoc(null);
+            setPageHighlights([]);
+            setOutcome(null);
+            setDisconnectOpen(false);
+            setView("setup");
+          } else {
+            setToken(nextConfig.token);
+            setApiBaseUrl(nextConfig.apiBaseUrl);
+            setPortalBaseUrl(derivePortalBaseUrl(nextConfig));
+            if (prevConfig === null) {
+              setView("main");
+              void syncActiveTabState(nextConfig, false);
+            } else if (
+              prevConfig.token !== nextConfig.token ||
+              prevConfig.spaceId !== nextConfig.spaceId
+            ) {
+              void syncActiveTabState(nextConfig, false);
+            }
           }
         });
       }
