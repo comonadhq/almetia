@@ -406,4 +406,77 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
     expect(queue[0]?.status).toBe("polling");
     expect(queue[0]?.payloadBlobKey).toBeNull();
   });
+
+  test("never flushes Space A queued captures into Space B after account switch", async () => {
+    const env = createFakeBackgroundEnv({
+      apiBaseUrl: "https://api.almetia.com",
+      token: "alm_pat_space_a",
+      spaceName: "Space A",
+    });
+    const payloadStore = createMemoryPayloadStore();
+
+    let captureAuthHeaders: string[] = [];
+    const controllerA = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Private to Space A</p></article>",
+          htmlByteSize: 43,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    await controllerA.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://private-a.example.invalid/doc",
+      mode: "page_as_seen",
+    });
+    const queuedByA = await readOfflineQueue(env.api.storage.local);
+    expect(queuedByA.length).toBe(1);
+
+    await env.api.storage.local.set({
+      almetia_clipper_config_v1: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_space_b",
+        spaceName: "Space B",
+        spaceId: "22222222-2222-4222-8222-222222222222",
+      },
+    });
+
+    const controllerB = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (url.endsWith("/v1/captures/page")) {
+          captureAuthHeaders.push(headers.get("Authorization") ?? "");
+          return new Response(
+            JSON.stringify({
+              captureEventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              documentId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+              uploadId: null,
+              mode: "page_as_seen",
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      },
+    });
+
+    await controllerB.handleFlushQueue(true);
+    expect(captureAuthHeaders).toEqual([]);
+  });
 });

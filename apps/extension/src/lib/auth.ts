@@ -348,16 +348,19 @@ export async function authenticateExtension(
       authStatus: "valid",
     };
 
+    let spaceId: string | null = null;
     let spaceName: string | null = null;
     try {
       const space = await testApiConnection(draftConfig, fetchImpl);
+      spaceId = space.id;
       spaceName = space.name;
     } catch {
+      spaceId = null;
       spaceName = null;
     }
 
     const saved = await saveExtensionConfig(
-      { ...draftConfig, spaceName },
+      { ...draftConfig, spaceId, spaceName },
       webext.storage.local,
     );
     return { kind: "connected", config: saved };

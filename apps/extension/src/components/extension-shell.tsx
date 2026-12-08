@@ -99,6 +99,7 @@ import {
   validateClippableUrl,
 } from "../lib/clipper";
 import {
+  clearOfflineQueue,
   createIndexedDbPayloadStore,
   createMemoryPayloadStore,
   discardOfflineQueueEntry,
@@ -108,6 +109,7 @@ import {
   flushOfflineQueue,
   OFFLINE_QUEUE_ALARM_NAME,
   type OfflineQueueEntry,
+  purgeForeignOfflineQueueEntries,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
   retryOfflineQueueEntry,
@@ -698,8 +700,17 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         setToken(outcomeResult.config.token);
         setView("main");
         await webext.action.setBadgeText({ text: "" });
+        await purgeForeignOfflineQueueEntries(
+          {
+            storage: webext.storage.local,
+            payloadStore: createDefaultPayloadStore(),
+          },
+          outcomeResult.config,
+        );
         const resumed = await resumeAuthPausedQueueEntries(
           webext.storage.local,
+          Date.now,
+          outcomeResult.config,
         );
         if (resumed > 0) {
           if (
@@ -719,8 +730,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               force: true,
             });
           }
-          setQueueEntries(await readOfflineQueue(webext.storage.local));
         }
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
         const tabResult = await queryActiveTab(webext);
         setActiveTab(tabResult.tab);
         void hydratePageAndProjects(
@@ -775,11 +786,22 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       };
       const space = await testApiConnection(candidate, effectiveFetch);
       const saved = await saveExtensionConfig(
-        { ...candidate, spaceName: space.name },
+        { ...candidate, spaceId: space.id, spaceName: space.name },
         webext.storage.local,
       );
       await webext.action.setBadgeText({ text: "" });
-      const resumed = await resumeAuthPausedQueueEntries(webext.storage.local);
+      await purgeForeignOfflineQueueEntries(
+        {
+          storage: webext.storage.local,
+          payloadStore: createDefaultPayloadStore(),
+        },
+        saved,
+      );
+      const resumed = await resumeAuthPausedQueueEntries(
+        webext.storage.local,
+        Date.now,
+        saved,
+      );
       if (resumed > 0) {
         if (
           useBackgroundTransport &&
@@ -798,8 +820,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             force: true,
           });
         }
-        setQueueEntries(await readOfflineQueue(webext.storage.local));
       }
+      setQueueEntries(await readOfflineQueue(webext.storage.local));
       setActiveConfig(saved);
       setView("main");
       const tabResult = await queryActiveTab(webext);
@@ -818,12 +840,20 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   async function handleDisconnect() {
     const webext = tryGetWebExtApi();
     if (webext !== null) {
+      await clearOfflineQueue({
+        storage: webext.storage.local,
+        payloadStore: createDefaultPayloadStore(),
+      });
+      await webext.storage.local.remove([STORAGE_KEY_PROJECTS_CACHE]);
       await clearExtensionConfig(webext.storage.local);
+      await webext.action.setBadgeText({ text: "" });
     }
     setActiveConfig(null);
     setToken("");
     setApiBaseUrl(DEFAULT_API_BASE_URL);
     setPortalBaseUrl(DEFAULT_PORTAL_BASE_URL);
+    setProjects([]);
+    setQueueEntries([]);
     setExistingDoc(null);
     setPageHighlights([]);
     setOutcome(null);
@@ -995,6 +1025,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             projectId: chosenProjectId,
             highlightText: trimmedSel,
             highlightNote: note.trim().length > 0 ? note.trim() : undefined,
+            ownerSpaceId: activeConfig.spaceId ?? null,
+            ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             captureEventId: submitted.captureEventId,
             initialStatus: "polling",
           },
@@ -1055,6 +1087,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               transcriptText.trim().length > 0
                 ? transcriptText.trim()
                 : undefined,
+            ownerSpaceId: activeConfig.spaceId ?? null,
+            ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             lastError:
               error instanceof Error ? error.message : "Queued offline",
           },
@@ -1179,6 +1213,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             text: trimmedText,
             note: trimmedNote,
             projectId: chosenProjectId,
+            ownerSpaceId: activeConfig.spaceId ?? null,
+            ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
           },
         );
         scheduleQueueRetryAlarm(webext);
@@ -1346,6 +1382,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               projectId: chosenProjectId,
               highlightText: trimmedText,
               highlightNote: trimmedNote,
+              ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
               captureEventId: submitted.captureEventId,
               initialStatus: "polling",
             },
@@ -1383,6 +1421,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               title: activeTab.title,
               text: trimmedText,
               note: trimmedNote,
+              ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             },
           );
         } else {
@@ -1398,6 +1438,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               projectId: chosenProjectId,
               highlightText: trimmedText,
               highlightNote: trimmedNote,
+              ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             },
           );
         }

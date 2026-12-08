@@ -28,6 +28,7 @@ export const ExtensionConfigSchema = z.object({
   authMethod: z.enum(["pkce", "pat"]).optional(),
   browser: z.enum(["chrome", "edge", "firefox"]).optional(),
   scopes: z.array(z.string()).optional(),
+  spaceId: z.string().min(1).nullable().optional(),
   spaceName: z.string().nullable().optional(),
   authStatus: z.enum(["valid", "expired", "lapsed"]).optional(),
 });

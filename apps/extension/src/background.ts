@@ -22,6 +22,7 @@ import {
   getDocumentDetail,
   isRetryableCaptureError,
   listProjects,
+  normalizeBaseUrl,
   STORAGE_KEY_PROJECTS_CACHE,
   validateClippableUrl,
 } from "./lib/clipper";
@@ -44,6 +45,7 @@ import {
   flushOfflineQueue,
   generateQueueIdempotencyKey,
   OFFLINE_QUEUE_ALARM_NAME,
+  purgeForeignOfflineQueueEntries,
   type QueuePayloadStore,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
@@ -575,6 +577,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
               highlightNote: msg.note,
               transcriptText: msg.transcriptText,
               idempotencyKey,
+              ownerSpaceId: config.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
               captureEventId: submitted.captureEventId,
               initialStatus: "polling",
             },
@@ -628,6 +632,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
             highlightNote: msg.note,
             transcriptText: msg.transcriptText,
             idempotencyKey,
+            ownerSpaceId: config.spaceId ?? null,
+            ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             captureEventId: submittedCaptureEventId,
             initialStatus:
               submittedCaptureEventId !== null ? "polling" : "pending",
@@ -680,6 +686,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
             highlightNote: msg.note,
             transcriptText: msg.transcriptText,
             idempotencyKey,
+            ownerSpaceId: config.spaceId ?? null,
+            ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             captureEventId: submittedCaptureEventId,
             initialStatus:
               submittedCaptureEventId !== null ? "polling" : "pending",
@@ -773,6 +781,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
               color: msg.color,
               projectId: msg.projectId ?? null,
               idempotencyKey,
+              ownerSpaceId: config.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             },
           );
           await scheduleQueueAlarmIfNeeded();
@@ -862,6 +872,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
               note: msg.note,
               color: msg.color,
               idempotencyKey,
+              ownerSpaceId: config.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             },
           );
           await scheduleQueueAlarmIfNeeded();
@@ -1010,7 +1022,18 @@ export function createBackgroundController(deps: BackgroundDeps) {
         });
         if (outcome.kind === "connected") {
           await deps.api.action.setBadgeText({ text: "" });
-          await resumeAuthPausedQueueEntries(deps.api.storage.local, nowMs);
+          await purgeForeignOfflineQueueEntries(
+            {
+              storage: deps.api.storage.local,
+              payloadStore: deps.payloadStore,
+            },
+            outcome.config,
+          );
+          await resumeAuthPausedQueueEntries(
+            deps.api.storage.local,
+            nowMs,
+            outcome.config,
+          );
           await refreshProjectsCache(outcome.config);
           await handleFlushQueue(true);
         }

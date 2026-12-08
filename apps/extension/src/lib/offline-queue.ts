@@ -15,6 +15,7 @@ import {
   type FetchLike,
   getCaptureDetail,
   isRetryableCaptureError,
+  normalizeBaseUrl,
 } from "./clipper";
 import { utf8ByteLength } from "./dom-capture";
 
@@ -43,6 +44,8 @@ export type QueueEntryKind = z.infer<typeof QueueEntryKindSchema>;
 export const OfflineQueueEntrySchema = z.object({
   id: z.string().min(1),
   idempotencyKey: z.string().min(1),
+  ownerSpaceId: z.string().min(1).nullable().default(null),
+  ownerApiBaseUrl: z.string().min(1).nullable().default(null),
   kind: QueueEntryKindSchema,
   status: QueueEntryStatusSchema,
   url: z.string().min(1),
@@ -316,6 +319,8 @@ export interface EnqueuePageCaptureInput {
   readonly highlightColor?: string | undefined;
   readonly transcriptText?: string | undefined;
   readonly idempotencyKey?: string | undefined;
+  readonly ownerSpaceId?: string | null | undefined;
+  readonly ownerApiBaseUrl?: string | null | undefined;
   readonly captureEventId?: string | null | undefined;
   readonly initialStatus?: "pending" | "polling" | undefined;
   readonly lastError?: string | null | undefined;
@@ -356,6 +361,11 @@ export async function enqueuePageCapture(
   const entry: OfflineQueueEntry = OfflineQueueEntrySchema.parse({
     id,
     idempotencyKey,
+    ownerSpaceId: input.ownerSpaceId ?? null,
+    ownerApiBaseUrl:
+      input.ownerApiBaseUrl !== undefined && input.ownerApiBaseUrl !== null
+        ? normalizeBaseUrl(input.ownerApiBaseUrl)
+        : null,
     kind: "page_capture",
     status: input.initialStatus ?? "pending",
     url: input.url,
@@ -409,12 +419,19 @@ export async function enqueueStandaloneHighlight(
     readonly color?: string | undefined;
     readonly projectId?: string | null | undefined;
     readonly idempotencyKey?: string | undefined;
+    readonly ownerSpaceId?: string | null | undefined;
+    readonly ownerApiBaseUrl?: string | null | undefined;
   },
 ): Promise<OfflineQueueEntry> {
   const now = (deps.nowMs ?? Date.now)();
   const entry = OfflineQueueEntrySchema.parse({
     id: crypto.randomUUID(),
     idempotencyKey: input.idempotencyKey ?? generateQueueIdempotencyKey(),
+    ownerSpaceId: input.ownerSpaceId ?? null,
+    ownerApiBaseUrl:
+      input.ownerApiBaseUrl !== undefined && input.ownerApiBaseUrl !== null
+        ? normalizeBaseUrl(input.ownerApiBaseUrl)
+        : null,
     kind: "standalone_highlight",
     status: "pending",
     url: input.url,
@@ -457,12 +474,19 @@ export async function enqueueDocumentHighlight(
     readonly note?: string | undefined;
     readonly color?: string | undefined;
     readonly idempotencyKey?: string | undefined;
+    readonly ownerSpaceId?: string | null | undefined;
+    readonly ownerApiBaseUrl?: string | null | undefined;
   },
 ): Promise<OfflineQueueEntry> {
   const now = (deps.nowMs ?? Date.now)();
   const entry = OfflineQueueEntrySchema.parse({
     id: crypto.randomUUID(),
     idempotencyKey: input.idempotencyKey ?? generateQueueIdempotencyKey(),
+    ownerSpaceId: input.ownerSpaceId ?? null,
+    ownerApiBaseUrl:
+      input.ownerApiBaseUrl !== undefined && input.ownerApiBaseUrl !== null
+        ? normalizeBaseUrl(input.ownerApiBaseUrl)
+        : null,
     kind: "document_highlight",
     status: "pending",
     url: input.url,
@@ -543,15 +567,84 @@ export async function discardOfflineQueueEntry(
   return true;
 }
 
+export function isQueueEntryOwnedByConfig(
+  entry: OfflineQueueEntry,
+  config: ExtensionConfig,
+): boolean {
+  const normalizedApi = normalizeBaseUrl(config.apiBaseUrl);
+  if (
+    entry.ownerApiBaseUrl !== null &&
+    entry.ownerApiBaseUrl !== normalizedApi
+  ) {
+    return false;
+  }
+  const configSpaceId = config.spaceId ?? null;
+  if (entry.ownerSpaceId !== null || configSpaceId !== null) {
+    return entry.ownerSpaceId === configSpaceId;
+  }
+  return true;
+}
+
+export async function clearOfflineQueue(deps: {
+  readonly storage: WebExtStorageArea;
+  readonly payloadStore: QueuePayloadStore;
+}): Promise<number> {
+  const removed = await mutateOfflineQueue(deps.storage, (entries) => ({
+    next: [],
+    result: entries,
+    changed: entries.length > 0,
+  }));
+  for (const entry of removed) {
+    if (entry.payloadBlobKey !== null) {
+      await deps.payloadStore.delete(entry.payloadBlobKey).catch(() => {});
+    }
+  }
+  return removed.length;
+}
+
+export async function purgeForeignOfflineQueueEntries(
+  deps: {
+    readonly storage: WebExtStorageArea;
+    readonly payloadStore: QueuePayloadStore;
+  },
+  config: ExtensionConfig,
+): Promise<number> {
+  const removed = await mutateOfflineQueue(deps.storage, (entries) => {
+    const kept: OfflineQueueEntry[] = [];
+    const foreign: OfflineQueueEntry[] = [];
+    for (const entry of entries) {
+      if (isQueueEntryOwnedByConfig(entry, config)) {
+        kept.push(entry);
+      } else {
+        foreign.push(entry);
+      }
+    }
+    return { next: kept, result: foreign, changed: foreign.length > 0 };
+  });
+  for (const entry of removed) {
+    if (entry.payloadBlobKey !== null) {
+      await deps.payloadStore.delete(entry.payloadBlobKey).catch(() => {});
+    }
+  }
+  return removed.length;
+}
+
 export async function resumeAuthPausedQueueEntries(
   storage: WebExtStorageArea,
   nowMs: () => number = Date.now,
+  ownerConfig?: ExtensionConfig,
 ): Promise<number> {
   const now = nowMs();
   return mutateOfflineQueue(storage, (entries) => {
     let resumed = 0;
     const updated = entries.map((entry) => {
       if (entry.status !== "paused_auth") return entry;
+      if (
+        ownerConfig !== undefined &&
+        !isQueueEntryOwnedByConfig(entry, ownerConfig)
+      ) {
+        return entry;
+      }
       resumed += 1;
       const nextStatus: QueueEntryStatus =
         entry.captureEventId !== null ? "polling" : "pending";
@@ -760,6 +853,9 @@ export async function flushOfflineQueue(deps: {
           (deps.force === true && entry.status === "paused_lapsed");
         const isDue = deps.force === true || entry.nextAttemptAt <= now;
         if (!isRunnableStatus || !isDue) {
+          continue;
+        }
+        if (!isQueueEntryOwnedByConfig(entry, deps.config)) {
           continue;
         }
 
