@@ -330,11 +330,15 @@ function normalizeEntryBody(
   const normalized = trimMarkdownEdges(rawHtmlOrText);
   if (normalized.length === 0) return "";
   if (format === "html") {
-    return htmlToCleanMarkdown(normalized.trim(), baseUrl);
+    return htmlToCleanMarkdown(normalized.trim(), baseUrl, {
+      escapeLiteralHtml: true,
+    });
   }
   if (format === "auto") {
     if (looksLikeHtmlFragment(normalized)) {
-      return htmlToCleanMarkdown(normalized.trim(), baseUrl);
+      return htmlToCleanMarkdown(normalized.trim(), baseUrl, {
+        escapeLiteralHtml: true,
+      });
     }
     return normalizeMixedMarkdownImages(normalized, baseUrl);
   }

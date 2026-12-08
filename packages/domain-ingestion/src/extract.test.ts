@@ -3749,4 +3749,123 @@ describe("@almetia/domain-ingestion", () => {
     const lazyParagraphNotQuote = "Hello <em>world</em>\n    > # H";
     expect(sanitizeMarkdown(lazyParagraphNotQuote)).toContain("&gt; # H");
   });
+
+  test("preserves literal HTML-like image alt text and HTML text angle brackets without truncating Snapshots or dropping images", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>HTML-Like Alt Feed</title>
+          <item>
+            <guid>urn:rss:html-alt:1</guid>
+            <title>Comment Alt Before Tail Image</title>
+            <content:encoded><![CDATA[<p><img src="https://example.test/p.png" alt="&lt;!--"> Tail <img src="https://example.test/q.png"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-alt:2</guid>
+            <title>Script And Quoted-Bracket Tag Alt</title>
+            <content:encoded><![CDATA[<p><img src="https://example.test/p.png" alt="&lt;script&gt;"> Mid <img src="https://example.test/q.png" alt="&lt;a title=&#39;]&#39;&gt;"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-alt:3</guid>
+            <title>Literal Comment And Script Paragraphs Around Image</title>
+            <content:encoded><![CDATA[<p>&lt;!--</p><p>&lt;script&gt;</p><p><img src="https://example.test/p.png" alt="A"></p><p>&lt;/script&gt;</p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-alt:4</guid>
+            <title>Split Span Comment Before Image</title>
+            <content:encoded><![CDATA[<p><span>&lt;</span><span>!--</span></p><p><img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-alt:5</guid>
+            <title>Mixed Markdown Comment Alt</title>
+            <content:encoded><![CDATA[# Heading
+
+<img src="https://example.test/p.png" alt="&lt;!--"> Tail <img src="https://example.test/q.png">]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+
+    const commentAltEntry = parsed.entries[0];
+    expect(commentAltEntry).toBeDefined();
+    if (commentAltEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(commentAltEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+        "https://example.test/q.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "<!-- Tail",
+      );
+      const rewritten = rewriteMarkdownPreservingParity(
+        cleanedMarkdown,
+        new Map([
+          [
+            "https://example.test/p.png",
+            "almetia-media:00000000-0000-4000-8000-000000000001",
+          ],
+          [
+            "https://example.test/q.png",
+            "almetia-media:00000000-0000-4000-8000-000000000002",
+          ],
+        ]),
+      );
+      expect(rewritten.applied.size).toBe(2);
+      expect(rewritten.paritySkipped).toEqual([]);
+    }
+
+    const scriptTagAltEntry = parsed.entries[1];
+    expect(scriptTagAltEntry).toBeDefined();
+    if (scriptTagAltEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(scriptTagAltEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+        "https://example.test/q.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "<script> Mid <a title=']'>",
+      );
+    }
+
+    const literalTagsEntry = parsed.entries[2];
+    expect(literalTagsEntry).toBeDefined();
+    if (literalTagsEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(literalTagsEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "<!--\n\n<script>\n\nA\n\n</script>",
+      );
+    }
+
+    const splitSpanEntry = parsed.entries[3];
+    expect(splitSpanEntry).toBeDefined();
+    if (splitSpanEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(splitSpanEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "<!--\n\nA",
+      );
+    }
+
+    const mixedEntry = parsed.entries[4];
+    expect(mixedEntry).toBeDefined();
+    if (mixedEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(mixedEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+        "https://example.test/q.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "Heading\n\n<!-- Tail",
+      );
+    }
+  });
 });

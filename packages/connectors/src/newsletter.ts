@@ -631,6 +631,7 @@ interface DomNodeLike {
 export interface HtmlToCleanMarkdownOptions {
   readonly resolveImageSrc?: (rawSrc: string) => string | null;
   readonly legacyImageRendering?: boolean | undefined;
+  readonly escapeLiteralHtml?: boolean | undefined;
 }
 
 function escapeMarkdownLiteralText(text: string): string {
@@ -645,8 +646,20 @@ function countTrailingBackslashes(text: string, endExclusive: number): number {
   return count;
 }
 
-function appendInlineMarkdown(acc: string, piece: string): string {
+function appendInlineMarkdown(
+  acc: string,
+  piece: string,
+  escapeLiteralHtml = false,
+): string {
   if (piece.length === 0) return acc;
+  if (
+    escapeLiteralHtml &&
+    acc.endsWith("<") &&
+    piece.startsWith("!") &&
+    !piece.startsWith("![")
+  ) {
+    return `${acc}\\!${piece.slice(1)}`;
+  }
   if (
     piece.startsWith("[") &&
     acc.endsWith("!") &&
@@ -666,14 +679,24 @@ function escapeLeadingMarkdownFence(block: string): string {
 function escapeHtmlTextNodeForMarkdown(
   text: string,
   insideLink: boolean,
+  escapeLiteralHtml = false,
 ): string {
-  const escapedBackslashes = text.replace(
-    /(\\+)(?=[[\]`]|!$|$)/g,
-    (slashes) => `${slashes}${slashes}`,
-  );
-  return insideLink
+  const escapedBackslashes = escapeLiteralHtml
+    ? text.replace(
+        /(\\+)(?=[[\]`>]|!$|$)/g,
+        (slashes) => `${slashes}${slashes}`,
+      )
+    : text.replace(
+        /(\\+)(?=[[\]`]|!$|$)/g,
+        (slashes) => `${slashes}${slashes}`,
+      );
+  let escaped = insideLink
     ? escapedBackslashes.replace(/([[\]`])/g, "\\$1")
     : escapedBackslashes.replace(/([[`])/g, "\\$1");
+  if (escapeLiteralHtml) {
+    escaped = escaped.replace(/>/g, "\\>").replace(/<(?=!)/g, "<\\");
+  }
+  return escaped;
 }
 
 function renderInlineChildrenMarkdown(
@@ -682,6 +705,7 @@ function renderInlineChildrenMarkdown(
   insideLink: boolean,
   options: HtmlToCleanMarkdownOptions | undefined,
 ): string {
+  const escapeLiteralHtml = options?.escapeLiteralHtml === true;
   let out = "";
   let i = 0;
   while (i < children.length) {
@@ -699,7 +723,8 @@ function renderInlineChildrenMarkdown(
       }
       out = appendInlineMarkdown(
         out,
-        escapeHtmlTextNodeForMarkdown(text, insideLink),
+        escapeHtmlTextNodeForMarkdown(text, insideLink, escapeLiteralHtml),
+        escapeLiteralHtml,
       );
       i = j;
       continue;
@@ -707,6 +732,7 @@ function renderInlineChildrenMarkdown(
     out = appendInlineMarkdown(
       out,
       renderInlineMarkdown(child, baseUrl, insideLink, options),
+      escapeLiteralHtml,
     );
     i += 1;
   }
@@ -868,7 +894,10 @@ function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
 }
 
 function escapeMarkdownImageAlt(rawAlt: string): string {
-  return rawAlt.replace(/\\/g, "\\\\").replace(/([[\]`])/g, "\\$1");
+  return rawAlt
+    .replace(/\\/g, "\\\\")
+    .replace(/([[\]`>])/g, "\\$1")
+    .replace(/<(?=!)/g, "<\\");
 }
 
 function formatMarkdownImage(
@@ -916,7 +945,11 @@ function renderInlineMarkdown(
   options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (node.nodeType === 3) {
-    return escapeHtmlTextNodeForMarkdown(node.nodeValue ?? "", insideLink);
+    return escapeHtmlTextNodeForMarkdown(
+      node.nodeValue ?? "",
+      insideLink,
+      options?.escapeLiteralHtml === true,
+    );
   }
   const tag =
     typeof node.tagName === "string" ? toAsciiLowerCase(node.tagName) : "";
@@ -1087,11 +1120,18 @@ function collectHtmlMarkdownBlocks(
   baseUrl?: string,
   options?: HtmlToCleanMarkdownOptions,
 ): void {
+  const escapeLiteralHtml = options?.escapeLiteralHtml === true;
   const inlineParts: string[] = [];
   const flushInline = () => {
     if (inlineParts.length === 0) return;
     const text = escapeLeadingMarkdownFence(
-      inlineParts.reduce(appendInlineMarkdown, "").replace(/\s+/g, " ").trim(),
+      inlineParts
+        .reduce(
+          (acc, part) => appendInlineMarkdown(acc, part, escapeLiteralHtml),
+          "",
+        )
+        .replace(/\s+/g, " ")
+        .trim(),
     );
     inlineParts.length = 0;
     if (text.length > 0) {
@@ -1112,7 +1152,9 @@ function collectHtmlMarkdownBlocks(
         childIdx += 1;
         text += children[childIdx]?.nodeValue ?? "";
       }
-      inlineParts.push(escapeHtmlTextNodeForMarkdown(text, false));
+      inlineParts.push(
+        escapeHtmlTextNodeForMarkdown(text, false, escapeLiteralHtml),
+      );
       continue;
     }
     if (child.nodeType !== 1 || typeof child.tagName !== "string") {
