@@ -637,6 +637,50 @@ function escapeMarkdownLiteralText(text: string): string {
   return text.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
 }
 
+function escapeHtmlTextNodeForMarkdown(
+  text: string,
+  insideLink: boolean,
+): string {
+  const escapedBackslashes = text.replace(
+    /(\\+)(?=[[\]]|$)/g,
+    (slashes) => `${slashes}${slashes}`,
+  );
+  return insideLink
+    ? escapedBackslashes.replace(/([[\]])/g, "\\$1")
+    : escapedBackslashes.replace(/\[/g, "\\[");
+}
+
+function renderInlineChildrenMarkdown(
+  children: readonly DomNodeLike[],
+  baseUrl: string | undefined,
+  insideLink: boolean,
+  options: HtmlToCleanMarkdownOptions | undefined,
+): string {
+  let out = "";
+  let i = 0;
+  while (i < children.length) {
+    const child = children[i];
+    if (child === undefined) {
+      i += 1;
+      continue;
+    }
+    if (child.nodeType === 3) {
+      let text = child.nodeValue ?? "";
+      let j = i + 1;
+      while (j < children.length && children[j]?.nodeType === 3) {
+        text += children[j]?.nodeValue ?? "";
+        j += 1;
+      }
+      out += escapeHtmlTextNodeForMarkdown(text, insideLink);
+      i = j;
+      continue;
+    }
+    out += renderInlineMarkdown(child, baseUrl, insideLink, options);
+    i += 1;
+  }
+  return out;
+}
+
 /** Parses a srcset attribute per WHATWG §4.8.4.2.1 without splitting commas inside candidate URLs. */
 export function parseRankedSrcsetUrls(
   rawSrcset: string | null,
@@ -837,8 +881,7 @@ function renderInlineMarkdown(
   options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (node.nodeType === 3) {
-    const text = node.nodeValue ?? "";
-    return insideLink ? text.replace(/([[\]])/g, "\\$1") : text;
+    return escapeHtmlTextNodeForMarkdown(node.nodeValue ?? "", insideLink);
   }
   const tag =
     typeof node.tagName === "string" ? toAsciiLowerCase(node.tagName) : "";
@@ -850,24 +893,28 @@ function renderInlineMarkdown(
   }
   const children = node.childNodes ? Array.from(node.childNodes) : [];
   if (tag === "a" && typeof node.getAttribute === "function") {
-    const inner = children
-      .map((child) => renderInlineMarkdown(child, baseUrl, true, options))
-      .join("");
+    const inner = renderInlineChildrenMarkdown(
+      children,
+      baseUrl,
+      true,
+      options,
+    );
     const label = inner.replace(/\s+/g, " ").trim();
     if (label.length === 0) return "";
     const safeHref = resolveSafeInlineHref(node.getAttribute("href"), baseUrl);
     if (safeHref === null) {
-      return children
-        .map((child) => renderInlineMarkdown(child, baseUrl, false, options))
-        .join("")
+      return renderInlineChildrenMarkdown(children, baseUrl, false, options)
         .replace(/\s+/g, " ")
         .trim();
     }
     return `[${label}](${safeHref})`;
   }
-  const rendered = children
-    .map((child) => renderInlineMarkdown(child, baseUrl, insideLink, options))
-    .join("");
+  const rendered = renderInlineChildrenMarkdown(
+    children,
+    baseUrl,
+    insideLink,
+    options,
+  );
   if (
     options?.legacyImageRendering !== true &&
     (BLOCK_CONTAINER_TAGS.has(tag) || STRUCTURED_BLOCK_TAGS.has(tag))
@@ -1014,9 +1061,19 @@ function collectHtmlMarkdownBlocks(
   };
 
   const children = parent.childNodes ? Array.from(parent.childNodes) : [];
-  for (const child of children) {
+  for (let childIdx = 0; childIdx < children.length; childIdx += 1) {
+    const child = children[childIdx];
+    if (child === undefined) continue;
     if (child.nodeType === 3) {
-      inlineParts.push(child.nodeValue ?? "");
+      let text = child.nodeValue ?? "";
+      while (
+        childIdx + 1 < children.length &&
+        children[childIdx + 1]?.nodeType === 3
+      ) {
+        childIdx += 1;
+        text += children[childIdx]?.nodeValue ?? "";
+      }
+      inlineParts.push(escapeHtmlTextNodeForMarkdown(text, false));
       continue;
     }
     if (child.nodeType !== 1 || typeof child.tagName !== "string") {

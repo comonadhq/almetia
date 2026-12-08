@@ -3328,4 +3328,90 @@ describe("@almetia/domain-ingestion", () => {
       ["hello `x` <em>y</em>", "    &gt; <em>z</em>"].join("\n"),
     );
   });
+
+  test("escapes literal Markdown image syntax from Atom XHTML CDATA and HTML text nodes so it renders verbatim without rehosting", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Literal CDATA Markdown Atom</title>
+        <entry>
+          <id>urn:atom:cdata-md:1</id>
+          <title>CDATA Image Example</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><h:p><![CDATA[![A](https://example.test/p.png)]]></h:p></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:cdata-md:2</id>
+          <title>Split Span And Backslash</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><h:p>!<h:span>[A](https://example.test/p.png)</h:span> and !\\<h:span>[B](https://example.test/b.png)</h:span></h:p></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:cdata-md:3</id>
+          <title>Reference Image Text And Real Img</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><h:p><![CDATA[![A][r]]]></h:p><h:p><![CDATA[[r]: https://example.test/ref.png]]></h:p><h:img src="https://example.test/real.png" alt="Real"/></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:cdata-md:4</id>
+          <title>Direct Div Text</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><![CDATA[![A](https://example.test/direct.png)]]></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:cdata-md:5</id>
+          <title>CDATA Raw Html Tag</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><h:p><![CDATA[<img src="https://example.test/html-cdata.png"/>]]></h:p></h:div></content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.test/feed.atom");
+
+    const cdataEntry = parsed.entries[0];
+    expect(cdataEntry).toBeDefined();
+    if (cdataEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(cdataEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "![A](https://example.test/p.png)",
+      );
+    }
+
+    const splitEntry = parsed.entries[1];
+    expect(splitEntry).toBeDefined();
+    if (splitEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(splitEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "![A](https://example.test/p.png) and !\\[B](https://example.test/b.png)",
+      );
+    }
+
+    const refAndRealEntry = parsed.entries[2];
+    expect(refAndRealEntry).toBeDefined();
+    if (refAndRealEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(refAndRealEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/real.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toContain(
+        "![A][r]",
+      );
+    }
+
+    const directDivEntry = parsed.entries[3];
+    expect(directDivEntry).toBeDefined();
+    if (directDivEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(directDivEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "![A](https://example.test/direct.png)",
+      );
+    }
+
+    const htmlCdataEntry = parsed.entries[4];
+    expect(htmlCdataEntry).toBeDefined();
+    if (htmlCdataEntry !== undefined) {
+      const { cleanedMarkdown, sanitizedHtml } =
+        prepareFeedEntrySnapshotContent(htmlCdataEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      expect(sanitizedHtml).not.toContain("<img");
+    }
+  });
 });
