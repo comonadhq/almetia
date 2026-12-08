@@ -10,6 +10,7 @@ import {
   FIREFOX_GECKO_ID,
   FIREFOX_STRICT_MIN_VERSION,
   getExactExtensionRedirectUri,
+  openExtensionSidePanel,
 } from "./lib/webext";
 
 const EXTENSION_ROOT = path.resolve(import.meta.dir, "..");
@@ -230,5 +231,44 @@ describe("extension multi-browser build and manifest contract [control:b10-multi
         userAgent: "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36",
       }),
     ).toBe("chrome");
+  });
+
+  test("prefers windowId over tabId when opening Chromium sidePanel", async () => {
+    const openCalls: Array<{
+      readonly windowId?: number;
+      readonly tabId?: number;
+    }> = [];
+    const fakeApi = {
+      storage: {
+        local: {
+          get: async () => ({}),
+          set: async () => {},
+          remove: async () => {},
+        },
+      },
+      tabs: { query: async () => [] },
+      scripting: { executeScript: async () => [] },
+      contextMenus: {
+        removeAll: async () => {},
+        create: () => {},
+        onClicked: { addListener: () => {} },
+      },
+      commands: { onCommand: { addListener: () => {} } },
+      action: {
+        setBadgeText: async () => {},
+        setBadgeBackgroundColor: async () => {},
+      },
+      runtime: { onInstalled: { addListener: () => {} } },
+      sidePanel: {
+        open: async (opts) => {
+          openCalls.push(opts);
+        },
+      },
+    } satisfies WebExtApi;
+
+    expect(
+      await openExtensionSidePanel({ windowId: 12, tabId: 42, api: fakeApi }),
+    ).toBe(true);
+    expect(openCalls).toEqual([{ windowId: 12 }]);
   });
 });

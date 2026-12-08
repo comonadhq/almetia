@@ -349,12 +349,12 @@ export async function openExtensionSidePanel(options?: {
     return true;
   }
   if (api.sidePanel !== undefined) {
-    if (options?.tabId !== undefined) {
-      await api.sidePanel.open({ tabId: options.tabId });
-      return true;
-    }
     if (options?.windowId !== undefined) {
       await api.sidePanel.open({ windowId: options.windowId });
+      return true;
+    }
+    if (options?.tabId !== undefined) {
+      await api.sidePanel.open({ tabId: options.tabId });
       return true;
     }
     const tabs = await api.tabs.query({ active: true, currentWindow: true });
