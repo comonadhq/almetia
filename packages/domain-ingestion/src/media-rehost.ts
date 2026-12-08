@@ -179,6 +179,13 @@ function hashFailedUrl(url: string): string {
   return createHash("sha256").update(url, "utf8").digest("hex").slice(0, 32);
 }
 
+function hashFailedYouTubeThumbnail(url: string): string {
+  return createHash("sha256")
+    .update(`yt-thumb\0${url}`, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
 function sha256HexText(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -1224,18 +1231,20 @@ export async function rehostSnapshotMedia(
     const htmlUrlSet = new Set<string>(htmlUrls);
     const allExternalUrls = Array.from(new Set([...markdownUrls, ...htmlUrls]));
     const ytThumbUrl = readYouTubeThumbnailUrl(docRow.kind, docRow.metadata);
-    const isPreviouslyFailed = (url: string): boolean =>
+    const isInlinePreviouslyFailed = (url: string): boolean =>
       priorFailedSet.has(url) || priorFailedHashes.has(hashFailedUrl(url));
+    const isYtThumbPreviouslyFailed = (url: string): boolean =>
+      priorFailedHashes.has(hashFailedYouTubeThumbnail(url));
     const rawCandidates: {
       readonly url: string;
       readonly isYouTubeThumbnail: boolean;
     }[] = [];
     for (const url of allExternalUrls) {
-      if (!isPreviouslyFailed(url)) {
+      if (!isInlinePreviouslyFailed(url)) {
         rawCandidates.push({ url, isYouTubeThumbnail: false });
       }
     }
-    if (ytThumbUrl !== null && !isPreviouslyFailed(ytThumbUrl)) {
+    if (ytThumbUrl !== null && !isYtThumbPreviouslyFailed(ytThumbUrl)) {
       rawCandidates.push({ url: ytThumbUrl, isYouTubeThumbnail: true });
     }
 
@@ -1337,6 +1346,39 @@ export async function rehostSnapshotMedia(
   const terminalFailed = new Set<string>(loaded.priorFailedSet);
   const transientFailed = new Set<string>();
   const budgetDeferred = new Set<string>();
+  let ytThumbTerminalFailed = false;
+  let ytThumbTransientFailed = false;
+  let ytThumbBudgetDeferred = false;
+  const recordTerminalFailure = (candidate: {
+    readonly url: string;
+    readonly isYouTubeThumbnail: boolean;
+  }) => {
+    if (candidate.isYouTubeThumbnail) {
+      ytThumbTerminalFailed = true;
+    } else {
+      terminalFailed.add(candidate.url);
+    }
+  };
+  const recordTransientFailure = (candidate: {
+    readonly url: string;
+    readonly isYouTubeThumbnail: boolean;
+  }) => {
+    if (candidate.isYouTubeThumbnail) {
+      ytThumbTransientFailed = true;
+    } else {
+      transientFailed.add(candidate.url);
+    }
+  };
+  const recordBudgetDeferral = (candidate: {
+    readonly url: string;
+    readonly isYouTubeThumbnail: boolean;
+  }) => {
+    if (candidate.isYouTubeThumbnail) {
+      ytThumbBudgetDeferred = true;
+    } else {
+      budgetDeferred.add(candidate.url);
+    }
+  };
   const validatedDownloads: ValidatedDownload[] = [];
 
   await runWithConcurrency(
@@ -1345,7 +1387,7 @@ export async function rehostSnapshotMedia(
     async (candidate) => {
       const remainingMs = hardDeadlineMs - nowMs();
       if (remainingMs <= 250 || remainingBytes <= 0) {
-        budgetDeferred.add(candidate.url);
+        recordBudgetDeferral(candidate);
         return;
       }
       const perFetchTimeout = Math.min(imageTimeoutMs, remainingMs);
@@ -1373,11 +1415,11 @@ export async function rehostSnapshotMedia(
         });
       } catch (err) {
         if (budgetExhausted) {
-          budgetDeferred.add(candidate.url);
+          recordBudgetDeferral(candidate);
           return;
         }
         if (err instanceof BlockedTarget) {
-          terminalFailed.add(candidate.url);
+          recordTerminalFailure(candidate);
           return;
         }
         if (err instanceof FetchFailed) {
@@ -1389,15 +1431,15 @@ export async function rehostSnapshotMedia(
               (perFetchTimeout < imageTimeoutMs &&
                 /timeout|timed out|abort/i.test(err.reason)));
           if (cappedByRunBudget || cappedByRunDeadline) {
-            budgetDeferred.add(candidate.url);
+            recordBudgetDeferral(candidate);
           } else if (err.retryable) {
-            transientFailed.add(candidate.url);
+            recordTransientFailure(candidate);
           } else {
-            terminalFailed.add(candidate.url);
+            recordTerminalFailure(candidate);
           }
           return;
         }
-        transientFailed.add(candidate.url);
+        recordTransientFailure(candidate);
         return;
       }
 
@@ -1407,13 +1449,13 @@ export async function rehostSnapshotMedia(
       );
       remainingBytes -= unchargedBytes;
       if (remainingBytes < 0) {
-        budgetDeferred.add(candidate.url);
+        recordBudgetDeferral(candidate);
         return;
       }
 
       const inspected = verifyRehostImageBytes(binary.bytes);
       if (!inspected.ok) {
-        terminalFailed.add(candidate.url);
+        recordTerminalFailure(candidate);
         return;
       }
 
@@ -1450,7 +1492,8 @@ export async function rehostSnapshotMedia(
     loaded.markdownContent,
     provisionalMarkdownCandidates,
   );
-  for (const skippedUrl of parityCheck.paritySkipped) {
+  const paritySkippedSet = new Set(parityCheck.paritySkipped);
+  for (const skippedUrl of paritySkippedSet) {
     terminalFailed.add(skippedUrl);
   }
 
@@ -1514,7 +1557,12 @@ export async function rehostSnapshotMedia(
     const remainingMs = hardDeadlineMs - nowMs();
     if (remainingMs <= 250) {
       for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) budgetDeferred.add(dl.url);
+        if (
+          dl.contentHash === contentHash &&
+          (dl.isYouTubeThumbnail || !paritySkippedSet.has(dl.url))
+        ) {
+          recordBudgetDeferral(dl);
+        }
       }
       continue;
     }
@@ -1735,7 +1783,12 @@ export async function rehostSnapshotMedia(
         "rejected",
       );
       for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) budgetDeferred.add(dl.url);
+        if (
+          dl.contentHash === contentHash &&
+          (dl.isYouTubeThumbnail || !paritySkippedSet.has(dl.url))
+        ) {
+          recordBudgetDeferral(dl);
+        }
       }
       continue;
     }
@@ -1758,11 +1811,14 @@ export async function rehostSnapshotMedia(
         (uploadRemainingMs < imageTimeoutMs &&
           /timeout|timed out|abort/i.test(uploadOutcome.message));
       for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) {
+        if (
+          dl.contentHash === contentHash &&
+          (dl.isYouTubeThumbnail || !paritySkippedSet.has(dl.url))
+        ) {
           if (hitRunDeadline) {
-            budgetDeferred.add(dl.url);
+            recordBudgetDeferral(dl);
           } else {
-            transientFailed.add(dl.url);
+            recordTransientFailure(dl);
           }
         }
       }
@@ -1867,6 +1923,8 @@ export async function rehostSnapshotMedia(
       const capOverflowUrls = new Set<string>();
       const capOverflowReservedIds: string[] = [];
       const vanishedDedupUrls = new Set<string>();
+      let ytThumbCapOverflow = false;
+      let ytThumbVanishedDedup = false;
 
       const canonicalIdByHash = new Map<string, string>();
       let deduplicatedCount = 0;
@@ -1929,7 +1987,16 @@ export async function rehostSnapshotMedia(
             capOverflowReservedIds.push(prep.reservedMediaId);
           }
           for (const dl of validatedDownloads) {
-            if (dl.contentHash === hash) capOverflowUrls.add(dl.url);
+            if (
+              dl.contentHash === hash &&
+              (dl.isYouTubeThumbnail || !paritySkippedSet.has(dl.url))
+            ) {
+              if (dl.isYouTubeThumbnail) {
+                ytThumbCapOverflow = true;
+              } else {
+                capOverflowUrls.add(dl.url);
+              }
+            }
           }
           continue;
         }
@@ -1986,7 +2053,16 @@ export async function rehostSnapshotMedia(
           canonicalId = promoted[0].id;
         } else {
           for (const dl of validatedDownloads) {
-            if (dl.contentHash === hash) vanishedDedupUrls.add(dl.url);
+            if (
+              dl.contentHash === hash &&
+              (dl.isYouTubeThumbnail || !paritySkippedSet.has(dl.url))
+            ) {
+              if (dl.isYouTubeThumbnail) {
+                ytThumbVanishedDedup = true;
+              } else {
+                vanishedDedupUrls.add(dl.url);
+              }
+            }
           }
           continue;
         }
@@ -2076,6 +2152,11 @@ export async function rehostSnapshotMedia(
         effectiveTransientFailed.add(retryUrl);
       }
       const effectiveBudgetDeferred = new Set<string>(budgetDeferred);
+      const effectiveYtThumbTerminalFailed =
+        ytThumbTerminalFailed || ytThumbCapOverflow;
+      let effectiveYtThumbTransientFailed =
+        ytThumbTransientFailed || ytThumbVanishedDedup;
+      let effectiveYtThumbBudgetDeferred = ytThumbBudgetDeferred;
       const preserveRemoteHtmlUrls = new Set<string>();
       for (const retryUrl of effectiveTransientFailed) {
         preserveRemoteHtmlUrls.add(retryUrl);
@@ -2084,18 +2165,29 @@ export async function rehostSnapshotMedia(
         preserveRemoteHtmlUrls.add(deferredUrl);
       }
       for (const deferred of unprocessedCandidates) {
-        preserveRemoteHtmlUrls.add(deferred.url);
+        if (!deferred.isYouTubeThumbnail) {
+          preserveRemoteHtmlUrls.add(deferred.url);
+        }
       }
 
       const persistedTerminalUrls: string[] = [];
       const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
       let scrubbedHtmlOnlyTerminalCount = 0;
       for (const failedUrl of effectiveTerminalFailed) {
-        if (markdownUrlSet.has(failedUrl) || failedUrl === loaded.ytThumbUrl) {
+        if (markdownUrlSet.has(failedUrl)) {
           persistedTerminalUrls.push(failedUrl);
           allTerminalHashes.add(hashFailedUrl(failedUrl));
         } else {
           scrubbedHtmlOnlyTerminalCount += 1;
+        }
+      }
+      if (effectiveYtThumbTerminalFailed && loaded.ytThumbUrl !== null) {
+        allTerminalHashes.add(hashFailedYouTubeThumbnail(loaded.ytThumbUrl));
+        if (
+          !markdownUrlSet.has(loaded.ytThumbUrl) &&
+          !htmlUrlSet.has(loaded.ytThumbUrl)
+        ) {
+          persistedTerminalUrls.push(loaded.ytThumbUrl);
         }
       }
       const ytThumbCanonicalId =
@@ -2109,12 +2201,26 @@ export async function rehostSnapshotMedia(
         candidate.isYouTubeThumbnail
           ? ytThumbCanonicalId !== null
           : finalRewrites.has(candidate.url);
+      const candidateIsTransient = (candidate: {
+        readonly url: string;
+        readonly isYouTubeThumbnail: boolean;
+      }): boolean =>
+        candidate.isYouTubeThumbnail
+          ? effectiveYtThumbTransientFailed
+          : effectiveTransientFailed.has(candidate.url);
+      const candidateIsBudgetDeferred = (candidate: {
+        readonly url: string;
+        readonly isYouTubeThumbnail: boolean;
+      }): boolean =>
+        candidate.isYouTubeThumbnail
+          ? effectiveYtThumbBudgetDeferred
+          : effectiveBudgetDeferred.has(candidate.url);
       const capInterruptedCandidates = [
         ...candidatesToProcess.filter(
           (candidate) =>
             !candidateWasPublished(candidate) &&
-            (effectiveTransientFailed.has(candidate.url) ||
-              effectiveBudgetDeferred.has(candidate.url)),
+            (candidateIsTransient(candidate) ||
+              candidateIsBudgetDeferred(candidate)),
         ),
         ...candidatesAhead,
         ...candidatesBehind,
@@ -2124,12 +2230,18 @@ export async function rehostSnapshotMedia(
       if (terminalHashCapExhausted) {
         effectiveTransientFailed.clear();
         effectiveBudgetDeferred.clear();
+        effectiveYtThumbTransientFailed = false;
+        effectiveYtThumbBudgetDeferred = false;
       }
       const hadDeferredCandidates =
         !terminalHashCapExhausted &&
-        (unprocessedCandidates.length > 0 || effectiveBudgetDeferred.size > 0);
+        (unprocessedCandidates.length > 0 ||
+          effectiveBudgetDeferred.size > 0 ||
+          effectiveYtThumbBudgetDeferred);
       const hasMoreWork =
-        effectiveTransientFailed.size > 0 || hadDeferredCandidates;
+        effectiveTransientFailed.size > 0 ||
+        effectiveYtThumbTransientFailed ||
+        hadDeferredCandidates;
       const rehostedCount =
         finalRewriteResult.applied.size +
         publishedHtmlOnlyCount +
@@ -2142,10 +2254,10 @@ export async function rehostSnapshotMedia(
         if (candidateWasPublished(candidate)) {
           continue;
         }
-        if (effectiveBudgetDeferred.has(candidate.url)) {
+        if (candidateIsBudgetDeferred(candidate)) {
           break;
         }
-        if (effectiveTransientFailed.has(candidate.url)) {
+        if (candidateIsTransient(candidate)) {
           survivedTransientInSlice += 1;
         }
       }
@@ -2156,7 +2268,8 @@ export async function rehostSnapshotMedia(
       const reachedEndOfPass =
         !terminalHashCapExhausted &&
         candidatesAhead.length === 0 &&
-        effectiveBudgetDeferred.size === 0;
+        effectiveBudgetDeferred.size === 0 &&
+        !effectiveYtThumbBudgetDeferred;
       const nextSanitizedHtml =
         snapRow.sanitized_html !== null
           ? scrubSanitizedHtmlRemoteImages(

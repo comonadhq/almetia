@@ -4504,4 +4504,93 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
         typeof meta.thumbnailMediaId === "string",
     ).toBe(true);
   });
+
+  test("does not let an inline Highlight parity rejection suppress retries for a shared-URL YouTube thumbnail", async () => {
+    const thumbPng = makeRealPng(16, 16, 0xc4);
+    const sharedParenUrl = "https://cdn.example/shared(1).png";
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      kind: "video",
+      markdown: `Intro\n\n![Thumb](${sharedParenUrl})\n\nOutro`,
+      sanitizedHtml: null,
+      metadata: {
+        provider: "youtube",
+        thumbnailUrl: sharedParenUrl,
+      },
+    });
+
+    let attempts = 0;
+    const fetchBinary = async (url: string) => {
+      attempts += 1;
+      if (attempts === 2) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: thumbPng,
+      };
+    };
+
+    const claim1 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claim1.claimed).toBe(true);
+    if (!claim1.claimed) return;
+
+    const run1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim1.claimToken,
+      },
+      { spaceDb, storage: storage.client, concurrency: 1, fetchBinary },
+    );
+    expect(run1.status).toBe("partial");
+    expect(attempts).toBe(2);
+
+    const claim2 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claim2.claimed).toBe(true);
+    if (!claim2.claimed) return;
+
+    const run2 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim2.claimToken,
+      },
+      { spaceDb, storage: storage.client, concurrency: 1, fetchBinary },
+    );
+    expect(run2.status).toBe("done");
+    if (run2.status === "done") {
+      expect(run2.rehostedCount).toBe(1);
+    }
+    expect(attempts).toBe(3);
+
+    const [docAfter] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    const meta = docAfter?.metadata;
+    expect(
+      typeof meta === "object" &&
+        meta !== null &&
+        "thumbnailMediaId" in meta &&
+        typeof meta.thumbnailMediaId === "string",
+    ).toBe(true);
+  });
 });
