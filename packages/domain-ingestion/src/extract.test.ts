@@ -2764,4 +2764,33 @@ describe("@almetia/domain-ingestion", () => {
     expect(rewrittenPlain.paritySkipped).toEqual([]);
     expect(rewrittenPlain.applied.size).toBe(1);
   });
+
+  test("strips closed multiline title elements containing tilde lines in sanitizeMarkdown so prose and images remain visible", () => {
+    const markdown = [
+      "# Heading",
+      "",
+      "<title>Title",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      "Visible",
+      "",
+      "![A](http://fixture.almetia.test/assets/feed.png)",
+    ].join("\n");
+    const cleaned = sanitizeMarkdown(markdown);
+    expect(cleaned).toBe(
+      "# Heading\n\nVisible\n\n![A](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(extractMarkdownImageUrls(cleaned)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+    const proj = projectMarkdownToReaderText(cleaned);
+    expect(proj.blocks.map((b) => ({ kind: b.kind, text: b.text }))).toEqual([
+      { kind: "heading", text: "Heading" },
+      { kind: "paragraph", text: "Visible" },
+      { kind: "paragraph", text: "A" },
+    ]);
+  });
 });

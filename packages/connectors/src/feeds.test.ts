@@ -2122,4 +2122,40 @@ After.]]></description>
       ].join("\n"),
     );
   });
+
+  test("converts following HTML paragraph and img after a multiline title containing a tilde line in mixed Markdown", () => {
+    const body = [
+      "# Heading",
+      "",
+      "<title>Title",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      '<p>Visible</p><img src="feed.png" alt="A">',
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Mixed Title Tilde RSS</title>
+          <item>
+            <guid>urn:rss:mixed-title-tilde:1</guid>
+            <title>Mixed Title Tilde</title>
+            <description><![CDATA[${body}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r24.rss.xml",
+    );
+    const md = parsed.entries[0]?.markdownBody ?? "";
+    expect(md).toContain(
+      "Visible\n\n![A](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(scanCommonMarkImageOccurrences(md).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+  });
 });
