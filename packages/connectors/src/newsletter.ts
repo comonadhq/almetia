@@ -630,6 +630,7 @@ interface DomNodeLike {
 
 export interface HtmlToCleanMarkdownOptions {
   readonly resolveImageSrc?: (rawSrc: string) => string | null;
+  readonly canResolveImageSrc?: (rawSrc: string) => boolean;
   readonly legacyImageRendering?: boolean | undefined;
   readonly escapeLiteralHtml?: boolean | undefined;
 }
@@ -949,12 +950,17 @@ export function parseValidSrcsetCandidates(
   return parsed;
 }
 
-/** Parses a srcset attribute per WHATWG §4.8.4.2.1 and §4.8.4.3.8, ranking an optional img src as implicit 1x when no width or 1x descriptor is present. */
+/** Parses a srcset attribute per WHATWG §4.8.4.2.1 and §4.8.4.3.8, ranking an optional img src as implicit 1x only when eligible srcset candidates exist without a width or 1x descriptor. */
 export function parseRankedSrcsetUrls(
   rawSrcset: string | null,
   defaultSrc?: string | null,
+  isCandidateEligible?: (rawUrl: string) => boolean,
 ): readonly string[] {
-  const parsed = [...parseValidSrcsetCandidates(rawSrcset)];
+  const allValid = parseValidSrcsetCandidates(rawSrcset);
+  const parsed =
+    isCandidateEligible !== undefined
+      ? allValid.filter((c) => isCandidateEligible(c.url))
+      : [...allValid];
   if (parsed.length === 0) return [];
   const hasWidth = parsed.some((c) => c.unit === "w");
   const has1x = parsed.some(
@@ -988,7 +994,11 @@ export function parseRankedSrcsetUrls(
   return parsed.map((c) => c.url);
 }
 
-function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
+function collectImageRawSrcCandidates(
+  node: DomNodeLike,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): readonly string[] {
   if (typeof node.getAttribute !== "function") return [];
   const candidates: string[] = [];
   const pushUnique = (raw: string | null | undefined) => {
@@ -1023,10 +1033,14 @@ function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
   }
 
   const imgSrc = node.getAttribute("src");
+  const isEligibleNativeSrcsetCandidate = (rawUrl: string): boolean =>
+    options?.canResolveImageSrc?.(rawUrl) === true ||
+    resolveSafeImageHttpUrl(rawUrl, baseUrl) !== null;
   for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
     for (const u of parseRankedSrcsetUrls(
       node.getAttribute(attr),
       attr === "srcset" ? imgSrc : undefined,
+      attr === "srcset" ? isEligibleNativeSrcsetCandidate : undefined,
     )) {
       pushUnique(u);
     }
@@ -1065,7 +1079,7 @@ function formatMarkdownImage(
       .replace(/([[\]])/g, "\\$1");
     return `![${alt}](${safeSrc})`;
   }
-  const candidates = collectImageRawSrcCandidates(node);
+  const candidates = collectImageRawSrcCandidates(node, baseUrl, options);
   let safeSrc: string | null = null;
   for (const rawSrc of candidates) {
     const customResolved = options?.resolveImageSrc?.(rawSrc) ?? null;

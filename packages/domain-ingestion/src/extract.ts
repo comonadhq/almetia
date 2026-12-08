@@ -3956,10 +3956,13 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
       }
     }
     const imgSrcAttr = img.getAttribute("src");
+    const isEligibleNativeSrcsetCandidate = (rawUrl: string): boolean =>
+      resolveSafeHttpUrlForDefuddle(rawUrl, baseUrl) !== null;
     for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
       for (const u of parseRankedSrcsetUrls(
         img.getAttribute(attr),
         attr === "srcset" ? imgSrcAttr : undefined,
+        attr === "srcset" ? isEligibleNativeSrcsetCandidate : undefined,
       )) {
         pushUnique(u);
       }

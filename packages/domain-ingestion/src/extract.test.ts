@@ -4244,7 +4244,7 @@ describe("@almetia/domain-ingestion", () => {
   });
 
   test("extractUrl discards invalid srcset and picture source candidates, ranks img src at 1x over native .5x/0x, and keeps lazy data-srcset figures", async () => {
-    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture><p><img srcset="https://images.example.test/half-img.png .5x" alt="Half Density" /></p><p><img src="https://images.example.test/default-1x.png" srcset="https://images.example.test/missing-half.png .5x" alt="Default 1x Over Half" /></p><p><img src="https://images.example.test/default-zero.png" srcset="https://images.example.test/missing-zero.png 0x" alt="Default 1x Over Zero" /></p><p><img src="https://images.example.test/placeholder-1.png" data-srcset="https://images.example.test/lazy-figure-1.png .5x" alt="Lazy Data Srcset" /></p><p><img src="https://images.example.test/placeholder-2.png" data-lazy-srcset="https://images.example.test/lazy-figure-2.png .5x" alt="Lazy Srcset" /></p></article></body></html>`;
+    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture><p><img srcset="https://images.example.test/half-img.png .5x" alt="Half Density" /></p><p><img src="https://images.example.test/default-1x.png" srcset="https://images.example.test/missing-half.png .5x" alt="Default 1x Over Half" /></p><p><img src="https://images.example.test/default-zero.png" srcset="https://images.example.test/missing-zero.png 0x" alt="Default 1x Over Zero" /></p><p><img src="https://images.example.test/placeholder-1.png" data-srcset="https://images.example.test/lazy-figure-1.png .5x" alt="Lazy Data Srcset" /></p><p><img src="https://images.example.test/placeholder-2.png" data-lazy-srcset="https://images.example.test/lazy-figure-2.png .5x" alt="Lazy Srcset" /></p><p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-srcset="https://images.example.test/lazy-after-data-1.png .5x" alt="Lazy After Data 1" /></p><p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-lazy-srcset="https://images.example.test/lazy-after-data-2.png .5x" alt="Lazy After Data 2" /></p></article></body></html>`;
     const res = await Effect.runPromise(
       extractUrl("https://images.example.test/essay").pipe(
         Effect.provideService(WebFetchService, {
@@ -4263,6 +4263,8 @@ describe("@almetia/domain-ingestion", () => {
       "https://images.example.test/default-zero.png",
       "https://images.example.test/lazy-figure-1.png",
       "https://images.example.test/lazy-figure-2.png",
+      "https://images.example.test/lazy-after-data-1.png",
+      "https://images.example.test/lazy-after-data-2.png",
     ]);
     expect(res.markdown).not.toContain("missing-img.png");
     expect(res.markdown).not.toContain("missing-pic.png");
@@ -4270,11 +4272,13 @@ describe("@almetia/domain-ingestion", () => {
     expect(res.markdown).not.toContain("missing-zero.png");
     expect(res.markdown).not.toContain("placeholder-1.png");
     expect(res.markdown).not.toContain("placeholder-2.png");
+    expect(res.markdown).not.toContain("pixel.gif");
     expect(res.sanitizedHtml).not.toContain("missing-img.png");
     expect(res.sanitizedHtml).not.toContain("missing-pic.png");
     expect(res.sanitizedHtml).not.toContain("missing-half.png");
     expect(res.sanitizedHtml).not.toContain("missing-zero.png");
     expect(res.sanitizedHtml).not.toContain("placeholder-1.png");
     expect(res.sanitizedHtml).not.toContain("placeholder-2.png");
+    expect(res.sanitizedHtml).not.toContain("pixel.gif");
   });
 });

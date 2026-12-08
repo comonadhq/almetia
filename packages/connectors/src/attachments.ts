@@ -3671,19 +3671,25 @@ function extractEpubAttachment(
     const chapterRes = readEntryUtf8(resolvedPath);
     if (!chapterRes.ok) return chapterRes;
     const chapterDir = posixPath.dirname(resolvedPath);
+    const resolveEpubChapterAssetPath = (rawSrc: string): string | null => {
+      const trimmed = rawSrc.trim();
+      if (
+        trimmed.length === 0 ||
+        /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+        trimmed.startsWith("//")
+      ) {
+        return null;
+      }
+      const strippedQuery = trimmed.split(/[?#]/)[0] ?? "";
+      const assetPath = resolveOpfRelativePath(chapterDir, strippedQuery);
+      return assetPath !== null && entryMap.has(assetPath) ? assetPath : null;
+    };
     const chapterMd = htmlToCleanMarkdown(chapterRes.text, undefined, {
+      canResolveImageSrc: (rawSrc) =>
+        resolveEpubChapterAssetPath(rawSrc) !== null,
       resolveImageSrc: (rawSrc) => {
-        const trimmed = rawSrc.trim();
-        if (
-          trimmed.length === 0 ||
-          /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
-          trimmed.startsWith("//")
-        ) {
-          return null;
-        }
-        const strippedQuery = trimmed.split(/[?#]/)[0] ?? "";
-        const assetPath = resolveOpfRelativePath(chapterDir, strippedQuery);
-        if (assetPath === null || !entryMap.has(assetPath)) {
+        const assetPath = resolveEpubChapterAssetPath(rawSrc);
+        if (assetPath === null) {
           return null;
         }
         const encodedAssetPath = encodeURIComponent(assetPath).replace(

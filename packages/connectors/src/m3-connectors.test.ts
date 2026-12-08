@@ -483,6 +483,8 @@ describe("Inbound newsletter connector", () => {
         '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing.png 0x" alt="Default Over Zero"></p>',
         '<p><img src="https://images.example.test/placeholder.png" data-srcset="https://images.example.test/lazy-half.png .5x" alt="Lazy Data Srcset"></p>',
         '<p><img src="https://images.example.test/placeholder.png" data-lazy-srcset="https://images.example.test/lazy-half-2.png .5x" alt="Lazy Srcset"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-srcset="https://images.example.test/lazy-after-data-1.png .5x" alt="Data Placeholder 1"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-lazy-srcset="https://images.example.test/lazy-after-data-2.png .5x" alt="Data Placeholder 2"></p>',
       ].join("\n"),
       messageId: "<msg-invalid-srcset-fallback@example.com>",
     });
@@ -494,6 +496,8 @@ describe("Inbound newsletter connector", () => {
         "![Default Over Zero](https://images.example.test/real-zero.png)",
         "![Lazy Data Srcset](https://images.example.test/lazy-half.png)",
         "![Lazy Srcset](https://images.example.test/lazy-half-2.png)",
+        "![Data Placeholder 1](https://images.example.test/lazy-after-data-1.png)",
+        "![Data Placeholder 2](https://images.example.test/lazy-after-data-2.png)",
       ].join("\n\n"),
     );
   });

@@ -2122,6 +2122,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
         '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing-zero.png 0x" alt="Zero"></p>',
         '<p><img src="https://images.example.test/placeholder-1.png" data-srcset="https://images.example.test/lazy-figure-1.png .5x" alt="Lazy1"></p>',
         '<p><img src="https://images.example.test/placeholder-2.png" data-lazy-srcset="https://images.example.test/lazy-figure-2.png .5x" alt="Lazy2"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-srcset="https://images.example.test/lazy-after-data.png .5x" alt="LazyData"></p>',
       ].join("\n"),
       messageId: "<invalid-srcset-rehost@example.test>",
     });
@@ -2147,6 +2148,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       "https://images.example.test/real-zero.png",
       "https://images.example.test/lazy-figure-1.png",
       "https://images.example.test/lazy-figure-2.png",
+      "https://images.example.test/lazy-after-data.png",
     ]);
     const outcome = await rehostSnapshotMedia(
       {
@@ -2173,6 +2175,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     );
 
     expect(requestedUrls.sort()).toEqual([
+      "https://images.example.test/lazy-after-data.png",
       "https://images.example.test/lazy-figure-1.png",
       "https://images.example.test/lazy-figure-2.png",
       "https://images.example.test/real-half.png",
@@ -2181,7 +2184,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     ]);
     expect(outcome.status).toBe("done");
     if (outcome.status !== "done") return;
-    expect(outcome.rehostedCount).toBe(5);
+    expect(outcome.rehostedCount).toBe(6);
 
     const [snap] = await withSpaceTransaction(
       spaceDb,
@@ -2193,7 +2196,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
           .where(eq(documentSnapshots.id, target.snapshotId)),
     );
     expect(snap?.markdownContent).toMatch(
-      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Half\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Zero\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Lazy1\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Lazy2\]\(almetia-media:[0-9a-f-]+\)$/,
+      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Half\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Zero\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Lazy1\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Lazy2\]\(almetia-media:[0-9a-f-]+\)\n\n!\[LazyData\]\(almetia-media:[0-9a-f-]+\)$/,
     );
   });
 });

@@ -285,6 +285,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
   const referencedCids = new Set<string>();
   if (rawHtml !== null && /cid:/i.test(rawHtml)) {
     htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
+      canResolveImageSrc: (rawSrc) => parseCidUriCandidates(rawSrc).length > 0,
       resolveImageSrc: (rawSrc) => {
         for (const candidate of parseCidUriCandidates(rawSrc)) {
           referencedCids.add(candidate);
@@ -380,6 +381,10 @@ export async function buildEmailImportBatchWithAttachments(input: {
       rawHtml,
       parentDoc.canonicalUrl ?? undefined,
       {
+        canResolveImageSrc: (rawSrc) =>
+          parseCidUriCandidates(rawSrc).some((candidate) =>
+            cidEmbeddedByNormId.has(candidate),
+          ),
         resolveImageSrc: (rawSrc) => {
           for (const candidate of parseCidUriCandidates(rawSrc)) {
             const matched = cidEmbeddedByNormId.get(candidate);
