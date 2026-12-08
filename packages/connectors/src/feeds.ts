@@ -2777,6 +2777,7 @@ function convertInlineHtmlImagesToMarkdown(
         if (
           tag.kind === "open" &&
           (tag.name === "figure" ||
+            tag.name === "picture" ||
             (BLOCK_HTML_IMAGE_WRAPPER_TAGS.has(tag.name) &&
               isAtBlockTagStart(markdown, i)))
         ) {

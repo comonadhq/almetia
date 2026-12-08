@@ -1944,4 +1944,30 @@ After.]]></description>
       scanCommonMarkImageOccurrences(bodyFence).map((occ) => occ.url),
     ).toEqual(["http://fixture.almetia.test/assets/feed.png"]);
   });
+
+  test("converts inline HTML picture spans together with raster source candidates", () => {
+    const body = [
+      "# Heading",
+      "",
+      'See <picture><source srcset="feed.png 2x"><img src="vector.svg" alt="Figure"></picture>.',
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Inline Picture RSS</title>
+          <item>
+            <guid>urn:rss:inline-picture:1</guid>
+            <title>Inline Picture</title>
+            <description><![CDATA[${body}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r23.rss.xml",
+    );
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "# Heading\n\nSee ![Figure](http://fixture.almetia.test/assets/feed.png).",
+    );
+  });
 });
