@@ -2074,4 +2074,52 @@ After.]]></description>
       "# Heading\n\nBefore ![B](http://fixture.almetia.test/assets/feed.png) afterwards.",
     );
   });
+
+  test("classifies a leading HTML figure followed by a fenced code block as mixed Markdown instead of folding the fence", () => {
+    const leadingFigureBeforeFence = [
+      '<figure><img src="feed.png" alt="Hero"></figure>',
+      "~~~html",
+      '<img src="vector.svg">',
+      "~~~",
+      "",
+      "Visible paragraph",
+    ].join("\n");
+    expect(looksLikeHtmlFragment(leadingFigureBeforeFence)).toBe(false);
+
+    const pureHtmlPreFence = [
+      "<p>Code sample:</p>",
+      "<pre><code>",
+      "~~~html",
+      '<img src="feed.png" alt="InsidePre">',
+      "~~~",
+      "</code></pre>",
+    ].join("\n");
+    expect(looksLikeHtmlFragment(pureHtmlPreFence)).toBe(true);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Leading Figure Fence RSS</title>
+          <item>
+            <guid>urn:rss:leading-figure-fence:1</guid>
+            <title>Leading Figure Before Fence</title>
+            <description><![CDATA[${leadingFigureBeforeFence}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r24.rss.xml",
+    );
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      [
+        "![Hero](http://fixture.almetia.test/assets/feed.png)",
+        "~~~html",
+        '<img src="vector.svg">',
+        "~~~",
+        "",
+        "Visible paragraph",
+      ].join("\n"),
+    );
+  });
 });

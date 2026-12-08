@@ -1754,6 +1754,7 @@ const HTML_CONTAINER_BLOCK_TAGS: ReadonlySet<string> = new Set([
   "menu",
   "nav",
   "ol",
+  "pre",
   "search",
   "section",
   "table",
@@ -2216,6 +2217,7 @@ function stripHtmlInternalsForClassification(input: string): string {
           const fenceChar = fenceMatch[1][0] ?? "`";
           const fenceLen = fenceMatch[1].length;
           let scan = nlIdx === -1 ? len : nlIdx + 1;
+          let foundClose = false;
           while (scan < len) {
             const nextNl = input.indexOf("\n", scan);
             const nextLineEnd = nextNl === -1 ? len : nextNl;
@@ -2228,13 +2230,31 @@ function stripHtmlInternalsForClassification(input: string): string {
               trimmedClose.length >= fenceLen &&
               trimmedClose.replaceAll(fenceChar, "").length === 0
             ) {
+              foundClose = true;
               break;
             }
           }
-          out += input.slice(i, scan);
-          i = scan;
-          canStartIndentedCode = true;
+          if (foundClose) {
+            if (out.length > 0 && !out.endsWith("\n\n")) {
+              out += "\n";
+            }
+            out += input.slice(i, scan);
+            i = scan;
+            canStartIndentedCode = true;
+            continue;
+          }
+          const nextPos = nlIdx === -1 ? len : nlIdx + 1;
+          out += input.slice(i, nextPos);
+          i = nextPos;
+          canStartIndentedCode = false;
           continue;
+        }
+        if (
+          out.length > 0 &&
+          !out.endsWith("\n\n") &&
+          /^ {0,3}#{1,6}[ \t]+\S/.test(line)
+        ) {
+          out += "\n";
         }
         if (canStartIndentedCode && measureLeadingColumns(line) >= 4) {
           const nextPos = nlIdx === -1 ? len : nlIdx + 1;
