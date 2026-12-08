@@ -1888,4 +1888,83 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(built.attachmentsSkipped).toBe(0);
     expect(built.batch.documents.map((d) => d.title)).toContain("report");
   });
+
+  test("parseResendEmailAttachmentList retains blank-filename payload records so merge recovers initial filename and MIME", async () => {
+    const initialParsed = parseResendEmailAttachmentList({
+      data: [
+        {
+          id: "att_report",
+          filename: "report",
+          content_type: "text/plain",
+        },
+        {
+          id: "att_essay",
+          filename: "essay.md",
+          content_id: "<essay@example.test>",
+          content_type: "text/markdown",
+        },
+      ],
+    });
+    const fetchedParsed = parseResendEmailAttachmentList({
+      data: [
+        {
+          id: "att_report",
+          filename: "   ",
+          content_type: "   ",
+          download_url: "https://files.example.test/report",
+        },
+        {
+          id: "att_essay",
+          filename: "",
+          content_id: "<essay@example.test>",
+          content_type: "; charset=utf-8",
+          download_url: "https://files.example.test/essay.md",
+        },
+        { id: "att_empty_stub", filename: "   " },
+      ],
+    });
+
+    expect(fetchedParsed).toHaveLength(2);
+    const merged = mergeResendEmailAttachments(initialParsed, fetchedParsed);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({
+      id: "att_report",
+      filename: "report",
+      content_type: "text/plain",
+      download_url: "https://files.example.test/report",
+    });
+    expect(merged[1]).toMatchObject({
+      id: "att_essay",
+      filename: "essay.md",
+      content_id: "<essay@example.test>",
+      content_type: "text/markdown",
+      download_url: "https://files.example.test/essay.md",
+    });
+
+    const parsed = parseInboundNewsletter({
+      from: "author@example.com",
+      to: ["inbox@inbox.almetia.com"],
+      subject: "Parser blank filename merge",
+      html: "<p>Both attachments should extract.</p>",
+      messageId: "<parser-blank-filename@example.test>",
+    });
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "parser-blank-filename",
+      attachments: merged,
+      downloadBytes: async (url) => {
+        if (url.endsWith("report")) {
+          return Buffer.from("Extensionless plain text report.", "utf8");
+        }
+        if (url.endsWith("essay.md")) {
+          return Buffer.from("# Essay\n\nBody text.", "utf8");
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    expect(built.attachmentsExtracted).toBe(2);
+    expect(built.attachmentsSkipped).toBe(0);
+    expect(built.batch.documents.map((d) => d.title)).toContain("report");
+    expect(built.batch.documents.map((d) => d.title)).toContain("essay");
+  });
 });

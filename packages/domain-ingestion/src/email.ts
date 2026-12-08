@@ -140,48 +140,58 @@ function parseSingleAttachmentMeta(
   const rawContentId = Reflect.get(raw, "content_id");
   const normalizedCid =
     typeof rawContentId === "string" ? normalizeContentId(rawContentId) : null;
-  const filename =
-    typeof rawFilename === "string" && rawFilename.trim().length > 0
-      ? rawFilename.trim()
-      : normalizedCid !== null
-        ? normalizedCid
-        : null;
-  if (filename === null) {
-    return null;
-  }
   const id = Reflect.get(raw, "id");
   const contentType = Reflect.get(raw, "content_type");
   const contentDisposition = Reflect.get(raw, "content_disposition");
   const downloadUrl = Reflect.get(raw, "download_url");
   const content = Reflect.get(raw, "content");
+  const parsedId =
+    typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined;
+  const parsedContentType =
+    typeof contentType === "string" &&
+    normalizeAttachmentMime(contentType).length > 0
+      ? contentType.trim()
+      : null;
+  const parsedDownloadUrl =
+    typeof downloadUrl === "string" && downloadUrl.trim().length > 0
+      ? downloadUrl.trim()
+      : null;
+  const parsedContent =
+    typeof content === "string" && content.trim().length > 0
+      ? content.trim()
+      : null;
   const parsedContentId =
-    typeof rawContentId === "string" && rawContentId.trim().length > 0
+    normalizedCid !== null && typeof rawContentId === "string"
       ? rawContentId.trim()
       : undefined;
   const parsedDisposition =
     typeof contentDisposition === "string" &&
-    contentDisposition.trim().length > 0
+    normalizeAttachmentDisposition(contentDisposition) !== null
       ? contentDisposition.trim()
       : undefined;
+  const filename =
+    typeof rawFilename === "string" && rawFilename.trim().length > 0
+      ? rawFilename.trim()
+      : "";
+  if (
+    filename.length === 0 &&
+    normalizedCid === null &&
+    parsedContentType === null &&
+    parsedDownloadUrl === null &&
+    parsedContent === null
+  ) {
+    return null;
+  }
   return {
-    id: typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined,
+    id: parsedId,
     filename,
-    content_type:
-      typeof contentType === "string" && contentType.trim().length > 0
-        ? contentType.trim()
-        : null,
+    content_type: parsedContentType,
     ...(parsedContentId !== undefined ? { content_id: parsedContentId } : {}),
     ...(parsedDisposition !== undefined
       ? { content_disposition: parsedDisposition }
       : {}),
-    download_url:
-      typeof downloadUrl === "string" && downloadUrl.trim().length > 0
-        ? downloadUrl.trim()
-        : null,
-    content:
-      typeof content === "string" && content.trim().length > 0
-        ? content.trim()
-        : null,
+    download_url: parsedDownloadUrl,
+    content: parsedContent,
   };
 }
 
@@ -737,7 +747,10 @@ export async function buildEmailImportBatchWithAttachments(input: {
                 : String(err);
           if (firstRetryableError === null) {
             firstRetryableError = new RetryableAttachmentDownloadError(
-              meta.filename,
+              meta.filename.trim() ||
+                normalizeContentId(meta.content_id) ||
+                meta.id ||
+                "attachment",
               reason,
               err,
             );
@@ -980,7 +993,14 @@ export async function buildEmailImportBatchWithAttachments(input: {
             : err instanceof Error
               ? err.message
               : String(err);
-        throw new RetryableAttachmentDownloadError(meta.filename, reason, err);
+        throw new RetryableAttachmentDownloadError(
+          meta.filename.trim() ||
+            normalizeContentId(meta.content_id) ||
+            meta.id ||
+            "attachment",
+          reason,
+          err,
+        );
       }
       attachmentsSkipped += 1;
       continue;
