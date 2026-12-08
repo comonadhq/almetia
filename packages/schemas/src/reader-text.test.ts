@@ -437,4 +437,12 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }).success,
     ).toBe(false);
   });
+
+  test("strips spaced nested blockquote markers cleanly across multiline captions", () => {
+    const md =
+      "> > ![A B\n> > \\# C](http://fixture.almetia.test/assets/feed.png)";
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.blocks.map((block) => block.kind)).toEqual(["blockquote"]);
+    expect(projected.plainText).toBe("A B # C");
+  });
 });

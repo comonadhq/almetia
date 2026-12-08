@@ -671,7 +671,7 @@ export function projectMarkdownToReaderText(
         if (!current.startsWith(">")) {
           break;
         }
-        const stripped = current.replace(/^>+\s?/, "").trim();
+        const stripped = current.replace(/^(?:>\s*)+/, "").trim();
         if (stripped.length > 0) {
           quoteLines.push(stripped);
         }
