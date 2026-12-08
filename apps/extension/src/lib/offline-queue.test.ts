@@ -10,6 +10,7 @@ import {
   flushOfflineQueue,
   gzipCompressText,
   gzipDecompressText,
+  type QueuePayloadStore,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
   retryOfflineQueueEntry,
@@ -741,5 +742,82 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       uploadedMedia: [],
       remoteMediaUrls: ["https://cdn.example.invalid/swept.png"],
     });
+  });
+
+  test("persists captureEventId to durable storage before deleting the queued HTML blob", async () => {
+    const storage = createMemoryStorage();
+    const baseStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    const captureId = "aaaaaaaa-4444-4444-8444-444444444444";
+    const docId = "bbbbbbbb-5555-4555-8555-555555555555";
+    let captureEventIdAtBlobDelete: string | null | undefined;
+
+    const observedPayloadStore: QueuePayloadStore = {
+      put: (k, d) => baseStore.put(k, d),
+      get: (k) => baseStore.get(k),
+      async delete(key) {
+        const snapshot = await readOfflineQueue(storage);
+        captureEventIdAtBlobDelete = snapshot[0]?.captureEventId;
+        await baseStore.delete(key);
+      },
+    };
+
+    await enqueuePageCapture(
+      {
+        storage,
+        payloadStore: observedPayloadStore,
+        nowMs: () => 1_700_000_000_000,
+      },
+      {
+        url: "https://example.invalid/crash-window",
+        title: "Crash Window Page",
+        mode: "page_as_seen",
+        html: "<article><p>Crash safety test</p></article>",
+      },
+    );
+
+    const fakeFetch: FetchLike = async (url) => {
+      if (url.endsWith("/v1/captures/page")) {
+        return new Response(
+          JSON.stringify({
+            captureEventId: captureId,
+            documentId: null,
+            uploadId: "cccccccc-6666-4666-8666-666666666666",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/captures/detail")) {
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: captureId,
+              provider: "web_clip",
+              state: "completed",
+              resultDocumentId: docId,
+              errorCode: null,
+              errorMessage: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const result = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore: observedPayloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => 1_700_000_001_000,
+    });
+    expect(result.completed).toBe(1);
+    expect(captureEventIdAtBlobDelete).toBe(captureId);
   });
 });

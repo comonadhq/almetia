@@ -1112,17 +1112,44 @@ export async function flushOfflineQueue(deps: {
 
             persistedCaptureEventId = submitted.captureEventId;
             persistedDocumentId = submitted.documentId;
-
-            if (persistedBlobKey !== null) {
-              await deps.payloadStore.delete(persistedBlobKey).catch(() => {});
-              persistedBlobKey = null;
-            }
-
-            if (
+            const dispatchFailed =
               persistedDocumentId === null &&
               !submitted.jobQueued &&
-              !submitted.duplicate
-            ) {
+              !submitted.duplicate;
+
+            const blobKeyToDelete = persistedBlobKey;
+            persistedBlobKey = null;
+
+            await mutateOfflineQueue(deps.storage, (currentEntries) => {
+              let changed = false;
+              const next = currentEntries.map((current) => {
+                if (current.id !== entry.id) return current;
+                changed = true;
+                return {
+                  ...current,
+                  status: dispatchFailed
+                    ? ("failed" as const)
+                    : ("polling" as const),
+                  captureEventId: persistedCaptureEventId,
+                  serverCaptureFailed: dispatchFailed,
+                  documentId: persistedDocumentId,
+                  payloadBlobKey: null,
+                  uploadedMedia: persistedUploadedMedia,
+                  remoteMediaUrls: persistedRemoteMediaUrls,
+                  lastError: dispatchFailed
+                    ? "Capture dispatch failed on server. Click Retry to re-dispatch."
+                    : null,
+                  updatedAt: now,
+                };
+              });
+              return { next, result: undefined, changed };
+            });
+
+            if (blobKeyToDelete !== null) {
+              await deps.payloadStore.delete(blobKeyToDelete).catch(() => {});
+            }
+
+            if (dispatchFailed) {
               failed += 1;
               entryUpdates.set(entry.id, {
                 ...entry,
@@ -1131,6 +1158,8 @@ export async function flushOfflineQueue(deps: {
                 serverCaptureFailed: true,
                 documentId: null,
                 payloadBlobKey: null,
+                uploadedMedia: persistedUploadedMedia,
+                remoteMediaUrls: persistedRemoteMediaUrls,
                 lastError:
                   "Capture dispatch failed on server. Click Retry to re-dispatch.",
                 updatedAt: now,
