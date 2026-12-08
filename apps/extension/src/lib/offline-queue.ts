@@ -1,7 +1,9 @@
 import {
   MAX_MEDIA_PER_DOCUMENT,
   MAX_WEB_CLIP_UPLOAD_BYTES,
+  type PageCaptureUploadedMedia,
   PageCaptureUploadedMediaSchema,
+  UNATTACHED_MEDIA_TTL_HOURS,
 } from "@almetia/schemas";
 import { z } from "zod";
 import { isExtensionTokenExpired, updateExtensionAuthStatus } from "./auth";
@@ -25,6 +27,41 @@ export const OFFLINE_QUEUE_DB_NAME = "almetia_extension_queue_v1";
 export const OFFLINE_QUEUE_STORE_NAME = "payloads";
 export const OFFLINE_QUEUE_ALARM_NAME = "almetia-offline-queue-flush";
 export const DEFAULT_QUEUE_MAX_ATTEMPTS = 8;
+
+const MEDIA_EXPIRY_SAFETY_BUFFER_MS = 5 * 60 * 1000;
+const UNATTACHED_MEDIA_TTL_MS = UNATTACHED_MEDIA_TTL_HOURS * 60 * 60 * 1000;
+
+function areUploadedMediaReferencesExpired(
+  createdAt: number,
+  uploadedMedia: readonly PageCaptureUploadedMedia[],
+  nowMs: number,
+): boolean {
+  if (uploadedMedia.length === 0) return false;
+  return (
+    nowMs - createdAt >= UNATTACHED_MEDIA_TTL_MS - MEDIA_EXPIRY_SAFETY_BUFFER_MS
+  );
+}
+
+function mergeUploadedMediaIntoRemoteUrls(
+  uploadedMedia: readonly PageCaptureUploadedMedia[],
+  remoteMediaUrls: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const url of remoteMediaUrls) {
+    if (seen.has(url) || merged.length >= MAX_MEDIA_PER_DOCUMENT) continue;
+    seen.add(url);
+    merged.push(url);
+  }
+  for (const item of uploadedMedia) {
+    if (seen.has(item.sourceUrl) || merged.length >= MAX_MEDIA_PER_DOCUMENT) {
+      continue;
+    }
+    seen.add(item.sourceUrl);
+    merged.push(item.sourceUrl);
+  }
+  return merged;
+}
 
 const QueueEntryStatusSchema = z.enum([
   "pending",
@@ -867,6 +904,8 @@ export async function flushOfflineQueue(deps: {
         let persistedDocumentId = entry.documentId;
         let persistedBlobKey = entry.payloadBlobKey;
         let persistedServerCaptureFailed = entry.serverCaptureFailed;
+        let persistedUploadedMedia = entry.uploadedMedia;
+        let persistedRemoteMediaUrls = entry.remoteMediaUrls;
 
         try {
           if (entry.kind === "standalone_highlight") {
@@ -930,22 +969,71 @@ export async function flushOfflineQueue(deps: {
               effectiveMode = "url_only";
             }
 
-            const submitted = await captureActivePage(
-              deps.config,
-              {
-                url: entry.url,
-                title: entry.title,
-                mode: effectiveMode,
-                html,
-                uploadedMedia: entry.uploadedMedia,
-                remoteMediaUrls: entry.remoteMediaUrls,
-                projectId: entry.projectId,
-                fallbackToInbox: entry.fallbackToInbox,
-                readingStatus: entry.readingStatus,
-                idempotencyKey: entry.idempotencyKey,
-              },
-              fetchImpl,
-            );
+            if (
+              effectiveMode === "page_as_seen" &&
+              areUploadedMediaReferencesExpired(
+                entry.createdAt,
+                persistedUploadedMedia,
+                now,
+              )
+            ) {
+              persistedRemoteMediaUrls = mergeUploadedMediaIntoRemoteUrls(
+                persistedUploadedMedia,
+                persistedRemoteMediaUrls,
+              );
+              persistedUploadedMedia = [];
+            }
+
+            let submitted: Awaited<ReturnType<typeof captureActivePage>>;
+            try {
+              submitted = await captureActivePage(
+                deps.config,
+                {
+                  url: entry.url,
+                  title: entry.title,
+                  mode: effectiveMode,
+                  html,
+                  uploadedMedia: persistedUploadedMedia,
+                  remoteMediaUrls: persistedRemoteMediaUrls,
+                  projectId: entry.projectId,
+                  fallbackToInbox: entry.fallbackToInbox,
+                  readingStatus: entry.readingStatus,
+                  idempotencyKey: entry.idempotencyKey,
+                },
+                fetchImpl,
+              );
+            } catch (captureError) {
+              if (
+                effectiveMode === "page_as_seen" &&
+                persistedUploadedMedia.length > 0 &&
+                captureError instanceof ExtensionApiError &&
+                captureError.status === 400
+              ) {
+                persistedRemoteMediaUrls = mergeUploadedMediaIntoRemoteUrls(
+                  persistedUploadedMedia,
+                  persistedRemoteMediaUrls,
+                );
+                persistedUploadedMedia = [];
+                submitted = await captureActivePage(
+                  deps.config,
+                  {
+                    url: entry.url,
+                    title: entry.title,
+                    mode: effectiveMode,
+                    html,
+                    uploadedMedia: persistedUploadedMedia,
+                    remoteMediaUrls: persistedRemoteMediaUrls,
+                    projectId: entry.projectId,
+                    fallbackToInbox: entry.fallbackToInbox,
+                    readingStatus: entry.readingStatus,
+                    idempotencyKey: entry.idempotencyKey,
+                  },
+                  fetchImpl,
+                );
+              } else {
+                throw captureError;
+              }
+            }
 
             persistedCaptureEventId = submitted.captureEventId;
             persistedDocumentId = submitted.documentId;
@@ -1150,6 +1238,8 @@ export async function flushOfflineQueue(deps: {
             serverCaptureFailed: persistedServerCaptureFailed,
             documentId: persistedDocumentId,
             payloadBlobKey: persistedBlobKey,
+            uploadedMedia: persistedUploadedMedia,
+            remoteMediaUrls: persistedRemoteMediaUrls,
             updatedAt: now,
           };
           if (error instanceof ExtensionApiError && error.isAuthError) {

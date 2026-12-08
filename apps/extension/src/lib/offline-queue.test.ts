@@ -599,4 +599,147 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(doneRun.completed).toBe(1);
     expect(doneRun.remaining).toBe(0);
   });
+
+  test("downgrades expired uploadedMedia to remoteMediaUrls after TTL and on HTTP 400 fallback", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    const createdAt = 1_700_000_000_000;
+    const mediaA = "11111111-1111-4111-8111-111111111111";
+    const mediaB = "22222222-2222-4222-8222-222222222222";
+    const capA = "33333333-3333-4333-8333-333333333333";
+    const docA = "44444444-4444-4444-8444-444444444444";
+    const capB = "55555555-5555-4555-8555-555555555555";
+    const docB = "66666666-6666-4666-8666-666666666666";
+
+    await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => createdAt },
+      {
+        url: "https://example.invalid/ttl-expired",
+        title: "TTL Expired Page",
+        mode: "page_as_seen",
+        html: "<article><img src='https://cdn.example.invalid/hero.png' /></article>",
+        uploadedMedia: [
+          {
+            sourceUrl: "https://cdn.example.invalid/hero.png",
+            mediaId: mediaA,
+          },
+        ],
+        remoteMediaUrls: ["https://cdn.example.invalid/fallback.png"],
+      },
+    );
+
+    const ttlBodies: unknown[] = [];
+    const ttlFetch: FetchLike = async (url, init) => {
+      if (url.endsWith("/v1/captures/page")) {
+        const body: unknown =
+          typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        ttlBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            captureEventId: capA,
+            documentId: docA,
+            uploadId: null,
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const ttlRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: ttlFetch,
+      nowMs: () => createdAt + 25 * 60 * 60 * 1000,
+    });
+    expect(ttlRun.completed).toBe(1);
+    expect(ttlRun.remaining).toBe(0);
+    expect(ttlBodies).toHaveLength(1);
+    expect(ttlBodies[0]).toMatchObject({
+      mode: "page_as_seen",
+      uploadedMedia: [],
+      remoteMediaUrls: [
+        "https://cdn.example.invalid/fallback.png",
+        "https://cdn.example.invalid/hero.png",
+      ],
+    });
+
+    await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => createdAt },
+      {
+        url: "https://example.invalid/swept-early",
+        title: "Swept Early Page",
+        mode: "page_as_seen",
+        html: "<article><img src='https://cdn.example.invalid/swept.png' /></article>",
+        uploadedMedia: [
+          {
+            sourceUrl: "https://cdn.example.invalid/swept.png",
+            mediaId: mediaB,
+          },
+        ],
+        remoteMediaUrls: [],
+      },
+    );
+
+    const fallbackBodies: unknown[] = [];
+    const fallbackFetch: FetchLike = async (url, init) => {
+      if (url.endsWith("/v1/captures/page")) {
+        const body: unknown =
+          typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        fallbackBodies.push(body);
+        if (fallbackBodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "One or more uploadedMedia references are invalid or unavailable",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            captureEventId: capB,
+            documentId: docB,
+            uploadId: null,
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const fallbackRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fallbackFetch,
+      nowMs: () => createdAt + 60 * 60 * 1000,
+    });
+    expect(fallbackRun.completed).toBe(1);
+    expect(fallbackRun.remaining).toBe(0);
+    expect(fallbackBodies).toHaveLength(2);
+    expect(fallbackBodies[0]).toMatchObject({
+      uploadedMedia: [
+        { sourceUrl: "https://cdn.example.invalid/swept.png", mediaId: mediaB },
+      ],
+      remoteMediaUrls: [],
+    });
+    expect(fallbackBodies[1]).toMatchObject({
+      uploadedMedia: [],
+      remoteMediaUrls: ["https://cdn.example.invalid/swept.png"],
+    });
+  });
 });
