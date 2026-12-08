@@ -833,4 +833,29 @@ Intro with unmatched \`
     );
     expect(body).toContain("![](https://cdn.example/bq-inner-sample.png)");
   });
+
+  test("preserves Markdown autolinks, code spans, and paragraph breaks in RSS plain-text descriptions", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Plain Markdown RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:autolink:1</guid>
+            <title>Release Notes</title>
+            <link>https://example.com/posts/release-notes</link>
+            <description><![CDATA[Project link: <https://example.com/details>
+
+Here is \`<p>hi</p>\`.
+
+Next paragraph.]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toBe(
+      "Project link: <https://example.com/details>\n\nHere is `<p>hi</p>`.\n\nNext paragraph.",
+    );
+  });
 });

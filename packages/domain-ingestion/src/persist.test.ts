@@ -1084,4 +1084,67 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(combinedChunks).toContain("Widget");
     expect(combinedChunks).toContain("section");
   });
+
+  test("preserves autolinks, inline code tags, and paragraph breaks in plain Markdown Readwise imports", async () => {
+    const plainMarkdown = [
+      "Project link: <https://example.com/details>",
+      "",
+      "Here is `<p>hi</p>` and <Widget> in prose.",
+      "",
+      "Next paragraph.",
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-plain-md-autolink-1",
+          title: "Plain Markdown Notes",
+          source_url: "https://example.com/posts/plain-md",
+          category: "article",
+          location: "new",
+          html_content: plainMarkdown,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    const { snap, docChunks } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [snapRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId));
+        const chunkRows = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.documentId, target.documentId),
+              isNull(chunks.deletedAt),
+            ),
+          );
+        return { snap: snapRow, docChunks: chunkRows };
+      },
+    );
+    expect(snap?.markdownContent).toContain(
+      "Project link: <https://example.com/details>\n\n",
+    );
+    expect(snap?.markdownContent).toContain("`<p>hi</p>`");
+    expect(snap?.markdownContent).toContain("\n\nNext paragraph.");
+    const combinedChunks = docChunks.map((c) => c.content).join("\n");
+    expect(combinedChunks).toContain("https://example.com/details");
+    expect(combinedChunks).toContain("Next paragraph.");
+  });
 });

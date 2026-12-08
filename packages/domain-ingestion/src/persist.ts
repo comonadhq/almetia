@@ -6,6 +6,7 @@ import {
   type CanonicalImportBatch,
   computeHighlightHash,
   htmlToCleanMarkdown,
+  looksLikeHtmlFragment,
   normalizeBookKey,
   normalizeBookTitle,
   normalizeImportBatch,
@@ -692,7 +693,7 @@ function buildSnapshotContentWithStagedMedia(input: {
   } else if (
     input.sourceKind === "readwise_import" &&
     !input.hasExplicitBodyFormat &&
-    /<[a-z][\s\S]*>/i.test(input.rawHtmlContent)
+    looksLikeHtmlFragment(input.rawHtmlContent)
   ) {
     const converted = htmlToCleanMarkdown(
       input.rawHtmlContent,

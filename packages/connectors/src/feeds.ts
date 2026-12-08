@@ -237,7 +237,7 @@ function normalizeEntryBody(
   if (format === "html") {
     return htmlToCleanMarkdown(trimmed, baseUrl);
   }
-  if (format === "auto" && /<[a-z][\s\S]*>/i.test(trimmed)) {
+  if (format === "auto" && looksLikeHtmlFragment(trimmed)) {
     return htmlToCleanMarkdown(trimmed, baseUrl);
   }
   return trimmed.replace(/\r\n/g, "\n").trim();
@@ -1531,6 +1531,292 @@ export function scanCommonMarkImageOccurrences(
   }
 
   return occurrences;
+}
+
+const KNOWN_HTML_TAG_NAMES: ReadonlySet<string> = new Set([
+  "a",
+  "abbr",
+  "address",
+  "area",
+  "article",
+  "aside",
+  "audio",
+  "b",
+  "base",
+  "bdi",
+  "bdo",
+  "blockquote",
+  "body",
+  "br",
+  "button",
+  "canvas",
+  "caption",
+  "center",
+  "cite",
+  "code",
+  "col",
+  "colgroup",
+  "data",
+  "datalist",
+  "dd",
+  "del",
+  "details",
+  "dfn",
+  "dialog",
+  "div",
+  "dl",
+  "dt",
+  "em",
+  "embed",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "font",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "header",
+  "hgroup",
+  "hr",
+  "html",
+  "i",
+  "iframe",
+  "img",
+  "input",
+  "ins",
+  "kbd",
+  "label",
+  "legend",
+  "li",
+  "link",
+  "main",
+  "map",
+  "mark",
+  "math",
+  "menu",
+  "meta",
+  "meter",
+  "nav",
+  "noscript",
+  "object",
+  "ol",
+  "optgroup",
+  "option",
+  "output",
+  "p",
+  "param",
+  "picture",
+  "pre",
+  "progress",
+  "q",
+  "rp",
+  "rt",
+  "ruby",
+  "s",
+  "samp",
+  "script",
+  "search",
+  "section",
+  "select",
+  "small",
+  "source",
+  "span",
+  "strong",
+  "style",
+  "sub",
+  "summary",
+  "sup",
+  "svg",
+  "table",
+  "tbody",
+  "td",
+  "template",
+  "textarea",
+  "tfoot",
+  "th",
+  "thead",
+  "time",
+  "title",
+  "tr",
+  "track",
+  "u",
+  "ul",
+  "var",
+  "video",
+  "wbr",
+]);
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  return (
+    ch !== undefined && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"))
+  );
+}
+
+function isAsciiDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= "0" && ch <= "9";
+}
+
+function isHtmlWhitespace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function isHtmlAttrNameStart(ch: string | undefined): boolean {
+  return isAsciiLetter(ch) || ch === "_" || ch === ":";
+}
+
+function isHtmlAttrNameChar(ch: string | undefined): boolean {
+  return (
+    isAsciiLetter(ch) ||
+    isAsciiDigit(ch) ||
+    ch === "_" ||
+    ch === "." ||
+    ch === ":" ||
+    ch === "-"
+  );
+}
+
+function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
+  const len = input.length;
+  let pos = ltIndex + 1;
+  if (pos >= len) return false;
+
+  if (input[pos] === "!") {
+    const rest = input.slice(pos + 1, pos + 16);
+    if (/^doctype\s+[a-z]/i.test(rest)) {
+      const closeIdx = input.indexOf(">", pos + 1);
+      return closeIdx !== -1;
+    }
+    return false;
+  }
+
+  if (input[pos] === "/") {
+    pos += 1;
+    if (!isAsciiLetter(input[pos])) return false;
+    const nameStart = pos;
+    while (
+      pos < len &&
+      (isAsciiLetter(input[pos]) || isAsciiDigit(input[pos]))
+    ) {
+      pos += 1;
+    }
+    const tagName = input.slice(nameStart, pos).toLowerCase();
+    if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return false;
+    while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+    return input[pos] === ">";
+  }
+
+  if (!isAsciiLetter(input[pos])) return false;
+  const nameStart = pos;
+  while (pos < len && (isAsciiLetter(input[pos]) || isAsciiDigit(input[pos]))) {
+    pos += 1;
+  }
+  const tagName = input.slice(nameStart, pos).toLowerCase();
+  if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return false;
+
+  if (input[pos] === ">") return true;
+  if (input[pos] === "/" && input[pos + 1] === ">") return true;
+  if (!isHtmlWhitespace(input[pos])) return false;
+
+  while (pos < len) {
+    while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+    if (pos >= len) return false;
+    if (input[pos] === ">") return true;
+    if (input[pos] === "/" && input[pos + 1] === ">") return true;
+    if (!isHtmlAttrNameStart(input[pos])) return false;
+    while (pos < len && isHtmlAttrNameChar(input[pos])) pos += 1;
+
+    const afterName = pos;
+    while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+    if (input[pos] === "=") {
+      pos += 1;
+      while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+      if (pos >= len) return false;
+      const quote = input[pos];
+      if (quote === '"' || quote === "'") {
+        const closeQuote = input.indexOf(quote, pos + 1);
+        if (closeQuote === -1) return false;
+        pos = closeQuote + 1;
+      } else {
+        const valStart = pos;
+        while (
+          pos < len &&
+          !isHtmlWhitespace(input[pos]) &&
+          input[pos] !== '"' &&
+          input[pos] !== "'" &&
+          input[pos] !== "=" &&
+          input[pos] !== "<" &&
+          input[pos] !== ">" &&
+          input[pos] !== "`"
+        ) {
+          pos += 1;
+        }
+        if (pos === valStart) return false;
+      }
+      if (
+        pos < len &&
+        !isHtmlWhitespace(input[pos]) &&
+        input[pos] !== "/" &&
+        input[pos] !== ">"
+      ) {
+        return false;
+      }
+    } else if (pos === afterName && input[pos] !== "/" && input[pos] !== ">") {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function looksLikeHtmlFragment(input: string): boolean {
+  if (!input.includes("<")) return false;
+  const containerState = createMarkdownContainerState();
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < input.length) {
+    if (atLineStart) {
+      const fence = matchMarkdownFenceOpen(input, i, containerState);
+      if (fence !== null) {
+        i = findMarkdownFenceBlockEnd(input, fence);
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    const ch = input[i];
+    if (ch === "`" && countPrecedingBackslashes(input, i) % 2 === 0) {
+      let tickCount = 0;
+      while (i + tickCount < input.length && input[i + tickCount] === "`") {
+        tickCount += 1;
+      }
+      const spanEnd = findMarkdownInlineCodeSpanEnd(
+        input,
+        i,
+        tickCount,
+        containerState.frames,
+      );
+      i = spanEnd ?? i + tickCount;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "<" && countPrecedingBackslashes(input, i) % 2 === 0) {
+      if (matchesHtmlTagAt(input, i)) {
+        return true;
+      }
+    }
+
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+
+  return false;
 }
 
 function extractMarkdownImageDestinations(
