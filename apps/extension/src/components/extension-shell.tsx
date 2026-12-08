@@ -502,7 +502,9 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       setExistingDoc(null);
       setPageHighlights([]);
       setSelectionText("");
+      setNote("");
       setQuickHighlightText("");
+      setQuickHighlightNote("");
       setTranscriptText("");
       setOutcome(null);
 

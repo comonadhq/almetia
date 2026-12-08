@@ -325,6 +325,29 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
       expect(screen.getByText("Saved")).toBeTruthy();
     });
 
+    const readFieldValue = (el: HTMLElement): string => {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        return el.value;
+      }
+      throw new Error("Expected input or textarea element");
+    };
+
+    const user = userEvent.setup();
+    const clipNoteInput = screen.getByPlaceholderText(
+      "Add context for daily recall...",
+    );
+    await user.type(clipNoteInput, "Note meant only for Deep Work Essay");
+    expect(readFieldValue(clipNoteInput)).toBe(
+      "Note meant only for Deep Work Essay",
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Highlights/i }));
+    const quickNoteInput = screen.getByPlaceholderText("Optional note...");
+    await user.type(quickNoteInput, "Highlight note for Deep Work Essay");
+    expect(readFieldValue(quickNoteInput)).toBe(
+      "Highlight note for Deep Work Essay",
+    );
+
     mock.switchTab({
       id: 105,
       windowId: 2,
@@ -333,8 +356,20 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
     });
 
     await waitFor(() => {
+      expect(
+        readFieldValue(screen.getByPlaceholderText("Optional note...")),
+      ).toBe("");
+    });
+
+    await user.click(screen.getByRole("tab", { name: /^Clip$/i }));
+    await waitFor(() => {
       expect(screen.getByText("Fresh Unsaved Article")).toBeTruthy();
       expect(screen.queryByText("Saved")).toBeNull();
+      expect(
+        readFieldValue(
+          screen.getByPlaceholderText("Add context for daily recall..."),
+        ),
+      ).toBe("");
     });
   });
 });
