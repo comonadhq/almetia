@@ -3490,4 +3490,103 @@ describe("@almetia/domain-ingestion", () => {
       ]);
     }
   });
+
+  test("escapes literal backticks and leading tilde fences in HTML text nodes so real images stay visible and backtick-wrapped CDATA has no stray backslash", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Literal Backtick HTML Feed</title>
+          <item>
+            <guid>urn:rss:tick:1</guid>
+            <title>Single Backticks Around Image</title>
+            <description><![CDATA[<p>&#96;<img src="https://example.test/p.png" alt="A"/>&#96;</p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:tick:2</guid>
+            <title>Double Backticks Around Image</title>
+            <description><![CDATA[<p>&#96;&#96;<img src="https://example.test/p.png" alt="A"/>&#96;&#96;</p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:tick:3</guid>
+            <title>Backslash Before Backtick And Image</title>
+            <description><![CDATA[<p>\\&#96;<img src="https://example.test/p.png" alt="A"/>&#96;</p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:tick:4</guid>
+            <title>Literal Tilde Fence Paragraphs Around Image</title>
+            <description><![CDATA[<p>~~~</p><p><img src="https://example.test/p.png" alt="A"/></p><p>~~~</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.test/feed.xml");
+
+    const singleEntry = parsedRss.entries[0];
+    expect(singleEntry).toBeDefined();
+    if (singleEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(singleEntry);
+      expect(cleanedMarkdown).toBe("\\`![A](https://example.test/p.png)\\`");
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("`A`");
+      expect(projected.blocks[0]?.inlineSpans ?? []).toEqual([]);
+    }
+
+    const doubleEntry = parsedRss.entries[1];
+    expect(doubleEntry).toBeDefined();
+    if (doubleEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(doubleEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("``A``");
+    }
+
+    const slashTickEntry = parsedRss.entries[2];
+    expect(slashTickEntry).toBeDefined();
+    if (slashTickEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(slashTickEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("\\`A`");
+    }
+
+    const tildeEntry = parsedRss.entries[3];
+    expect(tildeEntry).toBeDefined();
+    if (tildeEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(tildeEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "~~~\n\nA\n\n~~~",
+      );
+    }
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Backtick CDATA Atom</title>
+        <entry>
+          <id>urn:atom:cdata-tick:1</id>
+          <title>Backtick Wrapped Literal Image</title>
+          <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p><![CDATA[\`![A](https://example.test/p.png)\`]]></p></div></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atom, "https://example.test/feed.xml");
+    const cdataEntry = parsedAtom.entries[0];
+    expect(cdataEntry).toBeDefined();
+    if (cdataEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(cdataEntry);
+      expect(cleanedMarkdown).toBe("\\`!\\[A](https://example.test/p.png)\\`");
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("`![A](https://example.test/p.png)`");
+      expect(projected.plainText).not.toContain("\\[");
+    }
+  });
 });

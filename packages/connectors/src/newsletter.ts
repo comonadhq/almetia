@@ -657,17 +657,23 @@ function appendInlineMarkdown(acc: string, piece: string): string {
   return `${acc}${piece}`;
 }
 
+function escapeLeadingMarkdownFence(block: string): string {
+  return /^( {0,3})~{3,}/.test(block)
+    ? block.replace(/^( {0,3})~/, "$1\\~")
+    : block;
+}
+
 function escapeHtmlTextNodeForMarkdown(
   text: string,
   insideLink: boolean,
 ): string {
   const escapedBackslashes = text.replace(
-    /(\\+)(?=[[\]]|!$|$)/g,
+    /(\\+)(?=[[\]`]|!$|$)/g,
     (slashes) => `${slashes}${slashes}`,
   );
   return insideLink
-    ? escapedBackslashes.replace(/([[\]])/g, "\\$1")
-    : escapedBackslashes.replace(/\[/g, "\\[");
+    ? escapedBackslashes.replace(/([[\]`])/g, "\\$1")
+    : escapedBackslashes.replace(/([[`])/g, "\\$1");
 }
 
 function renderInlineChildrenMarkdown(
@@ -955,9 +961,11 @@ function renderInlineBlockText(
   baseUrl?: string,
   options?: HtmlToCleanMarkdownOptions,
 ): string {
-  return renderInlineMarkdown(node, baseUrl, false, options)
-    .replace(/\s+/g, " ")
-    .trim();
+  return escapeLeadingMarkdownFence(
+    renderInlineMarkdown(node, baseUrl, false, options)
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 }
 
 function formatMarkdownTable(
@@ -1079,10 +1087,9 @@ function collectHtmlMarkdownBlocks(
   const inlineParts: string[] = [];
   const flushInline = () => {
     if (inlineParts.length === 0) return;
-    const text = inlineParts
-      .reduce(appendInlineMarkdown, "")
-      .replace(/\s+/g, " ")
-      .trim();
+    const text = escapeLeadingMarkdownFence(
+      inlineParts.reduce(appendInlineMarkdown, "").replace(/\s+/g, " ").trim(),
+    );
     inlineParts.length = 0;
     if (text.length > 0) {
       blocks.push(text);
