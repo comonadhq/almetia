@@ -3,6 +3,7 @@ import {
   discoverFeedUrlsFromHtml,
   parseFeedDocument,
   parseOpmlDocument,
+  scanCommonMarkImageOccurrences,
 } from "./feeds";
 
 describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
@@ -912,5 +913,37 @@ Next paragraph.]]></description>
     expect(parsed.entries[0]?.markdownBody).toBe(
       "- Main text\n\n      <div>Literal example</div>\n\n- More narrative.",
     );
+  });
+
+  test("preserves exact unencoded parentheses in signed Atom enclosure and RSS HTML image URLs", () => {
+    const signedUrl =
+      "https://cdn.example/figure(2026).png?signature=exact-request-target";
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Signed Enclosure Feed</title>
+        <entry>
+          <id>urn:atom:signed:1</id>
+          <title>Signed Enclosure Only</title>
+          <link rel="enclosure" type="image/png" href="${signedUrl}" />
+          <summary>Short.</summary>
+        </entry>
+        <entry>
+          <id>urn:atom:signed:2</id>
+          <title>Inline And Matching Enclosure</title>
+          <link rel="enclosure" type="image/png" href="${signedUrl}" />
+          <content type="html"><![CDATA[<p><img src="${signedUrl}" alt="Signed Chart" /></p>]]></content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.com/atom.xml");
+    const firstBody = parsed.entries[0]?.markdownBody ?? "";
+    const secondBody = parsed.entries[1]?.markdownBody ?? "";
+    expect(firstBody).not.toContain("%28");
+    expect(firstBody).not.toContain("%29");
+    expect(
+      scanCommonMarkImageOccurrences(firstBody).map((occ) => occ.url),
+    ).toEqual([signedUrl]);
+    expect(
+      scanCommonMarkImageOccurrences(secondBody).map((occ) => occ.url),
+    ).toEqual([signedUrl]);
   });
 });

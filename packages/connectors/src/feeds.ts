@@ -3,7 +3,10 @@ import { FEED_SUMMARY_MIN_WORDS } from "@almetia/schemas";
 import { decodeNamedCharacterReference } from "decode-named-character-reference";
 import { DOMParser, parseHTML } from "linkedom";
 import { parse, postprocess, preprocess } from "micromark";
-import { htmlToCleanMarkdown } from "./newsletter";
+import {
+  escapeMarkdownImageDestination,
+  htmlToCleanMarkdown,
+} from "./newsletter";
 
 export interface ParsedFeedEntry {
   readonly entryKey: string;
@@ -403,7 +406,7 @@ function extractFeedEntryMediaImageUrls(
   const addSafe = (raw: string | null, effectiveBase: string | undefined) => {
     const normalized = normalizeHttpUrl(raw, effectiveBase);
     if (normalized !== null) {
-      urls.add(normalized.replace(/\(/g, "%28").replace(/\)/g, "%29"));
+      urls.add(normalized);
     }
   };
   const visit = (parent: XmlElementLike, depth: number) => {
@@ -967,7 +970,9 @@ function prependFeedMediaImages(
   const existingImageUrls = extractMarkdownImageDestinations(markdownBody);
   const toAdd = mediaUrls.filter((url) => !existingImageUrls.has(url));
   if (toAdd.length === 0) return markdownBody;
-  const imgLines = toAdd.map((url) => `![](${url})`).join("\n\n");
+  const imgLines = toAdd
+    .map((url) => `![](${escapeMarkdownImageDestination(url)})`)
+    .join("\n\n");
   return markdownBody.length > 0 ? `${imgLines}\n\n${markdownBody}` : imgLines;
 }
 

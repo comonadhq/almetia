@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { escapeMarkdownImageDestination } from "@almetia/connectors";
 import {
   type AlmetiaDb,
   bootSpaceDb,
@@ -828,25 +829,17 @@ export async function executeCacheDocumentUrl(
         .max(10)
         .safeParse(existingMetadata.feedMediaUrls);
       if (parsedFeedMedia.success) {
-        const existingImageUrls = new Set<string>();
-        for (const existingUrl of extracted.imageUrls) {
-          existingImageUrls.add(existingUrl);
-          existingImageUrls.add(
-            existingUrl.replace(/\(/g, "%28").replace(/\)/g, "%29"),
-          );
-        }
+        const existingImageUrls = new Set<string>(extracted.imageUrls);
         const missingFeedUrls: string[] = [];
         for (const url of parsedFeedMedia.data) {
           if (!url.startsWith("https://") && !url.startsWith("http://")) {
             continue;
           }
-          const escaped = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
-          if (existingImageUrls.has(url) || existingImageUrls.has(escaped)) {
+          if (existingImageUrls.has(url)) {
             continue;
           }
           existingImageUrls.add(url);
-          existingImageUrls.add(escaped);
-          missingFeedUrls.push(escaped);
+          missingFeedUrls.push(escapeMarkdownImageDestination(url));
         }
         if (missingFeedUrls.length > 0) {
           const prefix = missingFeedUrls

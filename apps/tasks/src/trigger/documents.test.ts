@@ -13,6 +13,7 @@ import {
 import { AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
   derivePlaceholderTitleFromUrl,
+  extractMarkdownImageUrls,
   makeGuardedWebFetchLayer,
   WebFetchService,
 } from "@almetia/domain-ingestion";
@@ -1397,6 +1398,31 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
         documentId,
         snapshotId: transcriptSnap.id,
       });
+    });
+
+    test("preserves unencoded parentheses when prepending signed feedMediaUrls onto cached Snapshots", async () => {
+      const signedMediaUrl =
+        "https://cdn.example/figure(2026).png?signature=exact-request-target";
+      const pageUrl = "https://fixtures.almetia.test/b07/signed-feed-media";
+      const documentId = await seedPending("Signed Feed Page", pageUrl, {
+        feedMediaUrls: [signedMediaUrl],
+      });
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: staticLayer(pageHtml("Signed Feed Page")) },
+      );
+      expect(settled.status).toBe("ready");
+
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.documentId, documentId));
+      expect(snap?.markdownContent).not.toContain("%28");
+      expect(snap?.markdownContent).not.toContain("%29");
+      expect(extractMarkdownImageUrls(snap?.markdownContent ?? "")).toEqual([
+        signedMediaUrl,
+      ]);
     });
   });
 });

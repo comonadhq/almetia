@@ -563,7 +563,14 @@ function formatCodeFence(rawCode: string): string {
   return `${fence}\n${normalized}\n${fence}`;
 }
 
-function resolveSafeInlineHref(
+export function escapeMarkdownImageDestination(url: string): string {
+  return url.replace(
+    /[\\()]|&(?:#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};|[a-zA-Z][a-zA-Z0-9]{1,31};)/g,
+    (match) => `\\${match}`,
+  );
+}
+
+function resolveSafeImageHttpUrl(
   rawHref: string | null,
   baseUrl?: string,
 ): string | null {
@@ -575,10 +582,19 @@ function resolveSafeInlineHref(
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
-    return parsed.toString().replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return parsed.toString();
   } catch {
     return null;
   }
+}
+
+function resolveSafeInlineHref(
+  rawHref: string | null,
+  baseUrl?: string,
+): string | null {
+  const safe = resolveSafeImageHttpUrl(rawHref, baseUrl);
+  if (safe === null) return null;
+  return safe.replace(/\(/g, "%28").replace(/\)/g, "%29");
 }
 
 interface DomNodeLike {
@@ -777,7 +793,7 @@ function formatMarkdownImage(
     const resolved =
       customResolved !== null
         ? customResolved
-        : resolveSafeInlineHref(rawSrc, baseUrl);
+        : resolveSafeImageHttpUrl(rawSrc, baseUrl);
     if (resolved !== null) {
       safeSrc = resolved;
       break;
@@ -791,7 +807,7 @@ function formatMarkdownImage(
     }
     return "";
   }
-  return `![${alt}](${safeSrc})`;
+  return `![${alt}](${escapeMarkdownImageDestination(safeSrc)})`;
 }
 
 function renderInlineMarkdown(
