@@ -3939,4 +3939,123 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(match).not.toBeNull();
     expect(match?.[1]).not.toBe(match?.[2]);
   });
+
+  test("email Capture Event replay preserves initial MIME type for extensionless attachments when fetched metadata has blank content_type", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const reportName = `report-${uniq}`;
+    const noteStem = `note-${uniq}`;
+    const noteFile = `${noteStem}.md`;
+    const initialAttachments = [
+      {
+        id: "att_report",
+        filename: reportName,
+        content_type: "text/plain",
+        content: Buffer.from(
+          "Extensionless plain text replay report.",
+          "utf8",
+        ).toString("base64"),
+      },
+      {
+        id: "att_note",
+        filename: noteFile,
+        content_type: "text/markdown",
+      },
+    ];
+    const emailPayload = {
+      kind: "email",
+      emailId: `b07-blank-mime-replay-${uniq}`,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Blank MIME Replay ${uniq}`,
+      html: "<p>Attached report and note.</p>",
+      messageId: `<b07-blank-mime-replay-${uniq}@example.com>`,
+      attachments: initialAttachments,
+    };
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-blank-mime-replay-${uniq}`}, 'bm1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Blank MIME Replay ${uniq}`,
+          html: emailPayload.html,
+          text: null,
+          message_id: emailPayload.messageId,
+          attachments: initialAttachments,
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_report",
+            filename: reportName,
+            content_type: "   ",
+            download_url: "https://files.example.test/report",
+          },
+          {
+            id: "att_note",
+            filename: noteFile,
+            content_type: "text/markdown",
+            download_url: "https://files.example.test/note.md",
+          },
+        ],
+        downloadAttachmentBytes: async (url) => {
+          if (url.endsWith("note.md")) {
+            return Buffer.from("Companion note body.", "utf8");
+          }
+          throw new Error(`Unexpected download: ${url}`);
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+
+    const extractedDocs = await spaceDb.db
+      .select({ title: documents.title })
+      .from(documents)
+      .where(
+        sql`${documents.spaceId} = ${spaceId}::uuid and ${documents.title} in (${reportName}, ${noteStem})`,
+      );
+    expect(extractedDocs.map((row) => row.title).sort()).toEqual(
+      [reportName, noteStem].sort(),
+    );
+  });
 });

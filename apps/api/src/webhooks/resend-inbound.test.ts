@@ -1416,4 +1416,85 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
     expect(firstMedia?.contentHash).toBe(encodedSha);
     expect(secondMedia?.contentHash).toBe(plusSha);
   });
+
+  test("preserves initial MIME type for extensionless document attachments when fetched metadata has blank content_type", async () => {
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: "blank-mime@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Extensionless Report Blank Fetched MIME",
+        html: "<p>Attached report and note.</p>",
+        text: null,
+        message_id: `<${emailId}@research.example>`,
+        attachments: [
+          {
+            id: "att_report",
+            filename: "report",
+            content_type: "text/plain",
+            content: Buffer.from(
+              "Extensionless plain text report body.",
+              "utf8",
+            ).toString("base64"),
+          },
+          {
+            id: "att_note",
+            filename: "note.md",
+            content_type: "text/markdown",
+          },
+        ],
+      }),
+      fetchEmailAttachments: async () => [
+        {
+          id: "att_report",
+          filename: "report",
+          content_type: "   ",
+          download_url: "https://files.example.test/report",
+        },
+        {
+          id: "att_note",
+          filename: "note.md",
+          content_type: "text/markdown",
+          download_url: "https://files.example.test/note.md",
+        },
+      ],
+      downloadAttachmentBytes: async (url) => {
+        if (url.endsWith("note.md")) {
+          return Buffer.from("# Companion note\n\nSecond file.", "utf8");
+        }
+        throw new Error(`Unexpected download: ${url}`);
+      },
+      mediaStorage: {
+        uploadObject: async () => ({ ok: true as const }),
+        deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b07_blank_mime_report",
+        from: "blank-mime@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Extensionless Report Blank Fetched MIME",
+      },
+    });
+    const res = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(body, "msg_b07_blank_mime_report", nowSec),
+      body,
+    });
+    expect(res.status).toBe(200);
+
+    const payload = z
+      .object({
+        attachmentsExtracted: z.number(),
+        attachmentsSkipped: z.number(),
+      })
+      .parse(await res.json());
+    expect(payload.attachmentsExtracted).toBe(2);
+    expect(payload.attachmentsSkipped).toBe(0);
+  });
 });

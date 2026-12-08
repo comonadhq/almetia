@@ -92,7 +92,7 @@ function normalizeContentId(raw: string | null | undefined): string | null {
   while (
     cleaned.startsWith("<") &&
     cleaned.endsWith(">") &&
-    cleaned.length > 2
+    cleaned.length >= 2
   ) {
     cleaned = cleaned.slice(1, -1).trim();
   }
@@ -246,6 +246,11 @@ function attachmentFileMimeKey(meta: ResendEmailAttachmentMeta): string | null {
   return `${filename}\0${normalizeAttachmentMime(meta.content_type)}`;
 }
 
+function attachmentFilenameKey(meta: ResendEmailAttachmentMeta): string | null {
+  const filename = meta.filename.trim().toLowerCase();
+  return filename.length > 0 ? filename : null;
+}
+
 function pickNonEmptyString(
   primary: string | null | undefined,
   fallback: string | null | undefined,
@@ -260,7 +265,56 @@ function pickNonEmptyString(
   ) {
     return fallback;
   }
-  return primary ?? fallback;
+  return primary === null || fallback === null ? null : undefined;
+}
+
+function pickNonEmptyFilename(primary: string, fallback: string): string {
+  if (primary.trim().length > 0) {
+    return primary;
+  }
+  if (fallback.trim().length > 0) {
+    return fallback;
+  }
+  return primary;
+}
+
+function pickNonEmptyMime(
+  primary: string | null | undefined,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  if (normalizeAttachmentMime(primary).length > 0) {
+    return primary;
+  }
+  if (normalizeAttachmentMime(fallback).length > 0) {
+    return fallback;
+  }
+  return primary === null || fallback === null ? null : undefined;
+}
+
+function pickValidContentId(
+  primary: string | null | undefined,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  if (normalizeContentId(primary) !== null) {
+    return primary;
+  }
+  if (normalizeContentId(fallback) !== null) {
+    return fallback;
+  }
+  return primary === null || fallback === null ? null : undefined;
+}
+
+function pickValidDisposition(
+  primary: string | null | undefined,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  if (normalizeAttachmentDisposition(primary) !== null) {
+    return primary;
+  }
+  if (normalizeAttachmentDisposition(fallback) !== null) {
+    return fallback;
+  }
+  return primary === null || fallback === null ? null : undefined;
 }
 
 function hasUsableAttachmentSource(meta: ResendEmailAttachmentMeta): boolean {
@@ -382,17 +436,33 @@ export function mergeResendEmailAttachments(
   }
 
   const allFetchedKeyCounts = new Map<string, number>();
+  const allFetchedNameCounts = new Map<string, number>();
   for (const item of fetched) {
     const key = attachmentFileMimeKey(item);
     if (key !== null) {
       allFetchedKeyCounts.set(key, (allFetchedKeyCounts.get(key) ?? 0) + 1);
     }
+    const nameKey = attachmentFilenameKey(item);
+    if (nameKey !== null) {
+      allFetchedNameCounts.set(
+        nameKey,
+        (allFetchedNameCounts.get(nameKey) ?? 0) + 1,
+      );
+    }
   }
   const allInitialKeyCounts = new Map<string, number>();
+  const allInitialNameCounts = new Map<string, number>();
   for (const item of initial) {
     const key = attachmentFileMimeKey(item);
     if (key !== null) {
       allInitialKeyCounts.set(key, (allInitialKeyCounts.get(key) ?? 0) + 1);
+    }
+    const nameKey = attachmentFilenameKey(item);
+    if (nameKey !== null) {
+      allInitialNameCounts.set(
+        nameKey,
+        (allInitialNameCounts.get(nameKey) ?? 0) + 1,
+      );
     }
   }
 
@@ -403,10 +473,16 @@ export function mergeResendEmailAttachments(
     if (normalizeContentId(target.content_id) !== null) continue;
     const targetKey = attachmentFileMimeKey(target);
     if (targetKey === null) continue;
-    if (
-      allFetchedKeyCounts.get(targetKey) !== 1 ||
-      allInitialKeyCounts.get(targetKey) !== 1
-    ) {
+    const targetName = attachmentFilenameKey(target);
+    const targetMime = normalizeAttachmentMime(target.content_type);
+    const uniqueFileMime =
+      allFetchedKeyCounts.get(targetKey) === 1 &&
+      allInitialKeyCounts.get(targetKey) === 1;
+    const uniqueBareName =
+      targetName !== null &&
+      allFetchedNameCounts.get(targetName) === 1 &&
+      allInitialNameCounts.get(targetName) === 1;
+    if (!uniqueFileMime && !uniqueBareName) {
       continue;
     }
     const targetDisposition = normalizeAttachmentDisposition(
@@ -417,7 +493,14 @@ export function mergeResendEmailAttachments(
       const cand = initial[i];
       if (cand === undefined) continue;
       if (normalizeContentId(cand.content_id) !== null) continue;
-      if (attachmentFileMimeKey(cand) !== targetKey) continue;
+      const candMime = normalizeAttachmentMime(cand.content_type);
+      const exactKeyMatch =
+        uniqueFileMime && attachmentFileMimeKey(cand) === targetKey;
+      const blankMimeNameMatch =
+        uniqueBareName &&
+        attachmentFilenameKey(cand) === targetName &&
+        (targetMime.length === 0 || candMime.length === 0);
+      if (!exactKeyMatch && !blankMimeNameMatch) continue;
       if (hasConflictingAttachmentIdentity(target, cand)) continue;
       const candDisposition = normalizeAttachmentDisposition(
         cand.content_disposition,
@@ -453,10 +536,12 @@ export function mergeResendEmailAttachments(
     merged.push({
       ...item,
       ...(mergedId !== null ? { id: mergedId } : {}),
+      filename: pickNonEmptyFilename(item.filename, matched.filename),
+      content_type: pickNonEmptyMime(item.content_type, matched.content_type),
       content: pickNonEmptyString(item.content, matched.content),
       download_url: pickNonEmptyString(item.download_url, matched.download_url),
-      content_id: pickNonEmptyString(item.content_id, matched.content_id),
-      content_disposition: pickNonEmptyString(
+      content_id: pickValidContentId(item.content_id, matched.content_id),
+      content_disposition: pickValidDisposition(
         item.content_disposition,
         matched.content_disposition,
       ),
@@ -625,7 +710,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
     };
 
     for (const meta of metas) {
-      if (meta.content == null) continue;
+      if (meta.content == null || meta.content.trim().length === 0) continue;
       if (!hasCidBudget()) break;
       cidAttempts += 1;
       if (tryStoreVerifiedCidBytes(decodeBase64Bounded(meta.content))) {
@@ -635,12 +720,13 @@ export async function buildEmailImportBatchWithAttachments(input: {
 
     let firstRetryableError: RetryableAttachmentDownloadError | null = null;
     for (const meta of metas) {
-      if (meta.download_url == null) continue;
+      const downloadUrl = meta.download_url?.trim() ?? "";
+      if (downloadUrl.length === 0) continue;
       if (!hasCidBudget()) break;
       cidAttempts += 1;
       let bytes: Uint8Array | null = null;
       try {
-        bytes = await downloadFn(meta.download_url);
+        bytes = await downloadFn(downloadUrl);
       } catch (err) {
         if (isRetryableAttachmentDownloadError(err)) {
           const reason =
@@ -749,7 +835,11 @@ export async function buildEmailImportBatchWithAttachments(input: {
               }
               seenTentative.add(candidate);
               const metas = cidCandidatesByNormId.get(candidate) ?? [];
-              if (metas.some((m) => m.content != null)) {
+              if (
+                metas.some(
+                  (m) => m.content != null && m.content.trim().length > 0,
+                )
+              ) {
                 tentativeInlineCids.push(candidate);
               } else {
                 tentativeRemoteCids.push(candidate);
@@ -875,10 +965,12 @@ export async function buildEmailImportBatchWithAttachments(input: {
 
     let bytes: Uint8Array | null = null;
     try {
-      if (meta.content != null) {
-        bytes = decodeBase64Bounded(meta.content);
-      } else if (meta.download_url != null) {
-        bytes = await downloadFn(meta.download_url);
+      const inlineContent = meta.content?.trim() ?? "";
+      const downloadUrl = meta.download_url?.trim() ?? "";
+      if (inlineContent.length > 0) {
+        bytes = decodeBase64Bounded(inlineContent);
+      } else if (downloadUrl.length > 0) {
+        bytes = await downloadFn(downloadUrl);
       }
     } catch (err) {
       if (isRetryableAttachmentDownloadError(err)) {

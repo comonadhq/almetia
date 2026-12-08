@@ -1790,4 +1790,102 @@ describe("@almetia/domain-ingestion email attachments", () => {
       "![B](https://cdn.example.com/hero.png)",
     );
   });
+
+  test("mergeResendEmailAttachments preserves non-empty MIME, filename, Content-ID, and disposition when fetched fields are blank or parameter-only", async () => {
+    const merged = mergeResendEmailAttachments(
+      [
+        {
+          id: "att_report",
+          filename: "report",
+          content_type: "text/plain",
+          content_disposition: "attachment",
+          content: Buffer.from("Quarterly summary body.", "utf8").toString(
+            "base64",
+          ),
+        },
+        {
+          id: "att_cid",
+          filename: "chart.png",
+          content_type: "image/png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content: "INLINE_PNG",
+        },
+        {
+          id: "att_note",
+          filename: "note.md",
+          content_type: "text/markdown",
+        },
+      ],
+      [
+        {
+          id: "att_report",
+          filename: "   ",
+          content_type: "   ",
+          content_disposition: "; filename=report",
+          content: "   ",
+          download_url: "https://files.example.test/report",
+        },
+        {
+          id: "att_cid",
+          filename: "chart.png",
+          content_type: "; charset=utf-8",
+          content_id: "<>",
+          content_disposition: "   ",
+          download_url: "https://files.example.test/chart.png",
+        },
+        {
+          id: "att_note",
+          filename: "note.md",
+          content_type: "text/markdown",
+          content: "   ",
+          download_url: "https://files.example.test/note.md",
+        },
+      ],
+    );
+
+    expect(merged).toHaveLength(3);
+    expect(merged[0]).toMatchObject({
+      id: "att_report",
+      filename: "report",
+      content_type: "text/plain",
+      content_disposition: "attachment",
+      content: Buffer.from("Quarterly summary body.", "utf8").toString(
+        "base64",
+      ),
+      download_url: "https://files.example.test/report",
+    });
+    expect(merged[1]).toMatchObject({
+      id: "att_cid",
+      filename: "chart.png",
+      content_type: "image/png",
+      content_id: "<chart@example.test>",
+      content_disposition: "inline",
+      content: "INLINE_PNG",
+      download_url: "https://files.example.test/chart.png",
+    });
+    expect(merged[2]?.content).toBeUndefined();
+
+    const parsed = parseInboundNewsletter({
+      from: "author@example.com",
+      to: ["inbox@inbox.almetia.com"],
+      subject: "Blank MIME merge",
+      html: "<p>Please review both attachments.</p>",
+      messageId: "<blank-mime-merge@example.test>",
+    });
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "blank-mime-merge",
+      attachments: [merged[0], merged[2]].filter((item) => item !== undefined),
+      downloadBytes: async (url) => {
+        if (url.endsWith("note.md")) {
+          return Buffer.from("# Note\n\nSecond document.", "utf8");
+        }
+        throw new Error(`Unexpected download: ${url}`);
+      },
+    });
+    expect(built.attachmentsExtracted).toBe(2);
+    expect(built.attachmentsSkipped).toBe(0);
+    expect(built.batch.documents.map((d) => d.title)).toContain("report");
+  });
 });
