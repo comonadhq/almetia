@@ -49,6 +49,7 @@ interface XmlElementLike {
   readonly parentElement?: XmlElementLike | null;
   readonly children?: Iterable<XmlElementLike>;
   getAttribute(name: string): string | null;
+  setAttribute?(name: string, value: string): void;
   getElementsByTagName(name: string): Iterable<XmlElementLike>;
   querySelector?(selector: string): XmlElementLike | null;
   querySelectorAll?(selector: string): Iterable<XmlElementLike>;
@@ -360,11 +361,10 @@ function defaultFeedTitle(feedUrl: string): string {
   }
 }
 
-function resolveElementBaseUrl(
+function resolveElementBaseChain(
   el: XmlElementLike,
   documentBaseUrl: string,
-  fallbackBaseUrl?: string,
-): string | undefined {
+): { readonly base: string | undefined; readonly sawXmlBase: boolean } {
   const chain: XmlElementLike[] = [];
   let current: XmlElementLike | null | undefined = el;
   while (current !== null && current !== undefined) {
@@ -381,6 +381,15 @@ function resolveElementBaseUrl(
     const next = normalizeHttpUrl(xmlBase, base);
     base = next ?? undefined;
   }
+  return { base, sawXmlBase };
+}
+
+function resolveElementBaseUrl(
+  el: XmlElementLike,
+  documentBaseUrl: string,
+  fallbackBaseUrl?: string,
+): string | undefined {
+  const { base, sawXmlBase } = resolveElementBaseChain(el, documentBaseUrl);
   if (!sawXmlBase && fallbackBaseUrl !== undefined) {
     return fallbackBaseUrl;
   }
@@ -415,6 +424,168 @@ function pickAtomLink(
 interface ExtractedAtomContent {
   readonly format: EntryBodyFormat;
   readonly value: string;
+  readonly hasBaseOverride?: boolean;
+  readonly baseUrl?: string | undefined;
+}
+
+const XHTML_URL_ATTRS = [
+  "src",
+  "data-src",
+  "data-original",
+  "data-lazy-src",
+  "poster",
+  "href",
+] as const;
+
+const XHTML_SRCSET_ATTRS = [
+  "srcset",
+  "data-srcset",
+  "data-lazy-srcset",
+] as const;
+
+function resolveRelativeXhtmlUrl(raw: string, baseUrl: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("#")) return null;
+  if (EXPLICIT_URI_SCHEME_RE.test(trimmed) && !trimmed.startsWith("//")) {
+    return null;
+  }
+  return normalizeHttpUrl(trimmed, baseUrl);
+}
+
+function resolveXhtmlSrcset(rawSrcset: string, baseUrl: string): string {
+  const input = rawSrcset.trim();
+  if (input.length === 0) return rawSrcset;
+  const parts: string[] = [];
+  let changed = false;
+  let i = 0;
+  while (i < input.length) {
+    while (
+      i < input.length &&
+      (input[i] === "," || /\s/.test(input[i] ?? ""))
+    ) {
+      i += 1;
+    }
+    if (i >= input.length) break;
+    const urlStart = i;
+    while (i < input.length && !/\s/.test(input[i] ?? "")) {
+      i += 1;
+    }
+    let url = input.slice(urlStart, i);
+    let desc = "";
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+    } else {
+      let parenDepth = 0;
+      const descStart = i;
+      while (i < input.length) {
+        const ch = input[i];
+        if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")" && parenDepth > 0) {
+          parenDepth -= 1;
+        } else if (ch === "," && parenDepth === 0) {
+          break;
+        }
+        i += 1;
+      }
+      desc = input.slice(descStart, i).trim();
+    }
+    if (url.length > 0) {
+      const resolved = resolveRelativeXhtmlUrl(url, baseUrl);
+      if (resolved !== null && resolved !== url) {
+        url = resolved;
+        changed = true;
+      }
+      parts.push(desc.length > 0 ? `${url} ${desc}` : url);
+    }
+    if (i < input.length && input[i] === ",") {
+      i += 1;
+    }
+  }
+  return changed ? parts.join(", ") : rawSrcset;
+}
+
+function applyAtomXhtmlXmlBase(
+  contentNode: XmlElementLike,
+  documentBaseUrl: string,
+  fallbackBaseUrl?: string,
+): { readonly hasBaseOverride: boolean; readonly baseUrl: string | undefined } {
+  const ancestor = resolveElementBaseChain(contentNode, documentBaseUrl);
+  const directChildren = contentNode.children
+    ? Array.from(contentNode.children)
+    : [];
+  let wrapperOverride = false;
+  let wrapperBaseUrl: string | undefined;
+
+  const visit = (
+    el: XmlElementLike,
+    inheritedXmlBase: string | undefined,
+    inheritedSawXmlBase: boolean,
+    inheritedLocalXmlBase: boolean,
+  ) => {
+    const ownXmlBase = getAttrInsensitive(el, ["xml:base"]);
+    const hasOwnXmlBase = ownXmlBase !== null;
+    const nextSawXmlBase = inheritedSawXmlBase || hasOwnXmlBase;
+    const nextLocalXmlBase = inheritedLocalXmlBase || hasOwnXmlBase;
+    const nextXmlBase = hasOwnXmlBase
+      ? (normalizeHttpUrl(ownXmlBase, inheritedXmlBase) ?? undefined)
+      : inheritedXmlBase;
+    const effectiveBase = nextSawXmlBase
+      ? nextXmlBase
+      : (fallbackBaseUrl ?? documentBaseUrl);
+
+    if (
+      nextLocalXmlBase &&
+      effectiveBase !== undefined &&
+      typeof el.setAttribute === "function"
+    ) {
+      for (const attr of XHTML_URL_ATTRS) {
+        const raw = getXmlAttr(el, attr);
+        if (raw === null) continue;
+        const resolved = resolveRelativeXhtmlUrl(raw, effectiveBase);
+        if (resolved !== null && resolved !== raw) {
+          el.setAttribute(attr, resolved);
+        }
+      }
+      for (const attr of XHTML_SRCSET_ATTRS) {
+        const raw = getXmlAttr(el, attr);
+        if (raw === null) continue;
+        const rewritten = resolveXhtmlSrcset(raw, effectiveBase);
+        if (rewritten !== raw) {
+          el.setAttribute(attr, rewritten);
+        }
+      }
+    }
+
+    const children = el.children ? Array.from(el.children) : [];
+    for (const child of children) {
+      visit(child, nextXmlBase, nextSawXmlBase, nextLocalXmlBase);
+    }
+  };
+
+  if (directChildren.length === 1) {
+    const firstChild = directChildren[0];
+    if (
+      firstChild !== undefined &&
+      splitQualifiedName(firstChild.tagName).localName === "div"
+    ) {
+      const divXmlBase = getAttrInsensitive(firstChild, ["xml:base"]);
+      if (divXmlBase !== null) {
+        wrapperOverride = true;
+        wrapperBaseUrl =
+          normalizeHttpUrl(divXmlBase, ancestor.base) ?? undefined;
+      }
+    }
+  }
+
+  for (const child of directChildren) {
+    visit(child, ancestor.base, ancestor.sawXmlBase, false);
+  }
+
+  return {
+    hasBaseOverride: wrapperOverride,
+    baseUrl: wrapperBaseUrl,
+  };
 }
 
 function isAtomHtmlType(rawType: string): boolean {
@@ -434,6 +605,8 @@ function isAtomMarkdownType(rawType: string): boolean {
 
 function extractAtomContent(
   node: XmlElementLike | undefined,
+  documentBaseUrl: string,
+  fallbackBaseUrl?: string,
 ): ExtractedAtomContent | null {
   if (node === undefined) return null;
   const rawTypeAttr = getAttrInsensitive(node, ["type"]);
@@ -443,12 +616,29 @@ function extractAtomContent(
     : rawTypeAttr === null || isAtomMarkdownType(rawType)
       ? "auto"
       : "text";
+  const mediaType = rawType.split(";")[0]?.trim().toLowerCase() ?? "text";
+  const hasXmlElementChildren =
+    node.children !== undefined && Array.from(node.children).length > 0;
   if (
-    rawType.split(";")[0]?.trim().toLowerCase() === "xhtml" &&
+    (mediaType === "xhtml" ||
+      (mediaType === "application/xhtml+xml" && hasXmlElementChildren)) &&
     typeof node.innerHTML === "string"
   ) {
+    const baseInfo = applyAtomXhtmlXmlBase(
+      node,
+      documentBaseUrl,
+      fallbackBaseUrl,
+    );
     const inner = node.innerHTML.trim();
-    if (inner.length > 0) return { format: "html", value: inner };
+    if (inner.length > 0) {
+      return {
+        format: "html",
+        value: inner,
+        ...(baseInfo.hasBaseOverride
+          ? { hasBaseOverride: true, baseUrl: baseInfo.baseUrl }
+          : {}),
+      };
+    }
   }
   const text = trimMarkdownEdges(node.textContent ?? "");
   return text.length > 0 ? { format, value: text } : null;
@@ -4083,22 +4273,27 @@ export function parseFeedDocument(
         ["summary"],
         allowUnqualifiedDefault,
       )[0];
-      const contentRaw = extractAtomContent(contentNode);
-      const summaryRaw = extractAtomContent(summaryNode);
+      const defaultBodyBaseUrl = entryUrl ?? siteUrl ?? feedUrl;
+      const contentRaw = extractAtomContent(
+        contentNode,
+        feedUrl,
+        defaultBodyBaseUrl,
+      );
+      const summaryRaw = extractAtomContent(
+        summaryNode,
+        feedUrl,
+        defaultBodyBaseUrl,
+      );
       const hasFullTag = contentRaw !== null;
       const chosenBody = hasFullTag ? contentRaw : summaryRaw;
       const chosenNode = hasFullTag ? contentNode : summaryNode;
       const bodyBaseUrl =
-        chosenNode !== undefined
-          ? (resolveElementBaseUrl(
-              chosenNode,
-              feedUrl,
-              entryUrl ?? siteUrl ?? feedUrl,
-            ) ??
-            entryUrl ??
-            siteUrl ??
-            feedUrl)
-          : (entryUrl ?? siteUrl ?? feedUrl);
+        chosenBody !== null && chosenBody.hasBaseOverride === true
+          ? chosenBody.baseUrl
+          : chosenNode !== undefined
+            ? (resolveElementBaseUrl(chosenNode, feedUrl, defaultBodyBaseUrl) ??
+              defaultBodyBaseUrl)
+            : defaultBodyBaseUrl;
       const isExplicitPlainText =
         chosenBody !== null && chosenBody.format === "text";
       const baseMarkdownBody =

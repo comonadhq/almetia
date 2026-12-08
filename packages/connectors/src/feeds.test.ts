@@ -3221,4 +3221,57 @@ After.]]></description>
       "https://example.test/base/p.png",
     ]);
   });
+
+  test("resolves xml:base on Atom XHTML content wrapper div and nested XHTML elements", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom XHTML xml:base Feed</title>
+        <entry>
+          <id>urn:atom:xhtml-base:1</id>
+          <title>Wrapper Div Base</title>
+          <content type="xhtml">
+            <div xmlns="http://www.w3.org/1999/xhtml" xml:base="assets/"><img src="p.png" alt="Figure"/></div>
+          </content>
+        </entry>
+        <entry>
+          <id>urn:atom:xhtml-base:2</id>
+          <title>Chained And Nested Base</title>
+          <content type="xhtml" xml:base="blog/">
+            <div xmlns="http://www.w3.org/1999/xhtml" xml:base="assets/">
+              <p><img src="outer.png" alt="Outer"/></p>
+              <section xml:base="nested/">
+                <picture>
+                  <source srcset="hi-2x.png 2x"/>
+                  <img src="inner.png" alt="Inner"/>
+                </picture>
+                <p><a href="guide.html">Guide</a></p>
+              </section>
+            </div>
+          </content>
+        </entry>
+        <entry>
+          <id>urn:atom:xhtml-base:3</id>
+          <title>Summary Wrapper Div Base</title>
+          <summary type="xhtml">
+            <div xmlns="http://www.w3.org/1999/xhtml" xml:base="thumbs/"><img src="thumb.png" alt="Thumb"/></div>
+          </summary>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.test/feed.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "![Figure](https://example.test/assets/p.png)",
+    );
+    expect(parsed.entries[1]?.markdownBody).toContain(
+      "![Outer](https://example.test/blog/assets/outer.png)",
+    );
+    expect(parsed.entries[1]?.markdownBody).toContain(
+      "![Inner](https://example.test/blog/assets/nested/hi-2x.png)",
+    );
+    expect(parsed.entries[1]?.markdownBody).toContain(
+      "[Guide](https://example.test/blog/assets/nested/guide.html)",
+    );
+    expect(parsed.entries[2]?.markdownBody).toBe(
+      "![Thumb](https://example.test/thumbs/thumb.png)",
+    );
+  });
 });
