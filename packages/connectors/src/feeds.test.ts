@@ -2333,4 +2333,127 @@ After.]]></description>
       ].join("\n"),
     );
   });
+
+  test("unwraps balanced HTML wrappers containing picture elements with internal blank lines", () => {
+    const figurePictureBlank = [
+      "# Heading",
+      "",
+      "<figure><picture>",
+      "",
+      '<img src="feed.png" alt="A">',
+      "</picture></figure>",
+    ].join("\n");
+    const divPictureSourceBlank = [
+      "# Heading",
+      "",
+      "<div>",
+      "<picture>",
+      '<source srcset="feed.png" type="image/png">',
+      "",
+      '<img src="vector.svg" alt="B">',
+      "</picture>",
+      "</div>",
+    ].join("\n");
+    const contiguousFigurePictureBlank = [
+      "# Heading",
+      "",
+      "<p>Lead</p>",
+      "<figure><picture>",
+      "",
+      '<img src="feed.png" alt="C">',
+      "</picture></figure>",
+    ].join("\n");
+    const quotedFigurePictureBlank = [
+      "# Heading",
+      "",
+      "> <figure><picture>",
+      "> ",
+      '> <img src="feed.png" alt="D">',
+      "> </picture></figure>",
+    ].join("\n");
+    const unclosedPictureHeading = [
+      "# Heading",
+      "",
+      "<figure><picture>",
+      "",
+      "# Keep Heading",
+      "",
+      '<img src="feed.png" alt="E">',
+      "</figure>",
+    ].join("\n");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Figure Picture Blank RSS</title>
+          <item>
+            <guid>urn:rss:fig-pic-blank:1</guid>
+            <title>Figure Picture Blank</title>
+            <description><![CDATA[${figurePictureBlank}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:fig-pic-blank:2</guid>
+            <title>Div Picture Source Blank</title>
+            <description><![CDATA[${divPictureSourceBlank}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:fig-pic-blank:3</guid>
+            <title>Contiguous Figure Picture Blank</title>
+            <description><![CDATA[${contiguousFigurePictureBlank}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:fig-pic-blank:4</guid>
+            <title>Quoted Figure Picture Blank</title>
+            <description><![CDATA[${quotedFigurePictureBlank}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:fig-pic-blank:5</guid>
+            <title>Unclosed Picture Heading</title>
+            <description><![CDATA[${unclosedPictureHeading}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r26.rss.xml",
+    );
+
+    const md0 = parsed.entries[0]?.markdownBody ?? "";
+    expect(md0).toBe(
+      "# Heading\n\n![A](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(scanCommonMarkImageOccurrences(md0).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md1 = parsed.entries[1]?.markdownBody ?? "";
+    expect(md1).toBe(
+      "# Heading\n\n![B](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(scanCommonMarkImageOccurrences(md1).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md2 = parsed.entries[2]?.markdownBody ?? "";
+    expect(md2).toBe(
+      "# Heading\n\nLead\n\n![C](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(scanCommonMarkImageOccurrences(md2).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md3 = parsed.entries[3]?.markdownBody ?? "";
+    expect(md3).toBe(
+      "# Heading\n\n> ![D](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(scanCommonMarkImageOccurrences(md3).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md4 = parsed.entries[4]?.markdownBody ?? "";
+    expect(md4).toContain("# Keep Heading");
+    expect(scanCommonMarkImageOccurrences(md4).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+  });
 });

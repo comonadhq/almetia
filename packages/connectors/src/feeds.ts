@@ -2763,6 +2763,10 @@ function staysWithinBlockquote(
   bqDepth: number,
   allowListIndent = false,
   allowBlankLines = false,
+  blankAllowedRanges?: readonly {
+    readonly start: number;
+    readonly end: number;
+  }[],
 ): boolean {
   let nl = markdown.indexOf("\n", start);
   while (nl !== -1 && nl < end) {
@@ -2780,7 +2784,18 @@ function staysWithinBlockquote(
       if (stripped === null) return false;
       contentLine = stripped;
     }
-    if (!allowBlankLines && contentLine.trim().length === 0) return false;
+    if (
+      !allowBlankLines &&
+      contentLine.trim().length === 0 &&
+      !(
+        blankAllowedRanges !== undefined &&
+        blankAllowedRanges.some(
+          (range) => lineStart >= range.start && lineStart < range.end,
+        )
+      )
+    ) {
+      return false;
+    }
     nl = nextNl;
   }
   return true;
@@ -2794,23 +2809,32 @@ function findBalancedHtmlElementEnd(
   codeSkipRanges: readonly { readonly start: number; readonly end: number }[],
   allowListIndent = false,
   allowBlankLines = false,
+  nonIndentedCodeSkipRanges: readonly {
+    readonly start: number;
+    readonly end: number;
+  }[] = codeSkipRanges,
 ): { readonly end: number; readonly hasLiveImg: boolean } | null {
   const len = markdown.length;
+  const activeSkipRanges = allowBlankLines
+    ? nonIndentedCodeSkipRanges
+    : codeSkipRanges;
   let pos = openTagEnd;
   let depth = 1;
   let hasLiveImg = false;
   let skipIdx = 0;
+  const blankAllowedRanges: { readonly start: number; readonly end: number }[] =
+    [];
 
   while (pos < len) {
-    while (skipIdx < codeSkipRanges.length) {
-      const range = codeSkipRanges[skipIdx];
+    while (skipIdx < activeSkipRanges.length) {
+      const range = activeSkipRanges[skipIdx];
       if (range !== undefined && range.end <= pos) {
         skipIdx += 1;
       } else {
         break;
       }
     }
-    const activeSkip = codeSkipRanges[skipIdx];
+    const activeSkip = activeSkipRanges[skipIdx];
     if (activeSkip !== undefined && pos >= activeSkip.start) {
       return null;
     }
@@ -2876,6 +2900,30 @@ function findBalancedHtmlElementEnd(
         pos = closeEnd;
         continue;
       }
+      if (
+        tag.kind === "open" &&
+        tag.name === "picture" &&
+        tagName !== "picture"
+      ) {
+        const nestedPicture = findBalancedHtmlElementEnd(
+          markdown,
+          tag.end,
+          "picture",
+          bqDepth,
+          nonIndentedCodeSkipRanges,
+          allowListIndent,
+          true,
+          nonIndentedCodeSkipRanges,
+        );
+        if (nestedPicture !== null) {
+          if (nestedPicture.hasLiveImg) {
+            hasLiveImg = true;
+          }
+          blankAllowedRanges.push({ start: tag.end, end: nestedPicture.end });
+          pos = nestedPicture.end;
+          continue;
+        }
+      }
       if (tag.name === "img" && tag.kind !== "close") {
         hasLiveImg = true;
       }
@@ -2893,6 +2941,7 @@ function findBalancedHtmlElementEnd(
                 bqDepth,
                 allowListIndent,
                 allowBlankLines,
+                blankAllowedRanges,
               )
             ) {
               return null;
@@ -3221,15 +3270,15 @@ function findContiguousHtmlBlockRunWithImg(
           nextTag.name === "picture" ||
           BLOCK_HTML_IMAGE_WRAPPER_TAGS.has(nextTag.name))
       ) {
-        const allowBlankLines = nextTag.name === "picture";
         const sub = findBalancedHtmlElementEnd(
           markdown,
           nextTag.end,
           nextTag.name,
           bqDepth,
-          allowBlankLines ? nonIndentedCodeSkipRanges : codeSkipRanges,
+          codeSkipRanges,
           allowListIndent,
-          allowBlankLines,
+          nextTag.name === "picture",
+          nonIndentedCodeSkipRanges,
         );
         if (sub === null) break;
         if (sub.hasLiveImg) hasLiveImg = true;
@@ -3376,15 +3425,15 @@ function convertInlineHtmlImagesToMarkdown(
             (BLOCK_HTML_IMAGE_WRAPPER_TAGS.has(tag.name) &&
               isAtBlockTagStart(markdown, i)))
         ) {
-          const allowBlankLines = tag.name === "picture";
           const balanced = findBalancedHtmlElementEnd(
             markdown,
             tag.end,
             tag.name,
             bqDepth,
-            allowBlankLines ? nonIndentedCodeSkipRanges : codeSkipRanges,
+            codeSkipRanges,
             allowListIndent,
-            allowBlankLines,
+            tag.name === "picture",
+            nonIndentedCodeSkipRanges,
           );
           let spanEnd =
             balanced !== null && balanced.hasLiveImg ? balanced.end : -1;
