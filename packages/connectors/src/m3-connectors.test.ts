@@ -485,6 +485,7 @@ describe("Inbound newsletter connector", () => {
         '<p><img src="https://images.example.test/placeholder.png" data-lazy-srcset="https://images.example.test/lazy-half-2.png .5x" alt="Lazy Srcset"></p>',
         '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-srcset="https://images.example.test/lazy-after-data-1.png .5x" alt="Data Placeholder 1"></p>',
         '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-lazy-srcset="https://images.example.test/lazy-after-data-2.png .5x" alt="Data Placeholder 2"></p>',
+        '<p>Before <img srcset="cid:missing@example.test 2x" alt="Visible chart"> after</p>',
       ].join("\n"),
       messageId: "<msg-invalid-srcset-fallback@example.com>",
     });
@@ -498,6 +499,7 @@ describe("Inbound newsletter connector", () => {
         "![Lazy Srcset](https://images.example.test/lazy-half-2.png)",
         "![Data Placeholder 1](https://images.example.test/lazy-after-data-1.png)",
         "![Data Placeholder 2](https://images.example.test/lazy-after-data-2.png)",
+        "Before Visible chart after",
       ].join("\n\n"),
     );
   });

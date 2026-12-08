@@ -998,9 +998,21 @@ function collectImageRawSrcCandidates(
   node: DomNodeLike,
   baseUrl?: string,
   options?: HtmlToCleanMarkdownOptions,
-): readonly string[] {
-  if (typeof node.getAttribute !== "function") return [];
+): {
+  readonly candidates: readonly string[];
+  readonly hasCidCandidate: boolean;
+} {
+  if (typeof node.getAttribute !== "function") {
+    return { candidates: [], hasCidCandidate: false };
+  }
   const candidates: string[] = [];
+  let hasCidCandidate = false;
+  const noteRawCandidate = (raw: string | null | undefined) => {
+    const val = raw?.trim();
+    if (val !== undefined && /^cid:/i.test(val)) {
+      hasCidCandidate = true;
+    }
+  };
   const pushUnique = (raw: string | null | undefined) => {
     const val = raw?.trim();
     if (val !== undefined && val.length > 0 && !candidates.includes(val)) {
@@ -1025,6 +1037,7 @@ function collectImageRawSrcCandidates(
         if (typeAttr.includes("svg")) continue;
         for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
           for (const u of parseRankedSrcsetUrls(sibling.getAttribute(attr))) {
+            noteRawCandidate(u);
             pushUnique(u);
           }
         }
@@ -1037,11 +1050,18 @@ function collectImageRawSrcCandidates(
     options?.canResolveImageSrc?.(rawUrl) === true ||
     resolveSafeImageHttpUrl(rawUrl, baseUrl) !== null;
   for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+    const attrValue = node.getAttribute(attr);
+    if (attr === "srcset") {
+      for (const candidate of parseValidSrcsetCandidates(attrValue)) {
+        noteRawCandidate(candidate.url);
+      }
+    }
     for (const u of parseRankedSrcsetUrls(
-      node.getAttribute(attr),
+      attrValue,
       attr === "srcset" ? imgSrc : undefined,
       attr === "srcset" ? isEligibleNativeSrcsetCandidate : undefined,
     )) {
+      noteRawCandidate(u);
       pushUnique(u);
     }
   }
@@ -1052,9 +1072,11 @@ function collectImageRawSrcCandidates(
     "data-lazy-src",
     "src",
   ] as const) {
-    pushUnique(node.getAttribute(attr));
+    const val = node.getAttribute(attr);
+    noteRawCandidate(val);
+    pushUnique(val);
   }
-  return candidates;
+  return { candidates, hasCidCandidate };
 }
 
 function escapeMarkdownImageAlt(rawAlt: string): string {
@@ -1079,7 +1101,11 @@ function formatMarkdownImage(
       .replace(/([[\]])/g, "\\$1");
     return `![${alt}](${safeSrc})`;
   }
-  const candidates = collectImageRawSrcCandidates(node, baseUrl, options);
+  const { candidates, hasCidCandidate } = collectImageRawSrcCandidates(
+    node,
+    baseUrl,
+    options,
+  );
   let safeSrc: string | null = null;
   for (const rawSrc of candidates) {
     const customResolved = options?.resolveImageSrc?.(rawSrc) ?? null;
@@ -1095,7 +1121,7 @@ function formatMarkdownImage(
   const rawAlt = (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim();
   const alt = escapeMarkdownImageAlt(rawAlt);
   if (safeSrc === null) {
-    if (rawAlt.length > 0 && candidates.some((c) => /^cid:/i.test(c))) {
+    if (rawAlt.length > 0 && hasCidCandidate) {
       return escapeMarkdownLiteralText(rawAlt);
     }
     return "";
