@@ -3,7 +3,6 @@ import {
   MAX_WEB_CLIP_UPLOAD_BYTES,
   type PageCaptureUploadedMedia,
   PageCaptureUploadedMediaSchema,
-  UNATTACHED_MEDIA_TTL_HOURS,
 } from "@almetia/schemas";
 import { z } from "zod";
 import {
@@ -32,20 +31,6 @@ export const OFFLINE_QUEUE_DB_NAME = "almetia_extension_queue_v1";
 export const OFFLINE_QUEUE_STORE_NAME = "payloads";
 export const OFFLINE_QUEUE_ALARM_NAME = "almetia-offline-queue-flush";
 export const DEFAULT_QUEUE_MAX_ATTEMPTS = 8;
-
-const MEDIA_EXPIRY_SAFETY_BUFFER_MS = 5 * 60 * 1000;
-const UNATTACHED_MEDIA_TTL_MS = UNATTACHED_MEDIA_TTL_HOURS * 60 * 60 * 1000;
-
-function areUploadedMediaReferencesExpired(
-  createdAt: number,
-  uploadedMedia: readonly PageCaptureUploadedMedia[],
-  nowMs: number,
-): boolean {
-  if (uploadedMedia.length === 0) return false;
-  return (
-    nowMs - createdAt >= UNATTACHED_MEDIA_TTL_MS - MEDIA_EXPIRY_SAFETY_BUFFER_MS
-  );
-}
 
 function mergeUploadedMediaIntoRemoteUrls(
   uploadedMedia: readonly PageCaptureUploadedMedia[],
@@ -1116,21 +1101,6 @@ export async function flushOfflineQueue(deps: {
               }
             } else if (effectiveMode === "page_as_seen") {
               effectiveMode = "url_only";
-            }
-
-            if (
-              effectiveMode === "page_as_seen" &&
-              areUploadedMediaReferencesExpired(
-                entry.createdAt,
-                persistedUploadedMedia,
-                now,
-              )
-            ) {
-              persistedRemoteMediaUrls = mergeUploadedMediaIntoRemoteUrls(
-                persistedUploadedMedia,
-                persistedRemoteMediaUrls,
-              );
-              persistedUploadedMedia = [];
             }
 
             let submitted: Awaited<ReturnType<typeof captureActivePage>>;

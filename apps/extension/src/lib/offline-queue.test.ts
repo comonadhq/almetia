@@ -603,7 +603,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(doneRun.remaining).toBe(0);
   });
 
-  test("downgrades expired uploadedMedia to remoteMediaUrls after TTL and on HTTP 400 fallback", async () => {
+  test("replays the original uploadedMedia payload before downgrading on HTTP 400 so lost responses recover without 409", async () => {
     const storage = createMemoryStorage();
     const payloadStore = createMemoryPayloadStore();
     await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
@@ -619,8 +619,8 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => createdAt },
       {
-        url: "https://example.invalid/ttl-expired",
-        title: "TTL Expired Page",
+        url: "https://example.invalid/lost-response-after-ttl",
+        title: "Lost Response Page",
         mode: "page_as_seen",
         html: "<article><img src='https://cdn.example.invalid/hero.png' /></article>",
         uploadedMedia: [
@@ -630,24 +630,60 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
           },
         ],
         remoteMediaUrls: ["https://cdn.example.invalid/fallback.png"],
+        highlightText: "Recover this highlight after lost response",
       },
     );
 
-    const ttlBodies: unknown[] = [];
-    const ttlFetch: FetchLike = async (url, init) => {
+    const replayBodies: unknown[] = [];
+    let chainedHighlights = 0;
+    const replayFetch: FetchLike = async (url, init) => {
       if (url.endsWith("/v1/captures/page")) {
-        const body: unknown =
-          typeof init?.body === "string" ? JSON.parse(init.body) : null;
-        ttlBodies.push(body);
+        const parsed = z
+          .object({
+            uploadedMedia: z.array(
+              z.object({ sourceUrl: z.string(), mediaId: z.string() }),
+            ),
+          })
+          .parse(
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+          );
+        replayBodies.push(parsed);
+        if (parsed.uploadedMedia.length === 0) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "Idempotency key was already used with a different capture payload",
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
         return new Response(
           JSON.stringify({
             captureEventId: capA,
             documentId: docA,
             uploadId: null,
             mode: "page_as_seen",
-            duplicate: false,
-            jobQueued: true,
+            duplicate: true,
+            jobQueued: false,
             resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        chainedHighlights += 1;
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "hl-recovered",
+              documentId: docA,
+              text: "Recover this highlight after lost response",
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -655,30 +691,28 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       throw new Error(`Unexpected ${url}`);
     };
 
-    const ttlRun = await flushOfflineQueue({
+    const replayRun = await flushOfflineQueue({
       config: VALID_CONFIG,
       storage,
       payloadStore,
-      fetchImpl: ttlFetch,
+      fetchImpl: replayFetch,
       nowMs: () => createdAt + 25 * 60 * 60 * 1000,
     });
-    expect(ttlRun.completed).toBe(1);
-    expect(ttlRun.remaining).toBe(0);
-    expect(ttlBodies).toHaveLength(1);
-    expect(ttlBodies[0]).toMatchObject({
-      mode: "page_as_seen",
-      uploadedMedia: [],
-      remoteMediaUrls: [
-        "https://cdn.example.invalid/fallback.png",
-        "https://cdn.example.invalid/hero.png",
+    expect(replayRun.completed).toBe(1);
+    expect(replayRun.remaining).toBe(0);
+    expect(chainedHighlights).toBe(1);
+    expect(replayBodies).toHaveLength(1);
+    expect(replayBodies[0]).toMatchObject({
+      uploadedMedia: [
+        { sourceUrl: "https://cdn.example.invalid/hero.png", mediaId: mediaA },
       ],
     });
 
     await enqueuePageCapture(
       { storage, payloadStore, nowMs: () => createdAt },
       {
-        url: "https://example.invalid/swept-early",
-        title: "Swept Early Page",
+        url: "https://example.invalid/swept-after-ttl",
+        title: "Swept After TTL Page",
         mode: "page_as_seen",
         html: "<article><img src='https://cdn.example.invalid/swept.png' /></article>",
         uploadedMedia: [
@@ -687,7 +721,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
             mediaId: mediaB,
           },
         ],
-        remoteMediaUrls: [],
+        remoteMediaUrls: ["https://cdn.example.invalid/fallback.png"],
       },
     );
 
@@ -729,7 +763,7 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       storage,
       payloadStore,
       fetchImpl: fallbackFetch,
-      nowMs: () => createdAt + 60 * 60 * 1000,
+      nowMs: () => createdAt + 25 * 60 * 60 * 1000,
     });
     expect(fallbackRun.completed).toBe(1);
     expect(fallbackRun.remaining).toBe(0);
@@ -738,11 +772,14 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       uploadedMedia: [
         { sourceUrl: "https://cdn.example.invalid/swept.png", mediaId: mediaB },
       ],
-      remoteMediaUrls: [],
+      remoteMediaUrls: ["https://cdn.example.invalid/fallback.png"],
     });
     expect(fallbackBodies[1]).toMatchObject({
       uploadedMedia: [],
-      remoteMediaUrls: ["https://cdn.example.invalid/swept.png"],
+      remoteMediaUrls: [
+        "https://cdn.example.invalid/fallback.png",
+        "https://cdn.example.invalid/swept.png",
+      ],
     });
   });
 
