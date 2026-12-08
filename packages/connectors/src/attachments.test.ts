@@ -1619,4 +1619,31 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       "almetia-epub-asset:OEBPS%2Fimages%2Fchart.png",
     );
   });
+
+  test("extracts images from EPUB XHTML chapters with non-ASCII namespace prefixes", () => {
+    const figurePng = makeTestPng(4, 4);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Unicode Prefix Book</dc:title></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter = `<é:html xmlns:é="http://www.w3.org/1999/xhtml"><é:head><é:title>É</é:title></é:head><é:body><é:p>Before <é:img src="figure.png" alt="Chart"/> after.</é:p></é:body></é:html>`;
+
+    const res = extractEmailAttachment({
+      filename: "unicode-prefix.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "content.opf", content: opf },
+        { name: "chapter.xhtml", content: chapter },
+        { name: "figure.png", content: figurePng },
+      ]),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toBe(
+      "Before ![Chart](almetia-epub-asset:figure.png) after.",
+    );
+    expect(res.embeddedMedia).toHaveLength(1);
+    expect(res.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:figure.png",
+    );
+  });
 });

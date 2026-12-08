@@ -3581,7 +3581,7 @@ function normalizeEpubXhtmlChapter(
   rawXml: string,
   parser: DOMParser,
 ): { readonly ok: true; readonly html: string } | FailedAttachmentExtraction {
-  if (!/\bxmlns(?::[A-Za-z_][\w.-]*)?\s*=/i.test(rawXml)) {
+  if (!/\bxmlns(?::[^\s=/>"']+)?\s*=/i.test(rawXml)) {
     return { ok: true, html: rawXml };
   }
   const doc = parser.parseFromString(rawXml, "text/xml");
