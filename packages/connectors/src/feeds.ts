@@ -587,10 +587,7 @@ function serializeAtomXhtmlToHtml(
     if (firstChild !== undefined) {
       const { prefix, localName } = splitQualifiedName(firstChild.tagName);
       const ns = resolveElementNamespace(firstChild, prefix);
-      const isXhtmlDiv =
-        localName === "div" &&
-        (ns === XHTML_NAMESPACE ||
-          (prefix.length === 0 && (ns === null || ns === ATOM_NAMESPACE)));
+      const isXhtmlDiv = localName === "div" && ns === XHTML_NAMESPACE;
       if (isXhtmlDiv) {
         const divXmlBase = getAttrInsensitive(firstChild, ["xml:base"]);
         if (divXmlBase !== null) {
@@ -615,10 +612,7 @@ function serializeAtomXhtmlToHtml(
     }
     const { prefix, localName } = splitQualifiedName(node.tagName);
     const ns = resolveElementNamespace(node, prefix);
-    const isXhtml =
-      ns === XHTML_NAMESPACE ||
-      (prefix.length === 0 && (ns === null || ns === ATOM_NAMESPACE));
-    if (!isXhtml) {
+    if (ns !== XHTML_NAMESPACE) {
       return "";
     }
     const ownXmlBase = getAttrInsensitive(node, ["xml:base"]);

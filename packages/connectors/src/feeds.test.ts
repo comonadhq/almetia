@@ -3366,4 +3366,43 @@ After.]]></description>
       scanCommonMarkImageOccurrences(parsed.entries[2]?.markdownBody ?? ""),
     ).toEqual([]);
   });
+
+  test("drops empty-namespace and Atom-namespace img elements inside Atom XHTML content", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Non-XHTML Namespace Atom</title>
+        <entry>
+          <id>urn:atom:non-xhtml:1</id>
+          <title>Empty Namespace Img</title>
+          <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><img xmlns="" src="p.png" alt="A"/></div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:non-xhtml:2</id>
+          <title>Atom Namespace Img</title>
+          <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><img xmlns="http://www.w3.org/2005/Atom" src="p.png" alt="A"/></div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:non-xhtml:3</id>
+          <title>Inherited Atom Namespace Img Inside Prefixed XHTML Wrapper</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><img src="p.png" alt="A"/><h:img src="real.png" alt="Real"/></h:div></content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.test/feed.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe("");
+    expect(
+      scanCommonMarkImageOccurrences(parsed.entries[0]?.markdownBody ?? ""),
+    ).toEqual([]);
+    expect(parsed.entries[1]?.markdownBody).toBe("");
+    expect(
+      scanCommonMarkImageOccurrences(parsed.entries[1]?.markdownBody ?? ""),
+    ).toEqual([]);
+    expect(parsed.entries[2]?.markdownBody).toBe(
+      "![Real](https://example.test/real.png)",
+    );
+    expect(
+      scanCommonMarkImageOccurrences(parsed.entries[2]?.markdownBody ?? "").map(
+        (o) => o.url,
+      ),
+    ).toEqual(["https://example.test/real.png"]);
+  });
 });
