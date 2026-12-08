@@ -2409,6 +2409,27 @@ const SKIP_HTML_IMG_CONVERSION_TOKENS: ReadonlySet<string> = new Set([
   "characterEscape",
 ]);
 
+const CODE_SKIP_TOKENS: ReadonlySet<string> = new Set([
+  "codeFenced",
+  "codeIndented",
+  "codeText",
+]);
+
+const BLOCK_HTML_IMAGE_WRAPPER_TAGS: ReadonlySet<string> = new Set([
+  "article",
+  "aside",
+  "blockquote",
+  "center",
+  "details",
+  "div",
+  "figure",
+  "footer",
+  "header",
+  "main",
+  "p",
+  "section",
+]);
+
 function countBlockquoteDepthOnLine(markdown: string, offset: number): number {
   const prefix = extractBlockquoteLinePrefix(markdown, offset);
   let depth = 0;
@@ -2416,6 +2437,226 @@ function countBlockquoteDepthOnLine(markdown: string, offset: number): number {
     if (prefix[k] === ">") depth += 1;
   }
   return depth;
+}
+
+function isAtBlockTagStart(markdown: string, offset: number): boolean {
+  const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
+  const before = markdown.slice(lineStart, offset);
+  return /^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d+[.)])[ \t]+))* {0,3}$/.test(
+    before,
+  );
+}
+
+function stripLeadingBlockquoteMarkers(
+  line: string,
+  requiredDepth: number,
+): string | null {
+  let pos = 0;
+  let count = 0;
+  while (count < requiredDepth && pos < line.length) {
+    let spaces = 0;
+    while (pos < line.length && spaces < 3 && line[pos] === " ") {
+      pos += 1;
+      spaces += 1;
+    }
+    if (line[pos] !== ">") return null;
+    pos += 1;
+    if (line[pos] === " " || line[pos] === "\t") {
+      pos += 1;
+    }
+    count += 1;
+  }
+  return count === requiredDepth ? line.slice(pos) : null;
+}
+
+function findMatchingFenceCloseEnd(
+  markdown: string,
+  lineStart: number,
+  requireClose = false,
+): number | null {
+  const len = markdown.length;
+  const nlIdx = markdown.indexOf("\n", lineStart);
+  const lineEnd = nlIdx === -1 ? len : nlIdx;
+  const line = markdown.slice(lineStart, lineEnd);
+  const bqMatch = /^((?: {0,3}>[ \t]?)*)/.exec(line);
+  const bqPrefix = bqMatch?.[1] ?? "";
+  let bqDepth = 0;
+  for (let k = 0; k < bqPrefix.length; k += 1) {
+    if (bqPrefix[k] === ">") bqDepth += 1;
+  }
+  const rest = line.slice(bqPrefix.length);
+  const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+  if (fenceMatch === null || fenceMatch[1] === undefined) return null;
+  const fenceChar = fenceMatch[1][0] ?? "`";
+  const fenceLen = fenceMatch[1].length;
+  if (fenceChar === "`" && (fenceMatch[2] ?? "").includes("`")) {
+    return null;
+  }
+
+  let scan = nlIdx === -1 ? len : nlIdx + 1;
+  while (scan < len) {
+    const nextNl = markdown.indexOf("\n", scan);
+    const nextLineEnd = nextNl === -1 ? len : nextNl;
+    const nextLine = markdown.slice(scan, nextLineEnd);
+    let contentLine = nextLine;
+    if (bqDepth > 0) {
+      const stripped = stripLeadingBlockquoteMarkers(nextLine, bqDepth);
+      if (stripped === null) {
+        return requireClose ? null : scan;
+      }
+      contentLine = stripped;
+    }
+    scan = nextNl === -1 ? len : nextNl + 1;
+    const trimmedClose = contentLine
+      .replace(/^ {0,3}/, "")
+      .replace(/[ \t]+$/, "");
+    if (
+      trimmedClose.length >= fenceLen &&
+      trimmedClose.replaceAll(fenceChar, "").length === 0
+    ) {
+      return scan;
+    }
+  }
+  return requireClose ? null : len;
+}
+
+function staysWithinBlockquoteWithoutBlankLine(
+  markdown: string,
+  start: number,
+  end: number,
+  bqDepth: number,
+): boolean {
+  let nl = markdown.indexOf("\n", start);
+  while (nl !== -1 && nl < end) {
+    const lineStart = nl + 1;
+    const nextNl = markdown.indexOf("\n", lineStart);
+    const lineEnd = nextNl === -1 ? markdown.length : nextNl;
+    const line = markdown.slice(lineStart, lineEnd);
+    let contentLine = line;
+    if (bqDepth > 0) {
+      const stripped = stripLeadingBlockquoteMarkers(line, bqDepth);
+      if (stripped === null) return false;
+      contentLine = stripped;
+    }
+    if (contentLine.trim().length === 0) return false;
+    nl = nextNl;
+  }
+  return true;
+}
+
+function findBalancedHtmlElementEnd(
+  markdown: string,
+  openTagEnd: number,
+  tagName: string,
+  bqDepth: number,
+  codeSkipRanges: readonly { readonly start: number; readonly end: number }[],
+): { readonly end: number; readonly hasLiveImg: boolean } | null {
+  const len = markdown.length;
+  let pos = openTagEnd;
+  let depth = 1;
+  let hasLiveImg = false;
+  let skipIdx = 0;
+
+  while (pos < len) {
+    while (skipIdx < codeSkipRanges.length) {
+      const range = codeSkipRanges[skipIdx];
+      if (range !== undefined && range.end <= pos) {
+        skipIdx += 1;
+      } else {
+        break;
+      }
+    }
+    const activeSkip = codeSkipRanges[skipIdx];
+    if (activeSkip !== undefined && pos >= activeSkip.start) {
+      return null;
+    }
+
+    const ch = markdown[pos];
+    if (ch === "\n") {
+      const nextLineStart = pos + 1;
+      if (nextLineStart >= len) return null;
+      const nextNl = markdown.indexOf("\n", nextLineStart);
+      const nextLineEnd = nextNl === -1 ? len : nextNl;
+      const nextLine = markdown.slice(nextLineStart, nextLineEnd);
+      let contentLine = nextLine;
+      if (bqDepth > 0) {
+        const stripped = stripLeadingBlockquoteMarkers(nextLine, bqDepth);
+        if (stripped === null) return null;
+        contentLine = stripped;
+      }
+      if (contentLine.trim().length === 0) return null;
+      if (findMatchingFenceCloseEnd(markdown, nextLineStart, true) !== null) {
+        return null;
+      }
+      pos = nextLineStart + (nextLine.length - contentLine.length);
+      continue;
+    }
+
+    if (ch !== "<") {
+      pos += 1;
+      continue;
+    }
+    if (markdown.startsWith("<!--", pos)) {
+      const closeComment = markdown.indexOf("-->", pos + 4);
+      if (closeComment === -1) return null;
+      pos = closeComment + 3;
+      continue;
+    }
+    if (markdown.startsWith("<![CDATA[", pos)) {
+      const closeCdata = markdown.indexOf("]]>", pos + 9);
+      if (closeCdata === -1) return null;
+      pos = closeCdata + 3;
+      continue;
+    }
+    if (markdown.startsWith("<?", pos)) {
+      const closePi = markdown.indexOf("?>", pos + 2);
+      if (closePi === -1) return null;
+      pos = closePi + 2;
+      continue;
+    }
+
+    const tag = extractHtmlTagAt(markdown, pos, bqDepth);
+    if (tag !== null) {
+      if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
+        const closeEnd = findRawTextCloseTagEnd(
+          markdown,
+          tag.end,
+          tag.name,
+          false,
+        );
+        if (closeEnd === -1) return null;
+        pos = closeEnd;
+        continue;
+      }
+      if (tag.name === "img" && tag.kind !== "close") {
+        hasLiveImg = true;
+      }
+      if (tag.name === tagName) {
+        if (tag.kind === "open") {
+          depth += 1;
+        } else if (tag.kind === "close") {
+          depth -= 1;
+          if (depth === 0) {
+            if (
+              !staysWithinBlockquoteWithoutBlankLine(
+                markdown,
+                openTagEnd,
+                tag.end,
+                bqDepth,
+              )
+            ) {
+              return null;
+            }
+            return { end: tag.end, hasLiveImg };
+          }
+        }
+      }
+      pos = tag.end;
+      continue;
+    }
+    pos += 1;
+  }
+  return null;
 }
 
 function stripBlockquoteContinuations(snippet: string, depth: number): string {
@@ -2435,15 +2676,21 @@ function convertInlineHtmlImagesToMarkdown(
   if (!/<img\b/i.test(markdown)) return markdown;
   const { events, offsetShift } = tokenizeCommonMark(markdown);
   const skipRanges: { readonly start: number; readonly end: number }[] = [];
+  const codeSkipRanges: { readonly start: number; readonly end: number }[] = [];
   for (const [kind, token] of events) {
     if (kind !== "enter") continue;
     if (!SKIP_HTML_IMG_CONVERSION_TOKENS.has(token.type)) continue;
-    skipRanges.push({
+    const range = {
       start: token.start.offset + offsetShift,
       end: token.end.offset + offsetShift,
-    });
+    };
+    skipRanges.push(range);
+    if (CODE_SKIP_TOKENS.has(token.type)) {
+      codeSkipRanges.push(range);
+    }
   }
   skipRanges.sort((a, b) => a.start - b.start || b.end - a.end);
+  codeSkipRanges.sort((a, b) => a.start - b.start || b.end - a.end);
 
   const edits: {
     readonly start: number;
@@ -2453,6 +2700,7 @@ function convertInlineHtmlImagesToMarkdown(
   const len = markdown.length;
   let skipIdx = 0;
   let i = 0;
+  let atLineStart = true;
 
   while (i < len) {
     while (skipIdx < skipRanges.length) {
@@ -2466,6 +2714,23 @@ function convertInlineHtmlImagesToMarkdown(
     const activeSkip = skipRanges[skipIdx];
     if (activeSkip !== undefined && i >= activeSkip.start) {
       i = activeSkip.end;
+      atLineStart = i === 0 || markdown[i - 1] === "\n";
+      continue;
+    }
+
+    if (atLineStart) {
+      const fenceEnd = findMatchingFenceCloseEnd(markdown, i);
+      if (fenceEnd !== null) {
+        i = fenceEnd;
+        atLineStart = i === 0 || markdown[i - 1] === "\n";
+        continue;
+      }
+      atLineStart = false;
+    }
+
+    if (markdown[i] === "\n") {
+      i += 1;
+      atLineStart = true;
       continue;
     }
 
@@ -2477,18 +2742,21 @@ function convertInlineHtmlImagesToMarkdown(
       const closeComment = markdown.indexOf("-->", i + 4);
       if (closeComment !== -1) {
         i = closeComment + 3;
+        atLineStart = i === 0 || markdown[i - 1] === "\n";
         continue;
       }
     } else if (markdown.startsWith("<![CDATA[", i)) {
       const closeCdata = markdown.indexOf("]]>", i + 9);
       if (closeCdata !== -1) {
         i = closeCdata + 3;
+        atLineStart = i === 0 || markdown[i - 1] === "\n";
         continue;
       }
     } else if (markdown.startsWith("<?", i)) {
       const closePi = markdown.indexOf("?>", i + 2);
       if (closePi !== -1) {
         i = closePi + 2;
+        atLineStart = i === 0 || markdown[i - 1] === "\n";
         continue;
       }
     } else {
@@ -2503,7 +2771,38 @@ function convertInlineHtmlImagesToMarkdown(
             bqDepth === 0,
           );
           i = closeEnd !== -1 ? closeEnd : tag.end;
+          atLineStart = i === 0 || markdown[i - 1] === "\n";
           continue;
+        }
+        if (
+          tag.kind === "open" &&
+          (tag.name === "figure" ||
+            (BLOCK_HTML_IMAGE_WRAPPER_TAGS.has(tag.name) &&
+              isAtBlockTagStart(markdown, i)))
+        ) {
+          const balanced = findBalancedHtmlElementEnd(
+            markdown,
+            tag.end,
+            tag.name,
+            bqDepth,
+            codeSkipRanges,
+          );
+          if (balanced !== null && balanced.hasLiveImg) {
+            const cleanSpan = stripBlockquoteContinuations(
+              markdown.slice(i, balanced.end),
+              bqDepth,
+            );
+            const converted = htmlToCleanMarkdown(cleanSpan, baseUrl);
+            const bqPrefix = extractBlockquoteLinePrefix(markdown, i);
+            const formatted =
+              bqPrefix.length > 0
+                ? converted.replace(/\n/g, `\n${bqPrefix}`)
+                : converted;
+            edits.push({ start: i, end: balanced.end, text: formatted });
+            i = balanced.end;
+            atLineStart = i === 0 || markdown[i - 1] === "\n";
+            continue;
+          }
         }
         if (tag.name === "img" && tag.kind !== "close") {
           const cleanTag = stripBlockquoteContinuations(
@@ -2513,9 +2812,11 @@ function convertInlineHtmlImagesToMarkdown(
           const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
           edits.push({ start: i, end: tag.end, text: converted });
           i = tag.end;
+          atLineStart = i === 0 || markdown[i - 1] === "\n";
           continue;
         }
         i = tag.end;
+        atLineStart = i === 0 || markdown[i - 1] === "\n";
         continue;
       }
     }

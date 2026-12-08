@@ -1875,4 +1875,73 @@ After.]]></description>
       "# Heading\n\n> ![A](http://fixture.almetia.test/assets/feed.png)",
     );
   });
+
+  test("unwraps only matched HTML figure spans while preserving trailing blockquote lines and fenced code blocks", () => {
+    const quotedFigure = [
+      "# Heading",
+      "",
+      '> <figure><img src="feed.png" alt="Figure"></figure>',
+      "> Still quoted.",
+    ].join("\n");
+    const figureBeforeFence = [
+      "# Heading",
+      "",
+      '<figure><img src="feed.png"></figure>',
+      "~~~html",
+      '<img src="substack.png">',
+      "~~~",
+      "",
+      "Visible paragraph",
+      "",
+      "## Visible heading",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Figure Scope RSS</title>
+          <item>
+            <guid>urn:rss:figure-quoted:1</guid>
+            <title>Quoted Figure</title>
+            <description><![CDATA[${quotedFigure}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:figure-fence:2</guid>
+            <title>Figure Before Fence</title>
+            <description><![CDATA[${figureBeforeFence}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r23.rss.xml",
+    );
+    const bodyQuoted = parsed.entries[0]?.markdownBody ?? "";
+    expect(bodyQuoted).toBe(
+      [
+        "# Heading",
+        "",
+        "> ![Figure](http://fixture.almetia.test/assets/feed.png)",
+        "> Still quoted.",
+      ].join("\n"),
+    );
+
+    const bodyFence = parsed.entries[1]?.markdownBody ?? "";
+    expect(bodyFence).toBe(
+      [
+        "# Heading",
+        "",
+        "![](http://fixture.almetia.test/assets/feed.png)",
+        "~~~html",
+        '<img src="substack.png">',
+        "~~~",
+        "",
+        "Visible paragraph",
+        "",
+        "## Visible heading",
+      ].join("\n"),
+    );
+    expect(
+      scanCommonMarkImageOccurrences(bodyFence).map((occ) => occ.url),
+    ).toEqual(["http://fixture.almetia.test/assets/feed.png"]);
+  });
 });
