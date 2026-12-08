@@ -1,14 +1,51 @@
+import {
+  CaptureEventDetailSchema,
+  type ExtensionBrowser,
+  ExtensionTokenExchangeSuccessSchema,
+  type MediaMime,
+  MediaCreateUploadResultSchema,
+  MediaFinalizeResultSchema,
+  type PageCaptureInput,
+  type PageCaptureResult,
+  PageCaptureResultSchema,
+  type PageCaptureUploadedMedia,
+} from "@almetia/schemas";
 import { z } from "zod";
 
 export const DEFAULT_API_BASE_URL = "https://api.almetia.com";
 export const DEFAULT_PORTAL_BASE_URL = "https://app.almetia.com";
 export const STORAGE_KEY_CONFIG = "almetia_clipper_config_v1";
+export const STORAGE_KEY_PREFERENCES = "almetia_clipper_prefs_v1";
+export const STORAGE_KEY_PROJECTS_CACHE = "almetia_clipper_projects_v1";
+export const STORAGE_KEY_URL_INDEX = "almetia_clipper_url_index_v1";
 
 export const ExtensionConfigSchema = z.object({
   apiBaseUrl: z.url(),
+  portalBaseUrl: z.url().optional(),
   token: z.string().trim().min(1),
+  tokenId: z.string().optional(),
+  expiresAt: z.string().nullable().optional(),
+  authMethod: z.enum(["pkce", "pat"]).optional(),
+  browser: z.enum(["chrome", "edge", "firefox"]).optional(),
+  scopes: z.array(z.string()).optional(),
+  spaceName: z.string().nullable().optional(),
+  authStatus: z.enum(["valid", "expired", "lapsed"]).optional(),
 });
 export type ExtensionConfig = z.infer<typeof ExtensionConfigSchema>;
+
+export const ExtensionPreferencesSchema = z.object({
+  pageAsSeenDefault: z.boolean().default(true),
+  lastProjectId: z.uuid().nullable().default(null),
+  defaultReadingStatus: z.enum(["inbox", "later", "archived"]).default("inbox"),
+});
+export type ExtensionPreferences = z.infer<typeof ExtensionPreferencesSchema>;
+
+export const CachedProjectSchema = z.object({
+  id: z.uuid(),
+  name: z.string().min(1),
+  status: z.enum(["active", "archived"]).default("active"),
+});
+export type CachedProject = z.infer<typeof CachedProjectSchema>;
 
 export const SpaceMeResponseSchema = z.object({
   id: z.string(),
@@ -36,6 +73,88 @@ export const SaveUrlResponseSchema = z.object({
 });
 export type SaveUrlResponse = z.infer<typeof SaveUrlResponseSchema>;
 
+export const DocumentSummaryItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  canonicalUrl: z.string().nullable(),
+  readingStatus: z.string(),
+  brainStatus: z.string().optional(),
+  fetchStatus: z.string(),
+  updatedAt: z.string().optional(),
+});
+export type DocumentSummaryItem = z.infer<typeof DocumentSummaryItemSchema>;
+
+export const ListDocumentsResponseSchema = z.object({
+  documents: z.array(DocumentSummaryItemSchema),
+  nextCursor: z.string().nullable(),
+});
+export type ListDocumentsResponse = z.infer<typeof ListDocumentsResponseSchema>;
+
+export const DocumentDetailHighlightSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  note: z.string().nullable(),
+  color: z.string().nullable().optional(),
+  createdAt: z.string(),
+});
+export type DocumentDetailHighlight = z.infer<
+  typeof DocumentDetailHighlightSchema
+>;
+
+export const DocumentDetailResponseSchema = z.object({
+  document: DocumentSummaryItemSchema,
+  highlights: z.array(DocumentDetailHighlightSchema).default([]),
+  assignedProjects: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        status: z.enum(["active", "archived"]),
+      }),
+    )
+    .default([]),
+});
+export type DocumentDetailResponse = z.infer<
+  typeof DocumentDetailResponseSchema
+>;
+
+export const ListProjectsResponseSchema = z.object({
+  projects: z.array(
+    z.object({
+      id: z.uuid(),
+      name: z.string().min(1),
+      status: z.enum(["active", "archived"]).default("active"),
+    }),
+  ),
+});
+
+export const CreateProjectResponseSchema = z.object({
+  project: z.object({
+    id: z.uuid(),
+    name: z.string().min(1),
+    status: z.enum(["active", "archived"]).default("active"),
+  }),
+});
+
+export const CaptureDetailResponseSchema = z.object({
+  capture: CaptureEventDetailSchema.or(
+    z.object({
+      id: z.string(),
+      state: z.enum([
+        "received",
+        "processing",
+        "completed",
+        "failed",
+        "discarded",
+      ]),
+      resultDocumentId: z.string().nullable(),
+      errorCode: z.string().nullable().optional(),
+      errorMessage: z.string().nullable().optional(),
+    }),
+  ),
+});
+export type CaptureDetailResponse = z.infer<typeof CaptureDetailResponseSchema>;
+
 export const CreateHighlightResponseSchema = z.object({
   highlight: z.object({
     id: z.string(),
@@ -48,6 +167,19 @@ export const CreateHighlightResponseSchema = z.object({
 });
 export type CreateHighlightResponse = z.infer<
   typeof CreateHighlightResponseSchema
+>;
+
+export const CreateStandaloneHighlightResponseSchema = z.object({
+  highlight: z.object({
+    id: z.string(),
+    text: z.string(),
+    note: z.string().nullable(),
+  }),
+  deduplicated: z.boolean().optional(),
+  captureEventId: z.string().optional(),
+});
+export type CreateStandaloneHighlightResponse = z.infer<
+  typeof CreateStandaloneHighlightResponseSchema
 >;
 
 export const AttachTranscriptResponseSchema = z.object({
@@ -125,7 +257,42 @@ export function cleanYouTubeTabTitle(
 const ApiErrorBodySchema = z.object({
   error: z.string().optional(),
   message: z.string().optional(),
+  code: z.string().optional(),
 });
+
+export class ExtensionApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  readonly isAuthError: boolean;
+  readonly isLapsedError: boolean;
+  readonly isNetworkError: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      readonly status: number;
+      readonly code?: string | null;
+      readonly isNetworkError?: boolean;
+    },
+  ) {
+    super(message);
+    this.name = "ExtensionApiError";
+    this.status = options.status;
+    this.code = options.code ?? null;
+    this.isAuthError = options.status === 401;
+    this.isLapsedError = options.status === 402;
+    this.isNetworkError = options.isNetworkError ?? false;
+  }
+}
+
+export function isRetryableCaptureError(error: unknown): boolean {
+  if (error instanceof ExtensionApiError) {
+    if (error.isAuthError || error.isLapsedError) return false;
+    if (error.isNetworkError) return true;
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  return true;
+}
 
 export type FetchLike = (
   input: string,
@@ -143,6 +310,29 @@ export function normalizeBaseUrl(rawUrl: string): string {
     throw new Error("API URL must use http or https");
   }
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+}
+
+export function derivePortalBaseUrl(config?: {
+  readonly portalBaseUrl?: string | undefined;
+  readonly apiBaseUrl?: string | undefined;
+}): string {
+  if (
+    config?.portalBaseUrl !== undefined &&
+    config.portalBaseUrl.trim().length > 0
+  ) {
+    return normalizeBaseUrl(config.portalBaseUrl);
+  }
+  if (config?.apiBaseUrl !== undefined) {
+    try {
+      const parsed = new URL(config.apiBaseUrl);
+      if (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") {
+        return `${parsed.protocol}//${parsed.hostname}:3601`;
+      }
+    } catch {
+      return DEFAULT_PORTAL_BASE_URL;
+    }
+  }
+  return DEFAULT_PORTAL_BASE_URL;
 }
 
 export function validateClippableUrl(
@@ -174,28 +364,51 @@ export function buildPortalDocumentUrl(
   return `${cleanBase}/documents/${encodeURIComponent(documentId)}`;
 }
 
-async function parseErrorMessage(response: Response): Promise<string> {
+export function buildPortalSettingsBillingUrl(
+  portalBaseUrl = DEFAULT_PORTAL_BASE_URL,
+): string {
+  const cleanBase = portalBaseUrl.replace(/\/+$/, "");
+  return `${cleanBase}/settings#billing`;
+}
+
+export function buildPortalTokensUrl(
+  portalBaseUrl = DEFAULT_PORTAL_BASE_URL,
+): string {
+  const cleanBase = portalBaseUrl.replace(/\/+$/, "");
+  return `${cleanBase}/settings#tokens`;
+}
+
+async function parseErrorResponse(response: Response): Promise<{
+  readonly message: string;
+  readonly code: string | null;
+}> {
   try {
     const raw: unknown = await response.json();
     const parsed = ApiErrorBodySchema.safeParse(raw);
-    if (parsed.success && parsed.data.message !== undefined) {
-      return parsed.data.message;
-    }
-    if (parsed.success && parsed.data.error !== undefined) {
-      return parsed.data.error;
+    if (parsed.success) {
+      const code = parsed.data.error ?? parsed.data.code ?? null;
+      if (parsed.data.message !== undefined) {
+        return { message: parsed.data.message, code };
+      }
+      if (parsed.data.error !== undefined) {
+        return { message: parsed.data.error, code };
+      }
     }
   } catch {
-    return statusFallbackMessage(response.status);
+    return { message: statusFallbackMessage(response.status), code: null };
   }
-  return statusFallbackMessage(response.status);
+  return { message: statusFallbackMessage(response.status), code: null };
 }
 
 function statusFallbackMessage(status: number): string {
   if (status === 401) {
-    return "Token rejected. Check your Personal Access Token in Settings.";
+    return "Token rejected. Reconnect the extension or check your Personal Access Token in Settings.";
+  }
+  if (status === 402) {
+    return "Your Almetia Space trial or subscription has lapsed. Update billing in Settings.";
   }
   if (status === 403) {
-    return "Token lacks required scopes (space:read, documents:write, highlights:write).";
+    return "Token lacks required scopes (space:read, documents:write, highlights:write, projects:write).";
   }
   return `API request failed (${status})`;
 }
@@ -219,11 +432,28 @@ async function apiJsonRequest<T>(
   }
   const requestInit: RequestInit =
     body === undefined
-      ? { method: init.method, headers }
-      : { method: init.method, headers, body };
-  const response = await fetchImpl(`${baseUrl}${path}`, requestInit);
+      ? { method: init.method, headers, credentials: "omit" }
+      : { method: init.method, headers, body, credentials: "omit" };
+
+  let response: Response;
+  try {
+    response = await fetchImpl(`${baseUrl}${path}`, requestInit);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Network request failed";
+    throw new ExtensionApiError(message, {
+      status: 0,
+      code: "network_error",
+      isNetworkError: true,
+    });
+  }
+
   if (!response.ok) {
-    throw new Error(await parseErrorMessage(response));
+    const parsedErr = await parseErrorResponse(response);
+    throw new ExtensionApiError(parsedErr.message, {
+      status: response.status,
+      code: parsedErr.code,
+    });
   }
   const json: unknown = await response.json();
   return schema.parse(json);
@@ -243,12 +473,437 @@ export async function testApiConnection(
   );
 }
 
+export async function listProjects(
+  config: ExtensionConfig,
+  fetchImpl: FetchLike = fetch,
+): Promise<readonly CachedProject[]> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const res = await apiJsonRequest(
+    validConfig,
+    "/v1/projects?status=active&limit=100",
+    { method: "GET" },
+    ListProjectsResponseSchema,
+    fetchImpl,
+  );
+  return res.projects.map((p) => ({
+    id: p.id,
+    name: p.name,
+    status: p.status,
+  }));
+}
+
+export async function createProject(
+  config: ExtensionConfig,
+  input: { readonly name: string; readonly descriptionMarkdown?: string },
+  fetchImpl: FetchLike = fetch,
+): Promise<CachedProject> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const trimmedName = input.name.trim();
+  const body =
+    input.descriptionMarkdown !== undefined
+      ? { name: trimmedName, descriptionMarkdown: input.descriptionMarkdown }
+      : { name: trimmedName };
+  const res = await apiJsonRequest(
+    validConfig,
+    "/v1/projects",
+    { method: "POST", body },
+    CreateProjectResponseSchema,
+    fetchImpl,
+  );
+  return {
+    id: res.project.id,
+    name: res.project.name,
+    status: res.project.status,
+  };
+}
+
+export async function findDocumentByUrl(
+  config: ExtensionConfig,
+  rawUrl: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<DocumentSummaryItem | null> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const checked = validateClippableUrl(rawUrl);
+  if (!checked.ok) return null;
+  const res = await apiJsonRequest(
+    validConfig,
+    `/v1/documents?url=${encodeURIComponent(checked.url)}&limit=1`,
+    { method: "GET" },
+    ListDocumentsResponseSchema,
+    fetchImpl,
+  );
+  return res.documents[0] ?? null;
+}
+
+export async function getDocumentDetail(
+  config: ExtensionConfig,
+  documentId: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<DocumentDetailResponse> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  return apiJsonRequest(
+    validConfig,
+    `/v1/documents/detail?documentId=${encodeURIComponent(documentId)}`,
+    { method: "GET" },
+    DocumentDetailResponseSchema,
+    fetchImpl,
+  );
+}
+
+export async function createMediaUpload(
+  config: ExtensionConfig,
+  input: {
+    readonly mimeType: MediaMime;
+    readonly byteSize: number;
+    readonly sourceUrl?: string | undefined;
+  },
+  fetchImpl: FetchLike = fetch,
+) {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const body: Record<string, unknown> = {
+    mimeType: input.mimeType,
+    byteSize: input.byteSize,
+    origin: "clip",
+  };
+  if (input.sourceUrl !== undefined) {
+    body.sourceUrl = input.sourceUrl;
+  }
+  return apiJsonRequest(
+    validConfig,
+    "/v1/media/uploads",
+    { method: "POST", body },
+    MediaCreateUploadResultSchema,
+    fetchImpl,
+  );
+}
+
+export async function uploadMediaBytes(
+  uploadUrl: string,
+  bytes: Uint8Array,
+  mimeType: MediaMime,
+  fetchImpl: FetchLike = fetch,
+): Promise<void> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  let response: Response;
+  try {
+    response = await fetchImpl(uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": mimeType },
+      body: copy.buffer,
+      credentials: "omit",
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Media upload failed";
+    throw new ExtensionApiError(message, {
+      status: 0,
+      code: "network_error",
+      isNetworkError: true,
+    });
+  }
+  if (!response.ok) {
+    throw new ExtensionApiError(`Media upload failed (${response.status})`, {
+      status: response.status,
+      code: "media_upload_failed",
+    });
+  }
+}
+
+export async function finalizeMediaUpload(
+  config: ExtensionConfig,
+  input: {
+    readonly mediaId: string;
+    readonly expectedSha256?: string | undefined;
+  },
+  fetchImpl: FetchLike = fetch,
+) {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const body: Record<string, unknown> = { mediaId: input.mediaId };
+  if (input.expectedSha256 !== undefined) {
+    body.expectedSha256 = input.expectedSha256;
+  }
+  return apiJsonRequest(
+    validConfig,
+    "/v1/media/finalize",
+    { method: "POST", body },
+    MediaFinalizeResultSchema,
+    fetchImpl,
+  );
+}
+
+export async function submitPageCapture(
+  config: ExtensionConfig,
+  input: PageCaptureInput,
+  fetchImpl: FetchLike = fetch,
+): Promise<PageCaptureResult> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  return apiJsonRequest(
+    validConfig,
+    "/v1/captures/page",
+    { method: "POST", body: input },
+    PageCaptureResultSchema,
+    fetchImpl,
+  );
+}
+
+export async function getCaptureDetail(
+  config: ExtensionConfig,
+  captureEventId: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<CaptureDetailResponse> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  return apiJsonRequest(
+    validConfig,
+    `/v1/captures/detail?id=${encodeURIComponent(captureEventId)}`,
+    { method: "GET" },
+    CaptureDetailResponseSchema,
+    fetchImpl,
+  );
+}
+
+export async function createDocumentHighlight(
+  config: ExtensionConfig,
+  input: {
+    readonly documentId: string;
+    readonly text: string;
+    readonly note?: string | undefined;
+    readonly color?: string | undefined;
+    readonly idempotencyKey?: string | undefined;
+  },
+  fetchImpl: FetchLike = fetch,
+): Promise<CreateHighlightResponse> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const body: Record<string, unknown> = {
+    documentId: input.documentId,
+    text: input.text.trim().slice(0, 20_000),
+  };
+  if (input.note !== undefined && input.note.trim().length > 0) {
+    body.note = input.note.trim().slice(0, 20_000);
+  }
+  if (input.color !== undefined && input.color.trim().length > 0) {
+    body.color = input.color.trim().slice(0, 32);
+  }
+  if (input.idempotencyKey !== undefined) {
+    body.idempotencyKey = input.idempotencyKey;
+  }
+  return apiJsonRequest(
+    validConfig,
+    "/v1/highlights",
+    { method: "POST", body },
+    CreateHighlightResponseSchema,
+    fetchImpl,
+  );
+}
+
+export async function createStandaloneHighlight(
+  config: ExtensionConfig,
+  input: {
+    readonly text: string;
+    readonly note?: string | undefined;
+    readonly color?: string | undefined;
+    readonly attributedUrl?: string | undefined;
+    readonly attributedWork?: string | undefined;
+    readonly projectId?: string | null | undefined;
+    readonly idempotencyKey?: string | undefined;
+  },
+  fetchImpl: FetchLike = fetch,
+): Promise<CreateStandaloneHighlightResponse> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const body: Record<string, unknown> = {
+    text: input.text.trim().slice(0, 20_000),
+    provenance: "quoted_from_source",
+  };
+  if (input.note !== undefined && input.note.trim().length > 0) {
+    body.note = input.note.trim().slice(0, 20_000);
+  }
+  if (input.color !== undefined && input.color.trim().length > 0) {
+    body.color = input.color.trim().slice(0, 32);
+  }
+  if (input.attributedUrl !== undefined) {
+    body.attributedUrl = input.attributedUrl;
+  }
+  if (
+    input.attributedWork !== undefined &&
+    input.attributedWork.trim().length > 0
+  ) {
+    body.attributedWork = input.attributedWork.trim().slice(0, 500);
+  }
+  if (input.projectId !== undefined && input.projectId !== null) {
+    body.projectId = input.projectId;
+  }
+  if (input.idempotencyKey !== undefined) {
+    body.idempotencyKey = input.idempotencyKey;
+  }
+  return apiJsonRequest(
+    validConfig,
+    "/v1/highlights/standalone",
+    { method: "POST", body },
+    CreateStandaloneHighlightResponseSchema,
+    fetchImpl,
+  );
+}
+
+export async function attachDocumentTranscript(
+  config: ExtensionConfig,
+  input: {
+    readonly documentId: string;
+    readonly transcript: string;
+  },
+  fetchImpl: FetchLike = fetch,
+): Promise<AttachTranscriptResponse> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  return apiJsonRequest(
+    validConfig,
+    "/v1/documents/attach-transcript",
+    {
+      method: "POST",
+      body: {
+        documentId: input.documentId,
+        transcript: input.transcript.trim(),
+        format: "auto",
+        source: "clipper",
+      },
+    },
+    AttachTranscriptResponseSchema,
+    fetchImpl,
+  );
+}
+
+export async function exchangeExtensionToken(
+  apiBaseUrl: string,
+  input: {
+    readonly code: string;
+    readonly codeVerifier: string;
+    readonly redirectUri: string;
+  },
+  fetchImpl: FetchLike = fetch,
+) {
+  const baseUrl = normalizeBaseUrl(apiBaseUrl);
+  let response: Response;
+  try {
+    response = await fetchImpl(`${baseUrl}/v1/extension/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(input),
+      credentials: "omit",
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Token exchange network error";
+    throw new ExtensionApiError(message, {
+      status: 0,
+      code: "network_error",
+      isNetworkError: true,
+    });
+  }
+  if (!response.ok) {
+    const parsedErr = await parseErrorResponse(response);
+    throw new ExtensionApiError(parsedErr.message, {
+      status: response.status,
+      code: parsedErr.code,
+    });
+  }
+  const raw: unknown = await response.json();
+  return ExtensionTokenExchangeSuccessSchema.parse(raw);
+}
+
+export interface CaptureRequest {
+  readonly url: string;
+  readonly title?: string | undefined;
+  readonly mode: "page_as_seen" | "url_only";
+  readonly html?: string | undefined;
+  readonly uploadedMedia?: readonly PageCaptureUploadedMedia[] | undefined;
+  readonly remoteMediaUrls?: readonly string[] | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly fallbackToInbox?: boolean | undefined;
+  readonly readingStatus?: "inbox" | "later" | "archived" | undefined;
+  readonly idempotencyKey?: string | undefined;
+}
+
+export interface CaptureSubmissionResult {
+  readonly captureEventId: string;
+  readonly documentId: string | null;
+  readonly uploadId: string | null;
+  readonly mode: "page_as_seen" | "url_only";
+  readonly duplicate: boolean;
+  readonly jobQueued: boolean;
+  readonly resolvedToInbox: boolean;
+  readonly portalUrl: string | null;
+}
+
+/** Submits an active page capture through POST /v1/captures/page. */
+export async function captureActivePage(
+  config: ExtensionConfig,
+  request: CaptureRequest,
+  fetchImpl: FetchLike = fetch,
+): Promise<CaptureSubmissionResult> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  const checkedUrl = validateClippableUrl(request.url);
+  if (!checkedUrl.ok) {
+    throw new Error(checkedUrl.reason);
+  }
+  const normalizedTitle = isYouTubeVideoUrl(checkedUrl.url)
+    ? cleanYouTubeTabTitle(request.title)
+    : request.title?.trim();
+  const titleField =
+    normalizedTitle !== undefined && normalizedTitle.length > 0
+      ? { title: normalizedTitle.slice(0, 500) }
+      : {};
+  const commonFields = {
+    url: checkedUrl.url,
+    ...titleField,
+    projectId: request.projectId ?? null,
+    fallbackToInbox: request.fallbackToInbox ?? true,
+    readingStatus: request.readingStatus ?? ("inbox" as const),
+    ...(request.idempotencyKey !== undefined
+      ? { idempotencyKey: request.idempotencyKey }
+      : {}),
+  };
+
+  const payload: PageCaptureInput =
+    request.mode === "page_as_seen" &&
+    request.html !== undefined &&
+    request.html.trim().length > 0
+      ? {
+          ...commonFields,
+          mode: "page_as_seen",
+          html: request.html,
+          uploadedMedia: [...(request.uploadedMedia ?? [])],
+          remoteMediaUrls: [...(request.remoteMediaUrls ?? [])],
+        }
+      : {
+          ...commonFields,
+          mode: "url_only",
+        };
+
+  const res = await submitPageCapture(validConfig, payload, fetchImpl);
+  const portalBase = derivePortalBaseUrl(validConfig);
+  return {
+    captureEventId: res.captureEventId,
+    documentId: res.documentId,
+    uploadId: res.uploadId,
+    mode: res.mode,
+    duplicate: res.duplicate,
+    jobQueued: res.jobQueued,
+    resolvedToInbox: res.resolvedToInbox,
+    portalUrl:
+      res.documentId !== null
+        ? buildPortalDocumentUrl(res.documentId, portalBase)
+        : null,
+  };
+}
+
 export interface ClipInput {
   readonly url: string;
   readonly title?: string | undefined;
   readonly selectionText?: string | undefined;
   readonly note?: string | undefined;
   readonly transcriptText?: string | undefined;
+  readonly projectId?: string | null | undefined;
 }
 
 export interface ClipResult {
@@ -274,10 +929,17 @@ export async function clipPageAndOptionalHighlight(
   const normalizedTitle = isYouTubeVideoUrl(checkedUrl.url)
     ? cleanYouTubeTabTitle(input.title)
     : input.title?.trim();
-  const savePayload: { url: string; title?: string } =
-    normalizedTitle !== undefined && normalizedTitle.length > 0
-      ? { url: checkedUrl.url, title: normalizedTitle.slice(0, 500) }
-      : { url: checkedUrl.url };
+  const savePayload: {
+    url: string;
+    title?: string;
+    projectId?: string | null;
+  } = {
+    url: checkedUrl.url,
+    ...(normalizedTitle !== undefined && normalizedTitle.length > 0
+      ? { title: normalizedTitle.slice(0, 500) }
+      : {}),
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+  };
 
   const saved = await apiJsonRequest(
     validConfig,
@@ -290,19 +952,12 @@ export async function clipPageAndOptionalHighlight(
   const trimmedTranscript = input.transcriptText?.trim() ?? "";
   let transcriptAttached = false;
   if (trimmedTranscript.length > 0) {
-    await apiJsonRequest(
+    await attachDocumentTranscript(
       validConfig,
-      "/v1/documents/attach-transcript",
       {
-        method: "POST",
-        body: {
-          documentId: saved.document.id,
-          transcript: trimmedTranscript,
-          format: "auto",
-          source: "clipper",
-        },
+        documentId: saved.document.id,
+        transcript: trimmedTranscript,
       },
-      AttachTranscriptResponseSchema,
       fetchImpl,
     );
     transcriptAttached = true;
@@ -310,48 +965,37 @@ export async function clipPageAndOptionalHighlight(
 
   const trimmedSelection = input.selectionText?.trim() ?? "";
   const trimmedNote = input.note?.trim() ?? "";
+  const portalBase = derivePortalBaseUrl(validConfig);
 
   if (trimmedSelection.length === 0) {
     return {
       documentId: saved.document.id,
       title: saved.document.title,
-      portalUrl: buildPortalDocumentUrl(saved.document.id),
+      portalUrl: buildPortalDocumentUrl(saved.document.id, portalBase),
       highlightId: null,
       highlightDeduplicated: false,
       ...(transcriptAttached ? { transcriptAttached: true } : {}),
     };
   }
 
-  const highlightPayload: {
-    documentId: string;
-    text: string;
-    note?: string;
-  } =
-    trimmedNote.length > 0
-      ? {
-          documentId: saved.document.id,
-          text: trimmedSelection.slice(0, 20_000),
-          note: trimmedNote.slice(0, 20_000),
-        }
-      : {
-          documentId: saved.document.id,
-          text: trimmedSelection.slice(0, 20_000),
-        };
-
-  const createdHighlight = await apiJsonRequest(
+  const createdHighlight = await createDocumentHighlight(
     validConfig,
-    "/v1/highlights",
-    { method: "POST", body: highlightPayload },
-    CreateHighlightResponseSchema,
+    {
+      documentId: saved.document.id,
+      text: trimmedSelection,
+      ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+    },
     fetchImpl,
   );
 
   return {
     documentId: saved.document.id,
     title: saved.document.title,
-    portalUrl: buildPortalDocumentUrl(saved.document.id),
+    portalUrl: buildPortalDocumentUrl(saved.document.id, portalBase),
     highlightId: createdHighlight.highlight.id,
     highlightDeduplicated: createdHighlight.deduplicated,
     ...(transcriptAttached ? { transcriptAttached: true } : {}),
   };
 }
+
+export type { ExtensionBrowser };

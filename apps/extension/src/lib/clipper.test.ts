@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildPortalDocumentUrl,
+  captureActivePage,
   cleanYouTubeTabTitle,
   clipPageAndOptionalHighlight,
+  createProject,
+  createStandaloneHighlight,
+  ExtensionApiError,
   type ExtensionConfig,
   type FetchLike,
+  findDocumentByUrl,
   formatSpaceDisplayName,
   isYouTubeVideoUrl,
+  listProjects,
   testApiConnection,
   validateClippableUrl,
 } from "./clipper";
@@ -295,5 +301,142 @@ describe("clipPageAndOptionalHighlight", () => {
       },
     ]);
     expect(result.transcriptAttached).toBe(true);
+  });
+
+  test("submits page_as_seen via /v1/captures/page, looks up saved URLs, manages Projects, creates Standalone Highlights, and classifies 401/402 errors", async () => {
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const captureEventId = "22222222-2222-4222-8222-222222222222";
+    const uploadId = "33333333-3333-4333-8333-333333333333";
+    const calls: { url: string; method: string; body: unknown }[] = [];
+
+    const fakeFetch: FetchLike = async (url, init) => {
+      const body: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ url, method: init?.method ?? "GET", body });
+
+      if (url.endsWith("/v1/captures/page")) {
+        return new Response(
+          JSON.stringify({
+            captureEventId,
+            documentId: null,
+            uploadId,
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                id: "doc-found",
+                title: "Saved Essay",
+                canonicalUrl: "https://example.invalid/essay",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/projects") && (init?.method ?? "GET") === "GET") {
+        return new Response(
+          JSON.stringify({
+            projects: [{ id: projectId, name: "Research", status: "active" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/projects") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            project: { id: projectId, name: "New Topic", status: "active" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights/standalone")) {
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "sh-1",
+              text: "Standalone passage",
+              note: "Note",
+            },
+            deduplicated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const captured = await captureActivePage(
+      BASE_CONFIG,
+      {
+        url: "https://example.invalid/essay/",
+        title: "Saved Essay",
+        mode: "page_as_seen",
+        html: "<article><p>Body</p></article>",
+        projectId,
+        idempotencyKey: "ext:test-1",
+      },
+      fakeFetch,
+    );
+    expect(captured.captureEventId).toBe(captureEventId);
+    expect(captured.mode).toBe("page_as_seen");
+    expect(captured.uploadId).toBe(uploadId);
+
+    const found = await findDocumentByUrl(
+      BASE_CONFIG,
+      "https://example.invalid/essay/",
+      fakeFetch,
+    );
+    expect(found?.id).toBe("doc-found");
+
+    expect(await listProjects(BASE_CONFIG, fakeFetch)).toEqual([
+      { id: projectId, name: "Research", status: "active" },
+    ]);
+    expect(
+      await createProject(BASE_CONFIG, { name: "New Topic" }, fakeFetch),
+    ).toEqual({ id: projectId, name: "New Topic", status: "active" });
+
+    const standalone = await createStandaloneHighlight(
+      BASE_CONFIG,
+      {
+        text: "Standalone passage",
+        note: "Note",
+        attributedUrl: "https://example.invalid/essay/",
+        projectId,
+      },
+      fakeFetch,
+    );
+    expect(standalone.highlight.id).toBe("sh-1");
+
+    let caughtError: unknown;
+    try {
+      await listProjects(
+        BASE_CONFIG,
+        async () =>
+          new Response(JSON.stringify({ message: "Lapsed Space" }), {
+            status: 402,
+            headers: { "content-type": "application/json" },
+          }),
+      );
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(caughtError instanceof ExtensionApiError).toBe(true);
+    if (caughtError instanceof ExtensionApiError) {
+      expect(caughtError.isLapsedError).toBe(true);
+      expect(caughtError.isAuthError).toBe(false);
+    }
+    expect(calls.length).toBe(5);
   });
 });

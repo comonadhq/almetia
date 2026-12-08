@@ -1,0 +1,278 @@
+import { describe, expect, test } from "bun:test";
+import { z } from "zod";
+import { readExtensionConfig } from "./auth";
+import type { ExtensionConfig, FetchLike } from "./clipper";
+import {
+  computeQueueBackoffMs,
+  createMemoryPayloadStore,
+  discardOfflineQueueEntry,
+  enqueuePageCapture,
+  flushOfflineQueue,
+  gzipCompressText,
+  gzipDecompressText,
+  readOfflineQueue,
+  resumeAuthPausedQueueEntries,
+  retryOfflineQueueEntry,
+} from "./offline-queue";
+
+function createMemoryStorage(): WebExtStorageArea {
+  const store = new Map<string, unknown>();
+  return {
+    async get(keys) {
+      const out: Record<string, unknown> = {};
+      if (typeof keys === "string") {
+        if (store.has(keys)) out[keys] = store.get(keys);
+      } else if (Array.isArray(keys)) {
+        for (const k of keys) {
+          if (store.has(k)) out[k] = store.get(k);
+        }
+      }
+      return out;
+    },
+    async set(items) {
+      for (const [k, v] of Object.entries(items)) {
+        store.set(k, v);
+      }
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) store.delete(k);
+    },
+  };
+}
+
+const VALID_CONFIG: ExtensionConfig = {
+  apiBaseUrl: "https://api.almetia.com",
+  token: "alm_pat_queue_test_token",
+  expiresAt: "2027-06-01T00:00:00.000Z",
+  authStatus: "valid",
+};
+
+describe("offline capture queue with gzip IndexedDB payloads and chained highlights [control:b10-offline-queue] [criterion:B10-QUEUE-1]", () => {
+  test("compresses HTML into payloadStore, preserves stable idempotencyKey across retries, and chains highlight onto resultDocumentId", async () => {
+    const html = `<article><h1>Offline Resilience</h1><p>${"Knowledge compounds. ".repeat(200)}</p></article>`;
+    const compressed = await gzipCompressText(html);
+    expect(compressed.byteLength).toBeLessThan(html.length);
+    expect(await gzipDecompressText(compressed)).toBe(html);
+
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    let now = 1_700_000_000_000;
+
+    const queued = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => now },
+      {
+        url: "https://example.invalid/offline-essay/",
+        title: "Offline Resilience",
+        mode: "page_as_seen",
+        html,
+        highlightText: "Knowledge compounds.",
+        highlightNote: "Core thesis",
+      },
+    );
+    expect(queued.idempotencyKey.startsWith("ext:")).toBe(true);
+    expect(queued.payloadBlobKey).not.toBeNull();
+    const rawMeta = await storage.get("almetia_offline_queue_v1");
+    expect(JSON.stringify(rawMeta)).not.toContain(
+      "Knowledge compounds. Knowledge compounds.",
+    );
+
+    const captureKeysSeen: string[] = [];
+    let pageCalls = 0;
+    let pollCalls = 0;
+    const highlightBodies: unknown[] = [];
+
+    const fakeFetch: FetchLike = async (url, init) => {
+      const parsedBody: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      if (url.endsWith("/v1/captures/page")) {
+        pageCalls += 1;
+        const body = z
+          .object({ idempotencyKey: z.string(), html: z.string() })
+          .parse(parsedBody);
+        captureKeysSeen.push(body.idempotencyKey);
+        expect(body.html).toBe(html);
+        if (pageCalls === 1) {
+          return new Response(JSON.stringify({ message: "Upstream 503" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            captureEventId: "aaaaaaaa-1111-4111-8111-111111111111",
+            documentId: null,
+            uploadId: "bbbbbbbb-2222-4222-8222-222222222222",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/captures/detail")) {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              capture: {
+                id: "aaaaaaaa-1111-4111-8111-111111111111",
+                state: "processing",
+                resultDocumentId: null,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: "aaaaaaaa-1111-4111-8111-111111111111",
+              state: "completed",
+              resultDocumentId: "cccccccc-3333-4333-8333-333333333333",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        highlightBodies.push(parsedBody);
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "dddddddd-4444-4444-8444-444444444444",
+              documentId: "cccccccc-3333-4333-8333-333333333333",
+              text: "Knowledge compounds.",
+              note: "Core thesis",
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const run1 = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => now,
+    });
+    expect(run1.retried).toBe(1);
+    expect(run1.remaining).toBe(1);
+
+    now += computeQueueBackoffMs(1) + 1;
+    const run2 = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => now,
+    });
+    expect(run2.polling).toBe(1);
+    expect(captureKeysSeen).toEqual([
+      queued.idempotencyKey,
+      queued.idempotencyKey,
+    ]);
+    if (queued.payloadBlobKey !== null) {
+      expect(await payloadStore.get(queued.payloadBlobKey)).toBeNull();
+    }
+
+    now += 20_000;
+    const run3 = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => now,
+    });
+    expect(run3.completed).toBe(1);
+    expect(run3.remaining).toBe(0);
+    expect(run3.completedDocuments).toEqual([
+      {
+        url: "https://example.invalid/offline-essay/",
+        documentId: "cccccccc-3333-4333-8333-333333333333",
+        title: "Offline Resilience",
+      },
+    ]);
+    expect(highlightBodies).toEqual([
+      {
+        documentId: "cccccccc-3333-4333-8333-333333333333",
+        text: "Knowledge compounds.",
+        note: "Core thesis",
+        idempotencyKey: `${queued.idempotencyKey}:hl`,
+      },
+    ]);
+  });
+
+  test("pauses queue intact on 401 without dropping blobs, resumes after reconnect, preserves token on 402, and supports Retry and Discard", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    const entry = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/auth-pause",
+        mode: "page_as_seen",
+        html: "<article><p>Must survive 401</p></article>",
+      },
+    );
+
+    const authPause = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      nowMs: () => 1_700_000_000_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ message: "Token expired" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    expect(authPause.pausedAuth).toBe(true);
+    expect(authPause.remaining).toBe(1);
+    expect((await readOfflineQueue(storage))[0]?.status).toBe("paused_auth");
+    expect((await readExtensionConfig(storage))?.authStatus).toBe("expired");
+    if (entry.payloadBlobKey !== null) {
+      expect(await payloadStore.get(entry.payloadBlobKey)).not.toBeNull();
+    }
+
+    expect(
+      await resumeAuthPausedQueueEntries(storage, () => 1_700_000_000_500),
+    ).toBe(1);
+    expect((await readOfflineQueue(storage))[0]?.status).toBe("pending");
+
+    const lapsedPause = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      nowMs: () => 1_700_000_001_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ message: "Space lapsed" }), {
+          status: 402,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    expect(lapsedPause.pausedLapsed).toBe(true);
+    expect((await readExtensionConfig(storage))?.token).toBe(
+      VALID_CONFIG.token,
+    );
+    expect((await readExtensionConfig(storage))?.authStatus).toBe("lapsed");
+
+    expect(await retryOfflineQueueEntry(storage, entry.id)).toBe(true);
+    expect((await readOfflineQueue(storage))[0]?.status).toBe("pending");
+
+    expect(
+      await discardOfflineQueueEntry({ storage, payloadStore }, entry.id),
+    ).toBe(true);
+    expect(await readOfflineQueue(storage)).toEqual([]);
+    if (entry.payloadBlobKey !== null) {
+      expect(await payloadStore.get(entry.payloadBlobKey)).toBeNull();
+    }
+  });
+});
