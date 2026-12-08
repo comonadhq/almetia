@@ -15,28 +15,37 @@ function bootContentHighlights(): void {
   Reflect.set(globalThis, MOUNTED_KEY, true);
 
   const webext = tryGetContentWebExtApi();
-  mountSelectionHighlightToolbar(document, async ({ text, standalone }) => {
-    if (webext?.runtime.sendMessage === undefined) return;
-    const response: unknown = await webext.runtime.sendMessage({
-      type: "almetia:create_highlight",
-      url: window.location.href,
-      title: document.title,
-      text,
-      standalone,
-    });
-    if (
-      typeof response === "object" &&
-      response !== null &&
-      "ok" in response &&
-      response.ok === true
-    ) {
-      const highlightId =
-        "highlightId" in response && typeof response.highlightId === "string"
-          ? response.highlightId
-          : `local-${Date.now()}`;
-      applyPageHighlight(document, { id: highlightId, text });
-    }
-  });
+  mountSelectionHighlightToolbar(
+    document,
+    async ({ text, prefix, suffix, range, standalone }) => {
+      if (webext?.runtime.sendMessage === undefined) return;
+      const response: unknown = await webext.runtime.sendMessage({
+        type: "almetia:create_highlight",
+        url: window.location.href,
+        title: document.title,
+        text,
+        standalone,
+      });
+      if (
+        typeof response === "object" &&
+        response !== null &&
+        "ok" in response &&
+        response.ok === true
+      ) {
+        const highlightId =
+          "highlightId" in response && typeof response.highlightId === "string"
+            ? response.highlightId
+            : `local-${Date.now()}`;
+        applyPageHighlight(document, {
+          id: highlightId,
+          text,
+          prefix,
+          suffix,
+          range,
+        });
+      }
+    },
+  );
 
   webext?.runtime.onMessage?.addListener(
     (rawMessage, _sender, sendResponse) => {

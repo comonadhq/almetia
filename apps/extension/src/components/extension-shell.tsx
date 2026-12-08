@@ -1468,6 +1468,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         highlights: pageHighlights.map((h) => ({
           id: h.id,
           text: h.text,
+          ...(h.anchor?.prefix !== undefined && h.anchor.prefix.length > 0
+            ? { prefix: h.anchor.prefix }
+            : {}),
+          ...(h.anchor?.suffix !== undefined && h.anchor.suffix.length > 0
+            ? { suffix: h.anchor.suffix }
+            : {}),
           note: h.note,
           color: h.color,
         })),

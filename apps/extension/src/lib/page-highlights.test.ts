@@ -133,7 +133,13 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
         new dom.window.MouseEvent("mouseup", { bubbles: true, composed: true }),
       );
       expect(bar?.getAttribute("data-visible")).toBe("false");
-      expect(saved).toEqual([{ text: "Spaced repetition", standalone: false }]);
+      expect(saved).toMatchObject([
+        {
+          text: "Spaced repetition",
+          suffix: " turns highlights into durable recall.",
+          standalone: false,
+        },
+      ]);
 
       doc.dispatchEvent(
         new dom.window.MouseEvent("mouseup", { bubbles: true }),
@@ -142,7 +148,7 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
       buttons?.[1]?.dispatchEvent(
         new dom.window.MouseEvent("click", { bubbles: true }),
       );
-      expect(saved).toEqual([
+      expect(saved).toMatchObject([
         { text: "Spaced repetition", standalone: false },
         { text: "Spaced repetition", standalone: true },
       ]);
@@ -244,5 +250,96 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
         Reflect.set(globalThis, "window", prevWindow);
       }
     }
+  });
+
+  test("preserves the selected duplicate occurrence via toolbar context and renders saved Highlights using prefix/suffix", () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <p id="first">Alpha intro: deep reading builds memory.</p>
+        <p id="second">Beta conclusion: deep reading compounds recall.</p>
+      </body></html>`,
+    );
+    const doc = dom.window.document;
+    const saved: SelectionToolbarSaveEvent[] = [];
+
+    const unmount = mountSelectionHighlightToolbar(doc, (event) => {
+      saved.push(event);
+    });
+
+    const secondP = doc.getElementById("second");
+    const secondText = secondP?.firstChild;
+    expect(secondText).not.toBeNull();
+    if (secondText !== null && secondText !== undefined) {
+      const textVal = secondText.nodeValue ?? "";
+      const start = textVal.indexOf("deep reading");
+      const range = doc.createRange();
+      range.setStart(secondText, start);
+      range.setEnd(secondText, start + "deep reading".length);
+      Reflect.set(range, "getBoundingClientRect", () => ({
+        top: 140,
+        left: 40,
+        width: 90,
+        height: 18,
+      }));
+      const sel = doc.defaultView?.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      doc.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", { bubbles: true }),
+      );
+
+      const host = doc.querySelector(`[${HIGHLIGHT_HOST_ATTR}="true"]`);
+      const highlightBtn = host?.shadowRoot?.querySelectorAll("button")?.[0];
+      highlightBtn?.dispatchEvent(
+        new dom.window.MouseEvent("mousedown", { bubbles: true }),
+      );
+    }
+
+    expect(saved).toHaveLength(1);
+    const captured = saved[0];
+    expect(captured).toBeDefined();
+    if (captured !== undefined) {
+      expect(
+        applyPageHighlight(doc, {
+          id: "hl-selected-second",
+          ...captured,
+        }),
+      ).toBe(true);
+    }
+    expect(
+      doc
+        .getElementById("first")
+        ?.querySelectorAll(`mark[${HIGHLIGHT_MARK_ATTR}]`).length,
+    ).toBe(0);
+    expect(
+      doc
+        .getElementById("second")
+        ?.querySelectorAll(`mark[${HIGHLIGHT_MARK_ATTR}="hl-selected-second"]`)
+        .length,
+    ).toBe(1);
+
+    clearPageHighlights(doc);
+
+    expect(
+      applyPageHighlight(doc, {
+        id: "hl-saved-second",
+        text: "deep reading",
+        prefix: "Beta conclusion: ",
+        suffix: " compounds recall.",
+      }),
+    ).toBe(true);
+    expect(
+      doc
+        .getElementById("first")
+        ?.querySelectorAll(`mark[${HIGHLIGHT_MARK_ATTR}]`).length,
+    ).toBe(0);
+    expect(
+      doc
+        .getElementById("second")
+        ?.querySelectorAll(`mark[${HIGHLIGHT_MARK_ATTR}="hl-saved-second"]`)
+        .length,
+    ).toBe(1);
+
+    unmount();
   });
 });

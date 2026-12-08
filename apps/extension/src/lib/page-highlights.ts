@@ -12,12 +12,18 @@ export interface TextQuoteSelector {
 export interface PageHighlightItem {
   readonly id: string;
   readonly text: string;
+  readonly prefix?: string | undefined;
+  readonly suffix?: string | undefined;
   readonly note?: string | null | undefined;
   readonly color?: string | null | undefined;
+  readonly range?: Range | undefined;
 }
 
 export interface SelectionToolbarSaveEvent {
   readonly text: string;
+  readonly prefix?: string | undefined;
+  readonly suffix?: string | undefined;
+  readonly range?: Range | undefined;
   readonly standalone: boolean;
 }
 
@@ -366,6 +372,42 @@ function collectTextNodesInRange(doc: Document, range: Range): Text[] {
   return matched;
 }
 
+function extractQuoteContextFromRange(
+  doc: Document,
+  range: Range,
+  contextChars = 48,
+): { readonly prefix: string; readonly suffix: string } {
+  const { fullText, runs } = collectDocumentTextRuns(doc);
+  if (fullText.length === 0 || runs.length === 0) {
+    return { prefix: "", suffix: "" };
+  }
+  let startOffset: number | null = null;
+  let endOffset: number | null = null;
+  for (const run of runs) {
+    if (!range.intersectsNode(run.node)) continue;
+    const nodeLen = run.node.nodeValue?.length ?? 0;
+    const localStart =
+      run.node === range.startContainer ? range.startOffset : 0;
+    const localEnd =
+      run.node === range.endContainer ? range.endOffset : nodeLen;
+    if (localEnd <= localStart) continue;
+    if (startOffset === null) {
+      startOffset = run.start + localStart;
+    }
+    endOffset = run.start + localEnd;
+  }
+  if (startOffset === null || endOffset === null) {
+    return { prefix: "", suffix: "" };
+  }
+  return {
+    prefix: fullText.slice(
+      Math.max(0, startOffset - contextChars),
+      startOffset,
+    ),
+    suffix: fullText.slice(endOffset, endOffset + contextChars),
+  };
+}
+
 /** Highlights a matching passage across DOM text nodes idempotently. */
 export function applyPageHighlight(
   doc: Document,
@@ -378,8 +420,19 @@ export function applyPageHighlight(
   if (doc.querySelector(`[${HIGHLIGHT_MARK_ATTR}="${escapedId}"]`) !== null) {
     return true;
   }
-  const range = findQuoteRangeInDocument(doc, { exact: item.text });
-  if (range === null) return false;
+  const hasLiveRange =
+    item.range !== undefined &&
+    !item.range.collapsed &&
+    item.range.startContainer.isConnected &&
+    item.range.endContainer.isConnected;
+  const range = hasLiveRange
+    ? item.range
+    : findQuoteRangeInDocument(doc, {
+        exact: item.text,
+        prefix: item.prefix,
+        suffix: item.suffix,
+      });
+  if (range === null || range === undefined) return false;
 
   const textNodes = collectTextNodesInRange(doc, range);
   if (textNodes.length === 0) return false;
@@ -514,9 +567,15 @@ export function mountSelectionHighlightToolbar(
   (doc.body ?? doc.documentElement)?.appendChild(host);
 
   let activeSelectionText = "";
+  let activeSelectionRange: Range | null = null;
+  let activePrefix: string | undefined;
+  let activeSuffix: string | undefined;
 
   const hideBar = (): void => {
     activeSelectionText = "";
+    activeSelectionRange = null;
+    activePrefix = undefined;
+    activeSuffix = undefined;
     bar.setAttribute("data-visible", "false");
   };
 
@@ -545,7 +604,12 @@ export function mountSelectionHighlightToolbar(
     }
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
+    const clonedRange = range.cloneRange();
+    const context = extractQuoteContextFromRange(doc, clonedRange);
     activeSelectionText = text;
+    activeSelectionRange = clonedRange;
+    activePrefix = context.prefix.length > 0 ? context.prefix : undefined;
+    activeSuffix = context.suffix.length > 0 ? context.suffix : undefined;
     const top = Math.max(8, rect.top - 42);
     const left = Math.max(8, rect.left);
     host.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
@@ -556,9 +620,18 @@ export function mountSelectionHighlightToolbar(
     event.preventDefault();
     event.stopPropagation();
     const captured = activeSelectionText;
+    const capturedRange = activeSelectionRange;
+    const capturedPrefix = activePrefix;
+    const capturedSuffix = activeSuffix;
     hideBar();
     if (captured.length > 0) {
-      void onSave({ text: captured, standalone });
+      void onSave({
+        text: captured,
+        ...(capturedPrefix !== undefined ? { prefix: capturedPrefix } : {}),
+        ...(capturedSuffix !== undefined ? { suffix: capturedSuffix } : {}),
+        ...(capturedRange !== null ? { range: capturedRange } : {}),
+        standalone,
+      });
     }
   };
 

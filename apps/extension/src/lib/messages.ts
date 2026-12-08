@@ -4,6 +4,8 @@ import { z } from "zod";
 export const PageHighlightRenderItemSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
+  prefix: z.string().optional(),
+  suffix: z.string().optional(),
   note: z.string().nullable().optional(),
   color: z.string().nullable().optional(),
 });

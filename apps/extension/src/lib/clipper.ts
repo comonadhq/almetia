@@ -97,6 +97,13 @@ export const DocumentDetailHighlightSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable().optional(),
+  anchor: z
+    .object({
+      prefix: z.string().optional(),
+      suffix: z.string().optional(),
+    })
+    .nullable()
+    .optional(),
   createdAt: z.string(),
 });
 export type DocumentDetailHighlight = z.infer<
