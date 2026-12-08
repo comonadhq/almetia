@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { type FetchLike, STORAGE_KEY_CONFIG } from "./lib/clipper";
+import {
+  type FetchLike,
+  STORAGE_KEY_CONFIG,
+  STORAGE_KEY_PREFERENCES,
+} from "./lib/clipper";
 import {
   OFFLINE_QUEUE_ALARM_NAME,
   STORAGE_KEY_OFFLINE_QUEUE,
@@ -559,5 +563,80 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
       ).toBe("[0:00] Key takeaway from talk");
       expect(mock.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
     });
+  });
+
+  test("resets stale lastProjectId to Inbox and lets Enter create inline Project without clipping page", async () => {
+    installMockChrome({
+      stored: {
+        [STORAGE_KEY_CONFIG]: {
+          apiBaseUrl: "https://api.almetia.com",
+          token: "alm_pat_proj_enter_test",
+        },
+        [STORAGE_KEY_PREFERENCES]: {
+          pageAsSeenDefault: true,
+          lastProjectId: "99999999-9999-4999-8999-999999999999",
+          defaultReadingStatus: "inbox",
+        },
+      },
+    });
+
+    const createdProjects: string[] = [];
+    let capturePosts = 0;
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (url.endsWith("/v1/projects") && init?.method === "POST") {
+        const body: unknown =
+          typeof init.body === "string" ? JSON.parse(init.body) : {};
+        const name =
+          typeof body === "object" && body !== null
+            ? String(Reflect.get(body, "name") ?? "")
+            : "";
+        createdProjects.push(name);
+        return new Response(
+          JSON.stringify({
+            project: {
+              id: "44444444-4444-4444-8444-444444444444",
+              name,
+              status: "active",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({ documents: [], nextCursor: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/captures/page")) {
+        capturePosts += 1;
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const user = userEvent.setup();
+    render(<ClipperPopup fetchImpl={fetchImpl} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Inbox (no Project)")).toBeTruthy();
+    });
+
+    await user.click(screen.getByText("New Project"));
+    const input = await waitFor(() =>
+      screen.getByLabelText("New Project name"),
+    );
+    await user.type(input, "Reading List{Enter}");
+
+    await waitFor(() => {
+      expect(createdProjects).toEqual(["Reading List"]);
+    });
+    expect(capturePosts).toBe(0);
   });
 });

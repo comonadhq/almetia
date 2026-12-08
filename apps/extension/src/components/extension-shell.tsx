@@ -406,6 +406,22 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         try {
           const fetchedProjects = await listProjects(config, effectiveFetch);
           setProjects(fetchedProjects);
+          const activeIds = new Set(
+            fetchedProjects
+              .filter((p) => p.status === "active")
+              .map((p) => p.id),
+          );
+          setSelectedProjectId((current) => {
+            if (current === INBOX_PROJECT_VALUE || activeIds.has(current)) {
+              return current;
+            }
+            void readStoredPreferences(webext.storage.local).then((prefs) =>
+              webext.storage.local.set({
+                [STORAGE_KEY_PREFERENCES]: { ...prefs, lastProjectId: null },
+              }),
+            );
+            return INBOX_PROJECT_VALUE;
+          });
           await webext.storage.local.set({
             [STORAGE_KEY_PROJECTS_CACHE]: fetchedProjects,
           });
@@ -1907,6 +1923,18 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                               onChange={(e) =>
                                 setNewProjectName(e.target.value)
                               }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  if (
+                                    !creatingProject &&
+                                    newProjectName.trim().length > 0
+                                  ) {
+                                    void handleCreateProject();
+                                  }
+                                }
+                              }}
                               placeholder="Project name"
                             />
                             <Button
