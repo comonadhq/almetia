@@ -72,5 +72,19 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       expect(mmResult.height).toBeLessThanOrEqual(3200);
       expect(mmResult.width * mmResult.height).toBeLessThanOrEqual(12_000_000);
     }
+
+    const tallSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="50" height="100000" viewBox="0 0 50 100000"><rect width="50" height="100000" fill="#eef4f9"/></svg>`;
+    const tallResult = await rasterizeInlineSvgToPng(tallSvg);
+    if (tallResult !== null) {
+      expect(tallResult.width).toBeLessThanOrEqual(3200);
+      expect(tallResult.height).toBeLessThanOrEqual(3200);
+    }
+
+    const extremeTallSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="500000" viewBox="0 0 32 500000"><rect width="32" height="500000" fill="#eef4f9"/></svg>`;
+    expect(await rasterizeInlineSvgToPng(extremeTallSvg)).toBeNull();
+
+    const rootAttackSvg = `<svg xmlns="http://www.w3.org/2000/svg" href="https://attacker.example/root" fill="\\75 rl(https://attacker.example/p)" width="200" height="100" viewBox="0 0 200 100"><style>@\\69 mport/*x*/"https://attacker.example/a.css"; rect { fill: image-set("https://attacker.example/b.png" 1x); }</style><feImage href="https://attacker.example/f.png" /><rect width="200" height="100" stroke="#111"/></svg>`;
+    const rootAttackResult = await rasterizeInlineSvgToPng(rootAttackSvg);
+    expect(rootAttackResult).not.toBeNull();
   });
 });

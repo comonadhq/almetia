@@ -562,8 +562,97 @@ function protectInlineMathSpans(
     return outGaps[index] ?? [];
   };
 
+  const destinationRanges: {
+    readonly linkOpen: number;
+    readonly start: number;
+    readonly end: number;
+  }[] = [];
+  for (let scan = 0; scan < state.text.length - 1; scan += 1) {
+    if (
+      state.text[scan] !== "]" ||
+      state.text[scan + 1] !== "(" ||
+      countPrecedingBackslashes(state.text, scan) % 2 === 1
+    ) {
+      continue;
+    }
+    let linkOpen = -1;
+    for (let back = scan - 1; back >= 0; back -= 1) {
+      const ch = state.text[back];
+      if (ch === "\n") break;
+      if (ch === "]" && countPrecedingBackslashes(state.text, back) % 2 === 0) {
+        break;
+      }
+      if (ch === "[" && countPrecedingBackslashes(state.text, back) % 2 === 0) {
+        linkOpen = back;
+        break;
+      }
+    }
+    if (linkOpen === -1) continue;
+    let p = scan + 2;
+    let parenDepth = 0;
+    let inAngle = false;
+    let quote: string | null = null;
+    let closeParen = -1;
+    while (p < state.text.length) {
+      const ch = state.text[p];
+      if (ch === "\n") break;
+      if (ch === "\\" && p + 1 < state.text.length) {
+        p += 2;
+        continue;
+      }
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+        p += 1;
+        continue;
+      }
+      if (inAngle) {
+        if (ch === ">") inAngle = false;
+        p += 1;
+        continue;
+      }
+      if (ch === "<" && p === scan + 2) {
+        inAngle = true;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "(") {
+        parenDepth += 1;
+      } else if (ch === ")") {
+        if (parenDepth === 0) {
+          closeParen = p;
+          break;
+        }
+        parenDepth -= 1;
+      }
+      p += 1;
+    }
+    if (closeParen !== -1) {
+      destinationRanges.push({
+        linkOpen,
+        start: scan + 1,
+        end: closeParen + 1,
+      });
+      scan = closeParen;
+    }
+  }
+
+  const findDestinationContaining = (
+    idx: number,
+  ):
+    | {
+        readonly linkOpen: number;
+        readonly start: number;
+        readonly end: number;
+      }
+    | undefined =>
+    destinationRanges.find((range) => idx >= range.start && idx < range.end);
+
   let i = 0;
   while (i < state.text.length) {
+    const destAtI = findDestinationContaining(i);
+    if (destAtI !== undefined) {
+      i = destAtI.end;
+      continue;
+    }
     if (state.text[i] !== "$") {
       i += 1;
       continue;
@@ -593,6 +682,14 @@ function protectInlineMathSpans(
     for (let j = i + 2; j < state.text.length; j += 1) {
       const ch = state.text[j];
       if (ch === "\n") break;
+      const destAtJ = findDestinationContaining(j);
+      if (destAtJ !== undefined) {
+        if (destAtJ.linkOpen < i) {
+          break;
+        }
+        j = destAtJ.end - 1;
+        continue;
+      }
       if (ch !== "$") continue;
       if (countPrecedingBackslashes(state.text, j) % 2 === 1) continue;
       if (state.text[j + 1] === "$") continue;

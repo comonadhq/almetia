@@ -240,13 +240,24 @@ export function buildBlockSegments(
       }
       matchCursor += 1;
     }
-    const candidateMatch = blockMatches[matchCursor];
-    const coveringMatch =
-      candidateMatch !== undefined &&
-      candidateMatch.startOffset < segEnd &&
-      candidateMatch.endOffset > segStart
-        ? candidateMatch
-        : undefined;
+    let coveringMatch: (typeof blockMatches)[number] | undefined;
+    for (let m = matchCursor; m < blockMatches.length; m += 1) {
+      const candidate = blockMatches[m];
+      if (candidate === undefined || candidate.startOffset >= segEnd) {
+        break;
+      }
+      if (candidate.endOffset > segStart) {
+        if (
+          coveringMatch === undefined ||
+          candidate.index === activeMatchIndex
+        ) {
+          coveringMatch = candidate;
+        }
+        if (candidate.index === activeMatchIndex) {
+          break;
+        }
+      }
+    }
 
     const coveringHighlights =
       blockHighlights.length === 0

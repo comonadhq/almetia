@@ -2508,6 +2508,17 @@ export function createLocalSpaceStore(
     const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
     const accessedAt = options?.nowIso ?? new Date().toISOString();
     return driver.transaction(() => {
+      const prevRows = driver.all(
+        `select local_path
+         from document_media_cache
+         where document_id = ? and media_id = ? and evicted_at is null and local_path is not null
+         limit 1`,
+        [media.documentId, media.mediaId],
+      );
+      const previousPath =
+        prevRows[0] !== undefined
+          ? PendingMediaDeleteRowSchema.parse(prevRows[0]).local_path
+          : null;
       driver.run(
         `insert into document_media_cache (
           document_id, media_id, space_id, local_path, mime_type,
@@ -2537,6 +2548,28 @@ export function createLocalSpaceStore(
       driver.run("delete from pending_media_deletes where local_path = ?", [
         media.localPath,
       ]);
+      if (previousPath !== null && previousPath !== media.localPath) {
+        const remainingPrev = driver.all(
+          `select count(*) as count
+           from document_media_cache m
+           inner join documents d on d.id = m.document_id
+           where m.local_path = ?
+             and m.evicted_at is null
+             and d.deleted_at is null
+             and exists (
+               select 1 from document_snapshots ds
+               where ds.document_id = m.document_id and ds.deleted_at is null
+             )`,
+          [previousPath],
+        )[0];
+        const prevRefCount =
+          remainingPrev === undefined
+            ? 0
+            : CountRowSchema.parse(remainingPrev).count;
+        if (prevRefCount === 0) {
+          enqueuePendingMediaDeleteInTx(previousPath, accessedAt);
+        }
+      }
       const extraProtectedDocumentIds =
         options?.pinDocument !== false ? [media.documentId] : [];
       return evictSnapshotsToCapInTx({
@@ -2839,6 +2872,14 @@ export function createLocalSpaceStore(
             pausedDuringPage = true;
           }
         }
+      }
+
+      if (deletedDocumentInDelta || tombstoneSnapshots.length > 0) {
+        reclaimOrphanedDeletedMediaInTx(
+          new Date().toISOString(),
+          new Set<string>(),
+          [],
+        );
       }
 
       if (

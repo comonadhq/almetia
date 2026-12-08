@@ -4891,6 +4891,130 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getSnapshotCacheStats().mediaBytes).toBe(0);
     expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
 
+    const underCapDriver = await openAutoSqlite(":memory:");
+    const underCapStore = createLocalSpaceStore(underCapDriver, {
+      snapshotCacheCapBytes: 100_000,
+    });
+    underCapStore.initSchema();
+    underCapStore.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-under",
+          spaceId,
+          kind: "web",
+          title: "Under Cap Doc",
+          author: null,
+          canonicalUrl: "https://example.com/under",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    underCapStore.upsertDocumentSnapshot(
+      {
+        id: "snap-under",
+        spaceId,
+        documentId: "doc-under",
+        markdownContent: "Under cap content",
+        extractedWith: "defuddle",
+        contentHash: "hash-under",
+        syncSeq: 2,
+        syncXid: 1,
+        capturedAt: t1,
+        deletedAt: null,
+      },
+      { nowIso: t1 },
+    );
+    underCapStore.upsertDocumentMediaCache(
+      {
+        documentId: "doc-under",
+        mediaId: "media-under",
+        spaceId,
+        localPath: "/cache/under-v1.png",
+        mimeType: "image/png",
+        byteSize: 500,
+        width: 200,
+        height: 100,
+      },
+      { nowIso: t1 },
+    );
+    const replaceReport = underCapStore.upsertDocumentMediaCache(
+      {
+        documentId: "doc-under",
+        mediaId: "media-under",
+        spaceId,
+        localPath: "/cache/under-v2.png",
+        mimeType: "image/png",
+        byteSize: 500,
+        width: 200,
+        height: 100,
+      },
+      { nowIso: t2 },
+    );
+    expect(replaceReport.evictedMediaPaths).toEqual(["/cache/under-v1.png"]);
+    expect(underCapStore.listPendingMediaDeletes()).toEqual([
+      "/cache/under-v1.png",
+    ]);
+    underCapStore.acknowledgeMediaDeletes(["/cache/under-v1.png"]);
+
+    underCapStore.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 3,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-under",
+          spaceId,
+          kind: "web",
+          title: "Under Cap Doc",
+          author: null,
+          canonicalUrl: "https://example.com/under",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 3,
+          syncXid: 2,
+          updatedAt: t2,
+          deletedAt: t2,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    expect(underCapStore.listPendingMediaDeletes()).toEqual([
+      "/cache/under-v2.png",
+    ]);
+    expect(
+      underCapStore.listDocumentMedia("doc-under")[0]?.local_path,
+    ).toBeNull();
+    underCapStore.close();
+
     store.applyDelta({
       cursorXid: 12,
       cursorSeq: 4,

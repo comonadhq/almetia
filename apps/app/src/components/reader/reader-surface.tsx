@@ -304,6 +304,68 @@ function computeReaderHeadingLevels(
   return result;
 }
 
+function renderAtomicRenderedBlock({
+  commonProps,
+  block,
+  segments,
+  focusedHighlightId,
+  children,
+}: {
+  readonly commonProps: {
+    readonly "data-reader-block-id": string;
+    readonly "data-block-start": number;
+    readonly "data-block-end": number;
+  };
+  readonly block: ReaderBlock;
+  readonly segments: readonly ReaderBlockSegment[];
+  readonly focusedHighlightId: string | null;
+  readonly children: React.ReactNode;
+}) {
+  const activeMatchSegment = segments.find((segment) => segment.isActiveMatch);
+  const matchSegment =
+    activeMatchSegment ??
+    segments.find((segment) => segment.findMatchIndex !== null);
+  const highlightIdSet = new Set<string>();
+  let primaryHighlightId: string | undefined;
+  let primaryHighlightStatus: string | undefined;
+  for (const segment of segments) {
+    if (primaryHighlightId === undefined && segment.highlightId !== null) {
+      primaryHighlightId = segment.highlightId;
+      primaryHighlightStatus = segment.highlightStatus ?? undefined;
+    }
+    for (const id of segment.highlightIds) {
+      highlightIdSet.add(id);
+    }
+  }
+  const highlightIds = Array.from(highlightIdSet);
+  const isFocusedHighlight =
+    focusedHighlightId !== null && highlightIdSet.has(focusedHighlightId);
+
+  return (
+    <div
+      {...commonProps}
+      data-reader-atomic-length={block.text.length}
+      data-find-match-index={matchSegment?.findMatchIndex ?? undefined}
+      data-highlight-id={primaryHighlightId}
+      data-highlight-ids={
+        highlightIds.length > 0 ? highlightIds.join(" ") : undefined
+      }
+      data-anchor-status={primaryHighlightStatus}
+      className={cn(
+        matchSegment !== undefined &&
+          "rounded-material-base ring-2 ring-amber-400/80 ring-offset-2 ring-offset-background",
+        activeMatchSegment !== undefined && "ring-foreground",
+        matchSegment === undefined &&
+          highlightIds.length > 0 &&
+          "rounded-material-base bg-highlight/20 ring-1 ring-highlight",
+        isFocusedHighlight && "ring-2 ring-foreground",
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
 function ReaderBlockElement({
   block,
   segments,
@@ -439,25 +501,31 @@ function ReaderBlockElement({
         </blockquote>
       );
     case "math":
-      return (
-        <div {...commonProps} data-reader-atomic-length={block.text.length}>
-          <MathFormula latex={block.text} displayMode />
-        </div>
-      );
+      return renderAtomicRenderedBlock({
+        commonProps,
+        block,
+        segments,
+        focusedHighlightId,
+        children: <MathFormula latex={block.text} displayMode />,
+      });
     case "code":
       if (block.language === "mermaid") {
-        return (
-          <div {...commonProps} data-reader-atomic-length={block.text.length}>
-            <MermaidDiagram code={block.text} />
-          </div>
-        );
+        return renderAtomicRenderedBlock({
+          commonProps,
+          block,
+          segments,
+          focusedHighlightId,
+          children: <MermaidDiagram code={block.text} />,
+        });
       }
       if (block.language === "math" || block.language === "latex") {
-        return (
-          <div {...commonProps} data-reader-atomic-length={block.text.length}>
-            <MathFormula latex={block.text} displayMode />
-          </div>
-        );
+        return renderAtomicRenderedBlock({
+          commonProps,
+          block,
+          segments,
+          focusedHighlightId,
+          children: <MathFormula latex={block.text} displayMode />,
+        });
       }
       return (
         <pre className="overflow-x-auto rounded-material-base bg-gray-alpha-100 p-4 font-mono text-sm leading-relaxed text-foreground">

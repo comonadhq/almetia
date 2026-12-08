@@ -25,14 +25,14 @@ const DISALLOWED_SVG_TAGS = new Set([
   "animatemotion",
   "animatetransform",
   "set",
+  "feimage",
 ]);
 
 const VECTOR_CONTENT_SELECTOR =
   "path, rect, circle, ellipse, line, polyline, polygon, text";
 
 const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
-const CSS_IMPORT_RE = /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;\n]*;?/gi;
-const CSS_URL_RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi;
+const CSS_HAZARD_RE = /(?:url|-webkit-image-set|image-set)\s*\(|@import/i;
 
 export interface RasterizedSvgResult {
   readonly bytes: Uint8Array;
@@ -176,13 +176,167 @@ function resolveSvgIntrinsicSize(svgEl: {
   return null;
 }
 
+function decodeCssEscapesAndComments(raw: string): string {
+  return raw
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(
+      /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
+      (_match, hex: string | undefined, literal: string | undefined) => {
+        if (literal !== undefined) return literal;
+        const code = Number.parseInt(hex ?? "0", 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
+          return "\uFFFD";
+        }
+        return String.fromCodePoint(code);
+      },
+    );
+}
+
+function skipBalancedCssArgs(input: string, openParenIdx: number): number {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  let quote: string | null = null;
+  while (i < input.length && depth > 0) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function stripCssAtImports(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    if (
+      css[i] === "@" &&
+      css.slice(i, i + 7).toLowerCase() === "@import" &&
+      (i === 0 || !/[A-Za-z0-9_-]/.test(css[i - 1] ?? "")) &&
+      !/[A-Za-z0-9_-]/.test(css[i + 7] ?? "")
+    ) {
+      let j = i + 7;
+      let quote: string | null = null;
+      let parenDepth = 0;
+      while (j < css.length) {
+        const ch = css[j];
+        if (quote !== null) {
+          if (ch === "\\" && j + 1 < css.length) {
+            j += 2;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          j += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")" && parenDepth > 0) {
+          parenDepth -= 1;
+        } else if (parenDepth === 0 && (ch === ";" || ch === "\n")) {
+          if (ch === ";") j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    out += css[i];
+    i += 1;
+  }
+  return out;
+}
+
 function sanitizeSvgCssText(css: string): string {
-  return css
-    .replace(CSS_IMPORT_RE, "")
-    .replace(CSS_URL_RE, (_full, _quote: string, target: string) => {
-      const trimmed = target.trim();
-      return SAFE_FRAGMENT_REF_RE.test(trimmed) ? `url(${trimmed})` : "none";
-    });
+  const normalized = stripCssAtImports(decodeCssEscapesAndComments(css));
+  let out = "";
+  let i = 0;
+  while (i < normalized.length) {
+    const rest = normalized.slice(i);
+    const prevCh = i > 0 ? (normalized[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const imgSetMatch = boundaryOk
+      ? /^(?:-webkit-)?image-set\s*\(/i.exec(rest)
+      : null;
+    if (imgSetMatch !== null) {
+      const openIdx = i + imgSetMatch[0].length - 1;
+      out += "none";
+      i = skipBalancedCssArgs(normalized, openIdx);
+      continue;
+    }
+    const urlMatch = boundaryOk ? /^url\s*\(/i.exec(rest) : null;
+    if (urlMatch !== null) {
+      const openIdx = i + urlMatch[0].length - 1;
+      const closeAfter = skipBalancedCssArgs(normalized, openIdx);
+      const hasClosingParen = normalized[closeAfter - 1] === ")";
+      let inner = normalized
+        .slice(openIdx + 1, hasClosingParen ? closeAfter - 1 : closeAfter)
+        .trim();
+      if (
+        inner.length >= 2 &&
+        ((inner.startsWith('"') && inner.endsWith('"')) ||
+          (inner.startsWith("'") && inner.endsWith("'")))
+      ) {
+        inner = inner.slice(1, -1).trim();
+      }
+      out +=
+        hasClosingParen && SAFE_FRAGMENT_REF_RE.test(inner)
+          ? `url(${inner})`
+          : "none";
+      i = closeAfter;
+      continue;
+    }
+    out += normalized[i];
+    i += 1;
+  }
+  return out;
+}
+
+function sanitizeSvgElementAttributes(el: {
+  getAttributeNames: () => readonly string[];
+  getAttribute: (name: string) => string | null;
+  setAttribute: (name: string, value: string) => void;
+  removeAttribute: (name: string) => void;
+}): void {
+  for (const name of el.getAttributeNames()) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("on")) {
+      el.removeAttribute(name);
+      continue;
+    }
+    if (lower === "href" || lower === "xlink:href" || lower === "src") {
+      const val = (el.getAttribute(name) ?? "").trim();
+      if (!SAFE_FRAGMENT_REF_RE.test(val)) {
+        el.removeAttribute(name);
+      }
+      continue;
+    }
+    const attrVal = el.getAttribute(name);
+    if (
+      attrVal !== null &&
+      (lower === "style" ||
+        CSS_HAZARD_RE.test(decodeCssEscapesAndComments(attrVal)))
+    ) {
+      el.setAttribute(name, sanitizeSvgCssText(attrVal));
+    }
+  }
 }
 
 function sanitizeInlineSvgMarkup(rawSvg: string): {
@@ -213,40 +367,10 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
     if (tag === "style") {
       el.textContent = sanitizeSvgCssText(el.textContent ?? "");
     }
-    const attrNames = el.getAttributeNames();
-    for (const name of attrNames) {
-      const lower = name.toLowerCase();
-      if (lower.startsWith("on")) {
-        el.removeAttribute(name);
-        continue;
-      }
-      if (lower === "href" || lower === "xlink:href" || lower === "src") {
-        const val = (el.getAttribute(name) ?? "").trim();
-        if (!SAFE_FRAGMENT_REF_RE.test(val)) {
-          el.removeAttribute(name);
-        }
-        continue;
-      }
-      if (lower === "style") {
-        const val = el.getAttribute(name) ?? "";
-        el.setAttribute(name, sanitizeSvgCssText(val));
-        continue;
-      }
-      const attrVal = el.getAttribute(name);
-      if (attrVal !== null && /url\(/i.test(attrVal)) {
-        el.setAttribute(name, sanitizeSvgCssText(attrVal));
-      }
-    }
+    sanitizeSvgElementAttributes(el);
   }
 
-  for (const name of svg.getAttributeNames()) {
-    const lower = name.toLowerCase();
-    if (lower.startsWith("on")) {
-      svg.removeAttribute(name);
-    } else if (lower === "style") {
-      svg.setAttribute(name, sanitizeSvgCssText(svg.getAttribute(name) ?? ""));
-    }
-  }
+  sanitizeSvgElementAttributes(svg);
 
   if (svg.querySelector(VECTOR_CONTENT_SELECTOR) === null) {
     return null;
@@ -322,9 +446,11 @@ export async function rasterizeInlineSvgToPng(
     return null;
   }
 
-  const targetWidth = Math.max(1, Math.round(sanitized.width * zoom));
-  const targetHeight = Math.max(1, Math.round(sanitized.height * zoom));
+  const targetWidth = Math.floor(sanitized.width * zoom);
+  const targetHeight = Math.floor(sanitized.height * zoom);
   if (
+    targetWidth < 1 ||
+    targetHeight < 1 ||
     targetWidth > MAX_RASTER_SIDE ||
     targetHeight > MAX_RASTER_SIDE ||
     targetWidth * targetHeight > MAX_RASTER_PIXELS
@@ -337,7 +463,10 @@ export async function rasterizeInlineSvgToPng(
     const fontBuffers = loadBundledFontBuffers();
     const resvg = new Resvg(sanitized.svgMarkup, {
       background: "#ffffff",
-      fitTo: { mode: "width", value: targetWidth },
+      fitTo:
+        sanitized.height > sanitized.width
+          ? { mode: "height", value: targetHeight }
+          : { mode: "width", value: targetWidth },
       font: {
         fontBuffers: [...fontBuffers],
         loadSystemFonts: false,
@@ -355,7 +484,13 @@ export async function rasterizeInlineSvgToPng(
         return null;
       }
       const verified = verifyRehostImageBytes(png);
-      if (!verified.ok || verified.mimeType !== "image/png") {
+      if (
+        !verified.ok ||
+        verified.mimeType !== "image/png" ||
+        verified.width > MAX_RASTER_SIDE ||
+        verified.height > MAX_RASTER_SIDE ||
+        verified.width * verified.height > MAX_RASTER_PIXELS
+      ) {
         return null;
       }
       return {

@@ -2243,7 +2243,11 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
           snapshot: {
             id: SNAP_A_V2,
             markdownContent: [
-              "Let $O(n \\log n)$ run.",
+              "Let $x + x$ run.",
+              "",
+              "```math",
+              "\\alpha + \\beta",
+              "```",
               "",
               `![Changing Failing](almetia-media:${mediaFailId})`,
               "",
@@ -2256,7 +2260,24 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
             syncXid: 411,
             capturedAt: "2026-12-08T10:00:00.000Z",
           },
-          highlights: [],
+          highlights: [
+            {
+              id: "55555555-5555-4555-8555-555555555588",
+              text: "\\alpha + \\beta",
+              note: null,
+              color: "amber",
+              locationStart: "offset:18",
+              anchor: {
+                snapshotId: SNAP_A_V2,
+                exact: "\\alpha + \\beta",
+                prefix: "Let x + x run.\n\n",
+                suffix: "",
+                startOffset: 16,
+                endOffset: 30,
+              },
+              createdAt: "2026-12-08T10:00:00.000Z",
+            },
+          ],
           projectIds: [],
           projects: [],
         });
@@ -2314,11 +2335,35 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     const findInput = screen.getByRole("textbox", {
       name: "Search passage text",
     });
-    await user.type(findInput, "log");
+    await user.type(findInput, "x");
     await waitFor(() => {
       expect(
         container.querySelectorAll('[data-slot="math-inline"] .katex'),
       ).toHaveLength(1);
+      expect(
+        container.querySelector('[data-find-match-index="0"]'),
+      ).not.toBeNull();
+    });
+    await user.click(screen.getByRole("button", { name: "Next match" }));
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-find-match-index="1"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelectorAll('[data-slot="math-inline"] .katex'),
+      ).toHaveLength(1);
+    });
+
+    await user.clear(findInput);
+    await user.type(findInput, "alpha");
+    await waitFor(() => {
+      const mathBlockMatch = container.querySelector(
+        '[data-reader-block-id="block-1"][data-find-match-index="0"]',
+      );
+      expect(mathBlockMatch).not.toBeNull();
+      expect(mathBlockMatch?.getAttribute("data-highlight-ids")).toContain(
+        "55555555-5555-4555-8555-555555555588",
+      );
     });
 
     const imgs = container.querySelectorAll(

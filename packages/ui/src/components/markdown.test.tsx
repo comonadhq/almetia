@@ -1369,7 +1369,9 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
         code={[
           "graph TD",
           "  A[Node] --> B[Target]",
-          "  style A fill:url(https://attacker.example/fill.svg#p),stroke:url(https://attacker.example/stroke.svg#s)",
+          '  style A fill:url("https://attacker.example/a\'b"),stroke:url("https://attacker.example/a)b")',
+          "  classDef evil fill:\\75 rl(https://attacker.example/escaped)",
+          "  class B evil",
         ].join("\n")}
       />,
     );

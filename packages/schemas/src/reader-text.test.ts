@@ -642,6 +642,24 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         " after.",
       );
     }
+
+    const dollarUrl = projectMarkdownToReaderText(
+      "[Sale](https://example.com/$sale$) and [$O(n)$](https://example.com/$cost$) with $f[i](x)$ and Price $5 [Deal](https://example.com/$deal$).",
+    );
+    const dollarSpans = dollarUrl.blocks[0]?.inlineSpans ?? [];
+    expect(
+      dollarSpans.some((span) => span.href === "https://example.com/$sale$"),
+    ).toBe(true);
+    expect(
+      dollarSpans.some(
+        (span) =>
+          span.href === "https://example.com/$cost$" && span.math === "O(n)",
+      ),
+    ).toBe(true);
+    expect(dollarSpans.some((span) => span.math === "f[i](x)")).toBe(true);
+    expect(
+      dollarSpans.some((span) => span.href === "https://example.com/$deal$"),
+    ).toBe(true);
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {

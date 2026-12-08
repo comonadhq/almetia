@@ -27,6 +27,11 @@ const DISALLOWED_SVG_ELEMENTS = new Set([
   "iframe",
   "object",
   "embed",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "set",
+  "feimage",
 ]);
 
 interface HastNodeLike {
@@ -37,18 +42,140 @@ interface HastNodeLike {
   readonly children?: HastNodeLike[];
 }
 
-const CSS_IMPORT_RULE_RE =
-  /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;\n]*;?/gi;
-const CSS_URL_RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi;
 const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const CSS_HAZARD_RE = /(?:url|-webkit-image-set|image-set)\s*\(|@import/i;
+
+function decodeCssEscapesAndComments(raw: string): string {
+  return raw
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(
+      /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
+      (_match, hex: string | undefined, literal: string | undefined) => {
+        if (literal !== undefined) return literal;
+        const code = Number.parseInt(hex ?? "0", 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
+          return "\uFFFD";
+        }
+        return String.fromCodePoint(code);
+      },
+    );
+}
+
+function skipBalancedCssArgs(input: string, openParenIdx: number): number {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  let quote: string | null = null;
+  while (i < input.length && depth > 0) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function stripCssAtImports(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    if (
+      css[i] === "@" &&
+      css.slice(i, i + 7).toLowerCase() === "@import" &&
+      (i === 0 || !/[A-Za-z0-9_-]/.test(css[i - 1] ?? "")) &&
+      !/[A-Za-z0-9_-]/.test(css[i + 7] ?? "")
+    ) {
+      let j = i + 7;
+      let quote: string | null = null;
+      let parenDepth = 0;
+      while (j < css.length) {
+        const ch = css[j];
+        if (quote !== null) {
+          if (ch === "\\" && j + 1 < css.length) {
+            j += 2;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          j += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")" && parenDepth > 0) {
+          parenDepth -= 1;
+        } else if (parenDepth === 0 && (ch === ";" || ch === "\n")) {
+          if (ch === ";") j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    out += css[i];
+    i += 1;
+  }
+  return out;
+}
 
 function sanitizeSvgCssValue(raw: string): string {
-  return raw
-    .replace(CSS_IMPORT_RULE_RE, "")
-    .replace(CSS_URL_RE, (_full, _quote: string, target: string) => {
-      const trimmed = target.trim();
-      return SAFE_FRAGMENT_REF_RE.test(trimmed) ? `url(${trimmed})` : "none";
-    });
+  const normalized = stripCssAtImports(decodeCssEscapesAndComments(raw));
+  let out = "";
+  let i = 0;
+  while (i < normalized.length) {
+    const rest = normalized.slice(i);
+    const prevCh = i > 0 ? (normalized[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const imgSetMatch = boundaryOk
+      ? /^(?:-webkit-)?image-set\s*\(/i.exec(rest)
+      : null;
+    if (imgSetMatch !== null) {
+      const openIdx = i + imgSetMatch[0].length - 1;
+      out += "none";
+      i = skipBalancedCssArgs(normalized, openIdx);
+      continue;
+    }
+    const urlMatch = boundaryOk ? /^url\s*\(/i.exec(rest) : null;
+    if (urlMatch !== null) {
+      const openIdx = i + urlMatch[0].length - 1;
+      const closeAfter = skipBalancedCssArgs(normalized, openIdx);
+      const hasClosingParen = normalized[closeAfter - 1] === ")";
+      let inner = normalized
+        .slice(openIdx + 1, hasClosingParen ? closeAfter - 1 : closeAfter)
+        .trim();
+      if (
+        inner.length >= 2 &&
+        ((inner.startsWith('"') && inner.endsWith('"')) ||
+          (inner.startsWith("'") && inner.endsWith("'")))
+      ) {
+        inner = inner.slice(1, -1).trim();
+      }
+      out +=
+        hasClosingParen && SAFE_FRAGMENT_REF_RE.test(inner)
+          ? `url(${inner})`
+          : "none";
+      i = closeAfter;
+      continue;
+    }
+    out += normalized[i];
+    i += 1;
+  }
+  return out;
 }
 
 function isHastNodeLike(value: unknown): value is HastNodeLike {
@@ -80,7 +207,11 @@ function stripUnsafeSvgHastNodes(node: HastNodeLike): void {
         }
         continue;
       }
-      if (typeof val === "string" && /url\(/i.test(val)) {
+      if (
+        typeof val === "string" &&
+        (lower === "style" ||
+          CSS_HAZARD_RE.test(decodeCssEscapesAndComments(val)))
+      ) {
         node.properties[key] = sanitizeSvgCssValue(val);
       }
     }
