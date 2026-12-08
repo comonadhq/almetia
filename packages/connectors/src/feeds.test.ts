@@ -2158,4 +2158,63 @@ After.]]></description>
       "http://fixture.almetia.test/assets/feed.png",
     ]);
   });
+
+  test("ignores raw-text HTML tags inside list-item fenced code blocks so following images still convert", () => {
+    const body = [
+      "# Heading",
+      "",
+      "- ~~~html",
+      "  <title>",
+      "  ~~~",
+      "",
+      'See <img src="feed.png" alt="A">.',
+      "",
+      "Closing tag example: </title>.",
+    ].join("\n");
+    const orderedBody = [
+      "# Heading",
+      "",
+      "10. ~~~html",
+      "    <title>",
+      "    ~~~",
+      "",
+      'See <img src="feed.png" alt="B">.',
+      "",
+      "Closing tag example: </title>.",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>List Fence Raw Text RSS</title>
+          <item>
+            <guid>urn:rss:list-fence-title:1</guid>
+            <title>Unordered List Fence</title>
+            <description><![CDATA[${body}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:list-fence-title:2</guid>
+            <title>Ordered List Fence</title>
+            <description><![CDATA[${orderedBody}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r25.rss.xml",
+    );
+    const md1 = parsed.entries[0]?.markdownBody ?? "";
+    expect(md1).toContain("- ~~~html\n  <title>\n  ~~~");
+    expect(md1).toContain(
+      "See ![A](http://fixture.almetia.test/assets/feed.png).",
+    );
+    expect(scanCommonMarkImageOccurrences(md1).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md2 = parsed.entries[1]?.markdownBody ?? "";
+    expect(md2).toContain("10. ~~~html\n    <title>\n    ~~~");
+    expect(md2).toContain(
+      "See ![B](http://fixture.almetia.test/assets/feed.png).",
+    );
+  });
 });

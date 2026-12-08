@@ -2602,22 +2602,78 @@ function stripLeadingBlockquoteMarkers(
   return count === requiredDepth ? line.slice(pos) : null;
 }
 
+function stripLeadingColumns(line: string, maxCols: number): string {
+  let cols = 0;
+  let idx = 0;
+  while (idx < line.length && cols < maxCols) {
+    const ch = line[idx];
+    if (ch === " ") {
+      cols += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const width = 4 - (cols % 4);
+      cols += width;
+      idx += 1;
+      if (cols > maxCols) {
+        return `${" ".repeat(cols - maxCols)}${line.slice(idx)}`;
+      }
+    } else {
+      break;
+    }
+  }
+  return line.slice(idx);
+}
+
+function measureListItemContentIndent(line: string): number {
+  const match =
+    /^((?: {0,3}>[ \t]?)*)((?: {0,3}(?:[-*+]|\d+[.)])[ \t]+)+)/.exec(line);
+  if (match === null || match[2] === undefined) return 0;
+  return match[2].replace(/\t/g, "    ").length;
+}
+
 function findMatchingFenceCloseEnd(
   markdown: string,
   lineStart: number,
   requireClose = false,
+  inheritedListIndent = 0,
 ): number | null {
   const len = markdown.length;
   const nlIdx = markdown.indexOf("\n", lineStart);
   const lineEnd = nlIdx === -1 ? len : nlIdx;
   const line = markdown.slice(lineStart, lineEnd);
-  const bqMatch = /^((?: {0,3}>[ \t]?)*)/.exec(line);
-  const bqPrefix = bqMatch?.[1] ?? "";
+  const effectiveLine =
+    inheritedListIndent > 0 &&
+    measureLeadingColumns(line) >= inheritedListIndent
+      ? stripLeadingColumns(line, inheritedListIndent)
+      : line;
+  const usedInheritedIndent = effectiveLine !== line ? inheritedListIndent : 0;
+  const containerMatch =
+    /^((?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d+[.)])[ \t]+))*)/.exec(
+      effectiveLine,
+    );
+  const containerPrefix = containerMatch?.[1] ?? "";
   let bqDepth = 0;
-  for (let k = 0; k < bqPrefix.length; k += 1) {
-    if (bqPrefix[k] === ">") bqDepth += 1;
+  for (let k = 0; k < containerPrefix.length; k += 1) {
+    if (containerPrefix[k] === ">") bqDepth += 1;
   }
-  const rest = line.slice(bqPrefix.length);
+  const hasListMarker =
+    usedInheritedIndent > 0 ||
+    /(?:^|[ \t>])(?:[-*+]|\d+[.)])[ \t]+/.test(containerPrefix);
+  const lastBqIndex = containerPrefix.lastIndexOf(">");
+  const afterLastBqPrefix =
+    lastBqIndex === -1
+      ? containerPrefix
+      : containerPrefix.slice(lastBqIndex + 1).replace(/^[ \t]/, "");
+  const listIndentCols =
+    lastBqIndex === -1
+      ? usedInheritedIndent +
+        (/(?:^|[ \t>])(?:[-*+]|\d+[.)])[ \t]+/.test(containerPrefix)
+          ? afterLastBqPrefix.replace(/\t/g, "    ").length
+          : 0)
+      : /(?:^|[ \t>])(?:[-*+]|\d+[.)])[ \t]+/.test(afterLastBqPrefix)
+        ? afterLastBqPrefix.replace(/\t/g, "    ").length
+        : 0;
+  const rest = effectiveLine.slice(containerPrefix.length);
   const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
   if (fenceMatch === null || fenceMatch[1] === undefined) return null;
   const fenceChar = fenceMatch[1][0] ?? "`";
@@ -2633,11 +2689,22 @@ function findMatchingFenceCloseEnd(
     const nextLine = markdown.slice(scan, nextLineEnd);
     let contentLine = nextLine;
     if (bqDepth > 0) {
-      const stripped = stripLeadingBlockquoteMarkers(nextLine, bqDepth);
+      const stripped = stripLeadingBlockquoteMarkers(
+        nextLine,
+        bqDepth,
+        hasListMarker,
+      );
       if (stripped === null) {
         return requireClose ? null : scan;
       }
       contentLine = stripped;
+    }
+    if (listIndentCols > 0 && contentLine.trim().length > 0) {
+      const leadingCols = measureLeadingColumns(contentLine);
+      if (leadingCols < listIndentCols) {
+        return requireClose ? null : scan;
+      }
+      contentLine = stripLeadingColumns(contentLine, listIndentCols);
     }
     scan = nextNl === -1 ? len : nextNl + 1;
     const trimmedClose = contentLine
@@ -2833,6 +2900,7 @@ function maskClosedRawTextHtmlOutsideCode(
   let i = 0;
   let atLineStart = true;
   let canStartIndentedCode = true;
+  let activeListIndent = 0;
 
   while (i < len) {
     if (atLineStart) {
@@ -2844,14 +2912,33 @@ function maskClosedRawTextHtmlOutsideCode(
         canStartIndentedCode = true;
         continue;
       }
-      const fenceEnd = findMatchingFenceCloseEnd(input, i, false);
+      const leadingCols = measureLeadingColumns(line);
+      if (activeListIndent > 0 && leadingCols < activeListIndent) {
+        activeListIndent = 0;
+      }
+      const listIndentOnLine = measureListItemContentIndent(line);
+      const fenceEnd = findMatchingFenceCloseEnd(
+        input,
+        i,
+        false,
+        activeListIndent,
+      );
       if (fenceEnd !== null) {
         i = fenceEnd;
         atLineStart = i === 0 || input[i - 1] === "\n";
         canStartIndentedCode = true;
+        if (listIndentOnLine > 0) {
+          activeListIndent = listIndentOnLine;
+        }
         continue;
       }
-      if (canStartIndentedCode && measureLeadingColumns(line) >= 4) {
+      if (listIndentOnLine > 0) {
+        activeListIndent = listIndentOnLine;
+      } else if (
+        activeListIndent === 0 &&
+        canStartIndentedCode &&
+        leadingCols >= 4
+      ) {
         i = nlIdx === -1 ? len : nlIdx + 1;
         canStartIndentedCode = true;
         continue;
