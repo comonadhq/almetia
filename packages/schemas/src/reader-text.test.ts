@@ -459,4 +459,101 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       "> Escaped angle",
     ]);
   });
+
+  test("re-anchors legacy same-snapshot Highlights to the original occurrence when Reader projection removes nested quote markers", () => {
+    const legacySingleLine = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "> a a",
+      startOffset: 2,
+      endOffset: 3,
+    });
+    expect(legacySingleLine.ok).toBe(true);
+    if (!legacySingleLine.ok) return;
+
+    const projectedSingle = projectMarkdownToReaderText("> > a a");
+    expect(projectedSingle.plainText).toBe("a a");
+    const resolvedSingle = resolveHighlightAnchor(
+      projectedSingle.plainText,
+      legacySingleLine.value,
+      SNAPSHOT_V1,
+    );
+    expect(resolvedSingle).toEqual({
+      status: "reanchored",
+      startOffset: 0,
+      endOffset: 1,
+      exact: "a",
+      score: 3,
+    });
+
+    const legacyMultiline = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "> a > a",
+      startOffset: 2,
+      endOffset: 3,
+    });
+    expect(legacyMultiline.ok).toBe(true);
+    if (!legacyMultiline.ok) return;
+
+    const projectedMulti = projectMarkdownToReaderText("> > a\n> > a");
+    expect(projectedMulti.plainText).toBe("a a");
+    const resolvedMulti = resolveHighlightAnchor(
+      projectedMulti.plainText,
+      legacyMultiline.value,
+      SNAPSHOT_V1,
+    );
+    expect(resolvedMulti).toEqual({
+      status: "reanchored",
+      startOffset: 0,
+      endOffset: 1,
+      exact: "a",
+      score: 3,
+    });
+
+    const legacySecond = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "> a > a",
+      startOffset: 6,
+      endOffset: 7,
+    });
+    expect(legacySecond.ok).toBe(true);
+    if (!legacySecond.ok) return;
+
+    const resolvedSecond = resolveHighlightAnchor(
+      projectedMulti.plainText,
+      legacySecond.value,
+      SNAPSHOT_V1,
+    );
+    expect(resolvedSecond).toEqual({
+      status: "reanchored",
+      startOffset: 2,
+      endOffset: 3,
+      exact: "a",
+      score: 3,
+    });
+
+    const legacyEscaped = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Use \\<tag> a a",
+      startOffset: 11,
+      endOffset: 12,
+    });
+    expect(legacyEscaped.ok).toBe(true);
+    if (!legacyEscaped.ok) return;
+
+    const projectedEscaped = projectMarkdownToReaderText("Use \\<tag> a a");
+    expect(projectedEscaped.plainText).toBe("Use <tag> a a");
+    expect(
+      resolveHighlightAnchor(
+        projectedEscaped.plainText,
+        legacyEscaped.value,
+        SNAPSHOT_V1,
+      ),
+    ).toEqual({
+      status: "reanchored",
+      startOffset: 10,
+      endOffset: 11,
+      exact: "a",
+      score: 13,
+    });
+  });
 });
