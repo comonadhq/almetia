@@ -21,7 +21,8 @@ const ManifestShapeSchema = z.object({
   name: z.string().min(1),
   permissions: z.array(z.string()),
   host_permissions: z.array(z.string()),
-  optional_host_permissions: z.array(z.string()),
+  optional_host_permissions: z.array(z.string()).optional(),
+  optional_permissions: z.array(z.string()).optional(),
   background: z.record(z.string(), z.unknown()),
   action: z.object({
     default_popup: z.literal("popup.html"),
@@ -84,15 +85,16 @@ describe("extension multi-browser build and manifest contract [control:b10-multi
       expect(manifest.permissions).toContain("storage");
       expect(manifest.permissions).not.toContain("<all_urls>");
       expect(manifest.host_permissions).toEqual(["https://api.almetia.com/*"]);
-      expect(manifest.optional_host_permissions).toEqual([
-        "http://127.0.0.1/*",
-        "http://localhost/*",
-      ]);
       expect(manifest.host_permissions.join(" ")).not.toContain("<all_urls>");
       expect(manifest.host_permissions.join(" ")).not.toContain("https://*/*");
 
       if (target === "firefox") {
         expect(manifest.permissions).not.toContain("sidePanel");
+        expect(manifest.optional_host_permissions).toBeUndefined();
+        expect(manifest.optional_permissions).toEqual([
+          "http://127.0.0.1/*",
+          "http://localhost/*",
+        ]);
         expect(manifest.background).toEqual({
           scripts: ["background.js"],
           type: "module",
@@ -105,6 +107,11 @@ describe("extension multi-browser build and manifest contract [control:b10-multi
         });
       } else {
         expect(manifest.permissions).toContain("sidePanel");
+        expect(manifest.optional_host_permissions).toEqual([
+          "http://127.0.0.1/*",
+          "http://localhost/*",
+        ]);
+        expect(manifest.optional_permissions).toBeUndefined();
         expect(manifest.background).toEqual({
           service_worker: "background.js",
           type: "module",

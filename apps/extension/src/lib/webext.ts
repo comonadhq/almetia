@@ -88,7 +88,7 @@ export interface FirefoxExtensionManifest {
   readonly icons: typeof EXTENSION_ICONS;
   readonly permissions: readonly string[];
   readonly host_permissions: readonly string[];
-  readonly optional_host_permissions: readonly string[];
+  readonly optional_permissions: readonly string[];
   readonly background: {
     readonly scripts: readonly ["background.js"];
     readonly type: "module";
@@ -165,7 +165,6 @@ export function buildExtensionManifest(
       "Save web pages, images, and highlights directly to your Almetia Triage Inbox, Projects, and Second Brain.",
     icons: EXTENSION_ICONS,
     host_permissions: [...HOST_PERMISSIONS],
-    optional_host_permissions: [...OPTIONAL_HOST_PERMISSIONS],
     action: {
       default_title: "Save to Almetia",
       default_popup: "popup.html" as const,
@@ -178,6 +177,7 @@ export function buildExtensionManifest(
     return {
       ...base,
       permissions: [...COMMON_PERMISSIONS],
+      optional_permissions: [...OPTIONAL_HOST_PERMISSIONS],
       background: {
         scripts: ["background.js"],
         type: "module",
@@ -199,6 +199,7 @@ export function buildExtensionManifest(
   return {
     ...base,
     permissions: [...CHROMIUM_PERMISSIONS],
+    optional_host_permissions: [...OPTIONAL_HOST_PERMISSIONS],
     background: {
       service_worker: "background.js",
       type: "module",
