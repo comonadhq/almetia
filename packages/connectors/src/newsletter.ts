@@ -867,6 +867,10 @@ function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
   return candidates;
 }
 
+function escapeMarkdownImageAlt(rawAlt: string): string {
+  return rawAlt.replace(/\\/g, "\\\\").replace(/([[\]`])/g, "\\$1");
+}
+
 function formatMarkdownImage(
   node: DomNodeLike,
   baseUrl?: string,
@@ -876,10 +880,9 @@ function formatMarkdownImage(
   if (options?.legacyImageRendering === true) {
     const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
     if (safeSrc === null) return "";
-    const alt = (node.getAttribute("alt") ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/([[\]])/g, "\\$1");
+    const alt = escapeMarkdownImageAlt(
+      (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim(),
+    );
     return `![${alt}](${safeSrc})`;
   }
   const candidates = collectImageRawSrcCandidates(node);
@@ -896,7 +899,7 @@ function formatMarkdownImage(
     }
   }
   const rawAlt = (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim();
-  const alt = rawAlt.replace(/([[\]])/g, "\\$1");
+  const alt = escapeMarkdownImageAlt(rawAlt);
   if (safeSrc === null) {
     if (rawAlt.length > 0 && candidates.some((c) => /^cid:/i.test(c))) {
       return escapeMarkdownLiteralText(rawAlt);

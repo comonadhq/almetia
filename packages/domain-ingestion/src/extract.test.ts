@@ -3589,4 +3589,85 @@ describe("@almetia/domain-ingestion", () => {
       expect(projected.plainText).not.toContain("\\[");
     }
   });
+
+  test("escapes backslashes and backticks in HTML image alt text so images stay rehostable with literal alt", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Image Alt Escaping Feed</title>
+          <item>
+            <guid>urn:rss:alt:1</guid>
+            <title>Trailing Backslash Alt</title>
+            <description><![CDATA[<p><img src="https://example.test/p.png" alt="C:&#92;"/></p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:alt:2</guid>
+            <title>Mid And Trailing Backslash Alt</title>
+            <description><![CDATA[<p><img src="https://example.test/p.png" alt="C:&#92;temp&#92;"/></p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:alt:3</guid>
+            <title>Backtick Alts On Same Line</title>
+            <description><![CDATA[<p><img src="https://example.test/p.png" alt="&#96;"/> and <img src="https://example.test/q.png" alt="&#96;"/></p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+
+    const trailingEntry = parsed.entries[0];
+    expect(trailingEntry).toBeDefined();
+    if (trailingEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(trailingEntry);
+      expect(cleanedMarkdown).toBe("![C:\\\\](https://example.test/p.png)");
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "C:\\",
+      );
+      const rewritten = rewriteMarkdownPreservingParity(
+        cleanedMarkdown,
+        new Map([
+          [
+            "https://example.test/p.png",
+            "almetia-media:00000000-0000-4000-8000-000000000001",
+          ],
+        ]),
+      );
+      expect(rewritten.applied.size).toBe(1);
+      expect(rewritten.paritySkipped).toEqual([]);
+      expect(rewritten.markdown).toBe(
+        "![C:\\\\](almetia-media:00000000-0000-4000-8000-000000000001)",
+      );
+      expect(projectMarkdownToReaderText(rewritten.markdown).plainText).toBe(
+        "C:\\",
+      );
+    }
+
+    const midEntry = parsed.entries[1];
+    expect(midEntry).toBeDefined();
+    if (midEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(midEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "C:\\temp\\",
+      );
+    }
+
+    const tickAltEntry = parsed.entries[2];
+    expect(tickAltEntry).toBeDefined();
+    if (tickAltEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(tickAltEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+        "https://example.test/q.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "` and `",
+      );
+    }
+  });
 });
