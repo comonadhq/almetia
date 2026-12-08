@@ -10,6 +10,22 @@ afterEach(cleanup);
 function installSidepanelMock(stored: Record<string, unknown>) {
   const store = new Map<string, unknown>(Object.entries(stored));
   const messagesSent: unknown[] = [];
+  let currentTab: WebExtTab = {
+    id: 99,
+    windowId: 2,
+    url: "https://example.invalid/deep-work/",
+    title: "Deep Work Essay",
+  };
+  const activatedListeners = new Set<
+    (info: { readonly tabId: number; readonly windowId: number }) => void
+  >();
+  const updatedListeners = new Set<
+    (
+      tabId: number,
+      changeInfo: { readonly status?: string; readonly url?: string },
+      tab: WebExtTab,
+    ) => void
+  >();
 
   const mockChrome: WebExtApi = {
     storage: {
@@ -34,14 +50,23 @@ function installSidepanelMock(stored: Record<string, unknown>) {
     },
     tabs: {
       async query() {
-        return [
-          {
-            id: 99,
-            windowId: 2,
-            url: "https://example.invalid/deep-work/",
-            title: "Deep Work Essay",
-          },
-        ];
+        return [currentTab];
+      },
+      onActivated: {
+        addListener(fn) {
+          activatedListeners.add(fn);
+        },
+        removeListener(fn) {
+          activatedListeners.delete(fn);
+        },
+      },
+      onUpdated: {
+        addListener(fn) {
+          updatedListeners.add(fn);
+        },
+        removeListener(fn) {
+          updatedListeners.delete(fn);
+        },
       },
     },
     scripting: {
@@ -69,7 +94,22 @@ function installSidepanelMock(stored: Record<string, unknown>) {
   };
 
   Reflect.set(globalThis, "chrome", mockChrome);
-  return { store, messagesSent };
+  return {
+    store,
+    messagesSent,
+    switchTab(nextTab: WebExtTab) {
+      currentTab = nextTab;
+      for (const fn of activatedListeners) {
+        fn({ tabId: nextTab.id ?? 0, windowId: nextTab.windowId ?? 2 });
+      }
+    },
+    navigateTab(nextTab: WebExtTab) {
+      currentTab = nextTab;
+      for (const fn of updatedListeners) {
+        fn(nextTab.id ?? 0, { status: "complete", url: nextTab.url }, nextTab);
+      }
+    },
+  };
 }
 
 describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () => {
@@ -219,6 +259,82 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
       expect(
         screen.getByRole("button", { name: "Reconnect with Almetia" }),
       ).toBeTruthy();
+    });
+  });
+
+  test("refreshes active tab and clears stale saved state when switching tabs in Sidepanel", async () => {
+    const mock = installSidepanelMock({
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_sidepanel_tab_switch",
+      },
+    });
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=") && url.includes("deep-work")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                title: "Deep Work Essay",
+                canonicalUrl: "https://example.invalid/deep-work",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({ documents: [], nextCursor: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents/detail")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              title: "Deep Work Essay",
+              canonicalUrl: "https://example.invalid/deep-work",
+              readingStatus: "inbox",
+              fetchStatus: "ready",
+            },
+            highlights: [],
+            assignedProjects: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    render(<ClipperSidepanel fetchImpl={fetchImpl} />);
+    await waitFor(() => {
+      expect(screen.getByText("Deep Work Essay")).toBeTruthy();
+      expect(screen.getByText("Saved")).toBeTruthy();
+    });
+
+    mock.switchTab({
+      id: 105,
+      windowId: 2,
+      url: "https://example.invalid/unsaved-new-tab/",
+      title: "Fresh Unsaved Article",
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Fresh Unsaved Article")).toBeTruthy();
+      expect(screen.queryByText("Saved")).toBeNull();
     });
   });
 });

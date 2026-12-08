@@ -47,7 +47,13 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod";
 import {
   authenticateExtension,
@@ -350,36 +356,63 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     readonly OfflineQueueEntry[]
   >([]);
   const [syncingQueue, setSyncingQueue] = useState(false);
+  const tabGenRef = useRef(0);
+  const activeConfigRef = useRef<ExtensionConfig | null>(null);
+  const activeTabIdRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    activeConfigRef.current = activeConfig;
+  }, [activeConfig]);
+
+  useEffect(() => {
+    activeTabIdRef.current = activeTab.id;
+  }, [activeTab.id]);
 
   const hydratePageAndProjects = useCallback(
     async (
       webext: WebExtApi,
       config: ExtensionConfig,
       tabUrl: string | undefined,
+      options?: {
+        readonly skipProjects?: boolean;
+        readonly generation?: number;
+      },
     ) => {
+      const generation = options?.generation ?? tabGenRef.current;
       const authState = resolveExtensionAuthState(config);
       if (authState.kind === "expired") return;
 
-      try {
-        const fetchedProjects = await listProjects(config, effectiveFetch);
-        setProjects(fetchedProjects);
-        await webext.storage.local.set({
-          [STORAGE_KEY_PROJECTS_CACHE]: fetchedProjects,
-        });
-      } catch (error) {
-        if (error instanceof ExtensionApiError && error.isAuthError) {
-          const updated = await updateExtensionAuthStatus(
-            "expired",
-            webext.storage.local,
-          );
-          if (updated !== null) setActiveConfig(updated);
-          return;
+      if (options?.skipProjects !== true) {
+        try {
+          const fetchedProjects = await listProjects(config, effectiveFetch);
+          setProjects(fetchedProjects);
+          await webext.storage.local.set({
+            [STORAGE_KEY_PROJECTS_CACHE]: fetchedProjects,
+          });
+        } catch (error) {
+          if (error instanceof ExtensionApiError && error.isAuthError) {
+            const updated = await updateExtensionAuthStatus(
+              "expired",
+              webext.storage.local,
+            );
+            if (updated !== null) setActiveConfig(updated);
+            return;
+          }
         }
       }
 
-      if (tabUrl === undefined) return;
+      if (generation !== tabGenRef.current) return;
+      if (tabUrl === undefined) {
+        setExistingDoc(null);
+        setPageHighlights([]);
+        return;
+      }
       const checked = validateClippableUrl(tabUrl);
-      if (!checked.ok) return;
+      if (!checked.ok) {
+        setExistingDoc(null);
+        setPageHighlights([]);
+        return;
+      }
 
       try {
         const found = await findDocumentByUrl(
@@ -387,6 +420,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           checked.url,
           effectiveFetch,
         );
+        if (generation !== tabGenRef.current) return;
         setExistingDoc(found);
         if (found !== null) {
           const detail = await getDocumentDetail(
@@ -394,11 +428,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             found.id,
             effectiveFetch,
           );
+          if (generation !== tabGenRef.current) return;
           setPageHighlights(detail.highlights);
         } else {
           setPageHighlights([]);
         }
       } catch (error) {
+        if (generation !== tabGenRef.current) return;
         if (error instanceof ExtensionApiError && error.isAuthError) {
           const updated = await updateExtensionAuthStatus(
             "expired",
@@ -419,6 +455,36 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       return;
     }
 
+    const syncActiveTabState = async (
+      config: ExtensionConfig,
+      skipProjects: boolean,
+    ) => {
+      const generation = tabGenRef.current + 1;
+      tabGenRef.current = generation;
+      setExistingDoc(null);
+      setPageHighlights([]);
+      setSelectionText("");
+      setQuickHighlightText("");
+      setTranscriptText("");
+      setOutcome(null);
+
+      const tabResult = await queryActiveTab(webext);
+      if (cancelled || generation !== tabGenRef.current) return;
+      setActiveTab(tabResult.tab);
+      activeTabIdRef.current = tabResult.tab.id;
+      if (tabResult.selection.length > 0) {
+        setSelectionText(tabResult.selection);
+        setQuickHighlightText(tabResult.selection);
+      }
+      if (tabResult.transcript.length > 0) {
+        setTranscriptText(tabResult.transcript);
+      }
+      void hydratePageAndProjects(webext, config, tabResult.tab.url, {
+        skipProjects,
+        generation,
+      });
+    };
+
     void (async () => {
       const [stored, prefs, cachedProjects, queue] = await Promise.all([
         readExtensionConfig(webext.storage.local),
@@ -435,6 +501,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
       if (stored === null) {
         setActiveConfig(null);
+        activeConfigRef.current = null;
         setApiBaseUrl(DEFAULT_API_BASE_URL);
         setPortalBaseUrl(DEFAULT_PORTAL_BASE_URL);
         setView("setup");
@@ -443,23 +510,16 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       }
 
       setActiveConfig(stored);
+      activeConfigRef.current = stored;
       setToken(stored.token);
       setApiBaseUrl(stored.apiBaseUrl);
       setPortalBaseUrl(derivePortalBaseUrl(stored));
       setView("main");
 
-      const tabResult = await queryActiveTab(webext);
-      if (cancelled) return;
-      setActiveTab(tabResult.tab);
-      if (tabResult.selection.length > 0) {
-        setSelectionText(tabResult.selection);
-        setQuickHighlightText(tabResult.selection);
+      await syncActiveTabState(stored, false);
+      if (!cancelled) {
+        setReady(true);
       }
-      if (tabResult.transcript.length > 0) {
-        setTranscriptText(tabResult.transcript);
-      }
-      setReady(true);
-      void hydratePageAndProjects(webext, stored, tabResult.tab.url);
     })();
 
     const onStorageChanged = (
@@ -474,17 +534,52 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       }
       if (STORAGE_KEY_CONFIG in changes) {
         void readExtensionConfig(webext.storage.local).then((nextConfig) => {
-          if (!cancelled) setActiveConfig(nextConfig);
+          if (!cancelled) {
+            setActiveConfig(nextConfig);
+            activeConfigRef.current = nextConfig;
+          }
         });
       }
     };
     webext.storage.onChanged?.addListener(onStorageChanged);
 
+    const onTabActivated = () => {
+      const cfg = activeConfigRef.current;
+      if (cfg !== null) {
+        void syncActiveTabState(cfg, true);
+      }
+    };
+    const onTabUpdated = (
+      tabId: number,
+      changeInfo: { readonly status?: string; readonly url?: string },
+    ) => {
+      const cfg = activeConfigRef.current;
+      if (cfg === null) return;
+      if (
+        activeTabIdRef.current !== undefined &&
+        tabId !== activeTabIdRef.current
+      ) {
+        return;
+      }
+      if (changeInfo.url !== undefined || changeInfo.status === "complete") {
+        void syncActiveTabState(cfg, true);
+      }
+    };
+
+    if (surface === "sidepanel") {
+      webext.tabs.onActivated?.addListener(onTabActivated);
+      webext.tabs.onUpdated?.addListener(onTabUpdated);
+    }
+
     return () => {
       cancelled = true;
       webext.storage.onChanged?.removeListener?.(onStorageChanged);
+      if (surface === "sidepanel") {
+        webext.tabs.onActivated?.removeListener?.(onTabActivated);
+        webext.tabs.onUpdated?.removeListener?.(onTabUpdated);
+      }
     };
-  }, [hydratePageAndProjects]);
+  }, [hydratePageAndProjects, surface]);
 
   const urlCheck = validateClippableUrl(activeTab.url);
   const isYouTubeTab = urlCheck.ok && isYouTubeVideoUrl(urlCheck.url);
