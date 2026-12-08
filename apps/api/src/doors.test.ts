@@ -3476,4 +3476,151 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       await spaceDb.client`delete from auth.users where id in (${USER_CLIP}, ${USER_OTHER})`;
     }
   });
+
+  test("filters documents.list by canonical url across REST, tRPC, and MCP while honoring RLS [criterion:B10-LOOKUP-1]", async () => {
+    const USER_URL = "aaaa9011-1111-4111-8111-111111111111";
+    const USER_OTHER = "aaaa9012-2222-4222-8222-222222222222";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values
+        (${USER_URL}, 'b10-url-lookup@almetia.test'),
+        (${USER_OTHER}, 'b10-url-other@almetia.test')
+      on conflict (id) do nothing
+    `;
+
+    try {
+      const [space] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, USER_URL));
+      if (space === undefined) throw new Error("Expected lookup Space");
+
+      const jwt = await signUserJwt(USER_URL);
+      const otherJwt = await signUserJwt(USER_OTHER);
+      const app = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: createInMemoryJobTransport(),
+      });
+
+      const saveResp = await app.request("/v1/documents/save-url", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({
+          url: "https://lookup.example.invalid/guides/web-clipper",
+          title: "Web Clipper Guide",
+        }),
+      });
+      expect(saveResp.status).toBe(200);
+      const saved = z
+        .object({ document: z.object({ id: z.uuid() }) })
+        .parse(await saveResp.json());
+
+      const restHit = await app.request(
+        `/v1/documents?url=${encodeURIComponent("https://lookup.example.invalid/guides/web-clipper/?utm_source=ext#intro")}`,
+        { headers: { authorization: `Bearer ${jwt}` } },
+      );
+      expect(restHit.status).toBe(200);
+      const restHitBody = z
+        .object({
+          documents: z.array(
+            z.object({ id: z.uuid(), canonicalUrl: z.string().nullable() }),
+          ),
+          nextCursor: z.string().nullable(),
+        })
+        .parse(await restHit.json());
+      expect(restHitBody.documents).toHaveLength(1);
+      expect(restHitBody.documents[0]?.id).toBe(saved.document.id);
+      expect(restHitBody.nextCursor).toBeNull();
+
+      const restMiss = await app.request(
+        `/v1/documents?url=${encodeURIComponent("https://lookup.example.invalid/not-saved")}`,
+        { headers: { authorization: `Bearer ${jwt}` } },
+      );
+      expect(restMiss.status).toBe(200);
+      expect(
+        z
+          .object({ documents: z.array(z.unknown()) })
+          .parse(await restMiss.json()).documents,
+      ).toEqual([]);
+
+      const restOtherSpace = await app.request(
+        `/v1/documents?url=${encodeURIComponent("https://lookup.example.invalid/guides/web-clipper")}`,
+        { headers: { authorization: `Bearer ${otherJwt}` } },
+      );
+      expect(restOtherSpace.status).toBe(200);
+      expect(
+        z
+          .object({ documents: z.array(z.unknown()) })
+          .parse(await restOtherSpace.json()).documents,
+      ).toEqual([]);
+
+      const badUrlResp = await app.request(
+        `/v1/documents?url=${encodeURIComponent("javascript:alert(1)")}`,
+        { headers: { authorization: `Bearer ${jwt}` } },
+      );
+      expect(badUrlResp.status).toBe(400);
+
+      const trpcInput = encodeURIComponent(
+        JSON.stringify({
+          json: {
+            url: "https://lookup.example.invalid/guides/web-clipper/",
+          },
+        }),
+      );
+      const trpcHit = await app.request(
+        `/trpc/documents.list?input=${trpcInput}`,
+        { headers: { authorization: `Bearer ${jwt}` } },
+      );
+      expect(trpcHit.status).toBe(200);
+      const trpcBody = z
+        .object({
+          result: z.object({
+            data: z.object({
+              json: z.object({
+                documents: z.array(z.object({ id: z.uuid() })),
+              }),
+            }),
+          }),
+        })
+        .parse(await trpcHit.json());
+      expect(trpcBody.result.data.json.documents.map((d) => d.id)).toEqual([
+        saved.document.id,
+      ]);
+
+      const mcpHit = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 301,
+          method: "tools/call",
+          params: {
+            name: "documents_list",
+            arguments: {
+              url: "https://lookup.example.invalid/guides/web-clipper?utm_medium=social",
+            },
+          },
+        }),
+      });
+      expect(mcpHit.status).toBe(200);
+      const mcpBody = z
+        .object({
+          result: z.object({
+            structuredContent: z.object({
+              documents: z.array(z.object({ id: z.uuid() })),
+            }),
+          }),
+        })
+        .parse(await mcpHit.json());
+      expect(
+        mcpBody.result.structuredContent.documents.map((d) => d.id),
+      ).toEqual([saved.document.id]);
+    } finally {
+      await spaceDb.client`delete from auth.users where id in (${USER_URL}, ${USER_OTHER})`;
+    }
+  });
 });
