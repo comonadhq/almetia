@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { micromark } from "micromark";
 import {
   discoverFeedUrlsFromHtml,
   looksLikeHtmlFragment,
@@ -1441,6 +1442,33 @@ After.]]></description>
     );
     expect(normalizeCommonMarkReferenceImages(normalized, () => true)).toBe(
       normalized,
+    );
+  });
+
+  test("preserves exact CommonMark alt text when image alt contains reference or inline links", () => {
+    const markdown = [
+      "![Revenue [USD][units]][chart]",
+      "",
+      "![Revenue [USD] and [EUR][eur] and [GBP](https://example.com/gbp)][mixed]",
+      "",
+      "![Revenue [see `[USD]`][units]](http://fixture.almetia.test/assets/paren(3).png)",
+      "",
+      "[units]: https://example.com/usd",
+      "[eur]: https://example.com/eur",
+      "[chart]: http://fixture.almetia.test/assets/paren(1).png",
+      "[mixed]: http://fixture.almetia.test/assets/paren(2).png",
+    ].join("\n");
+
+    const normalized = normalizeCommonMarkReferenceImages(markdown, () => true);
+    expect(micromark(normalized)).toBe(micromark(markdown));
+    expect(normalized).toContain(
+      "![Revenue USD](http://fixture.almetia.test/assets/paren\\(1\\).png)",
+    );
+    expect(normalized).toContain(
+      "![Revenue \\[USD\\] and EUR and GBP](http://fixture.almetia.test/assets/paren\\(2\\).png)",
+    );
+    expect(normalized).toContain(
+      "![Revenue see `[USD]`](http://fixture.almetia.test/assets/paren\\(3\\).png)",
     );
   });
 });

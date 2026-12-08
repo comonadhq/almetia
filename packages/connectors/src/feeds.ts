@@ -722,44 +722,69 @@ function formatNormalizedImageTitle(rawTitle: string): string {
   return escapeUnescapedChars(singleLine, TITLE_PAREN_ESCAPE_SET);
 }
 
-function escapeReferenceImageAlt(alt: string): string {
-  if (!alt.includes("[") && !alt.includes("]")) return alt;
-  const { events, offsetShift } = tokenizeCommonMark(alt);
-  const protectedRanges: { readonly start: number; readonly end: number }[] =
-    [];
-  for (const [kind, token] of events) {
-    if (
-      kind === "enter" &&
-      (token.type === "codeText" ||
-        token.type === "image" ||
-        token.type === "link")
-    ) {
-      protectedRanges.push({
-        start: token.start.offset + offsetShift,
-        end: token.end.offset + offsetShift,
-      });
+type CommonMarkAltSpan =
+  | {
+      readonly kind: "protect";
+      readonly start: number;
+      readonly end: number;
     }
+  | {
+      readonly kind: "unwrapLink";
+      readonly start: number;
+      readonly end: number;
+      readonly labelStart: number;
+      readonly labelEnd: number;
+    };
+
+function renderNormalizedAltRange(
+  markdown: string,
+  rangeStart: number,
+  rangeEnd: number,
+  spans: readonly CommonMarkAltSpan[],
+): string {
+  if (rangeEnd <= rangeStart) return "";
+  const relevant = spans
+    .filter((span) => span.start >= rangeStart && span.end <= rangeEnd)
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+  if (relevant.length === 0) {
+    const raw = markdown.slice(rangeStart, rangeEnd);
+    if (!raw.includes("[") && !raw.includes("]")) return raw;
+    return escapeUnescapedChars(raw, ALT_BRACKET_ESCAPE_SET);
   }
-  if (protectedRanges.length === 0) {
-    return escapeUnescapedChars(alt, ALT_BRACKET_ESCAPE_SET);
-  }
-  protectedRanges.sort((a, b) => a.start - b.start || b.end - a.end);
   let out = "";
-  let cursor = 0;
-  for (const range of protectedRanges) {
-    if (range.end <= cursor) continue;
-    if (range.start > cursor) {
+  let cursor = rangeStart;
+  for (const span of relevant) {
+    if (span.start < cursor) continue;
+    if (span.start > cursor) {
       out += escapeUnescapedChars(
-        alt.slice(cursor, range.start),
+        markdown.slice(cursor, span.start),
         ALT_BRACKET_ESCAPE_SET,
       );
     }
-    const copyStart = Math.max(cursor, range.start);
-    out += alt.slice(copyStart, range.end);
-    cursor = range.end;
+    switch (span.kind) {
+      case "protect":
+        out += markdown.slice(span.start, span.end);
+        break;
+      case "unwrapLink":
+        out += renderNormalizedAltRange(
+          markdown,
+          span.labelStart,
+          span.labelEnd,
+          relevant,
+        );
+        break;
+      default: {
+        const exhaustive: never = span;
+        return exhaustive;
+      }
+    }
+    cursor = span.end;
   }
-  if (cursor < alt.length) {
-    out += escapeUnescapedChars(alt.slice(cursor), ALT_BRACKET_ESCAPE_SET);
+  if (cursor < rangeEnd) {
+    out += escapeUnescapedChars(
+      markdown.slice(cursor, rangeEnd),
+      ALT_BRACKET_ESCAPE_SET,
+    );
   }
   return out;
 }
@@ -786,6 +811,7 @@ interface ParsedCommonMarkInlineImage {
   readonly destStart: number;
   readonly destEnd: number;
   readonly angleBracketed: boolean;
+  readonly altSpans: readonly CommonMarkAltSpan[];
 }
 
 interface ParsedCommonMarkReferenceImage {
@@ -794,6 +820,7 @@ interface ParsedCommonMarkReferenceImage {
   readonly fullStart: number;
   readonly fullEnd: number;
   readonly labelEnd: number;
+  readonly altSpans: readonly CommonMarkAltSpan[];
 }
 
 type ParsedCommonMarkImage =
@@ -802,6 +829,7 @@ type ParsedCommonMarkImage =
 interface PendingCommonMarkImage {
   readonly kind: "image";
   readonly fullStart: number;
+  inLabel: boolean;
   labelEnd: number;
   labelText: string | null;
   refString: string | null;
@@ -812,10 +840,14 @@ interface PendingCommonMarkImage {
   hasDest: boolean;
   title: string | null;
   readonly urlParts: string[];
+  readonly altSpans: CommonMarkAltSpan[];
 }
 
 interface PendingCommonMarkLink {
   readonly kind: "link";
+  readonly fullStart: number;
+  labelStart: number;
+  labelEnd: number;
   labelText: string | null;
   refString: string | null;
   hasResource: boolean;
@@ -857,6 +889,16 @@ function parseCommonMarkImageGraph(markdown: string): {
     } else if (activeDef !== null) {
       activeDef.urlParts.push(part);
     }
+  };
+
+  const findEnclosingLabelImage = (): PendingCommonMarkImage | null => {
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      const frame = stack[i];
+      if (frame?.kind === "image" && frame.inLabel) {
+        return frame;
+      }
+    }
+    return null;
   };
 
   for (const [kind, token, ctx] of events) {
@@ -905,6 +947,7 @@ function parseCommonMarkImageGraph(markdown: string): {
         stack.push({
           kind: "image",
           fullStart: token.start.offset + offsetShift,
+          inLabel: false,
           labelEnd: -1,
           labelText: null,
           refString: null,
@@ -915,23 +958,41 @@ function parseCommonMarkImageGraph(markdown: string): {
           hasDest: false,
           title: null,
           urlParts: [],
+          altSpans: [],
         });
       } else if (token.type === "link") {
         stack.push({
           kind: "link",
+          fullStart: token.start.offset + offsetShift,
+          labelStart: -1,
+          labelEnd: -1,
           labelText: null,
           refString: null,
           hasResource: false,
         });
+      } else if (token.type === "codeText") {
+        const enclosingImage = findEnclosingLabelImage();
+        if (enclosingImage !== null) {
+          enclosingImage.altSpans.push({
+            kind: "protect",
+            start: token.start.offset + offsetShift,
+            end: token.end.offset + offsetShift,
+          });
+        }
       } else if (token.type === "label") {
         const top = stack[stack.length - 1];
         if (top?.kind === "image" && top.labelEnd === -1) {
+          top.inLabel = true;
           top.labelEnd = token.end.offset - 1 + offsetShift;
         }
       } else if (token.type === "labelText") {
         const top = stack[stack.length - 1];
         if (top !== undefined && top.labelText === null) {
           top.labelText = ctx.sliceSerialize(token);
+          if (top.kind === "link" && top.labelStart === -1) {
+            top.labelStart = token.start.offset + offsetShift;
+            top.labelEnd = token.end.offset + offsetShift;
+          }
         }
       } else if (token.type === "referenceString") {
         const top = stack[stack.length - 1];
@@ -1041,6 +1102,11 @@ function parseCommonMarkImageGraph(markdown: string): {
           });
         }
         activeDef = null;
+      } else if (token.type === "label") {
+        const top = stack[stack.length - 1];
+        if (top?.kind === "image") {
+          top.inLabel = false;
+        }
       } else if (token.type === "link") {
         const top = stack[stack.length - 1];
         if (top?.kind === "link") {
@@ -1051,11 +1117,34 @@ function parseCommonMarkImageGraph(markdown: string): {
               referencedByLinkIds.add(normalizeCommonMarkIdentifier(rawId));
             }
           }
+          const enclosingImage = findEnclosingLabelImage();
+          if (
+            enclosingImage !== null &&
+            top.labelStart !== -1 &&
+            top.labelEnd >= top.labelStart
+          ) {
+            enclosingImage.altSpans.push({
+              kind: "unwrapLink",
+              start: top.fullStart,
+              end: token.end.offset + offsetShift,
+              labelStart: top.labelStart,
+              labelEnd: top.labelEnd,
+            });
+          }
         }
       } else if (token.type === "image") {
         const top = stack[stack.length - 1];
         if (top?.kind === "image") {
           stack.pop();
+          const imageEnd = token.end.offset + offsetShift;
+          const enclosingImage = findEnclosingLabelImage();
+          if (enclosingImage !== null) {
+            enclosingImage.altSpans.push({
+              kind: "protect",
+              start: top.fullStart,
+              end: imageEnd,
+            });
+          }
           if (top.hasResource) {
             if (top.hasDest) {
               const url = normalizeCommonMarkUri(top.urlParts.join(""));
@@ -1065,11 +1154,12 @@ function parseCommonMarkImageGraph(markdown: string): {
                   url,
                   title: top.title,
                   fullStart: top.fullStart,
-                  fullEnd: token.end.offset + offsetShift,
+                  fullEnd: imageEnd,
                   labelEnd: top.labelEnd,
                   destStart: top.destStart,
                   destEnd: top.destEnd,
                   angleBracketed: top.angleBracketed,
+                  altSpans: top.altSpans,
                 });
               }
             }
@@ -1080,8 +1170,9 @@ function parseCommonMarkImageGraph(markdown: string): {
                 kind: "reference",
                 refId: normalizeCommonMarkIdentifier(rawId),
                 fullStart: top.fullStart,
-                fullEnd: token.end.offset + offsetShift,
+                fullEnd: imageEnd,
                 labelEnd: top.labelEnd,
+                altSpans: top.altSpans,
               });
             }
           }
@@ -1158,16 +1249,21 @@ export function normalizeCommonMarkReferenceImages(
     }[] = [];
 
     for (const img of images) {
-      const rawAlt =
+      const alt =
         img.labelEnd >= img.fullStart + 2
-          ? working.slice(img.fullStart + 2, img.labelEnd)
+          ? renderNormalizedAltRange(
+              working,
+              img.fullStart + 2,
+              img.labelEnd,
+              img.altSpans,
+            )
           : "";
       if (img.kind === "reference") {
         const def = definitions.get(img.refId);
         if (def === undefined) continue;
         const replacement =
           def.url.length > 0 && isAllowedUrl(def.url)
-            ? `![${escapeReferenceImageAlt(rawAlt)}](${escapeMarkdownImageDestination(def.url)}${def.title !== null ? ` ${def.title}` : ""})`
+            ? `![${alt}](${escapeMarkdownImageDestination(def.url)}${def.title !== null ? ` ${def.title}` : ""})`
             : "";
         candidates.push({
           fullStart: img.fullStart,
@@ -1176,7 +1272,7 @@ export function normalizeCommonMarkReferenceImages(
           refId: img.refId,
         });
       } else if (img.url.length > 0 && isAllowedUrl(img.url)) {
-        const replacement = `![${escapeReferenceImageAlt(rawAlt)}](${escapeMarkdownImageDestination(img.url)}${img.title !== null ? ` ${img.title}` : ""})`;
+        const replacement = `![${alt}](${escapeMarkdownImageDestination(img.url)}${img.title !== null ? ` ${img.title}` : ""})`;
         if (replacement !== working.slice(img.fullStart, img.fullEnd)) {
           candidates.push({
             fullStart: img.fullStart,

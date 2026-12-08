@@ -2532,4 +2532,33 @@ describe("@almetia/domain-ingestion", () => {
       `![Revenue \\[USD\\]](${ref2} "Notes (USD\\)")`,
     );
   });
+
+  test("preserves CommonMark alt text for reference links inside image alt with zero Highlight parity skips", () => {
+    const markdown = [
+      "Before 🧭.",
+      "",
+      "![Revenue [USD][units]][chart]",
+      "",
+      "[units]: https://example.com/usd",
+      "[chart]: http://fixture.almetia.test/assets/paren(1).png",
+      "",
+      "After.",
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(markdown);
+    expect(cleaned).toContain(
+      "![Revenue USD](http://fixture.almetia.test/assets/paren\\(1\\).png)",
+    );
+    const urls = extractMarkdownImageUrls(cleaned);
+    expect(urls).toEqual(["http://fixture.almetia.test/assets/paren(1).png"]);
+
+    const ref1 = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const result = rewriteMarkdownPreservingParity(
+      cleaned,
+      new Map([[urls[0] ?? "", ref1]]),
+    );
+    expect(result.paritySkipped).toEqual([]);
+    expect(result.applied.size).toBe(1);
+    expect(result.markdown).toContain(`![Revenue USD](${ref1})`);
+  });
 });
