@@ -415,20 +415,36 @@ describe("Inbound newsletter connector", () => {
     );
   });
 
-  test("discards invalid WHATWG srcset candidates and falls back to working img src", () => {
+  test("discards invalid WHATWG srcset candidates, accepts valid .5x/0x/w+h densities, and falls back to working img src", () => {
     expect(
       parseRankedSrcsetUrls("https://images.example.test/missing.png 4x 640w"),
     ).toEqual([]);
+    expect(
+      parseRankedSrcsetUrls("https://images.example.test/figure.png .5x"),
+    ).toEqual(["https://images.example.test/figure.png"]);
+    expect(
+      parseRankedSrcsetUrls("https://images.example.test/sci-dot.png .5e+1x"),
+    ).toEqual(["https://images.example.test/sci-dot.png"]);
+    expect(
+      parseRankedSrcsetUrls(
+        "https://images.example.test/zero.png 0x, https://images.example.test/negzero.png -0x",
+      ),
+    ).toEqual([
+      "https://images.example.test/zero.png",
+      "https://images.example.test/negzero.png",
+    ]);
     expect(
       parseRankedSrcsetUrls(
         [
           "https://images.example.test/a.png 0w",
           "https://images.example.test/b.png -2x",
-          "https://images.example.test/c.png 0x",
+          "https://images.example.test/c.png -.5x",
           "https://images.example.test/d.png 2X",
           "https://images.example.test/e.png 640W",
           "https://images.example.test/f.png 480h",
-          "https://images.example.test/g.png .5x",
+          "https://images.example.test/g.png 2.x",
+          "https://images.example.test/g2.png .x",
+          "https://images.example.test/g3.png +2x",
           "https://images.example.test/h.png 640w 640w",
           "https://images.example.test/i.png 2x 1x",
           "https://images.example.test/j.png ((foo,bar) 2x",
@@ -441,11 +457,14 @@ describe("Inbound newsletter connector", () => {
       from: "Visual Dispatch <visual@example.com>",
       to: "k7m9p2q4x8@inbox.almetia.com",
       subject: "Invalid Srcset Fallback",
-      html: '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+      html: [
+        '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+        '<p><img srcset="https://images.example.test/half.png .5x" alt="Half"></p>',
+      ].join("\n"),
       messageId: "<msg-invalid-srcset-fallback@example.com>",
     });
     expect(parsed.markdownBody).toBe(
-      "![Figure](https://images.example.test/real.png)",
+      "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)",
     );
   });
 

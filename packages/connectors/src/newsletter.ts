@@ -757,7 +757,8 @@ function isAsciiWhitespace(ch: string | undefined): boolean {
 }
 
 const SRCSET_NON_NEGATIVE_INT_RE = /^[0-9]+$/;
-const SRCSET_POSITIVE_FLOAT_RE = /^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+const SRCSET_VALID_FLOAT_RE =
+  /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 export interface ParsedSrcsetCandidate {
   readonly url: string;
@@ -900,17 +901,17 @@ export function parseValidSrcsetCandidates(
           width !== null ||
           density !== null ||
           futureCompatH !== null ||
-          !SRCSET_POSITIVE_FLOAT_RE.test(body)
+          !SRCSET_VALID_FLOAT_RE.test(body)
         ) {
           error = true;
           break;
         }
         const num = Number.parseFloat(body);
-        if (!Number.isFinite(num) || num <= 0) {
+        if (!Number.isFinite(num) || num < 0) {
           error = true;
           break;
         }
-        density = num;
+        density = num === 0 ? 0 : num;
       } else if (last === "h") {
         if (
           futureCompatH !== null ||

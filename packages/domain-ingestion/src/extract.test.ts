@@ -4243,8 +4243,8 @@ describe("@almetia/domain-ingestion", () => {
     expect(escapeMarkdownHtmlTags(indentedCodePre)).toBe(indentedCodePre);
   });
 
-  test("extractUrl discards invalid srcset and picture source candidates and keeps working img src", async () => {
-    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture></article></body></html>`;
+  test("extractUrl discards invalid srcset and picture source candidates, keeps .5x candidates, and keeps working img src", async () => {
+    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture><p><img srcset="https://images.example.test/half-img.png .5x" alt="Half Density" /></p></article></body></html>`;
     const res = await Effect.runPromise(
       extractUrl("https://images.example.test/essay").pipe(
         Effect.provideService(WebFetchService, {
@@ -4258,6 +4258,7 @@ describe("@almetia/domain-ingestion", () => {
     expect(extractMarkdownImageUrls(res.markdown)).toEqual([
       "https://images.example.test/real-img.png",
       "https://images.example.test/real-pic.png",
+      "https://images.example.test/half-img.png",
     ]);
     expect(res.markdown).not.toContain("missing-img.png");
     expect(res.markdown).not.toContain("missing-pic.png");
