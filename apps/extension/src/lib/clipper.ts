@@ -712,7 +712,7 @@ export async function createStandaloneHighlight(
   const validConfig = ExtensionConfigSchema.parse(config);
   const body: Record<string, unknown> = {
     text: input.text.trim().slice(0, 20_000),
-    provenance: "quoted_from_source",
+    provenance: "verified",
   };
   if (input.note !== undefined && input.note.trim().length > 0) {
     body.note = input.note.trim().slice(0, 20_000);
@@ -721,7 +721,10 @@ export async function createStandaloneHighlight(
     body.color = input.color.trim().slice(0, 32);
   }
   if (input.attributedUrl !== undefined) {
-    body.attributedUrl = input.attributedUrl;
+    const validAttr = validateClippableUrl(input.attributedUrl);
+    if (validAttr.ok) {
+      body.attributedUrl = validAttr.url;
+    }
   }
   if (
     input.attributedWork !== undefined &&

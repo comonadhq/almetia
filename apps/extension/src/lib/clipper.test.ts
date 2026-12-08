@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { StandaloneHighlightCreateInputSchema } from "@almetia/schemas";
 import {
   buildPortalDocumentUrl,
   captureActivePage,
@@ -438,5 +439,45 @@ describe("clipPageAndOptionalHighlight", () => {
       expect(caughtError.isAuthError).toBe(false);
     }
     expect(calls.length).toBe(5);
+  });
+
+  test("createStandaloneHighlight emits schema-valid provenance and omits non-http attributedUrl", async () => {
+    const bodies: unknown[] = [];
+    const fakeFetch: FetchLike = async (_url, init) => {
+      bodies.push(
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+      );
+      return new Response(
+        JSON.stringify({
+          highlight: { id: "sh-valid", text: "Passage", note: null },
+          deduplicated: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    await createStandaloneHighlight(
+      BASE_CONFIG,
+      {
+        text: "Direct capture passage",
+        attributedUrl: "https://example.invalid/post",
+      },
+      fakeFetch,
+    );
+    await createStandaloneHighlight(
+      BASE_CONFIG,
+      {
+        text: "Local file passage",
+        attributedUrl: "file:///Users/demo/notes.html",
+      },
+      fakeFetch,
+    );
+
+    const parsedWeb = StandaloneHighlightCreateInputSchema.parse(bodies[0]);
+    expect(parsedWeb.provenance).toBe("verified");
+    expect(parsedWeb.attributedUrl).toBe("https://example.invalid/post");
+
+    const parsedLocal = StandaloneHighlightCreateInputSchema.parse(bodies[1]);
+    expect(parsedLocal.attributedUrl).toBeUndefined();
   });
 });
