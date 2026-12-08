@@ -889,4 +889,28 @@ Next paragraph.]]></description>
       "![](https://cdn.example/after-two-dot.png)",
     );
   });
+
+  test("preserves literal HTML inside indented code blocks within RSS Markdown descriptions", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Indented Code RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:indented-code:1</guid>
+            <title>Code Sample</title>
+            <link>https://example.com/posts/code-sample</link>
+            <description><![CDATA[- Main text
+
+      <div>Literal example</div>
+
+- More narrative.]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "- Main text\n\n      <div>Literal example</div>\n\n- More narrative.",
+    );
+  });
 });

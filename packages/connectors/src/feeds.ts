@@ -475,16 +475,6 @@ export interface CommonMarkCodeRange {
   readonly end: number;
 }
 
-function countPrecedingBackslashes(input: string, index: number): number {
-  let count = 0;
-  let i = index - 1;
-  while (i >= 0 && input[i] === "\\") {
-    count += 1;
-    i -= 1;
-  }
-  return count;
-}
-
 function tokenizeCommonMark(markdown: string) {
   return postprocess(
     parse()
@@ -939,25 +929,23 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
 }
 
 export function looksLikeHtmlFragment(input: string): boolean {
-  if (!input.includes("<")) return false;
-  const codeRanges = scanCommonMarkCodeRanges(input);
-  let rangeIdx = 0;
-  let i = 0;
-  while (i < input.length) {
-    const activeRange = codeRanges[rangeIdx];
-    if (activeRange !== undefined && i >= activeRange.start) {
-      if (i < activeRange.end) {
-        i = activeRange.end;
+  const trimmed = input.trim();
+  if (!trimmed.includes("<")) return false;
+  const events = tokenizeCommonMark(trimmed);
+  for (const [kind, token, ctx] of events) {
+    if (
+      kind === "enter" &&
+      (token.type === "htmlFlow" || token.type === "htmlText")
+    ) {
+      const raw = ctx.sliceSerialize(token);
+      let pos = raw.indexOf("<");
+      while (pos !== -1) {
+        if (matchesHtmlTagAt(raw, pos)) {
+          return true;
+        }
+        pos = raw.indexOf("<", pos + 1);
       }
-      rangeIdx += 1;
-      continue;
     }
-    if (input[i] === "<" && countPrecedingBackslashes(input, i) % 2 === 0) {
-      if (matchesHtmlTagAt(input, i)) {
-        return true;
-      }
-    }
-    i += 1;
   }
   return false;
 }

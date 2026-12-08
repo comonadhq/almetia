@@ -1147,4 +1147,67 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(combinedChunks).toContain("https://example.com/details");
     expect(combinedChunks).toContain("Next paragraph.");
   });
+
+  test("preserves literal HTML inside Markdown indented code blocks while still converting indented standalone HTML in Readwise imports", async () => {
+    const markdownWithIndentedCode = [
+      "- Main text",
+      "",
+      "      <div>Literal example</div>",
+      "",
+      "- More narrative.",
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-md-indented-code-1",
+          title: "Markdown Indented Code Notes",
+          source_url: "https://example.com/posts/md-indented-code",
+          category: "article",
+          location: "new",
+          html_content: markdownWithIndentedCode,
+        },
+        {
+          id: "rw-v3-indented-html-1",
+          title: "Indented Standalone HTML",
+          source_url: "https://example.com/posts/indented-html",
+          category: "article",
+          location: "new",
+          html_content: "    <div>Actual HTML fragment</div>",
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(2);
+    const mdTarget = createdSnapshots[0];
+    const htmlTarget = createdSnapshots[1];
+    if (mdTarget === undefined || htmlTarget === undefined) {
+      throw new Error("Expected two snapshot targets");
+    }
+    const { mdSnap, htmlSnap } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [mdRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, mdTarget.snapshotId));
+        const [htmlRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, htmlTarget.snapshotId));
+        return { mdSnap: mdRow, htmlSnap: htmlRow };
+      },
+    );
+    expect(mdSnap?.markdownContent).toBe(markdownWithIndentedCode);
+    expect(htmlSnap?.markdownContent).toBe("Actual HTML fragment");
+  });
 });
