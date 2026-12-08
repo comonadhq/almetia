@@ -11,7 +11,7 @@ import {
   parseExtensionRedirectAllowlist,
 } from "./index";
 
-describe("B09 extension auth and page capture schemas [criterion:B09-SCHEMA-1] [criterion:B09-AUTH-5] [criterion:B09-CAPTURE-2]", () => {
+describe("B09 extension auth and page capture schemas [control:b09-extension-schemas] [criterion:B09-SCHEMA-1] [criterion:B09-AUTH-5] [criterion:B09-CAPTURE-2]", () => {
   const chromeId = "abcdefghijklmnopabcdefghijklmnop";
   const chromeRedirect = `https://${chromeId}.chromiumapp.org/`;
   const firefoxRedirect = "https://abc123.extensions.allizom.org/";

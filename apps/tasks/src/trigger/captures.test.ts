@@ -4224,7 +4224,7 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     }
   });
 
-  test("B09 page_as_seen creates and appends Snapshots with zero fetches, upgrades blocked_target, preserves Highlights and user titles, strips spoofed media, and dispatches rehost [criterion:B09-REPLAY-1] [criterion:B09-REPLAY-2]", async () => {
+  test("B09 page_as_seen creates and appends Snapshots with zero fetches, upgrades blocked_target, preserves Highlights and user titles, strips spoofed media, and dispatches rehost [control:b09-page-replay] [criterion:B09-REPLAY-1] [criterion:B09-REPLAY-2]", async () => {
     const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
     const url = `https://paywall.example.test/b09-article-${uniq}`;
     const uploadedMediaId = randomUUID();

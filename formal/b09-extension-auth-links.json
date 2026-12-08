@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "specs": ["formal/b09-extension-auth-contract.md"],
+  "tests": [
+    "tooling/schema-drift.test.ts",
+    "tooling/parity/doors.test.ts",
+    "packages/schemas/src/extension.test.ts",
+    "packages/domain-ingestion/src/extract.test.ts",
+    "apps/api/src/services/extension-auth.test.ts",
+    "apps/api/src/doors.test.ts",
+    "apps/tasks/src/trigger/captures.test.ts",
+    "apps/app/src/test/extension-connect.test.tsx",
+    "tooling/storage/page-capture.storage.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B09-SCHEMA-1",
+      "controls": ["b09-extension-schemas", "schema-drift-zero"]
+    },
+    {
+      "criterion": "B09-SCHEMA-2",
+      "controls": ["b09-extension-schemas", "schema-drift-zero"]
+    },
+    {
+      "criterion": "B09-SCHEMA-3",
+      "controls": ["schema-drift-zero"]
+    },
+    {
+      "criterion": "B09-AUTH-1",
+      "controls": [
+        "b09-extension-auth",
+        "b09-extension-connect-ui",
+        "b09-page-capture-storage"
+      ]
+    },
+    {
+      "criterion": "B09-AUTH-2",
+      "controls": ["b09-extension-auth"]
+    },
+    {
+      "criterion": "B09-AUTH-3",
+      "controls": ["b09-extension-auth"]
+    },
+    {
+      "criterion": "B09-AUTH-4",
+      "controls": ["b09-extension-auth", "b09-extension-connect-ui"]
+    },
+    {
+      "criterion": "B09-AUTH-5",
+      "controls": [
+        "b09-extension-schemas",
+        "b09-extension-auth",
+        "b09-extension-connect-ui"
+      ]
+    },
+    {
+      "criterion": "B09-AUTH-6",
+      "controls": ["b09-extension-auth", "b09-page-capture-storage"]
+    },
+    {
+      "criterion": "B09-CAPTURE-1",
+      "controls": ["b09-captures-page-doors", "b09-page-capture-storage"]
+    },
+    {
+      "criterion": "B09-CAPTURE-2",
+      "controls": ["b09-extension-schemas", "b09-captures-page-doors"]
+    },
+    {
+      "criterion": "B09-CAPTURE-3",
+      "controls": ["b09-captures-page-doors", "b09-page-capture-storage"]
+    },
+    {
+      "criterion": "B09-CAPTURE-4",
+      "controls": ["b09-captures-page-doors"]
+    },
+    {
+      "criterion": "B09-PARITY-1",
+      "controls": ["parity-doors", "b09-captures-page-doors"]
+    },
+    {
+      "criterion": "B09-REPLAY-1",
+      "controls": [
+        "b09-extract-html",
+        "b09-page-replay",
+        "b09-page-capture-storage"
+      ]
+    },
+    {
+      "criterion": "B09-REPLAY-2",
+      "controls": [
+        "b09-extract-html",
+        "b09-page-replay",
+        "b09-page-capture-storage"
+      ]
+    },
+    {
+      "criterion": "B09-REPLAY-3",
+      "controls": ["b09-extract-html", "b09-page-replay"]
+    },
+    {
+      "criterion": "B09-REPLAY-4",
+      "controls": ["b09-page-replay"]
+    },
+    {
+      "criterion": "B09-REPLAY-5",
+      "controls": ["b09-page-replay"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "Preserves existing DOOR-1 rate-limit and JSON guard assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves existing B02 Today-Review parity assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves existing B02 Today doors RLS assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves existing B02 Library paging filter assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "Preserves existing B05 Highlights cursor paging assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "captures-purge-30d",
+      "kind": "regression",
+      "reason": "Preserves existing 30-day Capture Event payload purge assertions in apps/tasks/src/trigger/captures.test.ts."
+    },
+    {
+      "control": "blocked-targets",
+      "kind": "regression",
+      "reason": "Preserves existing SSRF guardTarget assertions in packages/domain-ingestion/src/extract.test.ts."
+    }
+  ]
+}

@@ -1850,6 +1850,20 @@ export function authorizeOAuthClient(
   );
 }
 
+export function inspectExtensionConnect(
+  client: AlmetiaApiClient,
+  input: RouterInputs["extension"]["inspect"],
+) {
+  return runGrantDoor(() => client.trpc.extension.inspect.query(input));
+}
+
+export function authorizeExtensionConnect(
+  client: AlmetiaApiClient,
+  input: RouterInputs["extension"]["authorize"],
+) {
+  return runGrantDoor(() => client.trpc.extension.authorize.mutate(input));
+}
+
 export const ApiTokenItemSchema = z.object({
   id: z.string(),
   name: z.string(),

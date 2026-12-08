@@ -346,23 +346,29 @@ function CreateTokenForm({
 
 function TokenRow({
   token,
+  nowMs,
   revoking,
   onRevoke,
 }: {
   readonly token: ApiTokenItem;
+  readonly nowMs: number;
   readonly revoking: boolean;
   readonly onRevoke: (tokenId: string) => Promise<void>;
 }) {
   const isRevoked = token.revokedAt !== null;
+  const expiresAtMs =
+    token.expiresAt !== null ? Date.parse(token.expiresAt) : Number.NaN;
+  const isExpired =
+    !isRevoked && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
+  const statusLabel = isRevoked ? "Revoked" : isExpired ? "Expired" : "Active";
+  const statusVariant = isRevoked || isExpired ? "default" : "evergreen";
 
   return (
     <div className="flex flex-col gap-2 rounded-material-base bg-background px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <p className="text-sm font-medium text-foreground">{token.name}</p>
-          <Badge variant={isRevoked ? "default" : "evergreen"}>
-            {isRevoked ? "Revoked" : "Active"}
-          </Badge>
+          <Badge variant={statusVariant}>{statusLabel}</Badge>
         </div>
 
         {isRevoked ? null : (
@@ -417,6 +423,7 @@ function TokenRow({
 }
 
 export function TokensManager() {
+  const [renderedAtMs] = useState(() => Date.now());
   const [tokens, setTokens] = useState<readonly ApiTokenItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -517,6 +524,7 @@ export function TokensManager() {
                 <TokenRow
                   key={token.id}
                   token={token}
+                  nowMs={renderedAtMs}
                   revoking={revokingId === token.id}
                   onRevoke={handleRevoke}
                 />

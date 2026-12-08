@@ -4447,7 +4447,7 @@ describe("@almetia/domain-ingestion", () => {
     );
   });
 
-  test("extractHtml binds verified uploadedMedia without srcset overwrite, preserves inline PNG and SVG, and makes zero network calls [criterion:B09-REPLAY-1] [criterion:B09-REPLAY-3]", async () => {
+  test("extractHtml binds verified uploadedMedia without srcset overwrite, preserves inline PNG and SVG, and makes zero network calls [control:b09-extract-html] [criterion:B09-REPLAY-1] [criterion:B09-REPLAY-3]", async () => {
     const uploadedMediaId = "11111111-2222-4333-8444-555555555555";
     const pngSample = await import("./svg-raster").then((m) =>
       m.rasterizeInlineSvgToPng(
