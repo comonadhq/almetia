@@ -1348,7 +1348,16 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
         return { mdSnap: mdRow, htmlSnap: htmlRow };
       },
     );
-    expect(mdSnap?.markdownContent).toBe(markdownWithCodeAndImg);
+    expect(mdSnap?.markdownContent).toBe(
+      [
+        "Before <em>text</em>.",
+        "",
+        '    echo "hello"',
+        "",
+        "After ![Chart](https://cdn.example/feed.png)",
+      ].join("\n"),
+    );
+    expect(htmlSnap?.markdownContent).toContain("# Overview");
     expect(htmlSnap?.markdownContent).toContain(
       "![Chart](https://cdn.example/hero.png)",
     );

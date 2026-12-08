@@ -10,6 +10,7 @@ import {
   normalizeBookKey,
   normalizeBookTitle,
   normalizeImportBatch,
+  normalizeMixedMarkdownImages,
 } from "@almetia/connectors";
 import {
   type AlmetiaDb,
@@ -708,6 +709,20 @@ function buildSnapshotContentWithStagedMedia(input: {
           : input.rawHtmlContent,
         { allowEmbeddedPlaceholders },
       ),
+    };
+  } else if (
+    input.sourceKind === "readwise_import" &&
+    !input.hasExplicitBodyFormat
+  ) {
+    const normalizedMixed = normalizeMixedMarkdownImages(
+      input.rawHtmlContent,
+      input.normalizedUrl ?? undefined,
+    );
+    snapshotContent = {
+      sanitizedHtml: sanitize(input.rawHtmlContent),
+      markdownContent: sanitizeMarkdown(normalizedMixed, {
+        allowEmbeddedPlaceholders,
+      }),
     };
   } else {
     snapshotContent = {

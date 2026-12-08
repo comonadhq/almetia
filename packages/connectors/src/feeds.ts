@@ -316,10 +316,7 @@ function normalizeEntryBody(
     if (looksLikeHtmlFragment(normalized)) {
       return htmlToCleanMarkdown(normalized.trim(), baseUrl);
     }
-    return resolveRelativeMarkdownImageUrls(
-      convertInlineHtmlImagesToMarkdown(normalized, baseUrl),
-      baseUrl,
-    );
+    return normalizeMixedMarkdownImages(normalized, baseUrl);
   }
   return normalized;
 }
@@ -3861,6 +3858,16 @@ function resolveRelativeMarkdownImageUrls(
     cursor = edit.end;
   }
   return out + markdown.slice(cursor);
+}
+
+export function normalizeMixedMarkdownImages(
+  markdown: string,
+  baseUrl?: string,
+): string {
+  return resolveRelativeMarkdownImageUrls(
+    convertInlineHtmlImagesToMarkdown(markdown, baseUrl),
+    baseUrl,
+  );
 }
 
 function extractMarkdownImageDestinations(
