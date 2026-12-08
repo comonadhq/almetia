@@ -1116,5 +1116,25 @@ After.]]></description>
       </feed>`;
     const parsedAtom = parseFeedDocument(atom, "https://example.com/atom.xml");
     expect(parsedAtom.entries[0]?.markdownBody).toBe(leadingCode);
+
+    const bomAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>BOM Leading Code Atom</title>
+        <entry>
+          <id>urn:atom:bom-leading-code:1</id>
+          <title>Atom BOM Leading Code</title>
+          <content type="text"><![CDATA[\uFEFF${leadingCode}]]></content>
+        </entry>
+      </feed>`;
+    const parsedBomAtom = parseFeedDocument(
+      bomAtom,
+      "https://example.com/atom.xml",
+    );
+    expect(parsedBomAtom.entries[0]?.markdownBody).toBe(leadingCode);
+    expect(
+      scanCommonMarkImageOccurrences(
+        parsedBomAtom.entries[0]?.markdownBody ?? "",
+      ),
+    ).toEqual([]);
   });
 });

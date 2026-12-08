@@ -2343,6 +2343,10 @@ describe("@almetia/domain-ingestion", () => {
     expect(cleanedLeading).toBe(leadingCode);
     expect(extractMarkdownImageUrls(cleanedLeading)).toEqual([]);
 
+    const cleanedBomLeading = sanitizeMarkdown(`\uFEFF${leadingCode}`);
+    expect(cleanedBomLeading).toBe(leadingCode);
+    expect(extractMarkdownImageUrls(cleanedBomLeading)).toEqual([]);
+
     const indentedIframeInList = [
       "- Main text",
       "",

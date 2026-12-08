@@ -238,7 +238,7 @@ function firstChildText(
 }
 
 export function trimMarkdownEdges(raw: string): string {
-  const normalized = raw.replace(/\r\n/g, "\n");
+  const normalized = raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF+/, "");
   const withoutLeadingBlankLines = normalized.replace(/^(?:[ \t]*\n)+/, "");
   const withoutTrailingWhitespace = withoutLeadingBlankLines.replace(
     /[ \t\n]+$/,
@@ -1341,7 +1341,7 @@ function measureLeadingColumns(line: string): number {
 }
 
 function dedentCommonIndent(input: string): string {
-  const normalized = input.replace(/\r\n/g, "\n");
+  const normalized = input.replace(/\r\n?/g, "\n").replace(/^\uFEFF+/, "");
   const lines = normalized.split("\n");
   let minCols = Number.POSITIVE_INFINITY;
   for (const line of lines) {
