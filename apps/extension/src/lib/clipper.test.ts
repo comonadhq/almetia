@@ -15,6 +15,7 @@ import {
   type FetchLike,
   findDocumentByUrl,
   formatSpaceDisplayName,
+  getDocumentDetail,
   isYouTubeVideoUrl,
   listProjects,
   testApiConnection,
@@ -517,5 +518,42 @@ describe("clipPageAndOptionalHighlight", () => {
 
     const parsed = SaveUrlInputSchema.parse(bodies[0]);
     expect(parsed.projectId).toBeUndefined();
+  });
+
+  test("getDocumentDetail parses server projects array from /v1/documents/detail", async () => {
+    const detail = await getDocumentDetail(
+      BASE_CONFIG,
+      "11111111-1111-4111-8111-111111111111",
+      async () =>
+        new Response(
+          JSON.stringify({
+            document: {
+              id: "11111111-1111-4111-8111-111111111111",
+              title: "Saved Essay",
+              canonicalUrl: "https://example.invalid/essay",
+              readingStatus: "inbox",
+              fetchStatus: "ready",
+            },
+            highlights: [],
+            projects: [
+              {
+                id: "22222222-2222-4222-8222-222222222222",
+                name: "Research",
+                status: "active",
+              },
+            ],
+            projectIds: ["22222222-2222-4222-8222-222222222222"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    expect(detail.projects).toEqual([
+      {
+        id: "22222222-2222-4222-8222-222222222222",
+        name: "Research",
+        status: "active",
+      },
+    ]);
   });
 });

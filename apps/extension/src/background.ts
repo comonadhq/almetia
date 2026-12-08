@@ -908,7 +908,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         ok: true,
         document: detail.document,
         highlights: detail.highlights,
-        assignedProjects: detail.assignedProjects,
+        assignedProjects: detail.projects,
         authStatus: authState.kind === "lapsed" ? "lapsed" : "valid",
       };
     } catch (error) {

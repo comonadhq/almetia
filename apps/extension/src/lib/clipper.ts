@@ -104,7 +104,7 @@ export type DocumentDetailHighlight = z.infer<
 export const DocumentDetailResponseSchema = z.object({
   document: DocumentSummaryItemSchema,
   highlights: z.array(DocumentDetailHighlightSchema).default([]),
-  assignedProjects: z
+  projects: z
     .array(
       z.object({
         id: z.string(),
@@ -113,6 +113,7 @@ export const DocumentDetailResponseSchema = z.object({
       }),
     )
     .default([]),
+  projectIds: z.array(z.string()).default([]),
 });
 export type DocumentDetailResponse = z.infer<
   typeof DocumentDetailResponseSchema
