@@ -48,6 +48,10 @@ const LockedSpaceRowSchema = z.object({
   trial_ends_at: z.string().nullable(),
 });
 
+const LookupSpaceIdRowSchema = z.object({
+  space_id: z.string(),
+});
+
 const InsertedTokenRowSchema = z.object({
   id: z.string(),
 });
@@ -180,6 +184,35 @@ export async function exchangeExtensionCode(
   ).toISOString();
 
   return spaceDb.db.transaction(async (tx) => {
+    const rawLookup = await tx.execute(sql`
+      select space_id::text as space_id
+      from private.extension_auth_codes
+      where code_hash = ${codeHash}
+      limit 1
+    `);
+    const lookupRow = z
+      .array(LookupSpaceIdRowSchema)
+      .parse(Array.from(rawLookup))[0];
+    if (lookupRow === undefined) {
+      return { kind: "invalid_grant" };
+    }
+
+    const rawSpace = await tx.execute(sql`
+      select
+        id::text as id,
+        plan,
+        to_char(trial_ends_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as trial_ends_at
+      from public.spaces
+      where id = ${lookupRow.space_id}::uuid
+      for key share
+    `);
+    const spaceRow = z
+      .array(LockedSpaceRowSchema)
+      .parse(Array.from(rawSpace))[0];
+    if (spaceRow === undefined) {
+      return { kind: "invalid_grant" };
+    }
+
     const rawLocked = await tx.execute(sql`
       select
         code_hash,
@@ -195,8 +228,9 @@ export async function exchangeExtensionCode(
       where code_hash = ${codeHash}
       for update
     `);
-    const rows = z.array(LockedAuthCodeRowSchema).parse(Array.from(rawLocked));
-    const codeRow = rows[0];
+    const codeRow = z
+      .array(LockedAuthCodeRowSchema)
+      .parse(Array.from(rawLocked))[0];
     if (codeRow === undefined) {
       return { kind: "invalid_grant" };
     }
@@ -236,22 +270,6 @@ export async function exchangeExtensionCode(
       derivedChallenge,
     );
     if (!redirectAllowed || !verifierMatches) {
-      await burnCode();
-      return { kind: "invalid_grant" };
-    }
-
-    const rawSpace = await tx.execute(sql`
-      select
-        id::text as id,
-        plan,
-        to_char(trial_ends_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as trial_ends_at
-      from public.spaces
-      where id = ${codeRow.space_id}::uuid
-      for key share
-    `);
-    const spaceRows = z.array(LockedSpaceRowSchema).parse(Array.from(rawSpace));
-    const spaceRow = spaceRows[0];
-    if (spaceRow === undefined) {
       await burnCode();
       return { kind: "invalid_grant" };
     }
