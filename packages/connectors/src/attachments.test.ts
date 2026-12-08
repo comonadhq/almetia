@@ -1560,4 +1560,63 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       "almetia-epub-asset:OEBPS%2Fchart.png",
     );
   });
+
+  test("extracts namespace-prefixed XHTML images in EPUB chapters while ignoring non-XHTML shadowed prefixes", () => {
+    const chartPng = makeTestPng(4, 4);
+    const otherPng = makeTestPng(6, 6);
+    const pixelGif = Buffer.from(
+      "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+      "base64",
+    );
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Prefixed XHTML Book</dc:title></metadata><manifest><item id="ch1" href="chapters/chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter1 = `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="http://www.w3.org/1999/xhtml"><head><title>Chart</title></head><body><p>Before <x:img src="../images/chart.png" alt="Chart"/> after.</p><div xmlns=""><img src="../images/other.png" alt="Unbound"/></div></body></html>`;
+
+    const res1 = extractEmailAttachment({
+      filename: "prefixed-img.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "OEBPS/content.opf", content: opf },
+        { name: "OEBPS/chapters/chapter.xhtml", content: chapter1 },
+        { name: "OEBPS/images/chart.png", content: chartPng },
+        { name: "OEBPS/images/other.png", content: otherPng },
+      ]),
+    });
+    expect(res1.ok).toBe(true);
+    if (!res1.ok) return;
+    expect(res1.markdownBody).toBe(
+      "Before ![Chart](almetia-epub-asset:OEBPS%2Fimages%2Fchart.png) after.",
+    );
+    expect(res1.embeddedMedia).toHaveLength(1);
+    expect(res1.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:OEBPS%2Fimages%2Fchart.png",
+    );
+
+    const chapter2 = `<x:html xmlns:x="http://www.w3.org/1999/xhtml"><x:body><x:p>A &amp; B <x:picture><x:source srcset="../images/chart.png 2x"/><x:img src="../images/pixel.gif" alt="Picture"/></x:picture></x:p><x:div xmlns:x="http://example.com/other"><x:img src="../images/other.png" alt="Shadowed"/></x:div><x:p>Restored <x:img src="../images/chart.png" alt="Restored"/></x:p></x:body></x:html>`;
+    const res2 = extractEmailAttachment({
+      filename: "prefixed-picture-shadow.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "OEBPS/content.opf", content: opf },
+        { name: "OEBPS/chapters/chapter.xhtml", content: chapter2 },
+        { name: "OEBPS/images/chart.png", content: chartPng },
+        { name: "OEBPS/images/other.png", content: otherPng },
+        { name: "OEBPS/images/pixel.gif", content: pixelGif },
+      ]),
+    });
+    expect(res2.ok).toBe(true);
+    if (!res2.ok) return;
+    expect(res2.markdownBody).toBe(
+      [
+        "A & B ![Picture](almetia-epub-asset:OEBPS%2Fimages%2Fchart.png)",
+        "Restored ![Restored](almetia-epub-asset:OEBPS%2Fimages%2Fchart.png)",
+      ].join("\n\n"),
+    );
+    expect(res2.embeddedMedia).toHaveLength(1);
+    expect(res2.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:OEBPS%2Fimages%2Fchart.png",
+    );
+  });
 });
