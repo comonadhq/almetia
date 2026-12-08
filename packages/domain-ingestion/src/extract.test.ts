@@ -2729,4 +2729,39 @@ describe("@almetia/domain-ingestion", () => {
     );
     expect(sanitizeMarkdown(cleanedUriInLink)).toBe(cleanedUriInLink);
   });
+
+  test("keeps list-quoted multiline captions on one list-item line so Reader never splits the image and rehosting has zero parity skips", () => {
+    const listQuoted =
+      "- > ![A [B](https://example.com)\n  > \\# C](http://fixture.almetia.test/assets/feed.png)";
+    const plainListMultiline =
+      "- ![First line\n  Second line](http://fixture.almetia.test/assets/feed.png)";
+
+    const cleanedQuoted = sanitizeMarkdown(listQuoted);
+    expect(cleanedQuoted).toBe(
+      "- > ![A B \\# C](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(sanitizeMarkdown(cleanedQuoted)).toBe(cleanedQuoted);
+    const quotedProj = projectMarkdownToReaderText(cleanedQuoted);
+    expect(quotedProj.blocks.map((b) => b.kind)).toEqual(["list_item"]);
+    expect(quotedProj.plainText).not.toContain("http://fixture.almetia.test");
+
+    const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const rewrittenQuoted = rewriteMarkdownPreservingParity(
+      cleanedQuoted,
+      new Map([["http://fixture.almetia.test/assets/feed.png", ref]]),
+    );
+    expect(rewrittenQuoted.paritySkipped).toEqual([]);
+    expect(rewrittenQuoted.applied.size).toBe(1);
+
+    const cleanedPlainList = sanitizeMarkdown(plainListMultiline);
+    expect(cleanedPlainList).toBe(
+      "- ![First line Second line](http://fixture.almetia.test/assets/feed.png)",
+    );
+    const rewrittenPlain = rewriteMarkdownPreservingParity(
+      cleanedPlainList,
+      new Map([["http://fixture.almetia.test/assets/feed.png", ref]]),
+    );
+    expect(rewrittenPlain.paritySkipped).toEqual([]);
+    expect(rewrittenPlain.applied.size).toBe(1);
+  });
 });

@@ -1368,23 +1368,17 @@ export function scanCommonMarkImageOccurrences(
   return occurrences;
 }
 
+function isOnListItemLine(markdown: string, offset: number): boolean {
+  const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
+  const before = markdown.slice(lineStart, offset);
+  return /^[ \t]*(?:>[ \t]*)*(?:[-*+]|\d+[.)])[ \t]+/.test(before);
+}
+
 function extractBlockquoteLinePrefix(markdown: string, offset: number): string {
   const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
   const before = markdown.slice(lineStart, offset);
   const direct = /^((?:[ \t]*>[ \t]?)+)/.exec(before);
-  if (direct !== null && direct[1] !== undefined) {
-    return direct[1];
-  }
-  const listQuoted =
-    /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)((?:[ \t]*>[ \t]?)+)/.exec(before);
-  if (
-    listQuoted !== null &&
-    listQuoted[1] !== undefined &&
-    listQuoted[2] !== undefined
-  ) {
-    return `${" ".repeat(listQuoted[1].length)}${listQuoted[2]}`;
-  }
-  return "";
+  return direct?.[1] ?? "";
 }
 
 export function normalizeCommonMarkReferenceImages(
@@ -1409,15 +1403,19 @@ export function normalizeCommonMarkReferenceImages(
           img.labelEnd,
           img.codeRanges,
         );
-    const bqPrefix = rawAlt.includes("\n")
-      ? extractBlockquoteLinePrefix(markdown, img.fullStart)
-      : "";
-    const alt =
-      bqPrefix.length > 0
-        ? img.hasInnerMedia
-          ? rawAlt.replace(/\n/g, `\n${bqPrefix}`)
-          : rawAlt.replace(/\n(?![ \t]*>)/g, `\n${bqPrefix}`)
-        : rawAlt;
+    let alt = rawAlt;
+    if (rawAlt.includes("\n")) {
+      if (isOnListItemLine(markdown, img.fullStart)) {
+        alt = rawAlt.replace(/[ \t]*\r?\n(?:[ \t]*>[ \t]?)*[ \t]*/g, " ");
+      } else {
+        const bqPrefix = extractBlockquoteLinePrefix(markdown, img.fullStart);
+        if (bqPrefix.length > 0) {
+          alt = img.hasInnerMedia
+            ? rawAlt.replace(/\n/g, `\n${bqPrefix}`)
+            : rawAlt.replace(/\n(?![ \t]*>)/g, `\n${bqPrefix}`);
+        }
+      }
+    }
     if (img.kind === "reference") {
       const def = definitions.get(img.refId);
       if (def === undefined) continue;
