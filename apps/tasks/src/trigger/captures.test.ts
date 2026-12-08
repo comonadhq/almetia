@@ -4058,4 +4058,167 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       [reportName, noteStem].sort(),
     );
   });
+
+  test("email Capture Event replay requests html_format=cid from Resend Receiving API so live inline CID images are rehosted", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0x45);
+    for (let y = 0; y < 4; y += 1) {
+      rawScanlines[y * (1 + 4 * 3)] = 0;
+    }
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const heroPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", deflateSync(rawScanlines)),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const emailId = `b07-html-format-cid-replay-${uniq}`;
+    const emailPayload = {
+      kind: "email",
+      emailId,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Live CID Replay ${uniq}`,
+    };
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${emailId}, 'cidfmt1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const requestedUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request): Promise<Response> => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        requestedUrls.push(url);
+        const parsedUrl = new URL(url);
+        if (parsedUrl.pathname.endsWith("/attachments")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "att_hero",
+                  filename: "hero.png",
+                  content_id: "<hero@example.test>",
+                  content_disposition: "inline",
+                  content_type: "image/png",
+                  download_url: "https://files.example.test/hero.png",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const wantsCid = parsedUrl.searchParams.get("html_format") === "cid";
+        const html = wantsCid
+          ? '<p>See figure:</p><img src="cid:hero@example.test" alt="Hero Chart">'
+          : `<p>See figure:</p><img src="data:image/png;base64,${heroPng.toString("base64")}" alt="Hero Chart">`;
+        return new Response(
+          JSON.stringify({
+            id: emailId,
+            from: "editor@example.com",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `Live CID Replay ${uniq}`,
+            html,
+            text: null,
+            message_id: `<${emailId}@example.com>`,
+            attachments: [
+              {
+                id: "att_hero",
+                filename: "hero.png",
+                content_id: "<hero@example.test>",
+                content_disposition: "inline",
+                content_type: "image/png",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    try {
+      const out = await executeCaptureReplay(
+        { spaceId, captureEventId: eventId, claimToken },
+        {
+          spaceDb,
+          resendApiKey: "re_test_html_format_cid",
+          downloadAttachmentBytes: async () => heroPng,
+          mediaStorage: {
+            uploadObject: async () => ({ ok: true as const }),
+            deleteObject: async () => ({
+              ok: true as const,
+              alreadyAbsent: false,
+            }),
+          },
+        },
+      );
+      expect(out.outcome).toBe("completed");
+      expect(requestedUrls[0]).toBe(
+        `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}?html_format=cid`,
+      );
+
+      const [capRow] = await spaceDb.db
+        .select({ resultDocumentId: captureEvents.resultDocumentId })
+        .from(captureEvents)
+        .where(eq(captureEvents.id, eventId));
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(
+          eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""),
+        );
+      expect(snap?.markdownContent).toMatch(
+        /!\[Hero Chart\]\(almetia-media:[0-9a-f-]+\)/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

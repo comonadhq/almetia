@@ -1497,4 +1497,143 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
     expect(payload.attachmentsExtracted).toBe(2);
     expect(payload.attachmentsSkipped).toBe(0);
   });
+
+  test("requests html_format=cid from Resend Receiving API so live inline CID images are rehosted", async () => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0x44);
+    for (let y = 0; y < 4; y += 1) {
+      rawScanlines[y * (1 + 4 * 3)] = 0;
+    }
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const heroPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", deflateSync(rawScanlines)),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const requestedUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request): Promise<Response> => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        requestedUrls.push(url);
+        const parsedUrl = new URL(url);
+        if (parsedUrl.pathname.endsWith("/attachments")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "att_hero",
+                  filename: "hero.png",
+                  content_id: "<hero@example.test>",
+                  content_disposition: "inline",
+                  content_type: "image/png",
+                  download_url: "https://files.example.test/hero.png",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const wantsCid = parsedUrl.searchParams.get("html_format") === "cid";
+        const html = wantsCid
+          ? '<p>See figure:</p><img src="cid:hero@example.test" alt="Hero Chart">'
+          : `<p>See figure:</p><img src="data:image/png;base64,${heroPng.toString("base64")}" alt="Hero Chart">`;
+        return new Response(
+          JSON.stringify({
+            id: "evt_b07_html_format_cid",
+            from: "cid-live@research.example",
+            to: [`${inboxSlug}@inbox.almetia.com`],
+            subject: "Live Resend CID Format",
+            html,
+            text: null,
+            message_id: "<evt_b07_html_format_cid@research.example>",
+            attachments: [
+              {
+                id: "att_hero",
+                filename: "hero.png",
+                content_id: "<hero@example.test>",
+                content_disposition: "inline",
+                content_type: "image/png",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    try {
+      const app = createInboundWebhookApp(spaceDb, {
+        webhookSecret: SVIX_SECRET,
+        resendApiKey: "re_test_html_format_cid",
+        downloadAttachmentBytes: async () => heroPng,
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      });
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const body = JSON.stringify({
+        type: "email.received",
+        data: {
+          email_id: "evt_b07_html_format_cid",
+          from: "cid-live@research.example",
+          to: [`${inboxSlug}@inbox.almetia.com`],
+          subject: "Live Resend CID Format",
+        },
+      });
+      const res = await app.request("/resend/inbound", {
+        method: "POST",
+        headers: signSvix(body, "msg_b07_html_format_cid", nowSec),
+        body,
+      });
+      expect(res.status).toBe(200);
+      expect(requestedUrls[0]).toBe(
+        "https://api.resend.com/emails/receiving/evt_b07_html_format_cid?html_format=cid",
+      );
+
+      const json = z
+        .object({ captureEventId: z.string() })
+        .parse(await res.json());
+      const [capture] = await spaceDb.db
+        .select({ resultDocumentId: captureEvents.resultDocumentId })
+        .from(captureEvents)
+        .where(eq(captureEvents.id, json.captureEventId));
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(
+          eq(documentSnapshots.documentId, capture?.resultDocumentId ?? ""),
+        );
+      expect(snap?.markdownContent).toMatch(
+        /!\[Hero Chart\]\(almetia-media:[0-9a-f-]+\)/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

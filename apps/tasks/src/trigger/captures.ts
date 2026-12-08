@@ -291,7 +291,7 @@ async function fetchResendReceivedEmailForReplay(
   apiKey: string,
 ): Promise<ReplayResendReceivedEmail> {
   const response = await fetch(
-    `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`,
+    `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}?html_format=cid`,
     {
       method: "GET",
       headers: {

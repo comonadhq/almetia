@@ -214,7 +214,7 @@ async function fetchResendReceivedEmail(
   apiKey: string,
 ): Promise<ResendReceivedEmail> {
   const response = await fetch(
-    `${RESEND_RECEIVING_BASE_URL}/${encodeURIComponent(emailId)}`,
+    `${RESEND_RECEIVING_BASE_URL}/${encodeURIComponent(emailId)}?html_format=cid`,
     {
       method: "GET",
       headers: {
