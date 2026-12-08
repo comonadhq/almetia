@@ -783,4 +783,24 @@ Intro with unmatched \`
     expect(body).not.toContain("![](https://cdn.example/nextline.png)");
     expect(body).not.toContain("![](https://cdn.example/list-img.png)");
   });
+
+  test("does not treat Atom rel=enclosure image link as the entry page URL requiring full fetch", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Photo Atom Feed</title>
+        <entry>
+          <id>urn:atom:photo:1</id>
+          <title>Sunset Photo</title>
+          <link rel="enclosure" type="image/png" href="https://cdn.example/sunset.png" />
+          <summary>Golden hour over the ridge.</summary>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.com/atom.xml");
+    const entry = parsed.entries[0];
+    expect(entry?.url).toBeNull();
+    expect(entry?.needsFullFetch).toBe(false);
+    expect(entry?.markdownBody).toContain(
+      "![](https://cdn.example/sunset.png)",
+    );
+  });
 });

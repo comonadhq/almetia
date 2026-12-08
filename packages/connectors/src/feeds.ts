@@ -327,7 +327,7 @@ function pickAtomLink(
       getAttrInsensitive(link, ["rel"]) ?? "alternate"
     ).toLowerCase();
     if (rel === "alternate") return href;
-    if (rel !== "self" && fallback === null) {
+    if (rel !== "self" && rel !== "enclosure" && fallback === null) {
       fallback = href;
     }
   }
