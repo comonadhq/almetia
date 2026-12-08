@@ -2033,6 +2033,105 @@ function findInlineCodeSpanEnd(
   return -1;
 }
 
+function findRawTextCloseTagEnd(
+  input: string,
+  searchFrom: number,
+  tagName: string,
+  skipMarkdownCode: boolean,
+): number {
+  const closeAtPosRe = new RegExp(`^</${tagName}\\s*>`, "i");
+  if (!skipMarkdownCode) {
+    const closeRe = new RegExp(`</${tagName}\\s*>`, "i");
+    const match = closeRe.exec(input.slice(searchFrom));
+    return match !== null ? searchFrom + match.index + match[0].length : -1;
+  }
+
+  const len = input.length;
+  let i = searchFrom;
+  let atLineStart = searchFrom === 0 || input[searchFrom - 1] === "\n";
+  let canStartIndentedCode = false;
+
+  while (i < len) {
+    if (atLineStart) {
+      const nlIdx = input.indexOf("\n", i);
+      const lineEnd = nlIdx === -1 ? len : nlIdx;
+      const line = input.slice(i, lineEnd);
+      if (line.trim().length === 0) {
+        i = nlIdx === -1 ? len : nlIdx + 1;
+        canStartIndentedCode = true;
+        continue;
+      }
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (
+        fenceMatch !== null &&
+        fenceMatch[1] !== undefined &&
+        (fenceMatch[1][0] !== "`" || !(fenceMatch[2] ?? "").includes("`"))
+      ) {
+        const fenceChar = fenceMatch[1][0] ?? "`";
+        const fenceLen = fenceMatch[1].length;
+        let scan = nlIdx === -1 ? len : nlIdx + 1;
+        while (scan < len) {
+          const nextNl = input.indexOf("\n", scan);
+          const nextLineEnd = nextNl === -1 ? len : nextNl;
+          const nextLine = input.slice(scan, nextLineEnd);
+          scan = nextNl === -1 ? len : nextNl + 1;
+          const trimmedClose = nextLine
+            .replace(/^ {0,3}/, "")
+            .replace(/[ \t]+$/, "");
+          if (
+            trimmedClose.length >= fenceLen &&
+            trimmedClose.replaceAll(fenceChar, "").length === 0
+          ) {
+            break;
+          }
+        }
+        i = scan;
+        canStartIndentedCode = true;
+        continue;
+      }
+      if (canStartIndentedCode && measureLeadingColumns(line) >= 4) {
+        i = nlIdx === -1 ? len : nlIdx + 1;
+        canStartIndentedCode = true;
+        continue;
+      }
+      atLineStart = false;
+      canStartIndentedCode = false;
+    }
+
+    const ch = input[i];
+    if (ch === "\n") {
+      i += 1;
+      atLineStart = true;
+      continue;
+    }
+    if (
+      ch === "\\" &&
+      i + 1 < len &&
+      (input[i + 1] === "<" || input[i + 1] === "`" || input[i + 1] === "\\")
+    ) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && input[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const closeEnd = findInlineCodeSpanEnd(input, i, tickEnd - i);
+      i = closeEnd !== -1 ? closeEnd : tickEnd;
+      continue;
+    }
+    if (ch === "<") {
+      const match = closeAtPosRe.exec(input.slice(i));
+      if (match !== null) {
+        return i + match[0].length;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 function stripHtmlInternalsForClassification(input: string): string {
   const len = input.length;
   let out = "";
@@ -2169,11 +2268,15 @@ function stripHtmlInternalsForClassification(input: string): string {
             out += `<${tag.name}>`;
           }
           if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
-            const closeRe = new RegExp(`</${tag.name}\\s*>`, "i");
-            const closeMatch = closeRe.exec(input.slice(tag.end));
-            if (closeMatch !== null) {
+            const closeEnd = findRawTextCloseTagEnd(
+              input,
+              tag.end,
+              tag.name,
+              containerDepth === 0,
+            );
+            if (closeEnd !== -1) {
               out += `</${tag.name}>`;
-              i = tag.end + closeMatch.index + closeMatch[0].length;
+              i = closeEnd;
               continue;
             }
           }

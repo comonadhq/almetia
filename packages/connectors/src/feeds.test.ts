@@ -1724,4 +1724,49 @@ After.]]></description>
     );
     expect(normalizedLazy).toBe("> ![A\n> B](https://example.com/b.png)");
   });
+
+  test("does not let raw-text closing tags inside Markdown code spans or fences erase intervening headings", () => {
+    for (const tag of ["title", "script", "style", "textarea"]) {
+      const markdownWithInlineClose = [
+        `About <${tag}> tags.`,
+        "",
+        "# Keep me",
+        "",
+        `Close with \`</${tag}>\`.`,
+      ].join("\n");
+      const markdownWithFencedClose = [
+        `About <${tag}> tags.`,
+        "",
+        "# Keep me",
+        "",
+        "```html",
+        `</${tag}>`,
+        "```",
+      ].join("\n");
+      expect(looksLikeHtmlFragment(markdownWithInlineClose)).toBe(false);
+      expect(looksLikeHtmlFragment(markdownWithFencedClose)).toBe(false);
+    }
+
+    const rssBody = [
+      "About <title> tags.",
+      "",
+      "# Keep me",
+      "",
+      "Close with `</title>`.",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Inline Code Close Tag RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:inline-close-tag:1</guid>
+            <title>Inline Close Tag</title>
+            <description><![CDATA[${rssBody}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(rssBody);
+  });
 });
