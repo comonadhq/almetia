@@ -3403,6 +3403,7 @@ type ProseQuoteRun =
 function splitProseQuoteRuns(
   prose: string,
   startsAtLineStart: boolean,
+  allowDeepIndentAfterFirstNewline = false,
 ): readonly ProseQuoteRun[] {
   const runs: ProseQuoteRun[] = [];
   let plainStart = 0;
@@ -3465,6 +3466,14 @@ function splitProseQuoteRuns(
       }
     }
 
+    if (
+      prose[i] === "\n" &&
+      i === 0 &&
+      !startsAtLineStart &&
+      allowDeepIndentAfterFirstNewline
+    ) {
+      prevLineWasBlankOrStart = true;
+    }
     atLineStart = prose[i] === "\n";
     i += 1;
   }
@@ -3543,6 +3552,13 @@ function sanitizeBlockquoteRun(
     cleanedInner = cleanedInner.replace(/\n+$/, "");
   }
   if (cleanedInner.length === 0) {
+    if (
+      trailingQuotePrefix.length > 0 &&
+      run.firstLinePrefix !== run.continuationPrefix &&
+      trailingQuotePrefix.startsWith(run.continuationPrefix)
+    ) {
+      return `${run.firstLinePrefix}${trailingQuotePrefix.slice(run.continuationPrefix.length)}`;
+    }
     return trailingQuotePrefix;
   }
   const reprefixed = cleanedInner
@@ -3555,11 +3571,37 @@ function sanitizeBlockquoteRun(
   return `${reprefixed}${hadTrailingNewline ? "\n" : ""}${trailingQuotePrefix}`;
 }
 
+interface PendingListPromotion {
+  readonly firstLinePrefix: string;
+  readonly continuationPrefix: string;
+}
+
+function tryPromoteListContinuation(
+  text: string,
+  promotion: PendingListPromotion,
+  hasFollowingCodeOnSameLine: boolean,
+): string | null {
+  const withoutLeadingBlankLines = text.replace(/^(?:[ \t]*\n)+/, "");
+  if (
+    withoutLeadingBlankLines.length > 0 &&
+    withoutLeadingBlankLines.startsWith(promotion.continuationPrefix)
+  ) {
+    const rest = withoutLeadingBlankLines.slice(
+      promotion.continuationPrefix.length,
+    );
+    if (rest.trim().length > 0 || hasFollowingCodeOnSameLine) {
+      return `${promotion.firstLinePrefix}${rest}`;
+    }
+  }
+  return null;
+}
+
 function sanitizeProseSegment(
   prose: string,
   allowEmbeddedPlaceholders = false,
   startsAtLineStart = true,
   hasFollowingCodeOnSameLine = false,
+  allowDeepIndentAfterFirstNewline = false,
 ): string {
   const withoutUnsafeLinks = stripUnsafeMarkdownLinks(
     prose,
@@ -3568,21 +3610,28 @@ function sanitizeProseSegment(
   if (!containsRawHtml(withoutUnsafeLinks)) {
     return withoutUnsafeLinks;
   }
-  const runs = splitProseQuoteRuns(withoutUnsafeLinks, startsAtLineStart);
+  const runs = splitProseQuoteRuns(
+    withoutUnsafeLinks,
+    startsAtLineStart,
+    allowDeepIndentAfterFirstNewline,
+  );
   if (runs.length === 1 && runs[0]?.kind === "plain") {
     return sanitizePlainProse(withoutUnsafeLinks);
   }
   let out = "";
+  let pendingPromotion: PendingListPromotion | null = null;
+  let deferredBlankText = "";
   for (let idx = 0; idx < runs.length; idx += 1) {
     const run = runs[idx];
     if (run === undefined) continue;
     const isLast = idx === runs.length - 1;
+    let cleanedRun = "";
     switch (run.kind) {
       case "plain":
-        out += sanitizePlainProse(run.text);
+        cleanedRun = sanitizePlainProse(run.text);
         break;
       case "blockquote":
-        out += sanitizeBlockquoteRun(
+        cleanedRun = sanitizeBlockquoteRun(
           run,
           allowEmbeddedPlaceholders,
           isLast && hasFollowingCodeOnSameLine,
@@ -3593,6 +3642,47 @@ function sanitizeProseSegment(
         return unhandled;
       }
     }
+
+    if (
+      pendingPromotion === null &&
+      run.kind === "blockquote" &&
+      cleanedRun.length === 0 &&
+      run.firstLinePrefix !== run.continuationPrefix
+    ) {
+      pendingPromotion = {
+        firstLinePrefix: run.firstLinePrefix,
+        continuationPrefix: run.continuationPrefix,
+      };
+      continue;
+    }
+
+    if (pendingPromotion !== null) {
+      const promoted = tryPromoteListContinuation(
+        cleanedRun,
+        pendingPromotion,
+        isLast && hasFollowingCodeOnSameLine,
+      );
+      if (promoted !== null) {
+        out += promoted;
+        pendingPromotion = null;
+        deferredBlankText = "";
+        continue;
+      }
+      if (cleanedRun.trim().length === 0) {
+        deferredBlankText += cleanedRun;
+        continue;
+      }
+      if (out.length > 0) {
+        out += deferredBlankText;
+      }
+      deferredBlankText = "";
+      pendingPromotion = null;
+    }
+
+    out += cleanedRun;
+  }
+  if (pendingPromotion !== null && out.length > 0) {
+    out += deferredBlankText;
   }
   return out.replace(/\n{3,}/g, "\n\n");
 }
@@ -3692,6 +3782,7 @@ export function sanitizeMarkdown(
     );
     const segments = splitMarkdownCodeSegments(normalizedContent);
     let out = "";
+    let segStart = 0;
     for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
       const segment = segments[segIdx];
       if (segment === undefined) continue;
@@ -3701,15 +3792,25 @@ export function sanitizeMarkdown(
           break;
         case "prose": {
           const startsAtLineStart =
-            segIdx === 0 ||
-            (segments[segIdx - 1]?.text.endsWith("\n") ?? false);
+            segStart === 0 || normalizedContent[segStart - 1] === "\n";
           const hasFollowingCodeOnSameLine =
             segIdx + 1 < segments.length && !segment.text.endsWith("\n");
+          let allowDeepIndentAfterFirstNewline = false;
+          if (!startsAtLineStart && segment.text.startsWith("\n")) {
+            const prevLineStart =
+              normalizedContent.lastIndexOf("\n", segStart - 1) + 1;
+            const prevLine = normalizedContent.slice(prevLineStart, segStart);
+            allowDeepIndentAfterFirstNewline =
+              matchBlockquoteStart(prevLine, true) !== null ||
+              /^ {0,3}(?:[-*+]|\d+[.)])[ \t]+/.test(prevLine) ||
+              /^(?: {4,}|\t)/.test(prevLine);
+          }
           out += sanitizeProseSegment(
             segment.text,
             allowEmbeddedPlaceholders,
             startsAtLineStart,
             hasFollowingCodeOnSameLine,
+            allowDeepIndentAfterFirstNewline,
           );
           break;
         }
@@ -3718,6 +3819,7 @@ export function sanitizeMarkdown(
           return unhandled;
         }
       }
+      segStart += segment.text.length;
     }
     const trimmed = trimMarkdownEdges(out);
     if (trimmed === normalizedContent) {

@@ -3138,4 +3138,92 @@ describe("@almetia/domain-ingestion", () => {
     const inlineCodeBeforeGt = "`code`> <em>hi</em>";
     expect(sanitizeMarkdown(inlineCodeBeforeGt)).toBe("`code`&gt; <em>hi</em>");
   });
+
+  test("preserves ordered-list blockquote marker and following content when script stripping removes the first quoted line", () => {
+    const orderedQuotedWithCode = [
+      "10. > <script></script>",
+      "    >",
+      "    > `x`",
+      "    > # H",
+      "    > ![A](https://example.test/p.png)",
+    ].join("\n");
+    const expectedWithCode = [
+      "10. > `x`",
+      "    > # H",
+      "    > ![A](https://example.test/p.png)",
+    ].join("\n");
+    const cleanedDirect = sanitizeMarkdown(orderedQuotedWithCode);
+    expect(cleanedDirect).toBe(expectedWithCode);
+    expect(sanitizeMarkdown(cleanedDirect)).toBe(cleanedDirect);
+    expect(extractMarkdownImageUrls(cleanedDirect)).toEqual([
+      "https://example.test/p.png",
+    ]);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Ordered List Script RSS</title>
+          <item>
+            <guid>urn:rss:ordered-list-script:1</guid>
+            <title>Ordered List Script</title>
+            <description><![CDATA[${orderedQuotedWithCode}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+    const entry = parsed.entries[0];
+    expect(entry).toBeDefined();
+    if (entry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(cleanedMarkdown).toBe(expectedWithCode);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+    }
+
+    const withFollowingRawHtml = [
+      "10. > <script></script>",
+      "    >",
+      "    > `x`",
+      "    > <div>",
+      "    >",
+      "    > # H",
+      "    >",
+      "    > </div>",
+      "    > ![A](https://example.test/p.png)",
+    ].join("\n");
+    const cleanedFollowingHtml = sanitizeMarkdown(withFollowingRawHtml);
+    expect(cleanedFollowingHtml).not.toContain("&gt;");
+    expect(cleanedFollowingHtml).toContain("10. > `x`");
+    expect(cleanedFollowingHtml).toContain("    > # H");
+    expect(extractMarkdownImageUrls(cleanedFollowingHtml)).toEqual([
+      "https://example.test/p.png",
+    ]);
+
+    const separatedByBlankQuote = [
+      "10. > <script></script>",
+      "",
+      "    > `x`",
+      "    > # H",
+      "    > ![A](https://example.test/p.png)",
+    ].join("\n");
+    expect(sanitizeMarkdown(separatedByBlankQuote)).toBe(expectedWithCode);
+
+    const separatedByBlankHeading = [
+      "10. > <script></script>",
+      "",
+      "    # H",
+      "",
+      "    ![A](https://example.test/p.png)",
+    ].join("\n");
+    const cleanedBlankHeading = sanitizeMarkdown(separatedByBlankHeading);
+    expect(cleanedBlankHeading).toBe(
+      ["10. # H", "", "    ![A](https://example.test/p.png)"].join("\n"),
+    );
+    expect(extractMarkdownImageUrls(cleanedBlankHeading)).toEqual([
+      "https://example.test/p.png",
+    ]);
+
+    expect(sanitizeMarkdown("- > <script></script>")).toBe("");
+  });
 });
