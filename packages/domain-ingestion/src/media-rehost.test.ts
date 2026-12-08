@@ -3571,4 +3571,58 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       `![Shared2](${formatMediaRef(shared2MediaId)})`,
     );
   });
+
+  test("scrubs remote img hotlinks from sanitizedHtml once transient retries reach MAX_REHOST_ATTEMPTS", async () => {
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "![Flaky](https://cdn.example/always-503.png)",
+      sanitizedHtml:
+        '<p>Intro</p><img src="https://cdn.example/always-503.png" alt="Flaky" />',
+    });
+
+    const fetchBinary = async (url: string) => {
+      throw new FetchFailed({
+        url,
+        code: "http_error",
+        reason: "HTTP 503",
+        retryable: true,
+      });
+    };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        { spaceDb, storage: storage.client, fetchBinary },
+      );
+      expect(out.status).toBe("partial");
+    }
+
+    const nextClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(nextClaim).toEqual({ claimed: false, reason: "retries_exhausted" });
+
+    const [snapAfterExhaustion] = await spaceDb.db
+      .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(snapAfterExhaustion?.sanitizedHtml).not.toContain(
+      "https://cdn.example/always-503.png",
+    );
+    expect(snapAfterExhaustion?.sanitizedHtml).not.toContain("src=");
+  });
 });

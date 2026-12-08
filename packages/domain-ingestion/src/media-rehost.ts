@@ -2096,55 +2096,6 @@ export async function rehostSnapshotMedia(
         (unprocessedCandidates.length > 0 || effectiveBudgetDeferred.size > 0);
       const hasMoreWork =
         effectiveTransientFailed.size > 0 || hadDeferredCandidates;
-      const preserveRemoteHtmlUrls = new Set<string>();
-      if (hasMoreWork) {
-        for (const retryUrl of effectiveTransientFailed) {
-          preserveRemoteHtmlUrls.add(retryUrl);
-        }
-        for (const deferredUrl of effectiveBudgetDeferred) {
-          preserveRemoteHtmlUrls.add(deferredUrl);
-        }
-        for (const deferred of unprocessedCandidates) {
-          preserveRemoteHtmlUrls.add(deferred.url);
-        }
-      }
-      const nextSanitizedHtml =
-        snapRow.sanitized_html !== null
-          ? scrubSanitizedHtmlRemoteImages(
-              snapRow.sanitized_html,
-              finalRewrites,
-              preserveRemoteHtmlUrls.size > 0
-                ? preserveRemoteHtmlUrls
-                : undefined,
-              loaded.docCanonicalUrl,
-            )
-          : null;
-
-      if (
-        nextMarkdown !== snapRow.markdown_content ||
-        nextSanitizedHtml !== snapRow.sanitized_html
-      ) {
-        const updatedSnap = await tx
-          .update(documentSnapshots)
-          .set({
-            markdownContent: nextMarkdown,
-            sanitizedHtml: nextSanitizedHtml,
-            contentHash: nextContentHash,
-          })
-          .where(
-            and(
-              eq(documentSnapshots.spaceId, input.spaceId),
-              eq(documentSnapshots.id, input.snapshotId),
-              eq(documentSnapshots.contentHash, loaded.expectedContentHash),
-              isNull(documentSnapshots.deletedAt),
-            ),
-          )
-          .returning({ id: documentSnapshots.id });
-        if (updatedSnap[0] === undefined) {
-          throw new PublishAbortError("cas_conflict");
-        }
-      }
-
       const ytThumbCanonicalId =
         ytThumbnailHash !== null
           ? (canonicalIdByHash.get(ytThumbnailHash) ?? null)
@@ -2209,6 +2160,57 @@ export async function rehostSnapshotMedia(
       const nextRetryCount = shouldIncrementRetryCount
         ? loaded.priorRetryCount + 1
         : loaded.priorRetryCount;
+
+      const willRetryAutomatically =
+        hasMoreWork && nextRetryCount < MAX_REHOST_ATTEMPTS;
+      const preserveRemoteHtmlUrls = new Set<string>();
+      if (willRetryAutomatically) {
+        for (const retryUrl of effectiveTransientFailed) {
+          preserveRemoteHtmlUrls.add(retryUrl);
+        }
+        for (const deferredUrl of effectiveBudgetDeferred) {
+          preserveRemoteHtmlUrls.add(deferredUrl);
+        }
+        for (const deferred of unprocessedCandidates) {
+          preserveRemoteHtmlUrls.add(deferred.url);
+        }
+      }
+      const nextSanitizedHtml =
+        snapRow.sanitized_html !== null
+          ? scrubSanitizedHtmlRemoteImages(
+              snapRow.sanitized_html,
+              finalRewrites,
+              preserveRemoteHtmlUrls.size > 0
+                ? preserveRemoteHtmlUrls
+                : undefined,
+              loaded.docCanonicalUrl,
+            )
+          : null;
+
+      if (
+        nextMarkdown !== snapRow.markdown_content ||
+        nextSanitizedHtml !== snapRow.sanitized_html
+      ) {
+        const updatedSnap = await tx
+          .update(documentSnapshots)
+          .set({
+            markdownContent: nextMarkdown,
+            sanitizedHtml: nextSanitizedHtml,
+            contentHash: nextContentHash,
+          })
+          .where(
+            and(
+              eq(documentSnapshots.spaceId, input.spaceId),
+              eq(documentSnapshots.id, input.snapshotId),
+              eq(documentSnapshots.contentHash, loaded.expectedContentHash),
+              isNull(documentSnapshots.deletedAt),
+            ),
+          )
+          .returning({ id: documentSnapshots.id });
+        if (updatedSnap[0] === undefined) {
+          throw new PublishAbortError("cas_conflict");
+        }
+      }
 
       const finalState: SnapshotMediaRehostState = {
         snapshotId: input.snapshotId,
