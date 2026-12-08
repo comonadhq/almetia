@@ -905,6 +905,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
     setSaving(true);
     setOutcome(null);
+    const submissionGen = tabGenRef.current;
     const chosenProjectId =
       selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
 
@@ -929,10 +930,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           : result.highlightId !== null
             ? "Video and highlight saved."
             : "Video saved to Almetia.";
-        setOutcome({ message, portalUrl: result.portalUrl });
-        setSelectionText("");
-        setTranscriptText("");
-        setNote("");
+        if (submissionGen === tabGenRef.current) {
+          setOutcome({ message, portalUrl: result.portalUrl });
+          setSelectionText("");
+          setTranscriptText("");
+          setNote("");
+        }
         toast.success(message);
         return;
       }
@@ -974,13 +977,15 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               : effectiveMode === "page_as_seen"
                 ? "Page saved as seen."
                 : "URL saved to Triage Inbox.";
-        setOutcome({
-          message,
-          portalUrl: parsed.data.portalUrl ?? null,
-          queuedOffline: parsed.data.queuedOffline,
-        });
-        setSelectionText("");
-        setNote("");
+        if (submissionGen === tabGenRef.current) {
+          setOutcome({
+            message,
+            portalUrl: parsed.data.portalUrl ?? null,
+            queuedOffline: parsed.data.queuedOffline,
+          });
+          setSelectionText("");
+          setNote("");
+        }
         setQueueEntries(await readOfflineQueue(webext.storage.local));
         toast.success(message);
         return;
@@ -1045,9 +1050,11 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             : effectiveMode === "page_as_seen"
               ? "Page saved as seen."
               : "Saved to Triage Inbox.";
-      setOutcome({ message, portalUrl: submitted.portalUrl });
-      setSelectionText("");
-      setNote("");
+      if (submissionGen === tabGenRef.current) {
+        setOutcome({ message, portalUrl: submitted.portalUrl });
+        setSelectionText("");
+        setNote("");
+      }
       toast.success(message);
     } catch (error) {
       if (error instanceof ExtensionApiError && error.isAuthError) {
@@ -1097,11 +1104,13 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         );
         scheduleQueueRetryAlarm(webext);
         setQueueEntries(await readOfflineQueue(webext.storage.local));
-        setOutcome({
-          message: "Saved to offline queue. Will sync automatically.",
-          portalUrl: null,
-          queuedOffline: true,
-        });
+        if (submissionGen === tabGenRef.current) {
+          setOutcome({
+            message: "Saved to offline queue. Will sync automatically.",
+            portalUrl: null,
+            queuedOffline: true,
+          });
+        }
         toast.info("Offline: saved to retry queue.");
       } else {
         toast.error(
@@ -1123,6 +1132,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       return;
     }
     setSaving(true);
+    const submissionGen = tabGenRef.current;
     const chosenProjectId =
       selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
     const trimmedText = textValue.trim();
@@ -1161,10 +1171,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           );
           return;
         }
-        setSelectionText("");
-        setNote("");
-        setQuickHighlightText("");
-        setQuickHighlightNote("");
+        if (submissionGen === tabGenRef.current) {
+          setSelectionText("");
+          setNote("");
+          setQuickHighlightText("");
+          setQuickHighlightNote("");
+        }
         setQueueEntries(await readOfflineQueue(webext.storage.local));
         toast.success(
           parsed.data.queuedOffline
@@ -1185,10 +1197,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         },
         effectiveFetch,
       );
-      setSelectionText("");
-      setNote("");
-      setQuickHighlightText("");
-      setQuickHighlightNote("");
+      if (submissionGen === tabGenRef.current) {
+        setSelectionText("");
+        setNote("");
+        setQuickHighlightText("");
+        setQuickHighlightNote("");
+      }
       toast.success("Saved as Standalone Highlight.");
     } catch (error) {
       if (error instanceof ExtensionApiError && error.isAuthError) {
@@ -1246,6 +1260,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       return;
     }
     setSaving(true);
+    const submissionGen = tabGenRef.current;
     const trimmedText = quickHighlightText.trim();
     const trimmedNote =
       quickHighlightNote.trim().length > 0
@@ -1283,23 +1298,25 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           );
           return;
         }
-        if (
-          parsed.data.highlightId !== null &&
-          parsed.data.highlightId !== undefined
-        ) {
-          setPageHighlights((prev) => [
-            {
-              id: parsed.data.highlightId ?? `hl-${Date.now()}`,
-              text: trimmedText,
-              note: trimmedNote ?? null,
-              color: "amber",
-              createdAt: new Date().toISOString(),
-            },
-            ...prev,
-          ]);
+        if (submissionGen === tabGenRef.current) {
+          if (
+            parsed.data.highlightId !== null &&
+            parsed.data.highlightId !== undefined
+          ) {
+            setPageHighlights((prev) => [
+              {
+                id: parsed.data.highlightId ?? `hl-${Date.now()}`,
+                text: trimmedText,
+                note: trimmedNote ?? null,
+                color: "amber",
+                createdAt: new Date().toISOString(),
+              },
+              ...prev,
+            ]);
+          }
+          setQuickHighlightText("");
+          setQuickHighlightNote("");
         }
-        setQuickHighlightText("");
-        setQuickHighlightNote("");
         setQueueEntries(await readOfflineQueue(webext.storage.local));
         toast.success(
           parsed.data.queuedOffline
@@ -1321,18 +1338,20 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           },
           effectiveFetch,
         );
-        setPageHighlights((prev) => [
-          {
-            id: created.highlight.id,
-            text: created.highlight.text,
-            note: created.highlight.note,
-            color: "amber",
-            createdAt: new Date().toISOString(),
-          },
-          ...prev,
-        ]);
-        setQuickHighlightText("");
-        setQuickHighlightNote("");
+        if (submissionGen === tabGenRef.current) {
+          setPageHighlights((prev) => [
+            {
+              id: created.highlight.id,
+              text: created.highlight.text,
+              note: created.highlight.note,
+              color: "amber",
+              createdAt: new Date().toISOString(),
+            },
+            ...prev,
+          ]);
+          setQuickHighlightText("");
+          setQuickHighlightNote("");
+        }
         toast.success("Highlight saved.");
       } else {
         const effectiveMode = pageAsSeen ? "page_as_seen" : "url_only";
@@ -1360,16 +1379,18 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             },
             effectiveFetch,
           );
-          setPageHighlights((prev) => [
-            {
-              id: created.highlight.id,
-              text: created.highlight.text,
-              note: created.highlight.note,
-              color: "amber",
-              createdAt: new Date().toISOString(),
-            },
-            ...prev,
-          ]);
+          if (submissionGen === tabGenRef.current) {
+            setPageHighlights((prev) => [
+              {
+                id: created.highlight.id,
+                text: created.highlight.text,
+                note: created.highlight.note,
+                color: "amber",
+                createdAt: new Date().toISOString(),
+              },
+              ...prev,
+            ]);
+          }
           toast.success("Page and highlight saved.");
         } else {
           await enqueuePageCapture(
@@ -1394,8 +1415,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           setQueueEntries(await readOfflineQueue(webext.storage.local));
           toast.success("Page saved; highlight queued for extraction.");
         }
-        setQuickHighlightText("");
-        setQuickHighlightNote("");
+        if (submissionGen === tabGenRef.current) {
+          setQuickHighlightText("");
+          setQuickHighlightNote("");
+        }
       }
     } catch (error) {
       if (error instanceof ExtensionApiError && error.isAuthError) {

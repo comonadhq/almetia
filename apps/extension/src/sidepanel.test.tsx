@@ -372,4 +372,153 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
       ).toBe("");
     });
   });
+
+  test("ignores in-flight Highlight save page-local state updates after switching tabs in Sidepanel", async () => {
+    const mock = installSidepanelMock({
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_sidepanel_stale_save",
+      },
+    });
+
+    let resolveHighlightPost: ((resp: Response) => void) | undefined;
+    const highlightPostStarted = new Promise<void>((resolve) => {
+      const fetchImpl: FetchLike = async (url, init) => {
+        if (url.includes("/v1/projects")) {
+          return new Response(JSON.stringify({ projects: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/v1/documents?url=") && url.includes("deep-work")) {
+          return new Response(
+            JSON.stringify({
+              documents: [
+                {
+                  id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                  title: "Deep Work Essay",
+                  canonicalUrl: "https://example.invalid/deep-work",
+                  readingStatus: "inbox",
+                  fetchStatus: "ready",
+                },
+              ],
+              nextCursor: null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/v1/documents?url=")) {
+          return new Response(
+            JSON.stringify({ documents: [], nextCursor: null }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/v1/documents/detail")) {
+          return new Response(
+            JSON.stringify({
+              document: {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                title: "Deep Work Essay",
+                canonicalUrl: "https://example.invalid/deep-work",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+              highlights: [],
+              projects: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/highlights") && init?.method === "POST") {
+          resolve();
+          return await new Promise<Response>((res) => {
+            resolveHighlightPost = res;
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      render(<ClipperSidepanel fetchImpl={fetchImpl} />);
+    });
+
+    const readFieldValue = (el: HTMLElement): string => {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        return el.value;
+      }
+      throw new Error("Expected input or textarea element");
+    };
+
+    await waitFor(() => {
+      expect(screen.getByText("Deep Work Essay")).toBeTruthy();
+      expect(screen.getByText("Saved")).toBeTruthy();
+    });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("tab", { name: /Highlights/i }));
+    await user.type(
+      screen.getByPlaceholderText("Paste or select a passage..."),
+      "Passage from Page A",
+    );
+    await user.type(
+      screen.getByPlaceholderText("Optional note..."),
+      "Note from Page A",
+    );
+    await user.click(screen.getByRole("button", { name: "Save highlight" }));
+    await highlightPostStarted;
+
+    mock.switchTab({
+      id: 206,
+      windowId: 2,
+      url: "https://example.invalid/page-b/",
+      title: "Page B Article",
+    });
+
+    await waitFor(() => {
+      expect(
+        readFieldValue(
+          screen.getByPlaceholderText("Paste or select a passage..."),
+        ),
+      ).toBe("");
+    });
+
+    await user.type(
+      screen.getByPlaceholderText("Paste or select a passage..."),
+      "Draft on Page B",
+    );
+    await user.type(
+      screen.getByPlaceholderText("Optional note..."),
+      "Note for Page B",
+    );
+
+    resolveHighlightPost?.(
+      new Response(
+        JSON.stringify({
+          highlight: {
+            id: "hl-page-a-late",
+            documentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            text: "Passage from Page A",
+            note: "Note from Page A",
+          },
+          deduplicated: false,
+          recallCardCreated: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    await waitFor(() => {
+      const saveBtn = screen.getByRole("button", { name: "Save highlight" });
+      expect(saveBtn.hasAttribute("disabled")).toBe(false);
+    });
+
+    expect(screen.queryByText(/Passage from Page A/)).toBeNull();
+    expect(
+      readFieldValue(
+        screen.getByPlaceholderText("Paste or select a passage..."),
+      ),
+    ).toBe("Draft on Page B");
+    expect(
+      readFieldValue(screen.getByPlaceholderText("Optional note...")),
+    ).toBe("Note for Page B");
+  });
 });
