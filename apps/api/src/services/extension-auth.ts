@@ -72,7 +72,6 @@ function constantTimeEqualsUtf8(left: string, right: string): boolean {
   return timingSafeEqual(leftBuf, rightBuf);
 }
 
-/** Validates extension redirect allowlist and Space status for `/extension/connect` before consent or Deny. */
 export function inspectExtensionConnect(
   principal: SpacePrincipal,
   input: ExtensionInspectInput,
@@ -97,7 +96,6 @@ export function inspectExtensionConnect(
   };
 }
 
-/** Mints a 120 s hashed S256 PKCE extension authorization code for an allowlisted redirect URI. */
 export async function authorizeExtensionConnect(
   spaceDb: SpaceDb,
   principal: SpacePrincipal,
@@ -164,7 +162,6 @@ export async function authorizeExtensionConnect(
   };
 }
 
-/** Atomically verifies and consumes an extension PKCE code, burning mismatches and revoking PATs on replay. */
 export async function exchangeExtensionCode(
   spaceDb: SpaceDb,
   input: ExtensionTokenExchangeInput,

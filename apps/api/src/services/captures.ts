@@ -1839,7 +1839,7 @@ export async function createPageCapture(
       const sourceUrl = item.sourceUrl.trim();
       if (seenSourceUrls.has(sourceUrl)) continue;
       seenSourceUrls.add(sourceUrl);
-      dedupUploaded.push({ sourceUrl, mediaId: item.mediaId });
+      dedupUploaded.push({ sourceUrl, mediaId: item.mediaId.toLowerCase() });
     }
     normalizedUploadedMedia = dedupUploaded;
     normalizedRemoteMediaUrls = Array.from(

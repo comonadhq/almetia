@@ -30,7 +30,7 @@ const BROWSER_LABELS: Readonly<Record<ExtensionBrowser, string>> = {
 };
 
 const SCOPE_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  "space:read": "Read workspace profile and settings",
+  "space:read": "Read Space profile and settings",
   "documents:read": "Check whether a URL is already saved",
   "documents:write": "Save pages and update document state",
   "highlights:read": "Read highlights on saved pages",
@@ -120,8 +120,7 @@ export function ExtensionConnectConsent({
         <CardHeader>
           <CardTitle level={2}>Connect browser extension</CardTitle>
           <CardDescription>
-            Verifying the extension redirect address and workspace
-            permissions...
+            Verifying the extension redirect address and Space permissions...
           </CardDescription>
         </CardHeader>
         <CardContent>
