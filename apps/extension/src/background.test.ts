@@ -121,7 +121,7 @@ const VALID_CONFIG: ExtensionConfig = {
   authStatus: "valid",
 };
 
-describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHLIGHT-1]", () => {
+describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHLIGHT-1] [control:b10-background-controller]", () => {
   test("queues page_as_seen offline on network failure, schedules alarms, and flushes cleanly on alarm wake", async () => {
     const env = createFakeBackgroundEnv(VALID_CONFIG);
     const payloadStore = createMemoryPayloadStore();

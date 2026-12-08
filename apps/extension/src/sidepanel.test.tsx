@@ -1,0 +1,224 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { type FetchLike, STORAGE_KEY_CONFIG } from "./lib/clipper";
+import { STORAGE_KEY_OFFLINE_QUEUE } from "./lib/offline-queue";
+import { cleanup, render, screen, userEvent, waitFor } from "./test/setup";
+
+const { ClipperSidepanel } = await import("./sidepanel");
+
+afterEach(cleanup);
+
+function installSidepanelMock(stored: Record<string, unknown>) {
+  const store = new Map<string, unknown>(Object.entries(stored));
+  const messagesSent: unknown[] = [];
+
+  const mockChrome: WebExtApi = {
+    storage: {
+      local: {
+        async get(keys) {
+          const list =
+            typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
+          const out: Record<string, unknown> = {};
+          for (const k of list) {
+            if (store.has(k)) out[k] = store.get(k);
+          }
+          return out;
+        },
+        async set(items) {
+          for (const [k, v] of Object.entries(items)) store.set(k, v);
+        },
+        async remove(keys) {
+          const list = typeof keys === "string" ? [keys] : keys;
+          for (const k of list) store.delete(k);
+        },
+      },
+    },
+    tabs: {
+      async query() {
+        return [
+          {
+            id: 99,
+            windowId: 2,
+            url: "https://example.invalid/deep-work/",
+            title: "Deep Work Essay",
+          },
+        ];
+      },
+    },
+    scripting: {
+      async executeScript() {
+        return [];
+      },
+    },
+    contextMenus: {
+      async removeAll() {},
+      create() {},
+      onClicked: { addListener() {} },
+    },
+    commands: { onCommand: { addListener() {} } },
+    action: {
+      async setBadgeText() {},
+      async setBadgeBackgroundColor() {},
+    },
+    runtime: {
+      onInstalled: { addListener() {} },
+      async sendMessage(message) {
+        messagesSent.push(message);
+        return { ok: true };
+      },
+    },
+  };
+
+  Reflect.set(globalThis, "chrome", mockChrome);
+  return { store, messagesSent };
+}
+
+describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () => {
+  test("loads existing cross-device Document and Highlights, triggers on-page injection, and renders offline Queue actions", async () => {
+    const docId = "55555555-5555-4555-8555-555555555555";
+    const { messagesSent } = installSidepanelMock({
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_sidepanel_token",
+        authMethod: "pkce",
+        authStatus: "valid",
+      },
+      [STORAGE_KEY_OFFLINE_QUEUE]: [
+        {
+          id: "q-1",
+          idempotencyKey: "ext:q-1",
+          kind: "page_capture",
+          status: "paused_auth",
+          url: "https://example.invalid/queued-post",
+          title: "Queued Post",
+          mode: "page_as_seen",
+          projectId: null,
+          fallbackToInbox: true,
+          readingStatus: "inbox",
+          payloadBlobKey: null,
+          uploadedMedia: [],
+          remoteMediaUrls: [],
+          documentId: null,
+          captureEventId: null,
+          attempts: 1,
+          maxAttempts: 8,
+          nextAttemptAt: 0,
+          lastError: "Token expired",
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        },
+      ],
+    });
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                id: docId,
+                title: "Deep Work Essay",
+                canonicalUrl: "https://example.invalid/deep-work",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents/detail")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: docId,
+              title: "Deep Work Essay",
+              canonicalUrl: "https://example.invalid/deep-work",
+              readingStatus: "inbox",
+              fetchStatus: "ready",
+            },
+            highlights: [
+              {
+                id: "hl-side-1",
+                text: "Deliberate practice requires uninterrupted blocks.",
+                note: "Weekly loop",
+                color: "amber",
+                createdAt: "2026-12-08T20:00:00.000Z",
+              },
+            ],
+            assignedProjects: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const user = userEvent.setup();
+    render(<ClipperSidepanel fetchImpl={fetchImpl} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Saved")).toBeTruthy();
+      expect(screen.getByText("1 queued")).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Highlights/ }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Deliberate practice requires uninterrupted blocks."),
+      ).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Show on page" }));
+    expect(messagesSent).toEqual([
+      {
+        type: "almetia:inject_highlights",
+        tabId: 99,
+        highlights: [
+          {
+            id: "hl-side-1",
+            text: "Deliberate practice requires uninterrupted blocks.",
+            note: "Weekly loop",
+            color: "amber",
+          },
+        ],
+      },
+    ]);
+
+    await user.click(screen.getByRole("tab", { name: /Queue/ }));
+    await waitFor(() => {
+      expect(screen.getByText("Queued Post")).toBeTruthy();
+      expect(screen.getByText("Reconnect")).toBeTruthy();
+    });
+  });
+
+  test("renders Reconnect banner when stored token is expired and Billing banner when Space is lapsed", async () => {
+    installSidepanelMock({
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_expired_token",
+        expiresAt: "2020-01-01T00:00:00.000Z",
+        authStatus: "expired",
+      },
+    });
+
+    render(
+      <ClipperSidepanel
+        fetchImpl={async () => new Response("{}", { status: 200 })}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Extension session expired")).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Reconnect with Almetia" }),
+      ).toBeTruthy();
+    });
+  });
+});

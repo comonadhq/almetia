@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "specs": ["formal/b10-web-extension-contract.md"],
+  "tests": [
+    "apps/extension/src/build.test.ts",
+    "apps/extension/src/lib/auth.test.ts",
+    "apps/extension/src/lib/clipper.test.ts",
+    "apps/extension/src/lib/dom-capture.test.ts",
+    "apps/extension/src/lib/offline-queue.test.ts",
+    "apps/extension/src/lib/page-highlights.test.ts",
+    "apps/extension/src/background.test.ts",
+    "apps/extension/src/popup.test.tsx",
+    "apps/extension/src/sidepanel.test.tsx",
+    "apps/api/src/doors.test.ts",
+    "tooling/ui-controls.test.ts",
+    "tooling/ui-tokens.test.ts",
+    "tooling/e2e/pilot-m7/youtube.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B10-BUILD-1",
+      "controls": ["b10-multi-browser-build"]
+    },
+    {
+      "criterion": "B10-BUILD-2",
+      "controls": [
+        "b10-multi-browser-build",
+        "raw-controls",
+        "token-drift",
+        "b26-youtube-ui"
+      ]
+    },
+    {
+      "criterion": "B10-AUTH-1",
+      "controls": ["b10-extension-auth"]
+    },
+    {
+      "criterion": "B10-AUTH-2",
+      "controls": ["b10-extension-auth", "b10-offline-queue"]
+    },
+    {
+      "criterion": "B10-LOOKUP-1",
+      "controls": ["b10-documents-url-lookup"]
+    },
+    {
+      "criterion": "B10-CAPTURE-1",
+      "controls": ["b10-dom-and-highlights"]
+    },
+    {
+      "criterion": "B10-QUEUE-1",
+      "controls": ["b10-offline-queue", "b10-background-controller"]
+    },
+    {
+      "criterion": "B10-HIGHLIGHT-1",
+      "controls": ["b10-page-highlights", "b10-background-controller"]
+    },
+    {
+      "criterion": "B10-UI-1",
+      "controls": [
+        "b10-popup-ui",
+        "b10-sidepanel-ui",
+        "raw-controls",
+        "token-drift"
+      ]
+    },
+    {
+      "criterion": "B10-DOCS-1",
+      "controls": ["b10-multi-browser-build"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "Preserves existing DOOR-1 rate-limit and JSON guard assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves existing B02 Today-Review parity assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves existing B02 Today doors RLS assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves existing B02 Library paging filter assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "Preserves existing B05 Highlights cursor paging assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "Preserves existing B09 captures.page 3-door assertions in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "token-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing token CSS writer idempotency check in tooling/ui-tokens.test.ts."
+    },
+    {
+      "control": "b26-youtube-canon",
+      "kind": "regression",
+      "reason": "Preserves existing B26 YouTube canonicalization check in tooling/e2e/pilot-m7/youtube.test.ts."
+    },
+    {
+      "control": "b26-youtube-oembed",
+      "kind": "regression",
+      "reason": "Preserves existing B26 YouTube oEmbed check in tooling/e2e/pilot-m7/youtube.test.ts."
+    },
+    {
+      "control": "b26-youtube-transcript",
+      "kind": "regression",
+      "reason": "Preserves existing B26 YouTube transcript attach check in tooling/e2e/pilot-m7/youtube.test.ts."
+    }
+  ]
+}

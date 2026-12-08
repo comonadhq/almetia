@@ -10,7 +10,7 @@ import {
   type SelectionToolbarSaveEvent,
 } from "./page-highlights";
 
-describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [criterion:B10-HIGHLIGHT-1]", () => {
+describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [criterion:B10-HIGHLIGHT-1] [control:b10-page-highlights]", () => {
   test("matches TextQuoteSelector across inline markup, disambiguates duplicates via prefix/suffix, and wraps/unwraps marks idempotently", () => {
     const dom = new JSDOM(
       `<!doctype html>

@@ -1,4 +1,5 @@
 import { GEIST_TOKENS } from "@almetia/ui/tokens";
+import { z } from "zod";
 import {
   authenticateExtension,
   isExtensionTokenExpired,
@@ -78,6 +79,22 @@ function decodeBase64ToBytes(encoded: string): Uint8Array {
   }
   return bytes;
 }
+
+const RawTabDomPayloadSchema = z.object({
+  snapshot: z.object({
+    mode: z.enum(["page_as_seen", "url_only"]),
+    html: z.string().nullable(),
+    htmlByteSize: z.number().int().nonnegative(),
+    candidateImageUrls: z.array(z.string()),
+    truncatedToUrlOnly: z.boolean(),
+  }),
+  encodedImages: z.array(
+    z.object({
+      sourceUrl: z.string(),
+      base64: z.string(),
+    }),
+  ),
+});
 
 async function captureTabDomAndMediaViaScripting(
   api: WebExtApi,
@@ -249,8 +266,9 @@ async function captureTabDomAndMediaViaScripting(
         };
       },
     });
-    const raw = results[0]?.result;
-    if (raw === undefined || raw === null) return null;
+    const parsed = RawTabDomPayloadSchema.safeParse(results[0]?.result);
+    if (!parsed.success) return null;
+    const raw = parsed.data;
     const fetchedImages: FetchedPageImage[] = raw.encodedImages.map(
       (entry) => ({
         sourceUrl: entry.sourceUrl,

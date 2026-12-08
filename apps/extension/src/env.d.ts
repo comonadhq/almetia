@@ -146,9 +146,9 @@ interface WebExtApi {
     >;
   };
   readonly scripting: {
-    executeScript<T, A extends readonly unknown[] = []>(
+    executeScript<T = unknown, A extends readonly unknown[] = []>(
       injection: WebExtScriptInjection<T, A>,
-    ): Promise<WebExtInjectionResult<T>[]>;
+    ): Promise<WebExtInjectionResult<unknown>[]>;
   };
   readonly contextMenus: {
     removeAll(): Promise<void>;

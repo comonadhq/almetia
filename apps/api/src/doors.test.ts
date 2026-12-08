@@ -3477,7 +3477,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     }
   });
 
-  test("filters documents.list by canonical url across REST, tRPC, and MCP while honoring RLS [criterion:B10-LOOKUP-1]", async () => {
+  test("filters documents.list by canonical url across REST, tRPC, and MCP while honoring RLS [criterion:B10-LOOKUP-1] [control:b10-documents-url-lookup]", async () => {
     const USER_URL = "aaaa9011-1111-4111-8111-111111111111";
     const USER_OTHER = "aaaa9012-2222-4222-8222-222222222222";
     await spaceDb.client`

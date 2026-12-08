@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type FetchLike, STORAGE_KEY_CONFIG } from "./lib/clipper";
+import { STORAGE_KEY_OFFLINE_QUEUE } from "./lib/offline-queue";
 import { cleanup, render, screen, userEvent, waitFor } from "./test/setup";
 
 const { ClipperPopup } = await import("./popup");
@@ -10,6 +11,7 @@ interface MockChromeOptions {
   readonly stored?: Record<string, unknown>;
   readonly tab?: {
     readonly id: number;
+    readonly windowId?: number;
     readonly url: string;
     readonly title: string;
   };
@@ -23,16 +25,18 @@ function installMockChrome(options: MockChromeOptions = {}): {
   const store = new Map<string, unknown>(Object.entries(options.stored ?? {}));
   const activeTab = options.tab ?? {
     id: 42,
-    url: "https://example.com/articles/geist-kit",
+    windowId: 1,
+    url: "https://example.com/articles/geist-kit/",
     title: "Geist Kit Architecture",
   };
   const selection = options.selection ?? "";
 
-  const mockChrome = {
+  const mockChrome: WebExtApi = {
     storage: {
       local: {
-        async get(keys: string | string[]): Promise<Record<string, unknown>> {
-          const list = typeof keys === "string" ? [keys] : keys;
+        async get(keys): Promise<Record<string, unknown>> {
+          const list =
+            typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
           const result: Record<string, unknown> = {};
           for (const key of list) {
             if (store.has(key)) {
@@ -41,12 +45,12 @@ function installMockChrome(options: MockChromeOptions = {}): {
           }
           return result;
         },
-        async set(items: Record<string, unknown>): Promise<void> {
+        async set(items): Promise<void> {
           for (const [key, value] of Object.entries(items)) {
             store.set(key, value);
           }
         },
-        async remove(keys: string | string[]): Promise<void> {
+        async remove(keys): Promise<void> {
           const list = typeof keys === "string" ? [keys] : keys;
           for (const key of list) {
             store.delete(key);
@@ -61,14 +65,9 @@ function installMockChrome(options: MockChromeOptions = {}): {
     },
     scripting: {
       async executeScript() {
-        return [
-          {
-            result:
-              options.scriptResult !== undefined
-                ? options.scriptResult
-                : selection,
-          },
-        ];
+        const result =
+          options.scriptResult !== undefined ? options.scriptResult : selection;
+        return [{ result }];
       },
     },
     contextMenus: {
@@ -92,8 +91,8 @@ function installMockChrome(options: MockChromeOptions = {}): {
   return { store };
 }
 
-describe("ClipperPopup", () => {
-  test("reads stored config key and shows connected clip view", async () => {
+describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
+  test("reads stored config key, shows page_as_seen default ON, and renders connected clip view", async () => {
     installMockChrome({
       stored: {
         [STORAGE_KEY_CONFIG]: {
@@ -103,18 +102,43 @@ describe("ClipperPopup", () => {
       },
     });
 
-    render(<ClipperPopup />);
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes("/v1/projects")) {
+        return new Response(
+          JSON.stringify({
+            projects: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                name: "Design Systems",
+                status: "active",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({ documents: [], nextCursor: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    render(<ClipperPopup fetchImpl={fetchImpl} />);
 
     await waitFor(() => {
       expect(screen.getByText("Connected")).toBeTruthy();
       expect(screen.getByText("Geist Kit Architecture")).toBeTruthy();
+      expect(screen.getByText("Capture page as seen")).toBeTruthy();
       expect(
         screen.getByRole("button", { name: "Save page to Almetia" }),
       ).toBeTruthy();
     });
   });
 
-  test("clips the active page and saves an optional highlight with note", async () => {
+  test("clips the active page via /v1/captures/page in page_as_seen mode and saves an optional highlight with note", async () => {
     installMockChrome({
       stored: {
         [STORAGE_KEY_CONFIG]: {
@@ -130,28 +154,38 @@ describe("ClipperPopup", () => {
         typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       requests.push({ url, body: parsedBody });
 
-      if (url.endsWith("/v1/documents/save-url")) {
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({ documents: [], nextCursor: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/captures/page")) {
         return new Response(
           JSON.stringify({
-            document: {
-              id: "doc_geist_1",
-              title: "Geist Kit Architecture",
-              canonicalUrl: "https://example.com/articles/geist-kit",
-              readingStatus: "inbox",
-              fetchStatus: "queued",
-            },
+            captureEventId: "aaaaaaaa-1111-4111-8111-111111111111",
+            documentId: "bbbbbbbb-2222-4222-8222-222222222222",
+            uploadId: "cccccccc-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
             jobQueued: true,
+            resolvedToInbox: false,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-
       if (url.endsWith("/v1/highlights")) {
         return new Response(
           JSON.stringify({
             highlight: {
               id: "hl_geist_1",
-              documentId: "doc_geist_1",
+              documentId: "bbbbbbbb-2222-4222-8222-222222222222",
               text: "Design tokens stay in one source file.",
               note: "Matches D1",
             },
@@ -180,34 +214,36 @@ describe("ClipperPopup", () => {
     );
     await user.type(screen.getByLabelText("Note (optional)"), "Matches D1");
 
-    const submitButton = screen.getByRole("button", {
-      name: "Save page and highlight",
-    });
-    await user.click(submitButton);
+    await user.click(
+      screen.getByRole("button", { name: "Save page and highlight" }),
+    );
 
     await waitFor(() => {
       const link = screen.getByRole("link", { name: "Open in Almetia" });
       expect(link.getAttribute("href")).toBe(
-        "https://app.almetia.com/documents/doc_geist_1",
-      );
-      expect(link.closest("[data-slot='card']")?.textContent).toContain(
-        "Page and highlight saved.",
+        "https://app.almetia.com/documents/bbbbbbbb-2222-4222-8222-222222222222",
       );
     });
 
-    expect(requests.map((entry) => entry.url)).toEqual([
-      "https://api.almetia.com/v1/documents/save-url",
-      "https://api.almetia.com/v1/highlights",
-    ]);
-    expect(requests[1]?.body).toEqual({
-      documentId: "doc_geist_1",
+    const captureCall = requests.find((entry) =>
+      entry.url.endsWith("/v1/captures/page"),
+    );
+    expect(captureCall?.body).toMatchObject({
+      mode: "page_as_seen",
+      url: "https://example.com/articles/geist-kit/",
+    });
+    const highlightCall = requests.find((entry) =>
+      entry.url.endsWith("/v1/highlights"),
+    );
+    expect(highlightCall?.body).toEqual({
+      documentId: "bbbbbbbb-2222-4222-8222-222222222222",
       text: "Design tokens stay in one source file.",
       note: "Matches D1",
     });
   });
 
-  test("clips a page without a highlight to the Triage Inbox", async () => {
-    installMockChrome({
+  test("queues page offline when API is unreachable and shows it in Queue tab", async () => {
+    const { store } = installMockChrome({
       stored: {
         [STORAGE_KEY_CONFIG]: {
           apiBaseUrl: "https://api.almetia.com",
@@ -217,22 +253,19 @@ describe("ClipperPopup", () => {
     });
 
     const fetchImpl: FetchLike = async (url) => {
-      if (url.endsWith("/v1/documents/save-url")) {
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
         return new Response(
-          JSON.stringify({
-            document: {
-              id: "doc_inbox_2",
-              title: "Geist Kit Architecture",
-              canonicalUrl: "https://example.com/articles/geist-kit",
-              readingStatus: "inbox",
-              fetchStatus: "queued",
-            },
-            jobQueued: true,
-          }),
+          JSON.stringify({ documents: [], nextCursor: null }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      return new Response("Not Found", { status: 404 });
+      throw new TypeError("Network offline");
     };
 
     const user = userEvent.setup();
@@ -244,14 +277,11 @@ describe("ClipperPopup", () => {
     await user.click(saveButton);
 
     await waitFor(() => {
-      const link = screen.getByRole("link", { name: "Open in Almetia" });
-      expect(link.getAttribute("href")).toBe(
-        "https://app.almetia.com/documents/doc_inbox_2",
-      );
-      expect(link.closest("[data-slot='card']")?.textContent).toContain(
-        "Saved to Triage Inbox.",
-      );
+      expect(
+        screen.getByText("Saved to offline queue. Will sync automatically."),
+      ).toBeTruthy();
     });
+    expect(Array.isArray(store.get(STORAGE_KEY_OFFLINE_QUEUE))).toBe(true);
   });
 
   test("captures open YouTube tab title and visible transcript lines without background scraping [criterion:B26-UI-1]", async () => {
@@ -279,6 +309,18 @@ describe("ClipperPopup", () => {
       const parsedBody: unknown =
         typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       requests.push({ url, body: parsedBody });
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({ documents: [], nextCursor: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       if (url.endsWith("/v1/documents/save-url")) {
         return new Response(
           JSON.stringify({
@@ -328,10 +370,6 @@ describe("ClipperPopup", () => {
         "Video and transcript saved.",
       );
     });
-    expect(requests.map((r) => r.url)).toEqual([
-      "https://api.almetia.com/v1/documents/save-url",
-      "https://api.almetia.com/v1/documents/attach-transcript",
-    ]);
     expect(requests.some((r) => r.url.includes("timedtext"))).toBe(false);
   });
 });

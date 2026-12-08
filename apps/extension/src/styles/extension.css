@@ -1,6 +1,6 @@
 @import "@almetia/ui/styles/globals.css";
-@source "../../../packages/ui/src";
-@source "./";
+@source "../../../../packages/ui/src";
+@source "../";
 
 @font-face {
   font-family: "Geist";
@@ -25,8 +25,21 @@
 
 html,
 body {
-  width: 360px;
-  min-height: 220px;
   margin: 0;
+  padding: 0;
+  background-color: var(--ds-background-100);
+  color: var(--ds-gray-1000);
   font-family: var(--ds-font-sans);
+}
+
+html[data-surface="popup"],
+html[data-surface="popup"] body {
+  width: 380px;
+  min-height: 280px;
+}
+
+html[data-surface="sidepanel"],
+html[data-surface="sidepanel"] body {
+  width: 100%;
+  min-height: 100vh;
 }

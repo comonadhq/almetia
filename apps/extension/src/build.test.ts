@@ -59,7 +59,7 @@ function extractFontFaceUrls(css: string): string[] {
   return urls;
 }
 
-describe("extension multi-browser build and manifest contract [control:b10-multi-browser-build] [criterion:B10-BUILD-1]", () => {
+describe("extension multi-browser build and manifest contract [control:b10-multi-browser-build] [criterion:B10-BUILD-1] [criterion:B10-BUILD-2] [criterion:B10-DOCS-1]", () => {
   test("builds Chrome, Edge, and Firefox MV3 bundles with distinct manifests, narrow permissions, and bundled Geist fonts", () => {
     const build = Bun.spawnSync(["bun", "scripts/build.ts"], {
       cwd: EXTENSION_ROOT,
@@ -113,8 +113,36 @@ describe("extension multi-browser build and manifest contract [control:b10-multi
         expect(manifest.browser_specific_settings).toBeUndefined();
       }
 
-      const cssPath = path.join(targetDir, "popup.css");
+      const cssPath = path.join(targetDir, "extension.css");
       expect(existsSync(cssPath)).toBe(true);
+      expect(existsSync(path.join(targetDir, "popup.html"))).toBe(true);
+      const popupJsPath = path.join(targetDir, "popup.js");
+      const sidepanelJsPath = path.join(targetDir, "sidepanel.js");
+      const backgroundJsPath = path.join(targetDir, "background.js");
+      const contentHighlightsPath = path.join(
+        targetDir,
+        "content-highlights.js",
+      );
+      expect(existsSync(popupJsPath)).toBe(true);
+      expect(existsSync(path.join(targetDir, "sidepanel.html"))).toBe(true);
+      expect(existsSync(sidepanelJsPath)).toBe(true);
+      expect(existsSync(backgroundJsPath)).toBe(true);
+      expect(existsSync(contentHighlightsPath)).toBe(true);
+      const maxAmoBytes = 4 * 1024 * 1024;
+      for (const jsFile of [
+        popupJsPath,
+        sidepanelJsPath,
+        backgroundJsPath,
+        contentHighlightsPath,
+      ]) {
+        expect(statSync(jsFile).size).toBeLessThan(maxAmoBytes);
+      }
+      const contentScriptText = readFileSync(
+        contentHighlightsPath,
+        "utf8",
+      ).trim();
+      expect(contentScriptText.startsWith("(()=>{")).toBe(true);
+      expect(contentScriptText.endsWith("})();")).toBe(true);
       const css = readFileSync(cssPath, "utf8");
       expect(css).toContain("@font-face");
       expect(css).toContain("--font-geist-sans");
@@ -131,6 +159,19 @@ describe("extension multi-browser build and manifest contract [control:b10-multi
         expect(statSync(assetPath).size).toBeGreaterThan(0);
       }
     }
+
+    const docsPath = path.resolve(
+      EXTENSION_ROOT,
+      "../docs/content/docs/web-clipper.mdx",
+    );
+    expect(existsSync(docsPath)).toBe(true);
+    const docsContent = readFileSync(docsPath, "utf8");
+    expect(docsContent).toContain("Chrome");
+    expect(docsContent).toContain("Edge");
+    expect(docsContent).toContain("Firefox");
+    expect(docsContent).toContain("/extension/connect");
+    expect(docsContent).toContain("Capture page as seen");
+    expect(docsContent).toContain("Sidepanel");
   });
 
   test("normalizes exact /almetia redirect URI and detects browser targets cleanly", () => {

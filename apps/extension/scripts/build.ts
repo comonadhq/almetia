@@ -46,13 +46,13 @@ const GEIST_FONT_ASSETS = [
 
 await rm(distDir, { recursive: true, force: true });
 
-const cssSourcePath = path.join(srcDir, "popup.css");
+const cssSourcePath = path.join(srcDir, "styles", "extension.css");
 const cssSource = await readFile(cssSourcePath, "utf8");
 const processedCss = await postcss([
   tailwindcss({ base: rootDir, optimize: true }),
 ]).process(cssSource, {
   from: cssSourcePath,
-  to: path.join(distDir, "popup.css"),
+  to: path.join(distDir, "extension.css"),
 });
 
 for (const browserTarget of EXTENSION_BROWSERS) {
@@ -60,24 +60,36 @@ for (const browserTarget of EXTENSION_BROWSERS) {
   const targetFontsDir = path.join(targetDir, "fonts");
   await mkdir(targetFontsDir, { recursive: true });
 
-  const buildResult = await Bun.build({
+  const moduleBuildResult = await Bun.build({
     entrypoints: [
       path.join(srcDir, "background.ts"),
-      path.join(srcDir, "content-highlights.ts"),
       path.join(srcDir, "popup.tsx"),
+      path.join(srcDir, "sidepanel.tsx"),
     ],
     outdir: targetDir,
     target: "browser",
     format: "esm",
     splitting: false,
-    minify: false,
+    minify: true,
     define: {
       __ALMETIA_BROWSER_TARGET__: JSON.stringify(browserTarget),
     },
   });
 
-  if (!buildResult.success) {
-    for (const log of buildResult.logs) {
+  const contentBuildResult = await Bun.build({
+    entrypoints: [path.join(srcDir, "content-highlights.ts")],
+    outdir: targetDir,
+    target: "browser",
+    format: "iife",
+    splitting: false,
+    minify: true,
+    define: {
+      __ALMETIA_BROWSER_TARGET__: JSON.stringify(browserTarget),
+    },
+  });
+
+  if (!moduleBuildResult.success || !contentBuildResult.success) {
+    for (const log of [...moduleBuildResult.logs, ...contentBuildResult.logs]) {
       console.error(`[${browserTarget}]`, log);
     }
     process.exit(1);
@@ -87,7 +99,11 @@ for (const browserTarget of EXTENSION_BROWSERS) {
   for (const asset of GEIST_FONT_ASSETS) {
     await copyFile(asset.source, path.join(targetFontsDir, asset.filename));
   }
-  await writeFile(path.join(targetDir, "popup.css"), processedCss.css, "utf8");
+  await writeFile(
+    path.join(targetDir, "extension.css"),
+    processedCss.css,
+    "utf8",
+  );
   const manifest = buildExtensionManifest(browserTarget, {
     version: extensionVersion,
   });
