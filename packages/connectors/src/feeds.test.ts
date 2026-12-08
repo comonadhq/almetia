@@ -2900,4 +2900,87 @@ After.]]></description>
       ).toEqual(["https://example.test/base/p.png"]);
     }
   });
+
+  test("breaks out of preceding Type 6 HTML blocks when converting images on later lines", () => {
+    const laterLineImg = [
+      "# Top",
+      "",
+      "<div>",
+      '<img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const laterLinePicture = [
+      "# Top",
+      "",
+      "<div>",
+      '<picture><img src="p.png" alt="Figure"></picture>',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const multiLinePrefixImg = [
+      "# Top",
+      "",
+      "<div>",
+      "<p>Intro</p>",
+      '<img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const quotedLaterLineImg = [
+      "# Top",
+      "",
+      "> <div>",
+      '> <img src="p.png" alt="Figure">',
+      "> ",
+      "> # Keep Heading",
+      "> ",
+      "> </div>",
+    ].join("\n");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Later Line HTML Flow RSS</title>
+          <link>https://example.test/base/</link>
+          <item>
+            <guid>urn:rss:later-line-html:1</guid>
+            <title>Later Line Img</title>
+            <description><![CDATA[${laterLineImg}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:later-line-html:2</guid>
+            <title>Later Line Picture</title>
+            <description><![CDATA[${laterLinePicture}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:later-line-html:3</guid>
+            <title>Multi Line Prefix Img</title>
+            <description><![CDATA[${multiLinePrefixImg}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:later-line-html:4</guid>
+            <title>Quoted Later Line Img</title>
+            <description><![CDATA[${quotedLaterLineImg}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/base/feed.xml");
+    for (const entry of parsed.entries) {
+      const html = micromark(entry.markdownBody, { allowDangerousHtml: true });
+      expect(html).toContain("<h1>Keep Heading</h1>");
+      expect(html).toContain(
+        '<img src="https://example.test/base/p.png" alt="Figure"',
+      );
+      expect(
+        scanCommonMarkImageOccurrences(entry.markdownBody).map((o) => o.url),
+      ).toEqual(["https://example.test/base/p.png"]);
+    }
+  });
 });

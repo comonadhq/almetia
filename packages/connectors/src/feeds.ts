@@ -2983,19 +2983,16 @@ function hasMarkdownSyntaxInHtmlSpan(
   return false;
 }
 
-function startsWithOpenBlockHtmlTagOnLine(
-  markdown: string,
+function isInsidePrecedingHtmlFlow(
+  htmlFlowRanges: readonly { readonly start: number; readonly end: number }[],
   offset: number,
 ): boolean {
-  const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
-  const before = markdown.slice(lineStart, offset);
-  const rest = before.replace(
-    /^(?:(?:[ \t]*>[ \t]?)|(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+))*[ \t]*/,
-    "",
-  );
-  const openTagMatch = /^<([A-Za-z][A-Za-z0-9-]*)(?:[\s>]|$)/.exec(rest);
-  if (openTagMatch === null || openTagMatch[1] === undefined) return false;
-  return BLOCK_HTML_TAG_NAMES.has(openTagMatch[1].toLowerCase());
+  for (const range of htmlFlowRanges) {
+    if (range.start < offset && offset < range.end) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function findBalancedHtmlElementEnd(
@@ -3585,8 +3582,16 @@ function convertInlineHtmlImagesToMarkdown(
     readonly start: number;
     readonly end: number;
   }[] = [];
+  const htmlFlowRanges: { readonly start: number; readonly end: number }[] = [];
   for (const [kind, token] of events) {
     if (kind !== "enter") continue;
+    if (token.type === "htmlFlow") {
+      htmlFlowRanges.push({
+        start: token.start.offset + offsetShift,
+        end: token.end.offset + offsetShift,
+      });
+      continue;
+    }
     if (!SKIP_HTML_IMG_CONVERSION_TOKENS.has(token.type)) continue;
     const range = {
       start: token.start.offset + offsetShift,
@@ -3733,11 +3738,11 @@ function convertInlineHtmlImagesToMarkdown(
               continuationPrefix.length > 0
                 ? converted.replace(/\n/g, `\n${continuationPrefix}`)
                 : converted;
-            const prefixBreak =
-              tag.name === "picture" &&
-              startsWithOpenBlockHtmlTagOnLine(markdown, i)
-                ? `\n${continuationPrefix}\n${continuationPrefix}`
-                : "";
+            const prefixBreak = isInsidePrecedingHtmlFlow(htmlFlowRanges, i)
+              ? isAtBlockTagStart(markdown, i)
+                ? `\n${continuationPrefix}`
+                : `\n${continuationPrefix}\n${continuationPrefix}`
+              : "";
             edits.push({
               start: i,
               end: spanEnd,
@@ -3755,8 +3760,10 @@ function convertInlineHtmlImagesToMarkdown(
             allowListIndent,
           );
           const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
-          const prefixBreak = startsWithOpenBlockHtmlTagOnLine(markdown, i)
-            ? `\n${continuationPrefix}\n${continuationPrefix}`
+          const prefixBreak = isInsidePrecedingHtmlFlow(htmlFlowRanges, i)
+            ? isAtBlockTagStart(markdown, i)
+              ? `\n${continuationPrefix}`
+              : `\n${continuationPrefix}\n${continuationPrefix}`
             : "";
           edits.push({
             start: i,
