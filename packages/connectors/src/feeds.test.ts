@@ -739,4 +739,48 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(rssBody).not.toContain("rss-foreign-link.png");
     expect(rssBody).not.toContain("rss-wrong-case-mrss.png");
   });
+
+  test("matches CommonMark rules for blockquoted fences, code in image alt or title, next-line destinations, and lists after unmatched backticks", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>CommonMark Edge Feed</title>
+          <link>https://example.com/</link>
+          <item>
+            <title>Blockquoted Fence And Real Images</title>
+            <link>https://example.com/posts/cm-edge</link>
+            <guid>urn:cm:edge:1</guid>
+            <media:thumbnail url="https://cdn.example/bq-sample.png" />
+            <media:content medium="image" url="https://cdn.example/alt-bracket.png" />
+            <media:content medium="image" url="https://cdn.example/title-code.png" />
+            <media:content medium="image" url="https://cdn.example/nextline.png" />
+            <media:content medium="image" url="https://cdn.example/list-img.png" />
+            <description><![CDATA[> \`\`\`
+> ![Sample](https://cdn.example/bq-sample.png)
+> \`\`\`
+
+![Array \`a[0]\` and \`]\`](https://cdn.example/alt-bracket.png)
+
+![Chart](https://cdn.example/title-code.png "Title with \`code\`")
+
+![Nextline](
+  https://cdn.example/nextline.png
+)
+
+Intro with unmatched \`
+- ![List Img](https://cdn.example/list-img.png)
+- trailing \` tick]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body.startsWith("![](https://cdn.example/bq-sample.png)")).toBe(
+      true,
+    );
+    expect(body).not.toContain("![](https://cdn.example/alt-bracket.png)");
+    expect(body).not.toContain("![](https://cdn.example/title-code.png)");
+    expect(body).not.toContain("![](https://cdn.example/nextline.png)");
+    expect(body).not.toContain("![](https://cdn.example/list-img.png)");
+  });
 });

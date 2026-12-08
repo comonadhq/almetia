@@ -2080,4 +2080,63 @@ describe("@almetia/domain-ingestion", () => {
       "https://cdn.example/visible2.png",
     ]);
   });
+
+  test("extracts and rewrites images with code in alt or title, next-line destinations, unmatched backticks before lists, and ignores blockquoted fences", () => {
+    const md = [
+      "![The `foo` output](https://cdn.example/alt-code.png)",
+      "![Array `a[0]` and `]` value](https://cdn.example/alt-bracket.png)",
+      '![Chart](https://cdn.example/title-code.png "Title with `code`")',
+      "![Nextline](\n  https://cdn.example/nextline.png\n)",
+      "Intro with unmatched `",
+      "- ![List Img](https://cdn.example/list-img.png)",
+      "- trailing ` tick",
+      "",
+      "> ```",
+      "> ![Sample](https://cdn.example/bq-sample.png)",
+      "> ```",
+      "",
+      "![Visible](https://cdn.example/bq-visible.png)",
+      "`![In Code](https://cdn.example/in-code.png)`",
+      "![Fake `](https://cdn.example/fake-split.png)` text",
+    ].join("\n");
+
+    expect(extractMarkdownImageUrls(md)).toEqual([
+      "https://cdn.example/alt-code.png",
+      "https://cdn.example/alt-bracket.png",
+      "https://cdn.example/title-code.png",
+      "https://cdn.example/nextline.png",
+      "https://cdn.example/list-img.png",
+      "https://cdn.example/bq-visible.png",
+    ]);
+
+    const rewritten = rewriteMarkdownImageUrls(
+      md,
+      new Map([
+        [
+          "https://cdn.example/alt-code.png",
+          "almetia-media:11111111-1111-4111-8111-111111111111",
+        ],
+        [
+          "https://cdn.example/title-code.png",
+          "almetia-media:22222222-2222-4222-8222-222222222222",
+        ],
+        [
+          "https://cdn.example/nextline.png",
+          "almetia-media:33333333-3333-4333-8333-333333333333",
+        ],
+      ]),
+    );
+    expect(rewritten).toContain(
+      "![The `foo` output](almetia-media:11111111-1111-4111-8111-111111111111)",
+    );
+    expect(rewritten).toContain(
+      '![Chart](almetia-media:22222222-2222-4222-8222-222222222222 "Title with `code`")',
+    );
+    expect(rewritten).toContain(
+      "![Nextline](\n  almetia-media:33333333-3333-4333-8333-333333333333\n)",
+    );
+    expect(rewritten).toContain(
+      "> ![Sample](https://cdn.example/bq-sample.png)",
+    );
+  });
 });

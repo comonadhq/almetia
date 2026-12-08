@@ -458,56 +458,176 @@ function extractFeedEntryMediaImageUrls(
   return Array.from(urls);
 }
 
-function matchMarkdownFenceOpen(
-  markdown: string,
-  lineStart: number,
-): {
+export interface CommonMarkFenceOpen {
   readonly char: "`" | "~";
   readonly length: number;
   readonly lineEnd: number;
-} | null {
-  let lineEnd = markdown.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = markdown.length;
-  let lead = lineStart;
-  while (lead < lineEnd && lead - lineStart < 3 && markdown[lead] === " ") {
-    lead += 1;
+  readonly blockquoteDepth: number;
+}
+
+export interface CommonMarkImageOccurrence {
+  readonly url: string;
+  readonly fullStart: number;
+  readonly fullEnd: number;
+  readonly destStart: number;
+  readonly destEnd: number;
+  readonly angleBracketed: boolean;
+}
+
+function countPrecedingBackslashes(input: string, index: number): number {
+  let count = 0;
+  let i = index - 1;
+  while (i >= 0 && input[i] === "\\") {
+    count += 1;
+    i -= 1;
   }
-  const ch = markdown[lead];
-  if (ch !== "`" && ch !== "~") return null;
-  let run = lead;
-  while (run < lineEnd && markdown[run] === ch) run += 1;
-  const runLen = run - lead;
-  if (runLen < 3) return null;
-  const rest = markdown.slice(run, lineEnd);
-  if (ch === "`" && rest.includes("`")) return null;
-  return { char: ch, length: runLen, lineEnd };
+  return count;
+}
+
+function stripMarkdownBlockquotePrefix(
+  input: string,
+  lineStart: number,
+  lineEnd: number,
+): { readonly depth: number; readonly contentStart: number } {
+  let pos = lineStart;
+  let depth = 0;
+  while (pos < lineEnd) {
+    let lead = pos;
+    while (lead < lineEnd && lead - pos < 3 && input[lead] === " ") {
+      lead += 1;
+    }
+    if (lead < lineEnd && input[lead] === ">") {
+      depth += 1;
+      pos = lead + 1;
+      if (pos < lineEnd && input[pos] === " ") {
+        pos += 1;
+      }
+    } else {
+      break;
+    }
+  }
+  return { depth, contentStart: pos };
+}
+
+function getMarkdownLineBlockquoteDepth(input: string, index: number): number {
+  const lineStart = index === 0 ? 0 : input.lastIndexOf("\n", index - 1) + 1;
+  let lineEnd = input.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = input.length;
+  return stripMarkdownBlockquotePrefix(input, lineStart, lineEnd).depth;
+}
+
+export function matchMarkdownFenceOpen(
+  input: string,
+  lineStart: number,
+): CommonMarkFenceOpen | null {
+  let lineEnd = input.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = input.length;
+  const bq = stripMarkdownBlockquotePrefix(input, lineStart, lineEnd);
+  let i = bq.contentStart;
+  let spaces = 0;
+  while (i < lineEnd && input[i] === " " && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  const fenceChar = input[i];
+  if (fenceChar !== "`" && fenceChar !== "~") return null;
+  let length = 0;
+  while (i < lineEnd && input[i] === fenceChar) {
+    i += 1;
+    length += 1;
+  }
+  if (length < 3) return null;
+  const info = input.slice(i, lineEnd);
+  if (fenceChar === "`" && info.includes("`")) {
+    return null;
+  }
+  return { char: fenceChar, length, lineEnd, blockquoteDepth: bq.depth };
+}
+
+function isMarkdownFenceCloseLine(
+  input: string,
+  lineStart: number,
+  lineEnd: number,
+  char: "`" | "~",
+  minLength: number,
+): boolean {
+  let i = lineStart;
+  let spaces = 0;
+  while (i < lineEnd && input[i] === " " && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  let count = 0;
+  while (i < lineEnd && input[i] === char) {
+    i += 1;
+    count += 1;
+  }
+  if (count < minLength) return false;
+  while (i < lineEnd) {
+    const ch = input[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
+    i += 1;
+  }
+  return true;
+}
+
+export function findMarkdownFenceBlockEnd(
+  input: string,
+  open: CommonMarkFenceOpen,
+): number {
+  let pos = open.lineEnd;
+  while (pos < input.length) {
+    const lineStart = pos + 1;
+    if (lineStart >= input.length) return input.length;
+    let lineEnd = input.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = input.length;
+    const bq = stripMarkdownBlockquotePrefix(input, lineStart, lineEnd);
+    if (open.blockquoteDepth > 0 && bq.depth < open.blockquoteDepth) {
+      return pos;
+    }
+    if (
+      isMarkdownFenceCloseLine(
+        input,
+        bq.contentStart,
+        lineEnd,
+        open.char,
+        open.length,
+      )
+    ) {
+      return lineEnd;
+    }
+    pos = lineEnd;
+  }
+  return input.length;
 }
 
 function lineInterruptsMarkdownParagraph(
-  markdown: string,
+  input: string,
   lineStart: number,
+  currentBqDepth: number,
 ): boolean {
-  let lineEnd = markdown.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = markdown.length;
-  let j = lineStart;
+  let lineEnd = input.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = input.length;
+  const bq = stripMarkdownBlockquotePrefix(input, lineStart, lineEnd);
+  if (bq.depth !== currentBqDepth) return true;
+  let j = bq.contentStart;
   while (
     j < lineEnd &&
-    (markdown[j] === " " || markdown[j] === "\t" || markdown[j] === "\r")
+    (input[j] === " " || input[j] === "\t" || input[j] === "\r")
   ) {
     j += 1;
   }
   if (j >= lineEnd) return true;
-  if (matchMarkdownFenceOpen(markdown, lineStart) !== null) return true;
-  let lead = lineStart;
-  while (lead < lineEnd && lead - lineStart < 3 && markdown[lead] === " ") {
+  if (matchMarkdownFenceOpen(input, lineStart) !== null) return true;
+  let lead = bq.contentStart;
+  while (lead < lineEnd && lead - bq.contentStart < 3 && input[lead] === " ") {
     lead += 1;
   }
-  const first = markdown[lead];
-  if (first === ">") return true;
+  const first = input[lead];
   if (first === "#") {
     let h = lead;
-    while (h < lineEnd && h - lead < 6 && markdown[h] === "#") h += 1;
-    const after = markdown[h];
+    while (h < lineEnd && h - lead < 6 && input[h] === "#") h += 1;
+    const after = input[h];
     if (h === lineEnd || after === " " || after === "\t" || after === "\r") {
       return true;
     }
@@ -516,7 +636,7 @@ function lineInterruptsMarkdownParagraph(
     let count = 0;
     let valid = true;
     for (let k = lead; k < lineEnd; k += 1) {
-      const ch = markdown[k];
+      const ch = input[k];
       if (ch === first) {
         count += 1;
       } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
@@ -526,168 +646,476 @@ function lineInterruptsMarkdownParagraph(
     }
     if (valid && count >= 3) return true;
   }
+  if (
+    (first === "-" || first === "+" || first === "*") &&
+    lead + 1 < lineEnd &&
+    (input[lead + 1] === " " || input[lead + 1] === "\t")
+  ) {
+    let content = lead + 2;
+    while (
+      content < lineEnd &&
+      (input[content] === " " ||
+        input[content] === "\t" ||
+        input[content] === "\r")
+    ) {
+      content += 1;
+    }
+    if (content < lineEnd) return true;
+  }
+  if (first !== undefined && first >= "0" && first <= "9") {
+    let d = lead;
+    while (
+      d < lineEnd &&
+      d - lead < 9 &&
+      (input[d] ?? "") >= "0" &&
+      (input[d] ?? "") <= "9"
+    ) {
+      d += 1;
+    }
+    if (
+      d > lead &&
+      d + 1 < lineEnd &&
+      (input[d] === "." || input[d] === ")") &&
+      (input[d + 1] === " " || input[d + 1] === "\t")
+    ) {
+      let content = d + 2;
+      while (
+        content < lineEnd &&
+        (input[content] === " " ||
+          input[content] === "\t" ||
+          input[content] === "\r")
+      ) {
+        content += 1;
+      }
+      if (content < lineEnd) return true;
+    }
+  }
   return false;
+}
+
+export function findMarkdownInlineCodeSpanEnd(
+  input: string,
+  start: number,
+  tickCount: number,
+): number | null {
+  const startBqDepth = getMarkdownLineBlockquoteDepth(input, start);
+  let i = start + tickCount;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\n") {
+      if (
+        i + 1 >= input.length ||
+        lineInterruptsMarkdownParagraph(input, i + 1, startBqDepth)
+      ) {
+        return null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 0;
+      while (i + run < input.length && input[i + run] === "`") {
+        run += 1;
+      }
+      if (run === tickCount) {
+        return i + run;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipMarkdownSpacesAndSingleLineBreak(
+  source: string,
+  start: number,
+  currentBqDepth: number,
+): number {
+  let i = start;
+  while (
+    i < source.length &&
+    (source[i] === " " || source[i] === "\t" || source[i] === "\r")
+  ) {
+    i += 1;
+  }
+  if (i < source.length && source[i] === "\n") {
+    if (
+      i + 1 >= source.length ||
+      lineInterruptsMarkdownParagraph(source, i + 1, currentBqDepth)
+    ) {
+      return i;
+    }
+    i += 1;
+    if (currentBqDepth > 0) {
+      let lineEnd = source.indexOf("\n", i);
+      if (lineEnd === -1) lineEnd = source.length;
+      i = stripMarkdownBlockquotePrefix(source, i, lineEnd).contentStart;
+    }
+    while (
+      i < source.length &&
+      (source[i] === " " || source[i] === "\t" || source[i] === "\r")
+    ) {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+function scanMarkdownLinkTitleEnd(
+  source: string,
+  openIdx: number,
+  currentBqDepth: number,
+): number {
+  const opener = source[openIdx];
+  const closer = opener === "(" ? ")" : opener;
+  if (closer !== '"' && closer !== "'" && closer !== ")") return -1;
+  let i = openIdx + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n") {
+      if (
+        i + 1 >= source.length ||
+        lineInterruptsMarkdownParagraph(source, i + 1, currentBqDepth)
+      ) {
+        return -1;
+      }
+      i += 1;
+      continue;
+    }
+    if (closer === ")" && ch === "(") return -1;
+    if (ch === closer) return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+export function findMatchingMarkdownCloseBracket(
+  source: string,
+  openBracketIdx: number,
+): number {
+  const startBqDepth = getMarkdownLineBlockquoteDepth(source, openBracketIdx);
+  let depth = 1;
+  let i = openBracketIdx + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\n") {
+      if (
+        i + 1 >= source.length ||
+        lineInterruptsMarkdownParagraph(source, i + 1, startBqDepth)
+      ) {
+        return -1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let tickCount = 0;
+      while (i + tickCount < source.length && source[i + tickCount] === "`") {
+        tickCount += 1;
+      }
+      const spanEnd = findMarkdownInlineCodeSpanEnd(source, i, tickCount);
+      i = spanEnd ?? i + tickCount;
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+export function findMatchingMarkdownCloseParen(
+  source: string,
+  openParenIdx: number,
+): number {
+  const startBqDepth = getMarkdownLineBlockquoteDepth(source, openParenIdx);
+  let i = skipMarkdownSpacesAndSingleLineBreak(
+    source,
+    openParenIdx + 1,
+    startBqDepth,
+  );
+  if (i >= source.length) return -1;
+
+  if (source[i] === "<") {
+    let j = i + 1;
+    while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
+      if (
+        source[j] === "\\" &&
+        j + 1 < source.length &&
+        source[j + 1] !== "\n"
+      ) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === "<") return -1;
+      if (source[j] === ">") {
+        let after = skipMarkdownSpacesAndSingleLineBreak(
+          source,
+          j + 1,
+          startBqDepth,
+        );
+        if (after < source.length && source[after] === ")") {
+          return after;
+        }
+        const hadSpace = after > j + 1;
+        if (
+          hadSpace &&
+          after < source.length &&
+          (source[after] === '"' ||
+            source[after] === "'" ||
+            source[after] === "(")
+        ) {
+          const titleEnd = scanMarkdownLinkTitleEnd(
+            source,
+            after,
+            startBqDepth,
+          );
+          if (titleEnd === -1) return -1;
+          after = skipMarkdownSpacesAndSingleLineBreak(
+            source,
+            titleEnd,
+            startBqDepth,
+          );
+          if (after < source.length && source[after] === ")") {
+            return after;
+          }
+        }
+        return -1;
+      }
+      j += 1;
+    }
+    return -1;
+  }
+
+  let depth = 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      if (depth !== 1) return -1;
+      let after = skipMarkdownSpacesAndSingleLineBreak(source, i, startBqDepth);
+      if (after < source.length && source[after] === ")") {
+        return after;
+      }
+      if (
+        after < source.length &&
+        (source[after] === '"' ||
+          source[after] === "'" ||
+          source[after] === "(")
+      ) {
+        const titleEnd = scanMarkdownLinkTitleEnd(source, after, startBqDepth);
+        if (titleEnd === -1) return -1;
+        after = skipMarkdownSpacesAndSingleLineBreak(
+          source,
+          titleEnd,
+          startBqDepth,
+        );
+        if (after < source.length && source[after] === ")") {
+          return after;
+        }
+      }
+      return -1;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function unescapeCommonMarkUrl(raw: string): string {
+  return raw.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
+}
+
+function parseMarkdownDestinationSpan(
+  source: string,
+  destContentStart: number,
+  destContentEnd: number,
+): {
+  readonly url: string;
+  readonly spanStart: number;
+  readonly spanEnd: number;
+  readonly angleBracketed: boolean;
+} | null {
+  let start = destContentStart;
+  while (
+    start < destContentEnd &&
+    (source[start] === " " ||
+      source[start] === "\t" ||
+      source[start] === "\r" ||
+      source[start] === "\n")
+  ) {
+    start += 1;
+  }
+  if (start >= destContentEnd) return null;
+
+  if (source[start] === "<") {
+    let j = start + 1;
+    while (j < destContentEnd) {
+      if (source[j] === "\\" && j + 1 < destContentEnd) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === ">") {
+        const inner = unescapeCommonMarkUrl(source.slice(start + 1, j).trim());
+        return inner.length > 0
+          ? {
+              url: inner,
+              spanStart: start,
+              spanEnd: j + 1,
+              angleBracketed: true,
+            }
+          : null;
+      }
+      j += 1;
+    }
+    return null;
+  }
+
+  let j = start;
+  while (j < destContentEnd) {
+    const ch = source[j];
+    if (ch === "\\" && j + 1 < destContentEnd) {
+      j += 2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      break;
+    }
+    j += 1;
+  }
+  const raw = source.slice(start, j);
+  const url = unescapeCommonMarkUrl(raw);
+  return url.length > 0
+    ? { url, spanStart: start, spanEnd: j, angleBracketed: false }
+    : null;
+}
+
+export function scanCommonMarkImageOccurrences(
+  markdown: string,
+  options?: {
+    readonly includeSchemes?: readonly string[];
+    readonly skipRawHtmlAt?: (input: string, index: number) => number | null;
+  },
+): readonly CommonMarkImageOccurrence[] {
+  const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
+  const skipRawHtmlAt = options?.skipRawHtmlAt;
+  const occurrences: CommonMarkImageOccurrence[] = [];
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < markdown.length) {
+    if (atLineStart) {
+      const fence = matchMarkdownFenceOpen(markdown, i);
+      if (fence !== null) {
+        i = findMarkdownFenceBlockEnd(markdown, fence);
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    const ch = markdown[i];
+    if (
+      skipRawHtmlAt !== undefined &&
+      ch === "<" &&
+      countPrecedingBackslashes(markdown, i) % 2 === 0
+    ) {
+      const htmlEnd = skipRawHtmlAt(markdown, i);
+      if (htmlEnd !== null) {
+        atLineStart = markdown[htmlEnd - 1] === "\n";
+        i = htmlEnd;
+        continue;
+      }
+    }
+
+    if (ch === "`" && countPrecedingBackslashes(markdown, i) % 2 === 0) {
+      let tickCount = 0;
+      while (
+        i + tickCount < markdown.length &&
+        markdown[i + tickCount] === "`"
+      ) {
+        tickCount += 1;
+      }
+      const spanEnd = findMarkdownInlineCodeSpanEnd(markdown, i, tickCount);
+      i = spanEnd ?? i + tickCount;
+      atLineStart = false;
+      continue;
+    }
+
+    if (
+      ch === "!" &&
+      markdown[i + 1] === "[" &&
+      countPrecedingBackslashes(markdown, i) % 2 === 0
+    ) {
+      const closeBracket = findMatchingMarkdownCloseBracket(markdown, i + 1);
+      if (closeBracket !== -1 && markdown[closeBracket + 1] === "(") {
+        const closeParen = findMatchingMarkdownCloseParen(
+          markdown,
+          closeBracket + 1,
+        );
+        if (closeParen !== -1) {
+          const parsed = parseMarkdownDestinationSpan(
+            markdown,
+            closeBracket + 2,
+            closeParen,
+          );
+          if (parsed !== null) {
+            const lower = parsed.url.toLowerCase();
+            const matchesScheme = allowedSchemes.some((scheme) =>
+              lower.startsWith(scheme),
+            );
+            if (matchesScheme) {
+              occurrences.push({
+                url: parsed.url,
+                fullStart: i,
+                fullEnd: closeParen + 1,
+                destStart: parsed.spanStart,
+                destEnd: parsed.spanEnd,
+                angleBracketed: parsed.angleBracketed,
+              });
+            }
+          }
+          i = closeParen + 1;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+
+  return occurrences;
 }
 
 function extractMarkdownImageDestinations(
   markdown: string,
 ): ReadonlySet<string> {
   const urls = new Set<string>();
-  const len = markdown.length;
-  let i = 0;
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-  let atLineStart = true;
-
-  while (i < len) {
-    if (atLineStart) {
-      let lineEnd = markdown.indexOf("\n", i);
-      if (lineEnd === -1) lineEnd = len;
-      if (!inFence) {
-        const opened = matchMarkdownFenceOpen(markdown, i);
-        if (opened !== null) {
-          inFence = true;
-          fenceChar = opened.char;
-          fenceLen = opened.length;
-          i = opened.lineEnd < len ? opened.lineEnd + 1 : len;
-          atLineStart = true;
-          continue;
-        }
-      } else {
-        let lead = i;
-        while (lead < lineEnd && lead - i < 3 && markdown[lead] === " ") {
-          lead += 1;
-        }
-        const ch = markdown[lead];
-        if (ch === fenceChar) {
-          let run = lead;
-          while (run < lineEnd && markdown[run] === ch) run += 1;
-          const runLen = run - lead;
-          if (
-            runLen >= fenceLen &&
-            /^[ \t\r]*$/.test(markdown.slice(run, lineEnd))
-          ) {
-            inFence = false;
-          }
-        }
-        i = lineEnd < len ? lineEnd + 1 : len;
-        atLineStart = true;
-        continue;
-      }
-      atLineStart = false;
-    }
-
-    const ch = markdown[i];
-    if (ch === "\n") {
-      atLineStart = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "\\") {
-      if (i + 1 < len && markdown[i + 1] === "\n") {
-        atLineStart = true;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      let tickEnd = i;
-      while (tickEnd < len && markdown[tickEnd] === "`") tickEnd += 1;
-      const tickCount = tickEnd - i;
-      let scan = tickEnd;
-      let spanEnd: number | null = null;
-      while (scan < len) {
-        if (markdown[scan] === "\n") {
-          if (
-            scan + 1 >= len ||
-            lineInterruptsMarkdownParagraph(markdown, scan + 1)
-          ) {
-            break;
-          }
-          scan += 1;
-          continue;
-        }
-        if (markdown[scan] === "`") {
-          let run = 0;
-          while (scan + run < len && markdown[scan + run] === "`") run += 1;
-          if (run === tickCount) {
-            spanEnd = scan + run;
-            break;
-          }
-          scan += run;
-          continue;
-        }
-        scan += 1;
-      }
-      i = spanEnd ?? tickEnd;
-      continue;
-    }
-    if (ch === "!" && markdown[i + 1] === "[") {
-      let altEnd = i + 2;
-      let bracketDepth = 1;
-      while (altEnd < len && bracketDepth > 0) {
-        if (markdown[altEnd] === "\\") {
-          altEnd += 2;
-          continue;
-        }
-        if (markdown[altEnd] === "[") bracketDepth += 1;
-        else if (markdown[altEnd] === "]") bracketDepth -= 1;
-        altEnd += 1;
-      }
-      if (bracketDepth === 0 && markdown[altEnd] === "(") {
-        let destStart = altEnd + 1;
-        while (destStart < len && /\s/.test(markdown[destStart] ?? "")) {
-          destStart += 1;
-        }
-        let destEnd = destStart;
-        if (markdown[destStart] === "<") {
-          destEnd = destStart + 1;
-          while (destEnd < len && markdown[destEnd] !== ">") {
-            if (markdown[destEnd] === "\\") destEnd += 2;
-            else destEnd += 1;
-          }
-          if (destEnd < len && markdown[destEnd] === ">") {
-            destEnd += 1;
-          }
-        } else {
-          let parenDepth = 0;
-          while (destEnd < len) {
-            const dch = markdown[destEnd];
-            if (dch === "\\") {
-              destEnd += 2;
-              continue;
-            }
-            if (dch === "(") {
-              parenDepth += 1;
-            } else if (dch === ")") {
-              if (parenDepth === 0) break;
-              parenDepth -= 1;
-            } else if (/\s/.test(dch ?? "") && parenDepth === 0) {
-              break;
-            }
-            destEnd += 1;
-          }
-        }
-        let closeParen = destEnd;
-        while (closeParen < len && markdown[closeParen] !== ")") {
-          if (markdown[closeParen] === "\\") closeParen += 2;
-          else closeParen += 1;
-        }
-        if (closeParen < len && markdown[closeParen] === ")") {
-          let dest = markdown.slice(destStart, destEnd).trim();
-          if (dest.startsWith("<") && dest.endsWith(">")) {
-            dest = dest.slice(1, -1).trim();
-          }
-          if (dest.length > 0) {
-            urls.add(dest);
-          }
-          i = closeParen + 1;
-          continue;
-        }
-      }
-    }
-    i += 1;
+  for (const occurrence of scanCommonMarkImageOccurrences(markdown)) {
+    urls.add(occurrence.url);
   }
   return urls;
 }

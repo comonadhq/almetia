@@ -6,7 +6,16 @@ import net from "node:net";
 import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
-import { parseRankedSrcsetUrls } from "@almetia/connectors";
+import {
+  type CommonMarkImageOccurrence,
+  findMarkdownFenceBlockEnd,
+  findMarkdownInlineCodeSpanEnd,
+  findMatchingMarkdownCloseBracket,
+  findMatchingMarkdownCloseParen,
+  matchMarkdownFenceOpen,
+  parseRankedSrcsetUrls,
+  scanCommonMarkImageOccurrences,
+} from "@almetia/connectors";
 import {
   parseMediaRef,
   RenderedFallbackJsonSchema,
@@ -2069,234 +2078,18 @@ export function fetchGuarded(
   return Effect.flatMap(guardTarget(rawUrl), fetchPage);
 }
 
-export interface MarkdownImageOccurrence {
-  readonly url: string;
-  readonly fullStart: number;
-  readonly fullEnd: number;
-  readonly destStart: number;
-  readonly destEnd: number;
-  readonly angleBracketed: boolean;
-}
-
-function findMatchingCloseBracket(
-  source: string,
-  openBracketIdx: number,
-): number {
-  let depth = 1;
-  let i = openBracketIdx + 1;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === "\n") return -1;
-    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
-      i += 2;
-      continue;
-    }
-    if (ch === "[") {
-      depth += 1;
-    } else if (ch === "]") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function findMatchingCloseParen(source: string, openParenIdx: number): number {
-  let i = openParenIdx + 1;
-  while (i < source.length && (source[i] === " " || source[i] === "\t")) {
-    i += 1;
-  }
-  if (i < source.length && source[i] === "<") {
-    let j = i + 1;
-    while (j < source.length && source[j] !== "\n") {
-      if (source[j] === "\\" && j + 1 < source.length) {
-        j += 2;
-        continue;
-      }
-      if (source[j] === ">") {
-        let k = j + 1;
-        let inQuote: '"' | "'" | null = null;
-        while (k < source.length && source[k] !== "\n") {
-          const ch = source[k];
-          if (ch === "\\" && k + 1 < source.length) {
-            k += 2;
-            continue;
-          }
-          if (inQuote !== null) {
-            if (ch === inQuote) inQuote = null;
-          } else if (ch === '"' || ch === "'") {
-            inQuote = ch;
-          } else if (ch === ")") {
-            return k;
-          }
-          k += 1;
-        }
-        return -1;
-      }
-      j += 1;
-    }
-    return -1;
-  }
-
-  let depth = 1;
-  let inTitle = false;
-  let inQuote: '"' | "'" | null = null;
-  while (i < source.length && depth > 0 && source[i] !== "\n") {
-    const ch = source[i];
-    if (ch === "\\" && i + 1 < source.length) {
-      i += 2;
-      continue;
-    }
-    if (inQuote !== null) {
-      if (ch === inQuote) inQuote = null;
-    } else if (!inTitle) {
-      if (ch === " " || ch === "\t") {
-        if (depth === 1) {
-          inTitle = true;
-        }
-      } else if (ch === "(") {
-        depth += 1;
-      } else if (ch === ")") {
-        depth -= 1;
-        if (depth === 0) return i;
-      }
-    } else if (ch === '"' || ch === "'") {
-      inQuote = ch;
-    } else if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function unescapeMarkdownUrl(raw: string): string {
-  return raw.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
-}
-
-function parseDestinationSpan(
-  source: string,
-  destContentStart: number,
-  destContentEnd: number,
-): {
-  readonly url: string;
-  readonly spanStart: number;
-  readonly spanEnd: number;
-  readonly angleBracketed: boolean;
-} | null {
-  let start = destContentStart;
-  while (
-    start < destContentEnd &&
-    (source[start] === " " || source[start] === "\t")
-  ) {
-    start += 1;
-  }
-  if (start >= destContentEnd) return null;
-
-  if (source[start] === "<") {
-    let j = start + 1;
-    while (j < destContentEnd) {
-      if (source[j] === "\\" && j + 1 < destContentEnd) {
-        j += 2;
-        continue;
-      }
-      if (source[j] === ">") {
-        const inner = unescapeMarkdownUrl(source.slice(start + 1, j).trim());
-        return inner.length > 0
-          ? {
-              url: inner,
-              spanStart: start,
-              spanEnd: j + 1,
-              angleBracketed: true,
-            }
-          : null;
-      }
-      j += 1;
-    }
-    return null;
-  }
-
-  let j = start;
-  while (j < destContentEnd) {
-    const ch = source[j];
-    if (ch === "\\" && j + 1 < destContentEnd) {
-      j += 2;
-      continue;
-    }
-    if (ch === " " || ch === "\t") {
-      break;
-    }
-    j += 1;
-  }
-  const raw = source.slice(start, j);
-  const url = unescapeMarkdownUrl(raw);
-  return url.length > 0
-    ? { url, spanStart: start, spanEnd: j, angleBracketed: false }
-    : null;
-}
+export type MarkdownImageOccurrence = CommonMarkImageOccurrence;
 
 export function scanMarkdownImageOccurrences(
   markdown: string,
   options?: { readonly includeSchemes?: readonly string[] },
 ): readonly MarkdownImageOccurrence[] {
-  const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
-  const segments = splitMarkdownCodeSegments(markdown);
-  const occurrences: MarkdownImageOccurrence[] = [];
-  let offset = 0;
-
-  for (const segment of segments) {
-    if (segment.kind === "code") {
-      offset += segment.text.length;
-      continue;
-    }
-    const prose = segment.text;
-    let i = 0;
-    while (i < prose.length) {
-      if (
-        prose[i] === "!" &&
-        prose[i + 1] === "[" &&
-        countPrecedingBackslashes(prose, i) % 2 === 0
-      ) {
-        const closeBracket = findMatchingCloseBracket(prose, i + 1);
-        if (closeBracket !== -1 && prose[closeBracket + 1] === "(") {
-          const closeParen = findMatchingCloseParen(prose, closeBracket + 1);
-          if (closeParen !== -1) {
-            const parsed = parseDestinationSpan(
-              prose,
-              closeBracket + 2,
-              closeParen,
-            );
-            if (parsed !== null) {
-              const lower = parsed.url.toLowerCase();
-              const matchesScheme = allowedSchemes.some((scheme) =>
-                lower.startsWith(scheme),
-              );
-              if (matchesScheme) {
-                occurrences.push({
-                  url: parsed.url,
-                  fullStart: offset + i,
-                  fullEnd: offset + closeParen + 1,
-                  destStart: offset + parsed.spanStart,
-                  destEnd: offset + parsed.spanEnd,
-                  angleBracketed: parsed.angleBracketed,
-                });
-              }
-            }
-            i = closeParen + 1;
-            continue;
-          }
-        }
-      }
-      i += 1;
-    }
-    offset += prose.length;
-  }
-
-  return occurrences;
+  return scanCommonMarkImageOccurrences(markdown, {
+    ...(options?.includeSchemes !== undefined
+      ? { includeSchemes: options.includeSchemes }
+      : {}),
+    skipRawHtmlAt: findRawHtmlEnd,
+  });
 }
 
 export function extractMarkdownImageUrls(markdown: string): string[] {
@@ -2334,7 +2127,10 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
   let cursor = 0;
   for (const occ of occurrences) {
     out += markdown.slice(cursor, occ.fullStart);
-    const closeBracket = findMatchingCloseBracket(markdown, occ.fullStart + 1);
+    const closeBracket = findMatchingMarkdownCloseBracket(
+      markdown,
+      occ.fullStart + 1,
+    );
     if (closeBracket !== -1 && closeBracket < occ.destStart) {
       const rawAlt = markdown
         .slice(occ.fullStart + 2, closeBracket)
@@ -3097,78 +2893,6 @@ function containsRawHtml(input: string): boolean {
   return false;
 }
 
-interface FenceOpen {
-  readonly char: "`" | "~";
-  readonly length: number;
-  readonly lineEnd: number;
-}
-
-function matchFenceOpen(input: string, lineStart: number): FenceOpen | null {
-  let i = lineStart;
-  let spaces = 0;
-  while (i < input.length && input[i] === " " && spaces < 3) {
-    i += 1;
-    spaces += 1;
-  }
-  const fenceChar = input[i];
-  if (fenceChar !== "`" && fenceChar !== "~") return null;
-  let length = 0;
-  while (i < input.length && input[i] === fenceChar) {
-    i += 1;
-    length += 1;
-  }
-  if (length < 3) return null;
-  let lineEnd = input.indexOf("\n", i);
-  if (lineEnd === -1) lineEnd = input.length;
-  const info = input.slice(i, lineEnd);
-  if (fenceChar === "`" && info.includes("`")) {
-    return null;
-  }
-  return { char: fenceChar, length, lineEnd };
-}
-
-function isFenceCloseLine(
-  input: string,
-  lineStart: number,
-  lineEnd: number,
-  char: "`" | "~",
-  minLength: number,
-): boolean {
-  let i = lineStart;
-  let spaces = 0;
-  while (i < lineEnd && input[i] === " " && spaces < 3) {
-    i += 1;
-    spaces += 1;
-  }
-  let count = 0;
-  while (i < lineEnd && input[i] === char) {
-    i += 1;
-    count += 1;
-  }
-  if (count < minLength) return false;
-  while (i < lineEnd) {
-    const ch = input[i];
-    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
-    i += 1;
-  }
-  return true;
-}
-
-function findFenceBlockEnd(input: string, open: FenceOpen): number {
-  let pos = open.lineEnd;
-  while (pos < input.length) {
-    const lineStart = pos + 1;
-    if (lineStart >= input.length) return input.length;
-    let lineEnd = input.indexOf("\n", lineStart);
-    if (lineEnd === -1) lineEnd = input.length;
-    if (isFenceCloseLine(input, lineStart, lineEnd, open.char, open.length)) {
-      return lineEnd;
-    }
-    pos = lineEnd;
-  }
-  return input.length;
-}
-
 function countPrecedingBackslashes(input: string, index: number): number {
   let count = 0;
   let i = index - 1;
@@ -3177,80 +2901,6 @@ function countPrecedingBackslashes(input: string, index: number): number {
     i -= 1;
   }
   return count;
-}
-
-function lineInterruptsParagraph(input: string, lineStart: number): boolean {
-  let lineEnd = input.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = input.length;
-  let j = lineStart;
-  while (
-    j < lineEnd &&
-    (input[j] === " " || input[j] === "\t" || input[j] === "\r")
-  ) {
-    j += 1;
-  }
-  if (j >= lineEnd) return true;
-  if (matchFenceOpen(input, lineStart) !== null) return true;
-  let lead = lineStart;
-  while (lead < lineEnd && lead - lineStart < 3 && input[lead] === " ") {
-    lead += 1;
-  }
-  const first = input[lead];
-  if (first === ">") return true;
-  if (first === "#") {
-    let h = lead;
-    while (h < lineEnd && h - lead < 6 && input[h] === "#") h += 1;
-    const after = input[h];
-    if (h === lineEnd || after === " " || after === "\t" || after === "\r") {
-      return true;
-    }
-  }
-  if (first === "*" || first === "-" || first === "_") {
-    let count = 0;
-    let valid = true;
-    for (let k = lead; k < lineEnd; k += 1) {
-      const ch = input[k];
-      if (ch === first) {
-        count += 1;
-      } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
-        valid = false;
-        break;
-      }
-    }
-    if (valid && count >= 3) return true;
-  }
-  return false;
-}
-
-function findInlineCodeSpanEnd(
-  input: string,
-  start: number,
-  tickCount: number,
-): number | null {
-  let i = start + tickCount;
-  while (i < input.length) {
-    const ch = input[i];
-    if (ch === "\n") {
-      if (i + 1 >= input.length || lineInterruptsParagraph(input, i + 1)) {
-        return null;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "`") {
-      let run = 0;
-      while (i + run < input.length && input[i + run] === "`") {
-        run += 1;
-      }
-      if (run === tickCount) {
-        return i + run;
-      }
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return null;
 }
 
 type MarkdownSegment = {
@@ -3274,10 +2924,10 @@ function splitMarkdownCodeSegments(
 
   while (i < content.length) {
     if (atLineStart) {
-      const fence = matchFenceOpen(content, i);
+      const fence = matchMarkdownFenceOpen(content, i);
       if (fence !== null) {
         flushProse(i);
-        const fenceEnd = findFenceBlockEnd(content, fence);
+        const fenceEnd = findMarkdownFenceBlockEnd(content, fence);
         segments.push({ kind: "code", text: content.slice(i, fenceEnd) });
         i = fenceEnd;
         proseStart = i;
@@ -3301,7 +2951,7 @@ function splitMarkdownCodeSegments(
       while (i + tickCount < content.length && content[i + tickCount] === "`") {
         tickCount += 1;
       }
-      const spanEnd = findInlineCodeSpanEnd(content, i, tickCount);
+      const spanEnd = findMarkdownInlineCodeSpanEnd(content, i, tickCount);
       if (spanEnd !== null) {
         flushProse(i);
         segments.push({ kind: "code", text: content.slice(i, spanEnd) });
@@ -3370,13 +3020,13 @@ function stripUnsafeMarkdownLinks(
       i += 1;
       continue;
     }
-    const closeBracket = findMatchingCloseBracket(prose, bracketStart);
+    const closeBracket = findMatchingMarkdownCloseBracket(prose, bracketStart);
     if (closeBracket === -1 || prose[closeBracket + 1] !== "(") {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
-    const closeParen = findMatchingCloseParen(prose, closeBracket + 1);
+    const closeParen = findMatchingMarkdownCloseParen(prose, closeBracket + 1);
     if (closeParen === -1) {
       out += prose[i] ?? "";
       i += 1;
