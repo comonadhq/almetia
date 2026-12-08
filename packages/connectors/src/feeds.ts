@@ -730,32 +730,71 @@ function formatNormalizedImageTitle(rawTitle: string): string {
   return escapeUnescapedChars(singleLine, TITLE_PAREN_ESCAPE_SET);
 }
 
+const COMMONMARK_URI_AUTOLINK_AT_START_RE =
+  /^<[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*>/;
+
+function escapeAngleBracketsInAlt(input: string): string {
+  if (!input.includes("<")) return input;
+  let out = "";
+  let i = 0;
+  let sawOpenAngle = false;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "<") {
+      const rest = input.slice(i);
+      if (
+        rest.startsWith("<!--") ||
+        rest.startsWith("<?") ||
+        rest.startsWith("<!") ||
+        COMMONMARK_URI_AUTOLINK_AT_START_RE.test(rest)
+      ) {
+        out += "&lt;";
+        i += 1;
+        continue;
+      }
+      sawOpenAngle = true;
+      out += "<";
+      i += 1;
+      continue;
+    }
+    if (ch === ">" && sawOpenAngle) {
+      out += "\\>";
+      i += 1;
+      continue;
+    }
+    out += ch ?? "";
+    i += 1;
+  }
+  return out;
+}
+
 function escapeMarkdownPlainAltText(plainAlt: string): string {
-  const escaped = plainAlt
-    .replace(
-      /&(?:#([0-9]{1,7});|#[xX]([0-9a-fA-F]{1,6});|([a-zA-Z][a-zA-Z0-9]{1,31});)/g,
-      (
-        match,
-        dec: string | undefined,
-        hex: string | undefined,
-        named: string | undefined,
-      ) => {
-        if (
-          dec !== undefined ||
-          hex !== undefined ||
-          (named !== undefined &&
-            decodeNamedCharacterReference(named) !== false)
-        ) {
-          return `&amp;${match.slice(1)}`;
-        }
-        return match;
-      },
-    )
-    .replace(/([\\`*_[\]~])/g, "\\$1")
-    .replace(/<(?=[^\s<>])/g, "&lt;")
-    .replace(/\r/g, "&#13;")
-    .replace(/([ \t]+)\n/g, "$1&#10;")
-    .replace(/\n(?=[ \t\n])/g, "&#10;");
+  const normalizedLines = plainAlt
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]*\n[ \t]*(?:\n[ \t]*)*/g, "\n");
+  const escaped = escapeAngleBracketsInAlt(
+    normalizedLines
+      .replace(
+        /&(?:#([0-9]{1,7});|#[xX]([0-9a-fA-F]{1,6});|([a-zA-Z][a-zA-Z0-9]{1,31});)/g,
+        (
+          match,
+          dec: string | undefined,
+          hex: string | undefined,
+          named: string | undefined,
+        ) => {
+          if (
+            dec !== undefined ||
+            hex !== undefined ||
+            (named !== undefined &&
+              decodeNamedCharacterReference(named) !== false)
+          ) {
+            return `&amp;${match.slice(1)}`;
+          }
+          return match;
+        },
+      )
+      .replace(/([\\`*_[\]~])/g, "\\$1"),
+  );
 
   if (!escaped.includes("\n")) return escaped;
   const lines = escaped.split("\n");

@@ -2691,4 +2691,25 @@ describe("@almetia/domain-ingestion", () => {
     expect(rewritten.applied.size).toBe(1);
     expect(rewritten.markdown).toBe(`> ![A B\n> C](${ref})`);
   });
+
+  test("renders literal angle brackets and clean spacing without raw character references in Reader for flattened captions", () => {
+    const doubleNewlineCaption =
+      "![[x](https://example.com)&#10;&#10;y](https://example.com/a.png)";
+    const emailAngleCaption =
+      "![[x](https://example.com) &lt;42@example.com&gt;](https://example.com/a.png)";
+
+    const cleanedNewline = sanitizeMarkdown(doubleNewlineCaption);
+    expect(cleanedNewline).toBe("![x\ny](https://example.com/a.png)");
+    expect(projectMarkdownToReaderText(cleanedNewline).plainText).toBe("x y");
+    expect(sanitizeMarkdown(cleanedNewline)).toBe(cleanedNewline);
+
+    const cleanedEmail = sanitizeMarkdown(emailAngleCaption);
+    expect(cleanedEmail).toBe(
+      "![x <42@example.com\\>](https://example.com/a.png)",
+    );
+    expect(projectMarkdownToReaderText(cleanedEmail).plainText).toBe(
+      "x <42@example.com>",
+    );
+    expect(sanitizeMarkdown(cleanedEmail)).toBe(cleanedEmail);
+  });
 });

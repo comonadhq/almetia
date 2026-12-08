@@ -1574,15 +1574,15 @@ After.]]></description>
       "![A [B](https://example.com)\n\\# C](https://example.com/a.png)";
     const quoteAndListLines =
       "![A [B](https://example.com)\n\\> Q\n\\- item\n\\+ plus\n1\\. ord\n2\\) paren](https://example.com/a.png)";
-    const setextAndBlankLines =
-      "![A [B](https://example.com)\n\\===\nC&#10;&#10;D](https://example.com/a.png)";
+    const setextLine =
+      "![A [B](https://example.com)\n\\===\nC](https://example.com/a.png)";
     const autolinkAndEntity =
       "![A [B](https://example.com) &lt;42@example.com&gt; &amp;copy;](https://example.com/a.png)";
 
     for (const sample of [
       hashLine,
       quoteAndListLines,
-      setextAndBlankLines,
+      setextLine,
       autolinkAndEntity,
     ]) {
       const normalized = normalizeCommonMarkReferenceImages(sample, () => true);
@@ -1597,7 +1597,7 @@ After.]]></description>
 
     expect(
       normalizeCommonMarkReferenceImages(autolinkAndEntity, () => true),
-    ).toBe("![A B &lt;42@example.com> &amp;copy;](https://example.com/a.png)");
+    ).toBe("![A B <42@example.com\\> &amp;copy;](https://example.com/a.png)");
   });
 
   test("classifies HTML with multiline quoted attributes and multiline comments as HTML without leaking attribute text as Markdown", () => {
