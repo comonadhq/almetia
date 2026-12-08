@@ -377,6 +377,28 @@ describe("B09 extension PKCE S256 handoff [control:b09-extension-auth] [criterio
       (
         await trpcCall(
           app,
+          "query",
+          "extension.inspect",
+          ownerPatWithSpaceWrite,
+          {
+            browser: "chrome",
+            redirectUri: CHROME_REDIRECT,
+          },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await trpcCall(app, "query", "extension.inspect", ownerOAuthToken, {
+          browser: "chrome",
+          redirectUri: CHROME_REDIRECT,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await trpcCall(
+          app,
           "mutation",
           "extension.authorize",
           ownerOAuthToken,
@@ -453,6 +475,64 @@ describe("B09 extension PKCE S256 handoff [control:b09-extension-auth] [criterio
       where space_id = ${ownerSpaceId}::uuid and name = 'Burn Test'
     `;
     expect(burnPatRows?.count).toBe(0);
+
+    const pkceRedirectBurn = makePkcePair();
+    const authRedirectBurn = await trpcCall(
+      app,
+      "mutation",
+      "extension.authorize",
+      ownerJwt,
+      {
+        browser: "chrome",
+        redirectUri: CHROME_REDIRECT,
+        codeChallenge: pkceRedirectBurn.codeChallenge,
+        codeChallengeMethod: "S256",
+        state: "state_redirect_burn_123",
+        deviceLabel: "Redirect Burn Test",
+      },
+    );
+    const redirectBurnCode =
+      new URL(
+        z
+          .object({
+            result: z.object({
+              data: z.object({ json: z.object({ redirectTo: z.string() }) }),
+            }),
+          })
+          .parse(await authRedirectBurn.json()).result.data.json.redirectTo,
+      ).searchParams.get("code") ?? "";
+    const wrongRedirectResp = await app.request("/v1/extension/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code: redirectBurnCode,
+        codeVerifier: pkceRedirectBurn.codeVerifier,
+        redirectUri: FIREFOX_REDIRECT,
+      }),
+    });
+    expect(wrongRedirectResp.status).toBe(400);
+    expect(
+      z.object({ error: z.string() }).parse(await wrongRedirectResp.json())
+        .error,
+    ).toBe("invalid_grant");
+    const retryValidRedirectResp = await app.request("/v1/extension/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code: redirectBurnCode,
+        codeVerifier: pkceRedirectBurn.codeVerifier,
+        redirectUri: CHROME_REDIRECT,
+      }),
+    });
+    expect(retryValidRedirectResp.status).toBe(400);
+    const [redirectBurnPats] = await spaceDb.client<
+      { readonly count: number }[]
+    >`
+      select count(*)::integer as count
+      from private.api_tokens
+      where space_id = ${ownerSpaceId}::uuid and name = 'Redirect Burn Test'
+    `;
+    expect(redirectBurnPats?.count).toBe(0);
 
     const pkceRace = makePkcePair();
     const authRace = await trpcCall(
@@ -732,7 +812,64 @@ describe("B09 extension PKCE S256 handoff [control:b09-extension-auth] [criterio
     expect(Number(second.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
     expect(second.headers.get("cache-control")).toBe("no-store");
 
+    const pkceExpired = makePkcePair();
+    const authExpired = await trpcCall(
+      app,
+      "mutation",
+      "extension.authorize",
+      ownerJwt,
+      {
+        browser: "chrome",
+        redirectUri: CHROME_REDIRECT,
+        codeChallenge: pkceExpired.codeChallenge,
+        codeChallengeMethod: "S256",
+        state: "state_expired_code_1234",
+        deviceLabel: "Expired Code Test",
+      },
+    );
+    const expiredCode =
+      new URL(
+        z
+          .object({
+            result: z.object({
+              data: z.object({ json: z.object({ redirectTo: z.string() }) }),
+            }),
+          })
+          .parse(await authExpired.json()).result.data.json.redirectTo,
+      ).searchParams.get("code") ?? "";
+
     clockMs += 130_000;
+    const expiredExchange = await app.request("/v1/extension/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "198.51.100.77",
+      },
+      body: JSON.stringify({
+        code: expiredCode,
+        codeVerifier: pkceExpired.codeVerifier,
+        redirectUri: CHROME_REDIRECT,
+      }),
+    });
+    expect(expiredExchange.status).toBe(400);
+    expect(
+      z.object({ error: z.string() }).parse(await expiredExchange.json()).error,
+    ).toBe("invalid_grant");
+    const [expiredCodeRow] = await spaceDb.client<
+      { readonly consumed_at: string | null }[]
+    >`
+      select consumed_at::text as consumed_at
+      from private.extension_auth_codes
+      where code_hash = ${sha256Hex(expiredCode)}
+    `;
+    expect(expiredCodeRow?.consumed_at).not.toBeNull();
+    const [expiredPats] = await spaceDb.client<{ readonly count: number }[]>`
+      select count(*)::integer as count
+      from private.api_tokens
+      where space_id = ${ownerSpaceId}::uuid and name = 'Expired Code Test'
+    `;
+    expect(expiredPats?.count).toBe(0);
+
     const failClosedApp = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/b09", fetchFn: jwksFetch },
