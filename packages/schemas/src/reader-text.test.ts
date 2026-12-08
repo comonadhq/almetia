@@ -445,4 +445,18 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(projected.blocks.map((block) => block.kind)).toEqual(["blockquote"]);
     expect(projected.plainText).toBe("A B # C");
   });
+
+  test("strips nested blockquote markers inside list items while preserving escaped leading brackets", () => {
+    const md = [
+      "- > ![A B \\# C](http://fixture.almetia.test/assets/feed.png)",
+      "1. > > Ordered quote",
+      "- \\> Escaped angle",
+    ].join("\n");
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.blocks.map((block) => block.text)).toEqual([
+      "A B # C",
+      "Ordered quote",
+      "> Escaped angle",
+    ]);
+  });
 });

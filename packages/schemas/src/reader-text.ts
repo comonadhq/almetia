@@ -692,7 +692,8 @@ export function projectMarkdownToReaderText(
 
     const unorderedMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
-      const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
+      const itemText = (unorderedMatch[1] ?? "").replace(/^(?:>\s*)+/, "");
+      const item = projectInlineMarkdown(itemText);
       if (item.text.length > 0) {
         rawBlocks.push({
           kind: "list_item",
@@ -710,7 +711,8 @@ export function projectMarkdownToReaderText(
     const orderedMatch = /^(\d+)[.)]\s+(.+)$/.exec(trimmed);
     if (orderedMatch !== null) {
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
-      const item = projectInlineMarkdown(orderedMatch[2] ?? "");
+      const itemText = (orderedMatch[2] ?? "").replace(/^(?:>\s*)+/, "");
+      const item = projectInlineMarkdown(itemText);
       if (item.text.length > 0) {
         rawBlocks.push({
           kind: "list_item",
