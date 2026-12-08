@@ -3226,4 +3226,66 @@ describe("@almetia/domain-ingestion", () => {
 
     expect(sanitizeMarkdown("- > <script></script>")).toBe("");
   });
+
+  test("preserves tab-indented list blockquote continuations and promotes their list markers after script stripping", () => {
+    const tabQuotedImg = [
+      "10. > <script></script>",
+      "\t> ![A](https://example.test/p.png)",
+    ].join("\n");
+    const tabQuotedWithCode = [
+      "10. > <script></script>",
+      "\t>",
+      "\t> `x`",
+      "\t> # H",
+      "\t> ![A](https://example.test/p.png)",
+    ].join("\n");
+    const tabSeparatedByBlank = [
+      "10. > <script></script>",
+      "",
+      "\t> ![A](https://example.test/p.png)",
+    ].join("\n");
+    const unorderedTabQuoted = [
+      "- > <script></script>",
+      "\t> ![A](https://example.test/p.png)",
+    ].join("\n");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Tab List Quote RSS</title>
+          <item>
+            <guid>urn:rss:tab-list-quote:1</guid>
+            <title>Tab Quoted Img</title>
+            <description><![CDATA[${tabQuotedImg}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+    const entry = parsed.entries[0];
+    expect(entry).toBeDefined();
+    if (entry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(cleanedMarkdown).toBe("10. > ![A](https://example.test/p.png)");
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+    }
+
+    const cleanedWithCode = sanitizeMarkdown(tabQuotedWithCode);
+    expect(cleanedWithCode).toBe(
+      ["10. > `x`", "\t> # H", "\t> ![A](https://example.test/p.png)"].join(
+        "\n",
+      ),
+    );
+    expect(extractMarkdownImageUrls(cleanedWithCode)).toEqual([
+      "https://example.test/p.png",
+    ]);
+
+    expect(sanitizeMarkdown(tabSeparatedByBlank)).toBe(
+      "10. > ![A](https://example.test/p.png)",
+    );
+    expect(sanitizeMarkdown(unorderedTabQuoted)).toBe(
+      "- > ![A](https://example.test/p.png)",
+    );
+  });
 });

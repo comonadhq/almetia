@@ -3327,6 +3327,50 @@ function stripAfterGt(rawAfterGt: string, colAfterGt: number): string {
   return rawAfterGt;
 }
 
+function measureColumns(str: string): number {
+  let cols = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === "\t") {
+      cols += 4 - (cols % 4);
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
+function stripIndentCols(
+  line: string,
+  requiredCols: number,
+): { readonly rest: string; readonly consumedCols: number } | null {
+  if (requiredCols <= 0) {
+    return { rest: line, consumedCols: 0 };
+  }
+  let cols = 0;
+  let idx = 0;
+  while (idx < line.length && cols < requiredCols) {
+    const ch = line[idx];
+    if (ch === " ") {
+      cols += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const width = 4 - (cols % 4);
+      cols += width;
+      idx += 1;
+      if (cols > requiredCols) {
+        return {
+          rest: `${" ".repeat(cols - requiredCols)}${line.slice(idx)}`,
+          consumedCols: requiredCols,
+        };
+      }
+    } else {
+      return null;
+    }
+  }
+  if (cols < requiredCols) return null;
+  return { rest: line.slice(idx), consumedCols: cols };
+}
+
 function matchBlockquoteStart(
   line: string,
   allowDeepIndent: boolean,
@@ -3342,7 +3386,7 @@ function matchBlockquoteStart(
   ) {
     const listPrefix = listMatch[1];
     const extraSpaces = listMatch[2];
-    const listWidth = listPrefix.replace(/\t/g, "    ").length;
+    const listWidth = measureColumns(listPrefix);
     const colAfterGt = listWidth + extraSpaces.length + 1;
     return {
       firstLinePrefix: `${listPrefix}${extraSpaces}`,
@@ -3361,7 +3405,7 @@ function matchBlockquoteStart(
     return null;
   }
   const indent = plainMatch[1];
-  const indentWidth = indent.replace(/\t/g, "    ").length;
+  const indentWidth = measureColumns(indent);
   return {
     firstLinePrefix: indent,
     continuationPrefix: indent,
@@ -3373,15 +3417,15 @@ function stripBlockquoteContinuation(
   line: string,
   continuationPrefix: string,
 ): { readonly content: string } | null {
-  if (continuationPrefix.length > 0) {
-    if (!line.startsWith(continuationPrefix)) return null;
-    const rest = line.slice(continuationPrefix.length);
-    const match = /^( {0,3})>(.*)$/.exec(rest);
+  const requiredCols = measureColumns(continuationPrefix);
+  if (requiredCols > 0) {
+    const stripped = stripIndentCols(line, requiredCols);
+    if (stripped === null) return null;
+    const match = /^( {0,3})>(.*)$/.exec(stripped.rest);
     if (match === null || match[1] === undefined || match[2] === undefined) {
       return null;
     }
-    const baseCols =
-      continuationPrefix.replace(/\t/g, "    ").length + match[1].length + 1;
+    const baseCols = stripped.consumedCols + match[1].length + 1;
     return { content: stripAfterGt(match[2], baseCols) };
   }
   const match = /^( {0,3})>(.*)$/.exec(line);
@@ -3554,10 +3598,15 @@ function sanitizeBlockquoteRun(
   if (cleanedInner.length === 0) {
     if (
       trailingQuotePrefix.length > 0 &&
-      run.firstLinePrefix !== run.continuationPrefix &&
-      trailingQuotePrefix.startsWith(run.continuationPrefix)
+      run.firstLinePrefix !== run.continuationPrefix
     ) {
-      return `${run.firstLinePrefix}${trailingQuotePrefix.slice(run.continuationPrefix.length)}`;
+      const strippedTrailing = stripIndentCols(
+        trailingQuotePrefix,
+        measureColumns(run.continuationPrefix),
+      );
+      if (strippedTrailing !== null) {
+        return `${run.firstLinePrefix}${strippedTrailing.rest}`;
+      }
     }
     return trailingQuotePrefix;
   }
@@ -3582,15 +3631,15 @@ function tryPromoteListContinuation(
   hasFollowingCodeOnSameLine: boolean,
 ): string | null {
   const withoutLeadingBlankLines = text.replace(/^(?:[ \t]*\n)+/, "");
-  if (
-    withoutLeadingBlankLines.length > 0 &&
-    withoutLeadingBlankLines.startsWith(promotion.continuationPrefix)
-  ) {
-    const rest = withoutLeadingBlankLines.slice(
-      promotion.continuationPrefix.length,
+  if (withoutLeadingBlankLines.length > 0) {
+    const stripped = stripIndentCols(
+      withoutLeadingBlankLines,
+      measureColumns(promotion.continuationPrefix),
     );
-    if (rest.trim().length > 0 || hasFollowingCodeOnSameLine) {
-      return `${promotion.firstLinePrefix}${rest}`;
+    if (stripped !== null) {
+      if (stripped.rest.trim().length > 0 || hasFollowingCodeOnSameLine) {
+        return `${promotion.firstLinePrefix}${stripped.rest}`;
+      }
     }
   }
   return null;
