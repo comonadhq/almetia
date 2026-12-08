@@ -4243,8 +4243,8 @@ describe("@almetia/domain-ingestion", () => {
     expect(escapeMarkdownHtmlTags(indentedCodePre)).toBe(indentedCodePre);
   });
 
-  test("extractUrl discards invalid srcset and picture source candidates, keeps .5x candidates, and keeps working img src", async () => {
-    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture><p><img srcset="https://images.example.test/half-img.png .5x" alt="Half Density" /></p></article></body></html>`;
+  test("extractUrl discards invalid srcset and picture source candidates, ranks img src at 1x over .5x/0x, and keeps standalone .5x candidates", async () => {
+    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture><p><img srcset="https://images.example.test/half-img.png .5x" alt="Half Density" /></p><p><img src="https://images.example.test/default-1x.png" srcset="https://images.example.test/missing-half.png .5x" alt="Default 1x Over Half" /></p><p><img src="https://images.example.test/default-zero.png" srcset="https://images.example.test/missing-zero.png 0x" alt="Default 1x Over Zero" /></p></article></body></html>`;
     const res = await Effect.runPromise(
       extractUrl("https://images.example.test/essay").pipe(
         Effect.provideService(WebFetchService, {
@@ -4259,10 +4259,16 @@ describe("@almetia/domain-ingestion", () => {
       "https://images.example.test/real-img.png",
       "https://images.example.test/real-pic.png",
       "https://images.example.test/half-img.png",
+      "https://images.example.test/default-1x.png",
+      "https://images.example.test/default-zero.png",
     ]);
     expect(res.markdown).not.toContain("missing-img.png");
     expect(res.markdown).not.toContain("missing-pic.png");
+    expect(res.markdown).not.toContain("missing-half.png");
+    expect(res.markdown).not.toContain("missing-zero.png");
     expect(res.sanitizedHtml).not.toContain("missing-img.png");
     expect(res.sanitizedHtml).not.toContain("missing-pic.png");
+    expect(res.sanitizedHtml).not.toContain("missing-half.png");
+    expect(res.sanitizedHtml).not.toContain("missing-zero.png");
   });
 });

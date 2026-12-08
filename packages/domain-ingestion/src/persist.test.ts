@@ -2116,7 +2116,11 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       from: "sender@example.test",
       to: "0123456789@inbox.almetia.com",
       subject: "Invalid Srcset Rehost",
-      html: '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+      html: [
+        '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+        '<p><img src="https://images.example.test/real-half.png" srcset="https://images.example.test/missing-half.png .5x" alt="Half"></p>',
+        '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing-zero.png 0x" alt="Zero"></p>',
+      ].join("\n"),
       messageId: "<invalid-srcset-rehost@example.test>",
     });
 
@@ -2135,6 +2139,11 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     if (target === undefined) return;
 
     const requestedUrls: string[] = [];
+    const allowedUrls = new Set([
+      "https://images.example.test/real.png",
+      "https://images.example.test/real-half.png",
+      "https://images.example.test/real-zero.png",
+    ]);
     const outcome = await rehostSnapshotMedia(
       {
         spaceId,
@@ -2146,7 +2155,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
         storage,
         fetchBinary: async (url) => {
           requestedUrls.push(url);
-          if (url === "https://images.example.test/real.png") {
+          if (allowedUrls.has(url)) {
             return {
               bytes: validPng,
               finalUrl: url,
@@ -2159,10 +2168,14 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       },
     );
 
-    expect(requestedUrls).toEqual(["https://images.example.test/real.png"]);
+    expect(requestedUrls.sort()).toEqual([
+      "https://images.example.test/real-half.png",
+      "https://images.example.test/real-zero.png",
+      "https://images.example.test/real.png",
+    ]);
     expect(outcome.status).toBe("done");
     if (outcome.status !== "done") return;
-    expect(outcome.rehostedCount).toBe(1);
+    expect(outcome.rehostedCount).toBe(3);
 
     const [snap] = await withSpaceTransaction(
       spaceDb,
@@ -2174,7 +2187,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
           .where(eq(documentSnapshots.id, target.snapshotId)),
     );
     expect(snap?.markdownContent).toMatch(
-      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)$/,
+      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Half\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Zero\]\(almetia-media:[0-9a-f-]+\)$/,
     );
   });
 });

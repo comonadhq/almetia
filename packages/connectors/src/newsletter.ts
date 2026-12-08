@@ -949,13 +949,27 @@ export function parseValidSrcsetCandidates(
   return parsed;
 }
 
-/** Parses a srcset attribute per WHATWG §4.8.4.2.1 without splitting commas inside candidate URLs. */
+/** Parses a srcset attribute per WHATWG §4.8.4.2.1 and §4.8.4.3.8, ranking an optional img src as implicit 1x when no width or 1x descriptor is present. */
 export function parseRankedSrcsetUrls(
   rawSrcset: string | null,
+  defaultSrc?: string | null,
 ): readonly string[] {
   const parsed = [...parseValidSrcsetCandidates(rawSrcset)];
   if (parsed.length === 0) return [];
   const hasWidth = parsed.some((c) => c.unit === "w");
+  const has1x = parsed.some(
+    (c) => (c.unit === "x" && c.value === 1) || c.unit === "none",
+  );
+  const trimmedDefault = defaultSrc?.trim() ?? "";
+  if (!hasWidth && !has1x && trimmedDefault.length > 0) {
+    parsed.push({
+      url: trimmedDefault,
+      unit: "x",
+      value: 1,
+      descriptors: ["1x"],
+      index: parsed.length,
+    });
+  }
   const scoreOf = (c: ParsedSrcsetCandidate): number => {
     switch (c.unit) {
       case "w":
@@ -1008,8 +1022,9 @@ function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
     }
   }
 
+  const imgSrc = node.getAttribute("src");
   for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
-    for (const u of parseRankedSrcsetUrls(node.getAttribute(attr))) {
+    for (const u of parseRankedSrcsetUrls(node.getAttribute(attr), imgSrc)) {
       pushUnique(u);
     }
   }

@@ -453,6 +453,25 @@ describe("Inbound newsletter connector", () => {
       ),
     ).toEqual(["https://images.example.test/valid-wh.png"]);
 
+    expect(
+      parseRankedSrcsetUrls(
+        "https://images.example.test/missing.png .5x",
+        "https://images.example.test/real.png",
+      ),
+    ).toEqual([
+      "https://images.example.test/real.png",
+      "https://images.example.test/missing.png",
+    ]);
+    expect(
+      parseRankedSrcsetUrls(
+        "https://images.example.test/missing.png 0x",
+        "https://images.example.test/real.png",
+      ),
+    ).toEqual([
+      "https://images.example.test/real.png",
+      "https://images.example.test/missing.png",
+    ]);
+
     const parsed = parseInboundNewsletter({
       from: "Visual Dispatch <visual@example.com>",
       to: "k7m9p2q4x8@inbox.almetia.com",
@@ -460,11 +479,18 @@ describe("Inbound newsletter connector", () => {
       html: [
         '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
         '<p><img srcset="https://images.example.test/half.png .5x" alt="Half"></p>',
+        '<p><img src="https://images.example.test/real-half.png" srcset="https://images.example.test/missing.png .5x" alt="Default Over Half"></p>',
+        '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing.png 0x" alt="Default Over Zero"></p>',
       ].join("\n"),
       messageId: "<msg-invalid-srcset-fallback@example.com>",
     });
     expect(parsed.markdownBody).toBe(
-      "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)",
+      [
+        "![Figure](https://images.example.test/real.png)",
+        "![Half](https://images.example.test/half.png)",
+        "![Default Over Half](https://images.example.test/real-half.png)",
+        "![Default Over Zero](https://images.example.test/real-zero.png)",
+      ].join("\n\n"),
     );
   });
 

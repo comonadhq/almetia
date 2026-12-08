@@ -3955,8 +3955,12 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
         }
       }
     }
+    const imgSrcAttr = img.getAttribute("src");
     for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
-      for (const u of parseRankedSrcsetUrls(img.getAttribute(attr))) {
+      for (const u of parseRankedSrcsetUrls(
+        img.getAttribute(attr),
+        imgSrcAttr,
+      )) {
         pushUnique(u);
       }
     }
