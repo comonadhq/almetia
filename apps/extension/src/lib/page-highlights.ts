@@ -305,11 +305,11 @@ export function applyPageHighlight(
   doc: Document,
   item: PageHighlightItem,
 ): boolean {
-  if (
-    doc.querySelector(
-      `[${HIGHLIGHT_MARK_ATTR}="${CSS.escape ? CSS.escape(item.id) : item.id.replace(/"/g, "")}"]`,
-    ) !== null
-  ) {
+  const escapedId =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(item.id)
+      : item.id.replace(/["\\]/g, "\\$&");
+  if (doc.querySelector(`[${HIGHLIGHT_MARK_ATTR}="${escapedId}"]`) !== null) {
     return true;
   }
   const range = findQuoteRangeInDocument(doc, { exact: item.text });

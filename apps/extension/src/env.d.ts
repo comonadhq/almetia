@@ -116,6 +116,11 @@ interface WebExtPermissionsApi {
   }): Promise<boolean>;
 }
 
+interface WebExtContentApi {
+  readonly runtime: WebExtApi["runtime"];
+  readonly storage?: WebExtApi["storage"];
+}
+
 interface WebExtApi {
   readonly storage: {
     readonly local: WebExtStorageArea;

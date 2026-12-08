@@ -245,9 +245,32 @@ export function getWebExtApi(): WebExtApi {
   return api;
 }
 
+function isContentWebExtApi(value: unknown): value is WebExtContentApi {
+  if (typeof value !== "object" || value === null) return false;
+  const runtime = Reflect.get(value, "runtime");
+  return typeof runtime === "object" && runtime !== null;
+}
+
+function readGlobalContentWebExtApi(): WebExtContentApi | null {
+  const maybeBrowser: unknown = Reflect.get(globalThis, "browser");
+  if (isContentWebExtApi(maybeBrowser)) {
+    return maybeBrowser;
+  }
+  const maybeChrome: unknown = Reflect.get(globalThis, "chrome");
+  if (isContentWebExtApi(maybeChrome)) {
+    return maybeChrome;
+  }
+  return null;
+}
+
 /** Returns the active WebExtension API when running inside an extension context, or null. */
 export function tryGetWebExtApi(): WebExtApi | null {
   return readGlobalWebExtApi();
+}
+
+/** Returns the content-script-safe WebExtension runtime API without requiring `tabs`. */
+export function tryGetContentWebExtApi(): WebExtContentApi | null {
+  return readGlobalContentWebExtApi();
 }
 
 /** Detects the active browser family for `/extension/connect` metadata. */

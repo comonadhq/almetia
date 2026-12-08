@@ -112,4 +112,91 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
     unmount();
     expect(doc.querySelector(`[${HIGHLIGHT_HOST_ATTR}="true"]`)).toBeNull();
   });
+
+  test("boots content-highlights runtime listener in real content scripts without chrome.tabs", async () => {
+    const dom = new JSDOM(
+      "<!doctype html><html><body><p>Alpha content highlight target</p></body></html>",
+      { url: "https://example.invalid/article" },
+    );
+    const listeners: Array<
+      (
+        message: unknown,
+        sender: unknown,
+        sendResponse: (response?: unknown) => void,
+      ) => unknown
+    > = [];
+    const sent: unknown[] = [];
+
+    const prevChrome = Reflect.get(globalThis, "chrome");
+    const prevDocument = Reflect.get(globalThis, "document");
+    const prevWindow = Reflect.get(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "__ALMETIA_HIGHLIGHTS_MOUNTED__");
+    Reflect.set(globalThis, "document", dom.window.document);
+    Reflect.set(globalThis, "window", dom.window);
+    Reflect.set(globalThis, "chrome", {
+      runtime: {
+        onMessage: {
+          addListener(
+            fn: (
+              message: unknown,
+              sender: unknown,
+              sendResponse: (response?: unknown) => void,
+            ) => unknown,
+          ) {
+            listeners.push(fn);
+          },
+        },
+        sendMessage: async (msg: unknown) => {
+          sent.push(msg);
+          return { ok: true, highlightId: "hl-1" };
+        },
+      },
+      storage: {
+        local: {
+          get: async () => ({}),
+          set: async () => {},
+          remove: async () => {},
+        },
+      },
+    });
+
+    try {
+      await import(`../content-highlights.ts?f1=${Date.now()}`);
+      expect(listeners.length).toBe(1);
+      let reply: unknown = null;
+      listeners[0]?.(
+        {
+          type: "almetia:render_highlights",
+          highlights: [{ id: "hl-1", text: "Alpha content highlight target" }],
+        },
+        {},
+        (res) => {
+          reply = res;
+        },
+      );
+      expect(reply).toEqual({ ok: true, matched: 1, total: 1 });
+      expect(
+        dom.window.document.querySelectorAll(
+          `mark[${HIGHLIGHT_MARK_ATTR}="hl-1"]`,
+        ).length,
+      ).toBe(1);
+    } finally {
+      Reflect.deleteProperty(globalThis, "__ALMETIA_HIGHLIGHTS_MOUNTED__");
+      if (prevChrome === undefined) {
+        Reflect.deleteProperty(globalThis, "chrome");
+      } else {
+        Reflect.set(globalThis, "chrome", prevChrome);
+      }
+      if (prevDocument === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDocument);
+      }
+      if (prevWindow === undefined) {
+        Reflect.deleteProperty(globalThis, "window");
+      } else {
+        Reflect.set(globalThis, "window", prevWindow);
+      }
+    }
+  });
 });

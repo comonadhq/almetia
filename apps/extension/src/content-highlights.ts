@@ -4,7 +4,7 @@ import {
   clearPageHighlights,
   mountSelectionHighlightToolbar,
 } from "./lib/page-highlights";
-import { tryGetWebExtApi } from "./lib/webext";
+import { tryGetContentWebExtApi } from "./lib/webext";
 
 const MOUNTED_KEY = "__ALMETIA_HIGHLIGHTS_MOUNTED__";
 
@@ -14,7 +14,7 @@ function bootContentHighlights(): void {
   }
   Reflect.set(globalThis, MOUNTED_KEY, true);
 
-  const webext = tryGetWebExtApi();
+  const webext = tryGetContentWebExtApi();
   mountSelectionHighlightToolbar(document, async ({ text, standalone }) => {
     if (webext?.runtime.sendMessage === undefined) return;
     const response: unknown = await webext.runtime.sendMessage({
