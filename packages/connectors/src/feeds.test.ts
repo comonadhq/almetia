@@ -2204,7 +2204,7 @@ After.]]></description>
       "http://fixture.almetia.test/assets/r25.rss.xml",
     );
     const md1 = parsed.entries[0]?.markdownBody ?? "";
-    expect(md1).toContain("-\n  ~~~html\n  <title>\n  ~~~");
+    expect(md1).toContain("- ~~~html\n  <title>\n  ~~~");
     expect(md1).toContain(
       "See ![A](http://fixture.almetia.test/assets/feed.png).",
     );
@@ -2213,7 +2213,7 @@ After.]]></description>
     ]);
 
     const md2 = parsed.entries[1]?.markdownBody ?? "";
-    expect(md2).toContain("10.\n    ~~~html\n    <title>\n    ~~~");
+    expect(md2).toContain("10. ~~~html\n    <title>\n    ~~~");
     expect(md2).toContain(
       "See ![B](http://fixture.almetia.test/assets/feed.png).",
     );
@@ -2789,5 +2789,32 @@ After.]]></description>
     expect(scanCommonMarkImageOccurrences(md2).map((occ) => occ.url)).toEqual([
       "https://example.com/p.png",
     ]);
+  });
+
+  test("preserves tight-list fenced code blocks without inserting blank lines or bare list markers", () => {
+    const tightListFence = [
+      "- first",
+      "- ~~~",
+      "  code",
+      "  ~~~",
+      "- last",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Tight List Fence RSS</title>
+          <item>
+            <guid>urn:rss:tight-list-fence:1</guid>
+            <title>Tight List Fence</title>
+            <description><![CDATA[${tightListFence}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/r27.rss.xml");
+    const md = parsed.entries[0]?.markdownBody ?? "";
+    expect(md).toBe(tightListFence);
+    expect(micromark(md, { allowDangerousHtml: true })).toBe(
+      micromark(tightListFence, { allowDangerousHtml: true }),
+    );
   });
 });

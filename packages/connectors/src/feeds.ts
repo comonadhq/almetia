@@ -316,9 +316,7 @@ function normalizeEntryBody(
     if (looksLikeHtmlFragment(normalized)) {
       return htmlToCleanMarkdown(normalized.trim(), baseUrl);
     }
-    return normalizeListItemFencedCodeBlocks(
-      convertInlineHtmlImagesToMarkdown(normalized, baseUrl),
-    );
+    return convertInlineHtmlImagesToMarkdown(normalized, baseUrl);
   }
   return normalized;
 }
@@ -3751,118 +3749,6 @@ function convertInlineHtmlImagesToMarkdown(
   }
 
   if (edits.length === 0) return markdown;
-  let out = "";
-  let cursor = 0;
-  for (const edit of edits) {
-    if (edit.start < cursor) continue;
-    out += markdown.slice(cursor, edit.start);
-    out += edit.text;
-    cursor = edit.end;
-  }
-  return out + markdown.slice(cursor);
-}
-
-const LIST_ITEM_FENCE_PREFIX_RE = /^(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+)+$/;
-
-function measureColumns(text: string): number {
-  let cols = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "\t") {
-      cols += 4 - (cols % 4);
-    } else {
-      cols += 1;
-    }
-  }
-  return cols;
-}
-
-export function normalizeListItemFencedCodeBlocks(markdown: string): string {
-  if (!markdown.includes("```") && !markdown.includes("~~~")) return markdown;
-  const { events, offsetShift } = tokenizeCommonMark(
-    maskClosedRawTextHtmlOutsideCode(markdown, false),
-  );
-  const edits: {
-    readonly start: number;
-    readonly end: number;
-    readonly text: string;
-  }[] = [];
-
-  let activeFence: {
-    readonly start: number;
-    readonly end: number;
-    fenceCount: number;
-    fenceChar: string;
-    fenceLen: number;
-  } | null = null;
-
-  for (const [kind, token] of events) {
-    if (kind === "enter" && token.type === "codeFenced") {
-      const start = token.start.offset + offsetShift;
-      const end = token.end.offset + offsetShift;
-      if (start >= 0 && end <= markdown.length && start < end) {
-        activeFence = { start, end, fenceCount: 0, fenceChar: "", fenceLen: 0 };
-      }
-      continue;
-    }
-    if (
-      kind === "enter" &&
-      token.type === "codeFencedFenceSequence" &&
-      activeFence !== null
-    ) {
-      activeFence.fenceCount += 1;
-      if (activeFence.fenceCount === 1) {
-        const seqStart = token.start.offset + offsetShift;
-        const seqEnd = token.end.offset + offsetShift;
-        if (seqStart >= 0 && seqEnd <= markdown.length && seqStart < seqEnd) {
-          const seq = markdown.slice(seqStart, seqEnd);
-          activeFence.fenceChar = seq[0] ?? "~";
-          activeFence.fenceLen = seq.length;
-        }
-      }
-      continue;
-    }
-    if (
-      kind === "exit" &&
-      token.type === "codeFenced" &&
-      activeFence !== null
-    ) {
-      const lineStart = markdown.lastIndexOf("\n", activeFence.start - 1) + 1;
-      const before = markdown.slice(lineStart, activeFence.start);
-      if (LIST_ITEM_FENCE_PREFIX_RE.test(before)) {
-        const markerPrefix = before.replace(/[ \t]+$/, "");
-        const fenceCol = measureColumns(before);
-        let needsLeadingBlank = false;
-        if (lineStart > 0) {
-          const prevLineStart = markdown.lastIndexOf("\n", lineStart - 2) + 1;
-          const prevLine = markdown.slice(prevLineStart, lineStart - 1);
-          needsLeadingBlank = prevLine.trim().length > 0;
-        }
-        const indent = " ".repeat(fenceCol);
-        edits.push({
-          start: lineStart,
-          end: activeFence.start,
-          text: `${needsLeadingBlank ? "\n" : ""}${markerPrefix}\n${indent}`,
-        });
-        if (
-          activeFence.fenceCount < 2 &&
-          activeFence.end < markdown.length &&
-          activeFence.fenceLen >= 3
-        ) {
-          const endsWithNewline = markdown[activeFence.end - 1] === "\n";
-          const closingFence = `${indent}${activeFence.fenceChar.repeat(activeFence.fenceLen)}`;
-          edits.push({
-            start: activeFence.end,
-            end: activeFence.end,
-            text: endsWithNewline ? `${closingFence}\n` : `\n${closingFence}`,
-          });
-        }
-      }
-      activeFence = null;
-    }
-  }
-
-  if (edits.length === 0) return markdown;
-  edits.sort((a, b) => a.start - b.start || a.end - b.end);
   let out = "";
   let cursor = 0;
   for (const edit of edits) {

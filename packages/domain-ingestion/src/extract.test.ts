@@ -2864,8 +2864,17 @@ describe("@almetia/domain-ingestion", () => {
     ]);
   });
 
-  test("normalizes list-item fenced code blocks so Reader closes the fence and rehosting writes media with zero parity skips", () => {
-    const unorderedBody = [
+  test("preserves tight-list fenced code blocks verbatim and guards Reader parity on list-item fences", () => {
+    const tightListFence = [
+      "- first",
+      "- ~~~",
+      "  code",
+      "  ~~~",
+      "- last",
+    ].join("\n");
+    expect(sanitizeMarkdown(tightListFence)).toBe(tightListFence);
+
+    const listFenceWithImage = [
       "# Heading",
       "",
       "- ~~~html",
@@ -2876,94 +2885,42 @@ describe("@almetia/domain-ingestion", () => {
       "",
       "Closing tag example: </title>.",
     ].join("\n");
-    const orderedBody = [
-      "# Heading",
-      "",
-      "10. ~~~html",
-      "    <title>",
-      "    ~~~",
-      "",
-      'See <img src="feed.png" alt="B">.',
-      "",
-      "Closing tag example: </title>.",
-    ].join("\n");
-    const implicitCloseBody = [
-      "# Heading",
-      "",
-      "10. ~~~html",
-      "    <title>",
-      "",
-      'See <img src="feed.png" alt="C">.',
-    ].join("\n");
-    const nestedListBody = [
-      "# Heading",
-      "",
-      "- outer",
-      "  - ~~~html",
-      "    <title>",
-      "    ~~~",
-      "",
-      'See <img src="feed.png" alt="D">.',
-    ].join("\n");
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0">
         <channel>
-          <title>List Fence Worker Parity RSS</title>
+          <title>List Fence Parity Guard RSS</title>
           <item>
-            <guid>urn:rss:list-fence-parity:1</guid>
-            <title>Unordered</title>
-            <description><![CDATA[${unorderedBody}]]></description>
-          </item>
-          <item>
-            <guid>urn:rss:list-fence-parity:2</guid>
-            <title>Ordered</title>
-            <description><![CDATA[${orderedBody}]]></description>
-          </item>
-          <item>
-            <guid>urn:rss:list-fence-parity:3</guid>
-            <title>Implicit Close</title>
-            <description><![CDATA[${implicitCloseBody}]]></description>
-          </item>
-          <item>
-            <guid>urn:rss:list-fence-parity:4</guid>
-            <title>Nested List</title>
-            <description><![CDATA[${nestedListBody}]]></description>
+            <guid>urn:rss:list-fence-guard:1</guid>
+            <title>List Fence With Image</title>
+            <description><![CDATA[${listFenceWithImage}]]></description>
           </item>
         </channel>
       </rss>`;
     const parsed = parseFeedDocument(
       rss,
-      "http://fixture.almetia.test/assets/r26.rss.xml",
+      "http://fixture.almetia.test/assets/r27.rss.xml",
     );
-    const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
-    const expectedLabels = ["See A.", "See B.", "See C.", "See D."] as const;
-
-    for (let idx = 0; idx < expectedLabels.length; idx += 1) {
-      const entry = parsed.entries[idx];
-      expect(entry).toBeDefined();
-      if (entry === undefined) continue;
+    const entry = parsed.entries[0];
+    expect(entry).toBeDefined();
+    if (entry !== undefined) {
       const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
-      const proj = projectMarkdownToReaderText(cleanedMarkdown);
-      expect(
-        proj.blocks.some(
-          (b) => b.kind === "code" && b.text.includes("<title>"),
-        ),
-      ).toBe(true);
-      expect(
-        proj.blocks.some(
-          (b) => b.kind === "paragraph" && b.text === expectedLabels[idx],
-        ),
-      ).toBe(true);
-      expect(proj.plainText).not.toContain("http://fixture.almetia.test");
+      expect(cleanedMarkdown).toContain("- ~~~html\n  <title>\n  ~~~");
+      expect(cleanedMarkdown).toContain(
+        "See ![A](http://fixture.almetia.test/assets/feed.png).",
+      );
+      expect(sanitizeMarkdown(cleanedMarkdown)).toBe(cleanedMarkdown);
 
+      const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
+      const baseProj = projectMarkdownToReaderText(cleanedMarkdown);
       const rewritten = rewriteMarkdownPreservingParity(
         cleanedMarkdown,
         new Map([["http://fixture.almetia.test/assets/feed.png", ref]]),
       );
-      expect(rewritten.paritySkipped).toEqual([]);
-      expect(rewritten.applied.size).toBe(1);
-      expect(rewritten.markdown).toContain(`](${ref})`);
-      expect(sanitizeMarkdown(cleanedMarkdown)).toBe(cleanedMarkdown);
+      expect(rewritten.paritySkipped).toEqual([
+        "http://fixture.almetia.test/assets/feed.png",
+      ]);
+      expect(rewritten.applied.size).toBe(0);
+      expect(projectMarkdownToReaderText(rewritten.markdown)).toEqual(baseProj);
     }
   });
 
