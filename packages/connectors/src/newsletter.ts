@@ -964,11 +964,17 @@ export function parseRankedSrcsetUrls(
       : [...allValid];
   if (parsed.length === 0) return [];
   const hasWidth = parsed.some((c) => c.unit === "w");
-  const has1x = parsed.some(
+  const hasSrcsetWidth = allValid.some((c) => c.unit === "w");
+  const hasSrcset1x = allValid.some(
     (c) => (c.unit === "x" && c.value === 1) || c.unit === "none",
   );
   const trimmedDefault = defaultSrc?.trim() ?? "";
-  if (!hasWidth && !has1x && trimmedDefault.length > 0) {
+  if (
+    !hasSrcsetWidth &&
+    !hasSrcset1x &&
+    trimmedDefault.length > 0 &&
+    (isCandidateEligible === undefined || isCandidateEligible(trimmedDefault))
+  ) {
     parsed.push({
       url: trimmedDefault,
       unit: "x",
