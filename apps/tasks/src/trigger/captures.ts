@@ -56,6 +56,7 @@ import {
   materializeFeedEntryDocumentInTx,
   materializeTelegramTextHighlightInTx,
   materializeTelegramUrlsInTx,
+  mergeResendEmailAttachments,
   parseResendEmailAttachmentList,
   type PersistedSnapshotMediaTarget,
   persistImportBatch,
@@ -2532,7 +2533,10 @@ export async function executeCaptureReplay(
             try {
               const fetchedList = await attachmentsFetcher(parsedEmail.emailId);
               if (fetchedList.length > 0) {
-                resolvedAttachments = fetchedList;
+                resolvedAttachments = mergeResendEmailAttachments(
+                  rawInline,
+                  fetchedList,
+                );
               }
             } catch (err) {
               const message = err instanceof Error ? err.message : String(err);

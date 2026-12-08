@@ -19,7 +19,11 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
+import {
+  FetchFailed,
+  IngestionError,
+  WebFetchService,
+} from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
@@ -3597,6 +3601,169 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       .where(eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""));
     expect(snap?.markdownContent).toMatch(
       /^Before !\[Chart\]\(almetia-media:[0-9a-f-]+\) after\.$/,
+    );
+  });
+
+  test("email Capture Event replay preserves inline CID bytes when fetching the attachment list for another missing CID", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const buildPng = (fill: number): Buffer => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(4, 0);
+      ihdr.writeUInt32BE(4, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let y = 0; y < 4; y += 1) {
+        rawScanlines[y * (1 + 4 * 3)] = 0;
+      }
+      const idat = deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const chartPng = buildPng(0x31);
+    const sidePng = buildPng(0x42);
+
+    const initialAttachments = [
+      {
+        id: "att_chart",
+        filename: "chart.png",
+        content_id: "<chart@example.test>",
+        content_disposition: "inline",
+        content_type: "image/png",
+        content: chartPng.toString("base64"),
+      },
+      {
+        id: "att_side",
+        filename: "side.png",
+        content_id: "<side@example.test>",
+        content_disposition: "inline",
+        content_type: "image/png",
+      },
+    ];
+    const emailPayload = {
+      kind: "email",
+      emailId: `b07-merge-cid-replay-${uniq}`,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Merge CID Replay ${uniq}`,
+      html: '<p>Before <img src="cid&#58;chart@example.test" alt="Chart"> and <img src="cid&#58;side@example.test" alt="Side"> after.</p>',
+      messageId: `<b07-merge-cid-replay-${uniq}@example.com>`,
+      attachments: initialAttachments,
+    };
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-merge-cid-replay-${uniq}`}, 'mcid1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const downloadedUrls: string[] = [];
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Merge CID Replay ${uniq}`,
+          html: emailPayload.html,
+          text: null,
+          message_id: emailPayload.messageId,
+          attachments: initialAttachments,
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_chart",
+            filename: "chart.png",
+            content_id: "<chart@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/chart-503.png",
+          },
+          {
+            id: "att_side",
+            filename: "side.png",
+            content_id: "<side@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/side.png",
+          },
+        ],
+        downloadAttachmentBytes: async (url) => {
+          downloadedUrls.push(url);
+          if (url.endsWith("side.png")) {
+            return sidePng;
+          }
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+    expect(downloadedUrls).toEqual(["https://files.example.test/side.png"]);
+
+    const [capRow] = await spaceDb.db
+      .select({ resultDocumentId: captureEvents.resultDocumentId })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, eventId));
+    const [snap] = await spaceDb.db
+      .select({
+        id: documentSnapshots.id,
+        markdownContent: documentSnapshots.markdownContent,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""));
+    expect(snap?.markdownContent).toMatch(
+      /^Before !\[Chart\]\(almetia-media:[0-9a-f-]+\) and !\[Side\]\(almetia-media:[0-9a-f-]+\) after\.$/,
     );
   });
 });

@@ -205,6 +205,102 @@ export function parseResendEmailAttachmentList(
   return parsed;
 }
 
+/** Merges fetched Resend attachment metadata with initial metadata while preserving usable inline bytes and download URLs. */
+export function mergeResendEmailAttachments(
+  initial: readonly ResendEmailAttachmentMeta[],
+  fetched: readonly ResendEmailAttachmentMeta[],
+): readonly ResendEmailAttachmentMeta[] {
+  if (fetched.length === 0) {
+    return initial;
+  }
+  if (initial.length === 0) {
+    return fetched;
+  }
+  const usedInitial = new Set<number>();
+  const findInitialMatch = (
+    target: ResendEmailAttachmentMeta,
+  ): ResendEmailAttachmentMeta | undefined => {
+    const targetId = target.id?.trim() ?? "";
+    if (targetId.length > 0) {
+      for (let i = 0; i < initial.length; i += 1) {
+        if (usedInitial.has(i)) continue;
+        const cand = initial[i];
+        if (cand !== undefined && (cand.id?.trim() ?? "") === targetId) {
+          usedInitial.add(i);
+          return cand;
+        }
+      }
+    }
+    const targetCid = normalizeContentId(target.content_id);
+    if (targetCid !== null) {
+      for (let i = 0; i < initial.length; i += 1) {
+        if (usedInitial.has(i)) continue;
+        const cand = initial[i];
+        if (
+          cand !== undefined &&
+          normalizeContentId(cand.content_id) === targetCid
+        ) {
+          usedInitial.add(i);
+          return cand;
+        }
+      }
+    }
+    const targetFile = target.filename.trim().toLowerCase();
+    const targetMime = (target.content_type ?? "")
+      .split(";")[0]
+      ?.trim()
+      .toLowerCase();
+    if (targetFile.length > 0) {
+      for (let i = 0; i < initial.length; i += 1) {
+        if (usedInitial.has(i)) continue;
+        const cand = initial[i];
+        if (cand === undefined) continue;
+        const candMime = (cand.content_type ?? "")
+          .split(";")[0]
+          ?.trim()
+          .toLowerCase();
+        if (
+          cand.filename.trim().toLowerCase() === targetFile &&
+          candMime === targetMime
+        ) {
+          usedInitial.add(i);
+          return cand;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const merged: ResendEmailAttachmentMeta[] = [];
+  for (const item of fetched) {
+    const matched = findInitialMatch(item);
+    if (matched === undefined) {
+      merged.push(item);
+      continue;
+    }
+    merged.push({
+      ...item,
+      content: item.content ?? matched.content,
+      download_url: item.download_url ?? matched.download_url,
+      content_id: item.content_id ?? matched.content_id,
+      content_disposition:
+        item.content_disposition ?? matched.content_disposition,
+    });
+  }
+
+  for (let i = 0; i < initial.length; i += 1) {
+    if (usedInitial.has(i)) continue;
+    const leftover = initial[i];
+    if (
+      leftover !== undefined &&
+      (leftover.content != null || leftover.download_url != null)
+    ) {
+      merged.push(leftover);
+    }
+  }
+  return merged;
+}
+
 export async function fetchResendEmailAttachments(
   emailId: string,
   apiKey: string,
@@ -330,29 +426,49 @@ export async function buildEmailImportBatchWithAttachments(input: {
     }
     attemptedCidNormIds.add(normCid);
     const metas = cidCandidatesByNormId.get(normCid) ?? [];
-    const orderedMetas = [
-      ...metas.filter((meta) => meta.content != null),
-      ...metas.filter((meta) => meta.content == null),
-    ];
-    let firstRetryableError: RetryableAttachmentDownloadError | null = null;
-    for (const meta of orderedMetas) {
-      if (
-        cidEmbeddedByNormId.has(normCid) ||
-        cidEmbeddedByNormId.size >= MAX_MEDIA_PER_DOCUMENT ||
-        cidAttempts >= MAX_EMAIL_CID_ATTACHMENTS ||
-        cidTotalBytes >= MAX_EMAIL_CID_TOTAL_BYTES ||
-        Date.now() >= cidDeadlineMs
-      ) {
-        break;
+    const hasCidBudget = (): boolean =>
+      !cidEmbeddedByNormId.has(normCid) &&
+      cidEmbeddedByNormId.size < MAX_MEDIA_PER_DOCUMENT &&
+      cidAttempts < MAX_EMAIL_CID_ATTACHMENTS &&
+      cidTotalBytes < MAX_EMAIL_CID_TOTAL_BYTES &&
+      Date.now() < cidDeadlineMs;
+    const tryStoreVerifiedCidBytes = (bytes: Uint8Array | null): boolean => {
+      if (bytes === null || bytes.byteLength === 0) {
+        return false;
       }
+      cidTotalBytes += bytes.byteLength;
+      if (cidTotalBytes > MAX_EMAIL_CID_TOTAL_BYTES) {
+        return false;
+      }
+      if (!verifyRehostImageBytes(bytes).ok) {
+        return false;
+      }
+      cidEmbeddedByNormId.set(normCid, {
+        placeholderUri: encodeCidPlaceholder(normCid),
+        bytes,
+        sourceUrl: null,
+      });
+      resolvedCidState.set(normCid, "valid");
+      return true;
+    };
+
+    for (const meta of metas) {
+      if (meta.content == null) continue;
+      if (!hasCidBudget()) break;
+      cidAttempts += 1;
+      if (tryStoreVerifiedCidBytes(decodeBase64Bounded(meta.content))) {
+        return true;
+      }
+    }
+
+    let firstRetryableError: RetryableAttachmentDownloadError | null = null;
+    for (const meta of metas) {
+      if (meta.download_url == null) continue;
+      if (!hasCidBudget()) break;
       cidAttempts += 1;
       let bytes: Uint8Array | null = null;
       try {
-        if (meta.content != null) {
-          bytes = decodeBase64Bounded(meta.content);
-        } else if (meta.download_url != null) {
-          bytes = await downloadFn(meta.download_url);
-        }
+        bytes = await downloadFn(meta.download_url);
       } catch (err) {
         if (isRetryableAttachmentDownloadError(err)) {
           const reason =
@@ -372,23 +488,9 @@ export async function buildEmailImportBatchWithAttachments(input: {
         }
         continue;
       }
-      if (bytes === null || bytes.byteLength === 0) {
-        continue;
+      if (tryStoreVerifiedCidBytes(bytes)) {
+        return true;
       }
-      cidTotalBytes += bytes.byteLength;
-      if (cidTotalBytes > MAX_EMAIL_CID_TOTAL_BYTES) {
-        continue;
-      }
-      if (!verifyRehostImageBytes(bytes).ok) {
-        continue;
-      }
-      cidEmbeddedByNormId.set(normCid, {
-        placeholderUri: encodeCidPlaceholder(normCid),
-        bytes,
-        sourceUrl: null,
-      });
-      resolvedCidState.set(normCid, "valid");
-      return true;
     }
     if (firstRetryableError !== null) {
       throw firstRetryableError;

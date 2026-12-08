@@ -15,6 +15,7 @@ import {
   type FetchEmailAttachmentsFn,
   fetchResendEmailAttachments,
   finalizePersistedSnapshotMedia,
+  mergeResendEmailAttachments,
   parseResendEmailAttachmentList,
   type PersistedSnapshotMediaTarget,
   type RehostStorageClient,
@@ -921,7 +922,10 @@ export function createInboundWebhookApp(
           try {
             const fetchedList = await attachmentsFetcher(resendEmailId);
             if (fetchedList.length > 0) {
-              resolvedAttachments = fetchedList;
+              resolvedAttachments = mergeResendEmailAttachments(
+                rawInline,
+                fetchedList,
+              );
             }
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
