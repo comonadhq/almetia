@@ -689,17 +689,12 @@ export async function buildEmailImportBatchWithAttachments(input: {
       | { readonly kind: "valid"; readonly normCid: string }
       | { readonly kind: "tentative"; readonly normCid: string }
       | { readonly kind: "ineligible" } => {
-      const candidates = parseCidUriCandidates(rawSrc);
-      for (const candidate of candidates) {
-        if (resolvedCidState.get(candidate) === "valid") {
+      for (const candidate of parseCidUriCandidates(rawSrc)) {
+        const state = resolvedCidState.get(candidate);
+        if (state === "valid") {
           return { kind: "valid", normCid: candidate };
         }
-      }
-      for (const candidate of candidates) {
-        if (
-          !resolvedCidState.has(candidate) &&
-          cidCandidatesByNormId.has(candidate)
-        ) {
+        if (state === undefined && cidCandidatesByNormId.has(candidate)) {
           return { kind: "tentative", normCid: candidate };
         }
       }
@@ -736,21 +731,28 @@ export async function buildEmailImportBatchWithAttachments(input: {
           const tentativeRemoteCids: string[] = [];
           const seenTentative = new Set<string>();
           for (const nativeUrl of selection.nativeSrcsetEligibleUrls) {
-            const classified = classifyCidRawSrc(nativeUrl);
+            const nativeCandidates = parseCidUriCandidates(nativeUrl);
             if (
-              classified.kind === "ineligible" ||
-              classified.kind === "valid"
+              nativeCandidates.length === 0 ||
+              nativeCandidates.some((c) => resolvedCidState.get(c) === "valid")
             ) {
               hasProvenNativeCandidate = true;
               break;
             }
-            if (!seenTentative.has(classified.normCid)) {
-              seenTentative.add(classified.normCid);
-              const metas = cidCandidatesByNormId.get(classified.normCid) ?? [];
+            for (const candidate of nativeCandidates) {
+              if (
+                resolvedCidState.has(candidate) ||
+                !cidCandidatesByNormId.has(candidate) ||
+                seenTentative.has(candidate)
+              ) {
+                continue;
+              }
+              seenTentative.add(candidate);
+              const metas = cidCandidatesByNormId.get(candidate) ?? [];
               if (metas.some((m) => m.content != null)) {
-                tentativeInlineCids.push(classified.normCid);
+                tentativeInlineCids.push(candidate);
               } else {
-                tentativeRemoteCids.push(classified.normCid);
+                tentativeRemoteCids.push(candidate);
               }
             }
           }

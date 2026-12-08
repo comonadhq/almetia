@@ -1632,4 +1632,162 @@ describe("@almetia/domain-ingestion email attachments", () => {
       download_url: "https://files.example.test/report.pdf",
     });
   });
+
+  test("resolves decoded percent-encoded cid candidates before an already-resolved literal fallback while still falling back when decoded is corrupt", async () => {
+    const buildPng = (fill: number): Buffer => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(4, 0);
+      ihdr.writeUInt32BE(4, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let y = 0; y < 4; y += 1) {
+        rawScanlines[y * (1 + 4 * 3)] = 0;
+      }
+      const idat = deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const encodedCidPng = buildPng(0x11);
+    const plusCidPng = buildPng(0x88);
+    const encodedHash = createHash("sha256")
+      .update(encodedCidPng)
+      .digest("hex");
+    const plusHash = createHash("sha256").update(plusCidPng).digest("hex");
+
+    const parsed = parseInboundNewsletter({
+      from: "author@example.com",
+      to: ["inbox@inbox.almetia.com"],
+      subject: "Percent-encoded CID order",
+      html: '<p>First <img src="cid:chart%252Bv1@example.test" alt="Encoded"> then <img src="cid:chart%2Bv1@example.test" alt="Plus"> end.</p>',
+      messageId: "<pct-cid-order@example.test>",
+    });
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "pct-cid-order",
+      attachments: [
+        {
+          id: "att_enc",
+          filename: "encoded.png",
+          content_type: "image/png",
+          content_id: "<chart%2Bv1@example.test>",
+          content_disposition: "inline",
+          content: encodedCidPng.toString("base64"),
+        },
+        {
+          id: "att_plus",
+          filename: "plus.png",
+          content_type: "image/png",
+          content_id: "<chart+v1@example.test>",
+          content_disposition: "inline",
+          content: plusCidPng.toString("base64"),
+        },
+      ],
+    });
+    const doc = built.batch.documents[0];
+    expect(doc?.htmlContent).toBe(
+      "First ![Encoded](almetia-cid:chart%252bv1%40example.test) then ![Plus](almetia-cid:chart%2Bv1%40example.test) end.",
+    );
+    const hashByPlaceholder = new Map(
+      (doc?.embeddedMedia ?? []).map((item) => [
+        item.placeholderUri,
+        createHash("sha256").update(item.bytes).digest("hex"),
+      ]),
+    );
+    expect(
+      hashByPlaceholder.get("almetia-cid:chart%252bv1%40example.test"),
+    ).toBe(encodedHash);
+    expect(hashByPlaceholder.get("almetia-cid:chart%2Bv1%40example.test")).toBe(
+      plusHash,
+    );
+
+    const parsedCorruptDecoded = parseInboundNewsletter({
+      from: "author@example.com",
+      to: ["inbox@inbox.almetia.com"],
+      subject: "Percent-encoded CID fallback",
+      html: '<p>First <img src="cid:chart%252Bv1@example.test" alt="Encoded"> then <img src="cid:chart%2Bv1@example.test" alt="Plus"> end.</p>',
+      messageId: "<pct-cid-corrupt@example.test>",
+    });
+    const builtFallback = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedCorruptDecoded,
+      emailKey: "pct-cid-corrupt",
+      attachments: [
+        {
+          id: "att_enc",
+          filename: "encoded.png",
+          content_type: "image/png",
+          content_id: "<chart%2Bv1@example.test>",
+          content_disposition: "inline",
+          content: encodedCidPng.toString("base64"),
+        },
+        {
+          id: "att_plus_bad",
+          filename: "plus.png",
+          content_type: "image/png",
+          content_id: "<chart+v1@example.test>",
+          content_disposition: "inline",
+          content: Buffer.from("not-a-png", "utf8").toString("base64"),
+        },
+      ],
+    });
+    expect(builtFallback.batch.documents[0]?.htmlContent).toBe(
+      "First ![Encoded](almetia-cid:chart%252bv1%40example.test) then ![Plus](almetia-cid:chart%252bv1%40example.test) end.",
+    );
+
+    const parsedNativeSrcset = parseInboundNewsletter({
+      from: "author@example.com",
+      to: ["inbox@inbox.almetia.com"],
+      subject: "Native srcset proven literal fallback",
+      html: '<p><img src="cid:chart%252Bv1@example.test" alt="A"><img src="https://cdn.example.com/hero.png" srcset="cid:chart%2Bv1@example.test 0.5x" data-src="https://cdn.example.com/lazy.png" alt="B"></p>',
+      messageId: "<pct-cid-srcset@example.test>",
+    });
+    const downloads: string[] = [];
+    const builtNative = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedNativeSrcset,
+      emailKey: "pct-cid-srcset",
+      attachments: [
+        {
+          id: "att_enc",
+          filename: "encoded.png",
+          content_type: "image/png",
+          content_id: "<chart%2Bv1@example.test>",
+          content_disposition: "inline",
+          content: encodedCidPng.toString("base64"),
+        },
+        {
+          id: "att_plus_remote",
+          filename: "plus.png",
+          content_type: "image/png",
+          content_id: "<chart+v1@example.test>",
+          content_disposition: "inline",
+          download_url: "https://files.example.test/plus-503.png",
+        },
+      ],
+      downloadBytes: async (url) => {
+        downloads.push(url);
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      },
+    });
+    expect(downloads).toEqual([]);
+    expect(builtNative.batch.documents[0]?.htmlContent).toContain(
+      "![B](https://cdn.example.com/hero.png)",
+    );
+  });
 });

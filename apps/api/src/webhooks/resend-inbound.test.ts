@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { crc32, deflateSync } from "node:zlib";
 import {
   bootSpaceDb,
   captureEvents,
+  documentMedia,
   documentMediaLinks,
   documents,
   documentSnapshots,
@@ -1298,5 +1299,121 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
       expect(match).not.toBeNull();
       expect(match?.[1]).not.toBe(match?.[2]);
     }
+  });
+
+  test("persists distinct media hashes for overlapping percent-encoded Content-IDs regardless of image order", async () => {
+    const buildPng = (fill: number): Buffer => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(4, 0);
+      ihdr.writeUInt32BE(4, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let y = 0; y < 4; y += 1) {
+        rawScanlines[y * (1 + 4 * 3)] = 0;
+      }
+      const idat = deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const encodedPng = buildPng(0x13);
+    const plusPng = buildPng(0x97);
+    const encodedSha = createHash("sha256").update(encodedPng).digest("hex");
+    const plusSha = createHash("sha256").update(plusPng).digest("hex");
+
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: "pct-cid@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Overlapping Percent CID",
+        html: '<p>First <img src="cid:chart%252Bv1@example.test" alt="Encoded"> then <img src="cid:chart%2Bv1@example.test" alt="Plus"> end.</p>',
+        text: null,
+        message_id: `<${emailId}@research.example>`,
+        attachments: [
+          {
+            id: "att_enc",
+            filename: "encoded.png",
+            content_id: "<chart%2Bv1@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: encodedPng.toString("base64"),
+          },
+          {
+            id: "att_plus",
+            filename: "plus.png",
+            content_id: "<chart+v1@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: plusPng.toString("base64"),
+          },
+        ],
+      }),
+      mediaStorage: {
+        uploadObject: async () => ({ ok: true as const }),
+        deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b07_pct_cid_order",
+        from: "pct-cid@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Overlapping Percent CID",
+      },
+    });
+    const res = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(body, "msg_b07_pct_cid_order", nowSec),
+      body,
+    });
+    expect(res.status).toBe(200);
+
+    const json = z
+      .object({ captureEventId: z.string() })
+      .parse(await res.json());
+    const [capture] = await spaceDb.db
+      .select({ resultDocumentId: captureEvents.resultDocumentId })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, json.captureEventId));
+    const [snap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, capture?.resultDocumentId ?? ""));
+    const match =
+      /^First !\[Encoded\]\(almetia-media:([0-9a-f-]+)\) then !\[Plus\]\(almetia-media:([0-9a-f-]+)\) end\.$/.exec(
+        snap?.markdownContent ?? "",
+      );
+    expect(match).not.toBeNull();
+    const firstId = match?.[1] ?? "";
+    const secondId = match?.[2] ?? "";
+    expect(firstId).not.toBe(secondId);
+
+    const [firstMedia] = await spaceDb.db
+      .select({ contentHash: documentMedia.contentHash })
+      .from(documentMedia)
+      .where(eq(documentMedia.id, firstId));
+    const [secondMedia] = await spaceDb.db
+      .select({ contentHash: documentMedia.contentHash })
+      .from(documentMedia)
+      .where(eq(documentMedia.id, secondId));
+    expect(firstMedia?.contentHash).toBe(encodedSha);
+    expect(secondMedia?.contentHash).toBe(plusSha);
   });
 });
