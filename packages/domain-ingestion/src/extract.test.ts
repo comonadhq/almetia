@@ -3288,4 +3288,44 @@ describe("@almetia/domain-ingestion", () => {
       "- > ![A](https://example.test/p.png)",
     );
   });
+
+  test("preserves deep-indented quoted headings after inline HTML following inline code in a list quote", () => {
+    const htmlAfterInlineCode = [
+      "10. > <script></script>",
+      "    > `x` <em>y</em>",
+      "    > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(htmlAfterInlineCode)).toBe(
+      ["10. > `x` <em>y</em>", "    > # H"].join("\n"),
+    );
+
+    const tabHtmlAfterInlineCode = [
+      "10. > <script></script>",
+      "\t> `x` <em>y</em>",
+      "\t> # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(tabHtmlAfterInlineCode)).toBe(
+      ["10. > `x` <em>y</em>", "\t> # H"].join("\n"),
+    );
+
+    const multipleInlineHtmlLines = [
+      "10. > <script></script>",
+      "    > `x` <span>a</span>",
+      "    > <em>b</em>",
+      "    > # H",
+    ].join("\n");
+    const cleanedMulti = sanitizeMarkdown(multipleInlineHtmlLines);
+    expect(cleanedMulti).not.toContain("&gt;");
+    expect(cleanedMulti).toBe(
+      ["10. > `x` <span>a</span>", "    > <em>b</em>", "    > # H"].join("\n"),
+    );
+
+    const lazyParagraphContinuation = [
+      "hello `x` <em>y</em>",
+      "    > <em>z</em>",
+    ].join("\n");
+    expect(sanitizeMarkdown(lazyParagraphContinuation)).toBe(
+      ["hello `x` <em>y</em>", "    &gt; <em>z</em>"].join("\n"),
+    );
+  });
 });

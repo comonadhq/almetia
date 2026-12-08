@@ -3454,6 +3454,7 @@ function splitProseQuoteRuns(
   let i = 0;
   let atLineStart = startsAtLineStart;
   let prevLineWasBlankOrStart = startsAtLineStart;
+  let seenFirstNewline = false;
 
   while (i < prose.length) {
     if (atLineStart) {
@@ -3489,12 +3490,14 @@ function splitProseQuoteRuns(
         plainStart = i;
         atLineStart = i === prose.length || prose[i - 1] === "\n";
         prevLineWasBlankOrStart = false;
+        seenFirstNewline = true;
         continue;
       }
       if (line.trim().length === 0) {
         i = nl === -1 ? prose.length : nl + 1;
         atLineStart = nl !== -1;
         prevLineWasBlankOrStart = true;
+        seenFirstNewline = true;
         continue;
       }
       prevLineWasBlankOrStart = false;
@@ -3503,6 +3506,9 @@ function splitProseQuoteRuns(
     if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
       const htmlEnd = findRawHtmlEnd(prose, i);
       if (htmlEnd !== null) {
+        if (!seenFirstNewline && prose.slice(i, htmlEnd).includes("\n")) {
+          seenFirstNewline = true;
+        }
         i = htmlEnd;
         atLineStart = i > 0 && prose[i - 1] === "\n";
         prevLineWasBlankOrStart = false;
@@ -3510,13 +3516,15 @@ function splitProseQuoteRuns(
       }
     }
 
-    if (
-      prose[i] === "\n" &&
-      i === 0 &&
-      !startsAtLineStart &&
-      allowDeepIndentAfterFirstNewline
-    ) {
-      prevLineWasBlankOrStart = true;
+    if (prose[i] === "\n") {
+      if (
+        !startsAtLineStart &&
+        !seenFirstNewline &&
+        allowDeepIndentAfterFirstNewline
+      ) {
+        prevLineWasBlankOrStart = true;
+      }
+      seenFirstNewline = true;
     }
     atLineStart = prose[i] === "\n";
     i += 1;
@@ -3845,7 +3853,7 @@ export function sanitizeMarkdown(
           const hasFollowingCodeOnSameLine =
             segIdx + 1 < segments.length && !segment.text.endsWith("\n");
           let allowDeepIndentAfterFirstNewline = false;
-          if (!startsAtLineStart && segment.text.startsWith("\n")) {
+          if (!startsAtLineStart) {
             const prevLineStart =
               normalizedContent.lastIndexOf("\n", segStart - 1) + 1;
             const prevLine = normalizedContent.slice(prevLineStart, segStart);
