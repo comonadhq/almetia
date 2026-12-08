@@ -1031,4 +1031,40 @@ After.]]></description>
       signedUrl,
     ]);
   });
+
+  test("ignores HTML tags inside Markdown HTML comments so articles are not flattened", () => {
+    const markdownWithComment = [
+      "<!-- <div>example</div> -->",
+      "",
+      "Heading",
+      "=======",
+      "",
+      "Paragraph one.",
+      "",
+      "Paragraph two.",
+      "",
+      "- Item one.",
+      "- Item two.",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Comment Markdown RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:comment-md:1</guid>
+            <title>Comment Markdown</title>
+            <description><![CDATA[${markdownWithComment}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:comment-html:2</guid>
+            <title>Comment Before Real HTML</title>
+            <description><![CDATA[<!-- banner --><div>Real HTML body</div>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(markdownWithComment);
+    expect(parsed.entries[1]?.markdownBody).toBe("Real HTML body");
+  });
 });

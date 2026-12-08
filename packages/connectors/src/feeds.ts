@@ -1288,6 +1288,24 @@ export function looksLikeHtmlFragment(input: string): boolean {
       const raw = ctx.sliceSerialize(token);
       let pos = raw.indexOf("<");
       while (pos !== -1) {
+        if (raw.startsWith("<!--", pos)) {
+          const closeComment = raw.indexOf("-->", pos + 4);
+          if (closeComment === -1) break;
+          pos = raw.indexOf("<", closeComment + 3);
+          continue;
+        }
+        if (raw.startsWith("<![CDATA[", pos)) {
+          const closeCdata = raw.indexOf("]]>", pos + 9);
+          if (closeCdata === -1) break;
+          pos = raw.indexOf("<", closeCdata + 3);
+          continue;
+        }
+        if (raw.startsWith("<?", pos)) {
+          const closePi = raw.indexOf("?>", pos + 2);
+          if (closePi === -1) break;
+          pos = raw.indexOf("<", closePi + 2);
+          continue;
+        }
         if (matchesHtmlTagAt(raw, pos)) {
           return true;
         }
