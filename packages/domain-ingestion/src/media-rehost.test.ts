@@ -3718,7 +3718,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
 
     let totalRehosted = 0;
     let batches = 0;
-    while (batches < 25) {
+    while (batches < 60) {
       const claim = await claimSnapshotMediaRehost(spaceDb, {
         spaceId: doc.spaceId,
         documentId: doc.documentId,
@@ -3750,7 +3750,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
 
     expect(healthyFetches).toBe(1);
     expect(totalRehosted).toBe(1);
-    expect(batches).toBeLessThanOrEqual(23);
+    expect(batches).toBeLessThanOrEqual(55);
     const [updatedSnap] = await spaceDb.db
       .select({ markdownContent: documentSnapshots.markdownContent })
       .from(documentSnapshots)
@@ -4098,6 +4098,91 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(mixedSnapAfter1?.sanitizedHtml).not.toContain('src="https://');
     expect(mixedSnapAfter1?.sanitizedHtml).toContain(
       'data-almetia-retry-url="https://cdn.example/untried-html-801.png"',
+    );
+  });
+
+  test("wraps transientScanCursor across retry passes so image 851 recovers on its second attempt after 850 persistent 503s", async () => {
+    const png = makeRealPng(12, 12, 0xaa);
+    const storage = createInMemoryStorage();
+    const lines = [
+      ...Array.from(
+        { length: 850 },
+        (_, i) => `![Perm503 ${i}](https://cdn.example/perm503-${i}.png)`,
+      ),
+      "![Recovering 851](https://cdn.example/recovering-851.png)",
+    ];
+    const doc = await seedSpaceDocSnap({
+      markdown: lines.join("\n\n"),
+      sanitizedHtml: null,
+    });
+
+    let recoveringAttempts = 0;
+    const fetchBinary = async (url: string) => {
+      if (url.includes("perm503-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      recoveringAttempts += 1;
+      if (recoveringAttempts === 1) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    let totalRehosted = 0;
+    let batches = 0;
+    while (batches < 60) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      if (!claim.claimed) {
+        expect(claim.reason).toBe("retries_exhausted");
+        break;
+      }
+      batches += 1;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          fetchBinary,
+        },
+      );
+      expect(out.status).toBe("partial");
+      if (out.status === "partial") {
+        totalRehosted += out.rehostedCount;
+      }
+    }
+
+    expect(recoveringAttempts).toBe(2);
+    expect(totalRehosted).toBe(1);
+    const [updatedSnap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(updatedSnap?.markdownContent).toContain(
+      "![Recovering 851](almetia-media:",
     );
   });
 });
