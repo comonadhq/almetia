@@ -666,4 +666,26 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     );
     expect(body).not.toContain("video.mp4");
   });
+
+  test("does not let trailing literal backticks consume a fenced code block on the next line", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <title>Backtick Fence Feed</title>
+        <entry>
+          <id>urn:atom:backticks:1</id>
+          <title>Trailing Backticks Before Fence</title>
+          <link rel="alternate" href="https://example.com/posts/backticks" />
+          <media:thumbnail url="https://cdn.example/sample.png" />
+          <content type="text">Paragraph ending with literal backticks \`\`\`
+\`\`\`
+![code-sample](https://cdn.example/sample.png)
+\`\`\`
+
+![real-visible](https://cdn.example/visible.png)</content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.com/atom.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body.startsWith("![](https://cdn.example/sample.png)")).toBe(true);
+  });
 });

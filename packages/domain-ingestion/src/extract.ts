@@ -3179,6 +3179,49 @@ function countPrecedingBackslashes(input: string, index: number): number {
   return count;
 }
 
+function lineInterruptsParagraph(input: string, lineStart: number): boolean {
+  let lineEnd = input.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = input.length;
+  let j = lineStart;
+  while (
+    j < lineEnd &&
+    (input[j] === " " || input[j] === "\t" || input[j] === "\r")
+  ) {
+    j += 1;
+  }
+  if (j >= lineEnd) return true;
+  if (matchFenceOpen(input, lineStart) !== null) return true;
+  let lead = lineStart;
+  while (lead < lineEnd && lead - lineStart < 3 && input[lead] === " ") {
+    lead += 1;
+  }
+  const first = input[lead];
+  if (first === ">") return true;
+  if (first === "#") {
+    let h = lead;
+    while (h < lineEnd && h - lead < 6 && input[h] === "#") h += 1;
+    const after = input[h];
+    if (h === lineEnd || after === " " || after === "\t" || after === "\r") {
+      return true;
+    }
+  }
+  if (first === "*" || first === "-" || first === "_") {
+    let count = 0;
+    let valid = true;
+    for (let k = lead; k < lineEnd; k += 1) {
+      const ch = input[k];
+      if (ch === first) {
+        count += 1;
+      } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
+        valid = false;
+        break;
+      }
+    }
+    if (valid && count >= 3) return true;
+  }
+  return false;
+}
+
 function findInlineCodeSpanEnd(
   input: string,
   start: number,
@@ -3188,14 +3231,7 @@ function findInlineCodeSpanEnd(
   while (i < input.length) {
     const ch = input[i];
     if (ch === "\n") {
-      let j = i + 1;
-      while (
-        j < input.length &&
-        (input[j] === " " || input[j] === "\t" || input[j] === "\r")
-      ) {
-        j += 1;
-      }
-      if (j < input.length && input[j] === "\n") {
+      if (i + 1 >= input.length || lineInterruptsParagraph(input, i + 1)) {
         return null;
       }
       i += 1;

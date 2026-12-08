@@ -2054,4 +2054,30 @@ describe("@almetia/domain-ingestion", () => {
       "https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg",
     );
   });
+
+  test("does not let unclosed inline backticks consume a fenced code block on the next line", () => {
+    const mdTriple = [
+      "Paragraph ending with three literal backticks ```",
+      "```",
+      "![code-sample](https://cdn.example/sample.png)",
+      "```",
+      "",
+      "![real-visible](https://cdn.example/visible.png)",
+    ].join("\n");
+    expect(extractMarkdownImageUrls(mdTriple)).toEqual([
+      "https://cdn.example/visible.png",
+    ]);
+
+    const mdSingle = [
+      "Paragraph ending with one literal backtick `",
+      "```",
+      "inline ` tick inside fence",
+      "![code-sample](https://cdn.example/sample2.png)",
+      "```",
+      "![real-visible](https://cdn.example/visible2.png)",
+    ].join("\n");
+    expect(extractMarkdownImageUrls(mdSingle)).toEqual([
+      "https://cdn.example/visible2.png",
+    ]);
+  });
 });

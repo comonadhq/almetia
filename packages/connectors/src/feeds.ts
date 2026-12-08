@@ -448,6 +448,77 @@ function extractFeedEntryMediaImageUrls(
   return Array.from(urls);
 }
 
+function matchMarkdownFenceOpen(
+  markdown: string,
+  lineStart: number,
+): {
+  readonly char: "`" | "~";
+  readonly length: number;
+  readonly lineEnd: number;
+} | null {
+  let lineEnd = markdown.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = markdown.length;
+  let lead = lineStart;
+  while (lead < lineEnd && lead - lineStart < 3 && markdown[lead] === " ") {
+    lead += 1;
+  }
+  const ch = markdown[lead];
+  if (ch !== "`" && ch !== "~") return null;
+  let run = lead;
+  while (run < lineEnd && markdown[run] === ch) run += 1;
+  const runLen = run - lead;
+  if (runLen < 3) return null;
+  const rest = markdown.slice(run, lineEnd);
+  if (ch === "`" && rest.includes("`")) return null;
+  return { char: ch, length: runLen, lineEnd };
+}
+
+function lineInterruptsMarkdownParagraph(
+  markdown: string,
+  lineStart: number,
+): boolean {
+  let lineEnd = markdown.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = markdown.length;
+  let j = lineStart;
+  while (
+    j < lineEnd &&
+    (markdown[j] === " " || markdown[j] === "\t" || markdown[j] === "\r")
+  ) {
+    j += 1;
+  }
+  if (j >= lineEnd) return true;
+  if (matchMarkdownFenceOpen(markdown, lineStart) !== null) return true;
+  let lead = lineStart;
+  while (lead < lineEnd && lead - lineStart < 3 && markdown[lead] === " ") {
+    lead += 1;
+  }
+  const first = markdown[lead];
+  if (first === ">") return true;
+  if (first === "#") {
+    let h = lead;
+    while (h < lineEnd && h - lead < 6 && markdown[h] === "#") h += 1;
+    const after = markdown[h];
+    if (h === lineEnd || after === " " || after === "\t" || after === "\r") {
+      return true;
+    }
+  }
+  if (first === "*" || first === "-" || first === "_") {
+    let count = 0;
+    let valid = true;
+    for (let k = lead; k < lineEnd; k += 1) {
+      const ch = markdown[k];
+      if (ch === first) {
+        count += 1;
+      } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
+        valid = false;
+        break;
+      }
+    }
+    if (valid && count >= 3) return true;
+  }
+  return false;
+}
+
 function extractMarkdownImageDestinations(
   markdown: string,
 ): ReadonlySet<string> {
@@ -463,39 +534,33 @@ function extractMarkdownImageDestinations(
     if (atLineStart) {
       let lineEnd = markdown.indexOf("\n", i);
       if (lineEnd === -1) lineEnd = len;
-      let lead = i;
-      while (lead < lineEnd && lead - i < 3 && markdown[lead] === " ") {
-        lead += 1;
-      }
-      const ch = markdown[lead];
-      if (ch === "`" || ch === "~") {
-        let run = lead;
-        while (run < lineEnd && markdown[run] === ch) run += 1;
-        const runLen = run - lead;
-        if (runLen >= 3) {
-          const rest = markdown.slice(run, lineEnd);
-          if (!inFence) {
-            if (ch !== "`" || !rest.includes("`")) {
-              inFence = true;
-              fenceChar = ch;
-              fenceLen = runLen;
-              i = lineEnd < len ? lineEnd + 1 : len;
-              atLineStart = true;
-              continue;
-            }
-          } else if (
-            ch === fenceChar &&
+      if (!inFence) {
+        const opened = matchMarkdownFenceOpen(markdown, i);
+        if (opened !== null) {
+          inFence = true;
+          fenceChar = opened.char;
+          fenceLen = opened.length;
+          i = opened.lineEnd < len ? opened.lineEnd + 1 : len;
+          atLineStart = true;
+          continue;
+        }
+      } else {
+        let lead = i;
+        while (lead < lineEnd && lead - i < 3 && markdown[lead] === " ") {
+          lead += 1;
+        }
+        const ch = markdown[lead];
+        if (ch === fenceChar) {
+          let run = lead;
+          while (run < lineEnd && markdown[run] === ch) run += 1;
+          const runLen = run - lead;
+          if (
             runLen >= fenceLen &&
-            /^[ \t\r]*$/.test(rest)
+            /^[ \t\r]*$/.test(markdown.slice(run, lineEnd))
           ) {
             inFence = false;
-            i = lineEnd < len ? lineEnd + 1 : len;
-            atLineStart = true;
-            continue;
           }
         }
-      }
-      if (inFence) {
         i = lineEnd < len ? lineEnd + 1 : len;
         atLineStart = true;
         continue;
@@ -524,16 +589,10 @@ function extractMarkdownImageDestinations(
       let spanEnd: number | null = null;
       while (scan < len) {
         if (markdown[scan] === "\n") {
-          let nextLine = scan + 1;
-          while (
-            nextLine < len &&
-            (markdown[nextLine] === " " ||
-              markdown[nextLine] === "\t" ||
-              markdown[nextLine] === "\r")
+          if (
+            scan + 1 >= len ||
+            lineInterruptsMarkdownParagraph(markdown, scan + 1)
           ) {
-            nextLine += 1;
-          }
-          if (nextLine < len && markdown[nextLine] === "\n") {
             break;
           }
           scan += 1;
