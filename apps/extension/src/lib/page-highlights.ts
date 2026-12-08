@@ -454,7 +454,14 @@ export function mountSelectionHighlightToolbar(
     bar.setAttribute("data-visible", "false");
   };
 
-  const updateToolbarPosition = (): void => {
+  const updateToolbarPosition = (event?: Event): void => {
+    if (
+      event !== undefined &&
+      typeof event.composedPath === "function" &&
+      event.composedPath().includes(host)
+    ) {
+      return;
+    }
     const sel = doc.defaultView?.getSelection();
     if (
       sel === null ||
@@ -489,18 +496,30 @@ export function mountSelectionHighlightToolbar(
     }
   };
 
-  const onHighlightMouseDown = handleAction(false);
-  const onStandaloneMouseDown = handleAction(true);
-  highlightBtn.addEventListener("mousedown", onHighlightMouseDown);
-  standaloneBtn.addEventListener("mousedown", onStandaloneMouseDown);
+  const onHighlightAction = handleAction(false);
+  const onStandaloneAction = handleAction(true);
+  const onScroll = (): void => {
+    hideBar();
+  };
+  highlightBtn.addEventListener("mousedown", onHighlightAction);
+  highlightBtn.addEventListener("click", onHighlightAction);
+  standaloneBtn.addEventListener("mousedown", onStandaloneAction);
+  standaloneBtn.addEventListener("click", onStandaloneAction);
   doc.addEventListener("mouseup", updateToolbarPosition);
   doc.addEventListener("keyup", updateToolbarPosition);
+  doc.defaultView?.addEventListener("scroll", onScroll, {
+    capture: true,
+    passive: true,
+  });
 
   return () => {
-    highlightBtn.removeEventListener("mousedown", onHighlightMouseDown);
-    standaloneBtn.removeEventListener("mousedown", onStandaloneMouseDown);
+    highlightBtn.removeEventListener("mousedown", onHighlightAction);
+    highlightBtn.removeEventListener("click", onHighlightAction);
+    standaloneBtn.removeEventListener("mousedown", onStandaloneAction);
+    standaloneBtn.removeEventListener("click", onStandaloneAction);
     doc.removeEventListener("mouseup", updateToolbarPosition);
     doc.removeEventListener("keyup", updateToolbarPosition);
+    doc.defaultView?.removeEventListener("scroll", onScroll, { capture: true });
     host.remove();
   };
 }

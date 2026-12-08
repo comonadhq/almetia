@@ -102,11 +102,35 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
       );
 
       const buttons = host?.shadowRoot?.querySelectorAll("button");
+      const bar = host?.shadowRoot?.querySelector(".bar");
       expect(buttons?.length).toBe(2);
       buttons?.[0]?.dispatchEvent(
         new dom.window.MouseEvent("mousedown", { bubbles: true }),
       );
+      buttons?.[0]?.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", { bubbles: true, composed: true }),
+      );
+      expect(bar?.getAttribute("data-visible")).toBe("false");
       expect(saved).toEqual([{ text: "Spaced repetition", standalone: false }]);
+
+      doc.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", { bubbles: true }),
+      );
+      expect(bar?.getAttribute("data-visible")).toBe("true");
+      buttons?.[1]?.dispatchEvent(
+        new dom.window.MouseEvent("click", { bubbles: true }),
+      );
+      expect(saved).toEqual([
+        { text: "Spaced repetition", standalone: false },
+        { text: "Spaced repetition", standalone: true },
+      ]);
+
+      doc.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", { bubbles: true }),
+      );
+      expect(bar?.getAttribute("data-visible")).toBe("true");
+      dom.window.dispatchEvent(new dom.window.Event("scroll"));
+      expect(bar?.getAttribute("data-visible")).toBe("false");
     }
 
     unmount();
