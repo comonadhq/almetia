@@ -1311,7 +1311,6 @@ export async function rehostSnapshotMedia(
       priorRetryCount: nextClaimState.retryCount,
       markdownUrlSet,
       htmlUrlSet,
-      allExternalUrls,
       ytThumbUrl,
       rawCandidates,
     };
@@ -2099,6 +2098,14 @@ export async function rehostSnapshotMedia(
           scrubbedHtmlOnlyTerminalCount += 1;
         }
       }
+      const firstCapInterrupted =
+        candidatesToProcess.find(
+          (candidate) =>
+            effectiveTransientFailed.has(candidate.url) ||
+            effectiveBudgetDeferred.has(candidate.url),
+        ) ??
+        candidatesAhead[0] ??
+        candidatesBehind[0];
       const terminalHashCapExhausted =
         allTerminalHashes.size >= MAX_REHOST_FAILED_URL_HASHES_STORED;
       if (terminalHashCapExhausted) {
@@ -2138,17 +2145,32 @@ export async function rehostSnapshotMedia(
         !terminalHashCapExhausted &&
         candidatesAhead.length === 0 &&
         effectiveBudgetDeferred.size === 0;
+      const nextSanitizedHtml =
+        snapRow.sanitized_html !== null
+          ? scrubSanitizedHtmlRemoteImages(
+              snapRow.sanitized_html,
+              finalRewrites,
+              preserveRemoteHtmlUrls.size > 0
+                ? preserveRemoteHtmlUrls
+                : undefined,
+              loaded.docCanonicalUrl,
+            )
+          : null;
       let nextScanCursor: number;
       let nextRetryCount: number;
       if (!hasMoreWork) {
-        if (terminalHashCapExhausted && candidatesAhead.length > 0) {
-          const firstUntried = candidatesAhead[0];
-          const untriedIndex =
-            firstUntried !== undefined
-              ? firstUntried.isYouTubeThumbnail
-                ? loaded.allExternalUrls.length
-                : loaded.allExternalUrls.indexOf(firstUntried.url)
-              : -1;
+        if (terminalHashCapExhausted && firstCapInterrupted !== undefined) {
+          const remainingMarkdownUrls = extractMarkdownImageUrls(nextMarkdown);
+          const remainingHtmlUrls =
+            nextSanitizedHtml !== null && nextSanitizedHtml.length > 0
+              ? extractHtmlImageUrls(nextSanitizedHtml, loaded.docCanonicalUrl)
+              : [];
+          const remainingExternalUrls = Array.from(
+            new Set([...remainingMarkdownUrls, ...remainingHtmlUrls]),
+          );
+          const untriedIndex = firstCapInterrupted.isYouTubeThumbnail
+            ? remainingExternalUrls.length
+            : remainingExternalUrls.indexOf(firstCapInterrupted.url);
           nextScanCursor = untriedIndex >= 0 ? untriedIndex : 0;
         } else {
           nextScanCursor = 0;
@@ -2164,18 +2186,6 @@ export async function rehostSnapshotMedia(
         nextScanCursor = scanCursor;
         nextRetryCount = loaded.priorRetryCount + 1;
       }
-
-      const nextSanitizedHtml =
-        snapRow.sanitized_html !== null
-          ? scrubSanitizedHtmlRemoteImages(
-              snapRow.sanitized_html,
-              finalRewrites,
-              preserveRemoteHtmlUrls.size > 0
-                ? preserveRemoteHtmlUrls
-                : undefined,
-              loaded.docCanonicalUrl,
-            )
-          : null;
 
       if (
         nextMarkdown !== snapRow.markdown_content ||

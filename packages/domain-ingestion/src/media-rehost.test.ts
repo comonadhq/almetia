@@ -4274,4 +4274,108 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       "preserved-after-800.png",
     );
   });
+
+  test("indexes the cap-ending cursor against post-rewrite remaining URLs when the final batch rehosts images alongside the 800th 404", async () => {
+    const validPng = makeRealPng(16, 16, 0xbc);
+    const tailPng = makeRealPng(16, 16, 0xbd);
+    const storage = createInMemoryStorage();
+    const parts: string[] = [];
+    for (let i = 0; i < 799; i += 1) {
+      parts.push(`![Dead ${i}](https://cdn.example/shrink404-${i}.png)`);
+    }
+    parts.push("![Good Mid](https://cdn.example/shrink-good-mid.png)");
+    parts.push("![Dead 799](https://cdn.example/shrink404-799.png)");
+    for (let i = 0; i < 49; i += 1) {
+      parts.push(
+        `![Good Tail ${i}](https://cdn.example/shrink-good-tail-${i}.png)`,
+      );
+    }
+    const doc = await seedSpaceDocSnap({
+      markdown: parts.join("\n\n"),
+      sanitizedHtml:
+        '<p>Article</p><img src="https://cdn.example/shrink-preserved-html.png" alt="Preserved" />',
+    });
+
+    let tailPngFetches = 0;
+    const fetchBinary = async (url: string) => {
+      if (url.includes("shrink404-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 404",
+          retryable: false,
+        });
+      }
+      if (url.includes("shrink-preserved-html.png")) {
+        tailPngFetches += 1;
+        return {
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: tailPng,
+        };
+      }
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: validPng,
+      };
+    };
+
+    for (let batch = 0; batch < 17; batch += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        { spaceDb, storage: storage.client, fetchBinary },
+      );
+      expect(out.status).toBe(batch < 16 ? "partial" : "done");
+    }
+    expect(tailPngFetches).toBe(0);
+
+    const [docAfterCap] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(
+      parseMediaRehostState(docAfterCap?.metadata)?.transientScanCursor,
+    ).toBe(800);
+
+    const forcedClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      force: true,
+    });
+    expect(forcedClaim.claimed).toBe(true);
+    if (!forcedClaim.claimed) return;
+
+    const forcedBatch1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: forcedClaim.claimToken,
+      },
+      { spaceDb, storage: storage.client, fetchBinary },
+    );
+    expect(tailPngFetches).toBe(1);
+    expect(
+      forcedBatch1.status === "done" || forcedBatch1.status === "partial",
+    ).toBe(true);
+    if (forcedBatch1.status === "done" || forcedBatch1.status === "partial") {
+      expect(forcedBatch1.rehostedCount).toBe(1);
+    }
+  });
 });
