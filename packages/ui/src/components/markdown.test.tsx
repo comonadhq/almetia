@@ -1370,12 +1370,13 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
           "graph TD",
           "  A[Node] --> B[Target]",
           '  style A fill:url("https://attacker.example/a\'b"),stroke:url("https://attacker.example/a)b")',
-          "  classDef evil fill:\\75 rl(https://attacker.example/escaped)",
+          "  classDef evil fill:\\\\75 rl(https://attacker.example/double) url(https://attacker.example/trigger)",
           "  class B evil",
         ].join("\n")}
       />,
     );
     expect(mermaidContainer.innerHTML).not.toContain("attacker.example");
+    expect(mermaidContainer.innerHTML).not.toContain("\\75");
 
     const { container: currencyMd } = render(
       <MarkdownContent content="Price is $5 and $O(n)$ end. Escaped \$5 and $O(n^2)$ end." />,
@@ -1413,6 +1414,24 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(
       revealedCode.querySelectorAll('code [data-slot="cloze-reveal"]').length,
     ).toBe(2);
+
+    const mathCloze =
+      "Energy $E={{c1::mc^2}}$ and:\n\n$$\n\\frac{{{c2::a + b}}}{2}\n$$";
+    const { container: maskedMath } = render(
+      <MarkdownContent content={mathCloze} clozeMode="masked" />,
+    );
+    expect(maskedMath.textContent).not.toContain("mc");
+    expect(maskedMath.textContent).not.toContain("a + b");
+    expect(maskedMath.textContent).toContain("[...]");
+    expect(maskedMath.querySelectorAll(".katex").length).toBe(2);
+
+    const { container: revealedMath } = render(
+      <MarkdownContent content={mathCloze} clozeMode="revealed" />,
+    );
+    expect(revealedMath.textContent).toContain("mc");
+    expect(revealedMath.textContent).toContain("a + b");
+    expect(revealedMath.textContent).not.toContain("{{c1::");
+    expect(revealedMath.querySelectorAll(".katex").length).toBe(2);
 
     const mediaId = "22222222-2222-4222-8222-222222222222";
     const { container: imgView, rerender: rerenderImg } = render(

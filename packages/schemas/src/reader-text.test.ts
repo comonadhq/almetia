@@ -660,6 +660,13 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(
       dollarSpans.some((span) => span.href === "https://example.com/$deal$"),
     ).toBe(true);
+
+    const linkedImage = projectMarkdownToReaderText(
+      "[![alt](almetia-media:11111111-1111-4111-8111-111111111111)](https://example.com/$sale$)",
+    );
+    expect(linkedImage.blocks[0]?.inlineSpans?.[0]?.href).toBe(
+      "https://example.com/$sale$",
+    );
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {

@@ -576,15 +576,21 @@ function protectInlineMathSpans(
       continue;
     }
     let linkOpen = -1;
+    let bracketDepth = 1;
     for (let back = scan - 1; back >= 0; back -= 1) {
       const ch = state.text[back];
       if (ch === "\n") break;
       if (ch === "]" && countPrecedingBackslashes(state.text, back) % 2 === 0) {
-        break;
-      }
-      if (ch === "[" && countPrecedingBackslashes(state.text, back) % 2 === 0) {
-        linkOpen = back;
-        break;
+        bracketDepth += 1;
+      } else if (
+        ch === "[" &&
+        countPrecedingBackslashes(state.text, back) % 2 === 0
+      ) {
+        bracketDepth -= 1;
+        if (bracketDepth === 0) {
+          linkOpen = back;
+          break;
+        }
       }
     }
     if (linkOpen === -1) continue;

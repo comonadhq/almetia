@@ -362,12 +362,102 @@ function splitClozeValueNodes(
   return out;
 }
 
-function transformClozeCodeNode(
+function replaceClozeInLatex(
+  latex: string,
+  mode: MarkdownClozeMode,
+): { readonly value: string; readonly changed: boolean } {
+  if (!latex.includes("{{c")) {
+    return { value: latex, changed: false };
+  }
+  let out = "";
+  let pos = 0;
+  let changed = false;
+  while (pos < latex.length) {
+    CLOZE_OPEN_RE.lastIndex = pos;
+    const match = CLOZE_OPEN_RE.exec(latex);
+    if (match === null) {
+      out += latex.slice(pos);
+      break;
+    }
+    const contentStart = match.index + match[0].length;
+    let braceDepth = 0;
+    let closeIdx = -1;
+    for (let k = contentStart; k < latex.length; k += 1) {
+      const ch = latex[k];
+      if (ch === "\\" && k + 1 < latex.length) {
+        k += 1;
+        continue;
+      }
+      if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}") {
+        if (braceDepth > 0) {
+          braceDepth -= 1;
+        } else if (latex[k + 1] === "}") {
+          closeIdx = k;
+          break;
+        }
+      }
+    }
+    if (closeIdx === -1) {
+      out += latex.slice(pos);
+      break;
+    }
+    changed = true;
+    out += latex.slice(pos, match.index);
+    out +=
+      mode === "masked" ? "\\text{[...]}" : latex.slice(contentStart, closeIdx);
+    pos = closeIdx + 2;
+  }
+  return { value: out, changed };
+}
+
+function replaceHastChildrenText(
+  children: readonly unknown[],
+  nextText: string,
+): unknown[] {
+  return children.map((entry) => {
+    if (typeof entry !== "object" || entry === null) return entry;
+    if ("type" in entry && entry.type === "text") {
+      return { ...entry, value: nextText };
+    }
+    if ("children" in entry && Array.isArray(entry.children)) {
+      return {
+        ...entry,
+        children: replaceHastChildrenText(entry.children, nextText),
+      };
+    }
+    return entry;
+  });
+}
+
+function transformClozeLeafNode(
   child: MdastNodeLike,
   mode: MarkdownClozeMode,
 ): MdastNodeLike {
   if (typeof child.value !== "string" || !child.value.includes("{{c")) {
     return child;
+  }
+  if (child.type === "inlineMath" || child.type === "math") {
+    const replaced = replaceClozeInLatex(child.value, mode);
+    if (!replaced.changed) {
+      return child;
+    }
+    const nextData: Record<string, unknown> =
+      child.data !== undefined ? { ...child.data } : {};
+    if (Array.isArray(nextData.hChildren)) {
+      nextData.hChildren = replaceHastChildrenText(
+        nextData.hChildren,
+        replaced.value,
+      );
+    } else {
+      nextData.hChildren = [{ type: "text", value: replaced.value }];
+    }
+    return {
+      ...child,
+      value: replaced.value,
+      data: nextData,
+    };
   }
   if (child.type === "inlineCode") {
     const split = splitClozeValueNodes(child.value, mode, true);
@@ -382,8 +472,12 @@ function transformClozeCodeNode(
   }
   if (child.type === "code") {
     const lang = typeof child.lang === "string" ? child.lang.toLowerCase() : "";
-    if (lang === "mermaid" || lang === "math" || lang === "latex") {
+    if (lang === "mermaid") {
       return child;
+    }
+    if (lang === "math" || lang === "latex") {
+      const replaced = replaceClozeInLatex(child.value, mode);
+      return replaced.changed ? { ...child, value: replaced.value } : child;
     }
     const split = splitClozeValueNodes(child.value, mode, true);
     if (split.some((part) => part.type === "cloze")) {
@@ -464,8 +558,11 @@ function transformClozeTree(
     }
 
     const transformedChild =
-      child.type === "inlineCode" || child.type === "code"
-        ? transformClozeCodeNode(child, mode)
+      child.type === "inlineCode" ||
+      child.type === "code" ||
+      child.type === "inlineMath" ||
+      child.type === "math"
+        ? transformClozeLeafNode(child, mode)
         : child;
     transformClozeTree(transformedChild, mode);
     if (openCloze !== null) {

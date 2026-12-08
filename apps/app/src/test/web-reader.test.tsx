@@ -2243,7 +2243,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
           snapshot: {
             id: SNAP_A_V2,
             markdownContent: [
-              "Let $x + x$ run.",
+              "Let $x + x$ run with ![chart](almetia-media:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee) inline.",
               "",
               "```math",
               "\\alpha + \\beta",
@@ -2270,10 +2270,10 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
               anchor: {
                 snapshotId: SNAP_A_V2,
                 exact: "\\alpha + \\beta",
-                prefix: "Let x + x run.\n\n",
+                prefix: "Let x + x run with chart inline.\n\n",
                 suffix: "",
-                startOffset: 16,
-                endOffset: 30,
+                startOffset: 34,
+                endOffset: 48,
               },
               createdAt: "2026-12-08T10:00:00.000Z",
             },
@@ -2352,6 +2352,15 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       expect(
         container.querySelectorAll('[data-slot="math-inline"] .katex'),
       ).toHaveLength(1);
+    });
+
+    await user.clear(findInput);
+    await user.type(findInput, "chart");
+    await waitFor(() => {
+      const inlineMediaMatch = container.querySelector(
+        '[data-find-match-index="0"] [data-media-id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"]',
+      );
+      expect(inlineMediaMatch).not.toBeNull();
     });
 
     await user.clear(findInput);

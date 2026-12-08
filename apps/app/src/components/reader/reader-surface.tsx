@@ -228,10 +228,49 @@ function ReaderBlockContent({
     <>
       {parts.map((part) => {
         if (part.kind === "media") {
+          const mediaOverlaps = segments.filter(
+            (seg) =>
+              seg.startOffset < part.endOffset &&
+              seg.endOffset > part.startOffset,
+          );
+          const activeMatchSeg = mediaOverlaps.find((seg) => seg.isActiveMatch);
+          const matchSeg =
+            activeMatchSeg ??
+            mediaOverlaps.find((seg) => seg.findMatchIndex !== null);
+          const mediaHlIds = new Set<string>();
+          let mediaPrimaryHlId: string | undefined;
+          let mediaPrimaryHlStatus: string | undefined;
+          for (const seg of mediaOverlaps) {
+            if (mediaPrimaryHlId === undefined && seg.highlightId !== null) {
+              mediaPrimaryHlId = seg.highlightId;
+              mediaPrimaryHlStatus = seg.highlightStatus ?? undefined;
+            }
+            for (const id of seg.highlightIds) {
+              mediaHlIds.add(id);
+            }
+          }
+          const mediaHlList = Array.from(mediaHlIds);
+          const isFocusedMediaHl =
+            focusedHighlightId !== null && mediaHlIds.has(focusedHighlightId);
           return (
             <span
               key={part.slot.id}
               data-reader-atomic-length={part.endOffset - part.startOffset}
+              data-find-match-index={matchSeg?.findMatchIndex ?? undefined}
+              data-highlight-id={mediaPrimaryHlId}
+              data-highlight-ids={
+                mediaHlList.length > 0 ? mediaHlList.join(" ") : undefined
+              }
+              data-anchor-status={mediaPrimaryHlStatus}
+              className={cn(
+                matchSeg !== undefined &&
+                  "inline-block rounded-material-small ring-2 ring-amber-400/80",
+                activeMatchSeg !== undefined && "ring-foreground",
+                matchSeg === undefined &&
+                  mediaHlList.length > 0 &&
+                  "inline-block rounded-material-small bg-highlight/25 ring-1 ring-highlight",
+                isFocusedMediaHl && "ring-2 ring-foreground",
+              )}
             >
               <ReaderMediaFigure
                 slot={part.slot}

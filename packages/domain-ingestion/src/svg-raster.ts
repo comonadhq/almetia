@@ -177,19 +177,27 @@ function resolveSvgIntrinsicSize(svgEl: {
 }
 
 function decodeCssEscapesAndComments(raw: string): string {
-  return raw
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(
-      /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
-      (_match, hex: string | undefined, literal: string | undefined) => {
-        if (literal !== undefined) return literal;
-        const code = Number.parseInt(hex ?? "0", 16);
-        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
-          return "\uFFFD";
-        }
-        return String.fromCodePoint(code);
-      },
-    );
+  let current = raw;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = current
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(
+        /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
+        (_match, hex: string | undefined, literal: string | undefined) => {
+          if (literal !== undefined) return literal;
+          const code = Number.parseInt(hex ?? "0", 16);
+          if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
+            return "\uFFFD";
+          }
+          return String.fromCodePoint(code);
+        },
+      );
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return current.replace(/\\|\/\*|\*\//g, "");
 }
 
 function skipBalancedCssArgs(input: string, openParenIdx: number): number {
