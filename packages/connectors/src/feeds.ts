@@ -1233,23 +1233,113 @@ function isHtmlAttrNameChar(ch: string | undefined): boolean {
   );
 }
 
-function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
+const BLOCK_HTML_TAG_NAMES: ReadonlySet<string> = new Set([
+  "!doctype",
+  "address",
+  "article",
+  "aside",
+  "audio",
+  "base",
+  "blockquote",
+  "body",
+  "canvas",
+  "caption",
+  "center",
+  "col",
+  "colgroup",
+  "dd",
+  "details",
+  "dialog",
+  "div",
+  "dl",
+  "dt",
+  "embed",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "header",
+  "hgroup",
+  "hr",
+  "html",
+  "iframe",
+  "img",
+  "legend",
+  "li",
+  "link",
+  "main",
+  "math",
+  "menu",
+  "meta",
+  "nav",
+  "noscript",
+  "object",
+  "ol",
+  "p",
+  "param",
+  "picture",
+  "pre",
+  "script",
+  "search",
+  "section",
+  "source",
+  "style",
+  "summary",
+  "svg",
+  "table",
+  "tbody",
+  "td",
+  "template",
+  "tfoot",
+  "th",
+  "thead",
+  "title",
+  "tr",
+  "track",
+  "ul",
+  "video",
+]);
+
+const MARKDOWN_SYNTAX_TOKEN_TYPES: ReadonlySet<string> = new Set([
+  "atxHeading",
+  "setextHeading",
+  "listOrdered",
+  "listUnordered",
+  "blockQuote",
+  "codeFenced",
+  "thematicBreak",
+  "codeText",
+  "link",
+  "image",
+  "autolink",
+  "definition",
+]);
+
+function extractHtmlTagNameAt(input: string, ltIndex: number): string | null {
   const len = input.length;
   let pos = ltIndex + 1;
-  if (pos >= len) return false;
+  if (pos >= len) return null;
 
   if (input[pos] === "!") {
     const rest = input.slice(pos + 1, pos + 16);
     if (/^doctype\s+[a-z]/i.test(rest)) {
       const closeIdx = input.indexOf(">", pos + 1);
-      return closeIdx !== -1;
+      return closeIdx !== -1 ? "!doctype" : null;
     }
-    return false;
+    return null;
   }
 
   if (input[pos] === "/") {
     pos += 1;
-    if (!isAsciiLetter(input[pos])) return false;
+    if (!isAsciiLetter(input[pos])) return null;
     const nameStart = pos;
     while (
       pos < len &&
@@ -1258,29 +1348,29 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
       pos += 1;
     }
     const tagName = input.slice(nameStart, pos).toLowerCase();
-    if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return false;
+    if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
     while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
-    return input[pos] === ">";
+    return input[pos] === ">" ? tagName : null;
   }
 
-  if (!isAsciiLetter(input[pos])) return false;
+  if (!isAsciiLetter(input[pos])) return null;
   const nameStart = pos;
   while (pos < len && (isAsciiLetter(input[pos]) || isAsciiDigit(input[pos]))) {
     pos += 1;
   }
   const tagName = input.slice(nameStart, pos).toLowerCase();
-  if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return false;
+  if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
 
-  if (input[pos] === ">") return true;
-  if (input[pos] === "/" && input[pos + 1] === ">") return true;
-  if (!isHtmlWhitespace(input[pos])) return false;
+  if (input[pos] === ">") return tagName;
+  if (input[pos] === "/" && input[pos + 1] === ">") return tagName;
+  if (!isHtmlWhitespace(input[pos])) return null;
 
   while (pos < len) {
     while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
-    if (pos >= len) return false;
-    if (input[pos] === ">") return true;
-    if (input[pos] === "/" && input[pos + 1] === ">") return true;
-    if (!isHtmlAttrNameStart(input[pos])) return false;
+    if (pos >= len) return null;
+    if (input[pos] === ">") return tagName;
+    if (input[pos] === "/" && input[pos + 1] === ">") return tagName;
+    if (!isHtmlAttrNameStart(input[pos])) return null;
     while (pos < len && isHtmlAttrNameChar(input[pos])) pos += 1;
 
     const afterName = pos;
@@ -1288,11 +1378,11 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
     if (input[pos] === "=") {
       pos += 1;
       while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
-      if (pos >= len) return false;
+      if (pos >= len) return null;
       const quote = input[pos];
       if (quote === '"' || quote === "'") {
         const closeQuote = input.indexOf(quote, pos + 1);
-        if (closeQuote === -1) return false;
+        if (closeQuote === -1) return null;
         pos = closeQuote + 1;
       } else {
         const valStart = pos;
@@ -1308,7 +1398,7 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
         ) {
           pos += 1;
         }
-        if (pos === valStart) return false;
+        if (pos === valStart) return null;
       }
       if (
         pos < len &&
@@ -1316,13 +1406,13 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
         input[pos] !== "/" &&
         input[pos] !== ">"
       ) {
-        return false;
+        return null;
       }
     } else if (pos === afterName && input[pos] !== "/" && input[pos] !== ">") {
-      return false;
+      return null;
     }
   }
-  return false;
+  return null;
 }
 
 function measureLeadingColumns(line: string): number {
@@ -1377,44 +1467,91 @@ function dedentCommonIndent(input: string): string {
     .join("\n");
 }
 
+function scanHtmlTagsInToken(raw: string): {
+  readonly hasBlockTag: boolean;
+  readonly hasInlineTag: boolean;
+} {
+  let hasBlockTag = false;
+  let hasInlineTag = false;
+  let pos = raw.indexOf("<");
+  while (pos !== -1) {
+    if (raw.startsWith("<!--", pos)) {
+      const closeComment = raw.indexOf("-->", pos + 4);
+      if (closeComment === -1) break;
+      pos = raw.indexOf("<", closeComment + 3);
+      continue;
+    }
+    if (raw.startsWith("<![CDATA[", pos)) {
+      const closeCdata = raw.indexOf("]]>", pos + 9);
+      if (closeCdata === -1) break;
+      pos = raw.indexOf("<", closeCdata + 3);
+      continue;
+    }
+    if (raw.startsWith("<?", pos)) {
+      const closePi = raw.indexOf("?>", pos + 2);
+      if (closePi === -1) break;
+      pos = raw.indexOf("<", closePi + 2);
+      continue;
+    }
+    const tagName = extractHtmlTagNameAt(raw, pos);
+    if (tagName !== null) {
+      if (BLOCK_HTML_TAG_NAMES.has(tagName)) {
+        hasBlockTag = true;
+      } else {
+        hasInlineTag = true;
+      }
+    }
+    pos = raw.indexOf("<", pos + 1);
+  }
+  return { hasBlockTag, hasInlineTag };
+}
+
 export function looksLikeHtmlFragment(input: string): boolean {
   const candidate = dedentCommonIndent(input).replace(/^(?:[ \t]*\n)+/, "");
   if (!candidate.includes("<")) return false;
   const { events } = tokenizeCommonMark(candidate);
+  let hasBlockHtmlTag = false;
+  let hasInlineHtmlTag = false;
+  let hasMarkdownSyntax = false;
+  let hasIndentedCode = false;
+  let hasConsecutiveParagraphs = false;
+  let lastTopBlock: "paragraph" | "other" | null = null;
+
   for (const [kind, token, ctx] of events) {
-    if (
-      kind === "enter" &&
-      (token.type === "htmlFlow" || token.type === "htmlText")
-    ) {
-      const raw = ctx.sliceSerialize(token);
-      let pos = raw.indexOf("<");
-      while (pos !== -1) {
-        if (raw.startsWith("<!--", pos)) {
-          const closeComment = raw.indexOf("-->", pos + 4);
-          if (closeComment === -1) break;
-          pos = raw.indexOf("<", closeComment + 3);
-          continue;
+    if (kind !== "enter") continue;
+    if (token.type === "paragraph") {
+      if (lastTopBlock === "paragraph") {
+        hasConsecutiveParagraphs = true;
+      }
+      lastTopBlock = "paragraph";
+      continue;
+    }
+    if (token.type === "codeIndented") {
+      hasIndentedCode = true;
+      lastTopBlock = "other";
+      continue;
+    }
+    if (MARKDOWN_SYNTAX_TOKEN_TYPES.has(token.type)) {
+      hasMarkdownSyntax = true;
+      continue;
+    }
+    if (token.type === "htmlFlow" || token.type === "htmlText") {
+      const found = scanHtmlTagsInToken(ctx.sliceSerialize(token));
+      if (found.hasBlockTag) {
+        hasBlockHtmlTag = true;
+        if (token.type === "htmlFlow") {
+          lastTopBlock = "other";
         }
-        if (raw.startsWith("<![CDATA[", pos)) {
-          const closeCdata = raw.indexOf("]]>", pos + 9);
-          if (closeCdata === -1) break;
-          pos = raw.indexOf("<", closeCdata + 3);
-          continue;
-        }
-        if (raw.startsWith("<?", pos)) {
-          const closePi = raw.indexOf("?>", pos + 2);
-          if (closePi === -1) break;
-          pos = raw.indexOf("<", closePi + 2);
-          continue;
-        }
-        if (matchesHtmlTagAt(raw, pos)) {
-          return true;
-        }
-        pos = raw.indexOf("<", pos + 1);
+      }
+      if (found.hasInlineTag) {
+        hasInlineHtmlTag = true;
       }
     }
   }
-  return false;
+
+  if (hasMarkdownSyntax || hasConsecutiveParagraphs) return false;
+  if (hasBlockHtmlTag) return true;
+  return hasInlineHtmlTag && !hasIndentedCode;
 }
 
 function extractMarkdownImageDestinations(

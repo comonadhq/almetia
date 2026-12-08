@@ -1210,4 +1210,65 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(mdSnap?.markdownContent).toBe(markdownWithIndentedCode);
     expect(htmlSnap?.markdownContent).toBe("Actual HTML fragment");
   });
+
+  test("preserves Markdown structure and indented iframe code examples when inline HTML appears in Readwise imports", async () => {
+    const markdownWithInlineEmAndCode = [
+      "Heading",
+      "=======",
+      "",
+      "- Main text with <em>emphasis</em>",
+      "",
+      '      <iframe src="https://example.test/sample">Literal tutorial example</iframe>',
+      "",
+      "- More narrative.",
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-md-inline-em-1",
+          title: "Markdown With Inline EM",
+          source_url: "https://example.com/posts/md-inline-em",
+          category: "article",
+          location: "new",
+          html_content: markdownWithInlineEmAndCode,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    const { snap, docChunks } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [snapRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId));
+        const chunkRows = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.documentId, target.documentId),
+              isNull(chunks.deletedAt),
+            ),
+          );
+        return { snap: snapRow, docChunks: chunkRows };
+      },
+    );
+    expect(snap?.markdownContent).toBe(markdownWithInlineEmAndCode);
+    const combinedChunks = docChunks.map((c) => c.content).join("\n");
+    expect(combinedChunks).toContain("Literal tutorial example");
+  });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   discoverFeedUrlsFromHtml,
+  looksLikeHtmlFragment,
   parseFeedDocument,
   parseOpmlDocument,
   scanCommonMarkImageOccurrences,
@@ -1136,5 +1137,63 @@ After.]]></description>
         parsedBomAtom.entries[0]?.markdownBody ?? "",
       ),
     ).toEqual([]);
+  });
+
+  test("preserves Markdown headings, lists, paragraph breaks, and indented code blocks when inline HTML appears in prose", () => {
+    const markdownWithInlineEm = [
+      "Heading",
+      "=======",
+      "",
+      "- Main text with <em>emphasis</em>",
+      "",
+      '      <iframe src="https://example.test/sample">Literal tutorial example</iframe>',
+      "",
+      "- More narrative.",
+    ].join("\n");
+    const twoParagraphsWithInlineEm = [
+      "First paragraph with <em>emphasis</em>.",
+      "",
+      "Second paragraph.",
+    ].join("\n");
+    const singleParagraphInlineHtml =
+      'Check out <a href="https://example.com/post">this post</a>';
+
+    expect(looksLikeHtmlFragment(markdownWithInlineEm)).toBe(false);
+    expect(looksLikeHtmlFragment(twoParagraphsWithInlineEm)).toBe(false);
+    expect(looksLikeHtmlFragment(singleParagraphInlineHtml)).toBe(true);
+    expect(
+      looksLikeHtmlFragment(
+        "<div>\n    <p>First</p>\n\n    <p>Second</p>\n</div>",
+      ),
+    ).toBe(true);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Inline HTML Markdown RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:inline-html-md:1</guid>
+            <title>Inline EM Markdown</title>
+            <description><![CDATA[${markdownWithInlineEm}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:inline-html-md:2</guid>
+            <title>Two Paragraphs Inline EM</title>
+            <description><![CDATA[${twoParagraphsWithInlineEm}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:inline-html-md:3</guid>
+            <title>Single Inline HTML Link</title>
+            <description><![CDATA[${singleParagraphInlineHtml}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(markdownWithInlineEm);
+    expect(parsed.entries[1]?.markdownBody).toBe(twoParagraphsWithInlineEm);
+    expect(parsed.entries[2]?.markdownBody).toBe(
+      "Check out [this post](https://example.com/post)",
+    );
   });
 });
