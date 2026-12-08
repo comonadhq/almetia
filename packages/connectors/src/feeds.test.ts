@@ -3274,4 +3274,61 @@ After.]]></description>
       "![Thumb](https://example.test/thumbs/thumb.png)",
     );
   });
+
+  test("converts namespace-prefixed Atom XHTML elements and resolves xml:base identically to default-namespace XHTML", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Prefixed XHTML Atom</title>
+        <entry>
+          <id>urn:atom:prefixed-xhtml:1</id>
+          <title>Prefixed Image</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml" xml:base="assets/"><h:img src="p.png" alt="Figure"/></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:prefixed-xhtml:2</id>
+          <title>Rich Prefixed XHTML</title>
+          <content type="xhtml">
+            <h:div xmlns:h="http://www.w3.org/1999/xhtml" xml:base="assets/">
+              <h:h2>Overview</h:h2>
+              <h:script>alert(1)</h:script>
+              <h:section xml:base="nested/">
+                <h:picture>
+                  <h:source srcset="hi-2x.png 2x"/>
+                  <h:img src="fallback.png" alt="Hero"/>
+                </h:picture>
+                <h:p>Read <h:a href="guide.html">Guide</h:a></h:p>
+              </h:section>
+              <h:pre><h:code>&lt;img src="code.png"/&gt;</h:code></h:pre>
+              <custom:img xmlns:custom="https://example.test/custom" src="foreign.png" alt="Foreign"/>
+            </h:div>
+          </content>
+        </entry>
+        <entry>
+          <id>urn:atom:prefixed-xhtml:3</id>
+          <title>Prefixed Summary</title>
+          <summary type="xhtml"><x:div xmlns:x="http://www.w3.org/1999/xhtml" xml:base="thumbs/"><x:img src="t.png" alt="Thumb"/></x:div></summary>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.test/feed.atom");
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "![Figure](https://example.test/assets/p.png)",
+    );
+    const richMd = parsed.entries[1]?.markdownBody ?? "";
+    expect(richMd).toContain("## Overview");
+    expect(richMd).not.toContain("alert(1)");
+    expect(richMd).toContain(
+      "![Hero](https://example.test/assets/nested/hi-2x.png)",
+    );
+    expect(richMd).toContain(
+      "[Guide](https://example.test/assets/nested/guide.html)",
+    );
+    expect(richMd).toContain('<img src="code.png"/>');
+    expect(richMd).not.toContain("foreign.png");
+    expect(scanCommonMarkImageOccurrences(richMd).map((o) => o.url)).toEqual([
+      "https://example.test/assets/nested/hi-2x.png",
+    ]);
+    expect(parsed.entries[2]?.markdownBody).toBe(
+      "![Thumb](https://example.test/thumbs/t.png)",
+    );
+  });
 });
