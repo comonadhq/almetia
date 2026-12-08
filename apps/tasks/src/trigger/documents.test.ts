@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   bootSpaceDb,
   captureEvents,
@@ -17,11 +20,16 @@ import {
   derivePlaceholderTitleFromUrl,
   extractMarkdownImageUrls,
   makeGuardedWebFetchLayer,
+  rasterizeInlineSvgToPng,
+  resolveBundledSvgFontFiles,
   WebFetchService,
 } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
 import { Effect, Layer } from "effect";
+import triggerConfig, {
+  bundleSvgRasterFontsIntoOutput,
+} from "../../trigger.config";
 import {
   executeCacheDocumentUrl,
   runCacheAndEnrichPipeline,
@@ -1732,6 +1740,51 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(secondSnapLinks.map((row) => row.mediaId)).toEqual([
         reusedMediaId,
       ]);
+    });
+
+    test("Trigger.dev build extension bundles Geist and KaTeX TTF fonts into svg-fonts for SVG text rasterization", async () => {
+      const extensions = triggerConfig.build?.extensions ?? [];
+      expect(
+        extensions.some((ext) => ext.name === "almetia-svg-raster-fonts"),
+      ).toBe(true);
+
+      const tmpOut = mkdtempSync(join(tmpdir(), "almetia-trigger-svg-fonts-"));
+      try {
+        const tasksDir = resolve(import.meta.dirname, "../..");
+        const copied = bundleSvgRasterFontsIntoOutput(tasksDir, tmpOut);
+        expect(copied).toBeGreaterThanOrEqual(20);
+
+        const fontDir = join(tmpOut, "svg-fonts");
+        const files = readdirSync(fontDir);
+        expect(files).toContain("Geist-Regular.ttf");
+        expect(files).toContain("GeistMono-Regular.ttf");
+        expect(files).toContain("KaTeX_Main-Regular.ttf");
+
+        const prevEnv = process.env.ALMETIA_SVG_FONTS_DIR;
+        process.env.ALMETIA_SVG_FONTS_DIR = fontDir;
+        try {
+          expect(resolveBundledSvgFontFiles().length).toBe(copied);
+          const blankPng = await rasterizeInlineSvgToPng(
+            `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" viewBox="0 0 240 80"><rect width="240" height="80" fill="#ffffff"/></svg>`,
+          );
+          const textPng = await rasterizeInlineSvgToPng(
+            `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" viewBox="0 0 240 80"><text x="120" y="48" text-anchor="middle" font-family="Inter, sans-serif" font-size="22" font-weight="700" fill="#111827">O(n log n)</text></svg>`,
+          );
+          expect(blankPng).not.toBeNull();
+          expect(textPng).not.toBeNull();
+          if (blankPng !== null && textPng !== null) {
+            expect(Buffer.compare(blankPng.bytes, textPng.bytes)).not.toBe(0);
+          }
+        } finally {
+          if (prevEnv === undefined) {
+            delete process.env.ALMETIA_SVG_FONTS_DIR;
+          } else {
+            process.env.ALMETIA_SVG_FONTS_DIR = prevEnv;
+          }
+        }
+      } finally {
+        rmSync(tmpOut, { recursive: true, force: true });
+      }
     });
   });
 });

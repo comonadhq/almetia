@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "change": "fix-svg-raster-trigger-fonts",
+  "base": "36f42cbe1274e386f9084a260235c6a34e00dc5d",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/svg-raster.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/svg-raster.test.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/tasks/trigger.config.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.test.ts",
+      "obligation": "B08-MEDIA-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-ingestion/src/svg-raster.ts",
+      "symbol": "rasterizeInlineSvgToPng"
+    },
+    "terms": ["Space", "Document", "Snapshot", "Document Media"],
+    "invariants": [
+      {
+        "name": "Local SQLite cache stays within the configured byte cap across Snapshots and deduplicated active Document Media",
+        "modelRef": "CacheWithinCap"
+      },
+      {
+        "name": "LRU eviction never deletes a shared Document Media file while another active cached Document still references it",
+        "modelRef": "SharedMediaNeverDeletedWhileReferenced"
+      },
+      {
+        "name": "Evicted Document Media rows retain aspect ratio dimensions for offline placeholder rendering",
+        "modelRef": "EvictedMediaKeepsDimensions"
+      },
+      {
+        "name": "Signed media URL error recovery retries at most once per expired URL epoch before falling back cleanly",
+        "modelRef": "SingleRetryNoInfiniteLoop"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b08-reader-media-math-links.json",
+      "criteria": ["B08-MEDIA-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "RasterizedSvgResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-raster.ts",
+          "symbol": "RasterizedSvgResult"
+        }
+      },
+      {
+        "name": "BundledFontFiles",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-raster.ts",
+          "symbol": "resolveBundledSvgFontFiles"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "resolveBundledSvgFontFiles",
+        "from": "BundledFontFiles",
+        "to": "BundledFontFiles",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-raster.ts",
+          "symbol": "resolveBundledSvgFontFiles"
+        },
+        "effects": []
+      },
+      {
+        "name": "rasterizeInlineSvgToPng",
+        "from": "BundledFontFiles",
+        "to": "RasterizedSvgResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-raster.ts",
+          "symbol": "rasterizeInlineSvgToPng"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Bundled Geist and KaTeX TTF font resolution produces deterministic PNG bytes with visible text glyphs across Trigger.dev Node 22 containers, Fly.io, and Bun without system fonts.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b08-svg-raster"
+      }
+    ],
+    "typedWitness": "packages/domain-ingestion/src/svg-raster.ts"
+  },
+  "abstraction": {
+    "hides": "Prebundled svg-fonts directory discovery and Node 22 exports-compliant Geist and KaTeX TTF font resolution for pure-WASM resvg rasterization inside Trigger.dev build outputs.",
+    "callersKnow": [
+      "rasterizeInlineSvgToPng loads bundled Geist Sans, Geist Mono, and KaTeX TTF fonts deterministically without relying on Linux system fonts.",
+      "apps/tasks/trigger.config.ts bundles the exact Geist and KaTeX TTF files into svg-fonts/ during Trigger.dev builds and fails loudly if zero fonts are copied."
+    ],
+    "deletionTest": "Removing the Trigger.dev font-copy extension or reverting to unexported geist/package.json resolution drops all text labels from rasterized inline SVG diagrams on Trigger.dev Linux containers.",
+    "alternatives": [
+      {
+        "name": "Install geist via npm i inside the Trigger.dev container dependencies layer",
+        "rejectedBecause": "geist declares next as a peerDependency, which pulls next and react into the Trigger.dev worker image unnecessarily while copying the TTF files adds only 3 MB with zero peer dependencies."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/store.ts",
+          "symbol": "createLocalSpaceStore"
+        },
+        "modelAction": "CacheDocument"
+      }
+    ],
+    "omitted": [
+      "Pixel-level glyph rasterization under Node 22 and Trigger.dev build-output font bundling are proved by committed unit and integration tests rather than the finite TLA+ model."
+    ]
+  },
+  "model": {
+    "module": "formal/B08ReaderMediaMath.tla",
+    "config": "formal/B08ReaderMediaMath.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B08 state machine over 2 Documents (1 shared media asset, 1 exclusive media asset, CAP = 4 bytes), monotonic LRU clock 0..4, aspect-ratio metadata retention on eviction, and signed URL expiry epochs 1..2 with single-shot error recovery."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "CacheWithinCap",
+      "SharedMediaNeverDeletedWhileReferenced",
+      "EvictedMediaKeepsDimensions",
+      "SingleRetryNoInfiniteLoop"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B08ReaderMediaMath.tla",
+    "action": "CacheDocument",
+    "original": "             IF DocUsesMedia(other, m) /\\ ~(\\E d2 \\in Docs : finalCached[d2] /\\ DocUsesMedia(d2, m))\n             THEN FALSE",
+    "replacement": "             IF DocUsesMedia(other, m)\n             THEN FALSE",
+    "defect": "Deleting every media file referenced by an evicted Document without checking whether another active cached Document shares that media file deletes shared Media 1 while Doc 2 is still cached.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SharedMediaNeverDeletedWhileReferenced"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model guards the B08 media cache invariants while svg-raster.test.ts and documents.test.ts verify Node 22 font resolution, Trigger.dev build-output font copying, and non-blank SVG text rasterization."
+  ]
+}

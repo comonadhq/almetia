@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { verifyRehostImageBytes } from "@almetia/connectors";
 import { MAX_MEDIA_BYTES } from "@almetia/schemas";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
@@ -41,60 +42,109 @@ export interface RasterizedSvgResult {
   readonly mimeType: "image/png";
 }
 
-let wasmInitPromise: Promise<void> | null = null;
-let cachedFontBuffers: readonly Uint8Array[] | null = null;
+const GEIST_SANS_FONT_RE = /Regular|Medium|SemiBold|Bold|Italic|Black/;
+const GEIST_MONO_FONT_RE = /Regular|SemiBold|Bold/;
+const KATEX_FONT_RE = /Main|Math|SansSerif|AMS/;
 
-function resolvePackageDir(pkgName: string): string | null {
+let wasmInitPromise: Promise<void> | null = null;
+const fontBufferCache = new Map<string, Uint8Array>();
+
+function listTtfPaths(
+  dir: string,
+  match: (filename: string) => boolean,
+): string[] {
+  if (!existsSync(dir)) return [];
+  const files: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    if (entry.endsWith(".ttf") && !entry.includes("[wght]") && match(entry)) {
+      files.push(join(dir, entry));
+    }
+  }
+  return files.toSorted();
+}
+
+function findBundledFontDir(): string | null {
+  const envDir = process.env.ALMETIA_SVG_FONTS_DIR?.trim();
+  if (envDir !== undefined && envDir.length > 0) {
+    if (listTtfPaths(envDir, () => true).length > 0) {
+      return envDir;
+    }
+  }
+  const cwdDir = join(process.cwd(), "svg-fonts");
+  if (listTtfPaths(cwdDir, () => true).length > 0) {
+    return cwdDir;
+  }
+  try {
+    let cursor = dirname(fileURLToPath(import.meta.url));
+    for (let depth = 0; depth < 6; depth += 1) {
+      const candidate = join(cursor, "svg-fonts");
+      if (listTtfPaths(candidate, () => true).length > 0) {
+        return candidate;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveModuleDistDir(specifier: string): string | null {
   try {
     const req = createRequire(import.meta.url);
-    return dirname(req.resolve(`${pkgName}/package.json`));
+    return dirname(req.resolve(specifier));
   } catch {
     return null;
   }
 }
 
-function readTtfFiles(
-  dir: string,
-  match: (filename: string) => boolean,
-): Uint8Array[] {
-  if (!existsSync(dir)) return [];
-  const buffers: Uint8Array[] = [];
-  for (const entry of readdirSync(dir)) {
-    if (entry.endsWith(".ttf") && !entry.includes("[wght]") && match(entry)) {
-      buffers.push(new Uint8Array(readFileSync(join(dir, entry))));
-    }
+/** Resolves bundled Geist and KaTeX TTF font paths across Trigger.dev bundles, Node 22, and Bun. */
+export function resolveBundledSvgFontFiles(): readonly string[] {
+  const prebundledDir = findBundledFontDir();
+  if (prebundledDir !== null) {
+    return listTtfPaths(prebundledDir, () => true);
   }
-  return buffers;
+  const files: string[] = [];
+  const geistDist = resolveModuleDistDir("geist/font/sans");
+  if (geistDist !== null) {
+    files.push(
+      ...listTtfPaths(join(geistDist, "fonts/geist-sans"), (file) =>
+        GEIST_SANS_FONT_RE.test(file),
+      ),
+    );
+    files.push(
+      ...listTtfPaths(join(geistDist, "fonts/geist-mono"), (file) =>
+        GEIST_MONO_FONT_RE.test(file),
+      ),
+    );
+  }
+  const katexDist = resolveModuleDistDir("katex");
+  if (katexDist !== null) {
+    files.push(
+      ...listTtfPaths(join(katexDist, "fonts"), (file) =>
+        KATEX_FONT_RE.test(file),
+      ),
+    );
+  }
+  return files;
 }
 
 function loadBundledFontBuffers(): readonly Uint8Array[] {
-  if (cachedFontBuffers !== null) {
-    return cachedFontBuffers;
-  }
+  const paths = resolveBundledSvgFontFiles();
   const buffers: Uint8Array[] = [];
-  const geistDir = resolvePackageDir("geist");
-  if (geistDir !== null) {
-    buffers.push(
-      ...readTtfFiles(join(geistDir, "dist/fonts/geist-sans"), (file) =>
-        /Regular|Medium|SemiBold|Bold|Italic|Black/.test(file),
-      ),
-    );
-    buffers.push(
-      ...readTtfFiles(join(geistDir, "dist/fonts/geist-mono"), (file) =>
-        /Regular|SemiBold|Bold/.test(file),
-      ),
-    );
+  for (const filePath of paths) {
+    const cached = fontBufferCache.get(filePath);
+    if (cached !== undefined) {
+      buffers.push(cached);
+      continue;
+    }
+    const bytes = new Uint8Array(readFileSync(filePath));
+    fontBufferCache.set(filePath, bytes);
+    buffers.push(bytes);
   }
-  const katexDir = resolvePackageDir("katex");
-  if (katexDir !== null) {
-    buffers.push(
-      ...readTtfFiles(join(katexDir, "dist/fonts"), (file) =>
-        /Main|Math|SansSerif|AMS/.test(file),
-      ),
-    );
-  }
-  cachedFontBuffers = buffers;
-  return cachedFontBuffers;
+  return buffers;
 }
 
 async function ensureResvgInitialized(): Promise<void> {
