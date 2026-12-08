@@ -1869,6 +1869,12 @@ const RAW_TEXT_HTML_TAGS: ReadonlySet<string> = new Set([
   "title",
 ]);
 
+const TYPE1_RAW_TEXT_HTML_TAGS: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "textarea",
+]);
+
 function extractHtmlTagAt(
   input: string,
   ltIndex: number,
@@ -2158,14 +2164,118 @@ function findInlineCodeSpanEnd(
   return -1;
 }
 
+const FENCE_LINE_RE =
+  /^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d+[.)])[ \t]+))* {0,3}(`{3,}|~{3,})(.*)$/;
+
+function tailHasUnclosedFence(input: string, fromOffset: number): boolean {
+  const len = input.length;
+  let pos = fromOffset;
+  let canStartIndentedCode = true;
+  let activeListIndent = 0;
+
+  while (pos < len) {
+    const nlIdx = input.indexOf("\n", pos);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const line = input.slice(pos, lineEnd);
+    const nextLinePos = nlIdx === -1 ? len : nlIdx + 1;
+
+    if (line.trim().length === 0) {
+      pos = nextLinePos;
+      canStartIndentedCode = true;
+      continue;
+    }
+
+    const leadingCols = measureLeadingColumns(line);
+    if (activeListIndent > 0 && leadingCols < activeListIndent) {
+      activeListIndent = 0;
+    }
+    const listIndentOnLine = measureListItemContentIndent(line);
+    const anyFenceEnd = findMatchingFenceCloseEnd(
+      input,
+      pos,
+      false,
+      activeListIndent,
+    );
+    if (anyFenceEnd !== null) {
+      const closedEnd = findMatchingFenceCloseEnd(
+        input,
+        pos,
+        true,
+        activeListIndent,
+      );
+      if (closedEnd === null) {
+        return true;
+      }
+      const effectiveLine =
+        activeListIndent > 0 && leadingCols >= activeListIndent
+          ? stripLeadingColumns(line, activeListIndent)
+          : line;
+      const openerMatch = FENCE_LINE_RE.exec(effectiveLine);
+      if (
+        openerMatch !== null &&
+        openerMatch[1] !== undefined &&
+        (openerMatch[2] ?? "").trim().length === 0
+      ) {
+        const openerChar = openerMatch[1][0] ?? "`";
+        const openerLen = openerMatch[1].length;
+        let bodyPos = nextLinePos;
+        while (bodyPos < closedEnd) {
+          const bodyNl = input.indexOf("\n", bodyPos);
+          const bodyLineEnd = bodyNl === -1 ? len : bodyNl;
+          const bodyLine = input.slice(bodyPos, bodyLineEnd);
+          bodyPos = bodyNl === -1 ? len : bodyNl + 1;
+          if (bodyPos >= closedEnd) break;
+          const innerFence = FENCE_LINE_RE.exec(bodyLine);
+          if (
+            innerFence !== null &&
+            innerFence[1] !== undefined &&
+            innerFence[1][0] === openerChar &&
+            innerFence[1].length >= openerLen &&
+            (innerFence[2] ?? "").trim().length > 0 &&
+            (openerChar !== "`" || !(innerFence[2] ?? "").includes("`"))
+          ) {
+            return true;
+          }
+        }
+      }
+      pos = closedEnd;
+      canStartIndentedCode = true;
+      if (listIndentOnLine > 0) {
+        activeListIndent = listIndentOnLine;
+      }
+      continue;
+    }
+
+    if (listIndentOnLine > 0) {
+      activeListIndent = listIndentOnLine;
+      canStartIndentedCode = false;
+    } else if (
+      activeListIndent === 0 &&
+      canStartIndentedCode &&
+      leadingCols >= 4
+    ) {
+      canStartIndentedCode = true;
+    } else {
+      canStartIndentedCode = false;
+    }
+    pos = nextLinePos;
+  }
+
+  return false;
+}
+
 function findRawTextCloseTagEnd(
   input: string,
   searchFrom: number,
   tagName: string,
   skipMarkdownCode: boolean,
+  atBlockStart = false,
 ): number {
   const closeAtPosRe = new RegExp(`^</${tagName}\\s*>`, "i");
-  if (!skipMarkdownCode) {
+  if (
+    !skipMarkdownCode ||
+    (atBlockStart && TYPE1_RAW_TEXT_HTML_TAGS.has(tagName))
+  ) {
     const closeRe = new RegExp(`</${tagName}\\s*>`, "i");
     const match = closeRe.exec(input.slice(searchFrom));
     return match !== null ? searchFrom + match.index + match[0].length : -1;
@@ -2186,16 +2296,12 @@ function findRawTextCloseTagEnd(
         canStartIndentedCode = true;
         continue;
       }
-      const fenceLineRe =
-        /^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d+[.)])[ \t]+))* {0,3}(`{3,}|~{3,})(.*)$/;
-      const fenceMatch = fenceLineRe.exec(line);
+      const fenceMatch = FENCE_LINE_RE.exec(line);
       if (
         fenceMatch !== null &&
         fenceMatch[1] !== undefined &&
         (fenceMatch[1][0] !== "`" || !(fenceMatch[2] ?? "").includes("`"))
       ) {
-        const fenceChar = fenceMatch[1][0] ?? "`";
-        const fenceLen = fenceMatch[1].length;
         const closeEndCandidate = findMatchingFenceCloseEnd(input, i, true);
         let shouldSkipFence = closeEndCandidate !== null;
         if (shouldSkipFence && closeEndCandidate !== null) {
@@ -2206,36 +2312,9 @@ function findRawTextCloseTagEnd(
           if (closeMatch !== null) {
             const closeTagEnd =
               fenceBodyStart + closeMatch.index + closeMatch[0].length;
-            let sawOpenerAfterCloseTag = false;
-            let remainingFenceLines = 0;
-            let tailScan = input.indexOf("\n", closeTagEnd);
-            tailScan = tailScan === -1 ? len : tailScan + 1;
-            while (tailScan < len) {
-              const tailNl = input.indexOf("\n", tailScan);
-              const tailEnd = tailNl === -1 ? len : tailNl;
-              const tailLine = input.slice(tailScan, tailEnd);
-              const tailLineStart = tailScan;
-              tailScan = tailNl === -1 ? len : tailNl + 1;
-              const tailFence = fenceLineRe.exec(tailLine);
-              if (
-                tailFence !== null &&
-                tailFence[1] !== undefined &&
-                tailFence[1][0] === fenceChar &&
-                tailFence[1].length >= fenceLen &&
-                (fenceChar !== "`" || !(tailFence[2] ?? "").includes("`"))
-              ) {
-                remainingFenceLines += 1;
-                if (
-                  tailLineStart < closeEndCandidate &&
-                  (tailFence[2] ?? "").trim().length > 0
-                ) {
-                  sawOpenerAfterCloseTag = true;
-                }
-              }
-            }
-            if (sawOpenerAfterCloseTag || remainingFenceLines % 2 === 0) {
-              shouldSkipFence = false;
-            }
+            const nextNl = input.indexOf("\n", closeTagEnd);
+            const tailStart = nextNl === -1 ? len : nextNl + 1;
+            shouldSkipFence = tailHasUnclosedFence(input, tailStart);
           }
         }
         if (shouldSkipFence && closeEndCandidate !== null) {
@@ -2450,6 +2529,7 @@ function stripHtmlInternalsForClassification(input: string): string {
               tag.end,
               tag.name,
               containerDepth === 0,
+              isAtBlockTagStart(input, i),
             );
             if (closeEnd !== -1) {
               out += `</${tag.name}>`;
@@ -3087,6 +3167,7 @@ function maskClosedRawTextHtmlOutsideCode(
               tag.end,
               tag.name,
               bqDepth === 0,
+              isAtBlockTagStart(input, i),
             );
             if (closeEnd !== -1) {
               const span = input.slice(i, closeEnd);
@@ -3241,6 +3322,7 @@ function findContiguousHtmlBlockRunWithImg(
           nextTag.end,
           nextTag.name,
           bqDepth === 0,
+          isAtBlockTagStart(markdown, pos),
         );
         if (
           closeEnd === -1 ||
@@ -3413,6 +3495,7 @@ function convertInlineHtmlImagesToMarkdown(
             tag.end,
             tag.name,
             bqDepth === 0,
+            isAtBlockTagStart(markdown, i),
           );
           i = closeEnd !== -1 ? closeEnd : tag.end;
           atLineStart = i === 0 || markdown[i - 1] === "\n";

@@ -2456,4 +2456,129 @@ After.]]></description>
       "http://fixture.almetia.test/assets/feed.png",
     ]);
   });
+
+  test("does not count literal tilde lines inside later balanced code fences when closing raw-text HTML", () => {
+    const textareaThenFourTilde = [
+      "# Heading",
+      "",
+      "<textarea>Metadata",
+      "",
+      "~~~",
+      "",
+      "</textarea>",
+      "",
+      'See <img src="feed.png" alt="A">.',
+      "",
+      "~~~~",
+      "~~~",
+      "~~~~",
+    ].join("\n");
+    const titleThenFourTilde = textareaThenFourTilde
+      .replace("<textarea>", "<title>")
+      .replace("</textarea>", "</title>")
+      .replace('alt="A"', 'alt="B"');
+    const titleThenBacktickTilde = [
+      "# Heading",
+      "",
+      "<title>Metadata",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      'See <img src="feed.png" alt="C">.',
+      "",
+      "```",
+      "~~~",
+      "```",
+    ].join("\n");
+    const textareaBeforeUnclosedFence = [
+      "# Heading",
+      "",
+      "<textarea>Metadata",
+      "",
+      "~~~",
+      "</textarea>",
+      "~~~",
+      "",
+      'See <img src="feed.png" alt="D">.',
+    ].join("\n");
+    const unclosedTitleRealFenceThenJs = [
+      "# Heading",
+      "",
+      "<title>Unclosed",
+      "",
+      "~~~html",
+      "</title>",
+      "~~~",
+      "",
+      "~~~js",
+      "const x = 1;",
+      "~~~",
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(unclosedTitleRealFenceThenJs)).toBe(false);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Raw Text Later Fence RSS</title>
+          <item>
+            <guid>urn:rss:raw-text-four-tilde:1</guid>
+            <title>Textarea Four Tilde</title>
+            <description><![CDATA[${textareaThenFourTilde}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:raw-text-four-tilde:2</guid>
+            <title>Title Four Tilde</title>
+            <description><![CDATA[${titleThenFourTilde}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:raw-text-four-tilde:3</guid>
+            <title>Title Backtick Tilde</title>
+            <description><![CDATA[${titleThenBacktickTilde}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:raw-text-four-tilde:4</guid>
+            <title>Textarea Unclosed Fence After</title>
+            <description><![CDATA[${textareaBeforeUnclosedFence}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r26.rss.xml",
+    );
+
+    const md0 = parsed.entries[0]?.markdownBody ?? "";
+    expect(md0).toContain(
+      "See ![A](http://fixture.almetia.test/assets/feed.png).",
+    );
+    expect(md0).toContain("~~~~\n~~~\n~~~~");
+    expect(scanCommonMarkImageOccurrences(md0).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md1 = parsed.entries[1]?.markdownBody ?? "";
+    expect(md1).toContain(
+      "See ![B](http://fixture.almetia.test/assets/feed.png).",
+    );
+    expect(md1).toContain("~~~~\n~~~\n~~~~");
+    expect(scanCommonMarkImageOccurrences(md1).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md2 = parsed.entries[2]?.markdownBody ?? "";
+    expect(md2).toContain(
+      "See ![C](http://fixture.almetia.test/assets/feed.png).",
+    );
+    expect(md2).toContain("```\n~~~\n```");
+    expect(scanCommonMarkImageOccurrences(md2).map((occ) => occ.url)).toEqual([
+      "http://fixture.almetia.test/assets/feed.png",
+    ]);
+
+    const md3 = parsed.entries[3]?.markdownBody ?? "";
+    expect(md3).toContain('See <img src="feed.png" alt="D">.');
+    expect(scanCommonMarkImageOccurrences(md3)).toEqual([]);
+  });
 });
