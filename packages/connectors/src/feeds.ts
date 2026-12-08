@@ -316,7 +316,10 @@ function normalizeEntryBody(
     if (looksLikeHtmlFragment(normalized)) {
       return htmlToCleanMarkdown(normalized.trim(), baseUrl);
     }
-    return convertInlineHtmlImagesToMarkdown(normalized, baseUrl);
+    return resolveRelativeMarkdownImageUrls(
+      convertInlineHtmlImagesToMarkdown(normalized, baseUrl),
+      baseUrl,
+    );
   }
   return normalized;
 }
@@ -3794,6 +3797,72 @@ function convertInlineHtmlImagesToMarkdown(
   return out + markdown.slice(cursor);
 }
 
+const EXPLICIT_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function resolveRelativeMarkdownImageUrls(
+  markdown: string,
+  baseUrl?: string,
+): string {
+  if (baseUrl === undefined || baseUrl.length === 0) return markdown;
+  if (!markdown.includes("![")) return markdown;
+  const { definitions, images } = parseCommonMarkImageGraph(markdown);
+  const editsByStart = new Map<
+    number,
+    { readonly start: number; readonly end: number; readonly text: string }
+  >();
+
+  for (const img of images) {
+    if (img.isNested) continue;
+    let url = "";
+    let destStart = -1;
+    let destEnd = -1;
+    if (img.kind === "inline") {
+      url = img.url;
+      destStart = img.destStart;
+      destEnd = img.destEnd;
+    } else {
+      const def = definitions.get(img.refId);
+      if (def === undefined) continue;
+      url = def.url;
+      destStart = def.destStart;
+      destEnd = def.destEnd;
+    }
+    if (
+      url.length === 0 ||
+      url.startsWith("#") ||
+      EXPLICIT_URI_SCHEME_RE.test(url) ||
+      destStart < 0 ||
+      destEnd <= destStart ||
+      destEnd > markdown.length
+    ) {
+      continue;
+    }
+    const resolved = normalizeHttpUrl(url, baseUrl);
+    if (resolved === null) continue;
+    if (!editsByStart.has(destStart)) {
+      editsByStart.set(destStart, {
+        start: destStart,
+        end: destEnd,
+        text: escapeMarkdownImageDestination(resolved),
+      });
+    }
+  }
+
+  if (editsByStart.size === 0) return markdown;
+  const edits = Array.from(editsByStart.values()).sort(
+    (a, b) => a.start - b.start,
+  );
+  let out = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start < cursor) continue;
+    out += markdown.slice(cursor, edit.start);
+    out += edit.text;
+    cursor = edit.end;
+  }
+  return out + markdown.slice(cursor);
+}
+
 function extractMarkdownImageDestinations(
   markdown: string,
 ): ReadonlySet<string> {
@@ -3974,12 +4043,16 @@ export function parseFeedDocument(
       const chosenBody = hasFullTag ? contentRaw : summaryRaw;
       const chosenNode = hasFullTag ? contentNode : summaryNode;
       const bodyBaseUrl =
-        (chosenNode !== undefined
-          ? resolveElementBaseUrl(chosenNode, feedUrl)
-          : undefined) ??
-        entryUrl ??
-        siteUrl ??
-        feedUrl;
+        chosenNode !== undefined
+          ? (resolveElementBaseUrl(
+              chosenNode,
+              feedUrl,
+              entryUrl ?? siteUrl ?? feedUrl,
+            ) ??
+            entryUrl ??
+            siteUrl ??
+            feedUrl)
+          : (entryUrl ?? siteUrl ?? feedUrl);
       const isExplicitPlainText =
         chosenBody !== null && chosenBody.format === "text";
       const baseMarkdownBody =

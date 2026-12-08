@@ -2983,4 +2983,98 @@ After.]]></description>
       ).toEqual(["https://example.test/base/p.png"]);
     }
   });
+
+  test("resolves relative Markdown image URLs against RSS channel link and Atom xml:base while leaving code, non-HTTP schemes, and explicit text untouched", () => {
+    const rssBody = [
+      "# Top",
+      "",
+      "![Figure](figures/p.png)",
+      "",
+      "![Ref][r]",
+      "",
+      "![Root](/assets/root.png)",
+      "",
+      "![Proto](//cdn.example.test/proto.png)",
+      "",
+      "![Js](javascript:alert(1))",
+      "",
+      "![Frag](#section)",
+      "",
+      "```md",
+      "![Code](figures/code.png)",
+      "```",
+      "",
+      '[r]: figures/ref.png "Ref Title"',
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Relative Markdown RSS</title>
+          <link>https://example.test/base/</link>
+          <item>
+            <guid>urn:rss:rel-md:1</guid>
+            <title>Relative Markdown Entry</title>
+            <media:content url="https://example.test/base/figures/p.png" medium="image" />
+            <description><![CDATA[${rssBody}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://other.test/feed.xml");
+    const rssMd = parsedRss.entries[0]?.markdownBody ?? "";
+    expect(rssMd).toContain(
+      "![Figure](https://example.test/base/figures/p.png)",
+    );
+    expect(rssMd).toContain(
+      '[r]: https://example.test/base/figures/ref.png "Ref Title"',
+    );
+    expect(rssMd).toContain("![Root](https://example.test/assets/root.png)");
+    expect(rssMd).toContain("![Proto](https://cdn.example.test/proto.png)");
+    expect(rssMd).toContain("![Js](javascript:alert(1))");
+    expect(rssMd).toContain("![Frag](#section)");
+    expect(rssMd).toContain("![Code](figures/code.png)");
+    expect(
+      rssMd.startsWith("![](https://example.test/base/figures/p.png)"),
+    ).toBe(false);
+    expect(scanCommonMarkImageOccurrences(rssMd).map((o) => o.url)).toEqual([
+      "https://example.test/base/figures/p.png",
+      "https://example.test/base/figures/ref.png",
+      "https://example.test/assets/root.png",
+      "https://cdn.example.test/proto.png",
+    ]);
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://example.test/base/">
+        <title>Relative Markdown Atom</title>
+        <entry>
+          <id>urn:atom:rel-md:1</id>
+          <title>Untyped Markdown</title>
+          <content><![CDATA[# Top
+
+![Figure](figures/p.png)]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:rel-md:2</id>
+          <title>Typed Markdown</title>
+          <content type="text/markdown"><![CDATA[# Top
+
+![Figure](figures/p.png)]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:rel-md:3</id>
+          <title>Explicit Plain Text</title>
+          <content type="text"><![CDATA[![Literal](figures/p.png)]]></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atom, "https://other.test/atom.xml");
+    expect(parsedAtom.entries[0]?.markdownBody).toBe(
+      "# Top\n\n![Figure](https://example.test/base/figures/p.png)",
+    );
+    expect(parsedAtom.entries[1]?.markdownBody).toBe(
+      "# Top\n\n![Figure](https://example.test/base/figures/p.png)",
+    );
+    expect(parsedAtom.entries[2]?.bodyFormat).toBe("text");
+    expect(parsedAtom.entries[2]?.markdownBody).toBe(
+      "![Literal](figures/p.png)",
+    );
+  });
 });
