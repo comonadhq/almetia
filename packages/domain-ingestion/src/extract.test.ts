@@ -4001,4 +4001,78 @@ describe("@almetia/domain-ingestion", () => {
       "> - > ![A](https://example.test/p.png)",
     );
   });
+
+  test("escapes block-start literal HTML tags with attributes or processing instructions in HTML feeds so CommonMark does not hide following images", () => {
+    const htmlScriptWithAttr = [
+      '<p>&lt;script type="text/plain"&gt;</p>',
+      '<p>Tail <img src="https://example.test/p.png" alt="A"></p>',
+      "<p>&lt;/script&gt;</p>",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>HTML Block Opener Feed</title>
+          <item>
+            <guid>urn:rss:html-block:1</guid>
+            <title>Literal Script With Attribute</title>
+            <content:encoded><![CDATA[${htmlScriptWithAttr}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-block:2</guid>
+            <title>Literal Div With Attribute And Inline Image</title>
+            <content:encoded><![CDATA[<p>&lt;div id="x"&gt; <img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-block:3</guid>
+            <title>Literal Processing Instruction Before Image</title>
+            <content:encoded><![CDATA[<p>&lt;?xml version="1.0"?&gt;</p><p>Tail <img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:html-block:4</guid>
+            <title>List Marker Before Literal Script With Attribute</title>
+            <content:encoded><![CDATA[<p>- &lt;script type="text/plain"&gt; <img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.test/feed.xml");
+    for (const entry of parsedRss.entries) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      const rewritten = rewriteMarkdownPreservingParity(
+        cleanedMarkdown,
+        new Map([
+          [
+            "https://example.test/p.png",
+            "almetia-media:00000000-0000-4000-8000-000000000001",
+          ],
+        ]),
+      );
+      expect(rewritten.applied.size).toBe(1);
+      expect(rewritten.paritySkipped).toEqual([]);
+    }
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom HTML Block Opener</title>
+        <entry>
+          <id>urn:atom:html-block:1</id>
+          <title>Atom Script With Attribute</title>
+          <content type="html"><![CDATA[${htmlScriptWithAttr}]]></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(
+      atom,
+      "https://example.test/feed.atom",
+    );
+    const atomEntry = parsedAtom.entries[0];
+    expect(atomEntry).toBeDefined();
+    if (atomEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(atomEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+    }
+  });
 });

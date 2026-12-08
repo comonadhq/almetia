@@ -670,8 +670,18 @@ function appendInlineMarkdown(
   return `${acc}${piece}`;
 }
 
-function escapeLeadingMarkdownBlockStart(block: string): string {
-  return block.startsWith(">") ? `\\${block}` : block;
+const BLOCK_START_HTML_OPENER_RE =
+  /^((?:(?:[-*+]|\d+[.)])[ \t]+)*)<(?=(?:\/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]|$)|\?))/;
+
+function escapeLeadingMarkdownBlockStart(
+  block: string,
+  escapeLiteralHtml: boolean,
+): string {
+  let out = block.startsWith(">") ? `\\${block}` : block;
+  if (escapeLiteralHtml) {
+    out = out.replace(BLOCK_START_HTML_OPENER_RE, "$1\\<");
+  }
+  return out;
 }
 
 function escapeHtmlTextNodeForMarkdown(
@@ -1011,7 +1021,10 @@ function renderInlineBlockText(
   if (options?.legacyImageRendering === true) {
     return rendered;
   }
-  return escapeLeadingMarkdownBlockStart(rendered);
+  return escapeLeadingMarkdownBlockStart(
+    rendered,
+    options?.escapeLiteralHtml === true,
+  );
 }
 
 function formatMarkdownTable(
@@ -1142,6 +1155,7 @@ function collectHtmlMarkdownBlocks(
         )
         .replace(/\s+/g, " ")
         .trim(),
+      escapeLiteralHtml,
     );
     inlineParts.length = 0;
     if (text.length > 0) {
