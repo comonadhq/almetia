@@ -2711,7 +2711,7 @@ describe("@almetia/domain-ingestion", () => {
 
     const cleanedEmail = sanitizeMarkdown(emailAngleCaption);
     expect(cleanedEmail).toBe(
-      "![x `<`42@example.com>](https://example.com/a.png)",
+      "![x <42@example.com\\>](https://example.com/a.png)",
     );
     expect(projectMarkdownToReaderText(cleanedEmail).plainText).toBe(
       "x <42@example.com>",
@@ -2964,6 +2964,70 @@ describe("@almetia/domain-ingestion", () => {
       expect(rewritten.applied.size).toBe(1);
       expect(rewritten.markdown).toContain(`](${ref})`);
       expect(sanitizeMarkdown(cleanedMarkdown)).toBe(cleanedMarkdown);
+    }
+  });
+
+  test("renders explicit Atom type=text ampersands and angle brackets as ordinary text without backticks or code spans", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Explicit Text Atom</title>
+        <entry>
+          <id>urn:atom:text-amp:1</id>
+          <title>Logical Ampersands</title>
+          <content type="text"><![CDATA[Stock A && Stock B]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:text-amp:2</id>
+          <title>Angles And Tags</title>
+          <content type="text"><![CDATA[1 < 2 && 3 > 1 && a << b | List<Widget> | <script>alert(1)</script> | &#65; | <!-- hi --> | <42@example.com>]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:text-amp:3</id>
+          <title>Entities And Autolinks</title>
+          <content type="text"><![CDATA[&copy; and &&copy; and <https://example.com> and ![Literal](http://fixture.almetia.test/assets/feed.png)]]></content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(
+      atom,
+      "http://fixture.almetia.test/assets/r26.atom.xml",
+    );
+
+    const stockEntry = parsed.entries[0];
+    expect(stockEntry).toBeDefined();
+    if (stockEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(stockEntry);
+      expect(cleanedMarkdown).toBe("Stock A && Stock B");
+      expect(cleanedMarkdown).not.toContain("`");
+      const proj = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(proj.plainText).toBe("Stock A && Stock B");
+      expect(proj.blocks[0]?.inlineSpans ?? []).toEqual([]);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+    }
+
+    const anglesEntry = parsed.entries[1];
+    expect(anglesEntry).toBeDefined();
+    if (anglesEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(anglesEntry);
+      expect(cleanedMarkdown).not.toContain("`");
+      const proj = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(proj.plainText).toBe(
+        "1 < 2 && 3 > 1 && a << b | List<Widget> | <script>alert(1)</script> | &#65; | <!-- hi --> | <42@example.com>",
+      );
+      expect(proj.blocks[0]?.inlineSpans ?? []).toEqual([]);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+    }
+
+    const entitiesEntry = parsed.entries[2];
+    expect(entitiesEntry).toBeDefined();
+    if (entitiesEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(entitiesEntry);
+      expect(cleanedMarkdown).not.toContain("``");
+      const proj = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(proj.plainText).toBe(
+        "&copy; and &&copy; and <https://example.com> and ![Literal](http://fixture.almetia.test/assets/feed.png)",
+      );
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
     }
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { micromark } from "micromark";
 import {
   discoverFeedUrlsFromHtml,
+  escapePlainTextAsLiteralMarkdown,
   looksLikeHtmlFragment,
   normalizeCommonMarkReferenceImages,
   parseFeedDocument,
@@ -1597,7 +1598,7 @@ After.]]></description>
 
     expect(
       normalizeCommonMarkReferenceImages(autolinkAndEntity, () => true),
-    ).toBe("![A B `<`42@example.com> `&`copy;](https://example.com/a.png)");
+    ).toBe("![A B <42@example.com\\> `&`copy;](https://example.com/a.png)");
   });
 
   test("classifies HTML with multiline quoted attributes and multiline comments as HTML without leaking attribute text as Markdown", () => {
@@ -2580,5 +2581,29 @@ After.]]></description>
     const md3 = parsed.entries[3]?.markdownBody ?? "";
     expect(md3).toContain('See <img src="feed.png" alt="D">.');
     expect(scanCommonMarkImageOccurrences(md3)).toEqual([]);
+  });
+
+  test("escapes plain text as literal CommonMark without inserting backticks or code spans for ordinary ampersands and angle brackets", () => {
+    const stock = escapePlainTextAsLiteralMarkdown("Stock A && Stock B");
+    expect(stock).toBe("Stock A && Stock B");
+    expect(micromark(stock, { allowDangerousHtml: true })).toBe(
+      "<p>Stock A &amp;&amp; Stock B</p>",
+    );
+
+    const mixed = escapePlainTextAsLiteralMarkdown(
+      "1 < 2 && 3 > 1 && a << b | List<Widget> | <script>alert(1)</script> | &#65; | <!-- hi --> | <42@example.com>",
+    );
+    expect(mixed).not.toContain("`");
+    expect(micromark(mixed, { allowDangerousHtml: true })).toBe(
+      "<p>1 &lt; 2 &amp;&amp; 3 &gt; 1 &amp;&amp; a &lt;&lt; b | List&lt;Widget&gt; | &lt;script&gt;alert(1)&lt;/script&gt; | &amp;#65; | &lt;!-- hi --&gt; | &lt;42@example.com&gt;</p>",
+    );
+
+    const entities = escapePlainTextAsLiteralMarkdown(
+      "&copy; and &&copy; and <https://example.com>",
+    );
+    expect(entities).not.toContain("``");
+    expect(micromark(entities, { allowDangerousHtml: true })).toBe(
+      "<p><code>&amp;</code>copy; and &amp;<code>&amp;</code>copy; and <code>&lt;</code>https://example.com&gt;</p>",
+    );
   });
 });

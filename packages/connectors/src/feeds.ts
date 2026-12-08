@@ -742,23 +742,35 @@ function formatNormalizedImageTitle(rawTitle: string): string {
   return escapeUnescapedChars(singleLine, TITLE_PAREN_ESCAPE_SET);
 }
 
-const CHAR_REF_AT_START_RE =
-  /^&(?:#([0-9]{1,7});|#[xX]([0-9a-fA-F]{1,6});|([a-zA-Z][a-zA-Z0-9]{1,31});)/;
+const NAMED_CHAR_REF_AT_START_RE = /^&([a-zA-Z][a-zA-Z0-9]{1,31});/;
+const URI_AUTOLINK_AT_START_RE = /^<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>/;
+const LINE_START_BLOCK_HTML_RE = /^<\/?([A-Za-z][A-Za-z0-9-]*)(?:[ \t]|$)/;
 
-function isValidCharRefAt(input: string, index: number): boolean {
-  const match = CHAR_REF_AT_START_RE.exec(input.slice(index));
-  if (match === null) return false;
-  if (match[1] !== undefined || match[2] !== undefined) return true;
+function isNamedCharRefAt(input: string, index: number): boolean {
+  const match = NAMED_CHAR_REF_AT_START_RE.exec(input.slice(index));
   return (
-    match[3] !== undefined && decodeNamedCharacterReference(match[3]) !== false
+    match !== null &&
+    match[1] !== undefined &&
+    decodeNamedCharacterReference(match[1]) !== false
   );
 }
 
-function escapeMarkdownPlainAltLine(
+function escapeLiteralMarkdownLine(
   line: string,
-  isContinuation: boolean,
+  options: {
+    readonly trimLeadingIndent: boolean;
+    readonly allowBlockStartGuards: boolean;
+    readonly allowSetextEqGuard: boolean;
+    readonly hasOpenLt: { value: boolean };
+  },
 ): string {
-  const len = line.length;
+  const text = options.trimLeadingIndent ? line.replace(/^[ \t]+/, "") : line;
+  const len = text.length;
+  if (len === 0) return "";
+  if (options.allowSetextEqGuard && /^=+[ \t]*$/.test(text)) {
+    return `\`=\`${text.slice(1)}`;
+  }
+
   let out = "";
   let pendingBs = "";
   const flushBs = () => {
@@ -769,24 +781,39 @@ function escapeMarkdownPlainAltLine(
   };
 
   for (let i = 0; i < len; i += 1) {
-    const ch = line[i] ?? "";
+    const ch = text[i] ?? "";
     if (ch === "\\") {
       pendingBs += "\\";
       continue;
     }
-    if (ch === "<" && i + 1 < len && !/[\s<>]/.test(line[i + 1] ?? "")) {
-      out += `\`${pendingBs}<\``;
-      pendingBs = "";
+    if (ch === "<") {
+      options.hasOpenLt.value = true;
+      const isUriAutolink = URI_AUTOLINK_AT_START_RE.test(text.slice(i));
+      const isProcessingInstruction = text[i + 1] === "?";
+      let isLineStartBlockHtml = false;
+      if (i === 0 && options.allowBlockStartGuards) {
+        const blockMatch = LINE_START_BLOCK_HTML_RE.exec(text);
+        if (
+          blockMatch !== null &&
+          blockMatch[1] !== undefined &&
+          BLOCK_HTML_TAG_NAMES.has(blockMatch[1].toLowerCase())
+        ) {
+          isLineStartBlockHtml = true;
+        }
+      }
+      if (isUriAutolink || isProcessingInstruction || isLineStartBlockHtml) {
+        out += `\`${pendingBs}<\``;
+        pendingBs = "";
+        continue;
+      }
+      flushBs();
+      out += "<";
       continue;
     }
-    if (ch === "&" && isValidCharRefAt(line, i)) {
+    if (ch === "&" && isNamedCharRefAt(text, i)) {
       out += `\`${pendingBs}&\``;
       pendingBs = "";
       continue;
-    }
-    if (isContinuation && i === 0 && /^=+$/.test(line)) {
-      out += `\`=\`${line.slice(1)}`;
-      return out;
     }
     flushBs();
     if (
@@ -798,32 +825,88 @@ function escapeMarkdownPlainAltLine(
       ch === "~"
     ) {
       out += `\\${ch}`;
+    } else if (
+      ch === ">" &&
+      ((i === 0 && options.allowBlockStartGuards) || options.hasOpenLt.value)
+    ) {
+      out += "\\>";
+    } else if (
+      ch === "!" &&
+      ((i > 0 && text[i - 1] === "<") || text[i + 1] === "[")
+    ) {
+      out += "\\!";
+    } else if (
+      ch === "#" &&
+      ((i === 0 && options.allowBlockStartGuards) ||
+        (i > 0 && text[i - 1] === "&"))
+    ) {
+      out += "\\#";
+    } else if (
+      i === 0 &&
+      options.allowBlockStartGuards &&
+      (ch === "+" || ch === "-")
+    ) {
+      out += `\\${ch}`;
     } else {
       out += ch;
     }
   }
   flushBs();
 
-  if (!isContinuation) return out;
-  if (/^[#>+-]/.test(out)) {
-    return `\\${out}`;
-  }
-  if (/^\d+[.)](?:$|\s)/.test(out)) {
+  if (options.allowBlockStartGuards && /^\d+[.)](?=[ \t]|$)/.test(out)) {
     return out.replace(/^(\d+)([.)])/, "$1\\$2");
   }
   return out;
+}
+
+export function escapePlainTextAsLiteralMarkdown(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const hasOpenLt = { value: false };
+  let hasPrevNonBlank = false;
+  const escaped = lines.map((line) => {
+    if (line.trim().length === 0) {
+      hasOpenLt.value = false;
+      hasPrevNonBlank = false;
+      return "";
+    }
+    const result = escapeLiteralMarkdownLine(line, {
+      trimLeadingIndent: true,
+      allowBlockStartGuards: true,
+      allowSetextEqGuard: hasPrevNonBlank,
+      hasOpenLt,
+    });
+    hasPrevNonBlank = true;
+    return result;
+  });
+  return escaped
+    .join("\n")
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/(?:\n[ \t]*)+$/, "");
 }
 
 function escapeMarkdownPlainAltText(plainAlt: string): string {
   const normalized = plainAlt
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]*\n[ \t]*(?:\n[ \t]*)*/g, "\n");
+  const hasOpenLt = { value: false };
   if (!normalized.includes("\n")) {
-    return escapeMarkdownPlainAltLine(normalized, false);
+    return escapeLiteralMarkdownLine(normalized, {
+      trimLeadingIndent: false,
+      allowBlockStartGuards: false,
+      allowSetextEqGuard: false,
+      hasOpenLt,
+    });
   }
   return normalized
     .split("\n")
-    .map((line, idx) => escapeMarkdownPlainAltLine(line, idx > 0))
+    .map((line, idx) =>
+      escapeLiteralMarkdownLine(line, {
+        trimLeadingIndent: false,
+        allowBlockStartGuards: idx > 0,
+        allowSetextEqGuard: idx > 0,
+        hasOpenLt,
+      }),
+    )
     .join("\n");
 }
 
