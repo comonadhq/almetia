@@ -2136,8 +2136,8 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
     if (occ.labelEnd >= occ.fullStart + 2 && occ.labelEnd < occ.destStart) {
       const rawAlt = markdown
         .slice(occ.fullStart + 2, occ.labelEnd)
-        .replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
-      replacement = rawAlt.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
+        .replace(/\\([\\`*_{}[\]()#+\-.!<>~|])/g, "$1");
+      replacement = rawAlt.replace(/([\\`*_{}[\]()#+\-.!<>~|])/g, "\\$1");
     }
     out += replacement;
     let end = occ.fullEnd;

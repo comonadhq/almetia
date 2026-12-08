@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { Duplex } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
-import { parseFeedDocument } from "@almetia/connectors";
+import { htmlToCleanMarkdown, parseFeedDocument } from "@almetia/connectors";
 import {
   buildHighlightAnchor,
   projectMarkdownToReaderText,
@@ -4355,5 +4355,38 @@ describe("@almetia/domain-ingestion", () => {
     expect(unsafeRes.imageUrls).toEqual([
       "https://example.com/blog/pic@2x.png",
     ]);
+  });
+
+  test("escapes angle brackets when stripping unresolved embedded image placeholders so unsafe autolinks never become live links", () => {
+    for (const alt of [
+      "&lt;javascript:alert%28document%2Edomain%29//&gt;",
+      "&lt;data:text/html,%3Cscript%3Ealert%281%29%3C/script%3E&gt;",
+      "&lt;script&gt;alert(1)&lt;/script&gt;",
+    ]) {
+      const html = `<p>Hello</p><p><img src="cid:logo@x" alt="${alt}"></p><p>Bye</p>`;
+      const md = htmlToCleanMarkdown(html, undefined, {
+        canResolveImageSrc: (src) => src.startsWith("cid:"),
+        resolveImageSrc: (src) =>
+          src.startsWith("cid:") ? "almetia-cid:logo%40x" : null,
+      });
+      const sanitized = sanitizeMarkdown(md, {
+        allowEmbeddedPlaceholders: true,
+      });
+      const stripped = stripUnresolvedEmbeddedImagePlaceholders(sanitized);
+      expect(stripped).toContain("\\<");
+      expect(stripped).not.toMatch(/(?<!\\)<(?:javascript|data|script)/i);
+      expect(sanitizeMarkdown(stripped)).toBe(stripped);
+      expect(sanitizePlainTextSnapshot(stripped).sanitizedHtml).not.toContain(
+        "<a ",
+      );
+      expect(sanitizePlainTextSnapshot(stripped).sanitizedHtml).not.toContain(
+        "<script",
+      );
+    }
+
+    const alreadyEscaped = stripUnresolvedEmbeddedImagePlaceholders(
+      "![\\<javascript:alert(1)\\>](almetia-cid:logo%40x)",
+    );
+    expect(alreadyEscaped).toBe("\\<javascript:alert\\(1\\)\\>");
   });
 });

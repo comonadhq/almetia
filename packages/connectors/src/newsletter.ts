@@ -657,7 +657,7 @@ export interface HtmlToCleanMarkdownOptions {
 }
 
 function escapeMarkdownLiteralText(text: string): string {
-  return text.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
+  return text.replace(/([\\`*_{}[\]()#+\-.!<>~|])/g, "\\$1");
 }
 
 function countTrailingBackslashes(text: string, endExclusive: number): number {
