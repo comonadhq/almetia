@@ -10,6 +10,7 @@
     "typecheck": "bun check --no-script"
   },
   "dependencies": {
+    "@almetia/schemas": "workspace:*",
     "@almetia/ui": "workspace:*",
     "lucide-react": "catalog:",
     "react": "catalog:",

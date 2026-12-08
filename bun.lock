@@ -135,6 +135,7 @@
       "name": "@almetia/extension",
       "version": "0.1.0",
       "dependencies": {
+        "@almetia/schemas": "workspace:*",
         "@almetia/ui": "workspace:*",
         "lucide-react": "catalog:",
         "react": "catalog:",
