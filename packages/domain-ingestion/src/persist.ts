@@ -37,6 +37,7 @@ import { parseHTML } from "linkedom";
 import {
   canonicalizeUrl,
   EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  escapeMarkdownHtmlTags,
   extractMarkdownImageUrls,
   rewriteMarkdownImageUrls,
   sanitize,
@@ -700,7 +701,9 @@ function buildSnapshotContentWithStagedMedia(input: {
     snapshotContent = {
       sanitizedHtml: sanitize(input.rawHtmlContent),
       markdownContent: sanitizeMarkdown(
-        converted.length > 0 ? converted : input.rawHtmlContent,
+        converted.length > 0
+          ? escapeMarkdownHtmlTags(converted)
+          : input.rawHtmlContent,
         { allowEmbeddedPlaceholders },
       ),
     };

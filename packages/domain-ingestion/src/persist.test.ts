@@ -1030,4 +1030,58 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(combinedChunks).toContain("Secondary div body");
     expect(combinedChunks).toContain("Trailing loose text");
   });
+
+  test("preserves escaped literal markup in converted Readwise HTML Markdown and search chunks", async () => {
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-escaped-markup-1",
+          title: "Escaped Markup Essay",
+          source_url: "https://example.com/posts/escaped-markup",
+          category: "article",
+          location: "new",
+          html_content:
+            "<p>Use <code>&lt;Widget&gt;</code> here and compare &lt;section&gt; tags.</p>",
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    const { snap, docChunks } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [snapRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId));
+        const chunkRows = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.documentId, target.documentId),
+              isNull(chunks.deletedAt),
+            ),
+          );
+        return { snap: snapRow, docChunks: chunkRows };
+      },
+    );
+    expect(snap?.markdownContent).toContain("Widget");
+    expect(snap?.markdownContent).toContain("section");
+    const combinedChunks = docChunks.map((c) => c.content).join("\n");
+    expect(combinedChunks).toContain("Widget");
+    expect(combinedChunks).toContain("section");
+  });
 });

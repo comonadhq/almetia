@@ -3239,7 +3239,7 @@ function escapeMarkdownHtmlTagsInProse(prose: string): string {
   return out + prose.slice(lastCopied);
 }
 
-function escapeMarkdownHtmlTags(content: string): string {
+export function escapeMarkdownHtmlTags(content: string): string {
   const segments = splitMarkdownCodeSegments(content);
   let out = "";
   for (const segment of segments) {
