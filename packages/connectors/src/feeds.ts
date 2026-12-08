@@ -421,11 +421,129 @@ function extractFeedEntryMediaImageUrls(
   return Array.from(urls);
 }
 
+function extractMarkdownImageDestinations(
+  markdown: string,
+): ReadonlySet<string> {
+  const urls = new Set<string>();
+  const len = markdown.length;
+  let i = 0;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let atLineStart = true;
+
+  while (i < len) {
+    if (atLineStart) {
+      let lead = i;
+      while (lead < len && lead - i < 3 && markdown[lead] === " ") lead += 1;
+      const ch = markdown[lead];
+      if (ch === "`" || ch === "~") {
+        let run = lead;
+        while (run < len && markdown[run] === ch) run += 1;
+        const runLen = run - lead;
+        if (runLen >= 3) {
+          if (!inFence) {
+            inFence = true;
+            fenceChar = ch;
+            fenceLen = runLen;
+          } else if (ch === fenceChar && runLen >= fenceLen) {
+            inFence = false;
+          }
+          while (i < len && markdown[i] !== "\n") i += 1;
+          if (i < len) i += 1;
+          atLineStart = true;
+          continue;
+        }
+      }
+      atLineStart = false;
+    }
+
+    const ch = markdown[i];
+    if (ch === "\n") {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (inFence) {
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && markdown[tickEnd] === "`") tickEnd += 1;
+      const tickCount = tickEnd - i;
+      const closer = markdown.indexOf("`".repeat(tickCount), tickEnd);
+      i = closer === -1 ? tickEnd : closer + tickCount;
+      continue;
+    }
+    if (ch === "!" && markdown[i + 1] === "[") {
+      let altEnd = i + 2;
+      let bracketDepth = 1;
+      while (altEnd < len && bracketDepth > 0) {
+        if (markdown[altEnd] === "\\") {
+          altEnd += 2;
+          continue;
+        }
+        if (markdown[altEnd] === "[") bracketDepth += 1;
+        else if (markdown[altEnd] === "]") bracketDepth -= 1;
+        altEnd += 1;
+      }
+      if (bracketDepth === 0 && markdown[altEnd] === "(") {
+        let destStart = altEnd + 1;
+        while (destStart < len && /\s/.test(markdown[destStart] ?? "")) {
+          destStart += 1;
+        }
+        let destEnd = destStart;
+        let parenDepth = 0;
+        while (destEnd < len) {
+          const dch = markdown[destEnd];
+          if (dch === "\\") {
+            destEnd += 2;
+            continue;
+          }
+          if (dch === "(") {
+            parenDepth += 1;
+          } else if (dch === ")") {
+            if (parenDepth === 0) break;
+            parenDepth -= 1;
+          } else if (/\s/.test(dch ?? "") && parenDepth === 0) {
+            break;
+          }
+          destEnd += 1;
+        }
+        let closeParen = destEnd;
+        while (closeParen < len && markdown[closeParen] !== ")") {
+          if (markdown[closeParen] === "\\") closeParen += 2;
+          else closeParen += 1;
+        }
+        if (closeParen < len && markdown[closeParen] === ")") {
+          let dest = markdown.slice(destStart, destEnd).trim();
+          if (dest.startsWith("<") && dest.endsWith(">")) {
+            dest = dest.slice(1, -1).trim();
+          }
+          if (dest.length > 0) {
+            urls.add(dest);
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  return urls;
+}
+
 function prependFeedMediaImages(
   markdownBody: string,
   mediaUrls: readonly string[],
 ): string {
-  const toAdd = mediaUrls.filter((url) => !markdownBody.includes(url));
+  const existingImageUrls = extractMarkdownImageDestinations(markdownBody);
+  const toAdd = mediaUrls.filter((url) => !existingImageUrls.has(url));
   if (toAdd.length === 0) return markdownBody;
   const imgLines = toAdd.map((url) => `![](${url})`).join("\n\n");
   return markdownBody.length > 0 ? `${imgLines}\n\n${markdownBody}` : imgLines;

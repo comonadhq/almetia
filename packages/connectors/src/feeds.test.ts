@@ -539,4 +539,25 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       "![](https://cdn.example.com/atom-thumb.jpg)",
     );
   });
+
+  test("prepends RSS media:content image even when the entry links to the same image URL as a hyperlink", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Link Plus Media Feed</title>
+          <link>https://example.com/</link>
+          <item>
+            <title>Linked Image Post</title>
+            <link>https://example.com/posts/linked-image</link>
+            <guid>urn:linked-image:1</guid>
+            <media:content medium="image" url="https://example.com/image.png" />
+            <description><![CDATA[<p>View the <a href="https://example.com/image.png">full resolution PNG</a>.</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toContain(
+      "![](https://example.com/image.png)",
+    );
+  });
 });
