@@ -112,6 +112,7 @@ import {
 } from "../lib/offline-queue";
 import {
   detectExtensionBrowser,
+  ensureOptionalOriginPermission,
   openExtensionSidePanel,
   tryGetWebExtApi,
 } from "../lib/webext";
@@ -602,6 +603,18 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     if (webext === null) return;
     setConnecting(true);
     try {
+      const normalizedApi = normalizeBaseUrl(apiBaseUrl);
+      const originPermitted = await ensureOptionalOriginPermission(
+        normalizedApi,
+        webext,
+      );
+      if (!originPermitted) {
+        toast.error(
+          "Host permission is required for the configured local API URL.",
+        );
+        return;
+      }
+
       let outcomeResult:
         | { readonly kind: "connected"; readonly config: ExtensionConfig }
         | { readonly kind: "denied"; readonly message: string }
@@ -611,7 +624,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
         const raw = await webext.runtime.sendMessage({
           type: "almetia:authenticate",
-          apiBaseUrl: normalizeBaseUrl(apiBaseUrl),
+          apiBaseUrl: normalizedApi,
           portalBaseUrl: normalizeBaseUrl(portalBaseUrl),
           browser,
         });
@@ -637,7 +650,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         }
       } else {
         outcomeResult = await authenticateExtension({
-          apiBaseUrl: normalizeBaseUrl(apiBaseUrl),
+          apiBaseUrl: normalizedApi,
           portalBaseUrl: normalizeBaseUrl(portalBaseUrl),
           browser,
           api: webext,
@@ -649,7 +662,30 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         setActiveConfig(outcomeResult.config);
         setToken(outcomeResult.config.token);
         setView("main");
-        await resumeAuthPausedQueueEntries(webext.storage.local);
+        await webext.action.setBadgeText({ text: "" });
+        const resumed = await resumeAuthPausedQueueEntries(
+          webext.storage.local,
+        );
+        if (resumed > 0) {
+          if (
+            useBackgroundTransport &&
+            webext.runtime.sendMessage !== undefined
+          ) {
+            await webext.runtime.sendMessage({
+              type: "almetia:flush_queue",
+              force: true,
+            });
+          } else {
+            await flushOfflineQueue({
+              config: outcomeResult.config,
+              storage: webext.storage.local,
+              payloadStore: createDefaultPayloadStore(),
+              fetchImpl: effectiveFetch,
+              force: true,
+            });
+          }
+          setQueueEntries(await readOfflineQueue(webext.storage.local));
+        }
         const tabResult = await queryActiveTab(webext);
         setActiveTab(tabResult.tab);
         void hydratePageAndProjects(
@@ -682,8 +718,20 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     if (webext === null) return;
     setConnecting(true);
     try {
+      const normalizedApi = normalizeBaseUrl(apiBaseUrl);
+      const originPermitted = await ensureOptionalOriginPermission(
+        normalizedApi,
+        webext,
+      );
+      if (!originPermitted) {
+        toast.error(
+          "Host permission is required for the configured local API URL.",
+        );
+        return;
+      }
+
       const candidate: ExtensionConfig = {
-        apiBaseUrl: normalizeBaseUrl(apiBaseUrl),
+        apiBaseUrl: normalizedApi,
         portalBaseUrl: normalizeBaseUrl(portalBaseUrl),
         token: token.trim(),
         authMethod: "pat",
@@ -695,7 +743,28 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         { ...candidate, spaceName: space.name },
         webext.storage.local,
       );
-      await resumeAuthPausedQueueEntries(webext.storage.local);
+      await webext.action.setBadgeText({ text: "" });
+      const resumed = await resumeAuthPausedQueueEntries(webext.storage.local);
+      if (resumed > 0) {
+        if (
+          useBackgroundTransport &&
+          webext.runtime.sendMessage !== undefined
+        ) {
+          await webext.runtime.sendMessage({
+            type: "almetia:flush_queue",
+            force: true,
+          });
+        } else {
+          await flushOfflineQueue({
+            config: saved,
+            storage: webext.storage.local,
+            payloadStore: createDefaultPayloadStore(),
+            fetchImpl: effectiveFetch,
+            force: true,
+          });
+        }
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
+      }
       setActiveConfig(saved);
       setView("main");
       const tabResult = await queryActiveTab(webext);

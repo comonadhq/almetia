@@ -21,8 +21,12 @@ interface MockChromeOptions {
 
 function installMockChrome(options: MockChromeOptions = {}): {
   readonly store: Map<string, unknown>;
+  readonly badgeTexts: string[];
+  readonly requestedOrigins: string[];
 } {
   const store = new Map<string, unknown>(Object.entries(options.stored ?? {}));
+  const badgeTexts: string[] = [];
+  const requestedOrigins: string[] = [];
   const activeTab = options.tab ?? {
     id: 42,
     windowId: 1,
@@ -79,8 +83,21 @@ function installMockChrome(options: MockChromeOptions = {}): {
       onCommand: { addListener() {} },
     },
     action: {
-      async setBadgeText() {},
+      async setBadgeText(details) {
+        badgeTexts.push(details.text);
+      },
       async setBadgeBackgroundColor() {},
+    },
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request(perms) {
+        if (perms.origins !== undefined) {
+          requestedOrigins.push(...perms.origins);
+        }
+        return true;
+      },
     },
     runtime: {
       onInstalled: { addListener() {} },
@@ -88,7 +105,7 @@ function installMockChrome(options: MockChromeOptions = {}): {
   };
 
   Reflect.set(globalThis, "chrome", mockChrome);
-  return { store };
+  return { store, badgeTexts, requestedOrigins };
 }
 
 describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
@@ -371,5 +388,103 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
       );
     });
     expect(requests.some((r) => r.url.includes("timedtext"))).toBe(false);
+  });
+
+  test("manual PAT reconnect requests local host permission, clears KEY badge, and flushes resumed queue", async () => {
+    const mock = installMockChrome({
+      stored: {
+        [STORAGE_KEY_OFFLINE_QUEUE]: [
+          {
+            id: "q-paused-pat",
+            idempotencyKey: "ext:pat-resume-1",
+            kind: "page_capture",
+            status: "paused_auth",
+            url: "https://example.invalid/queued-post",
+            title: "Queued Post",
+            mode: "url_only",
+            projectId: null,
+            fallbackToInbox: true,
+            readingStatus: "inbox",
+            payloadBlobKey: null,
+            uploadedMedia: [],
+            remoteMediaUrls: [],
+            documentId: null,
+            captureEventId: null,
+            attempts: 1,
+            maxAttempts: 8,
+            nextAttemptAt: 0,
+            lastError: "401 Unauthorized",
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+      },
+    });
+
+    const captureCalls: string[] = [];
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(
+          JSON.stringify({
+            id: "sp_local",
+            name: "Local Space",
+            inboxSlug: "local",
+            plan: "pro",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/captures/page")) {
+        captureCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            captureEventId: "11111111-1111-4111-8111-111111111111",
+            documentId: "22222222-2222-4222-8222-222222222222",
+            uploadId: null,
+            mode: "url_only",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({ documents: [], nextCursor: null }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const user = userEvent.setup();
+    render(<ClipperPopup fetchImpl={fetchImpl} />);
+
+    const manualTrigger = await waitFor(() =>
+      screen.getByText("Manual Personal Access Token"),
+    );
+    await user.click(manualTrigger);
+
+    const tokenInput = await waitFor(() =>
+      screen.getByPlaceholderText("alm_pat_..."),
+    );
+    const apiInput = screen.getByDisplayValue("https://api.almetia.com");
+    await user.clear(apiInput);
+    await user.type(apiInput, "http://127.0.0.1:3601");
+    await user.type(tokenInput, "alm_pat_local_test_token");
+    await user.click(screen.getByRole("button", { name: "Save manual token" }));
+
+    await waitFor(() => {
+      expect(mock.requestedOrigins).toContain("http://127.0.0.1/*");
+      expect(mock.badgeTexts).toContain("");
+      expect(captureCalls).toEqual(["http://127.0.0.1:3601/v1/captures/page"]);
+    });
   });
 });
