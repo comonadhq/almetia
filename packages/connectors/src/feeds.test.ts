@@ -1848,4 +1848,31 @@ After.]]></description>
       "![Figure](http://fixture.almetia.test/assets/feed.png)",
     );
   });
+
+  test("converts multiline HTML img tags inside Markdown blockquotes without leaving trailing tag characters", () => {
+    const quotedMultilineImg = [
+      "# Heading",
+      "",
+      "> <img",
+      '> src="feed.png" alt="A">',
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Quoted Multiline Img RSS</title>
+          <item>
+            <guid>urn:rss:quoted-multiline-img:1</guid>
+            <title>Quoted Multiline Img</title>
+            <description><![CDATA[${quotedMultilineImg}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r23.rss.xml",
+    );
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "# Heading\n\n> ![A](http://fixture.almetia.test/assets/feed.png)",
+    );
+  });
 });

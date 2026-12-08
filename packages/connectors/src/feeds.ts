@@ -1787,10 +1787,39 @@ const RAW_TEXT_HTML_TAGS: ReadonlySet<string> = new Set([
 function extractHtmlTagAt(
   input: string,
   ltIndex: number,
+  blockquoteDepth = 0,
 ): ExtractedHtmlTag | null {
   const len = input.length;
   let pos = ltIndex + 1;
   if (pos >= len) return null;
+
+  const skipWhitespace = () => {
+    while (pos < len && isHtmlWhitespace(input[pos])) {
+      const wasNewline = input[pos] === "\n";
+      pos += 1;
+      if (wasNewline && blockquoteDepth > 0) {
+        let remaining = blockquoteDepth;
+        let probe = pos;
+        while (remaining > 0 && probe < len) {
+          let spaces = 0;
+          while (probe < len && spaces < 3 && input[probe] === " ") {
+            probe += 1;
+            spaces += 1;
+          }
+          if (input[probe] === ">") {
+            probe += 1;
+            if (input[probe] === " " || input[probe] === "\t") {
+              probe += 1;
+            }
+            pos = probe;
+            remaining -= 1;
+          } else {
+            break;
+          }
+        }
+      }
+    }
+  };
 
   if (input[pos] === "!") {
     const rest = input.slice(pos + 1, pos + 16);
@@ -1815,7 +1844,7 @@ function extractHtmlTagAt(
     }
     const tagName = input.slice(nameStart, pos).toLowerCase();
     if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
-    while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+    skipWhitespace();
     return input[pos] === ">"
       ? { name: tagName, kind: "close", end: pos + 1 }
       : null;
@@ -1836,7 +1865,7 @@ function extractHtmlTagAt(
   if (!isHtmlWhitespace(input[pos])) return null;
 
   while (pos < len) {
-    while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+    skipWhitespace();
     if (pos >= len) return null;
     if (input[pos] === ">") {
       return { name: tagName, kind: "open", end: pos + 1 };
@@ -1848,10 +1877,10 @@ function extractHtmlTagAt(
     while (pos < len && isHtmlAttrNameChar(input[pos])) pos += 1;
 
     const afterName = pos;
-    while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+    skipWhitespace();
     if (input[pos] === "=") {
       pos += 1;
-      while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
+      skipWhitespace();
       if (pos >= len) return null;
       const quote = input[pos];
       if (quote === '"' || quote === "'") {
@@ -2369,49 +2398,34 @@ export function looksLikeHtmlFragment(input: string): boolean {
   return hasInlineHtmlTag && !hasIndentedCode;
 }
 
-function findLiveHtmlImgSpans(
-  raw: string,
-): readonly { readonly start: number; readonly end: number }[] {
-  const spans: { readonly start: number; readonly end: number }[] = [];
-  let pos = raw.indexOf("<");
-  while (pos !== -1) {
-    if (raw.startsWith("<!--", pos)) {
-      const closeComment = raw.indexOf("-->", pos + 4);
-      if (closeComment === -1) break;
-      pos = raw.indexOf("<", closeComment + 3);
-      continue;
-    }
-    if (raw.startsWith("<![CDATA[", pos)) {
-      const closeCdata = raw.indexOf("]]>", pos + 9);
-      if (closeCdata === -1) break;
-      pos = raw.indexOf("<", closeCdata + 3);
-      continue;
-    }
-    if (raw.startsWith("<?", pos)) {
-      const closePi = raw.indexOf("?>", pos + 2);
-      if (closePi === -1) break;
-      pos = raw.indexOf("<", closePi + 2);
-      continue;
-    }
-    const tag = extractHtmlTagAt(raw, pos);
-    if (tag !== null) {
-      if (tag.name === "img" && tag.kind !== "close") {
-        spans.push({ start: pos, end: tag.end });
-      }
-      let nextSearchFrom = tag.end;
-      if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
-        const closeRe = new RegExp(`</${tag.name}\\s*>`, "i");
-        const closeMatch = closeRe.exec(raw.slice(tag.end));
-        if (closeMatch !== null) {
-          nextSearchFrom = tag.end + closeMatch.index + closeMatch[0].length;
-        }
-      }
-      pos = raw.indexOf("<", nextSearchFrom);
-      continue;
-    }
-    pos = raw.indexOf("<", pos + 1);
+const SKIP_HTML_IMG_CONVERSION_TOKENS: ReadonlySet<string> = new Set([
+  "codeFenced",
+  "codeIndented",
+  "codeText",
+  "autolink",
+  "definition",
+  "resource",
+  "image",
+  "characterEscape",
+]);
+
+function countBlockquoteDepthOnLine(markdown: string, offset: number): number {
+  const prefix = extractBlockquoteLinePrefix(markdown, offset);
+  let depth = 0;
+  for (let k = 0; k < prefix.length; k += 1) {
+    if (prefix[k] === ">") depth += 1;
   }
-  return spans;
+  return depth;
+}
+
+function stripBlockquoteContinuations(snippet: string, depth: number): string {
+  if (depth <= 0 || !snippet.includes("\n")) return snippet;
+  const lineBqRe = new RegExp(`^(?: {0,3}>[ \\t]?){1,${String(depth)}}`);
+  const lines = snippet.split("\n");
+  for (let k = 1; k < lines.length; k += 1) {
+    lines[k] = (lines[k] ?? "").replace(lineBqRe, "");
+  }
+  return lines.join("\n");
 }
 
 function convertInlineHtmlImagesToMarkdown(
@@ -2420,47 +2434,95 @@ function convertInlineHtmlImagesToMarkdown(
 ): string {
   if (!/<img\b/i.test(markdown)) return markdown;
   const { events, offsetShift } = tokenizeCommonMark(markdown);
+  const skipRanges: { readonly start: number; readonly end: number }[] = [];
+  for (const [kind, token] of events) {
+    if (kind !== "enter") continue;
+    if (!SKIP_HTML_IMG_CONVERSION_TOKENS.has(token.type)) continue;
+    skipRanges.push({
+      start: token.start.offset + offsetShift,
+      end: token.end.offset + offsetShift,
+    });
+  }
+  skipRanges.sort((a, b) => a.start - b.start || b.end - a.end);
+
   const edits: {
     readonly start: number;
     readonly end: number;
     readonly text: string;
   }[] = [];
+  const len = markdown.length;
+  let skipIdx = 0;
+  let i = 0;
 
-  for (const [kind, token, ctx] of events) {
-    if (kind !== "enter") continue;
-    if (token.type !== "htmlFlow" && token.type !== "htmlText") continue;
-    const raw = ctx.sliceSerialize(token);
-    if (!/<img\b/i.test(raw)) continue;
-    const spans = findLiveHtmlImgSpans(raw);
-    if (spans.length === 0) continue;
-    const tokenStart = token.start.offset + offsetShift;
-    const tokenEnd = token.end.offset + offsetShift;
-
-    const firstSpan = spans[0];
-    if (
-      token.type === "htmlFlow" &&
-      firstSpan !== undefined &&
-      !/^[ \t]*<img\b/i.test(raw)
-    ) {
-      const converted = htmlToCleanMarkdown(raw, baseUrl);
-      edits.push({ start: tokenStart, end: tokenEnd, text: converted });
+  while (i < len) {
+    while (skipIdx < skipRanges.length) {
+      const range = skipRanges[skipIdx];
+      if (range !== undefined && range.end <= i) {
+        skipIdx += 1;
+      } else {
+        break;
+      }
+    }
+    const activeSkip = skipRanges[skipIdx];
+    if (activeSkip !== undefined && i >= activeSkip.start) {
+      i = activeSkip.end;
       continue;
     }
-    for (const span of spans) {
-      const converted = htmlToCleanMarkdown(
-        raw.slice(span.start, span.end),
-        baseUrl,
-      );
-      edits.push({
-        start: tokenStart + span.start,
-        end: tokenStart + span.end,
-        text: converted,
-      });
+
+    if (markdown[i] !== "<") {
+      i += 1;
+      continue;
     }
+    if (markdown.startsWith("<!--", i)) {
+      const closeComment = markdown.indexOf("-->", i + 4);
+      if (closeComment !== -1) {
+        i = closeComment + 3;
+        continue;
+      }
+    } else if (markdown.startsWith("<![CDATA[", i)) {
+      const closeCdata = markdown.indexOf("]]>", i + 9);
+      if (closeCdata !== -1) {
+        i = closeCdata + 3;
+        continue;
+      }
+    } else if (markdown.startsWith("<?", i)) {
+      const closePi = markdown.indexOf("?>", i + 2);
+      if (closePi !== -1) {
+        i = closePi + 2;
+        continue;
+      }
+    } else {
+      const bqDepth = countBlockquoteDepthOnLine(markdown, i);
+      const tag = extractHtmlTagAt(markdown, i, bqDepth);
+      if (tag !== null) {
+        if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
+          const closeEnd = findRawTextCloseTagEnd(
+            markdown,
+            tag.end,
+            tag.name,
+            bqDepth === 0,
+          );
+          i = closeEnd !== -1 ? closeEnd : tag.end;
+          continue;
+        }
+        if (tag.name === "img" && tag.kind !== "close") {
+          const cleanTag = stripBlockquoteContinuations(
+            markdown.slice(i, tag.end),
+            bqDepth,
+          );
+          const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
+          edits.push({ start: i, end: tag.end, text: converted });
+          i = tag.end;
+          continue;
+        }
+        i = tag.end;
+        continue;
+      }
+    }
+    i += 1;
   }
 
   if (edits.length === 0) return markdown;
-  edits.sort((a, b) => a.start - b.start || b.end - a.end);
   let out = "";
   let cursor = 0;
   for (const edit of edits) {
