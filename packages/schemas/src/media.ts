@@ -184,6 +184,7 @@ export const SnapshotMediaRehostStateSchema = z.object({
     .array(z.string().min(16).max(64))
     .max(MAX_REHOST_FAILED_URL_HASHES_STORED)
     .default([]),
+  transientScanCursor: z.number().int().nonnegative().default(0),
   retryCount: z.number().int().nonnegative().default(0),
   followUpFromClaimToken: z.uuid().nullable().optional(),
 });

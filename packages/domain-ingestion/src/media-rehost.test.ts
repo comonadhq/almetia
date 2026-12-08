@@ -3683,4 +3683,82 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documents.id, doc.documentId));
     expect(parseMediaRehostState(docRow?.metadata)?.retryCount).toBe(1);
   });
+
+  test("advances transient scan cursor past 850 leading 503 URLs so healthy image 851 is still rehosted", async () => {
+    const png = makeRealPng(12, 12, 0xc3);
+    const storage = createInMemoryStorage();
+    const lines = [
+      ...Array.from(
+        { length: 850 },
+        (_, i) => `![Flaky ${i}](https://cdn.example/over800-${i}.png)`,
+      ),
+      "![Healthy 851](https://cdn.example/healthy-851.png)",
+    ];
+    const doc = await seedSpaceDocSnap({
+      markdown: lines.join("\n\n"),
+      sanitizedHtml: null,
+    });
+
+    let healthyFetches = 0;
+    const fetchBinary = async (url: string) => {
+      if (url.includes("over800-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      healthyFetches += 1;
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    let totalRehosted = 0;
+    let batches = 0;
+    while (batches < 25) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      if (!claim.claimed) {
+        expect(claim.reason).toBe("retries_exhausted");
+        break;
+      }
+      batches += 1;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          fetchBinary,
+        },
+      );
+      expect(out.status).toBe("partial");
+      if (out.status === "partial") {
+        totalRehosted += out.rehostedCount;
+      }
+    }
+
+    expect(healthyFetches).toBe(1);
+    expect(totalRehosted).toBe(1);
+    expect(batches).toBeLessThanOrEqual(23);
+    const [updatedSnap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(updatedSnap?.markdownContent).toContain(
+      "![Healthy 851](almetia-media:",
+    );
+  });
 });
