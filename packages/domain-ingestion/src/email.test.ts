@@ -722,4 +722,117 @@ describe("@almetia/domain-ingestion email attachments", () => {
     );
     expect(builtNamed.batch.documents[0]?.embeddedMedia).toHaveLength(1);
   });
+
+  test("retains only emitted CID placeholders in embeddedMedia when one Content-ID is a prefix of another", async () => {
+    const buildDistinctPng = (fill: number): Buffer => {
+      const ihdrData = Buffer.alloc(13);
+      ihdrData.writeUInt32BE(4, 0);
+      ihdrData.writeUInt32BE(4, 4);
+      ihdrData[8] = 8;
+      ihdrData[9] = 2;
+      const scanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let row = 0; row < 4; row += 1) {
+        scanlines[row * (1 + 4 * 3)] = 0;
+      }
+      const idatData = deflateSync(scanlines);
+      const makeChunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        return Buffer.concat([
+          len,
+          Buffer.from(type, "ascii"),
+          data,
+          Buffer.alloc(4),
+        ]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        makeChunk("IHDR", ihdrData),
+        makeChunk("IDAT", idatData),
+        makeChunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const pngShort = buildDistinctPng(0x11);
+    const pngLong = buildDistinctPng(0x22);
+
+    const parsedSameImg = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Prefix CID Collision",
+      html: '<p><img srcset="cid:figure@x.test 2x, cid:figure@x.test.long 3x" alt="Chart"></p>',
+      messageId: "<cid-prefix-same@trusted.example>",
+    });
+    const builtSameImg = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedSameImg,
+      emailKey: "email_cid_prefix_same",
+      attachments: [
+        {
+          id: "att_short",
+          filename: "short.png",
+          content_id: "<figure@x.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: pngShort.toString("base64"),
+        },
+        {
+          id: "att_long",
+          filename: "long.png",
+          content_id: "<figure@x.test.long>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: pngLong.toString("base64"),
+        },
+      ],
+    });
+    expect(builtSameImg.batch.documents[0]?.htmlContent).toBe(
+      "![Chart](almetia-cid:figure%40x.test.long)",
+    );
+    expect(builtSameImg.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+    expect(
+      builtSameImg.batch.documents[0]?.embeddedMedia?.[0]?.placeholderUri,
+    ).toBe("almetia-cid:figure%40x.test.long");
+
+    const parsedAcrossImgs = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Prefix CID Collision Across Images",
+      html: [
+        '<p><img src="https://images.example.test/real.png" srcset="cid:figure@x.test .5x" data-srcset="https://images.example.test/lazy.png 2x" alt="Img1"></p>',
+        '<p><img src="cid:figure@x.test.long" alt="Img2"></p>',
+      ].join("\n"),
+      messageId: "<cid-prefix-across@trusted.example>",
+    });
+    const builtAcrossImgs = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedAcrossImgs,
+      emailKey: "email_cid_prefix_across",
+      attachments: [
+        {
+          id: "att_short",
+          filename: "short.png",
+          content_id: "<figure@x.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: pngShort.toString("base64"),
+        },
+        {
+          id: "att_long",
+          filename: "long.png",
+          content_id: "<figure@x.test.long>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: pngLong.toString("base64"),
+        },
+      ],
+    });
+    expect(builtAcrossImgs.batch.documents[0]?.htmlContent).toBe(
+      [
+        "![Img1](https://images.example.test/real.png)",
+        "![Img2](almetia-cid:figure%40x.test.long)",
+      ].join("\n\n"),
+    );
+    expect(builtAcrossImgs.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+    expect(
+      builtAcrossImgs.batch.documents[0]?.embeddedMedia?.[0]?.placeholderUri,
+    ).toBe("almetia-cid:figure%40x.test.long");
+  });
 });

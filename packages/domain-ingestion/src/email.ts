@@ -382,6 +382,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
   let effectiveParentDoc: CanonicalDocument = parentDoc;
   let effectiveParentMarkdown = input.parsedNewsletter.markdownBody;
   if (cidEmbeddedByNormId.size > 0 && rawHtml !== null) {
+    const usedPlaceholderUris = new Set<string>();
     const resolvedMarkdown = htmlToCleanMarkdown(
       rawHtml,
       parentDoc.canonicalUrl ?? undefined,
@@ -394,6 +395,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
           for (const candidate of parseCidUriCandidates(rawSrc)) {
             const matched = cidEmbeddedByNormId.get(candidate);
             if (matched !== undefined) {
+              usedPlaceholderUris.add(matched.placeholderUri);
               return matched.placeholderUri;
             }
           }
@@ -402,7 +404,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
       },
     );
     const usedEmbeddedMedia = Array.from(cidEmbeddedByNormId.values()).filter(
-      (asset) => resolvedMarkdown.includes(asset.placeholderUri),
+      (asset) => usedPlaceholderUris.has(asset.placeholderUri),
     );
     effectiveParentMarkdown = resolvedMarkdown;
     effectiveParentDoc = {
