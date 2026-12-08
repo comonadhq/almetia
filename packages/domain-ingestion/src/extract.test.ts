@@ -3868,4 +3868,68 @@ describe("@almetia/domain-ingestion", () => {
       );
     }
   });
+
+  test("escapes literal tildes and leading blockquote markers in HTML text so block markers plus tildes never open a fence or drop images", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>HTML Tilde Fence Feed</title>
+          <item>
+            <guid>urn:rss:tilde-block:1</guid>
+            <title>Literal Quote Marker Before Tildes And Image</title>
+            <content:encoded><![CDATA[<p>&gt; ~~~ <img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:tilde-block:2</guid>
+            <title>Literal Bullet Before Tildes And Image</title>
+            <content:encoded><![CDATA[<p>- ~~~ <img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:tilde-block:3</guid>
+            <title>Literal Ordered Marker Before Split Tildes And Tilde URL</title>
+            <content:encoded><![CDATA[<p>1. <span>~</span><span>~~</span> <img src="https://example.test/~~~.png" alt="A"></p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+
+    const quoteTildeEntry = parsed.entries[0];
+    expect(quoteTildeEntry).toBeDefined();
+    if (quoteTildeEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(quoteTildeEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("> ~~~ A");
+      expect(projected.blocks[0]?.kind).toBe("paragraph");
+    }
+
+    const bulletTildeEntry = parsed.entries[1];
+    expect(bulletTildeEntry).toBeDefined();
+    if (bulletTildeEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(bulletTildeEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toContain(
+        "~~~ A",
+      );
+    }
+
+    const orderedTildeEntry = parsed.entries[2];
+    expect(orderedTildeEntry).toBeDefined();
+    if (orderedTildeEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(orderedTildeEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/~~~.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toContain(
+        "~~~ A",
+      );
+    }
+  });
 });

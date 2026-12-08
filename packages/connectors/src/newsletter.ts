@@ -670,10 +670,8 @@ function appendInlineMarkdown(
   return `${acc}${piece}`;
 }
 
-function escapeLeadingMarkdownFence(block: string): string {
-  return /^( {0,3})~{3,}/.test(block)
-    ? block.replace(/^( {0,3})~/, "$1\\~")
-    : block;
+function escapeLeadingMarkdownBlockStart(block: string): string {
+  return block.startsWith(">") ? `\\${block}` : block;
 }
 
 function escapeHtmlTextNodeForMarkdown(
@@ -683,16 +681,16 @@ function escapeHtmlTextNodeForMarkdown(
 ): string {
   const escapedBackslashes = escapeLiteralHtml
     ? text.replace(
-        /(\\+)(?=[[\]`>]|!$|$)/g,
+        /(\\+)(?=[[\]`~>]|!$|$)/g,
         (slashes) => `${slashes}${slashes}`,
       )
     : text.replace(
-        /(\\+)(?=[[\]`]|!$|$)/g,
+        /(\\+)(?=[[\]`~]|!$|$)/g,
         (slashes) => `${slashes}${slashes}`,
       );
   let escaped = insideLink
-    ? escapedBackslashes.replace(/([[\]`])/g, "\\$1")
-    : escapedBackslashes.replace(/([[`])/g, "\\$1");
+    ? escapedBackslashes.replace(/([[\]`~])/g, "\\$1")
+    : escapedBackslashes.replace(/([[`~])/g, "\\$1");
   if (escapeLiteralHtml) {
     escaped = escaped.replace(/>/g, "\\>").replace(/<(?=!)/g, "<\\");
   }
@@ -997,7 +995,7 @@ function renderInlineBlockText(
   baseUrl?: string,
   options?: HtmlToCleanMarkdownOptions,
 ): string {
-  return escapeLeadingMarkdownFence(
+  return escapeLeadingMarkdownBlockStart(
     renderInlineMarkdown(node, baseUrl, false, options)
       .replace(/\s+/g, " ")
       .trim(),
@@ -1124,7 +1122,7 @@ function collectHtmlMarkdownBlocks(
   const inlineParts: string[] = [];
   const flushInline = () => {
     if (inlineParts.length === 0) return;
-    const text = escapeLeadingMarkdownFence(
+    const text = escapeLeadingMarkdownBlockStart(
       inlineParts
         .reduce(
           (acc, part) => appendInlineMarkdown(acc, part, escapeLiteralHtml),
