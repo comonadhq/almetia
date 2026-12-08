@@ -935,13 +935,15 @@ export async function clipPageAndOptionalHighlight(
   const savePayload: {
     url: string;
     title?: string;
-    projectId?: string | null;
+    projectId?: string;
   } = {
     url: checkedUrl.url,
     ...(normalizedTitle !== undefined && normalizedTitle.length > 0
       ? { title: normalizedTitle.slice(0, 500) }
       : {}),
-    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.projectId !== undefined && input.projectId !== null
+      ? { projectId: input.projectId }
+      : {}),
   };
 
   const saved = await apiJsonRequest(

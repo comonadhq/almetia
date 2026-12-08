@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { StandaloneHighlightCreateInputSchema } from "@almetia/schemas";
+import {
+  SaveUrlInputSchema,
+  StandaloneHighlightCreateInputSchema,
+} from "@almetia/schemas";
 import {
   buildPortalDocumentUrl,
   captureActivePage,
@@ -479,5 +482,40 @@ describe("clipPageAndOptionalHighlight", () => {
 
     const parsedLocal = StandaloneHighlightCreateInputSchema.parse(bodies[1]);
     expect(parsedLocal.attributedUrl).toBeUndefined();
+  });
+
+  test("clipPageAndOptionalHighlight omits projectId when null so Inbox YouTube saves satisfy SaveUrlInputSchema", async () => {
+    const bodies: unknown[] = [];
+    const fakeFetch: FetchLike = async (_url, init) => {
+      bodies.push(
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+      );
+      return new Response(
+        JSON.stringify({
+          document: {
+            id: "doc-yt-inbox",
+            title: "Talk",
+            canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            readingStatus: "inbox",
+            fetchStatus: "pending",
+          },
+          jobQueued: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    await clipPageAndOptionalHighlight(
+      BASE_CONFIG,
+      {
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title: "Talk - YouTube",
+        projectId: null,
+      },
+      fakeFetch,
+    );
+
+    const parsed = SaveUrlInputSchema.parse(bodies[0]);
+    expect(parsed.projectId).toBeUndefined();
   });
 });
