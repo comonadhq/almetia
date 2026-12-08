@@ -6,7 +6,11 @@ import {
   UNATTACHED_MEDIA_TTL_HOURS,
 } from "@almetia/schemas";
 import { z } from "zod";
-import { isExtensionTokenExpired, updateExtensionAuthStatus } from "./auth";
+import {
+  isExtensionTokenExpired,
+  saveExtensionConfig,
+  updateExtensionAuthStatus,
+} from "./auth";
 import {
   attachDocumentTranscript,
   captureActivePage,
@@ -19,6 +23,7 @@ import {
   isRetryableCaptureError,
   normalizeBaseUrl,
   retryCaptureEvent,
+  testApiConnection,
 } from "./clipper";
 import { utf8ByteLength } from "./dom-capture";
 
@@ -650,6 +655,9 @@ export async function purgeForeignOfflineQueueEntries(
   },
   config: ExtensionConfig,
 ): Promise<number> {
+  if (config.spaceId === undefined || config.spaceId === null) {
+    return 0;
+  }
   const removed = await mutateOfflineQueue(deps.storage, (entries) => {
     const kept: OfflineQueueEntry[] = [];
     const foreign: OfflineQueueEntry[] = [];
@@ -799,7 +807,7 @@ export async function flushOfflineQueue(deps: {
     async () => {
       const now = (deps.nowMs ?? Date.now)();
       const fetchImpl = deps.fetchImpl ?? fetch;
-      const entries = [...(await readOfflineQueue(deps.storage))];
+      let entries = [...(await readOfflineQueue(deps.storage))];
 
       if (entries.length === 0) {
         return {
@@ -844,6 +852,73 @@ export async function flushOfflineQueue(deps: {
           remaining: remainingCount,
           completedDocuments: [],
         };
+      }
+
+      let activeConfig: ExtensionConfig = deps.config;
+      if (
+        (activeConfig.spaceId === undefined || activeConfig.spaceId === null) &&
+        entries.some((entry) => entry.ownerSpaceId !== null)
+      ) {
+        try {
+          const space = await testApiConnection(activeConfig, fetchImpl);
+          activeConfig = await saveExtensionConfig(
+            { ...activeConfig, spaceId: space.id, spaceName: space.name },
+            deps.storage,
+          );
+          await purgeForeignOfflineQueueEntries(
+            { storage: deps.storage, payloadStore: deps.payloadStore },
+            activeConfig,
+          );
+          await resumeAuthPausedQueueEntries(
+            deps.storage,
+            () => now,
+            activeConfig,
+          );
+          entries = [...(await readOfflineQueue(deps.storage))];
+        } catch (spaceError) {
+          if (
+            spaceError instanceof ExtensionApiError &&
+            spaceError.isAuthError
+          ) {
+            await updateExtensionAuthStatus("expired", deps.storage);
+            const remainingCount = await mutateOfflineQueue(
+              deps.storage,
+              (current) => {
+                const paused = current.map((entry) =>
+                  entry.status === "pending" || entry.status === "polling"
+                    ? {
+                        ...entry,
+                        status: "paused_auth" as const,
+                        lastError: spaceError.message,
+                        updatedAt: now,
+                      }
+                    : entry,
+                );
+                return { next: paused, result: paused.length };
+              },
+            );
+            return {
+              completed: 0,
+              polling: 0,
+              retried: 0,
+              failed: 0,
+              pausedAuth: true,
+              pausedLapsed: false,
+              remaining: remainingCount,
+              completedDocuments: [],
+            };
+          }
+          return {
+            completed: 0,
+            polling: 0,
+            retried: 0,
+            failed: 0,
+            pausedAuth: false,
+            pausedLapsed: false,
+            remaining: entries.length,
+            completedDocuments: [],
+          };
+        }
       }
 
       let completed = 0;
@@ -896,7 +971,7 @@ export async function flushOfflineQueue(deps: {
         if (!isRunnableStatus || !isDue) {
           continue;
         }
-        if (!isQueueEntryOwnedByConfig(entry, deps.config)) {
+        if (!isQueueEntryOwnedByConfig(entry, activeConfig)) {
           continue;
         }
 
@@ -910,7 +985,7 @@ export async function flushOfflineQueue(deps: {
         try {
           if (entry.kind === "standalone_highlight") {
             await createStandaloneHighlight(
-              deps.config,
+              activeConfig,
               {
                 text: entry.highlightText ?? "",
                 note: entry.highlightNote,
@@ -939,7 +1014,7 @@ export async function flushOfflineQueue(deps: {
               continue;
             }
             await createDocumentHighlight(
-              deps.config,
+              activeConfig,
               {
                 documentId: entry.documentId,
                 text: entry.highlightText ?? "",
@@ -987,7 +1062,7 @@ export async function flushOfflineQueue(deps: {
             let submitted: Awaited<ReturnType<typeof captureActivePage>>;
             try {
               submitted = await captureActivePage(
-                deps.config,
+                activeConfig,
                 {
                   url: entry.url,
                   title: entry.title,
@@ -1015,7 +1090,7 @@ export async function flushOfflineQueue(deps: {
                 );
                 persistedUploadedMedia = [];
                 submitted = await captureActivePage(
-                  deps.config,
+                  activeConfig,
                   {
                     url: entry.url,
                     title: entry.title,
@@ -1072,7 +1147,7 @@ export async function flushOfflineQueue(deps: {
             let retryConflictMessage: string | null = null;
             try {
               const retriedServer = await retryCaptureEvent(
-                deps.config,
+                activeConfig,
                 persistedCaptureEventId,
                 fetchImpl,
               );
@@ -1124,7 +1199,7 @@ export async function flushOfflineQueue(deps: {
 
             if (retryConflictMessage !== null) {
               const detail = await getCaptureDetail(
-                deps.config,
+                activeConfig,
                 persistedCaptureEventId,
                 fetchImpl,
               );
@@ -1155,7 +1230,7 @@ export async function flushOfflineQueue(deps: {
             persistedCaptureEventId !== null
           ) {
             const detail = await getCaptureDetail(
-              deps.config,
+              activeConfig,
               persistedCaptureEventId,
               fetchImpl,
             );
@@ -1218,7 +1293,7 @@ export async function flushOfflineQueue(deps: {
 
           if (hasChainedWork(entry)) {
             await runChainedAttachments(
-              deps.config,
+              activeConfig,
               entry,
               persistedDocumentId,
               fetchImpl,
@@ -1290,7 +1365,7 @@ export async function flushOfflineQueue(deps: {
       }
 
       if (
-        deps.config.authStatus === "lapsed" &&
+        activeConfig.authStatus === "lapsed" &&
         !pausedLapsed &&
         !pausedAuth &&
         (completed > 0 || polling > 0)

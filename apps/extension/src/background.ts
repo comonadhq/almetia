@@ -382,11 +382,19 @@ export function createBackgroundController(deps: BackgroundDeps) {
 
   async function scheduleQueueAlarmIfNeeded(): Promise<void> {
     if (deps.api.alarms === undefined) return;
-    const entries = await readOfflineQueue(deps.api.storage.local);
+    const [entries, config] = await Promise.all([
+      readOfflineQueue(deps.api.storage.local),
+      readExtensionConfig(deps.api.storage.local),
+    ]);
     const hasActive = entries.some(
       (entry) => entry.status === "pending" || entry.status === "polling",
     );
-    if (hasActive) {
+    const awaitingSpaceVerification =
+      config !== null &&
+      config.authStatus === "valid" &&
+      (config.spaceId === undefined || config.spaceId === null) &&
+      entries.some((entry) => entry.ownerSpaceId !== null);
+    if (hasActive || awaitingSpaceVerification) {
       await deps.api.alarms.create(OFFLINE_QUEUE_ALARM_NAME, {
         delayInMinutes: 0.5,
         periodInMinutes: 1,

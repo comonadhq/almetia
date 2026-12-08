@@ -95,6 +95,18 @@ function createFakeBackgroundEnv(initialConfig?: ExtensionConfig) {
         sidepanelOpened = true;
       },
     },
+    identity: {
+      getRedirectURL: (path?: string) =>
+        `https://ext-test.chromiumapp.org/${path ?? ""}`,
+      launchWebAuthFlow: async ({ url }) => {
+        const parsed = new URL(url);
+        const state = parsed.searchParams.get("state") ?? "";
+        const redirectUri =
+          parsed.searchParams.get("redirect_uri") ??
+          "https://ext-test.chromiumapp.org/almetia";
+        return `${redirectUri}?code=alm_ext_503reconnect00000000000000000000&state=${encodeURIComponent(state)}`;
+      },
+    },
     runtime: {
       onInstalled: { addListener: () => {} },
       onMessage: { addListener: () => {} },
@@ -478,5 +490,148 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
 
     await controllerB.handleFlushQueue(true);
     expect(captureAuthHeaders).toEqual([]);
+  });
+
+  test("preserves Space A offline queue across PKCE reconnect 503 on /v1/space/me and flushes once Space resolves", async () => {
+    const spaceAId = "11111111-1111-4111-8111-111111111111";
+    const env = createFakeBackgroundEnv({
+      apiBaseUrl: "https://api.almetia.com",
+      portalBaseUrl: "https://app.almetia.com",
+      token: "alm_pat_space_a_expired",
+      spaceId: spaceAId,
+      spaceName: "Space A",
+    });
+    const payloadStore = createMemoryPayloadStore();
+
+    let phase: "offline" | "expired" | "space_503" | "space_ok" = "offline";
+    const captureAuthHeaders: string[] = [];
+
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (url.endsWith("/v1/extension/token")) {
+          return new Response(
+            JSON.stringify({
+              token: "alm_pat_space_a_fresh",
+              tokenId: "aaaaaaaa-1111-4111-8111-111111111111",
+              expiresAt: "2027-06-01T00:00:00.000Z",
+              scopes: [
+                "capture:write",
+                "documents:read",
+                "documents:write",
+                "highlights:read",
+                "highlights:write",
+                "projects:read",
+                "projects:write",
+                "space:read",
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/space/me")) {
+          if (phase === "space_503") {
+            return new Response(
+              JSON.stringify({ error: { message: "Service unavailable" } }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              id: spaceAId,
+              name: "Space A",
+              inboxSlug: "abcdefghjk",
+              plan: "pro",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/projects")) {
+          return new Response(JSON.stringify({ projects: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/v1/captures/page")) {
+          if (phase === "offline") {
+            throw new TypeError("Failed to fetch");
+          }
+          if (phase === "expired") {
+            return new Response(
+              JSON.stringify({ error: { message: "Invalid token" } }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            );
+          }
+          captureAuthHeaders.push(headers.get("Authorization") ?? "");
+          return new Response(
+            JSON.stringify({
+              captureEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+              documentId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+              uploadId: null,
+              mode: "page_as_seen",
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      },
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Offline capture for Space A</p></article>",
+          htmlByteSize: 52,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://space-a.example.invalid/article",
+      mode: "page_as_seen",
+    });
+    const queued = await readOfflineQueue(env.api.storage.local);
+    expect(queued).toHaveLength(1);
+    const blobKey = queued[0]?.payloadBlobKey ?? null;
+    expect(blobKey).not.toBeNull();
+
+    phase = "expired";
+    await controller.handleFlushQueue(true);
+    expect((await readOfflineQueue(env.api.storage.local))[0]?.status).toBe(
+      "paused_auth",
+    );
+
+    phase = "space_503";
+    env.alarmsCreated.length = 0;
+    const authRes = await controller.handleMessage({
+      type: "almetia:authenticate",
+      apiBaseUrl: "https://api.almetia.com",
+      portalBaseUrl: "https://app.almetia.com",
+      browser: "chrome",
+    });
+    expect(authRes).toMatchObject({ ok: true });
+
+    const queueAfter503 = await readOfflineQueue(env.api.storage.local);
+    expect(queueAfter503).toHaveLength(1);
+    expect(queueAfter503[0]?.status).toBe("paused_auth");
+    expect(
+      blobKey !== null ? await payloadStore.get(blobKey) : null,
+    ).not.toBeNull();
+    expect(captureAuthHeaders).toEqual([]);
+    expect(env.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
+
+    phase = "space_ok";
+    const recovered = await controller.handleFlushQueue(false);
+    expect(recovered.completed).toBe(1);
+    expect(recovered.remaining).toBe(0);
+    expect(captureAuthHeaders).toEqual(["Bearer alm_pat_space_a_fresh"]);
   });
 });
