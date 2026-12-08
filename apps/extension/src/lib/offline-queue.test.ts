@@ -12,6 +12,7 @@ import {
   gzipCompressText,
   gzipDecompressText,
   type QueuePayloadStore,
+  purgeForeignOfflineQueueEntries,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
   retryOfflineQueueEntry,
@@ -988,5 +989,154 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(secondRun.remaining).toBe(0);
     expect(transcriptCalls).toBe(1);
     expect(highlightCalls).toBe(2);
+  });
+
+  test("retains unresolved-space queued entries on reconnect without cross-Space auto-flush and backfills same-token ownership", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    const reconnectedConfig: ExtensionConfig = {
+      ...VALID_CONFIG,
+      tokenId: "tok-reconnected",
+      spaceId: "space-a",
+      spaceName: "Space A",
+    };
+
+    const unresolvedFromPriorToken = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/unresolved-prior-token",
+        title: "Unresolved Prior Token Page",
+        mode: "page_as_seen",
+        html: "<article><p>Saved before /v1/space/me succeeded</p></article>",
+        ownerSpaceId: null,
+        ownerTokenId: "tok-prior",
+        ownerApiBaseUrl: "https://api.almetia.com",
+      },
+    );
+    const unresolvedFromSameToken = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_001 },
+      {
+        url: "https://example.invalid/unresolved-same-token",
+        title: "Unresolved Same Token Page",
+        mode: "page_as_seen",
+        html: "<article><p>Saved under same token</p></article>",
+        ownerSpaceId: null,
+        ownerTokenId: "tok-reconnected",
+        ownerApiBaseUrl: "https://api.almetia.com",
+      },
+    );
+    const foreignSpace = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_002 },
+      {
+        url: "https://example.invalid/foreign-space",
+        title: "Foreign Space Page",
+        mode: "page_as_seen",
+        html: "<article><p>Space B private</p></article>",
+        ownerSpaceId: "space-b",
+        ownerApiBaseUrl: "https://api.almetia.com",
+      },
+    );
+    const foreignOrigin = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_003 },
+      {
+        url: "https://example.invalid/foreign-origin",
+        title: "Foreign Origin Page",
+        mode: "page_as_seen",
+        html: "<article><p>Other server private</p></article>",
+        ownerSpaceId: null,
+        ownerApiBaseUrl: "https://other.almetia.com",
+      },
+    );
+
+    const purgedCount = await purgeForeignOfflineQueueEntries(
+      { storage, payloadStore },
+      reconnectedConfig,
+    );
+    expect(purgedCount).toBe(2);
+
+    const remaining = await readOfflineQueue(storage);
+    expect(remaining.map((entry) => entry.id)).toEqual([
+      unresolvedFromPriorToken.id,
+      unresolvedFromSameToken.id,
+    ]);
+    expect(remaining[0]?.status).toBe("paused_auth");
+    expect(remaining[1]?.ownerSpaceId).toBe("space-a");
+    expect(
+      unresolvedFromPriorToken.payloadBlobKey !== null
+        ? await payloadStore.get(unresolvedFromPriorToken.payloadBlobKey)
+        : null,
+    ).not.toBeNull();
+    expect(
+      foreignSpace.payloadBlobKey !== null
+        ? await payloadStore.get(foreignSpace.payloadBlobKey)
+        : null,
+    ).toBeNull();
+    expect(
+      foreignOrigin.payloadBlobKey !== null
+        ? await payloadStore.get(foreignOrigin.payloadBlobKey)
+        : null,
+    ).toBeNull();
+
+    const docId = "dddddddd-1111-4111-8111-111111111111";
+    const deliveredUrls: string[] = [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      if (url.endsWith("/v1/captures/page")) {
+        const parsed = z
+          .object({ url: z.string() })
+          .parse(
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+          );
+        deliveredUrls.push(parsed.url);
+        return new Response(
+          JSON.stringify({
+            captureEventId: "eeeeeeee-2222-4222-8222-222222222222",
+            documentId: docId,
+            uploadId: null,
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const autoFlush = await flushOfflineQueue({
+      config: reconnectedConfig,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => 1_700_000_005_000,
+    });
+    expect(autoFlush.completed).toBe(1);
+    expect(autoFlush.remaining).toBe(1);
+    expect(deliveredUrls).toEqual([
+      "https://example.invalid/unresolved-same-token",
+    ]);
+
+    const retried = await retryOfflineQueueEntry(
+      storage,
+      unresolvedFromPriorToken.id,
+      () => 1_700_000_006_000,
+      reconnectedConfig,
+    );
+    expect(retried).toBe(true);
+
+    const manualFlush = await flushOfflineQueue({
+      config: reconnectedConfig,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      force: true,
+      nowMs: () => 1_700_000_006_000,
+    });
+    expect(manualFlush.completed).toBe(1);
+    expect(manualFlush.remaining).toBe(0);
+    expect(deliveredUrls).toEqual([
+      "https://example.invalid/unresolved-same-token",
+      "https://example.invalid/unresolved-prior-token",
+    ]);
   });
 });

@@ -639,6 +639,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             transcriptText: transcriptAttached ? undefined : msg.transcriptText,
             idempotencyKey,
             ownerSpaceId: config.spaceId ?? null,
+            ownerTokenId: config.tokenId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             captureEventId: submitted.captureEventId,
             serverCaptureFailed: true,
@@ -717,6 +718,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
               transcriptText: msg.transcriptText,
               idempotencyKey,
               ownerSpaceId: config.spaceId ?? null,
+              ownerTokenId: config.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
               captureEventId: submitted.captureEventId,
               initialStatus: "polling",
@@ -772,6 +774,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             transcriptText: transcriptAttached ? undefined : msg.transcriptText,
             idempotencyKey,
             ownerSpaceId: config.spaceId ?? null,
+            ownerTokenId: config.tokenId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             captureEventId: submittedCaptureEventId,
             initialStatus:
@@ -826,6 +829,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             transcriptText: transcriptAttached ? undefined : msg.transcriptText,
             idempotencyKey,
             ownerSpaceId: config.spaceId ?? null,
+            ownerTokenId: config.tokenId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             captureEventId: submittedCaptureEventId,
             initialStatus:
@@ -921,6 +925,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
               projectId: msg.projectId ?? null,
               idempotencyKey,
               ownerSpaceId: config.spaceId ?? null,
+              ownerTokenId: config.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             },
           );
@@ -1012,6 +1017,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
               color: msg.color,
               idempotencyKey,
               ownerSpaceId: config.spaceId ?? null,
+              ownerTokenId: config.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             },
           );
@@ -1207,10 +1213,12 @@ export function createBackgroundController(deps: BackgroundDeps) {
         return { ok: true, summary };
       }
       case "almetia:retry_queue_entry": {
+        const config = await readExtensionConfig(deps.api.storage.local);
         const found = await retryOfflineQueueEntry(
           deps.api.storage.local,
           msg.entryId,
           nowMs,
+          config ?? undefined,
         );
         const summary = found ? await handleFlushQueue(true) : undefined;
         return { ok: found, summary };

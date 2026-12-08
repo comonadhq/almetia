@@ -88,6 +88,7 @@ export const OfflineQueueEntrySchema = z.object({
   id: z.string().min(1),
   idempotencyKey: z.string().min(1),
   ownerSpaceId: z.string().min(1).nullable().default(null),
+  ownerTokenId: z.string().min(1).nullable().default(null),
   ownerApiBaseUrl: z.string().min(1).nullable().default(null),
   kind: QueueEntryKindSchema,
   status: QueueEntryStatusSchema,
@@ -364,6 +365,7 @@ export interface EnqueuePageCaptureInput {
   readonly transcriptText?: string | undefined;
   readonly idempotencyKey?: string | undefined;
   readonly ownerSpaceId?: string | null | undefined;
+  readonly ownerTokenId?: string | null | undefined;
   readonly ownerApiBaseUrl?: string | null | undefined;
   readonly documentId?: string | null | undefined;
   readonly captureEventId?: string | null | undefined;
@@ -408,6 +410,7 @@ export async function enqueuePageCapture(
     id,
     idempotencyKey,
     ownerSpaceId: input.ownerSpaceId ?? null,
+    ownerTokenId: input.ownerTokenId ?? null,
     ownerApiBaseUrl:
       input.ownerApiBaseUrl !== undefined && input.ownerApiBaseUrl !== null
         ? normalizeBaseUrl(input.ownerApiBaseUrl)
@@ -467,6 +470,7 @@ export async function enqueueStandaloneHighlight(
     readonly projectId?: string | null | undefined;
     readonly idempotencyKey?: string | undefined;
     readonly ownerSpaceId?: string | null | undefined;
+    readonly ownerTokenId?: string | null | undefined;
     readonly ownerApiBaseUrl?: string | null | undefined;
   },
 ): Promise<OfflineQueueEntry> {
@@ -475,6 +479,7 @@ export async function enqueueStandaloneHighlight(
     id: crypto.randomUUID(),
     idempotencyKey: input.idempotencyKey ?? generateQueueIdempotencyKey(),
     ownerSpaceId: input.ownerSpaceId ?? null,
+    ownerTokenId: input.ownerTokenId ?? null,
     ownerApiBaseUrl:
       input.ownerApiBaseUrl !== undefined && input.ownerApiBaseUrl !== null
         ? normalizeBaseUrl(input.ownerApiBaseUrl)
@@ -522,6 +527,7 @@ export async function enqueueDocumentHighlight(
     readonly color?: string | undefined;
     readonly idempotencyKey?: string | undefined;
     readonly ownerSpaceId?: string | null | undefined;
+    readonly ownerTokenId?: string | null | undefined;
     readonly ownerApiBaseUrl?: string | null | undefined;
   },
 ): Promise<OfflineQueueEntry> {
@@ -530,6 +536,7 @@ export async function enqueueDocumentHighlight(
     id: crypto.randomUUID(),
     idempotencyKey: input.idempotencyKey ?? generateQueueIdempotencyKey(),
     ownerSpaceId: input.ownerSpaceId ?? null,
+    ownerTokenId: input.ownerTokenId ?? null,
     ownerApiBaseUrl:
       input.ownerApiBaseUrl !== undefined && input.ownerApiBaseUrl !== null
         ? normalizeBaseUrl(input.ownerApiBaseUrl)
@@ -567,6 +574,7 @@ export async function retryOfflineQueueEntry(
   storage: WebExtStorageArea,
   entryId: string,
   nowMs: () => number = Date.now,
+  ownerConfig?: ExtensionConfig,
 ): Promise<boolean> {
   const now = nowMs();
   return mutateOfflineQueue(storage, (entries) => {
@@ -576,8 +584,25 @@ export async function retryOfflineQueueEntry(
       found = true;
       const nextStatus: QueueEntryStatus =
         entry.captureEventId !== null ? "polling" : "pending";
+      const normalizedOwnerApi =
+        ownerConfig !== undefined
+          ? normalizeBaseUrl(ownerConfig.apiBaseUrl)
+          : null;
+      const canClaimUnresolvedSpace =
+        entry.ownerSpaceId === null &&
+        ownerConfig !== undefined &&
+        ownerConfig.spaceId !== undefined &&
+        ownerConfig.spaceId !== null &&
+        (entry.ownerApiBaseUrl === null ||
+          entry.ownerApiBaseUrl === normalizedOwnerApi);
       return {
         ...entry,
+        ...(canClaimUnresolvedSpace
+          ? {
+              ownerSpaceId: ownerConfig.spaceId ?? null,
+              ownerTokenId: ownerConfig.tokenId ?? null,
+            }
+          : {}),
         status: nextStatus,
         attempts: 0,
         nextAttemptAt: now,
@@ -614,22 +639,51 @@ export async function discardOfflineQueueEntry(
   return true;
 }
 
-export function isQueueEntryOwnedByConfig(
+export type QueueEntryOwnership = "owned" | "foreign" | "unresolved";
+
+export function classifyQueueEntryOwnership(
   entry: OfflineQueueEntry,
   config: ExtensionConfig,
-): boolean {
+): QueueEntryOwnership {
   const normalizedApi = normalizeBaseUrl(config.apiBaseUrl);
   if (
     entry.ownerApiBaseUrl !== null &&
     entry.ownerApiBaseUrl !== normalizedApi
   ) {
-    return false;
+    return "foreign";
   }
   const configSpaceId = config.spaceId ?? null;
-  if (entry.ownerSpaceId !== null || configSpaceId !== null) {
-    return entry.ownerSpaceId === configSpaceId;
+  if (entry.ownerSpaceId !== null && configSpaceId !== null) {
+    return entry.ownerSpaceId === configSpaceId ? "owned" : "foreign";
   }
-  return true;
+  if (entry.ownerSpaceId === null && configSpaceId !== null) {
+    if (
+      entry.ownerTokenId !== null &&
+      config.tokenId !== undefined &&
+      entry.ownerTokenId === config.tokenId
+    ) {
+      return "owned";
+    }
+    return "unresolved";
+  }
+  if (entry.ownerSpaceId !== null) {
+    return "unresolved";
+  }
+  if (
+    entry.ownerTokenId !== null &&
+    config.tokenId !== undefined &&
+    entry.ownerTokenId !== config.tokenId
+  ) {
+    return "unresolved";
+  }
+  return "owned";
+}
+
+export function isQueueEntryOwnedByConfig(
+  entry: OfflineQueueEntry,
+  config: ExtensionConfig,
+): boolean {
+  return classifyQueueEntryOwnership(entry, config) === "owned";
 }
 
 export async function clearOfflineQueue(deps: {
@@ -659,17 +713,54 @@ export async function purgeForeignOfflineQueueEntries(
   if (config.spaceId === undefined || config.spaceId === null) {
     return 0;
   }
+  const resolvedSpaceId = config.spaceId;
   const removed = await mutateOfflineQueue(deps.storage, (entries) => {
     const kept: OfflineQueueEntry[] = [];
     const foreign: OfflineQueueEntry[] = [];
+    let changed = false;
     for (const entry of entries) {
-      if (isQueueEntryOwnedByConfig(entry, config)) {
-        kept.push(entry);
-      } else {
-        foreign.push(entry);
+      const ownership = classifyQueueEntryOwnership(entry, config);
+      switch (ownership) {
+        case "foreign":
+          foreign.push(entry);
+          changed = true;
+          break;
+        case "owned":
+          if (entry.ownerSpaceId === null) {
+            kept.push({
+              ...entry,
+              ownerSpaceId: resolvedSpaceId,
+            });
+            changed = true;
+          } else {
+            kept.push(entry);
+          }
+          break;
+        case "unresolved":
+          if (entry.ownerSpaceId === null) {
+            const note =
+              "Space ownership could not be verified before reconnect. Click Retry to save to the current Space or Discard.";
+            if (entry.status !== "paused_auth" || entry.lastError !== note) {
+              kept.push({
+                ...entry,
+                status: "paused_auth",
+                lastError: note,
+              });
+              changed = true;
+            } else {
+              kept.push(entry);
+            }
+          } else {
+            kept.push(entry);
+          }
+          break;
+        default: {
+          const _exhaustive: never = ownership;
+          return _exhaustive;
+        }
       }
     }
-    return { next: kept, result: foreign, changed: foreign.length > 0 };
+    return { next: kept, result: foreign, changed };
   });
   for (const entry of removed) {
     if (entry.payloadBlobKey !== null) {
@@ -822,9 +913,13 @@ export async function flushOfflineQueue(deps: {
       }
 
       let activeConfig: ExtensionConfig = deps.config;
+      const needsSpaceCheckForForeignGuard = entries.some(
+        (entry) => entry.ownerSpaceId !== null,
+      );
       if (
         (activeConfig.spaceId === undefined || activeConfig.spaceId === null) &&
-        entries.some((entry) => entry.ownerSpaceId !== null)
+        (needsSpaceCheckForForeignGuard ||
+          entries.some((entry) => entry.ownerTokenId !== null))
       ) {
         try {
           const space = await testApiConnection(activeConfig, fetchImpl);
@@ -875,16 +970,18 @@ export async function flushOfflineQueue(deps: {
               completedDocuments: [],
             };
           }
-          return {
-            completed: 0,
-            polling: 0,
-            retried: 0,
-            failed: 0,
-            pausedAuth: false,
-            pausedLapsed: false,
-            remaining: entries.length,
-            completedDocuments: [],
-          };
+          if (needsSpaceCheckForForeignGuard) {
+            return {
+              completed: 0,
+              polling: 0,
+              retried: 0,
+              failed: 0,
+              pausedAuth: false,
+              pausedLapsed: false,
+              remaining: entries.length,
+              completedDocuments: [],
+            };
+          }
         }
       }
 

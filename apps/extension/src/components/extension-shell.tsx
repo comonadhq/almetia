@@ -1128,6 +1128,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             highlightText: trimmedSel,
             highlightNote: note.trim().length > 0 ? note.trim() : undefined,
             ownerSpaceId: activeConfig.spaceId ?? null,
+            ownerTokenId: activeConfig.tokenId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             captureEventId: submitted.captureEventId,
             initialStatus: "polling",
@@ -1190,6 +1191,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               text: remainingHighlight,
               note: remainingNote,
               ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerTokenId: activeConfig.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             },
           );
@@ -1213,6 +1215,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               highlightNote: remainingNote,
               transcriptText: remainingTranscript,
               ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerTokenId: activeConfig.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
               lastError:
                 error instanceof Error ? error.message : "Queued offline",
@@ -1347,6 +1350,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             note: trimmedNote,
             projectId: chosenProjectId,
             ownerSpaceId: activeConfig.spaceId ?? null,
+            ownerTokenId: activeConfig.tokenId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
           },
         );
@@ -1524,6 +1528,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               highlightText: trimmedText,
               highlightNote: trimmedNote,
               ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerTokenId: activeConfig.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
               captureEventId: submitted.captureEventId,
               initialStatus: "polling",
@@ -1565,6 +1570,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               text: trimmedText,
               note: trimmedNote,
               ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerTokenId: activeConfig.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             },
           );
@@ -1582,6 +1588,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
               highlightText: trimmedText,
               highlightNote: trimmedNote,
               ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerTokenId: activeConfig.tokenId ?? null,
               ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
             },
           );
@@ -1670,7 +1677,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         }
         toast.info("Queue sync finished.");
       } else {
-        await retryOfflineQueueEntry(webext.storage.local, entryId);
+        await retryOfflineQueueEntry(
+          webext.storage.local,
+          entryId,
+          Date.now,
+          activeConfig ?? undefined,
+        );
         await handleSyncQueueNow();
       }
     } finally {
