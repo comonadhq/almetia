@@ -153,6 +153,7 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
   afterAll(async () => {
     server.close();
     await spaceDb.client`delete from auth.users where id = ${TASK_USER}`;
+    await spaceDb.client`delete from private.document_media_purge_queue where space_id = ${spaceId}::uuid`;
     await spaceDb.close();
   });
 
@@ -1557,6 +1558,180 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       );
       expect(refreshTransport.runs).toHaveLength(1);
       expect(refreshTransport.runs[0]?.taskId).toBe("document.rehost_media");
+    });
+
+    test("respects MAX_MEDIA_PER_DOCUMENT during refresh by reusing linked inline SVGs and stripping excess new ones without failing", async () => {
+      const pageUrl = "https://fixtures.almetia.test/b08/media-budget-refresh";
+      const reusedSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><title>Reused Diagram</title><rect width="240" height="120" fill="#ffffff" stroke="#111827"/><text x="120" y="64" text-anchor="middle">v1</text></svg>';
+      const overflowSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><title>Overflow Diagram</title><rect width="240" height="120" fill="#f8fafc" stroke="#0f172a"/><circle cx="120" cy="60" r="36" fill="#38bdf8"/></svg>';
+      const initialHtml = `<!doctype html><html><head><title>Budget Article</title></head><body><article><h1>Budget Article</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p>${reusedSvg}</p></article></body></html>`;
+      const refreshedHtml = `<!doctype html><html><head><title>Budget Article</title></head><body><article><h1>Budget Article</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p>${reusedSvg}</p><p>${overflowSvg}</p></article></body></html>`;
+
+      const uploadedKeys: string[] = [];
+      const storage = {
+        uploadObject: async (key: string) => {
+          uploadedKeys.push(key);
+          return { ok: true as const };
+        },
+        deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+      };
+
+      const docId = await seedPending("Budget Article", pageUrl);
+      const firstRun = await executeCacheDocumentUrl(
+        { spaceId, documentId: docId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(initialHtml),
+          mediaStorage: storage,
+        },
+      );
+      expect(firstRun.status).toBe("ready");
+      if (firstRun.status !== "ready") return;
+      expect(uploadedKeys).toHaveLength(1);
+
+      const firstSnapLinks = await spaceDb.db
+        .select({ mediaId: documentMediaLinks.mediaId })
+        .from(documentMediaLinks)
+        .where(eq(documentMediaLinks.documentId, docId));
+      expect(firstSnapLinks).toHaveLength(1);
+      const reusedMediaId = firstSnapLinks[0]?.mediaId ?? "";
+
+      const extraMediaRows = Array.from({ length: 199 }, (_, idx) => {
+        const mediaId = crypto.randomUUID();
+        return {
+          id: mediaId,
+          spaceId,
+          storageKey: `${spaceId}/${mediaId}`,
+          contentHash: `${String(idx).padStart(8, "0")}${mediaId.replaceAll("-", "")}${"0".repeat(24)}`,
+          mimeType: "image/png" as const,
+          byteSize: 256,
+          width: 64,
+          height: 64,
+          origin: "rehost" as const,
+          status: "ready" as const,
+          expiresAt: null,
+        };
+      });
+      await spaceDb.db.insert(documentMedia).values(extraMediaRows);
+      const concurrentRow = extraMediaRows[198];
+      expect(concurrentRow).toBeDefined();
+      if (concurrentRow === undefined) return;
+      await spaceDb.db.insert(documentMediaLinks).values(
+        extraMediaRows.slice(0, 198).map((row) => ({
+          spaceId,
+          mediaId: row.id,
+          documentId: docId,
+          snapshotId: firstRun.snapshotId,
+        })),
+      );
+
+      await spaceDb.db
+        .update(documents)
+        .set({ fetchStatus: "pending", fetchError: null })
+        .where(eq(documents.id, docId));
+
+      uploadedKeys.length = 0;
+      let injectedConcurrentLink = false;
+      const toctouRun = await executeCacheDocumentUrl(
+        { spaceId, documentId: docId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(refreshedHtml),
+          mediaStorage: {
+            uploadObject: async (key: string) => {
+              uploadedKeys.push(key);
+              if (!injectedConcurrentLink) {
+                injectedConcurrentLink = true;
+                await spaceDb.db.insert(documentMediaLinks).values({
+                  spaceId,
+                  mediaId: concurrentRow.id,
+                  documentId: docId,
+                  snapshotId: firstRun.snapshotId,
+                });
+              }
+              return { ok: true as const };
+            },
+            deleteObject: async () => ({
+              ok: true as const,
+              alreadyAbsent: false,
+            }),
+          },
+        },
+      );
+      expect(toctouRun.status).toBe("ready");
+      if (toctouRun.status !== "ready") return;
+      expect(uploadedKeys).toHaveLength(1);
+      const [toctouSnap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, toctouRun.snapshotId));
+      expect(toctouSnap?.markdownContent).toContain(
+        `![Reused Diagram](almetia-media:${reusedMediaId})`,
+      );
+      expect(toctouSnap?.markdownContent).toContain("Overflow Diagram");
+      expect(toctouSnap?.markdownContent).not.toContain(
+        "almetia-inline-media:",
+      );
+      expect(
+        (toctouSnap?.markdownContent.match(/almetia-media:/g) ?? []).length,
+      ).toBe(1);
+      const toctouSnapLinks = await spaceDb.db
+        .select({ mediaId: documentMediaLinks.mediaId })
+        .from(documentMediaLinks)
+        .where(
+          and(
+            eq(documentMediaLinks.documentId, docId),
+            eq(documentMediaLinks.snapshotId, toctouRun.snapshotId),
+          ),
+        );
+      expect(toctouSnapLinks.map((row) => row.mediaId)).toEqual([
+        reusedMediaId,
+      ]);
+
+      await spaceDb.db
+        .update(documents)
+        .set({ fetchStatus: "pending", fetchError: null })
+        .where(eq(documents.id, docId));
+
+      uploadedKeys.length = 0;
+      const refreshedRun = await executeCacheDocumentUrl(
+        { spaceId, documentId: docId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(refreshedHtml),
+          mediaStorage: storage,
+        },
+      );
+      expect(refreshedRun.status).toBe("ready");
+      if (refreshedRun.status !== "ready") return;
+      expect(uploadedKeys).toHaveLength(0);
+
+      const [refreshedSnap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, refreshedRun.snapshotId));
+      expect(refreshedSnap?.markdownContent).toContain(
+        `![Reused Diagram](almetia-media:${reusedMediaId})`,
+      );
+      expect(refreshedSnap?.markdownContent).toContain("Overflow Diagram");
+      expect(refreshedSnap?.markdownContent).not.toContain(
+        "almetia-inline-media:",
+      );
+
+      const secondSnapLinks = await spaceDb.db
+        .select({ mediaId: documentMediaLinks.mediaId })
+        .from(documentMediaLinks)
+        .where(
+          and(
+            eq(documentMediaLinks.documentId, docId),
+            eq(documentMediaLinks.snapshotId, refreshedRun.snapshotId),
+          ),
+        );
+      expect(secondSnapLinks.map((row) => row.mediaId)).toEqual([
+        reusedMediaId,
+      ]);
     });
   });
 });
