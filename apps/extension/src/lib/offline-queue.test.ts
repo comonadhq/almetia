@@ -504,4 +504,99 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(afterDispatchFail[0]?.status).toBe("failed");
     expect(afterDispatchFail[0]?.captureEventId).toBe(captureId);
   });
+
+  test("invokes POST /v1/captures/retry when retrying a failed server Capture Event", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    const captureId = "aaaaaaaa-1111-4111-8111-111111111111";
+    const docId = "bbbbbbbb-2222-4222-8222-222222222222";
+    const entry = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/server-failed",
+        mode: "page_as_seen",
+        captureEventId: captureId,
+        initialStatus: "polling",
+      },
+    );
+
+    const retryCalls: unknown[] = [];
+    let serverState: "failed" | "processing" | "completed" = "failed";
+
+    const fakeFetch: FetchLike = async (url, init) => {
+      if (url.includes("/v1/captures/detail")) {
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: captureId,
+              provider: "web_clip",
+              state: serverState,
+              resultDocumentId: serverState === "completed" ? docId : null,
+              errorCode: serverState === "failed" ? "timeout" : null,
+              errorMessage:
+                serverState === "failed" ? "Transient upstream timeout" : null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/captures/retry")) {
+        retryCalls.push(
+          typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        );
+        serverState = "processing";
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: captureId,
+              provider: "web_clip",
+              state: "processing",
+              resultDocumentId: null,
+              errorCode: null,
+              errorMessage: null,
+            },
+            jobQueued: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const failRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => 1_700_000_000_000,
+    });
+    expect(failRun.failed).toBe(1);
+    expect((await readOfflineQueue(storage))[0]?.status).toBe("failed");
+
+    await retryOfflineQueueEntry(storage, entry.id, () => 1_700_000_005_000);
+    const retryRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      force: true,
+      nowMs: () => 1_700_000_005_000,
+    });
+    expect(retryCalls).toEqual([{ id: captureId }]);
+    expect(retryRun.polling).toBe(1);
+
+    serverState = "completed";
+    const doneRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      force: true,
+      nowMs: () => 1_700_000_010_000,
+    });
+    expect(doneRun.completed).toBe(1);
+    expect(doneRun.remaining).toBe(0);
+  });
 });

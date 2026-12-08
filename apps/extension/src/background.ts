@@ -518,7 +518,11 @@ export function createBackgroundController(deps: BackgroundDeps) {
       );
       submittedCaptureEventId = submitted.captureEventId;
 
-      if (submitted.documentId === null && !submitted.jobQueued) {
+      if (
+        submitted.documentId === null &&
+        !submitted.jobQueued &&
+        !submitted.duplicate
+      ) {
         await enqueuePageCapture(
           {
             storage: deps.api.storage.local,
@@ -539,6 +543,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             ownerSpaceId: config.spaceId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
             captureEventId: submitted.captureEventId,
+            serverCaptureFailed: true,
             initialStatus: "failed",
             lastError:
               "Capture dispatch failed on server. Click Retry to re-dispatch.",

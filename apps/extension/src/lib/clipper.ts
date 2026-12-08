@@ -1,5 +1,6 @@
 import {
   CaptureEventDetailSchema,
+  CaptureEventStateSchema,
   type ExtensionBrowser,
   ExtensionTokenExchangeSuccessSchema,
   HttpUrlSchema,
@@ -142,13 +143,7 @@ export const CaptureDetailResponseSchema = z.object({
   capture: CaptureEventDetailSchema.or(
     z.object({
       id: z.string(),
-      state: z.enum([
-        "received",
-        "processing",
-        "completed",
-        "failed",
-        "discarded",
-      ]),
+      state: CaptureEventStateSchema,
       resultDocumentId: z.string().nullable(),
       errorCode: z.string().nullable().optional(),
       errorMessage: z.string().nullable().optional(),
@@ -156,6 +151,12 @@ export const CaptureDetailResponseSchema = z.object({
   ),
 });
 export type CaptureDetailResponse = z.infer<typeof CaptureDetailResponseSchema>;
+
+export const CaptureRetryResponseSchema = z.object({
+  capture: CaptureDetailResponseSchema.shape.capture,
+  jobQueued: z.boolean(),
+});
+export type CaptureRetryResponse = z.infer<typeof CaptureRetryResponseSchema>;
 
 export const CreateHighlightResponseSchema = z.object({
   highlight: z.object({
@@ -660,6 +661,21 @@ export async function getCaptureDetail(
     `/v1/captures/detail?id=${encodeURIComponent(captureEventId)}`,
     { method: "GET" },
     CaptureDetailResponseSchema,
+    fetchImpl,
+  );
+}
+
+export async function retryCaptureEvent(
+  config: ExtensionConfig,
+  captureEventId: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<CaptureRetryResponse> {
+  const validConfig = ExtensionConfigSchema.parse(config);
+  return apiJsonRequest(
+    validConfig,
+    "/v1/captures/retry",
+    { method: "POST", body: { id: captureEventId } },
+    CaptureRetryResponseSchema,
     fetchImpl,
   );
 }

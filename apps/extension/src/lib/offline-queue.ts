@@ -16,6 +16,7 @@ import {
   getCaptureDetail,
   isRetryableCaptureError,
   normalizeBaseUrl,
+  retryCaptureEvent,
 } from "./clipper";
 import { utf8ByteLength } from "./dom-capture";
 
@@ -62,6 +63,7 @@ export const OfflineQueueEntrySchema = z.object({
   remoteMediaUrls: z.array(z.string()).max(MAX_MEDIA_PER_DOCUMENT).default([]),
   documentId: z.string().nullable().default(null),
   captureEventId: z.string().nullable().default(null),
+  serverCaptureFailed: z.boolean().default(false),
   highlightText: z.string().optional(),
   highlightNote: z.string().optional(),
   highlightColor: z.string().optional(),
@@ -322,6 +324,7 @@ export interface EnqueuePageCaptureInput {
   readonly ownerSpaceId?: string | null | undefined;
   readonly ownerApiBaseUrl?: string | null | undefined;
   readonly captureEventId?: string | null | undefined;
+  readonly serverCaptureFailed?: boolean | undefined;
   readonly initialStatus?: "pending" | "polling" | "failed" | undefined;
   readonly lastError?: string | null | undefined;
 }
@@ -379,6 +382,7 @@ export async function enqueuePageCapture(
     remoteMediaUrls: [...(input.remoteMediaUrls ?? [])],
     documentId: null,
     captureEventId: input.captureEventId ?? null,
+    serverCaptureFailed: input.serverCaptureFailed ?? false,
     ...(input.highlightText !== undefined
       ? { highlightText: input.highlightText }
       : {}),
@@ -862,6 +866,7 @@ export async function flushOfflineQueue(deps: {
         let persistedCaptureEventId = entry.captureEventId;
         let persistedDocumentId = entry.documentId;
         let persistedBlobKey = entry.payloadBlobKey;
+        let persistedServerCaptureFailed = entry.serverCaptureFailed;
 
         try {
           if (entry.kind === "standalone_highlight") {
@@ -950,12 +955,17 @@ export async function flushOfflineQueue(deps: {
               persistedBlobKey = null;
             }
 
-            if (persistedDocumentId === null && !submitted.jobQueued) {
+            if (
+              persistedDocumentId === null &&
+              !submitted.jobQueued &&
+              !submitted.duplicate
+            ) {
               failed += 1;
               entryUpdates.set(entry.id, {
                 ...entry,
                 status: "failed",
                 captureEventId: persistedCaptureEventId,
+                serverCaptureFailed: true,
                 documentId: null,
                 payloadBlobKey: null,
                 lastError:
@@ -963,6 +973,92 @@ export async function flushOfflineQueue(deps: {
                 updatedAt: now,
               });
               continue;
+            }
+          }
+
+          if (
+            persistedDocumentId === null &&
+            persistedCaptureEventId !== null &&
+            persistedServerCaptureFailed
+          ) {
+            let retryConflictMessage: string | null = null;
+            try {
+              const retriedServer = await retryCaptureEvent(
+                deps.config,
+                persistedCaptureEventId,
+                fetchImpl,
+              );
+              if (retriedServer.capture.resultDocumentId !== null) {
+                persistedDocumentId = retriedServer.capture.resultDocumentId;
+                persistedServerCaptureFailed = false;
+              } else if (!retriedServer.jobQueued) {
+                failed += 1;
+                entryUpdates.set(entry.id, {
+                  ...entry,
+                  status: "failed",
+                  captureEventId: persistedCaptureEventId,
+                  serverCaptureFailed: true,
+                  documentId: null,
+                  payloadBlobKey: persistedBlobKey,
+                  lastError:
+                    "Capture retry dispatch failed on server. Click Retry again.",
+                  updatedAt: now,
+                });
+                continue;
+              } else {
+                persistedServerCaptureFailed = false;
+                polling += 1;
+                entryUpdates.set(entry.id, {
+                  ...entry,
+                  status: "polling",
+                  captureEventId: persistedCaptureEventId,
+                  serverCaptureFailed: false,
+                  documentId: null,
+                  payloadBlobKey: persistedBlobKey,
+                  attempts: 1,
+                  nextAttemptAt: now + 5_000,
+                  lastError: null,
+                  updatedAt: now,
+                });
+                continue;
+              }
+            } catch (retryError) {
+              if (
+                retryError instanceof ExtensionApiError &&
+                retryError.status === 409
+              ) {
+                retryConflictMessage = retryError.message;
+                persistedServerCaptureFailed = false;
+              } else {
+                throw retryError;
+              }
+            }
+
+            if (retryConflictMessage !== null) {
+              const detail = await getCaptureDetail(
+                deps.config,
+                persistedCaptureEventId,
+                fetchImpl,
+              );
+              if (detail.capture.resultDocumentId !== null) {
+                persistedDocumentId = detail.capture.resultDocumentId;
+              } else if (
+                detail.capture.state === "failed" ||
+                detail.capture.state === "discarded"
+              ) {
+                failed += 1;
+                entryUpdates.set(entry.id, {
+                  ...entry,
+                  status: "failed",
+                  captureEventId: persistedCaptureEventId,
+                  serverCaptureFailed: false,
+                  documentId: null,
+                  payloadBlobKey: persistedBlobKey,
+                  lastError: retryConflictMessage,
+                  updatedAt: now,
+                });
+                continue;
+              }
             }
           }
 
@@ -984,6 +1080,7 @@ export async function flushOfflineQueue(deps: {
                 ...entry,
                 status: "failed",
                 captureEventId: persistedCaptureEventId,
+                serverCaptureFailed: detail.capture.state === "failed",
                 documentId: persistedDocumentId,
                 payloadBlobKey: persistedBlobKey,
                 lastError:
@@ -1004,6 +1101,7 @@ export async function flushOfflineQueue(deps: {
                 ...entry,
                 status: "failed",
                 captureEventId: persistedCaptureEventId,
+                serverCaptureFailed: persistedServerCaptureFailed,
                 documentId: persistedDocumentId,
                 payloadBlobKey: persistedBlobKey,
                 attempts: nextAttempts,
@@ -1018,6 +1116,7 @@ export async function flushOfflineQueue(deps: {
                 ...entry,
                 status: "polling",
                 captureEventId: persistedCaptureEventId,
+                serverCaptureFailed: persistedServerCaptureFailed,
                 documentId: persistedDocumentId,
                 payloadBlobKey: persistedBlobKey,
                 attempts: nextAttempts,
@@ -1048,6 +1147,7 @@ export async function flushOfflineQueue(deps: {
           const updatedBase = {
             ...entry,
             captureEventId: persistedCaptureEventId,
+            serverCaptureFailed: persistedServerCaptureFailed,
             documentId: persistedDocumentId,
             payloadBlobKey: persistedBlobKey,
             updatedAt: now,
