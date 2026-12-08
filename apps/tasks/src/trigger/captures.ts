@@ -5,6 +5,7 @@ import {
   detectAttachmentFormat,
   extractInboxSlugFromRecipients,
   GooglePlayBooksFormatSchema,
+  htmlHasCidImageReference,
   type InboundNewsletterPayload,
   InboundNewsletterPayloadSchema,
   InstapaperFormatSchema,
@@ -2462,7 +2463,7 @@ export async function executeCaptureReplay(
         const explicitlyEmpty =
           rawRawAttachments !== undefined && rawRawAttachments.length === 0;
         const htmlForCid = fetched?.html ?? parsedEmail.html ?? null;
-        const hasCidRefs = htmlForCid !== null && /cid:/i.test(htmlForCid);
+        const hasCidRefs = htmlHasCidImageReference(htmlForCid);
         const inlineNeedsFetch = rawInline.some(
           (item) =>
             (detectAttachmentFormat(item.filename, item.content_type) !==

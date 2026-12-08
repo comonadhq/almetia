@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   detectAttachmentFormat,
   extractInboxSlugFromRecipients,
+  htmlHasCidImageReference,
   type InboundNewsletterPayload,
   matchesEmailAllowlist,
   parseInboundNewsletter,
@@ -888,10 +889,7 @@ export function createInboundWebhookApp(
           : [];
       const explicitlyEmpty =
         resendRawAttachments !== undefined && resendRawAttachments.length === 0;
-      const hasCidRefs =
-        parsed.rawHtml !== undefined &&
-        parsed.rawHtml !== null &&
-        /cid:/i.test(parsed.rawHtml);
+      const hasCidRefs = htmlHasCidImageReference(parsed.rawHtml);
       const inlineNeedsFetch = rawInline.some(
         (item) =>
           (detectAttachmentFormat(item.filename, item.content_type) !== null ||

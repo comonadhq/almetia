@@ -1191,6 +1191,24 @@ export function selectHtmlImageFromSnapshot(
   };
 }
 
+/** Returns true when HTML contains any rendered img candidate referencing a cid: URI after HTML entity decoding. */
+export function htmlHasCidImageReference(
+  rawHtml: string | null | undefined,
+): boolean {
+  if (rawHtml === null || rawHtml === undefined || !/<img\b/i.test(rawHtml)) {
+    return false;
+  }
+  let found = false;
+  htmlToCleanMarkdown(rawHtml, undefined, {
+    onImageSnapshot: (snapshot) => {
+      if (!found && selectHtmlImageFromSnapshot(snapshot).hasCidCandidate) {
+        found = true;
+      }
+    },
+  });
+  return found;
+}
+
 function escapeMarkdownImageAlt(rawAlt: string): string {
   return rawAlt
     .replace(/\\/g, "\\\\")

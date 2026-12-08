@@ -880,4 +880,124 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
       .where(eq(documentMediaLinks.snapshotId, snap?.id ?? ""));
     expect(links).toHaveLength(1);
   });
+
+  test("fetches Resend attachment list and rehosts entity-encoded cid images when initial metadata omits content and download_url", async () => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0x19);
+    for (let y = 0; y < 4; y += 1) {
+      rawScanlines[y * (1 + 4 * 3)] = 0;
+    }
+    const idat = deflateSync(rawScanlines);
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", idat),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    let attachmentListCalls = 0;
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: "entity-cid@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Entity Encoded CID Webhook",
+        html: '<p>Before <img src="cid&#58;chart@example.test" alt="Chart"> after.</p>',
+        text: null,
+        message_id: `<${emailId}@research.example>`,
+        attachments: [
+          {
+            id: "att_entity_cid",
+            filename: "chart.png",
+            content_id: "<chart@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+          },
+        ],
+      }),
+      fetchEmailAttachments: async () => {
+        attachmentListCalls += 1;
+        return [
+          {
+            id: "att_entity_cid",
+            filename: "chart.png",
+            content_id: "<chart@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: validPng.toString("base64"),
+          },
+        ];
+      },
+      mediaStorage: {
+        uploadObject: async () => ({ ok: true as const }),
+        deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b07_entity_cid",
+        from: "entity-cid@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Entity Encoded CID Webhook",
+        attachments: [
+          {
+            id: "att_entity_cid",
+            filename: "chart.png",
+            content_id: "<chart@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+          },
+        ],
+      },
+    });
+    const res = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(body, "msg_b07_entity_cid", nowSec),
+      body,
+    });
+    expect(res.status).toBe(200);
+    expect(attachmentListCalls).toBe(1);
+    const json = z
+      .object({ captureEventId: z.string() })
+      .parse(await res.json());
+    const [capture] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, json.captureEventId));
+    expect(capture?.state).toBe("completed");
+    const [snap] = await spaceDb.db
+      .select({
+        id: documentSnapshots.id,
+        markdownContent: documentSnapshots.markdownContent,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, capture?.resultDocumentId ?? ""));
+    expect(snap?.markdownContent).toMatch(
+      /^Before !\[Chart\]\(almetia-media:[0-9a-f-]+\) after\.$/,
+    );
+    const links = await spaceDb.db
+      .select({ id: documentMediaLinks.id })
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.snapshotId, snap?.id ?? ""));
+    expect(links).toHaveLength(1);
+  });
 });
