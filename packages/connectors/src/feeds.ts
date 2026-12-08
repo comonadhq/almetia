@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { FEED_SUMMARY_MIN_WORDS } from "@almetia/schemas";
+import { decodeNamedCharacterReference } from "decode-named-character-reference";
 import { DOMParser, parseHTML } from "linkedom";
 import { parse, postprocess, preprocess } from "micromark";
 import { htmlToCleanMarkdown } from "./newsletter";
@@ -512,55 +513,43 @@ export function scanCommonMarkCodeRanges(
   return ranges;
 }
 
-const COMMONMARK_URL_ENTITIES: Readonly<Record<string, string>> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: "\u00A0",
-  equals: "=",
-  plus: "+",
-  quest: "?",
-  sol: "/",
-  colon: ":",
-  num: "#",
-  percnt: "%",
-  comma: ",",
-  semi: ";",
-  lpar: "(",
-  rpar: ")",
-};
-
-function decodeCommonMarkEntity(entity: string): string | null {
-  if (entity.startsWith("#x") || entity.startsWith("#X")) {
-    const codePoint = Number.parseInt(entity.slice(2), 16);
-    if (!Number.isFinite(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
-      return "\uFFFD";
-    }
-    return String.fromCodePoint(codePoint);
+function decodeNumericCharacterReference(
+  value: string,
+  radix: 10 | 16,
+): string {
+  const codePoint = Number.parseInt(value, radix);
+  if (
+    !Number.isFinite(codePoint) ||
+    codePoint <= 0 ||
+    codePoint > 0x10ffff ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return "\uFFFD";
   }
-  if (entity.startsWith("#")) {
-    const codePoint = Number.parseInt(entity.slice(1), 10);
-    if (!Number.isFinite(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
-      return "\uFFFD";
-    }
-    return String.fromCodePoint(codePoint);
-  }
-  return COMMONMARK_URL_ENTITIES[entity.toLowerCase()] ?? null;
+  return String.fromCodePoint(codePoint);
 }
 
-function unescapeCommonMarkUrl(raw: string): string {
-  return raw.replace(
-    /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])|&(#x[0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});/g,
-    (match, escaped: string | undefined, entity: string | undefined) => {
-      if (escaped !== undefined) return escaped;
-      if (entity !== undefined) {
-        return decodeCommonMarkEntity(entity) ?? match;
-      }
-      return match;
-    },
-  );
+interface PendingCharacterReference {
+  kind: "named" | "decimal" | "hex";
+  value: string;
+  readonly raw: string;
+}
+
+function decodeCharacterReferenceToken(ref: PendingCharacterReference): string {
+  switch (ref.kind) {
+    case "hex":
+      return decodeNumericCharacterReference(ref.value, 16);
+    case "decimal":
+      return decodeNumericCharacterReference(ref.value, 10);
+    case "named": {
+      const decoded = decodeNamedCharacterReference(ref.value);
+      return decoded === false ? ref.raw : decoded;
+    }
+    default: {
+      const exhaustive: never = ref.kind;
+      throw new Error(`Unexpected reference kind: ${String(exhaustive)}`);
+    }
+  }
 }
 
 interface PendingCommonMarkImage {
@@ -571,7 +560,7 @@ interface PendingCommonMarkImage {
   destEnd: number;
   angleBracketed: boolean;
   hasDest: boolean;
-  rawDest: string;
+  readonly urlParts: string[];
 }
 
 type CommonMarkInlineFrame = PendingCommonMarkImage | { readonly kind: "link" };
@@ -587,6 +576,8 @@ export function scanCommonMarkImageOccurrences(
   const events = tokenizeCommonMark(markdown);
   const stack: CommonMarkInlineFrame[] = [];
   let activeImageDest: PendingCommonMarkImage | null = null;
+  let inDestString = false;
+  let pendingRef: PendingCharacterReference | null = null;
 
   for (const [kind, token, ctx] of events) {
     if (kind === "enter") {
@@ -599,7 +590,7 @@ export function scanCommonMarkImageOccurrences(
           destEnd: -1,
           angleBracketed: false,
           hasDest: false,
-          rawDest: "",
+          urlParts: [],
         });
       } else if (token.type === "link") {
         stack.push({ kind: "link" });
@@ -616,7 +607,7 @@ export function scanCommonMarkImageOccurrences(
           top.destEnd = token.end.offset;
           top.angleBracketed = false;
           top.hasDest = true;
-          top.rawDest = "";
+          top.urlParts.length = 0;
         }
       } else if (
         token.type === "resourceDestinationLiteral" &&
@@ -627,10 +618,50 @@ export function scanCommonMarkImageOccurrences(
         token.type === "resourceDestinationString" &&
         activeImageDest !== null
       ) {
-        activeImageDest.rawDest = ctx.sliceSerialize(token);
+        inDestString = true;
+      } else if (inDestString && activeImageDest !== null) {
+        if (token.type === "data" && pendingRef === null) {
+          activeImageDest.urlParts.push(ctx.sliceSerialize(token));
+        } else if (token.type === "characterEscapeValue") {
+          activeImageDest.urlParts.push(ctx.sliceSerialize(token));
+        } else if (token.type === "characterReference") {
+          pendingRef = {
+            kind: "named",
+            value: "",
+            raw: ctx.sliceSerialize(token),
+          };
+        } else if (
+          token.type === "characterReferenceMarkerNumeric" &&
+          pendingRef !== null
+        ) {
+          pendingRef.kind = "decimal";
+        } else if (
+          token.type === "characterReferenceMarkerHexadecimal" &&
+          pendingRef !== null
+        ) {
+          pendingRef.kind = "hex";
+        } else if (
+          token.type === "characterReferenceValue" &&
+          pendingRef !== null
+        ) {
+          pendingRef.value = ctx.sliceSerialize(token);
+        }
       }
     } else if (kind === "exit") {
-      if (token.type === "resourceDestination") {
+      if (
+        token.type === "characterReference" &&
+        inDestString &&
+        activeImageDest !== null &&
+        pendingRef !== null
+      ) {
+        activeImageDest.urlParts.push(
+          decodeCharacterReferenceToken(pendingRef),
+        );
+        pendingRef = null;
+      } else if (token.type === "resourceDestinationString") {
+        inDestString = false;
+        pendingRef = null;
+      } else if (token.type === "resourceDestination") {
         activeImageDest = null;
       } else if (token.type === "link") {
         const top = stack[stack.length - 1];
@@ -640,7 +671,7 @@ export function scanCommonMarkImageOccurrences(
         if (top?.kind === "image") {
           stack.pop();
           if (top.hasDest) {
-            const url = unescapeCommonMarkUrl(top.rawDest);
+            const url = top.urlParts.join("");
             if (url.length > 0) {
               const lower = url.toLowerCase();
               const matchesScheme = allowedSchemes.some((scheme) =>

@@ -2239,4 +2239,19 @@ describe("@almetia/domain-ingestion", () => {
       "https://cdn.example/after-two-dot.png",
     ]);
   });
+
+  test("decodes uppercase hex and full HTML5 named entities in Markdown image destinations per CommonMark 2.5", () => {
+    const md = [
+      "![Signed](https://cdn.example/figure&#X2D;1&lowbar;v2.png?token=abc&amp;signature=x)",
+      "![Escaped](https://cdn.example/keep\\&lowbar;literal.png)",
+      "![CaseSensitive](https://cdn.example/&Aacute;&aacute;.png)",
+      "![Surrogate](https://cdn.example/bad&#0;&#xD800;&#x110000;.png)",
+    ].join("\n\n");
+    expect(extractMarkdownImageUrls(md)).toEqual([
+      "https://cdn.example/figure-1_v2.png?token=abc&signature=x",
+      "https://cdn.example/keep&lowbar;literal.png",
+      "https://cdn.example/Áá.png",
+      "https://cdn.example/bad\uFFFD\uFFFD\uFFFD.png",
+    ]);
+  });
 });
