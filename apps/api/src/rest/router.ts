@@ -1,19 +1,67 @@
+import type { SpaceDb } from "@almetia/db";
+import type { JobTransport } from "@almetia/jobs";
+import { currentRequestContext, logError } from "@almetia/logger";
+import { ExtensionTokenExchangeInputSchema } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
 import type { PrincipalResolver } from "../auth/jwks";
-import type { SpaceDb } from "@almetia/db";
-import type { JobTransport } from "@almetia/jobs";
-import { currentRequestContext, logError } from "@almetia/logger";
 import type { BillingDeps } from "../services/billing";
 import type { DigestDeps } from "../services/digests";
 import type { SpaceDeleteDeps } from "../services/export";
+import {
+  type ExtensionAuthDeps,
+  exchangeExtensionCode,
+} from "../services/extension-auth";
 import type { FeedFetcherFn } from "../services/feeds";
 import type { MediaStorageDeps } from "../services/media";
 import type { TelegramDeps } from "../services/telegram";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
+
+const MAX_EXTENSION_TOKEN_BODY_BYTES = 16 * 1024;
+const MAX_PAGE_CAPTURE_RAW_BODY_BYTES = 12 * 1024 * 1024;
+
+async function readRequestTextWithByteLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly status: 413 }
+> {
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const parsedLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      return { ok: false, status: 413 };
+    }
+  }
+  const body = request.body;
+  if (body === null) {
+    return { ok: true, text: "" };
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = Buffer.concat(chunks, totalBytes);
+  return { ok: true, text: combined.toString("utf8") };
+}
 
 function httpStatusForTrpc(
   code: TRPCError["code"],
@@ -108,12 +156,93 @@ export function createRestApp(
   telegramDeps?: TelegramDeps,
   digestDeps?: DigestDeps,
   mediaDeps?: MediaStorageDeps,
+  extensionAuthDeps?: ExtensionAuthDeps,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
   const { exposed } = inspectDoorInventory(router);
 
   restApp.get("/openapi.json", (c) => c.json(buildOpenApiDocument(router)));
+
+  restApp.post("/extension/token", async (c) => {
+    const correlationId = currentRequestContext()?.correlationId ?? "unknown";
+    c.header("Cache-Control", "no-store");
+    c.header("Pragma", "no-cache");
+
+    const bodyRead = await readRequestTextWithByteLimit(
+      c.req.raw,
+      MAX_EXTENSION_TOKEN_BODY_BYTES,
+    );
+    if (!bodyRead.ok) {
+      return c.json(
+        {
+          error: "payload_too_large",
+          message: "Token exchange payload exceeds maximum size",
+          correlationId,
+        },
+        413,
+      );
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(bodyRead.text);
+    } catch {
+      return c.json(
+        {
+          error: "invalid_request",
+          message: "Malformed JSON body",
+          correlationId,
+        },
+        400,
+      );
+    }
+
+    const parsed = ExtensionTokenExchangeInputSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "invalid_request",
+          message: "Invalid extension token exchange request",
+          correlationId,
+        },
+        400,
+      );
+    }
+
+    const outcome = await exchangeExtensionCode(
+      spaceDb,
+      parsed.data,
+      extensionAuthDeps,
+    );
+    switch (outcome.kind) {
+      case "ok":
+        return c.json(outcome.value, 200);
+      case "invalid_grant":
+        return c.json(
+          {
+            error: "invalid_grant",
+            message: "Invalid or expired extension authorization code",
+            correlationId,
+          },
+          400,
+        );
+      case "payment_required":
+        return c.json(
+          {
+            error: "payment_required",
+            message:
+              "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
+            correlationId,
+          },
+          402,
+        );
+      default: {
+        const exhaustive: never = outcome;
+        return exhaustive;
+      }
+    }
+  });
 
   for (const door of exposed) {
     const handler = async (c: Context) => {
@@ -178,7 +307,26 @@ export function createRestApp(
           rawInput = Object.keys(parsedQuery).length > 0 ? parsedQuery : {};
         }
       } else {
-        const rawText = await c.req.text();
+        let rawText: string;
+        if (door.rest.path === "/captures/page") {
+          const bodyRead = await readRequestTextWithByteLimit(
+            c.req.raw,
+            MAX_PAGE_CAPTURE_RAW_BODY_BYTES,
+          );
+          if (!bodyRead.ok) {
+            return c.json(
+              {
+                error: "payload_too_large",
+                message: "Page capture request body exceeds maximum size",
+                correlationId,
+              },
+              413,
+            );
+          }
+          rawText = bodyRead.text;
+        } else {
+          rawText = await c.req.text();
+        }
         if (rawText.trim().length === 0) {
           rawInput = {};
         } else {
@@ -208,6 +356,7 @@ export function createRestApp(
         feedFetcher,
         telegramDeps,
         mediaDeps,
+        extensionAuthDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: billingDeps?.nowMs,
       });

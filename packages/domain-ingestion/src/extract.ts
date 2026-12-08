@@ -20,6 +20,7 @@ import {
   verifyRehostImageBytes,
 } from "@almetia/connectors";
 import {
+  formatMediaRef,
   MAX_MEDIA_BYTES,
   type MediaMime,
   parseMediaRef,
@@ -1718,9 +1719,12 @@ export interface ExtractedDocument {
   readonly sanitizedHtml: string;
   readonly wordCount: number;
   readonly contentHash: string;
-  readonly extractedWith: "defuddle" | "defuddle_playwright" | "youtube_oembed";
+  readonly extractedWith:
+    "defuddle" | "defuddle_dom" | "defuddle_playwright" | "youtube_oembed";
   readonly imageUrls: readonly string[];
   readonly embeddedMedia?: readonly ExtractedEmbeddedMedia[] | undefined;
+  readonly boundMediaIds?: readonly string[] | undefined;
+  readonly effectiveBaseUrl?: string | undefined;
   readonly documentKind?: "web" | "video";
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
@@ -4037,6 +4041,7 @@ function hasNonContentSvgAncestor(element: SvgDomElement): boolean {
 async function normalizeHtmlImagesForDefuddle(
   html: string,
   baseUrl: string,
+  preferredUploadedUrls?: ReadonlySet<string>,
 ): Promise<{
   readonly html: string;
   readonly effectiveBaseUrl: string;
@@ -4104,14 +4109,48 @@ async function normalizeHtmlImagesForDefuddle(
       }
     }
     let chosen: string | null = null;
-    for (const candidate of rawCandidates) {
-      const resolved = resolveSafeHttpUrlForDefuddle(
-        candidate,
-        effectiveBaseUrl,
-      );
-      if (resolved !== null) {
-        chosen = resolved;
-        break;
+    if (preferredUploadedUrls !== undefined && preferredUploadedUrls.size > 0) {
+      const uploadedCheckList: string[] = [];
+      if (imgSrcAttr !== null && imgSrcAttr.trim().length > 0) {
+        uploadedCheckList.push(imgSrcAttr.trim());
+      }
+      if (existingSrc !== null) {
+        uploadedCheckList.push(existingSrc);
+      }
+      for (const attr of [
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+      ] as const) {
+        const val = img.getAttribute(attr)?.trim();
+        if (val !== undefined && val.length > 0) uploadedCheckList.push(val);
+      }
+      uploadedCheckList.push(...rawCandidates);
+      for (const candidate of uploadedCheckList) {
+        const resolved = resolveSafeHttpUrlForDefuddle(
+          candidate,
+          effectiveBaseUrl,
+        );
+        if (
+          resolved !== null &&
+          (preferredUploadedUrls.has(candidate) ||
+            preferredUploadedUrls.has(resolved))
+        ) {
+          chosen = resolved;
+          break;
+        }
+      }
+    }
+    if (chosen === null) {
+      for (const candidate of rawCandidates) {
+        const resolved = resolveSafeHttpUrlForDefuddle(
+          candidate,
+          effectiveBaseUrl,
+        );
+        if (resolved !== null) {
+          chosen = resolved;
+          break;
+        }
       }
     }
     if (chosen !== null) {
@@ -4247,12 +4286,16 @@ async function normalizeHtmlImagesForDefuddle(
   };
 }
 
-async function runDefuddle(html: string, url: string) {
+async function runDefuddle(
+  html: string,
+  url: string,
+  preferredUploadedUrls?: ReadonlySet<string>,
+) {
   const {
     html: normalizedHtml,
     effectiveBaseUrl,
     embeddedByPlaceholder,
-  } = await normalizeHtmlImagesForDefuddle(html, url);
+  } = await normalizeHtmlImagesForDefuddle(html, url, preferredUploadedUrls);
   const result = await Defuddle(normalizedHtml, url, {
     separateMarkdown: true,
   });
@@ -4304,6 +4347,342 @@ export function scrubSanitizedHtmlRemoteImages(
 }
 
 const MIN_USABLE_WORDS = 25;
+
+const UNTRUSTED_INTERNAL_MEDIA_URI_RE =
+  /\b(?:almetia-media|almetia-inline-media|almetia-cid|almetia-epub-asset):/i;
+
+const UNTRUSTED_DOM_URL_ATTRS = new Set([
+  "src",
+  "href",
+  "cite",
+  "srcset",
+  "data-src",
+  "data-original",
+  "data-lazy-src",
+  "data-srcset",
+  "data-lazy-srcset",
+  "poster",
+  "xlink:href",
+]);
+
+function stripUntrustedInternalMediaFromDom(html: string): string {
+  const { document } = parseHTML(html);
+  for (const el of document.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "data-almetia-media" ||
+        lower === "data-almetia-retry-url"
+      ) {
+        el.removeAttribute(name);
+        continue;
+      }
+      if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
+        const val = el.getAttribute(name) ?? "";
+        if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
+          el.removeAttribute(name);
+        }
+      }
+    }
+  }
+  return document.toString();
+}
+
+function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
+  if (html.trim().length === 0) return html;
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${html}</body></html>`,
+  );
+  const body = document.body;
+  if (body === null) return "";
+  const elementsToRemove: { remove(): void }[] = [];
+  for (const el of body.querySelectorAll("*")) {
+    let removedImgSource = false;
+    for (const name of el.getAttributeNames()) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "data-almetia-media" ||
+        lower === "data-almetia-retry-url"
+      ) {
+        el.removeAttribute(name);
+        removedImgSource = true;
+        continue;
+      }
+      if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
+        const val = el.getAttribute(name) ?? "";
+        if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
+          el.removeAttribute(name);
+          if (lower === "src") {
+            removedImgSource = true;
+          }
+        }
+      }
+    }
+    if (
+      removedImgSource &&
+      el.tagName.toLowerCase() === "img" &&
+      el.getAttribute("src") === null &&
+      el.getAttribute("data-almetia-media") === null &&
+      el.getAttribute("data-almetia-retry-url") === null
+    ) {
+      elementsToRemove.push(el);
+    }
+  }
+  for (const el of elementsToRemove) {
+    el.remove();
+  }
+  return body.innerHTML.trim();
+}
+
+function stripUntrustedMediaRefsFromMarkdown(markdown: string): string {
+  const occurrences = [
+    ...scanMarkdownImageOccurrences(markdown, {
+      includeSchemes: ["almetia-media:"],
+    }),
+  ].sort((a, b) => a.fullStart - b.fullStart || b.fullEnd - a.fullEnd);
+  if (occurrences.length === 0) return markdown;
+  let out = "";
+  let cursor = 0;
+  for (const occ of occurrences) {
+    if (occ.fullStart < cursor) continue;
+    out += markdown.slice(cursor, occ.fullStart);
+    let replacement = "";
+    if (occ.labelEnd >= occ.fullStart + 2 && occ.labelEnd < occ.destStart) {
+      const rawAlt = markdown
+        .slice(occ.fullStart + 2, occ.labelEnd)
+        .replace(/\\([\\`*_{}[\]()#+\-.!<>~|])/g, "$1");
+      replacement = rawAlt.replace(/([\\`*_{}[\]()#+\-.!<>~|])/g, "\\$1");
+    }
+    out += replacement;
+    cursor = occ.fullEnd;
+  }
+  out += markdown.slice(cursor);
+  return trimMarkdownEdges(out);
+}
+
+function extractBoundMediaIdsFromSanitizedHtml(
+  html: string,
+): readonly string[] {
+  if (!html.includes("data-almetia-media")) return [];
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${html}</body></html>`,
+  );
+  const ids = new Set<string>();
+  for (const el of document.querySelectorAll("img[data-almetia-media]")) {
+    const raw = el.getAttribute("data-almetia-media")?.trim() ?? "";
+    const parsed = parseMediaRef(`almetia-media:${raw}`);
+    if (parsed !== null) {
+      ids.add(parsed);
+    }
+  }
+  return Array.from(ids);
+}
+
+/** Removes dropped or unauthorized `almetia-media` references from sanitized HTML. */
+export function stripMediaIdsFromSanitizedHtml(
+  html: string,
+  droppedMediaIds: ReadonlySet<string>,
+): string {
+  if (droppedMediaIds.size === 0 || html.trim().length === 0) {
+    return html;
+  }
+  const droppedLower = new Set<string>();
+  for (const id of droppedMediaIds) {
+    droppedLower.add(id.toLowerCase());
+  }
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${html}</body></html>`,
+  );
+  const body = document.body;
+  if (body === null) return "";
+  const elementsToRemove: { remove(): void }[] = [];
+  for (const el of body.querySelectorAll("*")) {
+    let removedMediaSource = false;
+    const dataMedia = el.getAttribute("data-almetia-media");
+    if (dataMedia !== null) {
+      const parsed = parseMediaRef(`almetia-media:${dataMedia.trim()}`);
+      if (parsed === null || droppedLower.has(parsed.toLowerCase())) {
+        el.removeAttribute("data-almetia-media");
+        removedMediaSource = true;
+      }
+    }
+    for (const attrName of ["src", "href", "cite"] as const) {
+      const val = el.getAttribute(attrName);
+      if (val === null) continue;
+      const parsed = parseMediaRef(val.trim());
+      if (parsed !== null && droppedLower.has(parsed.toLowerCase())) {
+        el.removeAttribute(attrName);
+        if (attrName === "src") {
+          removedMediaSource = true;
+        }
+      }
+    }
+    if (
+      removedMediaSource &&
+      el.tagName.toLowerCase() === "img" &&
+      el.getAttribute("src") === null &&
+      el.getAttribute("data-almetia-media") === null &&
+      el.getAttribute("data-almetia-retry-url") === null
+    ) {
+      elementsToRemove.push(el);
+    }
+  }
+  for (const el of elementsToRemove) {
+    el.remove();
+  }
+  return body.innerHTML.trim();
+}
+
+export interface ExtractHtmlUploadedMediaEntry {
+  readonly sourceUrl: string;
+  readonly mediaId: string;
+}
+
+export interface ExtractHtmlInput {
+  readonly url: string;
+  readonly html: string;
+  readonly fallbackTitle?: string | null | undefined;
+  readonly uploadedMedia?: readonly ExtractHtmlUploadedMediaEntry[] | undefined;
+}
+
+/** Extracts clean Markdown, sanitized HTML, and media refs from client-supplied DOM HTML with zero network calls. */
+export async function extractHtml(
+  input: ExtractHtmlInput,
+): Promise<ExtractedDocument> {
+  const parsedUrl = new URL(input.url.trim());
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new IngestionError({
+      url: input.url,
+      stage: "extract",
+      message: "Page URL must use http or https",
+      code: "blocked_target",
+    });
+  }
+  parsedUrl.hash = "";
+  parsedUrl.username = "";
+  parsedUrl.password = "";
+  const extractionBaseUrl = parsedUrl.href;
+  const canonicalUrl = canonicalizeUrl(extractionBaseUrl);
+  const cleanedDom = stripUntrustedInternalMediaFromDom(input.html);
+
+  const uploadedEntries = input.uploadedMedia ?? [];
+  const preferredUploadedUrls = new Set<string>();
+  for (const entry of uploadedEntries) {
+    const trimmed = entry.sourceUrl.trim();
+    if (trimmed.length === 0) continue;
+    preferredUploadedUrls.add(trimmed);
+    const resolved = resolveSafeHttpUrlForDefuddle(trimmed, extractionBaseUrl);
+    if (resolved !== null) {
+      preferredUploadedUrls.add(resolved);
+    }
+  }
+
+  const extracted = await runDefuddle(
+    cleanedDom,
+    extractionBaseUrl,
+    preferredUploadedUrls.size > 0 ? preferredUploadedUrls : undefined,
+  );
+
+  let markdown = stripUntrustedMediaRefsFromMarkdown(extracted.markdown);
+  let sanitizedHtml = stripUntrustedInternalMediaFromSanitizedHtml(
+    extracted.sanitizedHtml,
+  );
+  const boundMediaIdSet = new Set<string>();
+
+  if (uploadedEntries.length > 0) {
+    const rewrites = new Map<string, string>();
+    for (const entry of uploadedEntries) {
+      const trimmed = entry.sourceUrl.trim();
+      const mediaRef = formatMediaRef(entry.mediaId);
+      if (parseMediaRef(mediaRef) === null || trimmed.length === 0) continue;
+      if (!rewrites.has(trimmed)) {
+        rewrites.set(trimmed, mediaRef);
+      }
+      const resolved = resolveSafeHttpUrlForDefuddle(
+        trimmed,
+        extracted.effectiveBaseUrl,
+      );
+      if (resolved !== null && !rewrites.has(resolved)) {
+        rewrites.set(resolved, mediaRef);
+      }
+    }
+
+    if (rewrites.size > 0) {
+      const mdResult = rewriteMarkdownImageUrlsWithApplied(markdown, rewrites);
+      markdown = mdResult.markdown;
+      for (const appliedUrl of mdResult.appliedUrls) {
+        const rewrittenUri = rewrites.get(appliedUrl);
+        const mediaId =
+          rewrittenUri !== undefined ? parseMediaRef(rewrittenUri) : null;
+        if (mediaId !== null) {
+          boundMediaIdSet.add(mediaId);
+        }
+      }
+
+      if (sanitizedHtml.length > 0) {
+        const allHtmlUrls = extractHtmlImageUrls(
+          sanitizedHtml,
+          extracted.effectiveBaseUrl,
+        );
+        const preserveRemoteUrls = new Set<string>();
+        for (const candidateUrl of allHtmlUrls) {
+          if (!rewrites.has(candidateUrl)) {
+            preserveRemoteUrls.add(candidateUrl);
+          }
+        }
+        sanitizedHtml = scrubSanitizedHtmlRemoteImages(
+          sanitizedHtml,
+          rewrites,
+          preserveRemoteUrls,
+          extracted.effectiveBaseUrl,
+        );
+        for (const mediaId of extractBoundMediaIdsFromSanitizedHtml(
+          sanitizedHtml,
+        )) {
+          boundMediaIdSet.add(mediaId);
+        }
+      }
+    }
+  }
+
+  const fallbackTitle = input.fallbackTitle?.trim();
+  const title =
+    extracted.title === extractionBaseUrl
+      ? fallbackTitle !== undefined && fallbackTitle.length > 0
+        ? fallbackTitle
+        : canonicalUrl
+      : extracted.title;
+  const contentHash = createHash("sha256")
+    .update(markdown, "utf8")
+    .digest("hex");
+  const markdownImageUrls = extractMarkdownImageUrls(markdown);
+  const htmlImageUrls =
+    sanitizedHtml.length > 0
+      ? extractHtmlImageUrls(sanitizedHtml, extracted.effectiveBaseUrl)
+      : [];
+  const imageUrls = Array.from(
+    new Set([...markdownImageUrls, ...htmlImageUrls]),
+  );
+
+  return {
+    canonicalUrl,
+    title,
+    author: extracted.author,
+    markdown,
+    sanitizedHtml,
+    wordCount: extracted.wordCount,
+    contentHash,
+    extractedWith: "defuddle_dom",
+    imageUrls,
+    effectiveBaseUrl: extracted.effectiveBaseUrl,
+    ...(extracted.embeddedMedia.length > 0
+      ? { embeddedMedia: extracted.embeddedMedia }
+      : {}),
+    ...(boundMediaIdSet.size > 0
+      ? { boundMediaIds: Array.from(boundMediaIdSet) }
+      : {}),
+  };
+}
 
 export function extractUrl(
   rawUrl: string,

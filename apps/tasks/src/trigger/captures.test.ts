@@ -8,11 +8,13 @@ import {
   captureEvents,
   captureUploads,
   chunks,
-  documents,
+  documentMediaLinks,
   documentSnapshots,
+  documents,
   highlights,
   knowledgeLinks,
   notes,
+  projectItems,
   projects,
   recallCards,
   type SpaceDb,
@@ -26,7 +28,7 @@ import {
 } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Layer } from "effect";
 import {
   executeCaptureReplay,
@@ -4220,5 +4222,885 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test("B09 page_as_seen creates and appends Snapshots with zero fetches, upgrades blocked_target, preserves Highlights and user titles, strips spoofed media, and dispatches rehost [control:b09-page-replay] [criterion:B09-REPLAY-1] [criterion:B09-REPLAY-2]", async () => {
+    const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
+    const url = `https://paywall.example.test/b09-article-${uniq}`;
+    const uploadedMediaId = randomUUID();
+    const victimMediaId = randomUUID();
+    let fetchCalls = 0;
+    const throwingWebFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        fetchCalls += 1;
+        throw new Error("page_as_seen must never fetch remote HTML");
+      },
+    });
+    const transport = createInMemoryJobTransport();
+
+    const [proj] = await spaceDb.db
+      .insert(projects)
+      .values({ spaceId, name: `B09 Proj ${uniq}` })
+      .returning({ id: projects.id });
+    if (proj === undefined) throw new Error("Expected Project");
+
+    await spaceDb.client`
+      insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+      values (${uploadedMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${uploadedMediaId}`}, ${createHash("sha256").update(`b09-hero-${uniq}`).digest("hex")}, 'image/png', 120, 10, 10, 'clip', 'ready')
+    `;
+
+    const html1 = `<!doctype html>
+      <html>
+        <head><title>Paywalled Deep Dive</title></head>
+        <body>
+          <article>
+            <h1>Paywalled Deep Dive</h1>
+            <p>First paragraph of authenticated paywalled research with detailed analysis and enough words for Defuddle extraction.</p>
+            <p><img src="https://paywall.example.test/hero.png" srcset="https://paywall.example.test/hero-2x.png 2x" alt="Uploaded Hero"></p>
+            <p><img src="almetia-media:${victimMediaId}" data-almetia-media="${victimMediaId}" alt="Spoofed"><script>alert(1)</script></p>
+            <figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 90" width="180" height="90"><title>diagram.svg</title><rect width="180" height="90" fill="#ffffff"/><text x="90" y="50" text-anchor="middle">Flow</text></svg></figure>
+            <p><img src="https://cdn.example.test/remote-chart.jpg" alt="Remote Chart"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const claim1 = randomUUID();
+    const seeded1 = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [upload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "web_clip",
+            filename: "page.html",
+            contentType: "text/html",
+            byteSize: Buffer.byteLength(html1, "utf8"),
+            sha256: createHash("sha256").update(html1, "utf8").digest("hex"),
+            contentText: html1,
+          })
+          .returning({ id: captureUploads.id });
+        if (upload === undefined) throw new Error("Expected capture upload");
+        const payload = {
+          kind: "web_clip",
+          mode: "page_as_seen",
+          url,
+          title: "Fallback Title",
+          readingStatus: "inbox",
+          requestedProjectId: proj.id,
+          fallbackToInbox: true,
+          uploadedMedia: [
+            {
+              sourceUrl: "https://paywall.example.test/hero.png",
+              mediaId: uploadedMediaId,
+            },
+          ],
+          remoteMediaUrls: [
+            "https://cdn.example.test/remote-chart.jpg",
+            "https://non-dom.example.test/unused.png",
+          ],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id, destination_project_id)
+          values (${spaceId}::uuid, 'web_clip', ${`b09-page-1-${uniq}`}, ${`d1-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid, ${proj.id}::uuid)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claim1}::uuid, 300)
+        `);
+        return { eventId };
+      },
+    );
+
+    const out1 = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded1.eventId, claimToken: claim1 },
+      {
+        spaceDb,
+        webFetchLayer: throwingWebFetchLayer,
+        jobTransport: transport,
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out1.outcome).toBe("completed");
+    expect(fetchCalls).toBe(0);
+    if (
+      out1.outcome !== "completed" ||
+      out1.resultDocumentId === undefined ||
+      out1.resultDocumentId === null
+    ) {
+      throw new Error("Expected completed page_as_seen replay");
+    }
+    const docId = out1.resultDocumentId;
+
+    const [docAfter1] = await spaceDb.db
+      .select()
+      .from(documents)
+      .where(eq(documents.id, docId));
+    expect(docAfter1?.fetchStatus).toBe("ready");
+    expect(docAfter1?.fetchError).toBeNull();
+
+    const snapsAfter1 = await spaceDb.db
+      .select()
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, docId));
+    expect(snapsAfter1).toHaveLength(1);
+    const snap1 = snapsAfter1[0];
+    expect(snap1?.extractedWith).toBe("defuddle_dom");
+    expect(snap1?.markdownContent).toContain(
+      `almetia-media:${uploadedMediaId}`,
+    );
+    expect(snap1?.markdownContent).toContain(
+      "https://cdn.example.test/remote-chart.jpg",
+    );
+    expect(snap1?.markdownContent).not.toContain(victimMediaId);
+    expect(snap1?.markdownContent).not.toContain("alert(1)");
+    expect(snap1?.markdownContent).not.toContain("non-dom.example.test");
+    expect(snap1?.markdownContent).not.toContain("hero-2x.png");
+    expect(snap1?.sanitizedHtml).toContain(
+      `data-almetia-media="${uploadedMediaId}"`,
+    );
+    expect(snap1?.sanitizedHtml).not.toContain(victimMediaId);
+    expect(snap1?.sanitizedHtml).not.toContain("<script");
+
+    const linksAfter1 = await spaceDb.db
+      .select({ mediaId: documentMediaLinks.mediaId })
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.documentId, docId));
+    expect(linksAfter1.map((l) => l.mediaId)).toContain(uploadedMediaId);
+    expect(linksAfter1.length).toBeGreaterThanOrEqual(2);
+
+    const memberships = await spaceDb.db
+      .select({ projectId: projectItems.projectId })
+      .from(projectItems)
+      .where(eq(projectItems.documentId, docId));
+    expect(memberships.map((m) => m.projectId)).toContain(proj.id);
+
+    const rehostRuns1 = transport.runs.filter(
+      (r) =>
+        r.taskId === "document.rehost_media" && r.payload.documentId === docId,
+    );
+    expect(rehostRuns1).toHaveLength(1);
+
+    await spaceDb.client`
+      update public.documents
+         set title = 'User Custom Title',
+             brain_status = 'evergreen',
+             reading_status = 'later',
+             reading_progress = 0.72,
+             fetch_status = 'failed',
+             fetch_error = 'blocked_target',
+             metadata = jsonb_set(coalesce(metadata, '{}'::jsonb), '{titleSource}', '"user"'::jsonb)
+       where id = ${docId}::uuid
+    `;
+    const highlightText = "First paragraph of authenticated paywalled research";
+    const [hl] = await spaceDb.db
+      .insert(highlights)
+      .values({
+        spaceId,
+        documentId: docId,
+        text: highlightText,
+        contentHash: createHash("sha256").update(`hl-${uniq}`).digest("hex"),
+      })
+      .returning({ id: highlights.id });
+    if (hl === undefined) throw new Error("Expected highlight");
+    await spaceDb.db.insert(chunks).values({
+      spaceId,
+      documentId: docId,
+      highlightId: hl.id,
+      chunkIndex: 0,
+      content: highlightText,
+      anchor: { kind: "highlight" },
+    });
+
+    const html2 = `<!doctype html>
+      <html>
+        <head><title>Updated Page Title</title></head>
+        <body>
+          <article>
+            <h1>Updated Page Title</h1>
+            <p>Second clip revision saved with clean prose and zero external images so no rehost job is dispatched.</p>
+          </article>
+        </body>
+      </html>`;
+    const claim2 = randomUUID();
+    const seeded2 = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [upload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "web_clip",
+            filename: "page.html",
+            contentType: "text/html",
+            byteSize: Buffer.byteLength(html2, "utf8"),
+            sha256: createHash("sha256").update(html2, "utf8").digest("hex"),
+            contentText: html2,
+          })
+          .returning({ id: captureUploads.id });
+        if (upload === undefined) throw new Error("Expected second upload");
+        const payload = {
+          kind: "web_clip",
+          mode: "page_as_seen",
+          url,
+          readingStatus: "inbox",
+          fallbackToInbox: true,
+          uploadedMedia: [],
+          remoteMediaUrls: [],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+          values (${spaceId}::uuid, 'web_clip', ${`b09-page-2-${uniq}`}, ${`d2-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claim2}::uuid, 300)
+        `);
+        return { eventId };
+      },
+    );
+
+    const out2 = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded2.eventId, claimToken: claim2 },
+      {
+        spaceDb,
+        webFetchLayer: throwingWebFetchLayer,
+        jobTransport: transport,
+      },
+    );
+    expect(out2.outcome).toBe("completed");
+    if (out2.outcome === "completed") {
+      expect(out2.resultDocumentId).toBe(docId);
+    }
+    expect(fetchCalls).toBe(0);
+
+    const [docAfter2] = await spaceDb.db
+      .select()
+      .from(documents)
+      .where(eq(documents.id, docId));
+    expect(docAfter2?.fetchStatus).toBe("ready");
+    expect(docAfter2?.fetchError).toBeNull();
+    expect(docAfter2?.title).toBe("User Custom Title");
+    expect(docAfter2?.brainStatus).toBe("evergreen");
+    expect(docAfter2?.readingStatus).toBe("later");
+    expect(docAfter2?.readingProgress).toBeCloseTo(0.72, 2);
+
+    const snapsAfter2 = await spaceDb.db
+      .select()
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, docId));
+    expect(snapsAfter2).toHaveLength(2);
+
+    const liveHighlightChunks = await spaceDb.db
+      .select({ id: chunks.id })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, docId),
+          isNotNull(chunks.highlightId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(liveHighlightChunks).toHaveLength(1);
+
+    const liveDocChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, docId),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(
+      liveDocChunks.some((c) => c.content.includes("Second clip revision")),
+    ).toBe(true);
+
+    const rehostRuns2 = transport.runs.filter(
+      (r) =>
+        r.taskId === "document.rehost_media" && r.payload.documentId === docId,
+    );
+    expect(rehostRuns2).toHaveLength(1);
+  });
+
+  test("B09 page_as_seen enforces 200-media cap under lock and drops foreign, pending, or expired uploadedMedia without failing text save [criterion:B09-REPLAY-3]", async () => {
+    const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
+    const OTHER_USER = "aaaa8199-1111-4111-8111-111111111111";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${OTHER_USER}, ${`b09-other-${uniq}@almetia.test`})
+      on conflict (id) do nothing
+    `;
+    try {
+      const [otherSpace] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, OTHER_USER));
+      if (otherSpace === undefined) throw new Error("Expected other Space");
+
+      const url = `https://cap.example.test/b09-200cap-${uniq}`;
+      const [doc] = await spaceDb.db
+        .insert(documents)
+        .values({
+          spaceId,
+          kind: "web",
+          title: "Cap Doc",
+          canonicalUrl: url,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+        })
+        .returning({ id: documents.id });
+      if (doc === undefined) throw new Error("Expected cap doc");
+
+      const [existingSnap] = await spaceDb.db
+        .insert(documentSnapshots)
+        .values({
+          spaceId,
+          documentId: doc.id,
+          markdownContent: "Initial body",
+          sanitizedHtml: "<p>Initial body</p>",
+          extractedWith: "defuddle",
+          contentHash: createHash("sha256")
+            .update(`init-${uniq}`)
+            .digest("hex"),
+        })
+        .returning({ id: documentSnapshots.id });
+      if (existingSnap === undefined) throw new Error("Expected initial snap");
+
+      const existingIds: string[] = [];
+      for (let i = 0; i < 199; i += 1) {
+        const mediaId = randomUUID();
+        existingIds.push(mediaId);
+        await spaceDb.client`
+          insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+          values (${mediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${mediaId}`}, ${createHash("sha256").update(`cap-existing-${uniq}-${i}`).digest("hex")}, 'image/png', 64, 8, 8, 'clip', 'ready')
+        `;
+        await spaceDb.client`
+          insert into public.document_media_links (space_id, media_id, document_id, snapshot_id)
+          values (${spaceId}::uuid, ${mediaId}::uuid, ${doc.id}::uuid, ${existingSnap.id}::uuid)
+        `;
+      }
+
+      const foreignMediaId = randomUUID();
+      const pendingMediaId = randomUUID();
+      const expiredMediaId = randomUUID();
+      const newMediaIds = Array.from({ length: 5 }, () => randomUUID());
+
+      await spaceDb.client`
+        insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+        values (${foreignMediaId}::uuid, ${otherSpace.id}::uuid, ${`${otherSpace.id}/${foreignMediaId}`}, ${createHash("sha256").update(`cap-foreign-${uniq}`).digest("hex")}, 'image/png', 64, 8, 8, 'clip', 'ready')
+      `;
+      await spaceDb.client`
+        insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status, expires_at)
+        values
+          (${pendingMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${pendingMediaId}`}, null, 'image/png', 64, null, null, 'clip', 'pending', now() + interval '1 hour'),
+          (${expiredMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${expiredMediaId}`}, ${createHash("sha256").update(`cap-expired-${uniq}`).digest("hex")}, 'image/png', 64, 8, 8, 'clip', 'ready', now() - interval '10 minutes')
+      `;
+      for (let i = 0; i < newMediaIds.length; i += 1) {
+        const id = newMediaIds[i] ?? "";
+        await spaceDb.client`
+          insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+          values (${id}::uuid, ${spaceId}::uuid, ${`${spaceId}/${id}`}, ${createHash("sha256").update(`cap-new-${uniq}-${i}`).digest("hex")}, 'image/png', 64, 8, 8, 'clip', 'ready')
+        `;
+      }
+
+      const html = `<!doctype html><html><body><article><h1>Media Cap Article</h1>
+        <p>Preserved article text survives even when media items are dropped at replay.</p>
+        <p><img src="https://cap.example.test/foreign.png" alt="Foreign"></p>
+        <p><img src="https://cap.example.test/pending.png" alt="Pending"></p>
+        <p><img src="https://cap.example.test/expired.png" alt="Expired"></p>
+        ${newMediaIds.map((_id, idx) => `<p><img src="https://cap.example.test/new-${idx}.png" alt="New ${idx}"></p>`).join("\n")}
+      </article></body></html>`;
+
+      const claimToken = randomUUID();
+      const eventId = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const [upload] = await tx
+            .insert(captureUploads)
+            .values({
+              spaceId,
+              provider: "web_clip",
+              filename: "page.html",
+              contentType: "text/html",
+              byteSize: Buffer.byteLength(html, "utf8"),
+              sha256: createHash("sha256").update(html, "utf8").digest("hex"),
+              contentText: html,
+            })
+            .returning({ id: captureUploads.id });
+          if (upload === undefined) throw new Error("Expected upload");
+          const payload = {
+            kind: "web_clip",
+            mode: "page_as_seen",
+            url,
+            readingStatus: "inbox",
+            fallbackToInbox: true,
+            uploadedMedia: [
+              {
+                sourceUrl: "https://cap.example.test/foreign.png",
+                mediaId: foreignMediaId,
+              },
+              {
+                sourceUrl: "https://cap.example.test/pending.png",
+                mediaId: pendingMediaId,
+              },
+              {
+                sourceUrl: "https://cap.example.test/expired.png",
+                mediaId: expiredMediaId,
+              },
+              ...newMediaIds.map((mediaId, idx) => ({
+                sourceUrl: `https://cap.example.test/new-${idx}.png`,
+                mediaId,
+              })),
+            ],
+            remoteMediaUrls: [],
+          };
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+            values (${spaceId}::uuid, 'web_clip', ${`b09-cap-${uniq}`}, ${`dcap-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+            returning id::text as id
+          `);
+          const id = String(Array.from(res)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+          `);
+          return id;
+        },
+      );
+
+      const out = await executeCaptureReplay(
+        { spaceId, captureEventId: eventId, claimToken },
+        { spaceDb },
+      );
+      expect(out.outcome).toBe("completed");
+
+      const [distinctCount] = await spaceDb.client<
+        { readonly count: number }[]
+      >`
+        select count(distinct media_id)::integer as count
+        from public.document_media_links
+        where space_id = ${spaceId}::uuid and document_id = ${doc.id}::uuid
+      `;
+      expect(distinctCount?.count).toBe(200);
+
+      const snaps = await spaceDb.db
+        .select()
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.documentId, doc.id));
+      const latestSnap = snaps.find((s) => s.id !== existingSnap.id);
+      expect(latestSnap).toBeDefined();
+      expect(latestSnap?.markdownContent).toContain("Preserved article text");
+      const admittedNewId = newMediaIds[0] ?? "";
+      expect(latestSnap?.markdownContent).toContain(
+        `almetia-media:${admittedNewId}`,
+      );
+      expect(latestSnap?.sanitizedHtml).toContain(
+        `data-almetia-media="${admittedNewId}"`,
+      );
+
+      for (const droppedId of [
+        foreignMediaId,
+        pendingMediaId,
+        expiredMediaId,
+        ...newMediaIds.slice(1),
+      ]) {
+        expect(latestSnap?.markdownContent).not.toContain(droppedId);
+        expect(latestSnap?.sanitizedHtml).not.toContain(droppedId);
+      }
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${OTHER_USER}`;
+    }
+  });
+
+  test("B09 page_as_seen handles concurrent first-time clips for the same canonical_url cleanly [criterion:B09-REPLAY-4]", async () => {
+    const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
+    const url = `https://race.example.test/concurrent-${uniq}`;
+    const htmlA = `<html><head><title>Concurrent Clip</title></head><body><article><h1>Concurrent Clip</h1><p>Concurrent writer A captured this full page article cleanly without network fetches.</p></article></body></html>`;
+    const htmlB = `<html><head><title>Concurrent Clip</title></head><body><article><h1>Concurrent Clip</h1><p>Concurrent writer B captured a second snapshot of the same canonical URL cleanly.</p></article></body></html>`;
+    const claimA = randomUUID();
+    const claimB = randomUUID();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const seedOne = async (suffix: string, html: string, claim: string) => {
+          const [upload] = await tx
+            .insert(captureUploads)
+            .values({
+              spaceId,
+              provider: "web_clip",
+              filename: "page.html",
+              contentType: "text/html",
+              byteSize: Buffer.byteLength(html, "utf8"),
+              sha256: createHash("sha256").update(html, "utf8").digest("hex"),
+              contentText: html,
+            })
+            .returning({ id: captureUploads.id });
+          if (upload === undefined) throw new Error("Expected race upload");
+          const payload = {
+            kind: "web_clip",
+            mode: "page_as_seen",
+            url,
+            readingStatus: "inbox",
+            fallbackToInbox: true,
+            uploadedMedia: [],
+            remoteMediaUrls: [],
+          };
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+            values (${spaceId}::uuid, 'web_clip', ${`b09-race-${suffix}-${uniq}`}, ${`drace-${suffix}-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+            returning id::text as id
+          `);
+          const eventId = String(Array.from(res)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claim}::uuid, 300)
+          `);
+          return eventId;
+        };
+        return {
+          eventA: await seedOne("a", htmlA, claimA),
+          eventB: await seedOne("b", htmlB, claimB),
+        };
+      },
+    );
+
+    const [resA, resB] = await Promise.all([
+      executeCaptureReplay(
+        { spaceId, captureEventId: seeded.eventA, claimToken: claimA },
+        { spaceDb },
+      ),
+      executeCaptureReplay(
+        { spaceId, captureEventId: seeded.eventB, claimToken: claimB },
+        { spaceDb },
+      ),
+    ]);
+    expect(resA.outcome).toBe("completed");
+    expect(resB.outcome).toBe("completed");
+    if (resA.outcome !== "completed" || resB.outcome !== "completed") {
+      throw new Error(
+        "Expected both concurrent page_as_seen clips to complete",
+      );
+    }
+    expect(resA.resultDocumentId).toBe(resB.resultDocumentId);
+
+    const docs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(eq(documents.spaceId, spaceId), eq(documents.canonicalUrl, url)),
+      );
+    expect(docs).toHaveLength(1);
+
+    const snaps = await spaceDb.db
+      .select({ id: documentSnapshots.id })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, docs[0]?.id ?? ""));
+    expect(snaps).toHaveLength(2);
+  });
+
+  test("B09 handles upload_purged with zero fetches, keeps url_only and legacy web_clip on executeCacheDocumentUrl, and fails lapsed Spaces cleanly [criterion:B09-REPLAY-5]", async () => {
+    const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
+    let fetchCount = 0;
+    const countingFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        fetchCount += 1;
+        return "<html><head><title>Fetched URL</title></head><body><article><h1>Fetched URL</h1><p>This url_only or legacy web_clip fetched cleanly over the network with sufficient prose.</p></article></body></html>";
+      },
+    });
+
+    const purgedClaim = randomUUID();
+    const urlOnlyClaim = randomUUID();
+    const legacyClaim = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const seedEvent = async (
+          key: string,
+          payload: Record<string, unknown>,
+          claim: string,
+        ) => {
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'web_clip', ${key}, ${`d-${key}`}, ${JSON.stringify(payload)}::jsonb)
+            returning id::text as id
+          `);
+          const id = String(Array.from(res)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claim}::uuid, 300)
+          `);
+          return id;
+        };
+        return {
+          purgedEvent: await seedEvent(
+            `b09-purged-${uniq}`,
+            {
+              kind: "web_clip",
+              mode: "page_as_seen",
+              url: `https://purged.example.test/${uniq}`,
+              readingStatus: "inbox",
+              fallbackToInbox: true,
+            },
+            purgedClaim,
+          ),
+          urlOnlyEvent: await seedEvent(
+            `b09-urlonly-${uniq}`,
+            {
+              kind: "web_clip",
+              mode: "url_only",
+              url: `https://urlonly.example.test/${uniq}`,
+              readingStatus: "inbox",
+              fallbackToInbox: true,
+            },
+            urlOnlyClaim,
+          ),
+          legacyEvent: await seedEvent(
+            `b09-legacy-${uniq}`,
+            {
+              kind: "web_clip",
+              url: `https://legacy.example.test/${uniq}`,
+              readingStatus: "inbox",
+              fallbackToInbox: true,
+            },
+            legacyClaim,
+          ),
+        };
+      },
+    );
+
+    const purgedOut = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.purgedEvent, claimToken: purgedClaim },
+      { spaceDb, webFetchLayer: countingFetchLayer },
+    );
+    expect(purgedOut.outcome).toBe("failed");
+    if (purgedOut.outcome === "failed") {
+      expect(purgedOut.errorCode).toBe("upload_purged");
+    }
+    expect(fetchCount).toBe(0);
+
+    const urlOnlyOut = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.urlOnlyEvent,
+        claimToken: urlOnlyClaim,
+      },
+      { spaceDb, webFetchLayer: countingFetchLayer },
+    );
+    expect(urlOnlyOut.outcome).toBe("completed");
+    expect(fetchCount).toBe(1);
+
+    const legacyOut = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.legacyEvent, claimToken: legacyClaim },
+      { spaceDb, webFetchLayer: countingFetchLayer },
+    );
+    expect(legacyOut.outcome).toBe("completed");
+    expect(fetchCount).toBe(2);
+
+    const LAPSED_USER = "aaaa8198-1111-4111-8111-111111111111";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${LAPSED_USER}, ${`b09-lapsed-${uniq}@almetia.test`})
+      on conflict (id) do nothing
+    `;
+    try {
+      const [lapsedSpace] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, LAPSED_USER));
+      if (lapsedSpace === undefined) throw new Error("Expected lapsed Space");
+
+      const lapsedHtml = `<html><body><article><h1>Lapsed</h1><p>Must not persist.</p></article></body></html>`;
+      const lapsedClaim = randomUUID();
+      const [lapsedUpload] = await spaceDb.db
+        .insert(captureUploads)
+        .values({
+          spaceId: lapsedSpace.id,
+          provider: "web_clip",
+          filename: "page.html",
+          contentType: "text/html",
+          byteSize: Buffer.byteLength(lapsedHtml, "utf8"),
+          sha256: createHash("sha256").update(lapsedHtml, "utf8").digest("hex"),
+          contentText: lapsedHtml,
+        })
+        .returning({ id: captureUploads.id });
+      const lapsedPayload = {
+        kind: "web_clip",
+        mode: "page_as_seen",
+        url: `https://lapsed.example.test/${uniq}`,
+        readingStatus: "inbox",
+        fallbackToInbox: true,
+      };
+      const [lapsedEvent] = await spaceDb.client<{ readonly id: string }[]>`
+        insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id, state, claim_token, lease_expires_at)
+        values (${lapsedSpace.id}::uuid, 'web_clip', ${`b09-lapsed-${uniq}`}, ${`dlapsed-${uniq}`}, ${JSON.stringify(lapsedPayload)}::jsonb, ${lapsedUpload?.id ?? null}::uuid, 'processing', ${lapsedClaim}::uuid, now() + interval '5 minutes')
+        returning id::text as id
+      `;
+      await spaceDb.client`
+        update public.spaces
+           set plan = 'lapsed', trial_ends_at = now() - interval '2 days'
+         where id = ${lapsedSpace.id}::uuid
+      `;
+
+      let storageUploads = 0;
+      const lapsedOut = await executeCaptureReplay(
+        {
+          spaceId: lapsedSpace.id,
+          captureEventId: lapsedEvent?.id ?? "",
+          claimToken: lapsedClaim,
+        },
+        {
+          spaceDb,
+          mediaStorage: {
+            uploadObject: async () => {
+              storageUploads += 1;
+              return { ok: true as const };
+            },
+            deleteObject: async () => ({
+              ok: true as const,
+              alreadyAbsent: false,
+            }),
+          },
+        },
+      );
+      expect(lapsedOut.outcome).toBe("failed");
+      if (lapsedOut.outcome === "failed") {
+        expect(lapsedOut.errorCode).toBe("space_lapsed");
+      }
+      expect(storageUploads).toBe(0);
+
+      const lapsedDocs = await spaceDb.db
+        .select({ id: documents.id })
+        .from(documents)
+        .where(eq(documents.spaceId, lapsedSpace.id));
+      expect(lapsedDocs).toHaveLength(0);
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${LAPSED_USER}`;
+    }
+  });
+
+  test("B09 page_as_seen uses preserved pageUrl for relative images while keeping canonicalUrl for Document identity [criterion:B09-REPLAY-1]", async () => {
+    const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
+    const canonicalUrl = `https://trailing.example.test/articles-${uniq}`;
+    const pageUrl = `${canonicalUrl}/`;
+    const uploadedMediaId = randomUUID();
+    const transport = createInMemoryJobTransport();
+
+    await spaceDb.client`
+      insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+      values (${uploadedMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${uploadedMediaId}`}, ${createHash("sha256").update(`b09-trailing-${uniq}`).digest("hex")}, 'image/png', 120, 10, 10, 'clip', 'ready')
+    `;
+
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Directory Article</title></head>
+        <body>
+          <article>
+            <h1>Trailing Directory Article</h1>
+            <p>Directory pages without a base tag must resolve relative images inside their own directory rather than the parent root.</p>
+            <p><img src="diagram.png" alt="Uploaded diagram"></p>
+            <p><img src="remote.png" alt="Remote diagram"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const claim = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [upload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "web_clip",
+            filename: "page.html",
+            contentType: "text/html",
+            byteSize: Buffer.byteLength(html, "utf8"),
+            sha256: createHash("sha256").update(html, "utf8").digest("hex"),
+            contentText: html,
+          })
+          .returning({ id: captureUploads.id });
+        if (upload === undefined) throw new Error("Expected capture upload");
+        const payload = {
+          kind: "web_clip",
+          mode: "page_as_seen",
+          url: canonicalUrl,
+          pageUrl,
+          readingStatus: "inbox",
+          fallbackToInbox: true,
+          uploadedMedia: [
+            {
+              sourceUrl: `${pageUrl}diagram.png`,
+              mediaId: uploadedMediaId,
+            },
+          ],
+          remoteMediaUrls: [`${pageUrl}remote.png`],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+          values (${spaceId}::uuid, 'web_clip', ${`b09-trailing-${uniq}`}, ${`dtrail-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claim}::uuid, 300)
+        `);
+        return { eventId };
+      },
+    );
+
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken: claim },
+      { spaceDb, jobTransport: transport },
+    );
+    expect(out.outcome).toBe("completed");
+    if (
+      out.outcome !== "completed" ||
+      out.resultDocumentId === undefined ||
+      out.resultDocumentId === null
+    ) {
+      throw new Error("Expected completed trailing-slash page_as_seen replay");
+    }
+
+    const [docRow] = await spaceDb.db
+      .select({ canonicalUrl: documents.canonicalUrl })
+      .from(documents)
+      .where(eq(documents.id, out.resultDocumentId));
+    expect(docRow?.canonicalUrl).toBe(canonicalUrl);
+
+    const [snap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, out.resultDocumentId));
+    expect(snap?.markdownContent).toContain(
+      `![Uploaded diagram](almetia-media:${uploadedMediaId})`,
+    );
+    expect(snap?.markdownContent).toContain(
+      `![Remote diagram](${pageUrl}remote.png)`,
+    );
+    expect(snap?.sanitizedHtml).toContain(
+      `data-almetia-media="${uploadedMediaId}"`,
+    );
+    expect(snap?.sanitizedHtml).toContain(
+      `data-almetia-retry-url="${pageUrl}remote.png"`,
+    );
   });
 });

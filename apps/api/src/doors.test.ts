@@ -227,6 +227,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/captures",
       "/captures/detail",
       "/captures/discard",
+      "/captures/page",
       "/captures/retry",
       "/captures/uploads",
       "/digests/preview",
@@ -2985,6 +2986,494 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       });
     } finally {
       await spaceDb.client`delete from auth.users where id = ${USER_REHOST}`;
+    }
+  });
+
+  test("serves captures.page across REST, tRPC, and MCP with atomic capture_uploads, projects:write, fallbackToInbox, 5 MB UTF-8 cap, and portalOnly isolation [control:b09-captures-page-doors] [criterion:B09-CAPTURE-1] [criterion:B09-CAPTURE-2] [criterion:B09-CAPTURE-3] [criterion:B09-CAPTURE-4] [criterion:B09-PARITY-1]", async () => {
+    const USER_CLIP = "f9000001-1111-4111-8111-111111111111";
+    const USER_OTHER = "f9000002-2222-4222-8222-222222222222";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_CLIP}, 'b09-clip@almetia.test'), (${USER_OTHER}, 'b09-other@almetia.test')
+      on conflict (id) do nothing
+    `;
+    try {
+      const [clipSpace] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, USER_CLIP));
+      const [otherSpace] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, USER_OTHER));
+      if (clipSpace === undefined || otherSpace === undefined) {
+        throw new Error("Expected Spaces for B09 captures.page test");
+      }
+
+      const jwtClip = await signUserJwt(USER_CLIP);
+      const patDocsOnly = "alm_pat_b09_docs_only_token_1234567890123456";
+      await spaceDb.client`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${clipSpace.id}::uuid, 'b09-docs-only', ${sha256Hex(patDocsOnly)}, ${["documents:write"]})
+      `;
+
+      const [projectRow] = await spaceDb.client<{ readonly id: string }[]>`
+        insert into public.projects (space_id, name)
+        values (${clipSpace.id}::uuid, 'Clip Target')
+        returning id::text as id
+      `;
+      const projectId = projectRow?.id ?? "";
+      const readyMediaId = "a9000001-1111-4111-8111-111111111111";
+      const foreignMediaId = "a9000002-2222-4222-8222-222222222222";
+      await spaceDb.client`
+        insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+        values
+          (${readyMediaId}::uuid, ${clipSpace.id}::uuid, ${`${clipSpace.id}/${readyMediaId}`}, ${"a".repeat(64)}, 'image/png', 120, 10, 10, 'clip', 'ready'),
+          (${foreignMediaId}::uuid, ${otherSpace.id}::uuid, ${`${otherSpace.id}/${foreignMediaId}`}, ${"b".repeat(64)}, 'image/png', 120, 10, 10, 'clip', 'ready')
+      `;
+
+      const transport = createInMemoryJobTransport();
+      const app = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: transport,
+      });
+
+      const mcpListResp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtClip}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 201, method: "tools/list" }),
+      });
+      const mcpToolsList = z
+        .object({
+          result: z.object({
+            tools: z.array(
+              z.object({
+                name: z.string(),
+                inputSchema: z.object({
+                  properties: z.record(z.string(), z.unknown()).optional(),
+                }),
+              }),
+            ),
+          }),
+        })
+        .parse(await mcpListResp.json()).result.tools;
+      const mcpTools = mcpToolsList.map((t) => t.name);
+      expect(mcpTools).toContain("captures_page");
+      expect(mcpTools).not.toContain("extension_inspect");
+      expect(mcpTools).not.toContain("extension_authorize");
+      const capturesPageTool = mcpToolsList.find(
+        (t) => t.name === "captures_page",
+      );
+      expect(
+        Object.keys(capturesPageTool?.inputSchema.properties ?? {}),
+      ).toEqual(
+        expect.arrayContaining([
+          "mode",
+          "url",
+          "html",
+          "uploadedMedia",
+          "remoteMediaUrls",
+          "projectId",
+        ]),
+      );
+
+      const forbiddenProj = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${patDocsOnly}`,
+        },
+        body: JSON.stringify({
+          mode: "url_only",
+          url: "https://example.invalid/no-proj-scope",
+          projectId,
+        }),
+      });
+      expect(forbiddenProj.status).toBe(403);
+
+      const missingProjStrict = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify({
+          mode: "page_as_seen",
+          url: "https://example.invalid/missing-proj",
+          projectId: "00000000-0000-4000-8000-000000000000",
+          fallbackToInbox: false,
+          html: "<article><p>Strict project check</p></article>",
+        }),
+      });
+      expect(missingProjStrict.status).toBe(404);
+
+      const foreignMediaResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify({
+          mode: "page_as_seen",
+          url: "https://example.invalid/foreign-media",
+          html: "<article><p>Foreign media check</p></article>",
+          uploadedMedia: [
+            {
+              sourceUrl: "https://example.invalid/a.png",
+              mediaId: foreignMediaId,
+            },
+          ],
+        }),
+      });
+      expect(foreignMediaResp.status).toBe(400);
+
+      const [uploadsAfterRejects] = await spaceDb.client<
+        { readonly count: number }[]
+      >`
+        select count(*)::integer as count
+        from public.capture_uploads
+        where space_id = ${clipSpace.id}::uuid
+      `;
+      expect(uploadsAfterRejects?.count).toBe(0);
+
+      const clipPayload = {
+        mode: "page_as_seen",
+        url: "https://example.invalid/page-one/#section",
+        title: "Page One",
+        projectId,
+        idempotencyKey: "b09-page-idem-1",
+        html: '<article><h1>Page One</h1><p>Content</p><img src="a.png"></article>',
+        uploadedMedia: [
+          {
+            sourceUrl: "https://example.invalid/page-one/a.png",
+            mediaId: readyMediaId,
+          },
+        ],
+        remoteMediaUrls: ["https://example.invalid/page-one/b.png"],
+      };
+      const firstClipResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify(clipPayload),
+      });
+      expect(firstClipResp.status).toBe(200);
+      const firstClip = z
+        .object({
+          captureEventId: z.uuid(),
+          uploadId: z.uuid(),
+          duplicate: z.boolean(),
+          jobQueued: z.boolean(),
+          resolvedToInbox: z.boolean(),
+        })
+        .parse(await firstClipResp.json());
+      expect(firstClip.duplicate).toBe(false);
+      expect(firstClip.jobQueued).toBe(true);
+      expect(firstClip.resolvedToInbox).toBe(false);
+
+      const [storedCaptureRow] = await spaceDb.client<
+        { readonly payload: Record<string, unknown> }[]
+      >`
+        select payload
+        from public.capture_events
+        where space_id = ${clipSpace.id}::uuid
+          and id = ${firstClip.captureEventId}::uuid
+      `;
+      expect(storedCaptureRow?.payload.url).toBe(
+        "https://example.invalid/page-one",
+      );
+      expect(storedCaptureRow?.payload.pageUrl).toBe(
+        "https://example.invalid/page-one/",
+      );
+
+      const replayRuns = transport.runs.filter(
+        (r) =>
+          r.taskId === "capture.replay" &&
+          r.payload.captureEventId === firstClip.captureEventId,
+      );
+      expect(replayRuns).toHaveLength(1);
+      expect(Object.keys(replayRuns[0]?.payload ?? {}).sort()).toEqual([
+        "captureEventId",
+        "claimToken",
+        "spaceId",
+      ]);
+
+      const dupClipResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify(clipPayload),
+      });
+      expect(dupClipResp.status).toBe(200);
+      expect(
+        z
+          .object({ captureEventId: z.uuid(), duplicate: z.boolean() })
+          .parse(await dupClipResp.json()),
+      ).toEqual({
+        captureEventId: firstClip.captureEventId,
+        duplicate: true,
+      });
+
+      const conflictClipResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify({
+          ...clipPayload,
+          html: "<article><p>Different HTML</p></article>",
+        }),
+      });
+      expect(conflictClipResp.status).toBe(409);
+
+      const [uploadsAfterDupAndConflict] = await spaceDb.client<
+        { readonly count: number }[]
+      >`
+        select count(*)::integer as count
+        from public.capture_uploads
+        where space_id = ${clipSpace.id}::uuid
+      `;
+      expect(uploadsAfterDupAndConflict?.count).toBe(1);
+
+      const fallbackResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify({
+          mode: "url_only",
+          url: "https://example.invalid/fallback-inbox",
+          projectId: "00000000-0000-4000-8000-000000000000",
+          fallbackToInbox: true,
+        }),
+      });
+      expect(fallbackResp.status).toBe(200);
+      expect(
+        z
+          .object({
+            resolvedToInbox: z.boolean(),
+            uploadId: z.null(),
+            mode: z.literal("url_only"),
+          })
+          .parse(await fallbackResp.json()).resolvedToInbox,
+      ).toBe(true);
+
+      const mcpCaptureResp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtClip}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 202,
+          method: "tools/call",
+          params: {
+            name: "captures_page",
+            arguments: {
+              mode: "url_only",
+              url: "https://example.invalid/mcp-page",
+            },
+          },
+        }),
+      });
+      expect(mcpCaptureResp.status).toBe(200);
+      expect(
+        z
+          .object({
+            result: z.object({
+              structuredContent: z.object({
+                jobQueued: z.boolean(),
+                mode: z.literal("url_only"),
+              }),
+            }),
+          })
+          .parse(await mcpCaptureResp.json()).result.structuredContent,
+      ).toEqual({ jobQueued: true, mode: "url_only" });
+
+      const mcpInvalidUrlOnly = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtClip}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 203,
+          method: "tools/call",
+          params: {
+            name: "captures_page",
+            arguments: {
+              mode: "url_only",
+              url: "https://example.invalid/mcp-bad-url-only",
+              html: "<p>Disallowed in url_only</p>",
+            },
+          },
+        }),
+      });
+      expect(mcpInvalidUrlOnly.status).toBe(200);
+      expect(
+        z
+          .object({ result: z.object({ isError: z.boolean() }) })
+          .parse(await mcpInvalidUrlOnly.json()).result.isError,
+      ).toBe(true);
+
+      const trpcCaptureResp = await app.request("/trpc/captures.page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify({
+          json: {
+            mode: "page_as_seen",
+            url: "https://example.invalid/trpc-page",
+            html: "<article><p>Saved over tRPC</p></article>",
+          },
+        }),
+      });
+      expect(trpcCaptureResp.status).toBe(200);
+      expect(
+        z
+          .object({
+            result: z.object({
+              data: z.object({
+                json: z.object({
+                  mode: z.literal("page_as_seen"),
+                  uploadId: z.uuid(),
+                  jobQueued: z.boolean(),
+                }),
+              }),
+            }),
+          })
+          .parse(await trpcCaptureResp.json()).result.data.json.jobQueued,
+      ).toBe(true);
+
+      const overWebClipUpload = await app.request("/v1/captures/uploads", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify({
+          provider: "web_clip",
+          filename: "huge.html",
+          contentType: "text/html",
+          contentText: "a".repeat(5 * 1024 * 1024 + 1),
+        }),
+      });
+      expect(overWebClipUpload.status).toBe(400);
+
+      const oversizedRawResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+          "content-length": String(13 * 1024 * 1024),
+        },
+        body: "{}",
+      });
+      expect(oversizedRawResp.status).toBe(413);
+
+      const escaped5MbHtml = `"`.repeat(4 * 1024 * 1024);
+      const escapedBody = JSON.stringify({
+        mode: "page_as_seen",
+        url: "https://example.invalid/escaped-4mb",
+        html: escaped5MbHtml,
+      });
+      expect(Buffer.byteLength(escapedBody, "utf8")).toBeGreaterThan(
+        5 * 1024 * 1024,
+      );
+      const escapedResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: escapedBody,
+      });
+      expect(escapedResp.status).toBe(200);
+
+      const failingTransport = {
+        trigger: async () => {
+          throw new Error("trigger unavailable");
+        },
+      };
+      const failApp = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: failingTransport,
+      });
+      const dispatchFailPayload = {
+        mode: "page_as_seen",
+        url: "https://example.invalid/dispatch-fail",
+        idempotencyKey: "b09-dispatch-fail-retry",
+        html: "<article><p>Keep upload for retry</p></article>",
+      };
+      const dispatchFailResp = await failApp.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify(dispatchFailPayload),
+      });
+      expect(dispatchFailResp.status).toBe(200);
+      const dispatchFail = z
+        .object({
+          captureEventId: z.uuid(),
+          uploadId: z.uuid(),
+          jobQueued: z.boolean(),
+        })
+        .parse(await dispatchFailResp.json());
+      expect(dispatchFail.jobQueued).toBe(false);
+      const [failedRow] = await spaceDb.client<
+        { readonly state: string; readonly error_code: string | null }[]
+      >`
+        select state, error_code
+        from public.capture_events
+        where id = ${dispatchFail.captureEventId}::uuid
+      `;
+      expect(failedRow).toEqual({
+        state: "failed",
+        error_code: "dispatch_failed",
+      });
+
+      const retryResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify(dispatchFailPayload),
+      });
+      expect(retryResp.status).toBe(200);
+      const retried = z
+        .object({
+          captureEventId: z.uuid(),
+          duplicate: z.boolean(),
+          jobQueued: z.boolean(),
+        })
+        .parse(await retryResp.json());
+      expect(retried).toEqual({
+        captureEventId: dispatchFail.captureEventId,
+        duplicate: false,
+        jobQueued: true,
+      });
+      const [reclaimedRow] = await spaceDb.client<
+        { readonly lease_seconds: number; readonly retry_count: number }[]
+      >`
+        select
+          extract(epoch from (lease_expires_at - now()))::integer as lease_seconds,
+          retry_count
+        from public.capture_events
+        where id = ${dispatchFail.captureEventId}::uuid
+      `;
+      expect(reclaimedRow?.retry_count).toBe(1);
+      expect(reclaimedRow?.lease_seconds ?? 0).toBeGreaterThan(60);
+    } finally {
+      await spaceDb.client`delete from auth.users where id in (${USER_CLIP}, ${USER_OTHER})`;
     }
   });
 });

@@ -8,7 +8,7 @@ delegate: on
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
 execute: none
-reviewed: 2026-12-07
+reviewed: 2026-12-08
 terms: [Space, Source, Document, Snapshot, Document Media, Highlight, Standalone Highlight, Project, Project Membership, Capture Event, Learning Enrolment, Review Event, Recall Card, Evergreen Note, Triage State, Brain State, Sync Cursor]
 ---
 
@@ -31,7 +31,7 @@ Four milestones resolve these seams in order across Web, Media Storage, Extensio
 
 Goal. A daily reader triages, edits WYSIWYG Markdown, reads rehosted images, reviews via hotkeys, clips from browsers, and shares on Geist mobile.
 Decision. Is Almetia ready for daily use across web, extensions, and mobile without UX, image, Markdown, or share blockers?
-Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk. Today 1 of 4 pass.
+Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk. Today 2 of 4 pass.
 
 ## Scope
 
@@ -79,25 +79,19 @@ Demo. A reader collapses the sidebar with `⌘B`, sees real Today counts, edits 
 
 ### M2 Imported Documents preserve images across storage, ingestion, Readers, and offline sync
 
-State. now
+State. exited
 Ticket. 10
 Demo. A saved web Document, newsletter, feed entry, and EPUB each display rehosted images in Web Reader without hotlinks or shifted Highlight offsets.
-Proof. `bun run test:e2e:experience-m2`
-Depends on. M1.
-Blocks.
-- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. done. Ticket. 134.
-- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. done. Ticket. 135.
-- B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. B08.md. Ticket. 136.
 
 ### M3 Chrome, Edge, and Firefox extensions sign in cleanly and clip pages with images and Highlights
 
-State. later
+State. now
 Ticket. 11
 Demo. A reader signs into the extension from the portal, clips a cookie-gated page with images into a Project, and highlights text.
+Proof. `bun run test:e2e:experience-m3`
 Depends on. M2.
-Fog. Chrome Web Store, Edge Add-ons, and Firefox AMO credentials and review screenshots wait on owner accounts.
 Blocks.
-- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Depends on. B06. Brief. stub. Ticket. 137.
+- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Brief. B09.md. Ticket. 137.
 - B10 Ship Chrome, Edge, and Firefox WebExtensions with `page_as_seen` default ON, Project picker, offline queue, sidepanel, and page Highlights. Lane. d. Depends on. B09. Brief. stub. Ticket. 138.
 - B11 Add dark-toolbar icons, privacy disclosures, Playwright MV3 E2E, and store zip CI. Lane. d. Depends on. B10. Brief. stub. Ticket. 139.
 
@@ -110,12 +104,12 @@ Depends on. M2.
 Fog. Physical iPhone Xcode signing credentials, Apple Sign-In service ID, and TestFlight release keys wait on owner accounts.
 Blocks.
 - B12 Generate mobile Geist light and dark tokens (`TS` and `Swift`), isolate `@expo/ui/swift-ui` to `.ios.tsx`, and add Sign in with Apple. Lane. e. Brief. stub. Ticket. 140.
-- B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B08, B12. Brief. stub. Ticket. 141.
+- B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B12. Brief. stub. Ticket. 141.
 - B14 Fix iOS Share target UUID, shared `classifySharedText`, `kind = 'image'` Document plus HEIC-to-JPEG Share, Android intent duplicates, and EAS checks. Lane. e. Depends on. B12. Brief. stub. Ticket. 142.
 
 ## Not yet specified
 
-- M2 (`B08`) and M3 to M4 (`B09` to `B14`) block briefs stay stubbed until their preceding blocks exit.
+- M3 (`B10` to `B11`) and M4 (`B12` to `B14`) block briefs stay stubbed until their preceding blocks exit.
 - Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, and Apple TestFlight remain at owner gates.
 
 ## Premises

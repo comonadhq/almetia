@@ -1,0 +1,412 @@
+{
+  "version": 1,
+  "change": "b09-s1",
+  "base": "f28d3e71fddb878e4ffdefe29ef26288a2073534",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "formal/B09ExtensionAuth.tla",
+      "obligation": "B09-AUTH-2"
+    },
+    {
+      "path": "formal/B09ExtensionAuth.cfg",
+      "obligation": "B09-AUTH-2"
+    },
+    {
+      "path": "formal/b09-extension-auth-contract.md",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "formal/b09-extension-auth-links.json",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261214000000_b09_extension_auth_and_page_capture.sql",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/08_capture_events.sql",
+      "obligation": "B09-SCHEMA-2"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/18_extension_auth.sql",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "tooling/schema-drift.test.ts",
+      "obligation": "B09-SCHEMA-3"
+    },
+    {
+      "path": "packages/schemas/src/captures.ts",
+      "obligation": "B09-CAPTURE-2"
+    },
+    {
+      "path": "packages/schemas/src/extension.ts",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/extension.test.ts",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/index.ts",
+      "obligation": "B09-SCHEMA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "obligation": "B09-REPLAY-2"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.test.ts",
+      "obligation": "B09-REPLAY-2"
+    },
+    {
+      "path": "apps/api/src/api/registry.ts",
+      "obligation": "B09-PARITY-1"
+    },
+    {
+      "path": "apps/api/src/app.ts",
+      "obligation": "B09-AUTH-6"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "B09-CAPTURE-1"
+    },
+    {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "B09-AUTH-6"
+    },
+    {
+      "path": "apps/api/src/serve.ts",
+      "obligation": "B09-AUTH-5"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "B09-CAPTURE-1"
+    },
+    {
+      "path": "apps/api/src/services/extension-auth.ts",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "apps/api/src/services/extension-auth.test.ts",
+      "obligation": "B09-AUTH-2"
+    },
+    {
+      "path": "apps/api/src/services/ingestion.ts",
+      "obligation": "B09-CAPTURE-2"
+    },
+    {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "B09-AUTH-3"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B09-CAPTURE-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B09-CAPTURE-1"
+    },
+    {
+      "path": "tooling/parity/doors.test.ts",
+      "obligation": "B09-PARITY-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "B09-REPLAY-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.test.ts",
+      "obligation": "B09-REPLAY-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.ts",
+      "obligation": "B09-REPLAY-2"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "apps/app/src/lib/extension-connect.ts",
+      "obligation": "B09-AUTH-5"
+    },
+    {
+      "path": "apps/app/src/components/settings/tokens-manager.tsx",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/extension-connect-consent.tsx",
+      "obligation": "B09-AUTH-5"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/extension/connect/layout.tsx",
+      "obligation": "B09-AUTH-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/extension/connect/page.tsx",
+      "obligation": "B09-AUTH-5"
+    },
+    {
+      "path": "apps/app/src/test/extension-connect.test.tsx",
+      "obligation": "B09-AUTH-5"
+    },
+    {
+      "path": "tooling/storage/page-capture.storage.test.ts",
+      "obligation": "B09-REPLAY-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/services/extension-auth.ts",
+      "symbol": "exchangeExtensionCode"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Document Media",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Agent Grant"
+    ],
+    "invariants": [
+      {
+        "name": "Every extension PKCE authorization code mints at most one 180-day PAT and can never be double-consumed",
+        "modelRef": "NoDoubleConsume"
+      },
+      {
+        "name": "Replaying an already consumed extension authorization code revokes its minted PAT per RFC 6749 section 4.1.2",
+        "modelRef": "ReplayRevokesMintedPat"
+      },
+      {
+        "name": "A verifier or redirect URI mismatch burns the matching authorization code on first failure without minting a PAT",
+        "modelRef": "MismatchBurnsCode"
+      },
+      {
+        "name": "Lapsed Spaces never mint a new extension PAT during authorization or token exchange",
+        "modelRef": "LapsedNeverMints"
+      },
+      {
+        "name": "Expired extension authorization codes never mint a PAT",
+        "modelRef": "ExpiredNeverMints"
+      },
+      {
+        "name": "Deleting a Space cascades and leaves zero orphan authorization codes or active PATs",
+        "modelRef": "DeletedSpaceNoOrphan"
+      },
+      {
+        "name": "Every issued extension authorization code binds strictly to an exact allowlisted HTTPS redirect URI",
+        "modelRef": "AllowlistOnly"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b09-extension-auth-links.json",
+      "criteria": [
+        "B09-SCHEMA-1",
+        "B09-SCHEMA-2",
+        "B09-SCHEMA-3",
+        "B09-AUTH-1",
+        "B09-AUTH-2",
+        "B09-AUTH-3",
+        "B09-AUTH-4",
+        "B09-AUTH-5",
+        "B09-AUTH-6",
+        "B09-CAPTURE-1",
+        "B09-CAPTURE-2",
+        "B09-CAPTURE-3",
+        "B09-CAPTURE-4",
+        "B09-PARITY-1",
+        "B09-REPLAY-1",
+        "B09-REPLAY-2",
+        "B09-REPLAY-3",
+        "B09-REPLAY-4",
+        "B09-REPLAY-5"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ExtensionAuthorizeInput",
+        "link": {
+          "path": "packages/schemas/src/extension.ts",
+          "symbol": "ExtensionAuthorizeInput"
+        }
+      },
+      {
+        "name": "ExtensionTokenExchangeSuccess",
+        "link": {
+          "path": "packages/schemas/src/extension.ts",
+          "symbol": "ExtensionTokenExchangeSuccess"
+        }
+      },
+      {
+        "name": "PageCaptureInput",
+        "link": {
+          "path": "packages/schemas/src/extension.ts",
+          "symbol": "PageCaptureInput"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parseExtensionRedirectAllowlist",
+        "from": "ExtensionAuthorizeInput",
+        "to": "ExtensionAuthorizeInput",
+        "link": {
+          "path": "packages/schemas/src/extension.ts",
+          "symbol": "parseExtensionRedirectAllowlist"
+        },
+        "effects": []
+      },
+      {
+        "name": "isAllowedExtensionRedirect",
+        "from": "ExtensionAuthorizeInput",
+        "to": "ExtensionTokenExchangeSuccess",
+        "link": {
+          "path": "packages/schemas/src/extension.ts",
+          "symbol": "isAllowedExtensionRedirect"
+        },
+        "effects": []
+      },
+      {
+        "name": "isAllowedExtensionCorsOrigin",
+        "from": "ExtensionAuthorizeInput",
+        "to": "PageCaptureInput",
+        "link": {
+          "path": "packages/schemas/src/extension.ts",
+          "symbol": "isAllowedExtensionCorsOrigin"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Extension redirect allowlisting fails closed under exact canonical HTTPS equality without URI normalization, and browser extension CORS origins derive deterministically from the allowlist with credentials disabled.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b09-extension-schemas"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b09-extension-auth"
+      }
+    ],
+    "typedWitness": "packages/schemas/src/extension.ts"
+  },
+  "abstraction": {
+    "hides": "Atomic PostgreSQL FOR UPDATE extension PKCE S256 code consumption, mismatch burn, RFC 6749 section 4.1.2 replay PAT revocation, per-IP pre-DB rate limiting, derived browser extension CORS, atomic capture_uploads plus capture_events idempotency, and zero-network Defuddle DOM extraction with 200-media-cap enforcement.",
+    "callersKnow": [
+      "Interactive owner sessions inspect and authorize allowlisted browser extension redirects at /extension/connect into single-use 120-second PKCE S256 codes that exchange at POST /v1/extension/token for independent 180-day scoped revocable PATs.",
+      "Owner-only 3-door captures.page stores up to 5 MB UTF-8 page HTML in capture_uploads atomically with capture_events.upload_id and dispatches IDs-only capture.replay.",
+      "executeCaptureReplay processes page_as_seen clips with zero page HTTP fetches, preserves existing Highlights, Highlight chunks, brain_status, reading_progress, and user titles on re-clip, enforces MAX_MEDIA_PER_DOCUMENT under documents FOR UPDATE, and queues document.rehost_media only for surviving external images."
+    ],
+    "deletionTest": "Removing FOR UPDATE locking or minted_token_id replay revocation allows concurrent double-minting or leaves stolen PATs active on replay; removing anti-spoof DOM scrubbing or documents FOR UPDATE media re-verification allows cross-Space media references or violates the 200-media Document cap.",
+    "alternatives": [
+      {
+        "name": "Reuse MCP OAuth private.oauth_codes and alm_oat_ tokens for browser extensions",
+        "rejectedBecause": "ADR 0010 D2 and ADR 0014 D3 bind MCP OAuth tokens to almetia_agent and block owner-only doors such as captures.page and space writes."
+      },
+      {
+        "name": "Inline 5 MB DOM HTML inside capture_events.payload JSONB",
+        "rejectedBecause": "Storing 5 MB HTML inside capture_events.payload bloats list queries and audit rows whereas capture_uploads keeps capture_events lean with scheduled 30-day purge."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/extension-auth.ts",
+          "symbol": "authorizeExtensionConnect"
+        },
+        "modelAction": "Authorize"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/extension-auth.ts",
+          "symbol": "exchangeExtensionCode"
+        },
+        "modelAction": "ExchangeSuccess"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/extension-auth.ts",
+          "symbol": "exchangeExtensionCode"
+        },
+        "modelAction": "ExchangeReplay"
+      }
+    ],
+    "omitted": [
+      "HTTP 429 pre-DB rate limiting, derived chrome-extension and moz-extension CORS headers, 3-door captures.page atomic capture_uploads idempotency, zero-network Defuddle extraction, 200-media cap enforcement, and live Supabase Storage round-trips are proved by committed API, task, portal, parity, pgTAP, schema-drift, and live Storage E2E tests rather than the finite TLA+ state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B09ExtensionAuth.tla",
+    "config": "formal/B09ExtensionAuth.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B09 extension auth state machine over 2 authorization codes, discrete clock 0..3 (TTL 1 tick, purge grace +1 tick), allowlisted versus disallowed redirect URIs, valid versus invalid S256 verifiers, and Space entitlement transitions across entitled, lapsed, and deleted states."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "NoDoubleConsume",
+      "ReplayRevokesMintedPat",
+      "MismatchBurnsCode",
+      "LapsedNeverMints",
+      "ExpiredNeverMints",
+      "DeletedSpaceNoOrphan",
+      "AllowlistOnly"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B09ExtensionAuth.tla",
+    "action": "ExchangeReplay",
+    "original": "  /\\ tokenState' =\n       IF codeMintedToken[c] /= 0 /\\ tokenState[codeMintedToken[c]] = \"active\"\n       THEN [tokenState EXCEPT ![codeMintedToken[c]] = \"revoked\"]\n       ELSE tokenState",
+    "replacement": "  /\\ tokenState' = tokenState",
+    "defect": "Rejecting a replayed extension authorization code without revoking its minted PAT leaves the previously issued PAT active in violation of RFC 6749 section 4.1.2.",
+    "expect": {
+      "kind": "invariant",
+      "name": "ReplayRevokesMintedPat"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks single-use PKCE S256 code consumption, mismatch burn, RFC 6749 section 4.1.2 replay PAT revocation, lapsed-Space and expired-code mint guards, Space delete cascade, and redirect allowlist enforcement.",
+    "SQL REVOKE ALL and trigger enforcement, 3-door captures.page atomicity, MCP discriminated-union tool validation, zero-network Defuddle anti-spoof binding, 200-media cap replay, portal open-redirect protection, and live Storage signed URL round-trips are proved by committed pgTAP, schema-drift, parity, unit, portal, and live Storage suites."
+  ]
+}

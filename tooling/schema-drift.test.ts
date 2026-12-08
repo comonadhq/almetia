@@ -63,4 +63,30 @@ describe("schema:drift [control:schema-drift-zero]", () => {
     );
     expect(b06Migration.endsWith(mediaSchema)).toBe(true);
   });
+
+  test("keeps B09 forward migration aligned verbatim with 18_extension_auth.sql and web_clip capture_uploads check [criterion:B09-SCHEMA-3]", () => {
+    const root = resolve(import.meta.dir, "..");
+    const captureEventsSchema = readFileSync(
+      join(root, "packages/supabase/supabase/schemas/08_capture_events.sql"),
+      "utf8",
+    );
+    const extensionAuthSchema = readFileSync(
+      join(root, "packages/supabase/supabase/schemas/18_extension_auth.sql"),
+      "utf8",
+    );
+    const b09Migration = readFileSync(
+      join(
+        root,
+        "packages/supabase/supabase/migrations/20261214000000_b09_extension_auth_and_page_capture.sql",
+      ),
+      "utf8",
+    );
+
+    expect(captureEventsSchema).toContain("'web_clip'");
+    expect(b09Migration).toContain(
+      "drop constraint capture_uploads_provider_check",
+    );
+    expect(b09Migration).toContain("'web_clip'");
+    expect(b09Migration.endsWith(extensionAuthSchema)).toBe(true);
+  });
 });

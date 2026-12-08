@@ -234,6 +234,77 @@ export function serveMcpPrompt(
   }
 }
 
+function unwrapZodDefault(field: z.ZodType): z.ZodType {
+  let current: z.ZodType = field;
+  while (current instanceof z.ZodDefault) {
+    const inner = current.unwrap();
+    if (!(inner instanceof z.ZodType)) break;
+    current = inner;
+  }
+  return current;
+}
+
+function buildMcpInputSchema(
+  schema: z.ZodType | undefined,
+): Record<string, z.ZodType> | z.ZodType {
+  if (schema === undefined) {
+    return {};
+  }
+  if (schema instanceof z.ZodObject) {
+    return schema.shape;
+  }
+  if (schema instanceof z.ZodDiscriminatedUnion) {
+    const objectOptions: z.ZodObject[] = [];
+    for (const option of schema.options) {
+      if (option instanceof z.ZodObject) {
+        objectOptions.push(option);
+      }
+    }
+    if (
+      objectOptions.length === schema.options.length &&
+      objectOptions.length > 0
+    ) {
+      const keySchemas = new Map<string, z.ZodType[]>();
+      for (const option of objectOptions) {
+        for (const [key, fieldSchema] of Object.entries(option.shape)) {
+          if (!(fieldSchema instanceof z.ZodType)) continue;
+          const list = keySchemas.get(key) ?? [];
+          list.push(fieldSchema);
+          keySchemas.set(key, list);
+        }
+      }
+      const mergedShape: Record<string, z.ZodType> = {};
+      for (const [key, list] of keySchemas) {
+        const presentInAll = list.length === objectOptions.length;
+        const normalized = presentInAll
+          ? list
+          : list.map((entry) => unwrapZodDefault(entry));
+        const distinct = normalized.filter(
+          (item, idx) => normalized.indexOf(item) === idx,
+        );
+        const [first, second, ...rest] = distinct;
+        if (first === undefined) continue;
+        const combined: z.ZodType =
+          second === undefined ? first : z.union([first, second, ...rest]);
+        mergedShape[key] = presentInAll ? combined : combined.optional();
+      }
+      return z.strictObject(mergedShape).superRefine((value, ctx) => {
+        const parsed = schema.safeParse(value);
+        if (!parsed.success) {
+          for (const issue of parsed.error.issues) {
+            ctx.addIssue({
+              code: "custom",
+              message: issue.message,
+              path: issue.path,
+            });
+          }
+        }
+      });
+    }
+  }
+  return schema;
+}
+
 export function createMcpApp(
   router: AppRouter,
   spaceDb: SpaceDb,
@@ -309,10 +380,7 @@ export function createMcpApp(
         continue;
       }
 
-      const inputShape =
-        door.inputSchema instanceof z.ZodObject
-          ? (door.inputSchema.shape as Record<string, z.ZodType>)
-          : {};
+      const inputShape = buildMcpInputSchema(door.inputSchema);
 
       server.registerTool(
         door.mcp.tool,
@@ -326,7 +394,8 @@ export function createMcpApp(
             idempotentHint: door.mcp.idempotent ?? door.mcp.readOnly,
           },
         },
-        (args) => invokeScopedMcpTool(caller, door, args, correlationId),
+        (args: unknown) =>
+          invokeScopedMcpTool(caller, door, args, correlationId),
       );
     }
 

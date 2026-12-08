@@ -160,5 +160,43 @@ describe("parity:doors [control:parity-doors]", () => {
       method: "POST",
       path: "/media/resolve",
     });
+    expect(byPath.get("captures.page")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("captures.page")?.lapsedAccess).toBe("block");
+    expect(byPath.get("captures.page")?.mcp.tool).toBe("captures_page");
+    expect(byPath.get("captures.page")?.rest).toEqual({
+      method: "POST",
+      path: "/captures/page",
+    });
+  });
+
+  test("every portalOnly procedure declares non-empty reason, owner_only policy, and valid lapsedAccess [criterion:B09-PARITY-1]", () => {
+    for (const door of inventory.portalOnly) {
+      expect(door.reason.trim().length).toBeGreaterThan(0);
+      expect(door.agentPolicy).toEqual({ access: "owner_only" });
+      expect(["allow", "block"]).toContain(door.lapsedAccess);
+      if (door.type === "query") {
+        expect(door.lapsedAccess).toBe("allow");
+      } else if (ALLOWED_LAPSED_MUTATIONS.has(door.path)) {
+        expect(door.lapsedAccess).toBe("allow");
+      } else {
+        expect(door.lapsedAccess).toBe("block");
+      }
+    }
+
+    const portalByPath = new Map(
+      inventory.portalOnly.map((door) => [door.path, door]),
+    );
+    expect(portalByPath.get("extension.inspect")).toMatchObject({
+      type: "query",
+      agentPolicy: { access: "owner_only" },
+      lapsedAccess: "allow",
+    });
+    expect(portalByPath.get("extension.authorize")).toMatchObject({
+      type: "mutation",
+      agentPolicy: { access: "owner_only" },
+      lapsedAccess: "block",
+    });
   });
 });

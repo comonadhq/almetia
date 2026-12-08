@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
@@ -27,6 +27,7 @@ import {
   createGuardedRenderedFallback,
   createGuardedRenderedFallbackFromEnv,
   escapeMarkdownHtmlTags,
+  extractHtml,
   extractMarkdownImageUrls,
   extractUrl,
   FEED_ACCEPT_HEADER,
@@ -4444,5 +4445,232 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain(
       "![Lazy figure](https://cdn.example.invalid/lazy.png)",
     );
+  });
+
+  test("extractHtml binds verified uploadedMedia without srcset overwrite, preserves inline PNG and SVG, and makes zero network calls [control:b09-extract-html] [criterion:B09-REPLAY-1] [criterion:B09-REPLAY-3]", async () => {
+    const uploadedMediaId = "11111111-2222-4333-8444-555555555555";
+    const pngSample = await import("./svg-raster").then((m) =>
+      m.rasterizeInlineSvgToPng(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#0f172a"/></svg>`,
+      ),
+    );
+    expect(pngSample).not.toBeNull();
+    if (pngSample === null) return;
+    const inlinePngDataUri = `data:image/png;base64,${Buffer.from(pngSample.bytes).toString("base64")}`;
+
+    const html = `<!doctype html>
+      <html>
+        <head><title></title></head>
+        <body>
+          <article>
+            <h1>Subscriber Research Report</h1>
+            <p>Cookie-gated content captured directly from the active browser tab with a pre-uploaded hero figure, an inline PNG, an inline SVG diagram, and a remaining remote figure.</p>
+            <p><img src="https://paywall.example.invalid/hero.png" srcset="https://paywall.example.invalid/hero-2x.png 2x" alt="Hero figure"></p>
+            <p><img src="${inlinePngDataUri}" alt="Inline bitmap"></p>
+            <figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><title>flow_chart.svg</title><rect width="240" height="120" fill="#ffffff"/><text x="120" y="64" text-anchor="middle">Step 1</text></svg></figure>
+            <p><img src="https://cdn.example.invalid/remote.jpg" alt="Remote figure"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const noNetworkFetch: typeof fetch = Object.assign(
+      (): Promise<Response> => {
+        throw new Error("extractHtml must never perform network calls");
+      },
+      { preconnect: globalThis.fetch.preconnect },
+    );
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      noNetworkFetch,
+    );
+    try {
+      const doc = await extractHtml({
+        url: "https://paywall.example.invalid/report?utm_source=test",
+        html,
+        fallbackTitle: "Fallback Report Title",
+        uploadedMedia: [
+          {
+            sourceUrl: "https://paywall.example.invalid/hero.png",
+            mediaId: uploadedMediaId,
+          },
+        ],
+      });
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(doc.extractedWith).toBe("defuddle_dom");
+      expect(doc.canonicalUrl).toBe("https://paywall.example.invalid/report");
+      expect(doc.boundMediaIds).toEqual([uploadedMediaId]);
+      expect(doc.markdown).toContain(
+        `![Hero figure](almetia-media:${uploadedMediaId})`,
+      );
+      expect(doc.markdown).not.toContain("hero-2x.png");
+      expect(doc.markdown).toContain("![Inline bitmap](almetia-inline-media:");
+      expect(doc.markdown).toContain(
+        "![Flow chart diagram](almetia-inline-media:svg-",
+      );
+      expect(doc.markdown).toContain(
+        "![Remote figure](https://cdn.example.invalid/remote.jpg)",
+      );
+      expect(doc.embeddedMedia).toHaveLength(2);
+      expect(doc.sanitizedHtml).toContain(
+        `data-almetia-media="${uploadedMediaId}"`,
+      );
+      expect(doc.sanitizedHtml).not.toContain(
+        "https://paywall.example.invalid/hero.png",
+      );
+      expect(doc.imageUrls).toEqual(["https://cdn.example.invalid/remote.jpg"]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("extractHtml strips client-spoofed internal media URIs, attributes, and XSS before Defuddle [criterion:B09-REPLAY-2]", async () => {
+    const victimMediaId = "99999999-8888-4777-8666-555555555555";
+    const allowedMediaId = "22222222-3333-4444-8555-666666666666";
+    const html = `<!doctype html>
+      <html>
+        <head><title>Untrusted Page</title></head>
+        <body>
+          <article>
+            <h1>Untrusted Page</h1>
+            <p>This article tries to spoof private media references across HTML attributes, links, and raw text while also injecting XSS scripts and handlers.</p>
+            <script>alert('xss')</script>
+            <p><img src="almetia-media:${victimMediaId}" alt="Spoofed src" onerror="alert(1)"></p>
+            <p><img data-almetia-media="${victimMediaId}" data-almetia-retry-url="https://evil.example.invalid/x.png" alt="Spoofed attr"></p>
+            <p><img src="almetia-cid:forged" alt="Spoofed cid"></p>
+            <p><a href="almetia-media:${victimMediaId}">Spoofed link</a> <a href="javascript:alert(1)">Bad js link</a></p>
+            <p>Literal ![text spoof](almetia-media:${victimMediaId}) stays scrubbed.</p>
+            <p><img src="https://safe.example.invalid/real.png" alt="Real upload"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://safe.example.invalid/untrusted",
+      html,
+      uploadedMedia: [
+        {
+          sourceUrl: "https://safe.example.invalid/real.png",
+          mediaId: allowedMediaId,
+        },
+      ],
+    });
+
+    const projected = projectMarkdownToReaderText(doc.markdown);
+    expect(projected.media.map((slot) => slot.mediaId)).toEqual([
+      allowedMediaId,
+    ]);
+    expect(doc.markdown).not.toContain(`![Spoofed src](almetia-media:`);
+    expect(doc.markdown).not.toContain("almetia-cid:");
+    expect(doc.markdown).not.toContain("javascript:");
+    expect(doc.sanitizedHtml).not.toContain(
+      `data-almetia-media="${victimMediaId}"`,
+    );
+    expect(doc.sanitizedHtml).not.toContain(
+      `src="almetia-media:${victimMediaId}"`,
+    );
+    expect(doc.sanitizedHtml).not.toContain(
+      `href="almetia-media:${victimMediaId}"`,
+    );
+    expect(doc.sanitizedHtml).not.toContain("<script");
+    expect(doc.sanitizedHtml).not.toContain("onerror");
+    expect(doc.sanitizedHtml).not.toContain("javascript:");
+    expect(doc.sanitizedHtml).not.toContain("evil.example.invalid");
+    expect(doc.boundMediaIds).toEqual([allowedMediaId]);
+    expect(doc.markdown).toContain(
+      `![Real upload](almetia-media:${allowedMediaId})`,
+    );
+  });
+
+  test("extractHtml blocks HTML-entity-encoded almetia-media src and cite spoofing when no literal scheme appears [criterion:B09-REPLAY-2]", async () => {
+    const victimMediaId = "88888888-7777-4666-8555-444444444444";
+    const html = `<!doctype html>
+      <html>
+        <head><title>Entity Spoof Page</title></head>
+        <body>
+          <article>
+            <h1>Entity Spoof Page</h1>
+            <p>Article body prose with enough words for Defuddle extraction to keep the main article cleanly.</p>
+            <p><img src="&#97;lmetia-media:${victimMediaId}" alt="Entity spoof"></p>
+            <blockquote cite="&#x61;lmetia-media:${victimMediaId}"><p>Quoted text with spoofed cite attribute.</p></blockquote>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://entity.example.invalid/post",
+      html,
+    });
+    expect(doc.markdown).not.toContain(victimMediaId);
+    expect(doc.sanitizedHtml).not.toContain(victimMediaId);
+    expect(doc.boundMediaIds).toBeUndefined();
+  });
+
+  test("extractHtml preserves trailing-slash page URL for relative image resolution while keeping canonicalUrl for identity [criterion:B09-REPLAY-1]", async () => {
+    const uploadedMediaId = "33333333-4444-4555-8666-777777777777";
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Slash Guide</title></head>
+        <body>
+          <article>
+            <h1>Trailing Slash Guide</h1>
+            <p>Relative images on directory URLs without a base element must resolve against the trailing-slash directory rather than the parent path.</p>
+            <p><img src="diagram.png" alt="Uploaded diagram"></p>
+            <p><img src="remote.png" alt="Remote diagram"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://example.com/articles/",
+      html,
+      uploadedMedia: [
+        {
+          sourceUrl: "https://example.com/articles/diagram.png",
+          mediaId: uploadedMediaId,
+        },
+      ],
+    });
+
+    expect(doc.canonicalUrl).toBe("https://example.com/articles");
+    expect(doc.effectiveBaseUrl).toBe("https://example.com/articles/");
+    expect(doc.boundMediaIds).toEqual([uploadedMediaId]);
+    expect(doc.markdown).toContain(
+      `![Uploaded diagram](almetia-media:${uploadedMediaId})`,
+    );
+    expect(doc.markdown).toContain(
+      "![Remote diagram](https://example.com/articles/remote.png)",
+    );
+    expect(doc.sanitizedHtml).toContain(
+      `data-almetia-media="${uploadedMediaId}"`,
+    );
+    expect(doc.sanitizedHtml).toContain(
+      'data-almetia-retry-url="https://example.com/articles/remote.png"',
+    );
+    expect(doc.imageUrls).toEqual(["https://example.com/articles/remote.png"]);
+
+    const docWithoutUploads = await extractHtml({
+      url: "https://example.com/articles/",
+      html,
+    });
+    expect(docWithoutUploads.canonicalUrl).toBe("https://example.com/articles");
+    expect(docWithoutUploads.effectiveBaseUrl).toBe(
+      "https://example.com/articles/",
+    );
+    expect(docWithoutUploads.markdown).toContain(
+      "![Uploaded diagram](https://example.com/articles/diagram.png)",
+    );
+    expect(docWithoutUploads.markdown).toContain(
+      "![Remote diagram](https://example.com/articles/remote.png)",
+    );
+    expect(docWithoutUploads.sanitizedHtml).toContain(
+      "https://example.com/articles/diagram.png",
+    );
+    expect(docWithoutUploads.sanitizedHtml).toContain(
+      "https://example.com/articles/remote.png",
+    );
+    expect(docWithoutUploads.imageUrls).toEqual([
+      "https://example.com/articles/diagram.png",
+      "https://example.com/articles/remote.png",
+    ]);
   });
 });

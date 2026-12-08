@@ -14,6 +14,7 @@ import {
 import type { BillingDeps } from "../services/billing";
 import type { DigestDeps } from "../services/digests";
 import type { SpaceDeleteDeps } from "../services/export";
+import type { ExtensionAuthDeps } from "../services/extension-auth";
 import type { FeedFetcherFn } from "../services/feeds";
 import type { MediaStorageDeps } from "../services/media";
 import type { TelegramDeps } from "../services/telegram";
@@ -66,6 +67,7 @@ export interface TrpcContext {
   readonly feedFetcher?: FeedFetcherFn | undefined;
   readonly telegramDeps?: TelegramDeps | undefined;
   readonly mediaDeps?: MediaStorageDeps | undefined;
+  readonly extensionAuthDeps?: ExtensionAuthDeps | undefined;
   readonly oauthResource?: string;
   readonly nowMs?: (() => number) | undefined;
 }

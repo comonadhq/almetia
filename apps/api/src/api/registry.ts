@@ -17,6 +17,7 @@ export interface ExposedDoorDescriptor {
 
 export interface PortalOnlyDescriptor {
   readonly path: string;
+  readonly type: "query" | "mutation";
   readonly reason: string;
   readonly lapsedAccess: LapsedAccessPolicy;
   readonly agentPolicy: DoorMeta["agentPolicy"];
@@ -67,16 +68,17 @@ export function inspectDoorInventory(router: AppRouter): DoorInventory {
       unannotated.push(path);
       continue;
     }
+    const type = def?.type === "mutation" ? "mutation" : "query";
     if (meta.portalOnly === true) {
       portalOnly.push({
         path,
+        type,
         reason: meta.reason,
         lapsedAccess: meta.lapsedAccess,
         agentPolicy: meta.agentPolicy,
       });
       continue;
     }
-    const type = def?.type === "mutation" ? "mutation" : "query";
     exposed.push({
       path,
       type,

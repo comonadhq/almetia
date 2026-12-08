@@ -325,7 +325,7 @@ function hasPendingRehostDispatch(
   );
 }
 
-async function dispatchSnapshotMediaRehostBestEffort(
+export async function dispatchSnapshotMediaRehostBestEffort(
   deps: CacheDocumentDeps,
   spaceId: string,
   documentId: string,
