@@ -381,6 +381,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const tabGenRef = useRef(0);
   const activeConfigRef = useRef<ExtensionConfig | null>(null);
   const activeTabIdRef = useRef<number | undefined>(undefined);
+  const activeWindowIdRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     activeConfigRef.current = activeConfig;
@@ -388,7 +389,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
 
   useEffect(() => {
     activeTabIdRef.current = activeTab.id;
-  }, [activeTab.id]);
+    activeWindowIdRef.current = activeTab.windowId;
+  }, [activeTab.id, activeTab.windowId]);
 
   const hydratePageAndProjects = useCallback(
     async (
@@ -512,6 +514,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       if (cancelled || generation !== tabGenRef.current) return;
       setActiveTab(tabResult.tab);
       activeTabIdRef.current = tabResult.tab.id;
+      activeWindowIdRef.current = tabResult.tab.windowId;
       if (tabResult.selection.length > 0) {
         setSelectionText(tabResult.selection);
         setQuickHighlightText(tabResult.selection);
@@ -583,11 +586,25 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     };
     webext.storage.onChanged?.addListener(onStorageChanged);
 
-    const onTabActivated = () => {
+    const onTabActivated = (activeInfo: {
+      readonly tabId: number;
+      readonly windowId: number;
+    }) => {
       const cfg = activeConfigRef.current;
-      if (cfg !== null) {
-        void syncActiveTabState(cfg, true);
+      if (cfg === null) return;
+      if (
+        activeWindowIdRef.current !== undefined &&
+        activeInfo.windowId !== activeWindowIdRef.current
+      ) {
+        return;
       }
+      if (
+        activeTabIdRef.current !== undefined &&
+        activeInfo.tabId === activeTabIdRef.current
+      ) {
+        return;
+      }
+      void syncActiveTabState(cfg, true);
     };
     const onTabUpdated = (
       tabId: number,

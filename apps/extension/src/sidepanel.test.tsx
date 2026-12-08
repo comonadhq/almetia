@@ -103,6 +103,11 @@ function installSidepanelMock(stored: Record<string, unknown>) {
         fn({ tabId: nextTab.id ?? 0, windowId: nextTab.windowId ?? 2 });
       }
     },
+    activateOtherWindowTab(tabId: number, windowId: number) {
+      for (const fn of activatedListeners) {
+        fn({ tabId, windowId });
+      }
+    },
     navigateTab(nextTab: WebExtTab) {
       currentTab = nextTab;
       for (const fn of updatedListeners) {
@@ -347,6 +352,12 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
     expect(readFieldValue(quickNoteInput)).toBe(
       "Highlight note for Deep Work Essay",
     );
+
+    mock.activateOtherWindowTab(555, 99);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      readFieldValue(screen.getByPlaceholderText("Optional note...")),
+    ).toBe("Highlight note for Deep Work Essay");
 
     mock.switchTab({
       id: 105,
