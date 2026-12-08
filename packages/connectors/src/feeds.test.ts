@@ -1591,4 +1591,52 @@ After.]]></description>
       normalizeCommonMarkReferenceImages(autolinkAndEntity, () => true),
     ).toBe("![A B &lt;42@example.com> &amp;copy;](https://example.com/a.png)");
   });
+
+  test("classifies HTML with multiline quoted attributes and multiline comments as HTML without leaking attribute text as Markdown", () => {
+    const htmlWithMultilineAttr = [
+      '<div title="one',
+      "",
+      "# Attribute text",
+      "",
+      'two">Visible <img src="https://example.com/a.png"></div>',
+    ].join("\n");
+    const htmlWithMultilineComment = [
+      "<!-- one",
+      "",
+      "# Comment heading",
+      "",
+      "two -->",
+      '<p>Visible <img src="https://example.com/b.png"></p>',
+    ].join("\n");
+    const markdownWithCodeAttr = [
+      'Use `<div title="one` to test.',
+      "",
+      "# Real Heading",
+      "",
+      'Closing `two"></div>` inline.',
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(htmlWithMultilineAttr)).toBe(true);
+    expect(looksLikeHtmlFragment(htmlWithMultilineComment)).toBe(true);
+    expect(looksLikeHtmlFragment(markdownWithCodeAttr)).toBe(false);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Multiline Attr RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:multiline-attr:1</guid>
+            <title>Multiline Attr</title>
+            <description><![CDATA[${htmlWithMultilineAttr}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).not.toContain("Attribute text");
+    expect(scanCommonMarkImageOccurrences(body).map((occ) => occ.url)).toEqual([
+      "https://example.com/a.png",
+    ]);
+  });
 });

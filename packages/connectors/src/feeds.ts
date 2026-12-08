@@ -1986,10 +1986,194 @@ function scanHtmlTagsInToken(
   return { hasBlockTag, hasInlineTag, containerDepth, activeRawTextTag };
 }
 
+function findInlineCodeSpanEnd(
+  input: string,
+  start: number,
+  tickLen: number,
+): number {
+  const len = input.length;
+  let pos = start + tickLen;
+  while (pos < len) {
+    if (input[pos] === "\n") {
+      let next = pos + 1;
+      while (next < len && (input[next] === " " || input[next] === "\t")) {
+        next += 1;
+      }
+      if (input[next] === "\n") {
+        return -1;
+      }
+      pos += 1;
+      continue;
+    }
+    if (input[pos] === "`") {
+      let runEnd = pos;
+      while (runEnd < len && input[runEnd] === "`") {
+        runEnd += 1;
+      }
+      if (runEnd - pos === tickLen) {
+        return runEnd;
+      }
+      pos = runEnd;
+      continue;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function stripHtmlInternalsForClassification(input: string): string {
+  const len = input.length;
+  let out = "";
+  let i = 0;
+  let containerDepth = 0;
+  let atLineStart = true;
+  let canStartIndentedCode = true;
+
+  while (i < len) {
+    if (atLineStart) {
+      const nlIdx = input.indexOf("\n", i);
+      const lineEnd = nlIdx === -1 ? len : nlIdx;
+      const line = input.slice(i, lineEnd);
+      if (line.trim().length === 0) {
+        out += input.slice(i, nlIdx === -1 ? len : nlIdx + 1);
+        i = nlIdx === -1 ? len : nlIdx + 1;
+        canStartIndentedCode = true;
+        continue;
+      }
+      if (containerDepth === 0) {
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (
+          fenceMatch !== null &&
+          fenceMatch[1] !== undefined &&
+          (fenceMatch[1][0] !== "`" || !(fenceMatch[2] ?? "").includes("`"))
+        ) {
+          const fenceChar = fenceMatch[1][0] ?? "`";
+          const fenceLen = fenceMatch[1].length;
+          let scan = nlIdx === -1 ? len : nlIdx + 1;
+          while (scan < len) {
+            const nextNl = input.indexOf("\n", scan);
+            const nextLineEnd = nextNl === -1 ? len : nextNl;
+            const nextLine = input.slice(scan, nextLineEnd);
+            scan = nextNl === -1 ? len : nextNl + 1;
+            const trimmedClose = nextLine
+              .replace(/^ {0,3}/, "")
+              .replace(/[ \t]+$/, "");
+            if (
+              trimmedClose.length >= fenceLen &&
+              trimmedClose.replaceAll(fenceChar, "").length === 0
+            ) {
+              break;
+            }
+          }
+          out += input.slice(i, scan);
+          i = scan;
+          canStartIndentedCode = true;
+          continue;
+        }
+        if (canStartIndentedCode && measureLeadingColumns(line) >= 4) {
+          const nextPos = nlIdx === -1 ? len : nlIdx + 1;
+          out += input.slice(i, nextPos);
+          i = nextPos;
+          canStartIndentedCode = true;
+          continue;
+        }
+      }
+      atLineStart = false;
+      canStartIndentedCode = false;
+    }
+
+    const ch = input[i];
+    if (ch === "\n") {
+      out += "\n";
+      i += 1;
+      atLineStart = true;
+      continue;
+    }
+    if (
+      containerDepth === 0 &&
+      ch === "\\" &&
+      i + 1 < len &&
+      (input[i + 1] === "<" || input[i + 1] === "`" || input[i + 1] === "\\")
+    ) {
+      out += input.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (containerDepth === 0 && ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && input[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const tickLen = tickEnd - i;
+      const closeEnd = findInlineCodeSpanEnd(input, i, tickLen);
+      if (closeEnd !== -1) {
+        out += input.slice(i, closeEnd);
+        i = closeEnd;
+      } else {
+        out += input.slice(i, tickEnd);
+        i = tickEnd;
+      }
+      continue;
+    }
+    if (ch === "<") {
+      if (input.startsWith("<!--", i)) {
+        const closeComment = input.indexOf("-->", i + 4);
+        if (closeComment !== -1) {
+          out += "<!-- -->";
+          i = closeComment + 3;
+          continue;
+        }
+      } else if (input.startsWith("<![CDATA[", i)) {
+        const closeCdata = input.indexOf("]]>", i + 9);
+        if (closeCdata !== -1) {
+          out += "<![CDATA[]]>";
+          i = closeCdata + 3;
+          continue;
+        }
+      } else if (input.startsWith("<?", i)) {
+        const closePi = input.indexOf("?>", i + 2);
+        if (closePi !== -1) {
+          out += "<? ?>";
+          i = closePi + 2;
+          continue;
+        }
+      } else {
+        const tag = extractHtmlTagAt(input, i);
+        if (tag !== null) {
+          if (HTML_CONTAINER_BLOCK_TAGS.has(tag.name)) {
+            if (tag.kind === "open") {
+              containerDepth += 1;
+            } else if (tag.kind === "close") {
+              containerDepth = Math.max(0, containerDepth - 1);
+            }
+          }
+          if (tag.name === "!doctype") {
+            out += "<!doctype html>";
+          } else if (tag.kind === "close") {
+            out += `</${tag.name}>`;
+          } else if (tag.kind === "selfClosing") {
+            out += `<${tag.name} />`;
+          } else {
+            out += `<${tag.name}>`;
+          }
+          i = tag.end;
+          continue;
+        }
+      }
+    }
+    out += ch ?? "";
+    i += 1;
+  }
+
+  return out;
+}
+
 export function looksLikeHtmlFragment(input: string): boolean {
   const candidate = dedentCommonIndent(input).replace(/^(?:[ \t]*\n)+/, "");
   if (!candidate.includes("<")) return false;
-  const { events } = tokenizeCommonMark(candidate);
+  const { events } = tokenizeCommonMark(
+    stripHtmlInternalsForClassification(candidate),
+  );
   let hasBlockHtmlTag = false;
   let hasInlineHtmlTag = false;
   let hasMarkdownSyntax = false;
