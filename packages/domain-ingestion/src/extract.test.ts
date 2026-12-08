@@ -3414,4 +3414,80 @@ describe("@almetia/domain-ingestion", () => {
       expect(sanitizedHtml).not.toContain("<img");
     }
   });
+
+  test("escapes a literal exclamation mark before an HTML hyperlink so it stays a clickable link instead of an image", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Bang Link Feed</title>
+          <item>
+            <guid>urn:rss:bang-link:1</guid>
+            <title>Direct Bang Before Link</title>
+            <description><![CDATA[<p>!<a href="https://example.test/p.png">A</a></p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:bang-link:2</guid>
+            <title>Span Bang Before Link</title>
+            <description><![CDATA[<p><span>!</span><a href="https://example.test/p.png">A</a></p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:bang-link:3</guid>
+            <title>Div Bang Before Link</title>
+            <description><![CDATA[<div>!<a href="https://example.test/p.png">A</a></div>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:bang-link:4</guid>
+            <title>Backslash Bang Before Link</title>
+            <description><![CDATA[<p>\\!<a href="https://example.test/p.png">A</a></p>]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:bang-link:5</guid>
+            <title>Bang Before Linked Image</title>
+            <description><![CDATA[<p>!<a href="https://example.test/p.png"><img src="https://example.test/q.png" alt="B"/></a></p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+
+    for (const idx of [0, 1, 2]) {
+      const entry = parsed.entries[idx];
+      expect(entry).toBeDefined();
+      if (entry === undefined) continue;
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(cleanedMarkdown).toBe("\\![A](https://example.test/p.png)");
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("!A");
+      expect(projected.blocks[0]?.inlineSpans).toEqual([
+        { startOffset: 1, endOffset: 2, href: "https://example.test/p.png" },
+      ]);
+    }
+
+    const slashEntry = parsed.entries[3];
+    expect(slashEntry).toBeDefined();
+    if (slashEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(slashEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("\\!A");
+      expect(projected.blocks[0]?.inlineSpans).toEqual([
+        { startOffset: 2, endOffset: 3, href: "https://example.test/p.png" },
+      ]);
+    }
+
+    const linkedImgEntry = parsed.entries[4];
+    expect(linkedImgEntry).toBeDefined();
+    if (linkedImgEntry !== undefined) {
+      const { cleanedMarkdown } =
+        prepareFeedEntrySnapshotContent(linkedImgEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/q.png",
+      ]);
+      const projected = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(projected.plainText).toBe("!B");
+      expect(projected.blocks[0]?.inlineSpans).toEqual([
+        { startOffset: 1, endOffset: 2, href: "https://example.test/p.png" },
+      ]);
+    }
+  });
 });

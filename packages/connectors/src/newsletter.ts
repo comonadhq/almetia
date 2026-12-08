@@ -637,12 +637,32 @@ function escapeMarkdownLiteralText(text: string): string {
   return text.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
 }
 
+function countTrailingBackslashes(text: string, endExclusive: number): number {
+  let count = 0;
+  for (let i = endExclusive - 1; i >= 0 && text[i] === "\\"; i -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function appendInlineMarkdown(acc: string, piece: string): string {
+  if (piece.length === 0) return acc;
+  if (
+    piece.startsWith("[") &&
+    acc.endsWith("!") &&
+    countTrailingBackslashes(acc, acc.length - 1) % 2 === 0
+  ) {
+    return `${acc.slice(0, -1)}\\!${piece}`;
+  }
+  return `${acc}${piece}`;
+}
+
 function escapeHtmlTextNodeForMarkdown(
   text: string,
   insideLink: boolean,
 ): string {
   const escapedBackslashes = text.replace(
-    /(\\+)(?=[[\]]|$)/g,
+    /(\\+)(?=[[\]]|!$|$)/g,
     (slashes) => `${slashes}${slashes}`,
   );
   return insideLink
@@ -671,11 +691,17 @@ function renderInlineChildrenMarkdown(
         text += children[j]?.nodeValue ?? "";
         j += 1;
       }
-      out += escapeHtmlTextNodeForMarkdown(text, insideLink);
+      out = appendInlineMarkdown(
+        out,
+        escapeHtmlTextNodeForMarkdown(text, insideLink),
+      );
       i = j;
       continue;
     }
-    out += renderInlineMarkdown(child, baseUrl, insideLink, options);
+    out = appendInlineMarkdown(
+      out,
+      renderInlineMarkdown(child, baseUrl, insideLink, options),
+    );
     i += 1;
   }
   return out;
@@ -1053,7 +1079,10 @@ function collectHtmlMarkdownBlocks(
   const inlineParts: string[] = [];
   const flushInline = () => {
     if (inlineParts.length === 0) return;
-    const text = inlineParts.join("").replace(/\s+/g, " ").trim();
+    const text = inlineParts
+      .reduce(appendInlineMarkdown, "")
+      .replace(/\s+/g, " ")
+      .trim();
     inlineParts.length = 0;
     if (text.length > 0) {
       blocks.push(text);
