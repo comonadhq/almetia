@@ -150,10 +150,18 @@ function collectDocumentTextRuns(doc: Document): {
       continue;
     }
     if (isElementNode(node)) {
+      const tag = node.tagName.toLowerCase();
       if (
-        SKIP_TEXT_ANCESTORS.has(node.tagName.toLowerCase()) ||
+        SKIP_TEXT_ANCESTORS.has(tag) ||
         node.hasAttribute(HIGHLIGHT_HOST_ATTR)
       ) {
+        continue;
+      }
+      if (tag === "br") {
+        if (parts.length > 0) {
+          parts.push("\n");
+          offset += 1;
+        }
         continue;
       }
     }

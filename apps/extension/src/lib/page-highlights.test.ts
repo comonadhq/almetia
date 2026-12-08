@@ -86,6 +86,20 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
       disambigRange?.startContainer.parentElement?.previousElementSibling
         ?.textContent,
     ).toBe("Beta intro.");
+
+    const brDoc = new JSDOM(
+      `<!doctype html><html><body><p>First line<br>Second line</p></body></html>`,
+    ).window.document;
+    expect(
+      applyPageHighlight(brDoc, {
+        id: "hl-br",
+        text: "First line\nSecond line",
+      }),
+    ).toBe(true);
+    expect(
+      brDoc.querySelectorAll(`mark[${HIGHLIGHT_MARK_ATTR}="hl-br"]`).length,
+    ).toBe(2);
+    expect(brDoc.querySelector("br")).not.toBeNull();
   });
 
   test("mounts Shadow DOM selection toolbar with Geist tokens and fires highlight/standalone callbacks cleanly", () => {
