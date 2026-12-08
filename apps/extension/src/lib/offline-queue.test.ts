@@ -457,4 +457,51 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(recovered.remaining).toBe(0);
     expect((await readExtensionConfig(storage))?.authStatus).toBe("valid");
   });
+
+  test("retains plain page saves until capture completes and marks jobQueued=false dispatch failures as failed", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/dispatch-failed",
+        mode: "page_as_seen",
+        html: "<article><p>Dispatch fails</p></article>",
+      },
+    );
+
+    const captureId = "aaaaaaaa-1111-4111-8111-111111111111";
+    const res1 = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      nowMs: () => 1_700_000_000_000,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/v1/captures/page")) {
+          return new Response(
+            JSON.stringify({
+              captureEventId: captureId,
+              documentId: null,
+              uploadId: "bbbbbbbb-2222-4222-8222-222222222222",
+              mode: "page_as_seen",
+              duplicate: false,
+              jobQueued: false,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      },
+    });
+
+    expect(res1.completed).toBe(0);
+    expect(res1.failed).toBe(1);
+    expect(res1.remaining).toBe(1);
+    const afterDispatchFail = await readOfflineQueue(storage);
+    expect(afterDispatchFail[0]?.status).toBe("failed");
+    expect(afterDispatchFail[0]?.captureEventId).toBe(captureId);
+  });
 });

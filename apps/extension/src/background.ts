@@ -518,6 +518,41 @@ export function createBackgroundController(deps: BackgroundDeps) {
       );
       submittedCaptureEventId = submitted.captureEventId;
 
+      if (submitted.documentId === null && !submitted.jobQueued) {
+        await enqueuePageCapture(
+          {
+            storage: deps.api.storage.local,
+            payloadStore: deps.payloadStore,
+            nowMs,
+          },
+          {
+            url: validUrl.url,
+            title: msg.title,
+            mode,
+            projectId: msg.projectId ?? null,
+            fallbackToInbox: msg.fallbackToInbox ?? true,
+            readingStatus: msg.readingStatus ?? "inbox",
+            highlightText: msg.selectionText,
+            highlightNote: msg.note,
+            transcriptText: msg.transcriptText,
+            idempotencyKey,
+            ownerSpaceId: config.spaceId ?? null,
+            ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
+            captureEventId: submitted.captureEventId,
+            initialStatus: "failed",
+            lastError:
+              "Capture dispatch failed on server. Click Retry to re-dispatch.",
+          },
+        );
+        await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
+        return {
+          ok: false,
+          queuedOffline: true,
+          captureEventId: submitted.captureEventId,
+          error: "Capture dispatch failed on server. Saved in Queue for retry.",
+        };
+      }
+
       let documentId = submitted.documentId;
       let highlightId: string | null = null;
       let queuedChainedWork = false;

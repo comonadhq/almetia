@@ -322,7 +322,7 @@ export interface EnqueuePageCaptureInput {
   readonly ownerSpaceId?: string | null | undefined;
   readonly ownerApiBaseUrl?: string | null | undefined;
   readonly captureEventId?: string | null | undefined;
-  readonly initialStatus?: "pending" | "polling" | undefined;
+  readonly initialStatus?: "pending" | "polling" | "failed" | undefined;
   readonly lastError?: string | null | undefined;
 }
 
@@ -949,19 +949,21 @@ export async function flushOfflineQueue(deps: {
               await deps.payloadStore.delete(persistedBlobKey).catch(() => {});
               persistedBlobKey = null;
             }
-          }
 
-          if (!hasChainedWork(entry)) {
-            if (persistedDocumentId !== null) {
-              completedDocuments.push({
-                url: entry.url,
-                documentId: persistedDocumentId,
-                title: entry.title,
+            if (persistedDocumentId === null && !submitted.jobQueued) {
+              failed += 1;
+              entryUpdates.set(entry.id, {
+                ...entry,
+                status: "failed",
+                captureEventId: persistedCaptureEventId,
+                documentId: null,
+                payloadBlobKey: null,
+                lastError:
+                  "Capture dispatch failed on server. Click Retry to re-dispatch.",
+                updatedAt: now,
               });
+              continue;
             }
-            completed += 1;
-            entryUpdates.set(entry.id, null);
-            continue;
           }
 
           if (
@@ -1005,8 +1007,9 @@ export async function flushOfflineQueue(deps: {
                 documentId: persistedDocumentId,
                 payloadBlobKey: persistedBlobKey,
                 attempts: nextAttempts,
-                lastError:
-                  "Timed out waiting for Document extraction before attaching Highlight.",
+                lastError: hasChainedWork(entry)
+                  ? "Timed out waiting for Document extraction before attaching Highlight."
+                  : "Timed out waiting for Document extraction to complete.",
                 updatedAt: now,
               });
             } else {
@@ -1026,12 +1029,14 @@ export async function flushOfflineQueue(deps: {
             continue;
           }
 
-          await runChainedAttachments(
-            deps.config,
-            entry,
-            persistedDocumentId,
-            fetchImpl,
-          );
+          if (hasChainedWork(entry)) {
+            await runChainedAttachments(
+              deps.config,
+              entry,
+              persistedDocumentId,
+              fetchImpl,
+            );
+          }
           completedDocuments.push({
             url: entry.url,
             documentId: persistedDocumentId,
