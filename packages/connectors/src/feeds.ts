@@ -497,25 +497,28 @@ export interface CommonMarkCodeRange {
 }
 
 function tokenizeCommonMark(markdown: string) {
-  return postprocess(
-    parse()
-      .document()
-      .write(preprocess()(markdown, "utf8", true)),
-  );
+  return {
+    events: postprocess(
+      parse()
+        .document()
+        .write(preprocess()(markdown, "utf8", true)),
+    ),
+    offsetShift: markdown.startsWith("\uFEFF") ? 1 : 0,
+  };
 }
 
 export function scanCommonMarkCodeRanges(
   markdown: string,
 ): readonly CommonMarkCodeRange[] {
   const ranges: CommonMarkCodeRange[] = [];
-  const events = tokenizeCommonMark(markdown);
+  const { events, offsetShift } = tokenizeCommonMark(markdown);
   for (const [kind, token] of events) {
     if (
       kind === "enter" &&
       (token.type === "codeFenced" || token.type === "codeText")
     ) {
-      const start = token.start.offset;
-      const end = token.end.offset;
+      const start = token.start.offset + offsetShift;
+      const end = token.end.offset + offsetShift;
       const prev = ranges[ranges.length - 1];
       if (prev !== undefined && start < prev.end) continue;
       ranges.push({ start, end });
@@ -584,7 +587,7 @@ export function scanCommonMarkImageOccurrences(
 ): readonly CommonMarkImageOccurrence[] {
   const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
   const occurrences: CommonMarkImageOccurrence[] = [];
-  const events = tokenizeCommonMark(markdown);
+  const { events, offsetShift } = tokenizeCommonMark(markdown);
   const stack: CommonMarkInlineFrame[] = [];
   let activeImageDest: PendingCommonMarkImage | null = null;
   let inDestString = false;
@@ -595,7 +598,7 @@ export function scanCommonMarkImageOccurrences(
       if (token.type === "image") {
         stack.push({
           kind: "image",
-          fullStart: token.start.offset,
+          fullStart: token.start.offset + offsetShift,
           labelEnd: -1,
           destStart: -1,
           destEnd: -1,
@@ -608,14 +611,14 @@ export function scanCommonMarkImageOccurrences(
       } else if (token.type === "label") {
         const top = stack[stack.length - 1];
         if (top?.kind === "image" && top.labelEnd === -1) {
-          top.labelEnd = token.end.offset - 1;
+          top.labelEnd = token.end.offset - 1 + offsetShift;
         }
       } else if (token.type === "resourceDestination") {
         const top = stack[stack.length - 1];
         if (top?.kind === "image") {
           activeImageDest = top;
-          top.destStart = token.start.offset;
-          top.destEnd = token.end.offset;
+          top.destStart = token.start.offset + offsetShift;
+          top.destEnd = token.end.offset + offsetShift;
           top.angleBracketed = false;
           top.hasDest = true;
           top.urlParts.length = 0;
@@ -692,7 +695,7 @@ export function scanCommonMarkImageOccurrences(
                 occurrences.push({
                   url,
                   fullStart: top.fullStart,
-                  fullEnd: token.end.offset,
+                  fullEnd: token.end.offset + offsetShift,
                   labelEnd: top.labelEnd,
                   destStart: top.destStart,
                   destEnd: top.destEnd,
@@ -952,7 +955,7 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
 export function looksLikeHtmlFragment(input: string): boolean {
   const trimmed = input.trim();
   if (!trimmed.includes("<")) return false;
-  const events = tokenizeCommonMark(trimmed);
+  const { events } = tokenizeCommonMark(trimmed);
   for (const [kind, token, ctx] of events) {
     if (
       kind === "enter" &&

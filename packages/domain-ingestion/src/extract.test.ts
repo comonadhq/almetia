@@ -2254,4 +2254,25 @@ describe("@almetia/domain-ingestion", () => {
       "https://cdn.example/bad\uFFFD\uFFFD\uFFFD.png",
     ]);
   });
+
+  test("preserves exact UTF-16 offsets when Markdown starts with a leading BOM", () => {
+    const mediaRef = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const url = "https://cdn.example/figure(2026).png?signature=exact";
+    const md =
+      "\uFEFFIntro\n\n![Figure](https://cdn.example/figure\\(2026\\).png?signature=exact)\n\nAfter.";
+    expect(extractMarkdownImageUrls(md)).toEqual([url]);
+    expect(rewriteMarkdownImageUrls(md, new Map([[url, mediaRef]]))).toBe(
+      `\uFEFFIntro\n\n![Figure](${mediaRef})\n\nAfter.`,
+    );
+    expect(
+      sanitizeMarkdown(
+        "\uFEFFUse `<script>keep</script>` and <script>drop</script>.",
+      ),
+    ).toBe("Use `<script>keep</script>` and .");
+    expect(
+      stripUnresolvedEmbeddedImagePlaceholders(
+        "\uFEFF![Cover](almetia-cid:cover@example)",
+      ),
+    ).toBe("Cover");
+  });
 });
