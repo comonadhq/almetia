@@ -3959,7 +3959,7 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
     for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
       for (const u of parseRankedSrcsetUrls(
         img.getAttribute(attr),
-        imgSrcAttr,
+        attr === "srcset" ? imgSrcAttr : undefined,
       )) {
         pushUnique(u);
       }

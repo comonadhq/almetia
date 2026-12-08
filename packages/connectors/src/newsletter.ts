@@ -1024,7 +1024,10 @@ function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
 
   const imgSrc = node.getAttribute("src");
   for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
-    for (const u of parseRankedSrcsetUrls(node.getAttribute(attr), imgSrc)) {
+    for (const u of parseRankedSrcsetUrls(
+      node.getAttribute(attr),
+      attr === "srcset" ? imgSrc : undefined,
+    )) {
       pushUnique(u);
     }
   }

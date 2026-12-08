@@ -481,6 +481,8 @@ describe("Inbound newsletter connector", () => {
         '<p><img srcset="https://images.example.test/half.png .5x" alt="Half"></p>',
         '<p><img src="https://images.example.test/real-half.png" srcset="https://images.example.test/missing.png .5x" alt="Default Over Half"></p>',
         '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing.png 0x" alt="Default Over Zero"></p>',
+        '<p><img src="https://images.example.test/placeholder.png" data-srcset="https://images.example.test/lazy-half.png .5x" alt="Lazy Data Srcset"></p>',
+        '<p><img src="https://images.example.test/placeholder.png" data-lazy-srcset="https://images.example.test/lazy-half-2.png .5x" alt="Lazy Srcset"></p>',
       ].join("\n"),
       messageId: "<msg-invalid-srcset-fallback@example.com>",
     });
@@ -490,6 +492,8 @@ describe("Inbound newsletter connector", () => {
         "![Half](https://images.example.test/half.png)",
         "![Default Over Half](https://images.example.test/real-half.png)",
         "![Default Over Zero](https://images.example.test/real-zero.png)",
+        "![Lazy Data Srcset](https://images.example.test/lazy-half.png)",
+        "![Lazy Srcset](https://images.example.test/lazy-half-2.png)",
       ].join("\n\n"),
     );
   });

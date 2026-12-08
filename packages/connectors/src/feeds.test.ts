@@ -3414,7 +3414,7 @@ After.]]></description>
           <item>
             <title>Fallback</title>
             <guid>urn:rss:invalid-srcset:1</guid>
-            <content:encoded><![CDATA[<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p><p><img srcset="https://images.example.test/half.png .5x" alt="Half"></p><p><img src="https://images.example.test/real-default.png" srcset="https://images.example.test/missing.png .5x" alt="Default"></p>]]></content:encoded>
+            <content:encoded><![CDATA[<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p><p><img srcset="https://images.example.test/half.png .5x" alt="Half"></p><p><img src="https://images.example.test/real-default.png" srcset="https://images.example.test/missing.png .5x" alt="Default"></p><p><img src="https://images.example.test/placeholder.png" data-srcset="https://images.example.test/lazy-figure.png .5x" alt="Lazy"></p>]]></content:encoded>
           </item>
         </channel>
       </rss>`;
@@ -3424,7 +3424,7 @@ After.]]></description>
         <entry>
           <id>urn:atom:invalid-srcset:1</id>
           <title>Atom XHTML Fallback</title>
-          <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p><img src="real.png" srcset="missing.png 4x 640w" alt="Figure"/></p><p><img srcset="half.png .5x" alt="Half"/></p><p><img src="real-default.png" srcset="missing.png .5x" alt="Default"/></p></div></content>
+          <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p><img src="real.png" srcset="missing.png 4x 640w" alt="Figure"/></p><p><img srcset="half.png .5x" alt="Half"/></p><p><img src="real-default.png" srcset="missing.png .5x" alt="Default"/></p><p><img src="placeholder.png" data-lazy-srcset="lazy-figure.png .5x" alt="Lazy"/></p></div></content>
         </entry>
       </feed>`;
 
@@ -3434,10 +3434,10 @@ After.]]></description>
       "https://images.example.test/atom",
     );
     expect(parsedRss.entries[0]?.markdownBody).toBe(
-      "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)\n\n![Default](https://images.example.test/real-default.png)",
+      "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)\n\n![Default](https://images.example.test/real-default.png)\n\n![Lazy](https://images.example.test/lazy-figure.png)",
     );
     expect(parsedAtom.entries[0]?.markdownBody).toBe(
-      "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)\n\n![Default](https://images.example.test/real-default.png)",
+      "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)\n\n![Default](https://images.example.test/real-default.png)\n\n![Lazy](https://images.example.test/lazy-figure.png)",
     );
   });
 });

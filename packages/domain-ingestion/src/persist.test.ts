@@ -2120,6 +2120,8 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
         '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
         '<p><img src="https://images.example.test/real-half.png" srcset="https://images.example.test/missing-half.png .5x" alt="Half"></p>',
         '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing-zero.png 0x" alt="Zero"></p>',
+        '<p><img src="https://images.example.test/placeholder-1.png" data-srcset="https://images.example.test/lazy-figure-1.png .5x" alt="Lazy1"></p>',
+        '<p><img src="https://images.example.test/placeholder-2.png" data-lazy-srcset="https://images.example.test/lazy-figure-2.png .5x" alt="Lazy2"></p>',
       ].join("\n"),
       messageId: "<invalid-srcset-rehost@example.test>",
     });
@@ -2143,6 +2145,8 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       "https://images.example.test/real.png",
       "https://images.example.test/real-half.png",
       "https://images.example.test/real-zero.png",
+      "https://images.example.test/lazy-figure-1.png",
+      "https://images.example.test/lazy-figure-2.png",
     ]);
     const outcome = await rehostSnapshotMedia(
       {
@@ -2169,13 +2173,15 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     );
 
     expect(requestedUrls.sort()).toEqual([
+      "https://images.example.test/lazy-figure-1.png",
+      "https://images.example.test/lazy-figure-2.png",
       "https://images.example.test/real-half.png",
       "https://images.example.test/real-zero.png",
       "https://images.example.test/real.png",
     ]);
     expect(outcome.status).toBe("done");
     if (outcome.status !== "done") return;
-    expect(outcome.rehostedCount).toBe(3);
+    expect(outcome.rehostedCount).toBe(5);
 
     const [snap] = await withSpaceTransaction(
       spaceDb,
@@ -2187,7 +2193,7 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
           .where(eq(documentSnapshots.id, target.snapshotId)),
     );
     expect(snap?.markdownContent).toMatch(
-      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Half\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Zero\]\(almetia-media:[0-9a-f-]+\)$/,
+      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Half\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Zero\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Lazy1\]\(almetia-media:[0-9a-f-]+\)\n\n!\[Lazy2\]\(almetia-media:[0-9a-f-]+\)$/,
     );
   });
 });
