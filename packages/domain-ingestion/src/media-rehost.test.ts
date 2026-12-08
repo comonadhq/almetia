@@ -3955,4 +3955,149 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documents.id, doc.documentId));
     expect(parseMediaRehostState(docAfter?.metadata)?.retryCount).toBe(3);
   });
+
+  test("does not drop untried HTML-only images when 800 earlier images return 404", async () => {
+    const png = makeRealPng(16, 16, 0xf1);
+    const storage = createInMemoryStorage();
+
+    const htmlOnlyImgs = [
+      ...Array.from(
+        { length: 800 },
+        (_, i) =>
+          `<img src="https://cdn.example/dead-html-${i}.png" alt="Dead ${i}" />`,
+      ),
+      '<img src="https://cdn.example/live-html-801.png" alt="Live 801" />',
+    ].join("");
+    const docHtml = await seedSpaceDocSnap({
+      markdown: "Legacy HTML-only article.",
+      sanitizedHtml: `<p>Body</p>${htmlOnlyImgs}`,
+    });
+
+    let liveHtmlFetches = 0;
+    const fetchHtmlCase = async (url: string) => {
+      if (url.includes("dead-html-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 404",
+          retryable: false,
+        });
+      }
+      liveHtmlFetches += 1;
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    let batches = 0;
+    let totalRehosted = 0;
+    while (batches < 20) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: docHtml.spaceId,
+        documentId: docHtml.documentId,
+        snapshotId: docHtml.snapshotId,
+      });
+      if (!claim.claimed) break;
+      batches += 1;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: docHtml.spaceId,
+          documentId: docHtml.documentId,
+          snapshotId: docHtml.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        { spaceDb, storage: storage.client, fetchBinary: fetchHtmlCase },
+      );
+      if (out.status === "done" || out.status === "partial") {
+        totalRehosted += out.rehostedCount;
+      }
+      if (out.status === "done") break;
+    }
+    expect(liveHtmlFetches).toBe(1);
+    expect(totalRehosted).toBe(1);
+
+    const [snapHtmlAfter] = await spaceDb.db
+      .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, docHtml.snapshotId));
+    expect(snapHtmlAfter?.sanitizedHtml).toContain("data-almetia-media=");
+    expect(snapHtmlAfter?.sanitizedHtml).not.toContain('src="https://');
+
+    const prior799 = Array.from(
+      { length: 799 },
+      (_, i) => `mddead${String(i).padStart(58, "0")}`,
+    );
+    const docMixed = await seedSpaceDocSnap({
+      markdown: [
+        "![M1](https://cdn.example/md-dead-1.png)",
+        "![M2](https://cdn.example/md-dead-2.png)",
+      ].join("\n\n"),
+      sanitizedHtml:
+        '<p>Mixed</p><img src="https://cdn.example/untried-html-801.png" alt="Untried" />',
+    });
+    const mixedClaim1 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: docMixed.spaceId,
+      documentId: docMixed.documentId,
+      snapshotId: docMixed.snapshotId,
+    });
+    expect(mixedClaim1.claimed).toBe(true);
+    if (!mixedClaim1.claimed) return;
+    const [mixedDocRow] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, docMixed.documentId));
+    const mixedState = parseMediaRehostState(mixedDocRow?.metadata);
+    if (mixedState === null) throw new Error("Expected mixedState");
+    await spaceDb.db
+      .update(documents)
+      .set({
+        metadata: {
+          mediaRehost: { ...mixedState, failedUrlHashes: prior799 },
+        },
+      })
+      .where(eq(documents.id, docMixed.documentId));
+
+    const mixedOut1 = await rehostSnapshotMedia(
+      {
+        spaceId: docMixed.spaceId,
+        documentId: docMixed.documentId,
+        snapshotId: docMixed.snapshotId,
+        claimToken: mixedClaim1.claimToken,
+      },
+      {
+        spaceDb,
+        maxCandidates: 2,
+        storage: storage.client,
+        fetchBinary: async (url) => {
+          if (url.includes("md-dead-")) {
+            throw new FetchFailed({
+              url,
+              code: "http_error",
+              reason: "HTTP 404",
+              retryable: false,
+            });
+          }
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: png,
+          };
+        },
+      },
+    );
+    expect(mixedOut1.status).toBe("done");
+
+    const [mixedSnapAfter1] = await spaceDb.db
+      .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, docMixed.snapshotId));
+    expect(mixedSnapAfter1?.sanitizedHtml).not.toContain('src="https://');
+    expect(mixedSnapAfter1?.sanitizedHtml).toContain(
+      'data-almetia-retry-url="https://cdn.example/untried-html-801.png"',
+    );
+  });
 });

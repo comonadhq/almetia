@@ -2107,9 +2107,27 @@ export async function rehostSnapshotMedia(
         effectiveTransientFailed.add(retryUrl);
       }
       const effectiveBudgetDeferred = new Set<string>(budgetDeferred);
+      const preserveRemoteHtmlUrls = new Set<string>();
+      for (const retryUrl of effectiveTransientFailed) {
+        preserveRemoteHtmlUrls.add(retryUrl);
+      }
+      for (const deferredUrl of effectiveBudgetDeferred) {
+        preserveRemoteHtmlUrls.add(deferredUrl);
+      }
+      for (const deferred of unprocessedCandidates) {
+        preserveRemoteHtmlUrls.add(deferred.url);
+      }
+
+      const persistedTerminalUrls: string[] = [];
       const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
+      let scrubbedHtmlOnlyTerminalCount = 0;
       for (const failedUrl of effectiveTerminalFailed) {
-        allTerminalHashes.add(hashFailedUrl(failedUrl));
+        if (markdownUrlSet.has(failedUrl) || failedUrl === loaded.ytThumbUrl) {
+          persistedTerminalUrls.push(failedUrl);
+          allTerminalHashes.add(hashFailedUrl(failedUrl));
+        } else {
+          scrubbedHtmlOnlyTerminalCount += 1;
+        }
       }
       const terminalHashCapExhausted =
         allTerminalHashes.size >= MAX_REHOST_FAILED_URL_HASHES_STORED;
@@ -2185,6 +2203,7 @@ export async function rehostSnapshotMedia(
 
       const madeDurableProgress =
         rehostedCount > 0 ||
+        scrubbedHtmlOnlyTerminalCount > 0 ||
         allTerminalHashes.size > loaded.priorFailedHashes.size;
       const hasUntouchedOrDeferredWork =
         !terminalHashCapExhausted &&
@@ -2204,18 +2223,6 @@ export async function rehostSnapshotMedia(
         ? loaded.priorRetryCount + 1
         : loaded.priorRetryCount;
 
-      const preserveRemoteHtmlUrls = new Set<string>();
-      if (hasMoreWork) {
-        for (const retryUrl of effectiveTransientFailed) {
-          preserveRemoteHtmlUrls.add(retryUrl);
-        }
-        for (const deferredUrl of effectiveBudgetDeferred) {
-          preserveRemoteHtmlUrls.add(deferredUrl);
-        }
-        for (const deferred of unprocessedCandidates) {
-          preserveRemoteHtmlUrls.add(deferred.url);
-        }
-      }
       const nextSanitizedHtml =
         snapRow.sanitized_html !== null
           ? scrubSanitizedHtmlRemoteImages(
@@ -2267,7 +2274,7 @@ export async function rehostSnapshotMedia(
             ? currentState.rehostedCount
             : 0) + rehostedCount,
         skippedCount: allTerminalHashes.size,
-        failedUrls: Array.from(effectiveTerminalFailed).slice(
+        failedUrls: persistedTerminalUrls.slice(
           0,
           MAX_REHOST_FAILED_URLS_STORED,
         ),
