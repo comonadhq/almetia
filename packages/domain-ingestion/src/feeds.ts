@@ -308,10 +308,10 @@ export async function materializeFeedEntryDocumentInTx(
     input.entry.markdownBody.length > 0
       ? sanitizeMarkdown(input.entry.markdownBody)
       : "";
-  const feedMediaUrls =
-    shouldQueueCache && cleanedMarkdown.length > 0
-      ? extractMarkdownImageUrls(cleanedMarkdown).slice(0, 10)
-      : [];
+  const extractedImageUrls =
+    cleanedMarkdown.length > 0 ? extractMarkdownImageUrls(cleanedMarkdown) : [];
+  const feedMediaUrls = shouldQueueCache ? extractedImageUrls.slice(0, 10) : [];
+  const shouldQueueRehost = !shouldQueueCache && extractedImageUrls.length > 0;
 
   let created: { readonly id: string } | undefined;
   try {
@@ -337,6 +337,7 @@ export async function materializeFeedEntryDocumentInTx(
               ? { publishedAt: input.entry.publishedAt }
               : {}),
             ...(shouldQueueCache ? { cacheDispatchPending: true } : {}),
+            ...(shouldQueueRehost ? { rehostDispatchPending: true } : {}),
             ...(feedMediaUrls.length > 0 ? { feedMediaUrls } : {}),
           },
         })
@@ -479,10 +480,7 @@ export async function materializeFeedEntryDocumentInTx(
       .onConflictDoNothing();
   }
 
-  const hasExternalMedia =
-    !shouldQueueCache &&
-    createdSnapshotId !== null &&
-    extractMarkdownImageUrls(cleanedMarkdown).length > 0;
+  const hasExternalMedia = shouldQueueRehost && createdSnapshotId !== null;
 
   return {
     kind: "created",
@@ -939,6 +937,68 @@ async function listPendingCacheDocumentIdsInTx(
   return ordered;
 }
 
+async function listPendingRehostSnapshotsInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
+  sourceId: string,
+  newlyCreated: readonly FeedSnapshotRehostTarget[],
+): Promise<FeedSnapshotRehostTarget[]> {
+  const seenDocIds = new Set<string>();
+  const ordered: FeedSnapshotRehostTarget[] = [];
+  for (const target of newlyCreated) {
+    if (!seenDocIds.has(target.documentId)) {
+      seenDocIds.add(target.documentId);
+      ordered.push(target);
+    }
+  }
+
+  const rows = await tx.execute<{
+    readonly document_id: string;
+    readonly snapshot_id: string;
+  }>(sql`
+    select
+      d.id::text as document_id,
+      latest.id::text as snapshot_id
+    from public.documents d
+    join lateral (
+      select s.id
+      from public.document_snapshots s
+      where s.space_id = d.space_id
+        and s.document_id = d.id
+        and s.deleted_at is null
+      order by s.captured_at desc, s.sync_seq desc, s.id desc
+      limit 1
+    ) latest on true
+    where d.space_id = ${spaceId}::uuid
+      and d.source_id = ${sourceId}::uuid
+      and d.deleted_at is null
+      and (
+        (
+          d.metadata->'mediaRehost'->>'status' = 'queued'
+          and coalesce(d.metadata->'mediaRehost'->>'dispatchConfirmed', 'false') = 'false'
+          and latest.id::text = d.metadata->'mediaRehost'->>'snapshotId'
+        )
+        or (
+          coalesce(d.metadata->>'rehostDispatchPending', '') = 'true'
+          and d.metadata->'mediaRehost' is null
+        )
+      )
+    order by d.created_at asc
+  `);
+
+  for (const row of rows) {
+    if (!seenDocIds.has(row.document_id)) {
+      seenDocIds.add(row.document_id);
+      ordered.push({
+        documentId: row.document_id,
+        snapshotId: row.snapshot_id,
+      });
+    }
+  }
+
+  return ordered;
+}
+
 export async function acknowledgeFeedCacheDispatches(
   spaceDb: SpaceDb,
   input: {
@@ -1148,6 +1208,12 @@ export async function pollFeedSourceCore(
               input.sourceId,
               liveCursor.pendingCacheDocumentIds ?? [],
             );
+            const pendingRehostSnapshots = await listPendingRehostSnapshotsInTx(
+              tx,
+              input.spaceId,
+              input.sourceId,
+              [],
+            );
             const safeValidators = sanitizeFeedRemoteMetadata({
               etag: res.etag ?? liveCursor.etag ?? null,
               lastModified: res.lastModified ?? liveCursor.lastModified ?? null,
@@ -1172,7 +1238,11 @@ export async function pollFeedSourceCore(
                   isNull(sources.deletedAt),
                 ),
               );
-            return { kind: "ok" as const, stillPending };
+            return {
+              kind: "ok" as const,
+              stillPending,
+              pendingRehostSnapshots,
+            };
           },
         );
         if (notModifiedResult.kind === "not_found") {
@@ -1190,7 +1260,7 @@ export async function pollFeedSourceCore(
             error: null,
           },
           documentIdsToCache: notModifiedResult.stillPending,
-          rehostSnapshots: [],
+          rehostSnapshots: notModifiedResult.pendingRehostSnapshots,
         };
       }
 
@@ -1548,6 +1618,12 @@ export async function pollFeedSourceCore(
         input.sourceId,
         [...(liveCursor.pendingCacheDocumentIds ?? []), ...documentIdsToCache],
       );
+      const mergedPendingRehostSnapshots = await listPendingRehostSnapshotsInTx(
+        tx,
+        input.spaceId,
+        input.sourceId,
+        rehostSnapshots,
+      );
 
       const safeMeta = sanitizeFeedRemoteMetadata({
         etag: liveHasOverflow ? (liveCursor.etag ?? null) : nextEtag,
@@ -1592,7 +1668,7 @@ export async function pollFeedSourceCore(
         entriesIngested,
         entriesDuplicate,
         documentIdsToCache: mergedPendingCacheIds,
-        rehostSnapshots,
+        rehostSnapshots: mergedPendingRehostSnapshots,
       };
     },
   );

@@ -1164,4 +1164,145 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
       expect(bigReplay.errorCode).toBe("opml_payload_too_large");
     }
   });
+
+  test("recovers unconfirmed document.rehost_media dispatches on subsequent 304 and 200 feed polls after a queue outage", async () => {
+    const [rehostSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Rehost Recovery Feed",
+        externalId: "https://rehost-recover.example.com/rss.xml",
+      })
+      .returning({ id: sources.id });
+    if (rehostSource === undefined) throw new Error("Expected rehostSource");
+
+    const longWords = Array.from({ length: 90 }, (_, i) => `word${i}`).join(
+      " ",
+    );
+    const feedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Rehost Recovery Feed</title>
+    <link>https://rehost-recover.example.com/</link>
+    <item>
+      <title>Visual Essay</title>
+      <link>https://rehost-recover.example.com/posts/visual-1</link>
+      <guid>rehost-recover-post-1</guid>
+      <content:encoded><![CDATA[<p><img src="https://cdn.example/rehost-recover.png" alt="Hero" /></p><p>${longWords}</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>`;
+
+    let failRehostDispatch = true;
+    let rehostAttempts = 0;
+    let rehostSuccesses = 0;
+    const flakyTransport: JobTransport = {
+      async trigger({ taskId }) {
+        if (taskId === "document.rehost_media") {
+          rehostAttempts += 1;
+          if (failRehostDispatch) {
+            throw new Error("HTTP 503 queue outage");
+          }
+          rehostSuccesses += 1;
+        }
+        return { runId: `rh_${rehostAttempts}` };
+      },
+    };
+
+    const okFetcher = async (url: string): Promise<GuardedResourceResult> => ({
+      status: "ok",
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "application/rss+xml",
+      etag: '"rh-v1"',
+      lastModified: null,
+      body: feedXml,
+    });
+    const notModifiedFetcher = async (
+      url: string,
+    ): Promise<GuardedResourceResult> => ({
+      status: "not_modified",
+      statusCode: 304,
+      finalUrl: url,
+      etag: '"rh-v1"',
+      lastModified: null,
+    });
+
+    const poll1 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: okFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll1.status).toBe("ok");
+    expect(poll1.entriesIngested).toBe(1);
+    expect(rehostAttempts).toBe(1);
+    expect(rehostSuccesses).toBe(0);
+
+    const poll2 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: notModifiedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll2.status).toBe("not_modified");
+    expect(rehostAttempts).toBe(2);
+    expect(rehostSuccesses).toBe(0);
+
+    failRehostDispatch = false;
+    const poll3 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: okFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll3.status).toBe("ok");
+    expect(poll3.entriesIngested).toBe(0);
+    expect(rehostAttempts).toBe(3);
+    expect(rehostSuccesses).toBe(1);
+
+    const [docRow] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, rehostSource.id),
+          isNull(documents.deletedAt),
+        ),
+      );
+    const meta = docRow?.metadata;
+    const mediaRehost =
+      typeof meta === "object" && meta !== null && "mediaRehost" in meta
+        ? meta.mediaRehost
+        : null;
+    expect(
+      typeof mediaRehost === "object" &&
+        mediaRehost !== null &&
+        "dispatchConfirmed" in mediaRehost &&
+        mediaRehost.dispatchConfirmed === true,
+    ).toBe(true);
+
+    const poll4 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: notModifiedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll4.status).toBe("not_modified");
+    expect(rehostAttempts).toBe(3);
+  });
 });

@@ -132,6 +132,10 @@
       "obligation": "B07-SOURCES-1"
     },
     {
+      "path": "apps/tasks/src/trigger/feeds.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
       "path": "apps/tasks/src/trigger/captures.ts",
       "obligation": "B07-SOURCES-1"
     },
