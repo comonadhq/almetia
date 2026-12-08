@@ -1216,7 +1216,7 @@ export function parseInboundNewsletter(
 
   const hasHtml = Boolean(parsed.html && parsed.html.trim().length > 0);
   const markdownBody = hasHtml
-    ? htmlToCleanMarkdown(parsed.html ?? "")
+    ? htmlToCleanMarkdown(parsed.html ?? "", parsed.canonicalUrl ?? undefined)
     : (parsed.text ?? "").trim();
 
   const messageId = parsed.messageId?.trim();

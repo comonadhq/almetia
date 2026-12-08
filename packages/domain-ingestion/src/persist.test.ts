@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  parseInboundNewsletter,
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
   parseKoboBookmarks,
@@ -1482,5 +1483,43 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
 
     expect(createdSnapshots).toHaveLength(1);
     expect(createdSnapshots[0]?.hasExternalMedia).toBe(true);
+  });
+
+  test("resolves relative newsletter images against canonicalUrl and reports hasExternalMedia true during persistImportBatch", async () => {
+    const parsed = parseInboundNewsletter({
+      from: "Weekly Digest <weekly@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Relative Image Persist Test",
+      canonicalUrl: "https://example.com/issues/weekly",
+      html: '<p>Intro <img src="fig.png" alt="Figure"></p>',
+      messageId: "<msg-relative-persist@example.com>",
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, parsed.batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    expect(target.hasExternalMedia).toBe(true);
+
+    const [snap] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId)),
+    );
+    expect(snap?.markdownContent).toBe(
+      "Intro ![Figure](https://example.com/issues/fig.png)",
+    );
   });
 });

@@ -426,4 +426,18 @@ describe("Inbound newsletter connector", () => {
       "![Figure](https://example.com/a.png)",
     );
   });
+
+  test("resolves relative newsletter images against canonicalUrl when no attachments are present", () => {
+    const parsed = parseInboundNewsletter({
+      from: "Weekly Digest <weekly@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Relative Image Issue",
+      canonicalUrl: "https://example.com/issues/weekly",
+      html: '<p>Intro <img src="fig.png" alt="Figure"></p>',
+      messageId: "<msg-relative-img@example.com>",
+    });
+    expect(parsed.markdownBody).toBe(
+      "Intro ![Figure](https://example.com/issues/fig.png)",
+    );
+  });
 });
