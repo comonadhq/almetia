@@ -173,28 +173,11 @@ export async function gzipCompressText(text: string): Promise<Uint8Array> {
   if (typeof CompressionStream === "undefined") {
     return raw;
   }
-  const stream = new CompressionStream("gzip");
-  const writer = stream.writable.getWriter();
-  await writer.write(raw);
-  await writer.close();
-  const chunks: Uint8Array[] = [];
-  const reader = stream.readable.getReader();
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value !== undefined) {
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combined;
+  const compressedStream = new Blob([raw])
+    .stream()
+    .pipeThrough(new CompressionStream("gzip"));
+  const buffer = await new Response(compressedStream).arrayBuffer();
+  return new Uint8Array(buffer);
 }
 
 /** Decompresses gzip bytes back to UTF-8 text (or decodes plain UTF-8 fallback). */
@@ -204,30 +187,12 @@ export async function gzipDecompressText(bytes: Uint8Array): Promise<string> {
   if (!isGzip || typeof DecompressionStream === "undefined") {
     return new TextDecoder().decode(bytes);
   }
-  const stream = new DecompressionStream("gzip");
-  const writer = stream.writable.getWriter();
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  await writer.write(copy);
-  await writer.close();
-  const chunks: Uint8Array[] = [];
-  const reader = stream.readable.getReader();
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value !== undefined) {
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(combined);
+  const decompressedStream = new Blob([copy])
+    .stream()
+    .pipeThrough(new DecompressionStream("gzip"));
+  return new Response(decompressedStream).text();
 }
 
 /** Computes capped exponential backoff in milliseconds (15 s up to 30 min). */

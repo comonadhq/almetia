@@ -275,4 +275,25 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
       expect(await payloadStore.get(entry.payloadBlobKey)).toBeNull();
     }
   });
+
+  test("round-trips 1.2 MB HTML and 200 KB high-entropy payloads without TransformStream backpressure deadlock", async () => {
+    const largeHtml = `<article>${"<p>Long real-world web page paragraph with code and math.</p>".repeat(20_000)}</article>`;
+    const compressedHtml = await gzipCompressText(largeHtml);
+    expect(compressedHtml.byteLength).toBeLessThan(largeHtml.length);
+    const decompressedHtml = await gzipDecompressText(compressedHtml);
+    expect(decompressedHtml).toBe(largeHtml);
+
+    let seed = 0x12345678;
+    const alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const chars: string[] = [];
+    for (let i = 0; i < 200_000; i += 1) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      chars.push(alphabet[seed & 63] ?? "A");
+    }
+    const highEntropy = chars.join("");
+    const compressedRandom = await gzipCompressText(highEntropy);
+    const decompressedRandom = await gzipDecompressText(compressedRandom);
+    expect(decompressedRandom).toBe(highEntropy);
+  }, 2000);
 });
