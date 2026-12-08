@@ -1,0 +1,303 @@
+import { describe, expect, test } from "bun:test";
+import { createBackgroundController } from "./background";
+import type { ExtensionConfig, FetchLike } from "./lib/clipper";
+import {
+  createMemoryPayloadStore,
+  OFFLINE_QUEUE_ALARM_NAME,
+  readOfflineQueue,
+} from "./lib/offline-queue";
+
+function createFakeBackgroundEnv(initialConfig?: ExtensionConfig) {
+  const storageMap = new Map<string, unknown>();
+  if (initialConfig !== undefined) {
+    storageMap.set("almetia_clipper_config_v1", initialConfig);
+  }
+  const storage: WebExtStorageArea = {
+    async get(keys) {
+      const out: Record<string, unknown> = {};
+      if (typeof keys === "string") {
+        if (storageMap.has(keys)) out[keys] = storageMap.get(keys);
+      } else if (Array.isArray(keys)) {
+        for (const k of keys) {
+          if (storageMap.has(k)) out[k] = storageMap.get(k);
+        }
+      }
+      return out;
+    },
+    async set(items) {
+      for (const [k, v] of Object.entries(items)) storageMap.set(k, v);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) storageMap.delete(k);
+    },
+  };
+
+  const alarmsCreated: string[] = [];
+  const alarmsCleared: string[] = [];
+  const badgeTexts: string[] = [];
+  const menusCreated: string[] = [];
+  const injectedFiles: string[] = [];
+  const tabMessages: unknown[] = [];
+  let sidepanelOpened = false;
+
+  const api: WebExtApi = {
+    storage: { local: storage },
+    tabs: {
+      query: async () => [
+        {
+          id: 7,
+          windowId: 3,
+          url: "https://example.invalid/post/",
+          title: "Post",
+        },
+      ],
+      sendMessage: async (_tabId, message) => {
+        tabMessages.push(message);
+        return { ok: true };
+      },
+    },
+    scripting: {
+      executeScript: async (injection) => {
+        if ("files" in injection) {
+          injectedFiles.push(...injection.files);
+          return [];
+        }
+        return [];
+      },
+    },
+    contextMenus: {
+      removeAll: async () => {},
+      create: (props) => {
+        menusCreated.push(props.id);
+      },
+      onClicked: { addListener: () => {} },
+    },
+    commands: { onCommand: { addListener: () => {} } },
+    action: {
+      setBadgeText: async (d) => {
+        badgeTexts.push(d.text);
+      },
+      setBadgeBackgroundColor: async () => {},
+    },
+    alarms: {
+      create: async (name) => {
+        alarmsCreated.push(name);
+      },
+      clear: async (name) => {
+        if (name !== undefined) alarmsCleared.push(name);
+        return true;
+      },
+      onAlarm: { addListener: () => {} },
+    },
+    sidePanel: {
+      open: async () => {
+        sidepanelOpened = true;
+      },
+    },
+    runtime: {
+      onInstalled: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+  };
+
+  return {
+    api,
+    storage,
+    alarmsCreated,
+    alarmsCleared,
+    badgeTexts,
+    menusCreated,
+    injectedFiles,
+    tabMessages,
+    getSidepanelOpened: () => sidepanelOpened,
+  };
+}
+
+const VALID_CONFIG: ExtensionConfig = {
+  apiBaseUrl: "https://api.almetia.com",
+  token: "alm_pat_bg_test_token",
+  expiresAt: "2027-06-01T00:00:00.000Z",
+  authStatus: "valid",
+};
+
+describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHLIGHT-1]", () => {
+  test("queues page_as_seen offline on network failure, schedules alarms, and flushes cleanly on alarm wake", async () => {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const payloadStore = createMemoryPayloadStore();
+    let online = false;
+    let captureAttempts = 0;
+
+    const fakeFetch: FetchLike = async (url) => {
+      if (!online) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.endsWith("/v1/captures/page")) {
+        captureAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            captureEventId: "11111111-1111-4111-8111-111111111111",
+            documentId: "22222222-2222-4222-8222-222222222222",
+            uploadId: "33333333-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    let now = 1_700_000_000_000;
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => now,
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Offline page body</p></article>",
+          htmlByteSize: 44,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    await controller.registerContextMenus();
+    expect(env.menusCreated).toEqual([
+      "almetia-save-page",
+      "almetia-save-highlight",
+      "almetia-save-standalone",
+      "almetia-open-sidepanel",
+    ]);
+
+    const offlineRes = await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://example.invalid/post/",
+      title: "Offline Post",
+      mode: "page_as_seen",
+    });
+    expect(offlineRes?.ok).toBe(true);
+    expect(offlineRes?.queuedOffline).toBe(true);
+    expect(env.badgeTexts).toContain("QUE");
+    expect(env.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
+    expect((await readOfflineQueue(env.storage)).length).toBe(1);
+
+    online = true;
+    now += 60_000;
+    await controller.handleAlarm({ name: OFFLINE_QUEUE_ALARM_NAME });
+    expect(captureAttempts).toBe(1);
+    expect((await readOfflineQueue(env.storage)).length).toBe(0);
+    expect(env.alarmsCleared).toContain(OFFLINE_QUEUE_ALARM_NAME);
+  });
+
+  test("auto-saves unsaved page with chained Highlight, looks up saved page with content script injection, and opens sidepanel", async () => {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const payloadStore = createMemoryPayloadStore();
+    const docId = "44444444-4444-4444-8444-444444444444";
+
+    const fakeFetch: FetchLike = async (url) => {
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                id: docId,
+                title: "Post",
+                canonicalUrl: "https://example.invalid/post",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents/detail")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: docId,
+              title: "Post",
+              canonicalUrl: "https://example.invalid/post",
+              readingStatus: "inbox",
+              fetchStatus: "ready",
+            },
+            highlights: [
+              {
+                id: "hl-99",
+                text: "Key passage",
+                note: null,
+                color: "amber",
+                createdAt: "2026-12-08T20:00:00.000Z",
+              },
+            ],
+            assignedProjects: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "hl-new",
+              documentId: docId,
+              text: "Fresh quote",
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: fakeFetch,
+    });
+
+    const hlRes = await controller.handleMessage({
+      type: "almetia:create_highlight",
+      tabId: 7,
+      url: "https://example.invalid/post/",
+      text: "Fresh quote",
+    });
+    expect(hlRes).toMatchObject({
+      ok: true,
+      documentId: docId,
+      highlightId: "hl-new",
+    });
+
+    const lookup = await controller.handleMessage({
+      type: "almetia:lookup_page",
+      tabId: 7,
+      url: "https://example.invalid/post/",
+      injectHighlights: true,
+    });
+    expect(lookup?.ok).toBe(true);
+    expect(env.injectedFiles).toEqual(["content-highlights.js"]);
+    expect(env.tabMessages).toEqual([
+      {
+        type: "almetia:render_highlights",
+        highlights: [
+          { id: "hl-99", text: "Key passage", note: null, color: "amber" },
+        ],
+      },
+    ]);
+
+    await controller.handleCommand("open-sidepanel", { id: 7, windowId: 3 });
+    expect(env.getSidepanelOpened()).toBe(true);
+  });
+});

@@ -130,7 +130,7 @@ interface WebExtApi {
       readonly url: string;
       readonly active?: boolean;
     }): Promise<WebExtTab>;
-    sendMessage?<R = unknown>(tabId: number, message: unknown): Promise<R>;
+    sendMessage?(tabId: number, message: unknown): Promise<unknown>;
     readonly onActivated?: WebExtEvent<
       (activeInfo: {
         readonly tabId: number;
@@ -187,7 +187,7 @@ interface WebExtApi {
         sendResponse: (response?: unknown) => void,
       ) => boolean | Promise<unknown> | void
     >;
-    sendMessage?<R = unknown>(message: unknown): Promise<R>;
+    sendMessage?(message: unknown): Promise<unknown>;
     getURL?(path: string): string;
     getManifest?(): { readonly version?: string; readonly name?: string };
   };

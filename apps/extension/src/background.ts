@@ -1,39 +1,277 @@
 import { GEIST_TOKENS } from "@almetia/ui/tokens";
 import {
-  clipPageAndOptionalHighlight,
+  authenticateExtension,
+  isExtensionTokenExpired,
+  readExtensionConfig,
+  resolveExtensionAuthState,
+  updateExtensionAuthStatus,
+} from "./lib/auth";
+import {
+  attachDocumentTranscript,
+  captureActivePage,
+  createDocumentHighlight,
+  createStandaloneHighlight,
+  ExtensionApiError,
   type ExtensionConfig,
-  ExtensionConfigSchema,
-  STORAGE_KEY_CONFIG,
+  type FetchLike,
+  findDocumentByUrl,
+  getCaptureDetail,
+  getDocumentDetail,
+  isRetryableCaptureError,
+  listProjects,
+  STORAGE_KEY_PROJECTS_CACHE,
+  validateClippableUrl,
 } from "./lib/clipper";
+import {
+  type CapturedDomSnapshot,
+  type FetchedPageImage,
+  uploadCapturedImages,
+} from "./lib/dom-capture";
+import {
+  type ExtensionRuntimeMessage,
+  ExtensionRuntimeMessageSchema,
+  type PageHighlightRenderItem,
+} from "./lib/messages";
+import {
+  createIndexedDbPayloadStore,
+  discardOfflineQueueEntry,
+  enqueueDocumentHighlight,
+  enqueuePageCapture,
+  enqueueStandaloneHighlight,
+  flushOfflineQueue,
+  generateQueueIdempotencyKey,
+  OFFLINE_QUEUE_ALARM_NAME,
+  type QueuePayloadStore,
+  readOfflineQueue,
+  resumeAuthPausedQueueEntries,
+  retryOfflineQueueEntry,
+} from "./lib/offline-queue";
+import { openExtensionSidePanel, tryGetWebExtApi } from "./lib/webext";
 
 const MENU_SAVE_PAGE = "almetia-save-page";
 const MENU_SAVE_HIGHLIGHT = "almetia-save-highlight";
+const MENU_SAVE_STANDALONE = "almetia-save-standalone";
+const MENU_OPEN_SIDEPANEL = "almetia-open-sidepanel";
+const BADGE_CLEAR_ALARM_PREFIX = "almetia-badge-clear:";
 
-async function readStoredConfig(): Promise<ExtensionConfig | null> {
-  const data = await chrome.storage.local.get(STORAGE_KEY_CONFIG);
-  const parsed = ExtensionConfigSchema.safeParse(data[STORAGE_KEY_CONFIG]);
-  return parsed.success ? parsed.data : null;
+export interface TabDomAndMediaPayload {
+  readonly snapshot: CapturedDomSnapshot;
+  readonly fetchedImages: readonly FetchedPageImage[];
 }
 
-async function flashBadge(
-  tabId: number | undefined,
-  text: string,
-  color: string,
-): Promise<void> {
-  const details = tabId === undefined ? { text } : { text, tabId };
-  const colorDetails = tabId === undefined ? { color } : { color, tabId };
-  await chrome.action.setBadgeBackgroundColor(colorDetails);
-  await chrome.action.setBadgeText(details);
-  setTimeout(() => {
-    const clearDetails =
-      tabId === undefined ? { text: "" } : { text: "", tabId };
-    void chrome.action.setBadgeText(clearDetails);
-  }, 2500);
+export interface BackgroundDeps {
+  readonly api: WebExtApi;
+  readonly payloadStore: QueuePayloadStore;
+  readonly fetchImpl?: FetchLike;
+  readonly nowMs?: () => number;
+  readonly captureTabDomAndMedia?: (
+    tabId: number,
+    pageUrl: string,
+  ) => Promise<TabDomAndMediaPayload | null>;
 }
 
-async function captureSelectionFromTab(tabId: number): Promise<string> {
+function decodeBase64ToBytes(encoded: string): Uint8Array {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function captureTabDomAndMediaViaScripting(
+  api: WebExtApi,
+  tabId: number,
+  pageUrl: string,
+): Promise<TabDomAndMediaPayload | null> {
   try {
-    const results = await chrome.scripting.executeScript({
+    const results = await api.scripting.executeScript({
+      target: { tabId },
+      args: [pageUrl] as const,
+      func: async (urlArg: string) => {
+        const MAX_HTML_BYTES = 5 * 1024 * 1024;
+        const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+        const MAX_IMAGES = 200;
+
+        const baseEl = document.querySelector("base[href]");
+        let baseHref = urlArg;
+        if (baseEl !== null) {
+          const rawHref = baseEl.getAttribute("href")?.trim() ?? "";
+          if (rawHref.length > 0) {
+            try {
+              const resolvedBase = new URL(rawHref, urlArg);
+              if (
+                resolvedBase.protocol === "http:" ||
+                resolvedBase.protocol === "https:"
+              ) {
+                baseHref = resolvedBase.href;
+              }
+            } catch {
+              baseHref = urlArg;
+            }
+          }
+        }
+
+        const liveImages = Array.from(document.querySelectorAll("img"));
+        const candidateSet = new Set<string>();
+        const resolvedByIdx: (string | null)[] = [];
+
+        for (const img of liveImages) {
+          const raw =
+            (img.currentSrc && img.currentSrc.trim().length > 0
+              ? img.currentSrc
+              : (img.getAttribute("src") ??
+                img.getAttribute("data-src") ??
+                img.getAttribute("data-original") ??
+                img.getAttribute("data-lazy-src"))) ?? "";
+          const trimmed = raw.trim();
+          if (
+            trimmed.length === 0 ||
+            trimmed.toLowerCase().startsWith("data:")
+          ) {
+            resolvedByIdx.push(null);
+            continue;
+          }
+          if (trimmed.toLowerCase().startsWith("blob:")) {
+            resolvedByIdx.push(trimmed);
+            if (candidateSet.size < MAX_IMAGES) candidateSet.add(trimmed);
+            continue;
+          }
+          try {
+            const parsed = new URL(trimmed, baseHref);
+            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+              resolvedByIdx.push(parsed.href);
+              if (candidateSet.size < MAX_IMAGES) candidateSet.add(parsed.href);
+            } else {
+              resolvedByIdx.push(null);
+            }
+          } catch {
+            resolvedByIdx.push(null);
+          }
+        }
+
+        const root = document.documentElement;
+        if (root === null) return null;
+        const clone = root.cloneNode(true);
+        if (!(clone instanceof Element)) {
+          return null;
+        }
+        const cloneEl = clone;
+        const clonedImages = Array.from(cloneEl.querySelectorAll("img"));
+        for (let i = 0; i < clonedImages.length; i += 1) {
+          const resolved = resolvedByIdx[i];
+          const el = clonedImages[i];
+          if (el !== undefined && resolved !== null && resolved !== undefined) {
+            el.setAttribute("src", resolved);
+          }
+        }
+        for (const el of Array.from(
+          cloneEl.querySelectorAll("script, template, iframe, object, embed"),
+        )) {
+          el.remove();
+        }
+        const encoder = new TextEncoder();
+        let html = `<!doctype html>${cloneEl.outerHTML}`;
+        let htmlByteSize = encoder.encode(html).byteLength;
+        if (htmlByteSize > MAX_HTML_BYTES) {
+          for (const el of Array.from(
+            cloneEl.querySelectorAll("style, link[rel='stylesheet']"),
+          )) {
+            el.remove();
+          }
+          for (const el of Array.from(cloneEl.querySelectorAll("[style]"))) {
+            el.removeAttribute("style");
+          }
+          html = `<!doctype html>${cloneEl.outerHTML}`;
+          htmlByteSize = encoder.encode(html).byteLength;
+        }
+
+        const truncatedToUrlOnly = htmlByteSize > MAX_HTML_BYTES;
+        const candidateImageUrls = truncatedToUrlOnly
+          ? []
+          : Array.from(candidateSet);
+
+        const encodedImages: {
+          readonly sourceUrl: string;
+          readonly base64: string;
+        }[] = [];
+
+        if (!truncatedToUrlOnly && candidateImageUrls.length > 0) {
+          let cursor = 0;
+          const worker = async (): Promise<void> => {
+            while (cursor < candidateImageUrls.length) {
+              const nextIdx = cursor;
+              cursor += 1;
+              const imgUrl = candidateImageUrls[nextIdx];
+              if (imgUrl === undefined) continue;
+              try {
+                const resp = await fetch(imgUrl, { credentials: "include" });
+                if (!resp.ok) continue;
+                const buf = await resp.arrayBuffer();
+                if (buf.byteLength === 0 || buf.byteLength > MAX_IMAGE_BYTES) {
+                  continue;
+                }
+                const bytes = new Uint8Array(buf);
+                let binary = "";
+                const chunkSize = 0x8000;
+                for (let off = 0; off < bytes.length; off += chunkSize) {
+                  binary += String.fromCharCode(
+                    ...bytes.subarray(off, off + chunkSize),
+                  );
+                }
+                encodedImages.push({
+                  sourceUrl: imgUrl,
+                  base64: btoa(binary),
+                });
+              } catch {
+                // Cross-origin CORS-blocked images fall back to remoteMediaUrls.
+              }
+            }
+          };
+          await Promise.all(
+            Array.from({ length: Math.min(3, candidateImageUrls.length) }, () =>
+              worker(),
+            ),
+          );
+        }
+
+        return {
+          snapshot: {
+            mode: truncatedToUrlOnly
+              ? ("url_only" as const)
+              : ("page_as_seen" as const),
+            html: truncatedToUrlOnly ? null : html,
+            htmlByteSize,
+            candidateImageUrls,
+            truncatedToUrlOnly,
+          },
+          encodedImages,
+        };
+      },
+    });
+    const raw = results[0]?.result;
+    if (raw === undefined || raw === null) return null;
+    const fetchedImages: FetchedPageImage[] = raw.encodedImages.map(
+      (entry) => ({
+        sourceUrl: entry.sourceUrl,
+        bytes: decodeBase64ToBytes(entry.base64),
+      }),
+    );
+    return {
+      snapshot: raw.snapshot,
+      fetchedImages,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function captureSelectionFromTab(
+  api: WebExtApi,
+  tabId: number,
+): Promise<string> {
+  try {
+    const results = await api.scripting.executeScript({
       target: { tabId },
       func: () => window.getSelection()?.toString() ?? "",
     });
@@ -44,89 +282,878 @@ async function captureSelectionFromTab(tabId: number): Promise<string> {
   }
 }
 
-async function clipFromBackground(
-  tab: {
-    readonly id?: number | undefined;
-    readonly url?: string | undefined;
-    readonly title?: string | undefined;
-  },
-  selectionText?: string,
-): Promise<void> {
-  const config = await readStoredConfig();
-  if (config === null) {
-    await flashBadge(tab.id, "KEY", GEIST_TOKENS.badgeColors.warn);
-    return;
-  }
-  if (tab.url === undefined) {
-    await flashBadge(tab.id, "ERR", GEIST_TOKENS.badgeColors.error);
-    return;
+/** Creates the testable MV3 background controller managing auth, captures, highlights, and alarm-driven offline retries. */
+export function createBackgroundController(deps: BackgroundDeps) {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const nowMs = deps.nowMs ?? Date.now;
+  const captureTabDomAndMedia =
+    deps.captureTabDomAndMedia ??
+    ((tabId: number, pageUrl: string) =>
+      captureTabDomAndMediaViaScripting(deps.api, tabId, pageUrl));
+
+  async function flashBadge(
+    tabId: number | undefined,
+    text: string,
+    color: string,
+    persistent = false,
+  ): Promise<void> {
+    const details = tabId === undefined ? { text } : { text, tabId };
+    const colorDetails = tabId === undefined ? { color } : { color, tabId };
+    await deps.api.action.setBadgeBackgroundColor(colorDetails);
+    await deps.api.action.setBadgeText(details);
+    if (!persistent && deps.api.alarms !== undefined) {
+      await deps.api.alarms.create(
+        `${BADGE_CLEAR_ALARM_PREFIX}${tabId ?? "global"}`,
+        { delayInMinutes: 0.08 },
+      );
+    }
   }
 
-  try {
-    await clipPageAndOptionalHighlight(config, {
-      url: tab.url,
-      title: tab.title,
-      selectionText,
+  async function scheduleQueueAlarmIfNeeded(): Promise<void> {
+    if (deps.api.alarms === undefined) return;
+    const entries = await readOfflineQueue(deps.api.storage.local);
+    const hasActive = entries.some(
+      (entry) => entry.status === "pending" || entry.status === "polling",
+    );
+    if (hasActive) {
+      await deps.api.alarms.create(OFFLINE_QUEUE_ALARM_NAME, {
+        delayInMinutes: 0.5,
+        periodInMinutes: 1,
+      });
+    } else {
+      await deps.api.alarms.clear(OFFLINE_QUEUE_ALARM_NAME);
+    }
+  }
+
+  async function refreshProjectsCache(config: ExtensionConfig): Promise<void> {
+    try {
+      const projects = await listProjects(config, fetchImpl);
+      await deps.api.storage.local.set({
+        [STORAGE_KEY_PROJECTS_CACHE]: projects,
+      });
+    } catch {
+      // Offline or scoped error keeps existing cached Projects intact.
+    }
+  }
+
+  async function injectAndRenderPageHighlights(
+    tabId: number,
+    highlights: readonly PageHighlightRenderItem[],
+  ): Promise<void> {
+    try {
+      await deps.api.scripting.executeScript({
+        target: { tabId },
+        files: ["content-highlights.js"],
+      });
+      if (deps.api.tabs.sendMessage !== undefined && highlights.length > 0) {
+        await deps.api.tabs.sendMessage(tabId, {
+          type: "almetia:render_highlights",
+          highlights,
+        });
+      }
+    } catch {
+      // Restricted tabs (chrome://, browser store) refuse script injection.
+    }
+  }
+
+  async function handleClipPage(
+    msg: Extract<
+      ExtensionRuntimeMessage,
+      { readonly type: "almetia:clip_page" }
+    >,
+  ): Promise<Record<string, unknown>> {
+    const config = await readExtensionConfig(deps.api.storage.local);
+    if (config === null || isExtensionTokenExpired(config, nowMs())) {
+      await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
+      if (config !== null) {
+        await updateExtensionAuthStatus("expired", deps.api.storage.local);
+      }
+      return {
+        ok: false,
+        authExpired: true,
+        error: "Reconnect your Almetia extension to save pages.",
+      };
+    }
+
+    const validUrl = validateClippableUrl(msg.url);
+    if (!validUrl.ok) {
+      await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
+      return { ok: false, error: validUrl.reason };
+    }
+
+    let mode: "page_as_seen" | "url_only" = msg.mode;
+    let html: string | null = null;
+    let uploadedMedia: readonly {
+      readonly sourceUrl: string;
+      readonly mediaId: string;
+    }[] = [];
+    let remoteMediaUrls: readonly string[] = [];
+    let truncatedToUrlOnly = false;
+
+    if (mode === "page_as_seen" && msg.tabId !== undefined) {
+      const captured = await captureTabDomAndMedia(msg.tabId, validUrl.url);
+      if (captured !== null && captured.snapshot.mode === "page_as_seen") {
+        html = captured.snapshot.html;
+        if (captured.snapshot.candidateImageUrls.length > 0) {
+          const uploaded = await uploadCapturedImages(
+            config,
+            {
+              candidateUrls: captured.snapshot.candidateImageUrls,
+              fetchedImages: captured.fetchedImages,
+            },
+            fetchImpl,
+          );
+          uploadedMedia = uploaded.uploadedMedia;
+          remoteMediaUrls = uploaded.remoteMediaUrls;
+        }
+      } else {
+        mode = "url_only";
+        truncatedToUrlOnly = captured?.snapshot.truncatedToUrlOnly ?? false;
+      }
+    } else if (mode === "page_as_seen") {
+      mode = "url_only";
+    }
+
+    const idempotencyKey = generateQueueIdempotencyKey();
+    const hasHighlight =
+      msg.selectionText !== undefined && msg.selectionText.trim().length > 0;
+    const hasTranscript =
+      msg.transcriptText !== undefined && msg.transcriptText.trim().length > 0;
+
+    try {
+      const submitted = await captureActivePage(
+        config,
+        {
+          url: validUrl.url,
+          title: msg.title,
+          mode,
+          html: html ?? undefined,
+          uploadedMedia,
+          remoteMediaUrls,
+          projectId: msg.projectId ?? null,
+          fallbackToInbox: msg.fallbackToInbox ?? true,
+          readingStatus: msg.readingStatus ?? "inbox",
+          idempotencyKey,
+        },
+        fetchImpl,
+      );
+
+      let documentId = submitted.documentId;
+      let highlightId: string | null = null;
+      let queuedChainedWork = false;
+
+      if ((hasHighlight || hasTranscript) && documentId === null) {
+        try {
+          const detail = await getCaptureDetail(
+            config,
+            submitted.captureEventId,
+            fetchImpl,
+          );
+          if (detail.capture.state === "completed") {
+            documentId = detail.capture.resultDocumentId;
+          }
+        } catch {
+          documentId = null;
+        }
+      }
+
+      if (hasHighlight || hasTranscript) {
+        if (documentId !== null) {
+          if (hasTranscript && msg.transcriptText !== undefined) {
+            await attachDocumentTranscript(
+              config,
+              { documentId, transcript: msg.transcriptText },
+              fetchImpl,
+            );
+          }
+          if (hasHighlight && msg.selectionText !== undefined) {
+            const hl = await createDocumentHighlight(
+              config,
+              {
+                documentId,
+                text: msg.selectionText,
+                note: msg.note,
+                idempotencyKey: `${idempotencyKey}:hl`,
+              },
+              fetchImpl,
+            );
+            highlightId = hl.highlight.id;
+          }
+        } else {
+          await enqueuePageCapture(
+            {
+              storage: deps.api.storage.local,
+              payloadStore: deps.payloadStore,
+              nowMs,
+            },
+            {
+              url: validUrl.url,
+              title: msg.title,
+              mode,
+              projectId: msg.projectId ?? null,
+              fallbackToInbox: msg.fallbackToInbox ?? true,
+              readingStatus: msg.readingStatus ?? "inbox",
+              highlightText: msg.selectionText,
+              highlightNote: msg.note,
+              transcriptText: msg.transcriptText,
+              idempotencyKey,
+              captureEventId: submitted.captureEventId,
+              initialStatus: "polling",
+            },
+          );
+          queuedChainedWork = true;
+          await scheduleQueueAlarmIfNeeded();
+        }
+      }
+
+      await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
+      return {
+        ok: true,
+        queuedOffline: false,
+        queuedChainedWork,
+        truncatedToUrlOnly,
+        captureEventId: submitted.captureEventId,
+        documentId,
+        portalUrl: submitted.portalUrl,
+        highlightId,
+        mode: submitted.mode,
+        uploadedImageCount: uploadedMedia.length,
+        remoteImageCount: remoteMediaUrls.length,
+      };
+    } catch (error) {
+      if (error instanceof ExtensionApiError && error.isAuthError) {
+        await updateExtensionAuthStatus("expired", deps.api.storage.local);
+        await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
+        await enqueuePageCapture(
+          {
+            storage: deps.api.storage.local,
+            payloadStore: deps.payloadStore,
+            nowMs,
+          },
+          {
+            url: validUrl.url,
+            title: msg.title,
+            mode,
+            html,
+            uploadedMedia,
+            remoteMediaUrls,
+            projectId: msg.projectId ?? null,
+            fallbackToInbox: msg.fallbackToInbox ?? true,
+            readingStatus: msg.readingStatus ?? "inbox",
+            highlightText: msg.selectionText,
+            highlightNote: msg.note,
+            transcriptText: msg.transcriptText,
+            idempotencyKey,
+            lastError: error.message,
+          },
+        );
+        await flushOfflineQueue({
+          config: { ...config, authStatus: "expired" },
+          storage: deps.api.storage.local,
+          payloadStore: deps.payloadStore,
+          fetchImpl,
+          nowMs,
+        });
+        return {
+          ok: false,
+          authExpired: true,
+          queuedOffline: true,
+          error: error.message,
+        };
+      }
+
+      if (error instanceof ExtensionApiError && error.isLapsedError) {
+        await updateExtensionAuthStatus("lapsed", deps.api.storage.local);
+        await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
+        return {
+          ok: false,
+          spaceLapsed: true,
+          error: error.message,
+        };
+      }
+
+      if (isRetryableCaptureError(error)) {
+        const queued = await enqueuePageCapture(
+          {
+            storage: deps.api.storage.local,
+            payloadStore: deps.payloadStore,
+            nowMs,
+          },
+          {
+            url: validUrl.url,
+            title: msg.title,
+            mode,
+            html,
+            uploadedMedia,
+            remoteMediaUrls,
+            projectId: msg.projectId ?? null,
+            fallbackToInbox: msg.fallbackToInbox ?? true,
+            readingStatus: msg.readingStatus ?? "inbox",
+            highlightText: msg.selectionText,
+            highlightNote: msg.note,
+            transcriptText: msg.transcriptText,
+            idempotencyKey,
+            lastError:
+              error instanceof Error ? error.message : "Queued for retry",
+          },
+        );
+        await scheduleQueueAlarmIfNeeded();
+        await flashBadge(msg.tabId, "QUE", GEIST_TOKENS.badgeColors.warn);
+        return {
+          ok: true,
+          queuedOffline: true,
+          queueEntryId: queued.id,
+          idempotencyKey: queued.idempotencyKey,
+        };
+      }
+
+      await flashBadge(msg.tabId, "ERR", GEIST_TOKENS.badgeColors.error);
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : "Failed to clip page.",
+      };
+    }
+  }
+
+  async function handleCreateHighlight(
+    msg: Extract<
+      ExtensionRuntimeMessage,
+      { readonly type: "almetia:create_highlight" }
+    >,
+  ): Promise<Record<string, unknown>> {
+    const config = await readExtensionConfig(deps.api.storage.local);
+    if (config === null || isExtensionTokenExpired(config, nowMs())) {
+      await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
+      if (config !== null) {
+        await updateExtensionAuthStatus("expired", deps.api.storage.local);
+      }
+      return {
+        ok: false,
+        authExpired: true,
+        error: "Reconnect your Almetia extension to save highlights.",
+      };
+    }
+
+    if (msg.standalone === true) {
+      const idempotencyKey = generateQueueIdempotencyKey();
+      try {
+        const created = await createStandaloneHighlight(
+          config,
+          {
+            text: msg.text,
+            note: msg.note,
+            color: msg.color,
+            attributedUrl: msg.url,
+            attributedWork: msg.title,
+            projectId: msg.projectId ?? null,
+            idempotencyKey,
+          },
+          fetchImpl,
+        );
+        await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
+        return {
+          ok: true,
+          standalone: true,
+          highlightId: created.highlight.id,
+        };
+      } catch (error) {
+        if (error instanceof ExtensionApiError && error.isAuthError) {
+          await updateExtensionAuthStatus("expired", deps.api.storage.local);
+          await flashBadge(
+            msg.tabId,
+            "KEY",
+            GEIST_TOKENS.badgeColors.warn,
+            true,
+          );
+          return { ok: false, authExpired: true, error: error.message };
+        }
+        if (error instanceof ExtensionApiError && error.isLapsedError) {
+          await updateExtensionAuthStatus("lapsed", deps.api.storage.local);
+          return { ok: false, spaceLapsed: true, error: error.message };
+        }
+        if (isRetryableCaptureError(error)) {
+          const queued = await enqueueStandaloneHighlight(
+            { storage: deps.api.storage.local, nowMs },
+            {
+              url: msg.url,
+              title: msg.title,
+              text: msg.text,
+              note: msg.note,
+              color: msg.color,
+              projectId: msg.projectId ?? null,
+              idempotencyKey,
+            },
+          );
+          await scheduleQueueAlarmIfNeeded();
+          await flashBadge(msg.tabId, "QUE", GEIST_TOKENS.badgeColors.warn);
+          return {
+            ok: true,
+            queuedOffline: true,
+            standalone: true,
+            queueEntryId: queued.id,
+          };
+        }
+        return {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to save Standalone Highlight.",
+        };
+      }
+    }
+
+    let documentId = msg.documentId ?? null;
+    if (documentId === null) {
+      try {
+        const existing = await findDocumentByUrl(config, msg.url, fetchImpl);
+        documentId = existing?.id ?? null;
+      } catch (error) {
+        if (error instanceof ExtensionApiError && error.isAuthError) {
+          await updateExtensionAuthStatus("expired", deps.api.storage.local);
+          await flashBadge(
+            msg.tabId,
+            "KEY",
+            GEIST_TOKENS.badgeColors.warn,
+            true,
+          );
+          return { ok: false, authExpired: true, error: error.message };
+        }
+        documentId = null;
+      }
+    }
+
+    if (documentId !== null) {
+      const idempotencyKey = generateQueueIdempotencyKey();
+      try {
+        const created = await createDocumentHighlight(
+          config,
+          {
+            documentId,
+            text: msg.text,
+            note: msg.note,
+            color: msg.color,
+            idempotencyKey,
+          },
+          fetchImpl,
+        );
+        await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
+        return {
+          ok: true,
+          documentId,
+          highlightId: created.highlight.id,
+          deduplicated: created.deduplicated,
+        };
+      } catch (error) {
+        if (error instanceof ExtensionApiError && error.isAuthError) {
+          await updateExtensionAuthStatus("expired", deps.api.storage.local);
+          await flashBadge(
+            msg.tabId,
+            "KEY",
+            GEIST_TOKENS.badgeColors.warn,
+            true,
+          );
+          return { ok: false, authExpired: true, error: error.message };
+        }
+        if (error instanceof ExtensionApiError && error.isLapsedError) {
+          await updateExtensionAuthStatus("lapsed", deps.api.storage.local);
+          return { ok: false, spaceLapsed: true, error: error.message };
+        }
+        if (isRetryableCaptureError(error)) {
+          const queued = await enqueueDocumentHighlight(
+            { storage: deps.api.storage.local, nowMs },
+            {
+              url: msg.url,
+              documentId,
+              title: msg.title,
+              text: msg.text,
+              note: msg.note,
+              color: msg.color,
+              idempotencyKey,
+            },
+          );
+          await scheduleQueueAlarmIfNeeded();
+          await flashBadge(msg.tabId, "QUE", GEIST_TOKENS.badgeColors.warn);
+          return {
+            ok: true,
+            queuedOffline: true,
+            documentId,
+            queueEntryId: queued.id,
+          };
+        }
+        return {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to create Highlight.",
+        };
+      }
+    }
+
+    return handleClipPage({
+      type: "almetia:clip_page",
+      tabId: msg.tabId,
+      url: msg.url,
+      title: msg.title,
+      mode: msg.mode ?? "page_as_seen",
+      projectId: msg.projectId ?? null,
+      selectionText: msg.text,
+      note: msg.note,
     });
-    await flashBadge(tab.id, "OK", GEIST_TOKENS.badgeColors.ok);
-  } catch {
-    await flashBadge(tab.id, "ERR", GEIST_TOKENS.badgeColors.error);
   }
-}
 
-async function registerContextMenus(): Promise<void> {
-  await chrome.contextMenus.removeAll();
-  chrome.contextMenus.create({
-    id: MENU_SAVE_PAGE,
-    title: "Save page to Almetia",
-    contexts: ["page"],
-  });
-  chrome.contextMenus.create({
-    id: MENU_SAVE_HIGHLIGHT,
-    title: "Save highlight to Almetia",
-    contexts: ["selection"],
-  });
-}
+  async function handleLookupPage(
+    msg: Extract<
+      ExtensionRuntimeMessage,
+      { readonly type: "almetia:lookup_page" }
+    >,
+  ): Promise<Record<string, unknown>> {
+    const config = await readExtensionConfig(deps.api.storage.local);
+    const authState = resolveExtensionAuthState(config, nowMs());
+    if (authState.kind === "disconnected" || authState.kind === "expired") {
+      return {
+        ok: true,
+        document: null,
+        highlights: [],
+        assignedProjects: [],
+        authStatus: authState.kind,
+      };
+    }
 
-chrome.runtime.onInstalled.addListener(() => {
-  void registerContextMenus();
-});
+    try {
+      const found = await findDocumentByUrl(
+        authState.config,
+        msg.url,
+        fetchImpl,
+      );
+      if (found === null) {
+        return {
+          ok: true,
+          document: null,
+          highlights: [],
+          assignedProjects: [],
+          authStatus: authState.kind === "lapsed" ? "lapsed" : "valid",
+        };
+      }
+      const detail = await getDocumentDetail(
+        authState.config,
+        found.id,
+        fetchImpl,
+      );
+      if (msg.injectHighlights === true && msg.tabId !== undefined) {
+        await injectAndRenderPageHighlights(
+          msg.tabId,
+          detail.highlights.map((h) => ({
+            id: h.id,
+            text: h.text,
+            note: h.note,
+            color: h.color,
+          })),
+        );
+      }
+      return {
+        ok: true,
+        document: detail.document,
+        highlights: detail.highlights,
+        assignedProjects: detail.assignedProjects,
+        authStatus: authState.kind === "lapsed" ? "lapsed" : "valid",
+      };
+    } catch (error) {
+      if (error instanceof ExtensionApiError && error.isAuthError) {
+        await updateExtensionAuthStatus("expired", deps.api.storage.local);
+        await flashBadge(msg.tabId, "KEY", GEIST_TOKENS.badgeColors.warn, true);
+        return {
+          ok: true,
+          document: null,
+          highlights: [],
+          assignedProjects: [],
+          authStatus: "expired",
+        };
+      }
+      return {
+        ok: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : "Failed to check saved status.",
+      };
+    }
+  }
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  const targetUrl = tab?.url ?? info.pageUrl;
-  if (info.menuItemId === MENU_SAVE_PAGE) {
-    void clipFromBackground({
-      id: tab?.id,
-      url: targetUrl,
-      title: tab?.title,
+  async function handleFlushQueue(force = false) {
+    const config = await readExtensionConfig(deps.api.storage.local);
+    const summary = await flushOfflineQueue({
+      config,
+      storage: deps.api.storage.local,
+      payloadStore: deps.payloadStore,
+      fetchImpl,
+      nowMs,
+      force,
     });
-    return;
+    if (summary.pausedAuth) {
+      await flashBadge(undefined, "KEY", GEIST_TOKENS.badgeColors.warn, true);
+    }
+    await scheduleQueueAlarmIfNeeded();
+    return summary;
   }
-  if (info.menuItemId === MENU_SAVE_HIGHLIGHT) {
-    void clipFromBackground(
-      {
-        id: tab?.id,
+
+  async function handleMessage(
+    rawMessage: unknown,
+    sender?: WebExtMessageSender,
+  ): Promise<Record<string, unknown> | undefined> {
+    const parsed = ExtensionRuntimeMessageSchema.safeParse(rawMessage);
+    if (!parsed.success) return undefined;
+    const msg = parsed.data;
+
+    switch (msg.type) {
+      case "almetia:authenticate": {
+        const outcome = await authenticateExtension({
+          apiBaseUrl: msg.apiBaseUrl,
+          portalBaseUrl: msg.portalBaseUrl,
+          browser: msg.browser,
+          deviceLabel: msg.deviceLabel,
+          api: deps.api,
+          fetchImpl,
+        });
+        if (outcome.kind === "connected") {
+          await deps.api.action.setBadgeText({ text: "" });
+          await resumeAuthPausedQueueEntries(deps.api.storage.local, nowMs);
+          await refreshProjectsCache(outcome.config);
+          await handleFlushQueue(true);
+        }
+        return { ok: outcome.kind === "connected", outcome };
+      }
+      case "almetia:clip_page":
+        return handleClipPage({
+          ...msg,
+          tabId: msg.tabId ?? sender?.tab?.id,
+        });
+      case "almetia:create_highlight":
+        return handleCreateHighlight({
+          ...msg,
+          tabId: msg.tabId ?? sender?.tab?.id,
+        });
+      case "almetia:lookup_page":
+        return handleLookupPage({
+          ...msg,
+          tabId: msg.tabId ?? sender?.tab?.id,
+        });
+      case "almetia:inject_highlights":
+        await injectAndRenderPageHighlights(msg.tabId, msg.highlights);
+        return { ok: true };
+      case "almetia:flush_queue": {
+        const summary = await handleFlushQueue(msg.force === true);
+        return { ok: true, summary };
+      }
+      case "almetia:retry_queue_entry": {
+        const found = await retryOfflineQueueEntry(
+          deps.api.storage.local,
+          msg.entryId,
+          nowMs,
+        );
+        const summary = found ? await handleFlushQueue(true) : undefined;
+        return { ok: found, summary };
+      }
+      case "almetia:discard_queue_entry": {
+        const discarded = await discardOfflineQueueEntry(
+          { storage: deps.api.storage.local, payloadStore: deps.payloadStore },
+          msg.entryId,
+        );
+        await scheduleQueueAlarmIfNeeded();
+        return { ok: discarded };
+      }
+      case "almetia:open_sidepanel": {
+        const opened = await openExtensionSidePanel({
+          windowId: msg.windowId ?? sender?.tab?.windowId,
+          tabId: msg.tabId ?? sender?.tab?.id,
+          api: deps.api,
+        });
+        return { ok: opened };
+      }
+      default: {
+        const _exhaustive: never = msg;
+        return _exhaustive;
+      }
+    }
+  }
+
+  async function registerContextMenus(): Promise<void> {
+    await deps.api.contextMenus.removeAll();
+    deps.api.contextMenus.create({
+      id: MENU_SAVE_PAGE,
+      title: "Save page to Almetia",
+      contexts: ["page"],
+    });
+    deps.api.contextMenus.create({
+      id: MENU_SAVE_HIGHLIGHT,
+      title: "Save highlight to Almetia",
+      contexts: ["selection"],
+    });
+    deps.api.contextMenus.create({
+      id: MENU_SAVE_STANDALONE,
+      title: "Save as Standalone Highlight",
+      contexts: ["selection"],
+    });
+    deps.api.contextMenus.create({
+      id: MENU_OPEN_SIDEPANEL,
+      title: "Open Almetia Sidepanel",
+      contexts: ["page", "selection"],
+    });
+  }
+
+  async function handleAlarm(alarm: WebExtAlarm): Promise<void> {
+    if (alarm.name === OFFLINE_QUEUE_ALARM_NAME) {
+      await handleFlushQueue(false);
+      return;
+    }
+    if (alarm.name.startsWith(BADGE_CLEAR_ALARM_PREFIX)) {
+      const suffix = alarm.name.slice(BADGE_CLEAR_ALARM_PREFIX.length);
+      const tabId = suffix === "global" ? undefined : Number(suffix);
+      await deps.api.action.setBadgeText(
+        tabId !== undefined && Number.isInteger(tabId)
+          ? { text: "", tabId }
+          : { text: "" },
+      );
+    }
+  }
+
+  async function handleContextMenuClick(
+    info: WebExtContextMenuClickData,
+    tab?: WebExtTab,
+  ): Promise<void> {
+    const targetUrl = tab?.url ?? info.pageUrl;
+    if (info.menuItemId === MENU_OPEN_SIDEPANEL) {
+      await openExtensionSidePanel({
+        windowId: tab?.windowId,
+        tabId: tab?.id,
+        api: deps.api,
+      });
+      return;
+    }
+    if (targetUrl === undefined) return;
+    if (info.menuItemId === MENU_SAVE_PAGE) {
+      await handleClipPage({
+        type: "almetia:clip_page",
+        tabId: tab?.id,
         url: targetUrl,
         title: tab?.title,
-      },
-      info.selectionText,
-    );
+        mode: "page_as_seen",
+      });
+      return;
+    }
+    if (info.menuItemId === MENU_SAVE_HIGHLIGHT && info.selectionText) {
+      await handleCreateHighlight({
+        type: "almetia:create_highlight",
+        tabId: tab?.id,
+        url: targetUrl,
+        title: tab?.title,
+        text: info.selectionText,
+        standalone: false,
+      });
+      return;
+    }
+    if (info.menuItemId === MENU_SAVE_STANDALONE && info.selectionText) {
+      await handleCreateHighlight({
+        type: "almetia:create_highlight",
+        tabId: tab?.id,
+        url: targetUrl,
+        title: tab?.title,
+        text: info.selectionText,
+        standalone: true,
+      });
+    }
   }
-});
 
-chrome.commands.onCommand.addListener((command) => {
-  if (command !== "clip-selection") return;
-  void (async () => {
-    const tabs = await chrome.tabs.query({
-      active: true,
-      currentWindow: true,
-    });
-    const activeTab = tabs[0];
-    if (activeTab === undefined) return;
+  async function handleCommand(
+    command: string,
+    tab?: WebExtTab,
+  ): Promise<void> {
+    if (command === "open-sidepanel") {
+      await openExtensionSidePanel({
+        windowId: tab?.windowId,
+        tabId: tab?.id,
+        api: deps.api,
+      });
+      return;
+    }
+    if (command !== "clip-selection") return;
+    const activeTab =
+      tab ??
+      (await deps.api.tabs.query({ active: true, currentWindow: true }))[0];
+    if (activeTab?.url === undefined) return;
     const selectionText =
       activeTab.id === undefined
         ? ""
-        : await captureSelectionFromTab(activeTab.id);
-    await clipFromBackground(activeTab, selectionText);
-  })();
-});
+        : await captureSelectionFromTab(deps.api, activeTab.id);
+    if (selectionText.length > 0) {
+      await handleCreateHighlight({
+        type: "almetia:create_highlight",
+        tabId: activeTab.id,
+        url: activeTab.url,
+        title: activeTab.title,
+        text: selectionText,
+        standalone: false,
+      });
+      return;
+    }
+    await handleClipPage({
+      type: "almetia:clip_page",
+      tabId: activeTab.id,
+      url: activeTab.url,
+      title: activeTab.title,
+      mode: "page_as_seen",
+    });
+  }
+
+  function registerListeners(): void {
+    deps.api.runtime.onInstalled.addListener(() => {
+      void registerContextMenus();
+      void scheduleQueueAlarmIfNeeded();
+    });
+    deps.api.runtime.onStartup?.addListener(() => {
+      void handleFlushQueue(false);
+    });
+    deps.api.alarms?.onAlarm.addListener((alarm) => {
+      void handleAlarm(alarm);
+    });
+    deps.api.contextMenus.onClicked.addListener((info, tab) => {
+      void handleContextMenuClick(info, tab);
+    });
+    deps.api.commands.onCommand.addListener((command, tab) => {
+      void handleCommand(command, tab);
+    });
+    deps.api.runtime.onMessage?.addListener((raw, sender, sendResponse) => {
+      const parsed = ExtensionRuntimeMessageSchema.safeParse(raw);
+      if (!parsed.success) return undefined;
+      void handleMessage(parsed.data, sender).then(
+        (response) => sendResponse(response),
+        (err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Unhandled error",
+          }),
+      );
+      return true;
+    });
+  }
+
+  return {
+    registerListeners,
+    registerContextMenus,
+    handleMessage,
+    handleAlarm,
+    handleContextMenuClick,
+    handleCommand,
+    handleFlushQueue,
+  };
+}
+
+const runtimeApi = tryGetWebExtApi();
+if (runtimeApi !== null) {
+  const controller = createBackgroundController({
+    api: runtimeApi,
+    payloadStore: createIndexedDbPayloadStore(),
+  });
+  controller.registerListeners();
+}

@@ -63,6 +63,7 @@ for (const browserTarget of EXTENSION_BROWSERS) {
   const buildResult = await Bun.build({
     entrypoints: [
       path.join(srcDir, "background.ts"),
+      path.join(srcDir, "content-highlights.ts"),
       path.join(srcDir, "popup.tsx"),
     ],
     outdir: targetDir,
