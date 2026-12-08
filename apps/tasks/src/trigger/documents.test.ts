@@ -1443,5 +1443,63 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(transport.runs).toHaveLength(1);
       expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
     });
+
+    test("stages inline SVG diagrams into private Storage as almetia-media links during cacheDocument and strips placeholders when storage is absent [criterion:B08-MEDIA-1]", async () => {
+      const pageUrl = "https://fixtures.almetia.test/b08/inline-svg-diagram";
+      const htmlWithSvg = `<!doctype html><html><head><title>SVG Diagram Article</title></head><body><article><h1>SVG Diagram Article</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 180" width="360" height="180"><title>FFT Architecture</title><rect width="360" height="180" fill="#ffffff" stroke="#111827"/><text x="180" y="96" text-anchor="middle">O(n log n)</text></svg></p></article></body></html>`;
+
+      const uploadedKeys: string[] = [];
+      const docWithStorage = await seedPending("SVG Diagram Article", pageUrl);
+      const settledWithStorage = await executeCacheDocumentUrl(
+        { spaceId, documentId: docWithStorage },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithSvg),
+          mediaStorage: {
+            uploadObject: async (key, bytes) => {
+              uploadedKeys.push(key);
+              expect(bytes.byteLength).toBeGreaterThan(100);
+              return { ok: true };
+            },
+            deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+          },
+        },
+      );
+      expect(settledWithStorage.status).toBe("ready");
+      expect(uploadedKeys).toHaveLength(1);
+
+      const [snapWithStorage] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.documentId, docWithStorage));
+      expect(snapWithStorage?.markdownContent).toMatch(
+        /!\[FFT Architecture\]\(almetia-media:[0-9a-f-]+\)/,
+      );
+      expect(snapWithStorage?.markdownContent).not.toContain(
+        "almetia-inline-media:",
+      );
+
+      const docNoStorage = await seedPending(
+        "SVG No Storage",
+        "https://fixtures.almetia.test/b08/inline-svg-no-storage",
+      );
+      const settledNoStorage = await executeCacheDocumentUrl(
+        { spaceId, documentId: docNoStorage },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithSvg),
+          mediaStorage: null,
+        },
+      );
+      expect(settledNoStorage.status).toBe("ready");
+      const [snapNoStorage] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.documentId, docNoStorage));
+      expect(snapNoStorage?.markdownContent).not.toContain(
+        "almetia-inline-media:",
+      );
+      expect(snapNoStorage?.markdownContent).toContain("FFT Architecture");
+    });
   });
 });

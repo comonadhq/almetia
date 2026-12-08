@@ -19,6 +19,7 @@ import {
   CardTitle,
   EmptyState,
   MarkdownContent,
+  PassageContent,
   Progress,
   ProgressIndicator,
   ProgressTrack,
@@ -37,6 +38,7 @@ import {
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { LapsedSpaceBanner } from "@/components/settings/billing-card";
@@ -365,6 +367,9 @@ function RecentHighlightsSection({
 }: {
   readonly items: readonly TodayHighlight[];
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    items.map((item) => item.note),
+  );
   return (
     <section
       aria-labelledby="today-highlights-heading"
@@ -442,13 +447,16 @@ function RecentHighlightsSection({
                   </div>
 
                   <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
-                    <p className="line-clamp-3 break-words">{item.text}</p>
+                    <p className="line-clamp-3 break-words">
+                      <PassageContent text={item.text} />
+                    </p>
                   </blockquote>
 
                   {item.note ? (
                     <MarkdownContent
                       content={item.note}
                       variant="compact"
+                      resolveMediaUrl={resolveMediaUrl}
                       className="line-clamp-2 text-xs text-muted-foreground"
                     />
                   ) : null}

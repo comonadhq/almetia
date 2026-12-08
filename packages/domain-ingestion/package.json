@@ -16,9 +16,12 @@
     "@almetia/db": "workspace:*",
     "@almetia/logger": "workspace:*",
     "@almetia/schemas": "workspace:*",
+    "@resvg/resvg-wasm": "catalog:",
     "defuddle": "catalog:",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
+    "geist": "catalog:",
+    "katex": "catalog:",
     "linkedom": "catalog:"
   },
   "devDependencies": {

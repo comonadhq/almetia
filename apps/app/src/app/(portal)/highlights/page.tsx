@@ -25,6 +25,7 @@ import {
   Input,
   MarkdownContent,
   MarkdownEditor,
+  PassageContent,
   SegmentedControl,
   SegmentedControlIndicator,
   SegmentedControlItem,
@@ -55,6 +56,7 @@ import {
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
   addProjectItems,
   createApiClient,
@@ -449,6 +451,7 @@ function HighlightCard({
   readonly onAssign: (item: HighlightItem) => void;
   readonly onUpgrade: (highlightId: string, mode: "cloze" | "qa") => void;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia([item.note]);
   return (
     <Card>
       <CardContent className="flex flex-col gap-3 pt-4">
@@ -488,13 +491,14 @@ function HighlightCard({
         </div>
 
         <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed break-words text-highlight-foreground">
-          {item.text}
+          <PassageContent text={item.text} />
         </blockquote>
 
         {item.note ? (
           <MarkdownContent
             content={item.note}
             variant="compact"
+            resolveMediaUrl={resolveMediaUrl}
             className="text-sm text-muted-foreground"
           />
         ) : null}

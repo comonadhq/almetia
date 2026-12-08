@@ -166,6 +166,7 @@
     "tooling/e2e/ui-smoke-billing-onboarding.spec.ts": 19797,
     "tooling/e2e/ui-smoke-evergreen-notes.spec.ts": 24328,
     "tooling/e2e/ui-smoke-experience-m1.spec.ts": 19900,
+    "tooling/e2e/ui-smoke-experience-m2.spec.ts": 19300,
     "tooling/e2e/ui-smoke-export-delete.spec.ts": 15084,
     "tooling/e2e/ui-smoke-imports.spec.ts": 14377,
     "tooling/e2e/ui-smoke-interactions.spec.ts": 20318,

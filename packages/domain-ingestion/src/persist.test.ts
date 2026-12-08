@@ -20,7 +20,10 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { projectMarkdownToReaderText } from "@almetia/schemas";
+import {
+  assertProjectionParity,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { buildEmailImportBatchWithAttachments } from "./email";
 import {
@@ -2029,9 +2032,10 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       expect(afterSnap?.markdownContent).toMatch(
         /^\\<pre\n\n!\[Figure\]\(almetia-media:[0-9a-f-]+\)$/,
       );
-      expect(
+      assertProjectionParity(
+        beforeReader,
         projectMarkdownToReaderText(afterSnap?.markdownContent ?? ""),
-      ).toEqual(beforeReader);
+      );
     }
 
     expect(embeddedTargets).toHaveLength(2);

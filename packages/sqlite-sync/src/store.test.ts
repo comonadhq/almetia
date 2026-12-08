@@ -2900,6 +2900,7 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getLatestSnapshot(docUnread)?.byte_size).toBe(100);
     expect(store.getSnapshotCacheStats()).toEqual({
       totalBytes: 200,
+      mediaBytes: 0,
       maxBytes: 250,
       snapshotCount: 2,
       evictedCount: 2,
@@ -4583,6 +4584,178 @@ describe("@almetia/sqlite-sync", () => {
     });
     expect(store.listOutbox()).toHaveLength(0);
     expect(store.listOutbox({ status: "failed" })).toHaveLength(0);
+    store.close();
+  });
+
+  test("accounts for Document Media bytes within LRU cap, evicts unshared media paths with their Document, and preserves aspect ratio metadata [criterion:B08-SQLITE-1] [prop:b08-sqlite-media-lru] [control:b08-sqlite-media-lru]", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111808";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 320 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    const t1 = "2026-12-08T10:00:00.000Z";
+    const t2 = "2026-12-08T10:05:00.000Z";
+    store.applyDelta({
+      cursorSeq: 2,
+      cursorXid: 10,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-old-media",
+          spaceId,
+          kind: "web",
+          title: "Archived with Diagrams",
+          author: null,
+          canonicalUrl: "https://almetia.test/old-media",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+        {
+          id: "doc-new-media",
+          spaceId,
+          kind: "web",
+          title: "Fresh Reading",
+          author: null,
+          canonicalUrl: "https://almetia.test/new-media",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.2,
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: t2,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-old-media",
+        spaceId,
+        documentId: "doc-old-media",
+        markdownContent: "A".repeat(50),
+        extractedWith: "defuddle",
+        contentHash: "hash-old",
+        syncSeq: 3,
+        syncXid: 10,
+        capturedAt: t1,
+        deletedAt: null,
+      },
+      { nowIso: t1, pinDocument: false },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-old-media",
+        mediaId: "media-exclusive",
+        spaceId,
+        localPath: "/cache/media-exclusive.png",
+        mimeType: "image/png",
+        byteSize: 150,
+        width: 1272,
+        height: 736,
+      },
+      { nowIso: t1, pinDocument: false },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-old-media",
+        mediaId: "media-shared",
+        spaceId,
+        localPath: "/cache/media-shared.png",
+        mimeType: "image/png",
+        byteSize: 60,
+        width: 800,
+        height: 400,
+      },
+      { nowIso: t1, pinDocument: false },
+    );
+
+    expect(store.getSnapshotCacheStats().mediaBytes).toBe(210);
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(260);
+
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-new-media",
+        spaceId,
+        documentId: "doc-new-media",
+        markdownContent: "B".repeat(50),
+        extractedWith: "defuddle",
+        contentHash: "hash-new",
+        syncSeq: 4,
+        syncXid: 10,
+        capturedAt: t2,
+        deletedAt: null,
+      },
+      { nowIso: t2 },
+    );
+    const sharedReport = store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-new-media",
+        mediaId: "media-shared",
+        spaceId,
+        localPath: "/cache/media-shared.png",
+        mimeType: "image/png",
+        byteSize: 60,
+        width: 800,
+        height: 400,
+      },
+      { nowIso: t2 },
+    );
+    expect(sharedReport.evictedDocumentIds).toEqual([]);
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(310);
+
+    const report = store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-new-media",
+        mediaId: "media-fresh",
+        spaceId,
+        localPath: "/cache/media-fresh.png",
+        mimeType: "image/png",
+        byteSize: 40,
+        width: 640,
+        height: 360,
+      },
+      { nowIso: t2 },
+    );
+
+    expect(report.evictedDocumentIds).toEqual(["doc-old-media"]);
+    expect(report.evictedMediaPaths).toEqual(["/cache/media-exclusive.png"]);
+    expect(store.getSnapshotCacheStats().mediaBytes).toBe(100);
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(150);
+
+    const oldMedia = store.listDocumentMedia("doc-old-media");
+    const evictedExclusive = oldMedia.find(
+      (item) => item.media_id === "media-exclusive",
+    );
+    expect(evictedExclusive?.local_path).toBeNull();
+    expect(evictedExclusive?.evicted_at).toBe(t2);
+    expect(evictedExclusive?.width).toBe(1272);
+    expect(evictedExclusive?.height).toBe(736);
+
+    const newMedia = store.listDocumentMedia("doc-new-media");
+    expect(
+      newMedia.find((item) => item.media_id === "media-shared")?.local_path,
+    ).toBe("/cache/media-shared.png");
+    expect(
+      newMedia.find((item) => item.media_id === "media-fresh")?.local_path,
+    ).toBe("/cache/media-fresh.png");
     store.close();
   });
 });

@@ -21,15 +21,21 @@ import {
   chunkMarkdown,
   claimSnapshotMediaRehost,
   createGuardedRenderedFallbackFromEnv,
+  EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
   extractHtmlImageUrls,
   extractMarkdownImageUrls,
   extractUrl,
   type FetchSettled,
   IngestionError,
   isPlaceholderDocumentTitle,
+  linkStagedEmbeddedMedia,
   makeDefaultWebFetchLayer,
   markSnapshotMediaRehostDispatched,
+  type RehostStorageClient,
+  rewriteMarkdownImageUrls,
   sanitize,
+  stageEmbeddedMediaForBatch,
+  stripUnresolvedEmbeddedImagePlaceholders,
   TITLE_SOURCE_EXTRACTED,
   type WebFetchService,
 } from "@almetia/domain-ingestion";
@@ -42,7 +48,10 @@ import {
   selectTransport,
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
-import { SnapshotMediaRehostStateSchema } from "@almetia/schemas";
+import {
+  formatMediaRef,
+  SnapshotMediaRehostStateSchema,
+} from "@almetia/schemas";
 import { queue, schedules, schemaTask } from "@trigger.dev/sdk/v3";
 import {
   and,
@@ -115,6 +124,7 @@ export interface CacheDocumentDeps {
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
   readonly aiLayer?: Layer.Layer<AiService>;
   readonly jobTransport?: JobTransport;
+  readonly mediaStorage?: RehostStorageClient | null | undefined;
 }
 
 async function syncLinkedCaptureEvents(
@@ -738,8 +748,52 @@ export async function executeCacheDocumentUrl(
   }
 
   const extracted = exit.value;
+  let stagedMarkdown = extracted.markdown;
+  let stagedContentHash = extracted.contentHash;
+  const stagedMediaIds: string[] = [];
+
+  if (
+    extracted.embeddedMedia !== undefined &&
+    extracted.embeddedMedia.length > 0
+  ) {
+    const stageOutcome = await stageEmbeddedMediaForBatch(deps.spaceDb, {
+      spaceId: payload.spaceId,
+      assets: extracted.embeddedMedia,
+      storage: deps.mediaStorage,
+    });
+    const rewrites = new Map<string, string>();
+    const stagedIdsSet = new Set<string>();
+    if (stageOutcome.kind === "ok") {
+      for (const asset of extracted.embeddedMedia) {
+        const hash = createHash("sha256").update(asset.bytes).digest("hex");
+        const mediaId = stageOutcome.staged.mediaIdByContentHash.get(hash);
+        if (mediaId !== undefined) {
+          rewrites.set(asset.placeholderUri, formatMediaRef(mediaId));
+          stagedIdsSet.add(mediaId);
+        }
+      }
+    }
+    const rewritten =
+      rewrites.size > 0
+        ? rewriteMarkdownImageUrls(stagedMarkdown, rewrites, {
+            includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+          })
+        : stagedMarkdown;
+    stagedMarkdown = stripUnresolvedEmbeddedImagePlaceholders(rewritten);
+    for (const mediaId of stagedIdsSet) {
+      if (stagedMarkdown.includes(formatMediaRef(mediaId))) {
+        stagedMediaIds.push(mediaId);
+      }
+    }
+    if (stagedMarkdown !== extracted.markdown) {
+      stagedContentHash = createHash("sha256")
+        .update(stagedMarkdown, "utf8")
+        .digest("hex");
+    }
+  }
+
   const sanitizedHtml = sanitize(extracted.sanitizedHtml);
-  const extractedChunks = chunkMarkdown(extracted.markdown);
+  const extractedChunks = chunkMarkdown(stagedMarkdown);
   const chunkEmbeddings = await embedTextsWithFallback(
     extractedChunks.map((chunk) => chunk.content),
     { aiLayer: deps.aiLayer },
@@ -822,8 +876,8 @@ export async function executeCacheDocumentUrl(
               : {}),
           }
         : undefined;
-    let snapshotMarkdown = extracted.markdown;
-    let snapshotContentHash = extracted.contentHash;
+    let snapshotMarkdown = stagedMarkdown;
+    let snapshotContentHash = stagedContentHash;
     let prependedFeedMediaCount = 0;
     if (!existingHasTranscript) {
       const parsedFeedMedia = z
@@ -1017,6 +1071,31 @@ export async function executeCacheDocumentUrl(
   });
 
   if (settledReady.committed && settledReady.outcome.status === "ready") {
+    if (
+      stagedMediaIds.length > 0 &&
+      settledReady.outcome.snapshotId.length > 0
+    ) {
+      await linkStagedEmbeddedMedia(deps.spaceDb, {
+        spaceId: payload.spaceId,
+        links: [
+          {
+            documentId: payload.documentId,
+            snapshotId: settledReady.outcome.snapshotId,
+            mediaIds: stagedMediaIds,
+          },
+        ],
+      }).catch((err: unknown) => {
+        logError("task.document.cache_url.link_embedded_media_failed", {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          snapshotId:
+            settledReady.outcome.status === "ready"
+              ? settledReady.outcome.snapshotId
+              : "",
+          error: err instanceof Error ? err.message : "link_failed",
+        });
+      });
+    }
     logInfo("task.document.cache_url.ready", {
       spaceId: payload.spaceId,
       documentId: payload.documentId,

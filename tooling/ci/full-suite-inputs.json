@@ -143,6 +143,20 @@
       "apps/app/src/components/reader/**",
       "apps/app/src/components/review/**",
       "apps/app/src/components/settings/**"
+    ],
+    "tooling/e2e/ui-smoke-experience-m2.spec.ts": [
+      "tooling/e2e/ui-smoke-experience-m2.spec.ts",
+      "packages/schemas/src/reader-text.ts",
+      "packages/domain-ingestion/src/svg-raster.ts",
+      "packages/domain-ingestion/src/extract.ts",
+      "packages/ui/src/components/math-formula.tsx",
+      "packages/ui/src/components/mermaid-diagram.tsx",
+      "packages/ui/src/components/markdown-content.tsx",
+      "packages/ui/src/styles/math.css",
+      "apps/app/src/components/reader/**",
+      "apps/app/src/components/review/**",
+      "apps/app/src/app/(portal)/documents/**",
+      "apps/app/src/app/(portal)/notes/**"
     ]
   },
   "pathTestMap": {

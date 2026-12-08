@@ -92,6 +92,8 @@ import {
   DigestSendTestInputSchema,
   DismissSuggestionInputSchema,
   DocumentProgressUpdateInputSchema,
+  DocumentRefreshInputSchema,
+  type DocumentRefreshResult,
   DocumentRehostMediaInputSchema,
   type DocumentRehostMediaResult,
   encodeDocumentListCursor,
@@ -3531,6 +3533,165 @@ export const appRouter = createTRPCRouter({
           documentId: loaded.doc.id,
           snapshotId: loaded.snap.id,
           externalImageCount: claim.externalImageCount,
+        };
+      }),
+
+    refresh: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/documents/refresh" },
+        mcp: {
+          tool: "documents_refresh",
+          title: "Refresh a web Document Snapshot",
+          description:
+            "Re-fetches a web Document from its canonical URL into a fresh Snapshot with cached images and diagrams.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: DocumentRefreshInputSchema,
+      })
+      .input(DocumentRefreshInputSchema)
+      .mutation(async ({ ctx, input }): Promise<DocumentRefreshResult> => {
+        const prepared = await withSpaceTransaction(
+          ctx.spaceDb,
+          sessionClaimsForPrincipal(ctx.principal),
+          async (tx) => {
+            const rows = await tx
+              .select({
+                id: documents.id,
+                canonicalUrl: documents.canonicalUrl,
+                fetchStatus: documents.fetchStatus,
+                fetchError: documents.fetchError,
+                fetchAttempts: documents.fetchAttempts,
+              })
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, ctx.principal.spaceId),
+                  eq(documents.id, input.documentId),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .for("update")
+              .limit(1);
+            const doc = rows[0];
+            if (doc === undefined) {
+              return { kind: "not_found" as const };
+            }
+            if (
+              doc.canonicalUrl === null ||
+              doc.canonicalUrl.trim().length === 0
+            ) {
+              return { kind: "missing_url" as const, documentId: doc.id };
+            }
+            if (doc.fetchError === "blocked_target") {
+              return { kind: "blocked_target" as const, documentId: doc.id };
+            }
+            if (doc.fetchStatus === "fetching") {
+              return { kind: "already_fetching" as const, documentId: doc.id };
+            }
+            await tx
+              .update(documents)
+              .set({
+                fetchStatus: "pending",
+                fetchError: null,
+              })
+              .where(
+                and(
+                  eq(documents.spaceId, ctx.principal.spaceId),
+                  eq(documents.id, doc.id),
+                  isNull(documents.deletedAt),
+                ),
+              );
+            return {
+              kind: "ready_to_dispatch" as const,
+              documentId: doc.id,
+              previousStatus: doc.fetchStatus,
+              previousError: doc.fetchError,
+              previousAttempts: doc.fetchAttempts,
+            };
+          },
+        );
+
+        switch (prepared.kind) {
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Document not found",
+            });
+          case "missing_url":
+            return {
+              queued: false,
+              reason: "missing_url",
+              documentId: prepared.documentId,
+            };
+          case "blocked_target":
+            return {
+              queued: false,
+              reason: "blocked_target",
+              documentId: prepared.documentId,
+            };
+          case "already_fetching":
+            return {
+              queued: false,
+              reason: "already_fetching",
+              documentId: prepared.documentId,
+            };
+          case "ready_to_dispatch":
+            break;
+          default: {
+            const unhandled: never = prepared;
+            return unhandled;
+          }
+        }
+
+        const dispatched = await dispatchJobResult(
+          ctx.jobTransport,
+          "document.cache_url",
+          {
+            spaceId: ctx.principal.spaceId,
+            documentId: prepared.documentId,
+          },
+          { retryNonce: randomUUID() },
+        );
+        if (!dispatched.ok) {
+          await withSpaceTransaction(
+            ctx.spaceDb,
+            sessionClaimsForPrincipal(ctx.principal),
+            async (tx) => {
+              await tx
+                .update(documents)
+                .set({
+                  fetchStatus: prepared.previousStatus,
+                  fetchError: prepared.previousError,
+                })
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, prepared.documentId),
+                    eq(documents.fetchStatus, "pending"),
+                    eq(documents.fetchAttempts, prepared.previousAttempts),
+                    isNull(documents.deletedAt),
+                  ),
+                );
+            },
+          );
+          logError("documents.refresh.dispatch_failed", {
+            spaceId: ctx.principal.spaceId,
+            documentId: prepared.documentId,
+          });
+          return {
+            queued: false,
+            reason: "dispatch_unavailable",
+            documentId: prepared.documentId,
+          };
+        }
+
+        return {
+          queued: true,
+          reason: "queued",
+          documentId: prepared.documentId,
         };
       }),
   }),

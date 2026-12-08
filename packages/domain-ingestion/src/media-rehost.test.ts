@@ -11,7 +11,11 @@ import {
   type SpaceDb,
   withSpaceTransaction,
 } from "@almetia/db";
-import { formatMediaRef, projectMarkdownToReaderText } from "@almetia/schemas";
+import {
+  assertProjectionParity,
+  formatMediaRef,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { BlockedTarget, FetchFailed } from "./extract";
 import {
@@ -289,8 +293,9 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       ["https://cdn.example.com/2.png", media2],
     ]);
     expect(res.markdown).toBe(`![First](${media1})\n\n![Second](${media2})`);
-    expect(projectMarkdownToReaderText(res.markdown)).toEqual(
+    assertProjectionParity(
       projectMarkdownToReaderText(md),
+      projectMarkdownToReaderText(res.markdown),
     );
   });
 
@@ -4631,8 +4636,9 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       `![Outer ![Inner](${innerUrl})](${outerUrl})`,
     );
     expect(result.markdown).toContain(`![Sibling](${siblingRef})`);
-    expect(projectMarkdownToReaderText(result.markdown)).toEqual(
+    assertProjectionParity(
       baseProjection,
+      projectMarkdownToReaderText(result.markdown),
     );
   });
 });

@@ -18,6 +18,9 @@ import {
   MarkdownContent,
   MarkdownEditor,
   type MarkdownEditorMentionConfig,
+  MathFormula,
+  MermaidDiagram,
+  PassageContent,
   roundTripWysiwyg,
   transformMarkdownUrl,
 } from "../index";
@@ -1241,5 +1244,122 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       });
     }
     expect(submitted).toBe(1);
+  });
+
+  test("renders inline and display KaTeX math, Mermaid diagrams, safe sup/sub, and resolved almetia-media images while keeping currency plain and blocking unsafe HTML [criterion:B08-UI-1] [prop:b08-web-reader-render]", async () => {
+    const user = userEvent.setup();
+    const mediaId = "11111111-1111-4111-8111-111111111111";
+    const md = [
+      "Runtime is $O(n \\log n)$ and price is $5 and $10 today.",
+      "",
+      "Matrix O(n<sup>9/4</sup>) and D<sub>1</sub> with <script>alert(1)</script>.",
+      "",
+      "$$",
+      "\\begin{aligned}",
+      "= \\frac{1}{2} * 2 * 123 \\\\ = 123",
+      "\\end{aligned}",
+      "$$",
+      "",
+      "```mermaid",
+      "graph TD",
+      "  A[Input] --> B[FFT]",
+      "```",
+      "",
+      `![Cached FFT](almetia-media:${mediaId})`,
+      "",
+      `[Blocked media link](almetia-media:${mediaId})`,
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownContent
+        content={md}
+        resolveMediaUrl={(id) =>
+          id === mediaId
+            ? "https://storage.almetia.test/object/sign/document-media/fft.png"
+            : null
+        }
+      />,
+    );
+
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(
+      2,
+    );
+    expect(container.textContent).toContain("price is $5 and $10 today.");
+    expect(container.querySelector("sup")?.textContent).toBe("9/4");
+    expect(container.querySelector("sub")?.textContent).toBe("1");
+    expect(container.querySelector("script")).toBeNull();
+
+    const diagram = container.querySelector('[data-slot="mermaid-diagram"]');
+    expect(diagram).not.toBeNull();
+    const diagramSvg = diagram?.querySelector(
+      '[data-slot="mermaid-diagram-canvas"] svg',
+    );
+    expect(diagramSvg).not.toBeNull();
+    const styleText = diagramSvg?.querySelector("style")?.textContent ?? "";
+    expect(styleText).not.toContain("@import");
+    expect(styleText).not.toContain("fonts.googleapis.com");
+    expect(styleText).not.toContain("display=swap");
+    expect(styleText).toContain("--_text:");
+    expect(styleText).toContain("--_node-fill:");
+
+    await user.click(
+      screen.getByRole("button", { name: "Show Mermaid source" }),
+    );
+    expect(
+      diagram?.querySelector("code.language-mermaid")?.textContent,
+    ).toContain("A[Input] --> B[FFT]");
+
+    const img = container.querySelector("img");
+    expect(img?.getAttribute("src")).toBe(
+      "https://storage.almetia.test/object/sign/document-media/fft.png",
+    );
+    expect(container.querySelector(`a[href^="almetia-media:"]`)).toBeNull();
+  });
+
+  test("renders standalone MathFormula and falls back cleanly on invalid Mermaid syntax [criterion:B08-UI-1]", () => {
+    const { container: mathContainer } = render(
+      <MathFormula latex="E = mc^2" displayMode />,
+    );
+    expect(
+      mathContainer.querySelector('[data-slot="math-block"] .katex'),
+    ).not.toBeNull();
+
+    const { container: badMermaid } = render(
+      <MermaidDiagram code="not valid mermaid syntax %%%" />,
+    );
+    expect(
+      badMermaid.querySelector('[data-slot="mermaid-diagram-fallback"]'),
+    ).not.toBeNull();
+  });
+
+  test("renders Cloze deletions in masked and revealed modes with nested KaTeX braces and keeps PassageContent math rich while preserving literal Markdown syntax [criterion:B08-UI-1]", () => {
+    const clozeMarkdown =
+      "Bound is {{c1::$O(n \\cdot \\log(n)^{1+\\epsilon})$}} vs O(n<sup>9/4</sup>).";
+    const { container: masked } = render(
+      <MarkdownContent content={clozeMarkdown} clozeMode="masked" />,
+    );
+    expect(masked.querySelector('[data-slot="cloze-blank"]')?.textContent).toBe(
+      "[...]",
+    );
+    expect(masked.querySelector("sup")?.textContent).toBe("9/4");
+    expect(masked.querySelector(".katex")).toBeNull();
+
+    const { container: revealed } = render(
+      <MarkdownContent content={clozeMarkdown} clozeMode="revealed" />,
+    );
+    const revealPill = revealed.querySelector('[data-slot="cloze-reveal"]');
+    expect(revealPill).not.toBeNull();
+    expect(revealPill?.querySelector(".katex")).not.toBeNull();
+
+    const { container: passage } = render(
+      <blockquote>
+        <PassageContent text="Literal **stars** with $O(n \\log n)$, O(n<sup>9/4</sup>), and $5 and $10." />
+      </blockquote>,
+    );
+    expect(passage.querySelector("strong")).toBeNull();
+    expect(passage.textContent).toContain("Literal **stars**");
+    expect(passage.textContent).toContain("$5 and $10.");
+    expect(passage.querySelector(".katex")).not.toBeNull();
+    expect(passage.querySelector("sup")?.textContent).toBe("9/4");
   });
 });

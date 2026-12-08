@@ -31,6 +31,7 @@ import {
   Input,
   MarkdownContent,
   MarkdownEditor,
+  PassageContent,
   Switch,
   SwitchThumb,
   Tabs,
@@ -684,7 +685,7 @@ function ProjectHighlightsSection({
                     </div>
 
                     <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed break-words text-highlight-foreground">
-                      {hl.text}
+                      <PassageContent text={hl.text} />
                     </blockquote>
 
                     {hl.note ? (

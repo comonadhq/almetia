@@ -9,9 +9,11 @@ import {
   CardHeader,
   CardTitle,
   MarkdownContent,
+  PassageContent,
 } from "@almetia/ui";
 import { ArrowRight, BookOpen, SkipForward } from "lucide-react";
 import type { DailyReviewRediscoverItem } from "@/lib/api";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 
 export function RediscoverCard({
   item,
@@ -26,6 +28,7 @@ export function RediscoverCard({
   readonly onContinue: () => void;
   readonly onSkip: () => void;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia([item.text, item.note]);
   const sourceLabel =
     item.title !== null && item.title.length > 0
       ? item.author !== null && item.author.length > 0
@@ -58,11 +61,14 @@ export function RediscoverCard({
       <CardContent className="flex flex-col gap-5">
         {item.subject.kind === "note" ? (
           <div className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
-            <MarkdownContent content={item.text} />
+            <MarkdownContent
+              content={item.text}
+              resolveMediaUrl={resolveMediaUrl}
+            />
           </div>
         ) : (
           <blockquote className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
-            {item.text}
+            <PassageContent text={item.text} />
           </blockquote>
         )}
 
@@ -72,6 +78,7 @@ export function RediscoverCard({
             <MarkdownContent
               content={item.note}
               variant="compact"
+              resolveMediaUrl={resolveMediaUrl}
               className="mt-1"
             />
           </div>

@@ -13,7 +13,7 @@ import {
 } from "@almetia/ui";
 import { Eye, SkipForward, Sparkles } from "lucide-react";
 import type { DailyReviewRecallItem } from "@/lib/api";
-import { parseClozeFront } from "@/lib/cloze";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 
 const RATINGS: readonly {
   readonly value: ReviewRating;
@@ -25,35 +25,6 @@ const RATINGS: readonly {
   { value: 3, label: "Good", hint: "3" },
   { value: 4, label: "Easy", hint: "4" },
 ];
-
-function ClozePrompt({
-  text,
-  revealed,
-}: {
-  readonly text: string;
-  readonly revealed: boolean;
-}) {
-  const parts = parseClozeFront(text);
-  let cursor = 0;
-  return (
-    <>
-      {parts.map((part) => {
-        const offset = cursor;
-        cursor += part.text.length;
-        return part.kind === "cloze" ? (
-          <span
-            key={`cloze-${String(offset)}`}
-            className="rounded-material-small bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground"
-          >
-            {revealed ? part.text : "[...]"}
-          </span>
-        ) : (
-          <span key={`text-${String(offset)}`}>{part.text}</span>
-        );
-      })}
-    </>
-  );
-}
 
 export function RecallCard({
   card,
@@ -72,6 +43,7 @@ export function RecallCard({
   readonly onRate: (rating: ReviewRating) => void;
   readonly onSkip: () => void;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia([card.front, card.back]);
   const sourceTitle =
     card.documentTitle !== null
       ? card.documentAuthor !== null
@@ -101,11 +73,18 @@ export function RecallCard({
 
       <CardContent className="flex flex-col gap-5">
         <div className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
-          {card.mode === "cloze" ? (
-            <ClozePrompt text={card.front} revealed={revealed} />
-          ) : (
-            <MarkdownContent content={card.front} className="text-xl" />
-          )}
+          <MarkdownContent
+            content={card.front}
+            clozeMode={
+              card.mode === "cloze"
+                ? revealed
+                  ? "revealed"
+                  : "masked"
+                : undefined
+            }
+            resolveMediaUrl={resolveMediaUrl}
+            className="text-xl"
+          />
         </div>
 
         {!revealed ? (
@@ -151,6 +130,7 @@ export function RecallCard({
             <MarkdownContent
               content={card.back}
               variant="compact"
+              resolveMediaUrl={resolveMediaUrl}
               className="mt-1"
             />
           </div>

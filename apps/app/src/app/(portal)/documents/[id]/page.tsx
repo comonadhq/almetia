@@ -3,6 +3,7 @@
 import {
   findReaderMatches,
   type HighlightAnchor,
+  MAX_MEDIA_RESOLVE_IDS,
   projectMarkdownToReaderText,
   type ResolvedHighlightAnchor,
   type TriageState,
@@ -37,6 +38,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  RefreshCw,
   Sprout,
   X,
 } from "lucide-react";
@@ -56,6 +58,7 @@ import { PortalErrorCard } from "@/components/portal-error-card";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
 import { resolveHighlightsAgainstProjection } from "@/components/reader/reader-anchors";
 import { ReaderFindBar } from "@/components/reader/reader-find-bar";
+import type { ResolvedReaderMediaItem } from "@/components/reader/reader-media-figure";
 import { READER_PREFERENCES } from "@/components/reader/reader-preferences";
 import { useReadingProgressSync } from "@/components/reader/reader-progress";
 import { ReaderSurface } from "@/components/reader/reader-surface";
@@ -75,7 +78,9 @@ import {
   listProjects,
   type ProjectRoutingSuggestion,
   type ProjectSummary,
+  refreshDocument,
   removeProjectItems,
+  resolveMediaUrls,
   setLearningEnrolment,
   suggestProjectsForItem,
   triageDocument,
@@ -684,6 +689,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   >(() => new Set<string>());
   const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
   const [busyTriage, setBusyTriage] = useState(false);
+  const [busyRefresh, setBusyRefresh] = useState(false);
+  const [mediaById, setMediaById] = useState<
+    ReadonlyMap<string, ResolvedReaderMediaItem>
+  >(() => new Map<string, ResolvedReaderMediaItem>());
+  const [mediaLoading, setMediaLoading] = useState(false);
   const [savingSelection, setSavingSelection] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [findOpen, setFindOpen] = useState(false);
@@ -784,6 +794,111 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     }
     return projectMarkdownToReaderText(detail.snapshot.markdownContent);
   }, [detail?.snapshot]);
+
+  const mediaIdsKey = useMemo(() => {
+    if (projection === null || projection.media.length === 0) {
+      return "";
+    }
+    return Array.from(
+      new Set(projection.media.map((slot) => slot.mediaId)),
+    ).join(",");
+  }, [projection]);
+
+  useEffect(() => {
+    if (mediaIdsKey.length === 0) {
+      setMediaById(new Map());
+      setMediaLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const ids = mediaIdsKey.split(",");
+    setMediaLoading(true);
+    const run = async () => {
+      try {
+        const client = createApiClient();
+        const batches: string[][] = [];
+        for (let i = 0; i < ids.length; i += MAX_MEDIA_RESOLVE_IDS) {
+          batches.push(ids.slice(i, i + MAX_MEDIA_RESOLVE_IDS));
+        }
+        const results = await Promise.all(
+          batches.map((batch) => resolveMediaUrls(client, batch)),
+        );
+        if (cancelled) return;
+        const resolved = new Map<string, ResolvedReaderMediaItem>();
+        for (const result of results) {
+          for (const item of result.items) {
+            resolved.set(item.mediaId, {
+              mediaId: item.mediaId,
+              signedUrl: item.url,
+              mimeType: item.mimeType,
+              width: item.width,
+              height: item.height,
+            });
+          }
+        }
+        setMediaById(resolved);
+      } catch {
+        if (!cancelled) {
+          setMediaById(new Map());
+        }
+      } finally {
+        if (!cancelled) {
+          setMediaLoading(false);
+        }
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaIdsKey]);
+
+  const handleRefreshMediaUrl = useCallback(async (mediaId: string) => {
+    try {
+      const client = createApiClient();
+      const result = await resolveMediaUrls(client, [mediaId]);
+      const refreshed = result.items[0];
+      if (refreshed === undefined) return;
+      setMediaById((prev) => {
+        const next = new Map(prev);
+        next.set(refreshed.mediaId, {
+          mediaId: refreshed.mediaId,
+          signedUrl: refreshed.url,
+          mimeType: refreshed.mimeType,
+          width: refreshed.width,
+          height: refreshed.height,
+        });
+        return next;
+      });
+    } catch {
+      return;
+    }
+  }, []);
+
+  async function handleRefreshCopy() {
+    if (detail === null || busyRefresh) return;
+    setBusyRefresh(true);
+    try {
+      const client = createApiClient();
+      const res = await refreshDocument(client, detail.document.id);
+      if (res.queued) {
+        toast.success(
+          "Refreshing article copy and caching diagrams. Reload in a few seconds.",
+        );
+      } else if (res.reason === "already_fetching") {
+        toast.info("Article refresh is already running.");
+      } else {
+        toast.error("Could not refresh this Document.");
+      }
+      await reloadInBackground();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not refresh Document.",
+      );
+    } finally {
+      setBusyRefresh(false);
+    }
+  }
 
   const { byHighlightId, spans: highlightSpans } = useMemo(() => {
     if (projection === null || detail === null) {
@@ -1005,6 +1120,19 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               </Button>
             ) : null}
 
+            {detail.document.canonicalUrl !== null ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busyRefresh}
+                onClick={() => void handleRefreshCopy()}
+              >
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>{busyRefresh ? "Refreshing..." : "Refresh copy"}</span>
+              </Button>
+            ) : null}
+
             <CollapsibleTrigger
               className={buttonVariants({ variant: "outline", size: "sm" })}
             >
@@ -1142,6 +1270,9 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 focusedHighlightId={locateRequest?.highlightId ?? null}
                 locateRequestSeq={locateRequest?.seq ?? 0}
                 proseContainerRef={readerProseRef}
+                mediaById={mediaById}
+                mediaLoading={mediaLoading}
+                onRefreshMediaUrl={handleRefreshMediaUrl}
                 savingSelection={savingSelection}
                 onSaveSelectionHighlight={handleSaveSelectionHighlight}
               />

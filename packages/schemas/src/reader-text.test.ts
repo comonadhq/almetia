@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { prepareHighlight } from "./highlights";
 import {
+  assertProjectionParity,
+  buildAttachmentOffsetMap,
   buildHighlightAnchor,
   DocumentProgressUpdateInputSchema,
   findReaderMatches,
   projectMarkdownToReaderText,
   resolveHighlightAnchor,
+  segmentReaderBlock,
 } from "./reader-text";
 
 const SNAPSHOT_V1 = "11111111-1111-4111-8111-111111111111";
@@ -409,6 +412,200 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe(`c${count - 1}`);
       expect(lastSpan.code).toBe(true);
     }
+  });
+
+  test("emits zero-drift side-channel ReaderProjection.media and passes assertProjectionParity across external-to-media rewrites [criterion:B08-PROJ-1] [prop:b08-zero-drift-projection] [control:b08-zero-drift-projection]", () => {
+    const mediaA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const mediaB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const mediaC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+    const beforeExternal = [
+      "Opening sentence.",
+      "",
+      "![](https://cdn.example.invalid/empty-alt.png)",
+      "",
+      "![FFT Butterfly](https://cdn.example.invalid/fft.png)",
+      "",
+      "Inline ![diagram](https://cdn.example.invalid/inline.png) inside prose.",
+    ].join("\n");
+
+    const afterRehost = [
+      "Opening sentence.",
+      "",
+      `![](almetia-media:${mediaA})`,
+      "",
+      `![FFT Butterfly](almetia-media:${mediaB})`,
+      "",
+      `Inline ![diagram](almetia-media:${mediaC}) inside prose.`,
+    ].join("\n");
+
+    const beforeProj = projectMarkdownToReaderText(beforeExternal);
+    const afterProj = projectMarkdownToReaderText(afterRehost);
+
+    expect(() => assertProjectionParity(beforeProj, afterProj)).not.toThrow();
+    expect(beforeProj.media).toEqual([]);
+    expect(afterProj.media).toEqual([
+      {
+        id: "media-0",
+        mediaId: mediaA,
+        alt: "",
+        anchorOffset: "Opening sentence.".length,
+        blockId: null,
+        afterBlockIndex: 0,
+        placement: "block",
+      },
+      {
+        id: "media-1",
+        mediaId: mediaB,
+        alt: "FFT Butterfly",
+        anchorOffset: afterProj.blocks[1]?.startOffset ?? -1,
+        blockId: "block-1",
+        afterBlockIndex: 1,
+        placement: "block",
+      },
+      {
+        id: "media-2",
+        mediaId: mediaC,
+        alt: "diagram",
+        anchorOffset:
+          (afterProj.blocks[2]?.startOffset ?? -1) + "Inline ".length,
+        blockId: "block-2",
+        afterBlockIndex: 2,
+        placement: "inline",
+      },
+    ]);
+
+    const inlineBlock = afterProj.blocks[2];
+    expect(inlineBlock).toBeDefined();
+    if (inlineBlock !== undefined) {
+      const segmented = segmentReaderBlock(inlineBlock, afterProj.media);
+      expect(segmented.map((part) => part.kind)).toEqual([
+        "text",
+        "media",
+        "text",
+      ]);
+      expect(segmented[0]?.kind === "text" ? segmented[0].text : "").toBe(
+        "Inline ",
+      );
+      expect(
+        segmented[1]?.kind === "media" ? segmented[1].slot.mediaId : "",
+      ).toBe(mediaC);
+      expect(segmented[2]?.kind === "text" ? segmented[2].text : "").toBe(
+        " inside prose.",
+      );
+    }
+
+    const shifted = projectMarkdownToReaderText("Changed text.");
+    expect(() => assertProjectionParity(beforeProj, shifted)).toThrow();
+  });
+
+  test("maps iOS NSTextAttachment U+FFFC offsets back to exact plainText ranges via buildAttachmentOffsetMap [criterion:B08-PROJ-1]", () => {
+    const map = buildAttachmentOffsetMap(20, [5, 12, 12]);
+    expect(map.plainOffsetToNative(0)).toBe(0);
+    expect(map.plainOffsetToNative(5)).toBe(6);
+    expect(map.plainOffsetToNative(11)).toBe(12);
+    expect(map.plainOffsetToNative(12)).toBe(15);
+    expect(map.nativeRangeToPlainRange(0, 5)).toEqual({
+      startOffset: 0,
+      endOffset: 5,
+    });
+    expect(map.nativeRangeToPlainRange(5, 6)).toEqual({
+      startOffset: 5,
+      endOffset: 5,
+    });
+    expect(map.nativeRangeToPlainRange(6, 15)).toEqual({
+      startOffset: 5,
+      endOffset: 12,
+    });
+    expect(map.nativeRangeToPlainRange(15, 23)).toEqual({
+      startOffset: 12,
+      endOffset: 20,
+    });
+  });
+
+  test("projects inline and display LaTeX math, sup/sub tags, and fenced code languages without corrupting currency or backslashes [criterion:B08-PROJ-1]", () => {
+    const md = [
+      "Runtime is $O(n * log(n)^{1+\\epsilon})$ with $a_1 + b_2$ and costs $5 and $10 today.",
+      "",
+      "Check [matrix multiplication in O(n<sup>9/4</sup>)](https://example.com) and D<sub>1</sub>.",
+      "",
+      "$$",
+      "\\begin{aligned}",
+      "= \\frac{1}{2} * 2 * 123 \\\\ = 123",
+      "\\end{aligned}",
+      "$$",
+      "",
+      "```mermaid",
+      "graph TD",
+      "  A --> B",
+      "```",
+    ].join("\n");
+
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.blocks.map((b) => b.kind)).toEqual([
+      "paragraph",
+      "paragraph",
+      "math",
+      "code",
+    ]);
+
+    const first = projected.blocks[0];
+    expect(first?.text).toBe(
+      "Runtime is O(n * log(n)^{1+\\epsilon}) with a_1 + b_2 and costs $5 and $10 today.",
+    );
+    const mathSpans = (first?.inlineSpans ?? []).filter(
+      (span) => span.math !== undefined,
+    );
+    expect(
+      mathSpans.map((span) => ({
+        text: projected.plainText.slice(span.startOffset, span.endOffset),
+        math: span.math,
+        italic: span.italic ?? false,
+      })),
+    ).toEqual([
+      {
+        text: "O(n * log(n)^{1+\\epsilon})",
+        math: "O(n * log(n)^{1+\\epsilon})",
+        italic: false,
+      },
+      {
+        text: "a_1 + b_2",
+        math: "a_1 + b_2",
+        italic: false,
+      },
+    ]);
+
+    const second = projected.blocks[1];
+    expect(second?.text).toBe("Check matrix multiplication in O(n9/4) and D1.");
+    const supSpan = (second?.inlineSpans ?? []).find((span) => span.sup);
+    const subSpan = (second?.inlineSpans ?? []).find((span) => span.sub);
+    expect(
+      supSpan !== undefined
+        ? {
+            text: projected.plainText.slice(
+              supSpan.startOffset,
+              supSpan.endOffset,
+            ),
+            href: supSpan.href,
+          }
+        : null,
+    ).toEqual({ text: "9/4", href: "https://example.com" });
+    expect(
+      subSpan !== undefined
+        ? projected.plainText.slice(subSpan.startOffset, subSpan.endOffset)
+        : null,
+    ).toBe("1");
+
+    const mathBlock = projected.blocks[2];
+    expect(mathBlock?.kind).toBe("math");
+    expect(mathBlock?.text).toBe(
+      "\\begin{aligned}\n= \\frac{1}{2} * 2 * 123 \\\\ = 123\n\\end{aligned}",
+    );
+
+    const mermaidBlock = projected.blocks[3];
+    expect(mermaidBlock?.kind).toBe("code");
+    expect(mermaidBlock?.language).toBe("mermaid");
+    expect(mermaidBlock?.text).toBe("graph TD\n  A --> B");
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {

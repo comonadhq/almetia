@@ -15,6 +15,7 @@ import {
   CardHeader,
   CardTitle,
   MarkdownContent,
+  PassageContent,
 } from "@almetia/ui";
 import { defineCatalog } from "@json-render/core";
 import { defineRegistry, JSONUIProvider, Renderer } from "@json-render/react";
@@ -129,7 +130,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
             ) : null}
           </div>
           <blockquote className="rounded-material-small bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
-            {props.excerpt}
+            <PassageContent text={props.excerpt} />
           </blockquote>
           {props.note ? (
             <MarkdownContent

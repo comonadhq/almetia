@@ -1,0 +1,474 @@
+{
+  "version": 1,
+  "change": "b08-s1",
+  "base": "f7eb456e610470c0d667550ac436d454ddbb9c82",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "formal/B08ReaderMediaMath.tla",
+      "obligation": "B08-SQLITE-1"
+    },
+    {
+      "path": "formal/B08ReaderMediaMath.cfg",
+      "obligation": "B08-SQLITE-1"
+    },
+    {
+      "path": "formal/b08-reader-media-math-contract.md",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "formal/b08-reader-media-math-links.json",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/schemas/src/media.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.ts",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.test.ts",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "packages/domain-ingestion/package.json",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/index.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/svg-raster.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/svg-raster.test.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.test.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/media-rehost.ts",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/media-rehost.test.ts",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/persist.test.ts",
+      "obligation": "B08-PROJ-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/schema.ts",
+      "obligation": "B08-SQLITE-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.ts",
+      "obligation": "B08-SQLITE-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.test.ts",
+      "obligation": "B08-SQLITE-1"
+    },
+    {
+      "path": "packages/ui/package.json",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/index.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/styles/globals.css",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/styles/math.css",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/components/math-formula.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/components/mermaid-diagram.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/components/markdown-content.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "packages/ui/src/components/markdown.test.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/tasks/package.json",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/tasks/trigger.config.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.test.ts",
+      "obligation": "B08-MEDIA-1"
+    },
+    {
+      "path": "apps/app/src/app/globals.css",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/lib/cloze.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/lib/use-resolved-media.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/ghostreader/ghostreader-renderer.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-anchors.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-media-figure.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/review/pending-agent-grades.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/review/recall-card.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/review/rediscover-card.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/review/reflect-card.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/notes/page.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/markdown-surfaces.test.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "tooling/ci-affected.test.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-experience-m2.spec.ts",
+      "obligation": "B08-UI-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/schemas/src/reader-text.ts",
+      "symbol": "projectMarkdownToReaderText"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Evergreen Note",
+      "Document Media",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "Local SQLite cache stays within the configured byte cap across Snapshots and deduplicated active Document Media",
+        "modelRef": "CacheWithinCap"
+      },
+      {
+        "name": "LRU eviction never deletes a shared Document Media file while another active cached Document still references it",
+        "modelRef": "SharedMediaNeverDeletedWhileReferenced"
+      },
+      {
+        "name": "Evicted Document Media rows retain aspect ratio dimensions for offline placeholder rendering",
+        "modelRef": "EvictedMediaKeepsDimensions"
+      },
+      {
+        "name": "Signed media URL error recovery retries at most once per expired URL epoch before falling back cleanly",
+        "modelRef": "SingleRetryNoInfiniteLoop"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D5"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b08-reader-media-math-links.json",
+      "criteria": ["B08-PROJ-1", "B08-MEDIA-1", "B08-UI-1", "B08-SQLITE-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ReaderProjection",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "ReaderProjection"
+        }
+      },
+      {
+        "name": "ReaderBlock",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "ReaderBlock"
+        }
+      },
+      {
+        "name": "ReaderBlockMediaSegment",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "ReaderBlockMediaSegment"
+        }
+      },
+      {
+        "name": "AttachmentOffsetMap",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "AttachmentOffsetMap"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "projectMarkdownToReaderText",
+        "from": "ReaderBlock",
+        "to": "ReaderProjection",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "projectMarkdownToReaderText"
+        },
+        "effects": []
+      },
+      {
+        "name": "segmentReaderBlock",
+        "from": "ReaderBlock",
+        "to": "ReaderBlockMediaSegment",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "segmentReaderBlock"
+        },
+        "effects": []
+      },
+      {
+        "name": "buildAttachmentOffsetMap",
+        "from": "ReaderBlockMediaSegment",
+        "to": "AttachmentOffsetMap",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "buildAttachmentOffsetMap"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["buildAttachmentOffsetMap", "segmentReaderBlock"],
+        "op": "o"
+      }
+    ],
+    "equality": "Byte-identical Reader plainText and block UTF-16 offsets across external-to-media rewrites and deterministic iOS U+FFFC attachment-to-plainText offset mapping.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b07-parity-guard"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b08-web-reader-render"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:b08-sqlite-media-lru"
+      }
+    ],
+    "typedWitness": "packages/schemas/src/reader-text.ts"
+  },
+  "abstraction": {
+    "hides": "Zero-drift side-channel Reader media slot anchoring, KaTeX and Mermaid HAST-to-React rendering without dangerouslySetInnerHTML, pure-WASM SVG diagram rasterization with bundled Geist and KaTeX fonts, SQLite deduplicated media byte accounting and LRU eviction, and single-shot signed URL refresh.",
+    "callersKnow": [
+      "ReaderProjection.media provides ordered block and inline almetia-media slots while keeping plainText and block offsets byte-identical for Highlight anchors across Web and iOS.",
+      "Inline data:image/* PNGs and content SVG diagrams rasterize into verified PNGs in private document-media storage during cacheDocument, and owner-only documents.refresh re-extracts older web Documents across tRPC, REST /v1, and MCP.",
+      "Local SQLite eviction enforces the 500 MB cap across Snapshots plus Document Media, preserves shared media files, retains dimensions for evicted placeholders, and Web Reader refreshes expired signed URLs once before showing a fallback."
+    ],
+    "deletionTest": "Removing side-channel media projection, atomic KaTeX offset counting, SVG active-content stripping, shared-reference SQLite eviction checks, or single-shot URL retry guards causes Highlight offset drift, XSS or external font leaks, premature deletion of shared offline images, or infinite 403 reload loops.",
+    "alternatives": [
+      {
+        "name": "Insert synthetic zero-width image blocks into ReaderProjection.blocks or use dangerouslySetInnerHTML for KaTeX and Mermaid",
+        "rejectedBecause": "ADR 0014 D2 and D5 require byte-identical Highlight UTF-16 offsets across rewrites and pure React DOM rendering without dangerouslySetInnerHTML."
+      },
+      {
+        "name": "Store raw untrusted SVG files directly in document-media Storage",
+        "rejectedBecause": "ADR 0014 D1 restricts private document-media to verified raster payloads and forbids script-capable SVG blobs in Storage."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/store.ts",
+          "symbol": "createLocalSpaceStore"
+        },
+        "modelAction": "CacheDocument"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-media-figure.tsx",
+          "symbol": "ReaderMediaFigure"
+        },
+        "modelAction": "ImageLoadError"
+      }
+    ],
+    "omitted": [
+      "KaTeX LaTeX typesetting, beautiful-mermaid layout, Resvg WASM pixel rendering, Defuddle captionless figure unwrapping, 3-door HTTP/MCP refresh authorization, and live Chromium accessibility checks are proved by committed unit, API, Storage, and Playwright E2E tests rather than the finite TLA+ state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B08ReaderMediaMath.tla",
+    "config": "formal/B08ReaderMediaMath.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B08 state machine over 2 Documents (1 shared media asset, 1 exclusive media asset, CAP = 4 bytes), monotonic LRU clock 0..4, aspect-ratio metadata retention on eviction, and signed URL expiry epochs 1..2 with single-shot error recovery."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "CacheWithinCap",
+      "SharedMediaNeverDeletedWhileReferenced",
+      "EvictedMediaKeepsDimensions",
+      "SingleRetryNoInfiniteLoop"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B08ReaderMediaMath.tla",
+    "action": "CacheDocument",
+    "original": "             IF DocUsesMedia(other, m) /\\ ~(\\E d2 \\in Docs : finalCached[d2] /\\ DocUsesMedia(d2, m))\n             THEN FALSE",
+    "replacement": "             IF DocUsesMedia(other, m)\n             THEN FALSE",
+    "defect": "Deleting every media file referenced by an evicted Document without checking whether another active cached Document shares that media file deletes shared Media 1 while Doc 2 is still cached.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SharedMediaNeverDeletedWhileReferenced"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks SQLite Snapshot-plus-media byte cap enforcement, shared-media reference preservation during LRU eviction, evicted media dimension retention, and single-shot signed URL 403 recovery.",
+    "Zero-drift Markdown projection, iOS U+FFFC offset mapping, pure-WASM SVG sanitization and rasterization, 3-door documents.refresh parity, KaTeX/Mermaid React rendering, Highlight offset accuracy after math, and dark/light accessibility are proved by committed unit, door-parity, Storage, and Playwright E2E suites."
+  ]
+}

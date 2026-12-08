@@ -12,8 +12,8 @@ import {
   CardContent,
   CardDescription,
   CardHeader,
-  CardTitle,
   MarkdownContent,
+  PassageContent,
   toast,
 } from "@almetia/ui";
 import { Bot, Check, X } from "lucide-react";
@@ -30,6 +30,7 @@ import {
   listPendingAgentReviews,
   resolvePendingAgentReview,
 } from "@/lib/api";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
   getOfflineStoreGeneration,
   subscribeOfflineAuthInvalidation,
@@ -68,11 +69,13 @@ function PendingAgentGradeRow({
   item,
   busy,
   error,
+  resolveMediaUrl,
   onResolve,
 }: {
   readonly item: PendingAgentReview;
   readonly busy: boolean;
   readonly error: string | null;
+  readonly resolveMediaUrl: (mediaId: string) => string | null;
   readonly onResolve: (
     action: "accept" | "adjust" | "dismiss",
     rating?: ReviewRating,
@@ -103,12 +106,19 @@ function PendingAgentGradeRow({
             Expires {item.expiresAt.slice(0, 10)}
           </span>
         </div>
-        <CardTitle className="text-base font-medium text-foreground">
-          {item.cardFront}
-        </CardTitle>
-        {showPassage ? (
+        <div className="text-base font-medium text-foreground">
+          <MarkdownContent
+            content={item.cardFront}
+            clozeMode="revealed"
+            variant="compact"
+            allowRemoteImages={false}
+            resolveMediaUrl={resolveMediaUrl}
+            className="text-base font-medium"
+          />
+        </div>
+        {showPassage && item.passageText !== null ? (
           <CardDescription className="text-xs leading-relaxed text-muted-foreground">
-            Passage: {item.passageText}
+            Passage: <PassageContent text={item.passageText} />
           </CardDescription>
         ) : null}
       </CardHeader>
@@ -124,6 +134,7 @@ function PendingAgentGradeRow({
                 content={item.evidence.prompt}
                 variant="compact"
                 allowRemoteImages={false}
+                resolveMediaUrl={resolveMediaUrl}
               />
             </dd>
           </div>
@@ -136,6 +147,7 @@ function PendingAgentGradeRow({
                 content={item.evidence.userResponse}
                 variant="compact"
                 allowRemoteImages={false}
+                resolveMediaUrl={resolveMediaUrl}
               />
             </dd>
           </div>
@@ -148,6 +160,7 @@ function PendingAgentGradeRow({
                 content={item.evidence.rationale}
                 variant="compact"
                 allowRemoteImages={false}
+                resolveMediaUrl={resolveMediaUrl}
               />
             </dd>
           </div>
@@ -372,6 +385,14 @@ export function PendingAgentGrades({
     }
   }
 
+  const mediaSources = items.flatMap((item) => [
+    item.cardFront,
+    item.evidence.prompt,
+    item.evidence.userResponse,
+    item.evidence.rationale,
+  ]);
+  const resolveMediaUrl = useResolvedMarkdownMedia(mediaSources, { ownerId });
+
   if (items.length === 0) {
     return null;
   }
@@ -406,6 +427,7 @@ export function PendingAgentGrades({
             item={item}
             busy={busyId !== null}
             error={itemErrors[item.id] ?? null}
+            resolveMediaUrl={resolveMediaUrl}
             onResolve={(action, rating) =>
               void handleResolve(item, action, rating)
             }

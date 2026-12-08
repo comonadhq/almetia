@@ -29,6 +29,7 @@ import {
   MarkdownEditor,
   type MarkdownEditorMentionConfig,
   type MarkdownMentionItem,
+  PassageContent,
   Select,
   SelectContent,
   SelectItem,
@@ -51,6 +52,7 @@ import {
   type NoteDetailResponse,
   recordReviewEvents,
 } from "@/lib/api";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
   type BrowserSessionIdentity,
   computeNextReflectRecoveryStep,
@@ -573,6 +575,9 @@ export function ReflectCard({
   readonly onSaved: (saved: SavedReflectNote) => void;
   readonly onSkip: () => void;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia([item.text, item.note], {
+    ownerId,
+  });
   const defaultTitle =
     item.title !== null && item.title.trim().length > 0
       ? `Reflection on ${item.title.trim()}`.slice(0, NOTE_TITLE_MAX_LENGTH)
@@ -797,11 +802,14 @@ export function ReflectCard({
       <CardContent className="flex flex-col gap-4">
         {item.subject.kind === "note" ? (
           <div className="rounded-material-base bg-background p-5 font-serif text-lg leading-relaxed text-foreground">
-            <MarkdownContent content={item.text} />
+            <MarkdownContent
+              content={item.text}
+              resolveMediaUrl={resolveMediaUrl}
+            />
           </div>
         ) : (
           <blockquote className="rounded-material-base bg-background p-5 font-serif text-lg leading-relaxed text-foreground">
-            {item.text}
+            <PassageContent text={item.text} />
           </blockquote>
         )}
 

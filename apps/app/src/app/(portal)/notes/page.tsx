@@ -58,6 +58,7 @@ import {
   recoverAuthorizedOfflineSpaceId,
 } from "@/lib/offline-store";
 import { formatReadingStatusLabel } from "@/lib/portal-m2";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 
 function OfflineDraftsBanner({
   drafts,
@@ -224,6 +225,9 @@ function NotesCardGrid({
   ) => MarkdownAlmetiaLinkPreview | null;
   readonly onOpenComposer: () => void;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    notes.map((note) => note.bodyMarkdown),
+  );
   if (loading && notes.length === 0) {
     return (
       <div
@@ -283,6 +287,7 @@ function NotesCardGrid({
                   <MarkdownContent
                     content={note.bodyMarkdown}
                     variant="compact"
+                    resolveMediaUrl={resolveMediaUrl}
                     resolveAlmetiaLink={resolveAlmetiaLink}
                     className="mt-1 line-clamp-3 text-sm text-muted-foreground"
                   />

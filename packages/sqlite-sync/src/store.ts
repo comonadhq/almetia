@@ -14,12 +14,15 @@ import {
   DocumentDownloadStateSchema,
   LOCAL_SQLITE_INDEXES_DDL,
   LOCAL_SQLITE_TABLES_DDL,
+  type LocalDocumentMediaRow,
+  LocalDocumentMediaRowSchema,
   type OutboxStatus,
   OutboxStatusSchema,
   type SyncCursor,
   type SyncDeltaPayload,
   SyncDeltaPayloadSchema,
   SyncSnapshotSchema,
+  UpsertDocumentMediaCacheInputSchema,
 } from "./schema";
 
 export type { DocumentDownloadState, SyncCursor };
@@ -38,6 +41,7 @@ export interface LocalSpaceStoreOptions {
 
 export interface SnapshotCacheStats {
   readonly totalBytes: number;
+  readonly mediaBytes: number;
   readonly maxBytes: number;
   readonly snapshotCount: number;
   readonly evictedCount: number;
@@ -47,6 +51,7 @@ export interface SnapshotCacheStats {
 
 export interface SnapshotEvictionReport {
   readonly evictedDocumentIds: readonly string[];
+  readonly evictedMediaPaths: readonly string[];
   readonly freedBytes: number;
   readonly remainingBytes: number;
   readonly autoCachePaused: boolean;
@@ -714,6 +719,16 @@ export interface LocalSpaceStore {
       readonly pinDocument?: boolean | undefined;
     },
   ) => SnapshotEvictionReport;
+  readonly upsertDocumentMediaCache: (
+    media: z.input<typeof UpsertDocumentMediaCacheInputSchema>,
+    options?: {
+      readonly nowIso?: string | undefined;
+      readonly pinDocument?: boolean | undefined;
+    },
+  ) => SnapshotEvictionReport;
+  readonly listDocumentMedia: (
+    documentId: string,
+  ) => readonly LocalDocumentMediaRow[];
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
@@ -2076,14 +2091,30 @@ export function createLocalSpaceStore(
     return rows.map((row) => parseAcknowledgedEntityRevisionRow(row));
   }
 
-  function readTotalSnapshotBytes(): number {
+  function readTotalMediaBytes(): number {
     const rows = driver.all(
-      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+      `select coalesce(sum(media_bytes), 0) as total_bytes
+       from (
+         select media_id, max(byte_size) as media_bytes
+         from document_media_cache
+         where evicted_at is null and local_path is not null
+         group by media_id
+       )`,
     );
     const first = rows[0];
     return first === undefined
       ? 0
       : TotalBytesRowSchema.parse(first).total_bytes;
+  }
+
+  function readTotalSnapshotBytes(): number {
+    const rows = driver.all(
+      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+    );
+    const first = rows[0];
+    const snapshotBytes =
+      first === undefined ? 0 : TotalBytesRowSchema.parse(first).total_bytes;
+    return snapshotBytes + readTotalMediaBytes();
   }
 
   function isSnapshotAutoCachePaused(): boolean {
@@ -2147,11 +2178,14 @@ export function createLocalSpaceStore(
     readonly nowIso: string;
   }): {
     readonly evictedDocumentIds: readonly string[];
+    readonly evictedMediaPaths: readonly string[];
     readonly freedBytes: number;
     readonly remainingBytes: number;
   } {
     let remainingBytes = readTotalSnapshotBytes();
     const evictedDocumentIds: string[] = [];
+    const evictedMediaPaths: string[] = [];
+    const seenEvictedPaths = new Set<string>();
     let freedBytes = 0;
 
     if (remainingBytes > options.targetBytes) {
@@ -2190,10 +2224,44 @@ export function createLocalSpaceStore(
         if (remainingBytes <= options.targetBytes) {
           break;
         }
+        const beforeBytes = remainingBytes;
+        const docMediaRows = driver
+          .all(
+            `select document_id, media_id, space_id, local_path, mime_type, byte_size, width, height, evicted_at, last_accessed_at
+             from document_media_cache
+             where document_id = ? and evicted_at is null and local_path is not null`,
+            [candidate.document_id],
+          )
+          .map((row) => LocalDocumentMediaRowSchema.parse(row));
         driver.run(
           "delete from document_snapshots where document_id = ? and deleted_at is null",
           [candidate.document_id],
         );
+        driver.run(
+          `update document_media_cache
+           set local_path = null,
+               byte_size = 0,
+               evicted_at = ?
+           where document_id = ? and evicted_at is null`,
+          [options.nowIso, candidate.document_id],
+        );
+        for (const mediaRow of docMediaRows) {
+          if (mediaRow.local_path === null) continue;
+          const remainingRefs = driver.all(
+            `select count(*) as count
+             from document_media_cache
+             where local_path = ? and evicted_at is null`,
+            [mediaRow.local_path],
+          )[0];
+          const refCount =
+            remainingRefs === undefined
+              ? 0
+              : CountRowSchema.parse(remainingRefs).count;
+          if (refCount === 0 && !seenEvictedPaths.has(mediaRow.local_path)) {
+            seenEvictedPaths.add(mediaRow.local_path);
+            evictedMediaPaths.push(mediaRow.local_path);
+          }
+        }
         driver.run(
           `insert into evicted_snapshots (
              document_id, space_id, snapshot_id, evicted_at
@@ -2209,14 +2277,15 @@ export function createLocalSpaceStore(
             options.nowIso,
           ],
         );
-        remainingBytes = Math.max(0, remainingBytes - candidate.doc_bytes);
-        freedBytes += candidate.doc_bytes;
+        remainingBytes = readTotalSnapshotBytes();
+        freedBytes += Math.max(0, beforeBytes - remainingBytes);
         evictedDocumentIds.push(candidate.document_id);
       }
     }
 
     return {
       evictedDocumentIds,
+      evictedMediaPaths,
       freedBytes,
       remainingBytes,
     };
@@ -2252,6 +2321,7 @@ export function createLocalSpaceStore(
 
     return {
       evictedDocumentIds: evicted.evictedDocumentIds,
+      evictedMediaPaths: evicted.evictedMediaPaths,
       freedBytes: evicted.freedBytes,
       remainingBytes: evicted.remainingBytes,
       autoCachePaused,
@@ -2274,6 +2344,72 @@ export function createLocalSpaceStore(
        where document_id = ? and deleted_at is null`,
       [accessedAt, documentId],
     );
+    driver.run(
+      `update document_media_cache
+       set last_accessed_at = ?
+       where document_id = ? and evicted_at is null`,
+      [accessedAt, documentId],
+    );
+  }
+
+  function upsertDocumentMediaCache(
+    rawMedia: z.input<typeof UpsertDocumentMediaCacheInputSchema>,
+    options?: {
+      readonly nowIso?: string | undefined;
+      readonly pinDocument?: boolean | undefined;
+    },
+  ): SnapshotEvictionReport {
+    const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
+    const accessedAt = options?.nowIso ?? new Date().toISOString();
+    return driver.transaction(() => {
+      driver.run(
+        `insert into document_media_cache (
+          document_id, media_id, space_id, local_path, mime_type,
+          byte_size, width, height, evicted_at, last_accessed_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, null, ?)
+        on conflict(document_id, media_id) do update set
+          space_id = excluded.space_id,
+          local_path = excluded.local_path,
+          mime_type = excluded.mime_type,
+          byte_size = excluded.byte_size,
+          width = coalesce(excluded.width, document_media_cache.width),
+          height = coalesce(excluded.height, document_media_cache.height),
+          evicted_at = null,
+          last_accessed_at = excluded.last_accessed_at`,
+        [
+          media.documentId,
+          media.mediaId,
+          media.spaceId,
+          media.localPath,
+          media.mimeType,
+          media.byteSize,
+          media.width ?? null,
+          media.height ?? null,
+          accessedAt,
+        ],
+      );
+      const extraProtectedDocumentIds =
+        options?.pinDocument !== false ? [media.documentId] : [];
+      return evictSnapshotsToCapInTx({
+        extraProtectedDocumentIds,
+        nowIso: accessedAt,
+      });
+    });
+  }
+
+  function listDocumentMedia(
+    documentId: string,
+  ): readonly LocalDocumentMediaRow[] {
+    return driver
+      .all(
+        `select document_id, media_id, space_id, local_path, mime_type,
+                byte_size, width, height, evicted_at, last_accessed_at
+         from document_media_cache
+         where document_id = ?
+         order by media_id asc`,
+        [documentId],
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
   }
 
   function upsertDocumentSnapshot(
@@ -2361,6 +2497,7 @@ export function createLocalSpaceStore(
   }
 
   function getSnapshotCacheStats(): SnapshotCacheStats {
+    const mediaBytes = readTotalMediaBytes();
     const totalBytes = readTotalSnapshotBytes();
     const snapCountRow = driver.all(
       "select count(*) as count from document_snapshots where deleted_at is null",
@@ -2370,6 +2507,7 @@ export function createLocalSpaceStore(
     )[0];
     return {
       totalBytes,
+      mediaBytes,
       maxBytes: snapshotCacheCapBytes,
       snapshotCount:
         snapCountRow === undefined
@@ -3253,6 +3391,8 @@ export function createLocalSpaceStore(
     touchDocumentSnapshot,
     evictSnapshotsToCap,
     upsertDocumentSnapshot,
+    upsertDocumentMediaCache,
+    listDocumentMedia,
     listHighlights(documentId) {
       const rows =
         documentId !== undefined
@@ -4300,6 +4440,7 @@ export function createLocalSpaceStore(
         driver.run("delete from documents");
         driver.run("delete from document_snapshots");
         driver.run("delete from evicted_snapshots");
+        driver.run("delete from document_media_cache");
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");

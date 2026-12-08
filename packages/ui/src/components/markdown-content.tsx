@@ -3,6 +3,7 @@
 import {
   Children,
   createContext,
+  Fragment,
   isValidElement,
   type MouseEvent,
   type ReactElement,
@@ -10,7 +11,9 @@ import {
   useContext,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { cn } from "../lib/utils";
 import {
   HoverCard,
@@ -18,11 +21,239 @@ import {
   HoverCardContent,
   HoverCardTrigger,
 } from "./hover-card";
+import { MathFormula } from "./math-formula";
+import { MermaidDiagram } from "./mermaid-diagram";
 import { Badge } from "./surface";
 
 const ALMETIA_URI_RE =
   /^almetia:\/\/(document|highlight|note)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})(?:\?rel=(backlink|supports|contradicts))?$/;
+const ALMETIA_MEDIA_URI_RE =
+  /^almetia-media:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 const SAFE_FRAGMENT_RE = /^#[A-Za-z0-9._-]+$/;
+const CURRENCY_INLINE_MATH_RE = /^\d[\d,.]*\s+[A-Za-z]{2,}/;
+
+interface MdastNodeLike {
+  type: string;
+  value?: string;
+  children?: MdastNodeLike[];
+  data?: Record<string, unknown>;
+}
+
+function isMdastNodeLike(value: unknown): value is MdastNodeLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    typeof value.type === "string"
+  );
+}
+
+function filterCurrencyInlineMathTree(node: MdastNodeLike): void {
+  if (!Array.isArray(node.children)) {
+    return;
+  }
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i];
+    if (!isMdastNodeLike(child)) continue;
+    if (
+      child.type === "inlineMath" &&
+      typeof child.value === "string" &&
+      (CURRENCY_INLINE_MATH_RE.test(child.value) || /^\s|\s$/.test(child.value))
+    ) {
+      node.children[i] = {
+        type: "text",
+        value: `$${child.value}$`,
+      };
+      continue;
+    }
+    filterCurrencyInlineMathTree(child);
+  }
+}
+
+function remarkFilterCurrencyMath() {
+  return (tree: unknown) => {
+    if (isMdastNodeLike(tree)) {
+      filterCurrencyInlineMathTree(tree);
+    }
+  };
+}
+
+function transformSafeInlineSupSubTree(node: MdastNodeLike): void {
+  if (!Array.isArray(node.children)) {
+    return;
+  }
+  const nextChildren: MdastNodeLike[] = [];
+  let i = 0;
+  while (i < node.children.length) {
+    const child = node.children[i];
+    if (
+      isMdastNodeLike(child) &&
+      child.type === "html" &&
+      typeof child.value === "string"
+    ) {
+      const openTag = /^<(sup|sub)>$/i
+        .exec(child.value.trim())?.[1]
+        ?.toLowerCase();
+      if (openTag === "sup" || openTag === "sub") {
+        const closeTag = `</${openTag}>`;
+        let closeIdx = -1;
+        for (let j = i + 1; j < node.children.length; j += 1) {
+          const candidate = node.children[j];
+          if (
+            isMdastNodeLike(candidate) &&
+            candidate.type === "html" &&
+            typeof candidate.value === "string" &&
+            candidate.value.trim().toLowerCase() === closeTag
+          ) {
+            closeIdx = j;
+            break;
+          }
+        }
+        if (closeIdx > i + 1) {
+          const innerNodes = node.children.slice(i + 1, closeIdx);
+          for (const inner of innerNodes) {
+            transformSafeInlineSupSubTree(inner);
+          }
+          nextChildren.push({
+            type: openTag,
+            data: { hName: openTag },
+            children: innerNodes,
+          });
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+    if (isMdastNodeLike(child)) {
+      transformSafeInlineSupSubTree(child);
+      nextChildren.push(child);
+    }
+    i += 1;
+  }
+  node.children = nextChildren;
+}
+
+function remarkSafeInlineSupSub() {
+  return (tree: unknown) => {
+    if (isMdastNodeLike(tree)) {
+      transformSafeInlineSupSubTree(tree);
+    }
+  };
+}
+
+const CLOZE_OPEN_RE = /\{\{c\d+::/g;
+const CLOZE_PILL_CLASS =
+  "rounded-material-small bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground";
+
+export type MarkdownClozeMode = "masked" | "revealed";
+
+function buildClozeSpanNode(
+  mode: MarkdownClozeMode,
+  innerNodes: MdastNodeLike[],
+): MdastNodeLike {
+  if (mode === "masked") {
+    return {
+      type: "cloze",
+      data: {
+        hName: "span",
+        hProperties: {
+          "data-slot": "cloze-blank",
+          className: CLOZE_PILL_CLASS,
+        },
+      },
+      children: [{ type: "text", value: "[...]" }],
+    };
+  }
+  return {
+    type: "cloze",
+    data: {
+      hName: "span",
+      hProperties: {
+        "data-slot": "cloze-reveal",
+        className: CLOZE_PILL_CLASS,
+      },
+    },
+    children: innerNodes,
+  };
+}
+
+function transformClozeTree(
+  node: MdastNodeLike,
+  mode: MarkdownClozeMode,
+): void {
+  if (
+    !Array.isArray(node.children) ||
+    node.type === "code" ||
+    node.type === "inlineCode"
+  ) {
+    return;
+  }
+  const nextChildren: MdastNodeLike[] = [];
+  let openCloze: { rawOpen: string; nodes: MdastNodeLike[] } | null = null;
+
+  for (const child of node.children) {
+    if (!isMdastNodeLike(child)) continue;
+    if (child.type === "text" && typeof child.value === "string") {
+      const value = child.value;
+      let pos = 0;
+      while (pos < value.length) {
+        if (openCloze === null) {
+          CLOZE_OPEN_RE.lastIndex = pos;
+          const match = CLOZE_OPEN_RE.exec(value);
+          if (match === null) {
+            nextChildren.push({ type: "text", value: value.slice(pos) });
+            break;
+          }
+          if (match.index > pos) {
+            nextChildren.push({
+              type: "text",
+              value: value.slice(pos, match.index),
+            });
+          }
+          openCloze = { rawOpen: match[0], nodes: [] };
+          pos = match.index + match[0].length;
+        } else {
+          const closeIdx = value.indexOf("}}", pos);
+          if (closeIdx === -1) {
+            openCloze.nodes.push({ type: "text", value: value.slice(pos) });
+            break;
+          }
+          if (closeIdx > pos) {
+            openCloze.nodes.push({
+              type: "text",
+              value: value.slice(pos, closeIdx),
+            });
+          }
+          nextChildren.push(buildClozeSpanNode(mode, openCloze.nodes));
+          openCloze = null;
+          pos = closeIdx + 2;
+        }
+      }
+      continue;
+    }
+
+    transformClozeTree(child, mode);
+    if (openCloze !== null) {
+      openCloze.nodes.push(child);
+    } else {
+      nextChildren.push(child);
+    }
+  }
+
+  if (openCloze !== null) {
+    nextChildren.push({ type: "text", value: openCloze.rawOpen });
+    nextChildren.push(...openCloze.nodes);
+  }
+  node.children = nextChildren;
+}
+
+function remarkCloze(mode: MarkdownClozeMode) {
+  return (tree: unknown) => {
+    if (isMdastNodeLike(tree)) {
+      transformClozeTree(tree, mode);
+    }
+  };
+}
 
 export type MarkdownAlmetiaEntityType = "document" | "highlight" | "note";
 export type MarkdownAlmetiaRelation = "backlink" | "supports" | "contradicts";
@@ -46,7 +277,9 @@ export interface MarkdownContentProps {
   readonly content: string;
   readonly className?: string | undefined;
   readonly variant?: "default" | "compact" | undefined;
+  readonly clozeMode?: MarkdownClozeMode | undefined;
   readonly allowRemoteImages?: boolean | undefined;
+  readonly resolveMediaUrl?: (mediaId: string) => string | null | undefined;
   readonly resolveAlmetiaLink?: (
     link: MarkdownAlmetiaLink,
   ) => MarkdownAlmetiaLinkPreview | null | undefined;
@@ -62,15 +295,41 @@ function MarkdownImageFallback({
   src,
   alt,
   allowRemoteImages,
+  resolveMediaUrl,
 }: {
   readonly src: unknown;
   readonly alt: unknown;
   readonly allowRemoteImages: boolean;
+  readonly resolveMediaUrl?: MarkdownContentProps["resolveMediaUrl"];
 }): ReactElement {
   const insideLink = useContext(InsideMarkdownLinkContext);
-  const safeSrc = typeof src === "string" ? transformMarkdownUrl(src) : "";
+  const rawSrc = typeof src === "string" ? src.trim() : "";
+  const mediaMatch = ALMETIA_MEDIA_URI_RE.exec(rawSrc);
   const label =
     typeof alt === "string" && alt.trim().length > 0 ? alt.trim() : "Image";
+  if (mediaMatch !== null && mediaMatch[1] !== undefined) {
+    const resolved = resolveMediaUrl?.(mediaMatch[1].toLowerCase()) ?? null;
+    if (resolved !== null && isHttpUrl(resolved)) {
+      return (
+        <img
+          src={resolved}
+          alt={label}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          className="my-2 max-w-full rounded-material-base border border-border bg-white p-1"
+        />
+      );
+    }
+    return (
+      <span
+        data-slot="markdown-media-placeholder"
+        className="inline-flex items-center rounded-material-small bg-gray-alpha-100 px-2 py-0.5 text-xs text-muted-foreground"
+      >
+        {label}
+      </span>
+    );
+  }
+  const safeSrc = typeof src === "string" ? transformMarkdownUrl(src) : "";
   if (allowRemoteImages && isHttpUrl(safeSrc)) {
     return (
       <img
@@ -305,8 +564,40 @@ function isHttpUrl(url: string): boolean {
   }
 }
 
+function extractCodeChildInfo(children: ReactNode): {
+  readonly language: string;
+  readonly code: string;
+} | null {
+  const items = Children.toArray(children);
+  if (items.length !== 1) return null;
+  const only = items[0];
+  if (
+    !isValidElement<{
+      readonly className?: string;
+      readonly children?: ReactNode;
+    }>(only)
+  ) {
+    return null;
+  }
+  const cls =
+    typeof only.props.className === "string" ? only.props.className : "";
+  const langMatch = /\blanguage-([a-z0-9_-]+)\b/i.exec(cls);
+  if (langMatch?.[1] === undefined) {
+    return null;
+  }
+  const raw = extractPlainLinkLabel(only.props.children);
+  return {
+    language: langMatch[1].toLowerCase(),
+    code:
+      typeof only.props.children === "string"
+        ? only.props.children.replace(/\n$/, "")
+        : raw,
+  };
+}
+
 function createMarkdownComponents(options: {
   readonly allowRemoteImages: boolean;
+  readonly resolveMediaUrl?: MarkdownContentProps["resolveMediaUrl"];
   readonly resolveAlmetiaLink?: MarkdownContentProps["resolveAlmetiaLink"];
   readonly onAlmetiaLinkClick?: MarkdownContentProps["onAlmetiaLinkClick"];
 }): Components {
@@ -356,11 +647,23 @@ function createMarkdownComponents(options: {
       </blockquote>
     ),
     hr: () => <hr className="my-3 border-0 border-t border-border" />,
-    pre: ({ children }) => (
-      <pre className="my-2 overflow-x-auto rounded-material-base bg-gray-alpha-100 p-3 font-mono text-xs leading-relaxed text-foreground first:mt-0 last:mb-0">
-        {children}
-      </pre>
-    ),
+    pre: ({ children }) => {
+      const fenced = extractCodeChildInfo(children);
+      if (fenced !== null && fenced.language === "mermaid") {
+        return <MermaidDiagram code={fenced.code} />;
+      }
+      if (
+        fenced !== null &&
+        (fenced.language === "math" || fenced.language === "latex")
+      ) {
+        return <MathFormula latex={fenced.code} displayMode />;
+      }
+      return (
+        <pre className="my-2 overflow-x-auto rounded-material-base bg-gray-alpha-100 p-3 font-mono text-xs leading-relaxed text-foreground first:mt-0 last:mb-0">
+          {children}
+        </pre>
+      );
+    },
     code: ({ className, children }) => {
       const isFencedBlock =
         typeof className === "string" && className.includes("language-");
@@ -490,26 +793,48 @@ function createMarkdownComponents(options: {
         src={src}
         alt={alt}
         allowRemoteImages={options.allowRemoteImages}
+        resolveMediaUrl={options.resolveMediaUrl}
       />
     ),
   };
 }
 
-/** Renders Markdown via AST-to-React without HTML injection, enforcing URL and image policy. */
+/** Renders Markdown via AST-to-React without HTML injection, enforcing URL, math, diagram, and image policy. */
 export function renderMarkdownAst(props: MarkdownContentProps): ReactElement {
   const {
     content,
     className,
     variant = "default",
+    clozeMode,
     allowRemoteImages = false,
+    resolveMediaUrl,
     resolveAlmetiaLink,
     onAlmetiaLinkClick,
   } = props;
   const components = createMarkdownComponents({
     allowRemoteImages,
+    resolveMediaUrl,
     resolveAlmetiaLink,
     onAlmetiaLinkClick,
   });
+
+  const clozePluginTuple: [typeof remarkCloze, MarkdownClozeMode] | null =
+    clozeMode !== undefined ? [remarkCloze, clozeMode] : null;
+  const remarkPlugins =
+    clozePluginTuple !== null
+      ? [
+          remarkGfm,
+          remarkMath,
+          remarkFilterCurrencyMath,
+          remarkSafeInlineSupSub,
+          clozePluginTuple,
+        ]
+      : [
+          remarkGfm,
+          remarkMath,
+          remarkFilterCurrencyMath,
+          remarkSafeInlineSupSub,
+        ];
 
   return (
     <div
@@ -522,8 +847,19 @@ export function renderMarkdownAst(props: MarkdownContentProps): ReactElement {
       )}
     >
       <Markdown
-        remarkPlugins={[remarkGfm]}
-        urlTransform={(url) => transformMarkdownUrl(url)}
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={[
+          [rehypeKatex, { strict: false, trust: false, throwOnError: false }],
+        ]}
+        urlTransform={(url, key) => {
+          if (key === "src") {
+            const mediaMatch = ALMETIA_MEDIA_URI_RE.exec(url.trim());
+            if (mediaMatch?.[1] !== undefined) {
+              return `almetia-media:${mediaMatch[1].toLowerCase()}`;
+            }
+          }
+          return transformMarkdownUrl(url);
+        }}
         components={components}
       >
         {content}
@@ -535,4 +871,75 @@ export function renderMarkdownAst(props: MarkdownContentProps): ReactElement {
 /** Displays formatted GFM Markdown with safe URL filtering, blocked remote images by default, and almetia:// previews. */
 export function MarkdownContent(props: MarkdownContentProps): ReactElement {
   return renderMarkdownAst(props);
+}
+
+const PASSAGE_TOKEN_RE =
+  /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$|<(sup|sub)>([^<]+)<\/\3>/gi;
+
+/** Renders a verbatim Highlight passage keeping Markdown punctuation literal while rendering KaTeX math and safe sup/sub. */
+export function PassageContent({
+  text,
+}: {
+  readonly text: string;
+}): ReactElement {
+  if (!text.includes("$") && !/<(?:sup|sub)>/i.test(text)) {
+    return <>{text}</>;
+  }
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let keyIdx = 0;
+  PASSAGE_TOKEN_RE.lastIndex = 0;
+  for (const match of text.matchAll(PASSAGE_TOKEN_RE)) {
+    const start = match.index ?? 0;
+    const raw = match[0];
+    const displayLatex = match[1];
+    const inlineLatex = match[2];
+    const tag = match[3]?.toLowerCase();
+    const tagBody = match[4];
+
+    if (
+      inlineLatex !== undefined &&
+      (CURRENCY_INLINE_MATH_RE.test(inlineLatex) ||
+        /^\s|\s$/.test(inlineLatex) ||
+        (start > 0 && text[start - 1] === "\\"))
+    ) {
+      continue;
+    }
+
+    if (start > cursor) {
+      nodes.push(
+        <Fragment key={`t-${keyIdx}`}>{text.slice(cursor, start)}</Fragment>,
+      );
+      keyIdx += 1;
+    }
+
+    if (displayLatex !== undefined && displayLatex.trim().length > 0) {
+      nodes.push(
+        <MathFormula
+          key={`dm-${keyIdx}`}
+          latex={displayLatex.trim()}
+          displayMode
+        />,
+      );
+      keyIdx += 1;
+    } else if (inlineLatex !== undefined) {
+      nodes.push(<MathFormula key={`im-${keyIdx}`} latex={inlineLatex} />);
+      keyIdx += 1;
+    } else if (tag === "sup" && tagBody !== undefined) {
+      nodes.push(<sup key={`sup-${keyIdx}`}>{tagBody}</sup>);
+      keyIdx += 1;
+    } else if (tag === "sub" && tagBody !== undefined) {
+      nodes.push(<sub key={`sub-${keyIdx}`}>{tagBody}</sub>);
+      keyIdx += 1;
+    } else {
+      nodes.push(<Fragment key={`r-${keyIdx}`}>{raw}</Fragment>);
+      keyIdx += 1;
+    }
+    cursor = start + raw.length;
+  }
+
+  if (cursor < text.length) {
+    nodes.push(<Fragment key={`end-${keyIdx}`}>{text.slice(cursor)}</Fragment>);
+  }
+  return <>{nodes}</>;
 }
