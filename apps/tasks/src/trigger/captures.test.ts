@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { deflateSync } from "node:zlib";
+import { crc32, deflateSync } from "node:zlib";
 import {
   bootSpaceDb,
   captureEvents,
@@ -3364,12 +3364,10 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     const chunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const inlinePng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),

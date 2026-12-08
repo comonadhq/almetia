@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { deflateRawSync, deflateSync } from "node:zlib";
+import { crc32, deflateRawSync, deflateSync } from "node:zlib";
 import {
   parseInboundNewsletter,
   parseKindleClippings,
@@ -1807,12 +1807,10 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     const pngChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = new Uint8Array(
       Buffer.concat([
@@ -2085,12 +2083,10 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     const pngChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = new Uint8Array(
       Buffer.concat([

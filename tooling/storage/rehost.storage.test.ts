@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
-import { deflateRawSync, deflateSync } from "node:zlib";
+import { crc32, deflateRawSync, deflateSync } from "node:zlib";
 import { createApiApp } from "@almetia/api";
 import {
   bootSpaceDb,
@@ -84,7 +84,10 @@ function makeRealPng(
     out.writeUInt32BE(data.length, 0);
     out.write(type, 4, 4, "ascii");
     data.copy(out, 8);
-    out.writeUInt32BE(0, 8 + data.length);
+    out.writeUInt32BE(
+      crc32(out.subarray(4, 8 + data.length)) >>> 0,
+      8 + data.length,
+    );
     return out;
   };
   const buf = Buffer.concat([

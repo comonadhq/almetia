@@ -168,6 +168,10 @@
       "obligation": "B07-SOURCES-1"
     },
     {
+      "path": "apps/api/src/services/media.test.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
       "path": "apps/api/src/webhooks/resend-inbound.ts",
       "obligation": "B07-SOURCES-1"
     },
@@ -186,6 +190,10 @@
     {
       "path": "apps/api/src/doors.test.ts",
       "obligation": "B07-ONDEMAND-1"
+    },
+    {
+      "path": "tooling/storage/media.storage.test.ts",
+      "obligation": "B07-VALIDATE-1"
     },
     {
       "path": "tooling/storage/rehost.storage.test.ts",

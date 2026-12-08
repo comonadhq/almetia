@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { deflateRawSync, deflateSync } from "node:zlib";
+import { crc32, deflateRawSync, deflateSync } from "node:zlib";
 import { parseInboundNewsletter } from "@almetia/connectors";
 import { projectMarkdownToReaderText } from "@almetia/schemas";
 import {
@@ -317,12 +317,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const inlinePng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -496,12 +494,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const inlinePng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -571,12 +567,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -656,12 +650,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -738,12 +730,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
       const makeChunk = (type: string, data: Buffer): Buffer => {
         const len = Buffer.alloc(4);
         len.writeUInt32BE(data.length, 0);
-        return Buffer.concat([
-          len,
-          Buffer.from(type, "ascii"),
-          data,
-          Buffer.alloc(4),
-        ]);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
       };
       return Buffer.concat([
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -846,12 +836,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -1042,12 +1030,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -1197,12 +1183,10 @@ describe("@almetia/domain-ingestion email attachments", () => {
     const makeChunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -1254,5 +1238,91 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(built.batch.documents[1]?.htmlContent).toContain(
       "An attached document.",
     );
+  });
+
+  test("rejects primary CID PNG with bad IDAT CRC or unknown critical chunk and selects valid fallback CID", async () => {
+    const makePngChunk = (
+      type: string,
+      data: Buffer,
+      corruptCrc = false,
+    ): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(
+        (crc32(typeAndData) ^ (corruptCrc ? 0xff : 0)) >>> 0,
+        0,
+      );
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const validFallbackPng = Buffer.concat([
+      sig,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", idat),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    const badIdatCrcPng = Buffer.concat([
+      sig,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", idat, true),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    const unknownCriticalPng = Buffer.concat([
+      sig,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("ABCD", Buffer.from([1, 2, 3, 4])),
+      makePngChunk("IDAT", idat),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    for (const [label, primaryPng] of [
+      ["bad-crc", badIdatCrcPng],
+      ["unknown-critical", unknownCriticalPng],
+    ] as const) {
+      const parsed = parseInboundNewsletter({
+        from: '"Research Desk" <editor@trusted.example>',
+        to: ["abc2345678@inbox.almetia.com"],
+        subject: `Primary Invalid PNG ${label}`,
+        html: '<p><img srcset="cid:primary@example.test 2x" data-src="cid:fallback@example.test" alt="Figure"></p>',
+        messageId: `<cid-invalid-png-${label}@trusted.example>`,
+      });
+      const built = await buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsed,
+        emailKey: `email_invalid_png_${label}`,
+        attachments: [
+          {
+            id: "att_primary",
+            filename: "primary.png",
+            content_id: "<primary@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: primaryPng.toString("base64"),
+          },
+          {
+            id: "att_fallback",
+            filename: "fallback.png",
+            content_id: "<fallback@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: validFallbackPng.toString("base64"),
+          },
+        ],
+      });
+      expect(built.batch.documents[0]?.htmlContent).toBe(
+        "![Figure](almetia-cid:fallback%40example.test)",
+      );
+      expect(built.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+      expect(built.batch.documents[0]?.embeddedMedia?.[0]?.placeholderUri).toBe(
+        "almetia-cid:fallback%40example.test",
+      );
+    }
   });
 });

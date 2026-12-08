@@ -11,6 +11,39 @@ import {
   executeRehostSnapshotMedia,
 } from "./media";
 
+function buildValidTestPng(fill: number, width = 16, height = 16): Uint8Array {
+  const rowLen = 1 + width * 3;
+  const raw = new Uint8Array(height * rowLen);
+  raw.fill(fill);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * rowLen] = 0;
+  }
+  const idat = zlib.deflateSync(raw);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 4, "ascii");
+    data.copy(out, 8);
+    out.writeUInt32BE(
+      zlib.crc32(out.subarray(4, 8 + data.length)) >>> 0,
+      8 + data.length,
+    );
+    return out;
+  };
+  const buf = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
 const DATABASE_URL =
   process.env.DATABASE_URL ??
   "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
@@ -448,52 +481,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     const snapshotId = snapRows[0]?.id;
     if (snapshotId === undefined) throw new Error("Expected snapshot");
 
-    const raw = Buffer.alloc(16 * (1 + 16 * 3), 0x77);
-    for (let y = 0; y < 16; y += 1) raw[y * (1 + 16 * 3)] = 0;
-    const idat = zlib.deflateSync(raw);
-    const u32 = (n: number) => [
-      (n >>> 24) & 0xff,
-      (n >>> 16) & 0xff,
-      (n >>> 8) & 0xff,
-      n & 0xff,
-    ];
-    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
-    const pngBytes = new Uint8Array([
-      0x89,
-      0x50,
-      0x4e,
-      0x47,
-      0x0d,
-      0x0a,
-      0x1a,
-      0x0a,
-      ...u32(13),
-      ...asc("IHDR"),
-      ...u32(16),
-      ...u32(16),
-      8,
-      2,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      ...u32(idat.byteLength),
-      ...asc("IDAT"),
-      ...idat,
-      0,
-      0,
-      0,
-      0,
-      ...u32(0),
-      ...asc("IEND"),
-      0,
-      0,
-      0,
-      0,
-    ]);
+    const pngBytes = buildValidTestPng(0x77, 16, 16);
 
     const uploadedKeys: string[] = [];
     const outcome = await executeRehostSnapshotMedia(
@@ -549,55 +537,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       )
     `;
 
-    const makePng = (fill: number) => {
-      const raw = new Uint8Array(16 * (1 + 16 * 3));
-      raw.fill(fill);
-      for (let y = 0; y < 16; y += 1) raw[y * (1 + 16 * 3)] = 0;
-      const idat = zlib.deflateSync(raw);
-      const u32 = (n: number) => [
-        (n >>> 24) & 0xff,
-        (n >>> 16) & 0xff,
-        (n >>> 8) & 0xff,
-        n & 0xff,
-      ];
-      const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
-      return new Uint8Array([
-        0x89,
-        0x50,
-        0x4e,
-        0x47,
-        0x0d,
-        0x0a,
-        0x1a,
-        0x0a,
-        ...u32(13),
-        ...asc("IHDR"),
-        ...u32(16),
-        ...u32(16),
-        8,
-        2,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        ...u32(idat.byteLength),
-        ...asc("IDAT"),
-        ...idat,
-        0,
-        0,
-        0,
-        0,
-        ...u32(0),
-        ...asc("IEND"),
-        0,
-        0,
-        0,
-        0,
-      ]);
-    };
+    const makePng = (fill: number) => buildValidTestPng(fill, 16, 16);
 
     const transport = createInMemoryJobTransport();
     const storage = {
@@ -665,60 +605,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       values (${snapAId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![A1](https://cdn.example/a1.png)\n\n![A2](https://cdn.example/a2.png)', null, 'defuddle', 'snap-a-hash', now() - interval '1 minute')
     `;
 
-    const raw = new Uint8Array(16 * (1 + 16 * 3));
-    raw.fill(0x55);
-    for (let y = 0; y < 16; y += 1) raw[y * (1 + 16 * 3)] = 0;
-    const idat = zlib.deflateSync(raw);
-    const u32 = (n: number) => [
-      (n >>> 24) & 0xff,
-      (n >>> 16) & 0xff,
-      (n >>> 8) & 0xff,
-      n & 0xff,
-    ];
-    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
-    const makePng = (fill: number) => {
-      const r = new Uint8Array(16 * (1 + 16 * 3));
-      r.fill(fill);
-      for (let y = 0; y < 16; y += 1) r[y * (1 + 16 * 3)] = 0;
-      const d = zlib.deflateSync(r);
-      return new Uint8Array([
-        0x89,
-        0x50,
-        0x4e,
-        0x47,
-        0x0d,
-        0x0a,
-        0x1a,
-        0x0a,
-        ...u32(13),
-        ...asc("IHDR"),
-        ...u32(16),
-        ...u32(16),
-        8,
-        2,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        ...u32(d.byteLength),
-        ...asc("IDAT"),
-        ...d,
-        0,
-        0,
-        0,
-        0,
-        ...u32(0),
-        ...asc("IEND"),
-        0,
-        0,
-        0,
-        0,
-      ]);
-    };
-    expect(idat.byteLength).toBeGreaterThan(0);
+    const makePng = (fill: number) => buildValidTestPng(fill, 16, 16);
 
     const claimA = await claimSnapshotMediaRehost(spaceDb, {
       spaceId,
@@ -822,55 +709,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       )
     `;
 
-    const u32 = (n: number) => [
-      (n >>> 24) & 0xff,
-      (n >>> 16) & 0xff,
-      (n >>> 8) & 0xff,
-      n & 0xff,
-    ];
-    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
-    const makePng = (fill: number) => {
-      const r = new Uint8Array(16 * (1 + 16 * 3));
-      r.fill(fill);
-      for (let y = 0; y < 16; y += 1) r[y * (1 + 16 * 3)] = 0;
-      const d = zlib.deflateSync(r);
-      return new Uint8Array([
-        0x89,
-        0x50,
-        0x4e,
-        0x47,
-        0x0d,
-        0x0a,
-        0x1a,
-        0x0a,
-        ...u32(13),
-        ...asc("IHDR"),
-        ...u32(16),
-        ...u32(16),
-        8,
-        2,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        ...u32(d.byteLength),
-        ...asc("IDAT"),
-        ...d,
-        0,
-        0,
-        0,
-        0,
-        ...u32(0),
-        ...asc("IEND"),
-        0,
-        0,
-        0,
-        0,
-      ]);
-    };
+    const makePng = (fill: number) => buildValidTestPng(fill, 16, 16);
 
     const claim1 = await claimSnapshotMediaRehost(spaceDb, {
       spaceId,
@@ -929,55 +768,7 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
   });
 
   test("recovers remaining images after follow-up claim DB failure and after dual enqueue+rollback failure", async () => {
-    const u32 = (n: number) => [
-      (n >>> 24) & 0xff,
-      (n >>> 16) & 0xff,
-      (n >>> 8) & 0xff,
-      n & 0xff,
-    ];
-    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
-    const makePng = (fill: number) => {
-      const r = new Uint8Array(16 * (1 + 16 * 3));
-      r.fill(fill);
-      for (let y = 0; y < 16; y += 1) r[y * (1 + 16 * 3)] = 0;
-      const d = zlib.deflateSync(r);
-      return new Uint8Array([
-        0x89,
-        0x50,
-        0x4e,
-        0x47,
-        0x0d,
-        0x0a,
-        0x1a,
-        0x0a,
-        ...u32(13),
-        ...asc("IHDR"),
-        ...u32(16),
-        ...u32(16),
-        8,
-        2,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        ...u32(d.byteLength),
-        ...asc("IDAT"),
-        ...d,
-        0,
-        0,
-        0,
-        0,
-        ...u32(0),
-        ...asc("IEND"),
-        0,
-        0,
-        0,
-        0,
-      ]);
-    };
+    const makePng = (fill: number) => buildValidTestPng(fill, 16, 16);
     const storage = {
       uploadObject: async () => ({ ok: true as const }),
       deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),

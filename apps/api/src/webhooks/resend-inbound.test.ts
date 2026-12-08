@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { deflateSync } from "node:zlib";
+import { crc32, deflateSync } from "node:zlib";
 import {
   bootSpaceDb,
   captureEvents,
@@ -759,12 +759,10 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
     const chunk = (type: string, data: Buffer): Buffer => {
       const len = Buffer.alloc(4);
       len.writeUInt32BE(data.length, 0);
-      return Buffer.concat([
-        len,
-        Buffer.from(type, "ascii"),
-        data,
-        Buffer.alloc(4),
-      ]);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
     };
     const validPng = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),

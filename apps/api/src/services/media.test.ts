@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { crc32 } from "node:zlib";
 import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import { sql } from "drizzle-orm";
 import type { SpacePrincipal } from "../auth/jwks";
@@ -14,6 +15,15 @@ function ascii(text: string): number[] {
   return Array.from(text, (ch) => ch.charCodeAt(0));
 }
 
+function pngChunk(type: string, data: readonly number[]): number[] {
+  const typeAndData = [...ascii(type), ...data];
+  return [
+    ...u32BE(data.length),
+    ...typeAndData,
+    ...u32BE(crc32(Uint8Array.from(typeAndData)) >>> 0),
+  ];
+}
+
 function makeValidPng(width: number, height: number, tag: number): Uint8Array {
   const ihdr = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
   const idat = [0x78, 0x9c, 0x63, tag & 0xff, 0x00, 0x00, 0x02, 0x00, 0x01];
@@ -26,26 +36,9 @@ function makeValidPng(width: number, height: number, tag: number): Uint8Array {
     0x0a,
     0x1a,
     0x0a,
-    ...u32BE(13),
-    ...ascii("IHDR"),
-    ...ihdr,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(idat.length),
-    ...ascii("IDAT"),
-    ...idat,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(0),
-    ...ascii("IEND"),
-    0,
-    0,
-    0,
-    0,
+    ...pngChunk("IHDR", ihdr),
+    ...pngChunk("IDAT", idat),
+    ...pngChunk("IEND", []),
   ]);
 }
 

@@ -443,6 +443,45 @@ function validatePngZlibStreamHeader(
   return true;
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function computePngChunkCrc32(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i += 1) {
+    const byte = bytes[i];
+    if (byte === undefined) break;
+    crc = (PNG_CRC32_TABLE[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function isValidPngChunkType(bytes: Uint8Array, offset: number): boolean {
+  for (let i = 0; i < 4; i += 1) {
+    const code = bytes[offset + i];
+    if (
+      code === undefined ||
+      !((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function inspectPng(bytes: Uint8Array): ImageInspectionResult {
   if (bytes.byteLength < 33) {
     return {
@@ -521,6 +560,26 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
         message: "PNG chunk payload is truncated",
       };
     }
+    if (!isValidPngChunkType(bytes, offset + 4)) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: "PNG chunk type contains non-ASCII-letter bytes",
+      };
+    }
+    const storedCrc = readU32BE(bytes, offset + 8 + chunkLen);
+    const computedCrc = computePngChunkCrc32(
+      bytes,
+      offset + 4,
+      offset + 8 + chunkLen,
+    );
+    if (storedCrc === null || storedCrc !== computedCrc) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: `PNG ${chunkType} chunk failed CRC-32 verification`,
+      };
+    }
     if (chunkType === "IHDR") {
       if (sawIhdr) {
         return {
@@ -575,6 +634,14 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
         }
         sawIend = true;
         break;
+      }
+      const firstTypeByte = bytes[offset + 4] ?? 0;
+      if ((firstTypeByte & 0x20) === 0) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: `PNG contains unrecognized critical chunk ${chunkType}`,
+        };
       }
     }
     offset = nextOffset;

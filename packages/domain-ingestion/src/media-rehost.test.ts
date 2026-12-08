@@ -41,10 +41,6 @@ function u32BE(n: number): number[] {
   return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
 }
 
-function ascii(text: string): number[] {
-  return Array.from(text, (ch) => ch.charCodeAt(0));
-}
-
 function makeRealPng(
   width: number,
   height: number,
@@ -56,37 +52,25 @@ function makeRealPng(
     raw[y * rowBytes] = 0;
   }
   const idat = zlib.deflateSync(raw);
-  const ihdr = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
-  return new Uint8Array([
-    0x89,
-    0x50,
-    0x4e,
-    0x47,
-    0x0d,
-    0x0a,
-    0x1a,
-    0x0a,
-    ...u32BE(13),
-    ...ascii("IHDR"),
-    ...ihdr,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(idat.byteLength),
-    ...ascii("IDAT"),
-    ...idat,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(0),
-    ...ascii("IEND"),
-    0,
-    0,
-    0,
-    0,
+  const ihdr = Buffer.from([...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0]);
+  const makeChunk = (type: string, data: Buffer): Buffer => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 4, "ascii");
+    data.copy(out, 8);
+    out.writeUInt32BE(
+      zlib.crc32(out.subarray(4, 8 + data.length)) >>> 0,
+      8 + data.length,
+    );
+    return out;
+  };
+  const buf = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makeChunk("IHDR", ihdr),
+    makeChunk("IDAT", idat),
+    makeChunk("IEND", Buffer.alloc(0)),
   ]);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
 function createInMemoryStorage(): {
@@ -219,45 +203,31 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       byteSize: validPng.byteLength,
     });
 
-    const corruptDeflateIdat = [
+    const corruptDeflateIdat = Buffer.from([
       0x78, 0x9c, 0x05, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
-    ];
-    const corruptPng = new Uint8Array([
-      0x89,
-      0x50,
-      0x4e,
-      0x47,
-      0x0d,
-      0x0a,
-      0x1a,
-      0x0a,
-      ...u32BE(13),
-      ...ascii("IHDR"),
-      ...u32BE(2),
-      ...u32BE(2),
-      8,
-      2,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      ...u32BE(corruptDeflateIdat.length),
-      ...ascii("IDAT"),
-      ...corruptDeflateIdat,
-      0,
-      0,
-      0,
-      0,
-      ...u32BE(0),
-      ...ascii("IEND"),
-      0,
-      0,
-      0,
-      0,
     ]);
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const out = Buffer.alloc(12 + data.length);
+      out.writeUInt32BE(data.length, 0);
+      out.write(type, 4, 4, "ascii");
+      data.copy(out, 8);
+      out.writeUInt32BE(
+        zlib.crc32(out.subarray(4, 8 + data.length)) >>> 0,
+        8 + data.length,
+      );
+      return out;
+    };
+    const corruptPng = new Uint8Array(
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        makeChunk(
+          "IHDR",
+          Buffer.from([...u32BE(2), ...u32BE(2), 8, 2, 0, 0, 0]),
+        ),
+        makeChunk("IDAT", corruptDeflateIdat),
+        makeChunk("IEND", Buffer.alloc(0)),
+      ]),
+    );
     expect(verifyRehostImageBytes(corruptPng)).toMatchObject({
       ok: false,
       reason: "corrupt_header",
@@ -878,7 +848,10 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
         out.writeUInt32BE(data.length, 0);
         out.write(type, 4, 4, "ascii");
         data.copy(out, 8);
-        out.writeUInt32BE(0, 8 + data.length);
+        out.writeUInt32BE(
+          zlib.crc32(out.subarray(4, 8 + data.length)) >>> 0,
+          8 + data.length,
+        );
         return out;
       };
       const buf = Buffer.concat([
