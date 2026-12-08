@@ -12,6 +12,7 @@ import {
   parseRankedSrcsetUrls,
   scanCommonMarkCodeRanges,
   scanCommonMarkImageOccurrences,
+  trimMarkdownEdges,
 } from "@almetia/connectors";
 import {
   parseMediaRef,
@@ -2136,7 +2137,7 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
     cursor = occ.fullEnd;
   }
   out += markdown.slice(cursor);
-  return out.replace(/\n{3,}/g, "\n\n").trim();
+  return trimMarkdownEdges(out.replace(/\n{3,}/g, "\n\n"));
 }
 
 export function rewriteMarkdownImageUrls(
@@ -3381,7 +3382,7 @@ export function sanitizeMarkdown(
       }
     }
   }
-  return out.trim();
+  return trimMarkdownEdges(out);
 }
 
 function resolveSafeHttpUrlForDefuddle(

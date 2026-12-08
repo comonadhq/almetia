@@ -2332,4 +2332,24 @@ describe("@almetia/domain-ingestion", () => {
     );
     expect(rewritten).toContain(`![Figure](${mediaRef})`);
   });
+
+  test("preserves leading indented code blocks and literal iframe examples inside indented code blocks in sanitizeMarkdown", () => {
+    const leadingCode = [
+      "    ![Literal](https://cdn.example/leading-code.png)",
+      "",
+      "Reader text.",
+    ].join("\n");
+    const cleanedLeading = sanitizeMarkdown(leadingCode);
+    expect(cleanedLeading).toBe(leadingCode);
+    expect(extractMarkdownImageUrls(cleanedLeading)).toEqual([]);
+
+    const indentedIframeInList = [
+      "- Main text",
+      "",
+      '      <iframe src="https://example.test/sample">Literal tutorial example</iframe>',
+      "",
+      "- More narrative.",
+    ].join("\n");
+    expect(sanitizeMarkdown(indentedIframeInList)).toBe(indentedIframeInList);
+  });
 });

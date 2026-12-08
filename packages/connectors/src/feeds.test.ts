@@ -1067,4 +1067,54 @@ After.]]></description>
     expect(parsed.entries[0]?.markdownBody).toBe(markdownWithComment);
     expect(parsed.entries[1]?.markdownBody).toBe("Real HTML body");
   });
+
+  test("preserves leading indented code blocks in RSS and Atom entries without promoting them to prose or HTML", () => {
+    const leadingCode = [
+      "    ![Literal](https://cdn.example/leading-code.png)",
+      "",
+      "Reader text.",
+    ].join("\n");
+    const leadingHtmlCode = [
+      "    <div>Code sample</div>",
+      "",
+      "- Main text",
+      "",
+      "      <div>Literal example</div>",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Leading Code RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:leading-code:1</guid>
+            <title>Leading Image Code</title>
+            <description><![CDATA[${leadingCode}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:leading-html-code:2</guid>
+            <title>Leading HTML Code</title>
+            <description><![CDATA[${leadingHtmlCode}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsedRss.entries[0]?.markdownBody).toBe(leadingCode);
+    expect(
+      scanCommonMarkImageOccurrences(parsedRss.entries[0]?.markdownBody ?? ""),
+    ).toEqual([]);
+    expect(parsedRss.entries[1]?.markdownBody).toBe(leadingHtmlCode);
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Leading Code Atom</title>
+        <entry>
+          <id>urn:atom:leading-code:1</id>
+          <title>Atom Leading Code</title>
+          <content type="text"><![CDATA[${leadingCode}]]></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atom, "https://example.com/atom.xml");
+    expect(parsedAtom.entries[0]?.markdownBody).toBe(leadingCode);
+  });
 });

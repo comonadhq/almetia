@@ -237,6 +237,53 @@ function firstChildText(
   return null;
 }
 
+export function trimMarkdownEdges(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const withoutLeadingBlankLines = normalized.replace(/^(?:[ \t]*\n)+/, "");
+  const withoutTrailingWhitespace = withoutLeadingBlankLines.replace(
+    /[ \t\n]+$/,
+    "",
+  );
+  if (withoutTrailingWhitespace.length === 0) return "";
+  let leadCols = 0;
+  let idx = 0;
+  while (idx < withoutTrailingWhitespace.length) {
+    const ch = withoutTrailingWhitespace[idx];
+    if (ch === " ") {
+      leadCols += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      leadCols += 4 - (leadCols % 4);
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  if (leadCols >= 4) {
+    return withoutTrailingWhitespace;
+  }
+  return withoutTrailingWhitespace.trimStart();
+}
+
+function firstChildRawText(
+  parent: XmlElementLike,
+  names: readonly string[],
+): string | null {
+  const [first] = directChildrenByTag(parent, names);
+  if (first !== undefined) {
+    const text = trimMarkdownEdges(first.textContent ?? "");
+    if (text.length > 0) return text;
+  }
+  for (const name of names) {
+    const nodes = Array.from(parent.getElementsByTagName(name));
+    for (const node of nodes) {
+      const text = trimMarkdownEdges(node.textContent ?? "");
+      if (text.length > 0) return text;
+    }
+  }
+  return null;
+}
+
 function parseIsoTimestamp(raw: string | null): string | null {
   if (raw === null) return null;
   const ms = Date.parse(raw);
@@ -257,15 +304,15 @@ function normalizeEntryBody(
   baseUrl?: string,
 ): string {
   if (rawHtmlOrText === null) return "";
-  const trimmed = rawHtmlOrText.trim();
-  if (trimmed.length === 0) return "";
+  const normalized = trimMarkdownEdges(rawHtmlOrText);
+  if (normalized.length === 0) return "";
   if (format === "html") {
-    return htmlToCleanMarkdown(trimmed, baseUrl);
+    return htmlToCleanMarkdown(normalized.trim(), baseUrl);
   }
-  if (format === "auto" && looksLikeHtmlFragment(trimmed)) {
-    return htmlToCleanMarkdown(trimmed, baseUrl);
+  if (format === "auto" && looksLikeHtmlFragment(normalized)) {
+    return htmlToCleanMarkdown(normalized.trim(), baseUrl);
   }
-  return trimmed.replace(/\r\n/g, "\n").trim();
+  return normalized;
 }
 
 const MAX_INLINE_ENTRY_KEY_LENGTH = 512;
@@ -387,7 +434,7 @@ function extractAtomContent(
     const inner = node.innerHTML.trim();
     if (inner.length > 0) return { format: "html", value: inner };
   }
-  const text = (node.textContent ?? "").trim();
+  const text = trimMarkdownEdges(node.textContent ?? "");
   return text.length > 0 ? { format, value: text } : null;
 }
 
@@ -517,7 +564,9 @@ export function scanCommonMarkCodeRanges(
   for (const [kind, token] of events) {
     if (
       kind === "enter" &&
-      (token.type === "codeFenced" || token.type === "codeText")
+      (token.type === "codeFenced" ||
+        token.type === "codeIndented" ||
+        token.type === "codeText")
     ) {
       const start = token.start.offset + offsetShift;
       const end = token.end.offset + offsetShift;
@@ -1276,10 +1325,62 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
   return false;
 }
 
+function measureLeadingColumns(line: string): number {
+  let cols = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") {
+      cols += 1;
+    } else if (ch === "\t") {
+      cols += 4 - (cols % 4);
+    } else {
+      break;
+    }
+  }
+  return cols;
+}
+
+function dedentCommonIndent(input: string): string {
+  const normalized = input.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  let minCols = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const cols = measureLeadingColumns(line);
+    if (cols < minCols) minCols = cols;
+    if (minCols < 4) return normalized;
+  }
+  if (!Number.isFinite(minCols) || minCols < 4) return normalized;
+  return lines
+    .map((line) => {
+      if (line.trim().length === 0) return "";
+      let cols = 0;
+      let idx = 0;
+      while (idx < line.length && cols < minCols) {
+        const ch = line[idx];
+        if (ch === " ") {
+          cols += 1;
+          idx += 1;
+        } else if (ch === "\t") {
+          const width = 4 - (cols % 4);
+          cols += width;
+          idx += 1;
+          if (cols > minCols) {
+            return `${" ".repeat(cols - minCols)}${line.slice(idx)}`;
+          }
+        } else {
+          break;
+        }
+      }
+      return line.slice(idx);
+    })
+    .join("\n");
+}
+
 export function looksLikeHtmlFragment(input: string): boolean {
-  const trimmed = input.trim();
-  if (!trimmed.includes("<")) return false;
-  const { events } = tokenizeCommonMark(trimmed);
+  const candidate = dedentCommonIndent(input).replace(/^(?:[ \t]*\n)+/, "");
+  if (!candidate.includes("<")) return false;
+  const { events } = tokenizeCommonMark(candidate);
   for (const [kind, token, ctx] of events) {
     if (
       kind === "enter" &&
@@ -1381,8 +1482,8 @@ export function parseFeedDocument(
       const publishedAt = parseIsoTimestamp(
         firstChildText(item, ["pubDate", "pubdate", "dc:date", "date"]),
       );
-      const fullContentRaw = firstChildText(item, ["content:encoded"]);
-      const summaryRaw = firstChildText(item, ["description"]);
+      const fullContentRaw = firstChildRawText(item, ["content:encoded"]);
+      const summaryRaw = firstChildRawText(item, ["description"]);
       const hasFullTag = fullContentRaw !== null && fullContentRaw.length > 0;
       const baseForEntry = itemUrl ?? siteUrl ?? feedUrl;
       const baseMarkdownBody = normalizeEntryBody(
