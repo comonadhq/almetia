@@ -1494,10 +1494,32 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
     expect(res.markdownBody).toContain(`![Figure 1](${placeholder})`);
   });
 
-  test("ignores unsupported SVG, corrupt PNG, and 1x1 GIF EPUB srcset placeholders in favor of a valid lazy raster", () => {
+  test("ignores unsupported SVG, corrupt PNG, indexed PNG without PLTE, and 1x1 GIF EPUB srcset placeholders in favor of a valid lazy raster", () => {
     const chartPng = makeTestPng(4, 4);
     const corruptPng = Buffer.from([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const indexedIhdr = Buffer.alloc(13);
+    indexedIhdr.writeUInt32BE(4, 0);
+    indexedIhdr.writeUInt32BE(4, 4);
+    indexedIhdr[8] = 8;
+    indexedIhdr[9] = 3;
+    const indexedIdat = deflateSync(Buffer.alloc(4 * (1 + 4), 0));
+    const makePngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const missingPltePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makePngChunk("IHDR", indexedIhdr),
+      makePngChunk("IDAT", indexedIdat),
+      makePngChunk("IEND", Buffer.alloc(0)),
     ]);
     const pixelGif = Buffer.from(
       "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
@@ -1510,7 +1532,7 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
 
     const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
     const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Lazy Raster Book</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
-    const xhtml = `<html><body><p><img src="pixel.gif" srcset="placeholder.svg .5x" data-srcset="chart.png 2x" alt="Chart" /></p><p><img src="pixel.gif" srcset="corrupt.png .5x" data-lazy-srcset="chart.png 2x" alt="Chart 2" /></p><p><img src="pixel.gif" srcset="chart.png .5x" alt="Chart 3" /></p></body></html>`;
+    const xhtml = `<html><body><p><img src="pixel.gif" srcset="placeholder.svg .5x" data-srcset="chart.png 2x" alt="Chart" /></p><p><img src="pixel.gif" srcset="corrupt.png .5x" data-lazy-srcset="chart.png 2x" alt="Chart 2" /></p><p><img src="pixel.gif" srcset="chart.png .5x" alt="Chart 3" /></p><p><img srcset="broken-indexed.png 2x" data-srcset="chart.png 2x" alt="Chart 4" /></p></body></html>`;
     const epubBytes = buildZipBuffer([
       { name: "META-INF/container.xml", content: containerXml },
       { name: "OEBPS/content.opf", content: opf },
@@ -1518,6 +1540,7 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       { name: "OEBPS/pixel.gif", content: pixelGif },
       { name: "OEBPS/placeholder.svg", content: placeholderSvg },
       { name: "OEBPS/corrupt.png", content: corruptPng },
+      { name: "OEBPS/broken-indexed.png", content: missingPltePng },
       { name: "OEBPS/chart.png", content: chartPng },
     ]);
 
@@ -1533,6 +1556,7 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
         "![Chart](almetia-epub-asset:OEBPS%2Fchart.png)",
         "![Chart 2](almetia-epub-asset:OEBPS%2Fchart.png)",
         "![Chart 3](almetia-epub-asset:OEBPS%2Fchart.png)",
+        "![Chart 4](almetia-epub-asset:OEBPS%2Fchart.png)",
       ].join("\n\n"),
     );
     expect(res.embeddedMedia).toHaveLength(1);

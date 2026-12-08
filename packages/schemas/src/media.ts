@@ -496,6 +496,10 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
   }
 
   let offset = 8;
+  let sawIhdr = false;
+  let sawPlte = false;
+  let sawIdat = false;
+  let endedIdatRun = false;
   let sawIend = false;
   const idatChunks: Uint8Array[] = [];
   let totalIdatBytes = 0;
@@ -517,15 +521,70 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
         message: "PNG chunk payload is truncated",
       };
     }
-    if (chunkType === "IDAT" && chunkLen > 0) {
-      idatChunks.push(bytes.subarray(offset + 8, offset + 8 + chunkLen));
-      totalIdatBytes += chunkLen;
+    if (chunkType === "IHDR") {
+      if (sawIhdr) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "PNG contains duplicate IHDR chunk",
+        };
+      }
+      sawIhdr = true;
+    } else if (chunkType === "PLTE") {
+      const maxPlteBytes = colorType === 3 ? 3 * (1 << bitDepth) : 3 * 256;
+      if (
+        colorType === 0 ||
+        colorType === 4 ||
+        sawPlte ||
+        sawIdat ||
+        chunkLen === 0 ||
+        chunkLen % 3 !== 0 ||
+        chunkLen > maxPlteBytes
+      ) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "PNG PLTE palette chunk is invalid",
+        };
+      }
+      sawPlte = true;
+    } else if (chunkType === "IDAT") {
+      if (endedIdatRun) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "PNG IDAT chunks must be consecutive",
+        };
+      }
+      sawIdat = true;
+      if (chunkLen > 0) {
+        idatChunks.push(bytes.subarray(offset + 8, offset + 8 + chunkLen));
+        totalIdatBytes += chunkLen;
+      }
+    } else {
+      if (sawIdat) {
+        endedIdatRun = true;
+      }
+      if (chunkType === "IEND") {
+        if (chunkLen !== 0) {
+          return {
+            ok: false,
+            reason: "corrupt_header",
+            message: "PNG IEND chunk must be empty",
+          };
+        }
+        sawIend = true;
+        break;
+      }
     }
     offset = nextOffset;
-    if (chunkType === "IEND") {
-      sawIend = true;
-      break;
-    }
+  }
+  if (colorType === 3 && !sawPlte) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "Indexed-color PNG missing required PLTE palette chunk",
+    };
   }
   if (totalIdatBytes === 0) {
     return {

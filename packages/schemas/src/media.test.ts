@@ -614,5 +614,86 @@ describe("Document Media schemas and binary inspection", () => {
       ok: false,
       reason: "too_large",
     });
+
+    const makeChunkBytes = (
+      type: string,
+      data: readonly number[],
+    ): number[] => [...u32BE(data.length), ...ascii(type), ...data, 0, 0, 0, 0];
+    const validZlib = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
+    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+    const indexedMissingPlte = buildPngWithIdat(
+      4,
+      4,
+      validZlib,
+      [8, 3, 0, 0, 0],
+    );
+    expect(inspectImageBytes(indexedMissingPlte)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const indexedWithValidPlte = new Uint8Array([
+      ...pngSig,
+      ...makeChunkBytes("IHDR", [...u32BE(4), ...u32BE(4), 8, 3, 0, 0, 0]),
+      ...makeChunkBytes("PLTE", [0, 0, 0, 255, 255, 255]),
+      ...makeChunkBytes("IDAT", validZlib),
+      ...makeChunkBytes("IEND", []),
+    ]);
+    expect(inspectImageBytes(indexedWithValidPlte)).toMatchObject({
+      ok: true,
+      mimeType: "image/png",
+      width: 4,
+      height: 4,
+    });
+
+    const indexedPlteAfterIdat = new Uint8Array([
+      ...pngSig,
+      ...makeChunkBytes("IHDR", [...u32BE(4), ...u32BE(4), 8, 3, 0, 0, 0]),
+      ...makeChunkBytes("IDAT", validZlib),
+      ...makeChunkBytes("PLTE", [0, 0, 0]),
+      ...makeChunkBytes("IEND", []),
+    ]);
+    expect(inspectImageBytes(indexedPlteAfterIdat)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badPlteLen = new Uint8Array([
+      ...pngSig,
+      ...makeChunkBytes("IHDR", [...u32BE(4), ...u32BE(4), 8, 3, 0, 0, 0]),
+      ...makeChunkBytes("PLTE", [0, 0]),
+      ...makeChunkBytes("IDAT", validZlib),
+      ...makeChunkBytes("IEND", []),
+    ]);
+    expect(inspectImageBytes(badPlteLen)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const plteInGrayscale = new Uint8Array([
+      ...pngSig,
+      ...makeChunkBytes("IHDR", [...u32BE(4), ...u32BE(4), 8, 0, 0, 0, 0]),
+      ...makeChunkBytes("PLTE", [0, 0, 0]),
+      ...makeChunkBytes("IDAT", validZlib),
+      ...makeChunkBytes("IEND", []),
+    ]);
+    expect(inspectImageBytes(plteInGrayscale)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const nonConsecutiveIdat = new Uint8Array([
+      ...pngSig,
+      ...makeChunkBytes("IHDR", [...u32BE(4), ...u32BE(4), 8, 2, 0, 0, 0]),
+      ...makeChunkBytes("IDAT", validZlib.slice(0, 4)),
+      ...makeChunkBytes("tEXt", [0x61, 0x00, 0x62]),
+      ...makeChunkBytes("IDAT", validZlib.slice(4)),
+      ...makeChunkBytes("IEND", []),
+    ]);
+    expect(inspectImageBytes(nonConsecutiveIdat)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
   });
 });
