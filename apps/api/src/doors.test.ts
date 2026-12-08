@@ -3390,17 +3390,19 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
         jobTransport: failingTransport,
       });
+      const dispatchFailPayload = {
+        mode: "page_as_seen",
+        url: "https://example.invalid/dispatch-fail",
+        idempotencyKey: "b09-dispatch-fail-retry",
+        html: "<article><p>Keep upload for retry</p></article>",
+      };
       const dispatchFailResp = await failApp.request("/v1/captures/page", {
         method: "POST",
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${jwtClip}`,
         },
-        body: JSON.stringify({
-          mode: "page_as_seen",
-          url: "https://example.invalid/dispatch-fail",
-          html: "<article><p>Keep upload for retry</p></article>",
-        }),
+        body: JSON.stringify(dispatchFailPayload),
       });
       expect(dispatchFailResp.status).toBe(200);
       const dispatchFail = z
@@ -3422,6 +3424,39 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         state: "failed",
         error_code: "dispatch_failed",
       });
+
+      const retryResp = await app.request("/v1/captures/page", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtClip}`,
+        },
+        body: JSON.stringify(dispatchFailPayload),
+      });
+      expect(retryResp.status).toBe(200);
+      const retried = z
+        .object({
+          captureEventId: z.uuid(),
+          duplicate: z.boolean(),
+          jobQueued: z.boolean(),
+        })
+        .parse(await retryResp.json());
+      expect(retried).toEqual({
+        captureEventId: dispatchFail.captureEventId,
+        duplicate: false,
+        jobQueued: true,
+      });
+      const [reclaimedRow] = await spaceDb.client<
+        { readonly lease_seconds: number; readonly retry_count: number }[]
+      >`
+        select
+          extract(epoch from (lease_expires_at - now()))::integer as lease_seconds,
+          retry_count
+        from public.capture_events
+        where id = ${dispatchFail.captureEventId}::uuid
+      `;
+      expect(reclaimedRow?.retry_count).toBe(1);
+      expect(reclaimedRow?.lease_seconds ?? 0).toBeGreaterThan(60);
     } finally {
       await spaceDb.client`delete from auth.users where id in (${USER_CLIP}, ${USER_OTHER})`;
     }

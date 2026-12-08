@@ -1961,8 +1961,8 @@ export async function createPageCapture(
                 ${actor.spaceId}::uuid,
                 ${existingDetail.id}::uuid,
                 ${claimToken}::uuid,
-                ${leaseSeconds}::integer,
-                ${DEFAULT_CAPTURE_MAX_RETRIES}::integer
+                ${DEFAULT_CAPTURE_MAX_RETRIES}::integer,
+                ${leaseSeconds}::integer
               )
             `);
             const reclaimed = z
