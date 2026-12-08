@@ -2057,12 +2057,14 @@ export async function rehostSnapshotMedia(
           finalRewrites.set(appliedUrl, formatMediaRef(canonicalId));
         }
       }
+      let publishedHtmlOnlyCount = 0;
       for (const htmlUrl of htmlOnlyAppliedUrls) {
         const hash = urlToHash.get(htmlUrl);
         if (hash === undefined) continue;
         const canonicalId = canonicalIdByHash.get(hash);
         if (canonicalId !== undefined) {
           finalRewrites.set(htmlUrl, formatMediaRef(canonicalId));
+          publishedHtmlOnlyCount += 1;
         }
       }
 
@@ -2102,7 +2104,7 @@ export async function rehostSnapshotMedia(
           : null;
       const rehostedCount =
         finalRewriteResult.applied.size +
-        htmlOnlyAppliedUrls.size +
+        publishedHtmlOnlyCount +
         (ytThumbCanonicalId !== null ? 1 : 0);
       const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
       const nowIso = new Date(nowMs()).toISOString();

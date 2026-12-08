@@ -3625,4 +3625,62 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     );
     expect(snapAfterExhaustion?.sanitizedHtml).not.toContain("src=");
   });
+
+  test("counts only published HTML-only images in rehostedCount so stalled uploads increment retryCount", async () => {
+    const png = makeRealPng(16, 16, 0xb1);
+    const doc = await seedSpaceDocSnap({
+      markdown: "Plain text body without markdown image syntax.",
+      sanitizedHtml:
+        '<p>Plain text</p><img src="https://cdn.example/html-only-timeout.png" alt="Legacy" />',
+    });
+
+    let fakeNow = 1_700_000_000_000;
+    const timeoutStorage: RehostStorageClient = {
+      uploadObject: async () => {
+        fakeNow += 60_000;
+        return { ok: false, message: "Upload timed out" };
+      },
+      deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+    };
+
+    const claim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      nowMs: () => fakeNow,
+    });
+    expect(claim.claimed).toBe(true);
+    if (!claim.claimed) return;
+
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim.claimToken,
+      },
+      {
+        spaceDb,
+        storage: timeoutStorage,
+        nowMs: () => fakeNow,
+        deadlineMs: 30_000,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png,
+        }),
+      },
+    );
+
+    expect(out.status).toBe("partial");
+    if (out.status === "partial") {
+      expect(out.rehostedCount).toBe(0);
+    }
+    const [docRow] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(parseMediaRehostState(docRow?.metadata)?.retryCount).toBe(1);
+  });
 });
