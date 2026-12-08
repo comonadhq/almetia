@@ -64,6 +64,28 @@ describe("page Highlight matching, mark rendering, and Shadow DOM toolbar [crite
     expect(removed).toBe(countBeforeRepeat);
     expect(doc.querySelectorAll(`mark[${HIGHLIGHT_MARK_ATTR}]`).length).toBe(0);
     expect(doc.body.textContent).toContain("deep reading builds memory.");
+
+    const multiDoc = new JSDOM(
+      `<!doctype html><html><body>
+        <p>Alpha intro.</p><p>Repeated   quote</p><p>First tail.</p>
+        <p>Beta intro.</p><p>Repeated   quote</p><p>Second tail.</p>
+      </body></html>`,
+    ).window.document;
+    const multiRange = findQuoteRangeInDocument(multiDoc, {
+      exact: "Alpha intro.\nRepeated quote",
+    });
+    expect(multiRange).not.toBeNull();
+
+    const disambigRange = findQuoteRangeInDocument(multiDoc, {
+      exact: "Repeated quote",
+      prefix: "Beta intro.",
+      suffix: "Second tail.",
+    });
+    expect(disambigRange).not.toBeNull();
+    expect(
+      disambigRange?.startContainer.parentElement?.previousElementSibling
+        ?.textContent,
+    ).toBe("Beta intro.");
   });
 
   test("mounts Shadow DOM selection toolbar with Geist tokens and fires highlight/standalone callbacks cleanly", () => {

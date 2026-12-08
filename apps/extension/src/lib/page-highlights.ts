@@ -59,6 +59,50 @@ function isSkippedElement(el: Element | null): boolean {
   return false;
 }
 
+const BLOCK_BOUNDARY_TAGS = new Set([
+  "address",
+  "article",
+  "aside",
+  "blockquote",
+  "dd",
+  "div",
+  "dl",
+  "dt",
+  "figcaption",
+  "figure",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "li",
+  "main",
+  "nav",
+  "ol",
+  "p",
+  "pre",
+  "section",
+  "table",
+  "td",
+  "th",
+  "tr",
+  "ul",
+]);
+
+function findEnclosingBlock(el: Element | null): Element | null {
+  let current: Element | null = el;
+  while (current !== null) {
+    if (BLOCK_BOUNDARY_TAGS.has(current.tagName.toLowerCase())) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
 function collectDocumentTextRuns(doc: Document): {
   readonly fullText: string;
   readonly runs: readonly IndexedTextRun[];
@@ -70,6 +114,7 @@ function collectDocumentTextRuns(doc: Document): {
   const runs: IndexedTextRun[] = [];
   const parts: string[] = [];
   let offset = 0;
+  let lastBlock: Element | null = null;
 
   const stack: Node[] = [root];
   while (stack.length > 0) {
@@ -78,6 +123,20 @@ function collectDocumentTextRuns(doc: Document): {
     if (isTextNode(node)) {
       const value = node.nodeValue ?? "";
       if (value.length > 0 && !isSkippedElement(node.parentElement)) {
+        const block = findEnclosingBlock(node.parentElement);
+        if (
+          parts.length > 0 &&
+          block !== null &&
+          lastBlock !== null &&
+          block !== lastBlock
+        ) {
+          const prevPart = parts[parts.length - 1] ?? "";
+          if (!/\s$/.test(prevPart) && !/^\s/.test(value)) {
+            parts.push("\n");
+            offset += 1;
+          }
+        }
+        lastBlock = block;
         runs.push({ node, start: offset, end: offset + value.length });
         parts.push(value);
         offset += value.length;
@@ -231,42 +290,49 @@ export function findQuoteRangeInDocument(
 
   const collapsedExact = exact.replace(/\s+/g, " ");
   const { normalized, mapToOriginal } = collapseWhitespaceWithMap(fullText);
-  const normIndex = normalized.indexOf(collapsedExact);
-  if (normIndex === -1) return null;
+  const normMatches: number[] = [];
+  let normCursor = normalized.indexOf(collapsedExact);
+  while (normCursor !== -1) {
+    normMatches.push(normCursor);
+    normCursor = normalized.indexOf(collapsedExact, normCursor + 1);
+  }
+  if (normMatches.length === 0) return null;
 
-  const origStart = mapToOriginal[normIndex];
-  const origEndIndex = mapToOriginal[normIndex + collapsedExact.length - 1];
+  const collapsedPrefix = selector.prefix?.trim().replace(/\s+/g, " ");
+  const collapsedSuffix = selector.suffix?.trim().replace(/\s+/g, " ");
+  let bestNormStart = normMatches[0] ?? 0;
+  let bestNormScore = -1;
+  for (const candidate of normMatches) {
+    let score = 0;
+    if (collapsedPrefix !== undefined && collapsedPrefix.length > 0) {
+      const before = normalized
+        .slice(Math.max(0, candidate - collapsedPrefix.length - 2), candidate)
+        .trimEnd();
+      if (before.endsWith(collapsedPrefix)) {
+        score += collapsedPrefix.length;
+      }
+    }
+    if (collapsedSuffix !== undefined && collapsedSuffix.length > 0) {
+      const after = normalized
+        .slice(
+          candidate + collapsedExact.length,
+          candidate + collapsedExact.length + collapsedSuffix.length + 2,
+        )
+        .trimStart();
+      if (after.startsWith(collapsedSuffix)) {
+        score += collapsedSuffix.length;
+      }
+    }
+    if (score > bestNormScore) {
+      bestNormScore = score;
+      bestNormStart = candidate;
+    }
+  }
+
+  const origStart = mapToOriginal[bestNormStart];
+  const origEndIndex = mapToOriginal[bestNormStart + collapsedExact.length - 1];
   if (origStart === undefined || origEndIndex === undefined) return null;
   return resolveRangeFromOffsets(doc, runs, origStart, origEndIndex + 1);
-}
-
-/** Captures a TextQuoteSelector from the active DOM selection. */
-export function extractSelectionQuote(
-  doc: Document,
-  win: Window | null = doc.defaultView,
-): TextQuoteSelector | null {
-  const selection = win?.getSelection();
-  if (
-    selection === null ||
-    selection === undefined ||
-    selection.rangeCount === 0
-  ) {
-    return null;
-  }
-  const exact = selection.toString().trim();
-  if (exact.length === 0) return null;
-  const { fullText } = collectDocumentTextRuns(doc);
-  const idx = fullText.indexOf(exact);
-  if (idx === -1) {
-    return { exact };
-  }
-  const prefix = fullText.slice(Math.max(0, idx - 32), idx);
-  const suffix = fullText.slice(idx + exact.length, idx + exact.length + 32);
-  return {
-    exact,
-    ...(prefix.length > 0 ? { prefix } : {}),
-    ...(suffix.length > 0 ? { suffix } : {}),
-  };
 }
 
 function resolveHighlightBackground(color: string | null | undefined): string {
