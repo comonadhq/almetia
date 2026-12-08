@@ -584,10 +584,12 @@ function resolveSafeInlineHref(
 interface DomNodeLike {
   readonly nodeType?: number;
   readonly nodeValue?: string | null;
+  readonly textContent?: string | null;
   readonly tagName?: string;
   readonly parentNode?: DomNodeLike | null;
   readonly childNodes?: Iterable<DomNodeLike>;
   getAttribute?(name: string): string | null;
+  querySelectorAll?(selector: string): Iterable<DomNodeLike>;
 }
 
 export interface HtmlToCleanMarkdownOptions {
@@ -827,9 +829,13 @@ function renderInlineMarkdown(
     }
     return `[${label}](${safeHref})`;
   }
-  return children
+  const rendered = children
     .map((child) => renderInlineMarkdown(child, baseUrl, insideLink, options))
     .join("");
+  if (BLOCK_CONTAINER_TAGS.has(tag) || STRUCTURED_BLOCK_TAGS.has(tag)) {
+    return ` ${rendered} `;
+  }
+  return rendered;
 }
 
 function renderInlineBlockText(
@@ -843,16 +849,14 @@ function renderInlineBlockText(
 }
 
 function formatMarkdownTable(
-  tableNode: {
-    querySelectorAll(selector: string): Iterable<{
-      querySelectorAll(selector: string): Iterable<DomNodeLike>;
-    }>;
-  },
+  tableNode: DomNodeLike,
   baseUrl?: string,
   options?: HtmlToCleanMarkdownOptions,
 ): string {
+  if (typeof tableNode.querySelectorAll !== "function") return "";
   const rows: string[][] = [];
   for (const tr of tableNode.querySelectorAll("tr")) {
+    if (typeof tr.querySelectorAll !== "function") continue;
     const cells: string[] = [];
     for (const cell of tr.querySelectorAll("th, td")) {
       const text = renderInlineBlockText(cell, baseUrl, options).replace(
@@ -893,6 +897,181 @@ const INLINE_IMAGE_ANCESTOR_TAGS = new Set([
   "figcaption",
 ]);
 
+const STRUCTURED_BLOCK_TAGS = new Set([
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "p",
+  "li",
+  "blockquote",
+  "pre",
+  "table",
+  "figcaption",
+]);
+
+const BLOCK_CONTAINER_TAGS = new Set([
+  "body",
+  "div",
+  "section",
+  "article",
+  "main",
+  "aside",
+  "header",
+  "footer",
+  "nav",
+  "figure",
+  "ul",
+  "ol",
+  "dl",
+  "dt",
+  "dd",
+  "details",
+  "summary",
+  "address",
+  "form",
+  "fieldset",
+  "hgroup",
+  "center",
+  "dialog",
+  "search",
+]);
+
+function hasBlockElementDescendant(node: DomNodeLike): boolean {
+  const children = node.childNodes ? Array.from(node.childNodes) : [];
+  for (const child of children) {
+    if (child.nodeType !== 1 || typeof child.tagName !== "string") continue;
+    const tag = toAsciiLowerCase(child.tagName);
+    if (
+      STRUCTURED_BLOCK_TAGS.has(tag) ||
+      BLOCK_CONTAINER_TAGS.has(tag) ||
+      tag === "hr"
+    ) {
+      return true;
+    }
+    if (hasBlockElementDescendant(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectHtmlMarkdownBlocks(
+  parent: DomNodeLike,
+  blocks: string[],
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): void {
+  const inlineParts: string[] = [];
+  const flushInline = () => {
+    if (inlineParts.length === 0) return;
+    const text = inlineParts.join("").replace(/\s+/g, " ").trim();
+    inlineParts.length = 0;
+    if (text.length > 0) {
+      blocks.push(text);
+    }
+  };
+
+  const children = parent.childNodes ? Array.from(parent.childNodes) : [];
+  for (const child of children) {
+    if (child.nodeType === 3) {
+      inlineParts.push(child.nodeValue ?? "");
+      continue;
+    }
+    if (child.nodeType !== 1 || typeof child.tagName !== "string") {
+      continue;
+    }
+    const tag = toAsciiLowerCase(child.tagName);
+    if (tag === "hr") {
+      flushInline();
+      continue;
+    }
+    if (tag === "pre") {
+      flushInline();
+      const fenced = formatCodeFence(child.textContent ?? "");
+      if (fenced.length > 0) blocks.push(fenced);
+      continue;
+    }
+    if (tag === "table") {
+      flushInline();
+      const tableMd = formatMarkdownTable(child, baseUrl, options);
+      if (tableMd.length > 0) blocks.push(tableMd);
+      continue;
+    }
+    if (
+      tag === "h1" ||
+      tag === "h2" ||
+      tag === "h3" ||
+      tag === "h4" ||
+      tag === "h5" ||
+      tag === "h6"
+    ) {
+      flushInline();
+      const raw = renderInlineBlockText(child, baseUrl, options);
+      if (raw.length === 0) continue;
+      if (tag === "h1") blocks.push(`# ${raw}`);
+      else if (tag === "h2") blocks.push(`## ${raw}`);
+      else blocks.push(`### ${raw}`);
+      continue;
+    }
+    if (tag === "p" || tag === "figcaption") {
+      flushInline();
+      const raw = renderInlineBlockText(child, baseUrl, options);
+      if (raw.length > 0) blocks.push(raw);
+      continue;
+    }
+    if (tag === "blockquote") {
+      flushInline();
+      if (hasBlockElementDescendant(child)) {
+        const innerBlocks: string[] = [];
+        collectHtmlMarkdownBlocks(child, innerBlocks, baseUrl, options);
+        for (const inner of innerBlocks) {
+          blocks.push(
+            inner
+              .split("\n")
+              .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+              .join("\n"),
+          );
+        }
+      } else {
+        const raw = renderInlineBlockText(child, baseUrl, options);
+        if (raw.length > 0) blocks.push(`> ${raw}`);
+      }
+      continue;
+    }
+    if (tag === "li") {
+      flushInline();
+      if (hasBlockElementDescendant(child)) {
+        const innerBlocks: string[] = [];
+        collectHtmlMarkdownBlocks(child, innerBlocks, baseUrl, options);
+        for (let idx = 0; idx < innerBlocks.length; idx += 1) {
+          const inner = innerBlocks[idx];
+          if (inner === undefined || inner.length === 0) continue;
+          blocks.push(
+            idx === 0 && !inner.startsWith("- ") ? `- ${inner}` : inner,
+          );
+        }
+      } else {
+        const raw = renderInlineBlockText(child, baseUrl, options);
+        if (raw.length > 0) blocks.push(`- ${raw}`);
+      }
+      continue;
+    }
+    if (
+      BLOCK_CONTAINER_TAGS.has(tag) ||
+      (tag !== "a" && hasBlockElementDescendant(child))
+    ) {
+      flushInline();
+      collectHtmlMarkdownBlocks(child, blocks, baseUrl, options);
+      continue;
+    }
+    inlineParts.push(renderInlineMarkdown(child, baseUrl, false, options));
+  }
+  flushInline();
+}
+
 export function htmlToCleanMarkdown(
   html: string,
   baseUrl?: string,
@@ -927,39 +1106,43 @@ export function htmlToCleanMarkdown(
   }
 
   const blocks: string[] = [];
-  const blockNodes = document.querySelectorAll(
-    "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table, figcaption, img",
-  );
-  if (blockNodes.length > 0) {
-    for (const node of blockNodes) {
-      if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
-      const tag = toAsciiLowerCase(node.tagName);
-      if (tag === "img") {
-        if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
-        const imageMd = formatMarkdownImage(node, baseUrl, options);
-        if (imageMd.length > 0) blocks.push(imageMd);
-        continue;
+  if (options?.legacyImageRendering === true) {
+    const blockNodes = document.querySelectorAll(
+      "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table, figcaption, img",
+    );
+    if (blockNodes.length > 0) {
+      for (const node of blockNodes) {
+        if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
+        const tag = toAsciiLowerCase(node.tagName);
+        if (tag === "img") {
+          if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
+          const imageMd = formatMarkdownImage(node, baseUrl, options);
+          if (imageMd.length > 0) blocks.push(imageMd);
+          continue;
+        }
+        if (tag === "pre") {
+          const fenced = formatCodeFence(node.textContent ?? "");
+          if (fenced.length > 0) blocks.push(fenced);
+          continue;
+        }
+        if (tag === "table") {
+          const tableMd = formatMarkdownTable(node, baseUrl, options);
+          if (tableMd.length > 0) blocks.push(tableMd);
+          continue;
+        }
+        const raw = renderInlineBlockText(node, baseUrl, options);
+        if (raw.length === 0) continue;
+        if (tag === "h1") blocks.push(`# ${raw}`);
+        else if (tag === "h2") blocks.push(`## ${raw}`);
+        else if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
+          blocks.push(`### ${raw}`);
+        } else if (tag === "blockquote") blocks.push(`> ${raw}`);
+        else if (tag === "li") blocks.push(`- ${raw}`);
+        else blocks.push(raw);
       }
-      if (tag === "pre") {
-        const fenced = formatCodeFence(node.textContent ?? "");
-        if (fenced.length > 0) blocks.push(fenced);
-        continue;
-      }
-      if (tag === "table") {
-        const tableMd = formatMarkdownTable(node, baseUrl, options);
-        if (tableMd.length > 0) blocks.push(tableMd);
-        continue;
-      }
-      const raw = renderInlineBlockText(node, baseUrl, options);
-      if (raw.length === 0) continue;
-      if (tag === "h1") blocks.push(`# ${raw}`);
-      else if (tag === "h2") blocks.push(`## ${raw}`);
-      else if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
-        blocks.push(`### ${raw}`);
-      } else if (tag === "blockquote") blocks.push(`> ${raw}`);
-      else if (tag === "li") blocks.push(`- ${raw}`);
-      else blocks.push(raw);
     }
+  } else if (document.body) {
+    collectHtmlMarkdownBlocks(document.body, blocks, baseUrl, options);
   }
 
   if (blocks.length > 0) {

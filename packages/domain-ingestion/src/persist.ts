@@ -690,7 +690,8 @@ function buildSnapshotContentWithStagedMedia(input: {
     });
   } else if (
     input.sourceKind === "readwise_import" &&
-    !input.hasExplicitBodyFormat
+    !input.hasExplicitBodyFormat &&
+    /<[a-z][\s\S]*>/i.test(input.rawHtmlContent)
   ) {
     const converted = htmlToCleanMarkdown(
       input.rawHtmlContent,

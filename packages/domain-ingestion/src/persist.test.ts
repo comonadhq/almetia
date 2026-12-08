@@ -972,4 +972,62 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       "![Heat Map](https://example.com/img/heat.png)",
     );
   });
+
+  test("preserves div and loose text outside recognized block tags during Readwise HTML imports", async () => {
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-div-body-1",
+          title: "Div Body Essay",
+          source_url: "https://example.com/posts/div-body",
+          category: "article",
+          location: "new",
+          html_content:
+            "<h1>Title</h1><div>Full article body</div><div><p>Lead paragraph.</p><div>Secondary div body</div>Trailing loose text</div>",
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    const { snap, docChunks } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [snapRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId));
+        const chunkRows = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.documentId, target.documentId),
+              isNull(chunks.deletedAt),
+            ),
+          );
+        return { snap: snapRow, docChunks: chunkRows };
+      },
+    );
+    expect(snap?.markdownContent).toContain("# Title");
+    expect(snap?.markdownContent).toContain("Full article body");
+    expect(snap?.markdownContent).toContain("Lead paragraph.");
+    expect(snap?.markdownContent).toContain("Secondary div body");
+    expect(snap?.markdownContent).toContain("Trailing loose text");
+    const combinedChunks = docChunks.map((c) => c.content).join("\n");
+    expect(combinedChunks).toContain("Full article body");
+    expect(combinedChunks).toContain("Secondary div body");
+    expect(combinedChunks).toContain("Trailing loose text");
+  });
 });
