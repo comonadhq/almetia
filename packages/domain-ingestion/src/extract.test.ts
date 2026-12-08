@@ -2222,4 +2222,21 @@ describe("@almetia/domain-ingestion", () => {
       "https://cdn.example/quoted-next-line.png",
     ]);
   });
+
+  test("ignores indented code blocks after spaced thematic breaks and extracts images after non-interrupting ordered list numbers", () => {
+    const afterHrCode = [
+      "- - -",
+      "    ![CodeFigure](https://cdn.example/after-hr-code.png)",
+    ].join("\n");
+    expect(extractMarkdownImageUrls(afterHrCode)).toEqual([]);
+
+    const afterTwoDot = [
+      "Paragraph text.",
+      "2. ```",
+      "   ![VisibleFigure](https://cdn.example/after-two-dot.png)",
+    ].join("\n");
+    expect(extractMarkdownImageUrls(afterTwoDot)).toEqual([
+      "https://cdn.example/after-two-dot.png",
+    ]);
+  });
 });

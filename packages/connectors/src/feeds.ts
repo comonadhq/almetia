@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { FEED_SUMMARY_MIN_WORDS } from "@almetia/schemas";
 import { DOMParser, parseHTML } from "linkedom";
+import { parse, postprocess, preprocess } from "micromark";
 import { htmlToCleanMarkdown } from "./newsletter";
 
 export interface ParsedFeedEntry {
@@ -458,46 +459,19 @@ function extractFeedEntryMediaImageUrls(
   return Array.from(urls);
 }
 
-export type CommonMarkContainerFrame =
-  | { readonly kind: "blockquote" }
-  | { readonly kind: "list"; readonly minIndent: number };
-
-export type CommonMarkFenceOpen =
-  | {
-      readonly kind: "fenced";
-      readonly char: "`" | "~";
-      readonly length: number;
-      readonly lineEnd: number;
-      readonly containers: readonly CommonMarkContainerFrame[];
-    }
-  | {
-      readonly kind: "indented";
-      readonly lineEnd: number;
-      readonly containers: readonly CommonMarkContainerFrame[];
-    };
-
-export interface CommonMarkContainerState {
-  readonly frames: CommonMarkContainerFrame[];
-  inParagraph: boolean;
-}
-
-export function createMarkdownContainerState(): CommonMarkContainerState {
-  return { frames: [], inParagraph: false };
-}
-
 export interface CommonMarkImageOccurrence {
   readonly url: string;
   readonly fullStart: number;
   readonly fullEnd: number;
+  readonly labelEnd: number;
   readonly destStart: number;
   readonly destEnd: number;
   readonly angleBracketed: boolean;
 }
 
-interface MarkdownLineCursor {
-  readonly pos: number;
-  readonly col: number;
-  readonly carryCols: number;
+export interface CommonMarkCodeRange {
+  readonly start: number;
+  readonly end: number;
 }
 
 function countPrecedingBackslashes(input: string, index: number): number {
@@ -510,804 +484,32 @@ function countPrecedingBackslashes(input: string, index: number): number {
   return count;
 }
 
-function isLineBlankFrom(
-  input: string,
-  start: number,
-  lineEnd: number,
-): boolean {
-  let pos = start;
-  while (pos < lineEnd) {
-    const ch = input[pos];
-    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
-    pos += 1;
-  }
-  return true;
-}
-
-function measureRelativeIndent(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-): {
-  readonly indentCols: number;
-  readonly firstNonSpace: number;
-  readonly isBlank: boolean;
-} {
-  let pos = cursor.pos;
-  let col = cursor.col + cursor.carryCols;
-  let indentCols = cursor.carryCols;
-  while (pos < lineEnd) {
-    const ch = input[pos];
-    if (ch === " ") {
-      col += 1;
-      indentCols += 1;
-      pos += 1;
-    } else if (ch === "\t") {
-      const width = 4 - (col % 4);
-      col += width;
-      indentCols += width;
-      pos += 1;
-    } else if (ch === "\r") {
-      pos += 1;
-    } else {
-      return { indentCols, firstNonSpace: pos, isBlank: false };
-    }
-  }
-  return { indentCols, firstNonSpace: lineEnd, isBlank: true };
-}
-
-function consumeIndentColumns(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-  targetColumns: number,
-): MarkdownLineCursor | null {
-  let pos = cursor.pos;
-  let col = cursor.col;
-  let carryCols = cursor.carryCols;
-  let remaining = targetColumns;
-  if (carryCols > 0) {
-    const used = Math.min(carryCols, remaining);
-    col += used;
-    carryCols -= used;
-    remaining -= used;
-  }
-  while (remaining > 0 && pos < lineEnd) {
-    const ch = input[pos];
-    if (ch === " ") {
-      pos += 1;
-      col += 1;
-      remaining -= 1;
-    } else if (ch === "\t") {
-      const width = 4 - (col % 4);
-      pos += 1;
-      const used = Math.min(width, remaining);
-      col += used;
-      carryCols = width - used;
-      remaining -= used;
-    } else {
-      return null;
-    }
-  }
-  if (remaining > 0) return null;
-  return { pos, col, carryCols };
-}
-
-function matchSingleBlockquotePrefix(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-): MarkdownLineCursor | null {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return null;
-  if (input[lead.firstNonSpace] !== ">") return null;
-  let pos = lead.firstNonSpace + 1;
-  let col = cursor.col + lead.indentCols + 1;
-  let carryCols = 0;
-  if (pos < lineEnd && input[pos] === " ") {
-    pos += 1;
-    col += 1;
-  } else if (pos < lineEnd && input[pos] === "\t") {
-    const width = 4 - (col % 4);
-    pos += 1;
-    col += 1;
-    carryCols = width - 1;
-  }
-  return { pos, col, carryCols };
-}
-
-function matchListMarkerPrefix(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-): {
-  readonly cursor: MarkdownLineCursor;
-  readonly addedIndent: number;
-} | null {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return null;
-  const start = lead.firstNonSpace;
-  const first = input[start];
-  let markerEnd = -1;
-  if (first === "-" || first === "+" || first === "*") {
-    markerEnd = start + 1;
-  } else if (first !== undefined && first >= "0" && first <= "9") {
-    let d = start;
-    while (
-      d < lineEnd &&
-      d - start < 9 &&
-      (input[d] ?? "") >= "0" &&
-      (input[d] ?? "") <= "9"
-    ) {
-      d += 1;
-    }
-    if (d > start && d < lineEnd && (input[d] === "." || input[d] === ")")) {
-      markerEnd = d + 1;
-    }
-  }
-  if (markerEnd === -1) return null;
-  const markerWidth = markerEnd - start;
-  const afterMarkerCol = cursor.col + lead.indentCols + markerWidth;
-  if (markerEnd === lineEnd || input[markerEnd] === "\r") {
-    return {
-      cursor: { pos: markerEnd, col: afterMarkerCol + 1, carryCols: 0 },
-      addedIndent: lead.indentCols + markerWidth + 1,
-    };
-  }
-  if (input[markerEnd] !== " " && input[markerEnd] !== "\t") {
-    return null;
-  }
-  const after = measureRelativeIndent(
-    input,
-    { pos: markerEnd, col: afterMarkerCol, carryCols: 0 },
-    lineEnd,
+function tokenizeCommonMark(markdown: string) {
+  return postprocess(
+    parse()
+      .document()
+      .write(preprocess()(markdown, "utf8", true)),
   );
-  if (after.isBlank || after.indentCols > 4) {
-    if (input[markerEnd] === "\t") {
-      const width = 4 - (afterMarkerCol % 4);
-      return {
-        cursor: {
-          pos: markerEnd + 1,
-          col: afterMarkerCol + 1,
-          carryCols: width - 1,
-        },
-        addedIndent: lead.indentCols + markerWidth + 1,
-      };
-    }
-    return {
-      cursor: { pos: markerEnd + 1, col: afterMarkerCol + 1, carryCols: 0 },
-      addedIndent: lead.indentCols + markerWidth + 1,
-    };
-  }
-  return {
-    cursor: {
-      pos: after.firstNonSpace,
-      col: afterMarkerCol + after.indentCols,
-      carryCols: 0,
-    },
-    addedIndent: lead.indentCols + markerWidth + after.indentCols,
-  };
 }
 
-function stepContainerFrames(
-  input: string,
-  lineStart: number,
-  lineEnd: number,
-  frames: readonly CommonMarkContainerFrame[],
-): {
-  readonly matchedCount: number;
-  readonly cursor: MarkdownLineCursor;
-  readonly isBlank: boolean;
-} {
-  let cursor: MarkdownLineCursor = { pos: lineStart, col: 0, carryCols: 0 };
-  let matchedCount = 0;
-  for (const frame of frames) {
-    switch (frame.kind) {
-      case "blockquote": {
-        const next = matchSingleBlockquotePrefix(input, cursor, lineEnd);
-        if (next === null) {
-          return {
-            matchedCount,
-            cursor,
-            isBlank: isLineBlankFrom(input, cursor.pos, lineEnd),
-          };
-        }
-        cursor = next;
-        matchedCount += 1;
-        break;
-      }
-      case "list": {
-        if (isLineBlankFrom(input, cursor.pos, lineEnd)) {
-          matchedCount += 1;
-          cursor = { pos: lineEnd, col: cursor.col, carryCols: 0 };
-          break;
-        }
-        const next = consumeIndentColumns(
-          input,
-          cursor,
-          lineEnd,
-          frame.minIndent,
-        );
-        if (next === null) {
-          return {
-            matchedCount,
-            cursor,
-            isBlank: false,
-          };
-        }
-        cursor = next;
-        matchedCount += 1;
-        break;
-      }
-      default: {
-        const exhaustive: never = frame;
-        throw new Error(`Unexpected container frame: ${String(exhaustive)}`);
-      }
-    }
-  }
-  return {
-    matchedCount,
-    cursor,
-    isBlank: isLineBlankFrom(input, cursor.pos, lineEnd),
-  };
-}
-
-function isAtxHeadingLine(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-): boolean {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return false;
-  const start = lead.firstNonSpace;
-  if (input[start] !== "#") return false;
-  let h = start;
-  while (h < lineEnd && h - start < 6 && input[h] === "#") h += 1;
-  const after = input[h];
-  return h === lineEnd || after === " " || after === "\t" || after === "\r";
-}
-
-function isThematicBreakLine(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-): boolean {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return false;
-  const first = input[lead.firstNonSpace];
-  if (first !== "*" && first !== "-" && first !== "_") return false;
-  let count = 0;
-  for (let k = lead.firstNonSpace; k < lineEnd; k += 1) {
-    const ch = input[k];
-    if (ch === first) {
-      count += 1;
-    } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
-      return false;
-    }
-  }
-  return count >= 3;
-}
-
-function isSetextHeadingUnderline(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-): boolean {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return false;
-  const first = input[lead.firstNonSpace];
-  if (first !== "=" && first !== "-") return false;
-  let k = lead.firstNonSpace;
-  while (k < lineEnd && input[k] === first) k += 1;
-  return isLineBlankFrom(input, k, lineEnd);
-}
-
-function matchFenceAtCursor(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-  containers: readonly CommonMarkContainerFrame[],
-): Extract<CommonMarkFenceOpen, { readonly kind: "fenced" }> | null {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return null;
-  let i = lead.firstNonSpace;
-  const fenceChar = input[i];
-  if (fenceChar !== "`" && fenceChar !== "~") return null;
-  let length = 0;
-  while (i < lineEnd && input[i] === fenceChar) {
-    i += 1;
-    length += 1;
-  }
-  if (length < 3) return null;
-  const info = input.slice(i, lineEnd);
-  if (fenceChar === "`" && info.includes("`")) {
-    return null;
-  }
-  return {
-    kind: "fenced",
-    char: fenceChar,
-    length,
-    lineEnd,
-    containers: [...containers],
-  };
-}
-
-function getMarkdownLineContainers(
-  input: string,
-  index: number,
-): readonly CommonMarkContainerFrame[] {
-  const lineStart = index === 0 ? 0 : input.lastIndexOf("\n", index - 1) + 1;
-  let lineEnd = input.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = input.length;
-  const frames: CommonMarkContainerFrame[] = [];
-  let cursor: MarkdownLineCursor = { pos: lineStart, col: 0, carryCols: 0 };
-  while (true) {
-    const bq = matchSingleBlockquotePrefix(input, cursor, lineEnd);
-    if (bq !== null) {
-      frames.push({ kind: "blockquote" });
-      cursor = bq;
-      continue;
-    }
-    const list = matchListMarkerPrefix(input, cursor, lineEnd);
-    if (list !== null) {
-      frames.push({ kind: "list", minIndent: list.addedIndent });
-      cursor = list.cursor;
-      continue;
-    }
-    break;
-  }
-  return frames;
-}
-
-export function matchMarkdownFenceOpen(
-  input: string,
-  lineStart: number,
-  containerState?: CommonMarkContainerState,
-  options?: { readonly allowIndented?: boolean },
-): CommonMarkFenceOpen | null {
-  let lineEnd = input.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = input.length;
-  const existingFrames = containerState?.frames ?? [];
-  const step = stepContainerFrames(input, lineStart, lineEnd, existingFrames);
-  const frames: CommonMarkContainerFrame[] = existingFrames.slice(
-    0,
-    step.matchedCount,
-  );
-  if (step.isBlank) {
-    if (containerState !== undefined) {
-      containerState.frames.length = step.matchedCount;
-      containerState.inParagraph = false;
-    }
-    return null;
-  }
-  let cursor = step.cursor;
-  let openedNewContainer = false;
-  while (true) {
-    const bq = matchSingleBlockquotePrefix(input, cursor, lineEnd);
-    if (bq !== null) {
-      frames.push({ kind: "blockquote" });
-      cursor = bq;
-      openedNewContainer = true;
-      continue;
-    }
-    const list = matchListMarkerPrefix(input, cursor, lineEnd);
-    if (list !== null) {
-      frames.push({ kind: "list", minIndent: list.addedIndent });
-      cursor = list.cursor;
-      openedNewContainer = true;
-      continue;
-    }
-    break;
-  }
-  if (containerState !== undefined) {
-    containerState.frames.length = 0;
-    containerState.frames.push(...frames);
-  }
-  if (isLineBlankFrom(input, cursor.pos, lineEnd)) {
-    if (containerState !== undefined) {
-      containerState.inParagraph = false;
-    }
-    return null;
-  }
-  const fence = matchFenceAtCursor(input, cursor, lineEnd, frames);
-  if (fence !== null) {
-    if (containerState !== undefined) {
-      containerState.inParagraph = false;
-    }
-    return fence;
-  }
-  if (
-    options?.allowIndented === true &&
-    containerState !== undefined &&
-    (!containerState.inParagraph || openedNewContainer)
-  ) {
-    const lead = measureRelativeIndent(input, cursor, lineEnd);
-    if (!lead.isBlank && lead.indentCols >= 4) {
-      containerState.inParagraph = false;
-      return {
-        kind: "indented",
-        lineEnd,
-        containers: [...frames],
-      };
-    }
-  }
-  if (containerState !== undefined) {
-    const endsParagraph =
-      isAtxHeadingLine(input, cursor, lineEnd) ||
-      isThematicBreakLine(input, cursor, lineEnd) ||
-      (containerState.inParagraph &&
-        !openedNewContainer &&
-        isSetextHeadingUnderline(input, cursor, lineEnd));
-    containerState.inParagraph = !endsParagraph;
-  }
-  return null;
-}
-
-function isMarkdownFenceCloseLine(
-  input: string,
-  cursor: MarkdownLineCursor,
-  lineEnd: number,
-  char: "`" | "~",
-  minLength: number,
-): boolean {
-  const lead = measureRelativeIndent(input, cursor, lineEnd);
-  if (lead.isBlank || lead.indentCols > 3) return false;
-  let i = lead.firstNonSpace;
-  let count = 0;
-  while (i < lineEnd && input[i] === char) {
-    i += 1;
-    count += 1;
-  }
-  if (count < minLength) return false;
-  return isLineBlankFrom(input, i, lineEnd);
-}
-
-export function findMarkdownFenceBlockEnd(
-  input: string,
-  open: CommonMarkFenceOpen,
-): number {
-  let pos = open.lineEnd;
-  while (pos < input.length) {
-    const lineStart = pos + 1;
-    if (lineStart >= input.length) return input.length;
-    let lineEnd = input.indexOf("\n", lineStart);
-    if (lineEnd === -1) lineEnd = input.length;
-    const step = stepContainerFrames(
-      input,
-      lineStart,
-      lineEnd,
-      open.containers,
-    );
-    if (step.matchedCount < open.containers.length) {
-      return pos;
-    }
-    switch (open.kind) {
-      case "fenced": {
-        if (
-          !step.isBlank &&
-          isMarkdownFenceCloseLine(
-            input,
-            step.cursor,
-            lineEnd,
-            open.char,
-            open.length,
-          )
-        ) {
-          return lineEnd;
-        }
-        break;
-      }
-      case "indented": {
-        if (!step.isBlank) {
-          const lead = measureRelativeIndent(input, step.cursor, lineEnd);
-          if (lead.indentCols < 4) {
-            return pos;
-          }
-        }
-        break;
-      }
-      default: {
-        const exhaustive: never = open;
-        throw new Error(`Unexpected code block kind: ${String(exhaustive)}`);
-      }
-    }
-    pos = lineEnd;
-  }
-  return input.length;
-}
-
-function lineInterruptsMarkdownParagraph(
-  input: string,
-  lineStart: number,
-  activeContainers: readonly CommonMarkContainerFrame[],
-): boolean {
-  let lineEnd = input.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = input.length;
-  const step = stepContainerFrames(input, lineStart, lineEnd, activeContainers);
-  const expectedBqCount = activeContainers.filter(
-    (frame) => frame.kind === "blockquote",
-  ).length;
-  const matchedBqCount = activeContainers
-    .slice(0, step.matchedCount)
-    .filter((frame) => frame.kind === "blockquote").length;
-  if (matchedBqCount !== expectedBqCount) return true;
-  if (step.isBlank) return true;
-  if (matchSingleBlockquotePrefix(input, step.cursor, lineEnd) !== null) {
-    return true;
-  }
-  const matchedFrames = activeContainers.slice(0, step.matchedCount);
-  if (matchFenceAtCursor(input, step.cursor, lineEnd, matchedFrames) !== null) {
-    return true;
-  }
-  if (isAtxHeadingLine(input, step.cursor, lineEnd)) return true;
-  if (isThematicBreakLine(input, step.cursor, lineEnd)) return true;
-  const listMarker = matchListMarkerPrefix(input, step.cursor, lineEnd);
-  if (
-    listMarker !== null &&
-    !isLineBlankFrom(input, listMarker.cursor.pos, lineEnd)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export function findMarkdownInlineCodeSpanEnd(
-  input: string,
-  start: number,
-  tickCount: number,
-  activeContainers?: readonly CommonMarkContainerFrame[],
-): number | null {
-  const containers =
-    activeContainers ?? getMarkdownLineContainers(input, start);
-  let i = start + tickCount;
-  while (i < input.length) {
-    const ch = input[i];
-    if (ch === "\n") {
-      if (
-        i + 1 >= input.length ||
-        lineInterruptsMarkdownParagraph(input, i + 1, containers)
-      ) {
-        return null;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "`") {
-      let run = 0;
-      while (i + run < input.length && input[i + run] === "`") {
-        run += 1;
-      }
-      if (run === tickCount) {
-        return i + run;
-      }
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return null;
-}
-
-function skipMarkdownSpacesAndSingleLineBreak(
-  source: string,
-  start: number,
-  activeContainers: readonly CommonMarkContainerFrame[],
-): number {
-  let i = start;
-  while (
-    i < source.length &&
-    (source[i] === " " || source[i] === "\t" || source[i] === "\r")
-  ) {
-    i += 1;
-  }
-  if (i < source.length && source[i] === "\n") {
+export function scanCommonMarkCodeRanges(
+  markdown: string,
+): readonly CommonMarkCodeRange[] {
+  const ranges: CommonMarkCodeRange[] = [];
+  const events = tokenizeCommonMark(markdown);
+  for (const [kind, token] of events) {
     if (
-      i + 1 >= source.length ||
-      lineInterruptsMarkdownParagraph(source, i + 1, activeContainers)
+      kind === "enter" &&
+      (token.type === "codeFenced" || token.type === "codeText")
     ) {
-      return i;
-    }
-    i += 1;
-    if (activeContainers.length > 0) {
-      let lineEnd = source.indexOf("\n", i);
-      if (lineEnd === -1) lineEnd = source.length;
-      const step = stepContainerFrames(source, i, lineEnd, activeContainers);
-      i = step.cursor.pos;
-    }
-    while (
-      i < source.length &&
-      (source[i] === " " || source[i] === "\t" || source[i] === "\r")
-    ) {
-      i += 1;
+      const start = token.start.offset;
+      const end = token.end.offset;
+      const prev = ranges[ranges.length - 1];
+      if (prev !== undefined && start < prev.end) continue;
+      ranges.push({ start, end });
     }
   }
-  return i;
-}
-
-function scanMarkdownLinkTitleEnd(
-  source: string,
-  openIdx: number,
-  activeContainers: readonly CommonMarkContainerFrame[],
-): number {
-  const opener = source[openIdx];
-  const closer = opener === "(" ? ")" : opener;
-  if (closer !== '"' && closer !== "'" && closer !== ")") return -1;
-  let i = openIdx + 1;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
-      i += 2;
-      continue;
-    }
-    if (ch === "\n") {
-      if (
-        i + 1 >= source.length ||
-        lineInterruptsMarkdownParagraph(source, i + 1, activeContainers)
-      ) {
-        return -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (closer === ")" && ch === "(") return -1;
-    if (ch === closer) return i + 1;
-    i += 1;
-  }
-  return -1;
-}
-
-export function findMatchingMarkdownCloseBracket(
-  source: string,
-  openBracketIdx: number,
-  activeContainers?: readonly CommonMarkContainerFrame[],
-): number {
-  const containers =
-    activeContainers ?? getMarkdownLineContainers(source, openBracketIdx);
-  let depth = 1;
-  let i = openBracketIdx + 1;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === "\n") {
-      if (
-        i + 1 >= source.length ||
-        lineInterruptsMarkdownParagraph(source, i + 1, containers)
-      ) {
-        return -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      let tickCount = 0;
-      while (i + tickCount < source.length && source[i + tickCount] === "`") {
-        tickCount += 1;
-      }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(
-        source,
-        i,
-        tickCount,
-        containers,
-      );
-      i = spanEnd ?? i + tickCount;
-      continue;
-    }
-    if (ch === "[") {
-      depth += 1;
-    } else if (ch === "]") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-export function findMatchingMarkdownCloseParen(
-  source: string,
-  openParenIdx: number,
-  activeContainers?: readonly CommonMarkContainerFrame[],
-): number {
-  const containers =
-    activeContainers ?? getMarkdownLineContainers(source, openParenIdx);
-  let i = skipMarkdownSpacesAndSingleLineBreak(
-    source,
-    openParenIdx + 1,
-    containers,
-  );
-  if (i >= source.length) return -1;
-
-  if (source[i] === "<") {
-    let j = i + 1;
-    while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
-      if (
-        source[j] === "\\" &&
-        j + 1 < source.length &&
-        source[j + 1] !== "\n"
-      ) {
-        j += 2;
-        continue;
-      }
-      if (source[j] === "<") return -1;
-      if (source[j] === ">") {
-        let after = skipMarkdownSpacesAndSingleLineBreak(
-          source,
-          j + 1,
-          containers,
-        );
-        if (after < source.length && source[after] === ")") {
-          return after;
-        }
-        const hadSpace = after > j + 1;
-        if (
-          hadSpace &&
-          after < source.length &&
-          (source[after] === '"' ||
-            source[after] === "'" ||
-            source[after] === "(")
-        ) {
-          const titleEnd = scanMarkdownLinkTitleEnd(source, after, containers);
-          if (titleEnd === -1) return -1;
-          after = skipMarkdownSpacesAndSingleLineBreak(
-            source,
-            titleEnd,
-            containers,
-          );
-          if (after < source.length && source[after] === ")") {
-            return after;
-          }
-        }
-        return -1;
-      }
-      j += 1;
-    }
-    return -1;
-  }
-
-  let depth = 1;
-  while (i < source.length && depth > 0) {
-    const ch = source[i];
-    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
-      i += 2;
-      continue;
-    }
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      if (depth !== 1) return -1;
-      let after = skipMarkdownSpacesAndSingleLineBreak(source, i, containers);
-      if (after < source.length && source[after] === ")") {
-        return after;
-      }
-      if (
-        after < source.length &&
-        (source[after] === '"' ||
-          source[after] === "'" ||
-          source[after] === "(")
-      ) {
-        const titleEnd = scanMarkdownLinkTitleEnd(source, after, containers);
-        if (titleEnd === -1) return -1;
-        after = skipMarkdownSpacesAndSingleLineBreak(
-          source,
-          titleEnd,
-          containers,
-        );
-        if (after < source.length && source[after] === ")") {
-          return after;
-        }
-      }
-      return -1;
-    }
-    if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-    i += 1;
-  }
-  return -1;
+  return ranges;
 }
 
 const COMMONMARK_URL_ENTITIES: Readonly<Record<string, string>> = {
@@ -1361,173 +563,105 @@ function unescapeCommonMarkUrl(raw: string): string {
   );
 }
 
-function parseMarkdownDestinationSpan(
-  source: string,
-  destContentStart: number,
-  destContentEnd: number,
-  activeContainers: readonly CommonMarkContainerFrame[],
-): {
-  readonly url: string;
-  readonly spanStart: number;
-  readonly spanEnd: number;
-  readonly angleBracketed: boolean;
-} | null {
-  const start = skipMarkdownSpacesAndSingleLineBreak(
-    source,
-    destContentStart,
-    activeContainers,
-  );
-  if (start >= destContentEnd) return null;
-
-  if (source[start] === "<") {
-    let j = start + 1;
-    while (j < destContentEnd) {
-      if (source[j] === "\\" && j + 1 < destContentEnd) {
-        j += 2;
-        continue;
-      }
-      if (source[j] === ">") {
-        const inner = unescapeCommonMarkUrl(source.slice(start + 1, j).trim());
-        return inner.length > 0
-          ? {
-              url: inner,
-              spanStart: start,
-              spanEnd: j + 1,
-              angleBracketed: true,
-            }
-          : null;
-      }
-      j += 1;
-    }
-    return null;
-  }
-
-  let j = start;
-  while (j < destContentEnd) {
-    const ch = source[j];
-    if (ch === "\\" && j + 1 < destContentEnd) {
-      j += 2;
-      continue;
-    }
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      break;
-    }
-    j += 1;
-  }
-  const raw = source.slice(start, j);
-  const url = unescapeCommonMarkUrl(raw);
-  return url.length > 0
-    ? { url, spanStart: start, spanEnd: j, angleBracketed: false }
-    : null;
+interface PendingCommonMarkImage {
+  readonly kind: "image";
+  readonly fullStart: number;
+  labelEnd: number;
+  destStart: number;
+  destEnd: number;
+  angleBracketed: boolean;
+  hasDest: boolean;
+  rawDest: string;
 }
+
+type CommonMarkInlineFrame = PendingCommonMarkImage | { readonly kind: "link" };
 
 export function scanCommonMarkImageOccurrences(
   markdown: string,
   options?: {
     readonly includeSchemes?: readonly string[];
-    readonly skipRawHtmlAt?: (input: string, index: number) => number | null;
   },
 ): readonly CommonMarkImageOccurrence[] {
   const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
-  const skipRawHtmlAt = options?.skipRawHtmlAt;
   const occurrences: CommonMarkImageOccurrence[] = [];
-  const containerState = createMarkdownContainerState();
-  let i = 0;
-  let atLineStart = true;
+  const events = tokenizeCommonMark(markdown);
+  const stack: CommonMarkInlineFrame[] = [];
+  let activeImageDest: PendingCommonMarkImage | null = null;
 
-  while (i < markdown.length) {
-    if (atLineStart) {
-      const fence = matchMarkdownFenceOpen(markdown, i, containerState, {
-        allowIndented: true,
-      });
-      if (fence !== null) {
-        i = findMarkdownFenceBlockEnd(markdown, fence);
-        atLineStart = false;
-        continue;
-      }
-    }
-
-    const ch = markdown[i];
-    if (
-      skipRawHtmlAt !== undefined &&
-      ch === "<" &&
-      countPrecedingBackslashes(markdown, i) % 2 === 0
-    ) {
-      const htmlEnd = skipRawHtmlAt(markdown, i);
-      if (htmlEnd !== null) {
-        atLineStart = markdown[htmlEnd - 1] === "\n";
-        i = htmlEnd;
-        continue;
-      }
-    }
-
-    if (ch === "`" && countPrecedingBackslashes(markdown, i) % 2 === 0) {
-      let tickCount = 0;
-      while (
-        i + tickCount < markdown.length &&
-        markdown[i + tickCount] === "`"
+  for (const [kind, token, ctx] of events) {
+    if (kind === "enter") {
+      if (token.type === "image") {
+        stack.push({
+          kind: "image",
+          fullStart: token.start.offset,
+          labelEnd: -1,
+          destStart: -1,
+          destEnd: -1,
+          angleBracketed: false,
+          hasDest: false,
+          rawDest: "",
+        });
+      } else if (token.type === "link") {
+        stack.push({ kind: "link" });
+      } else if (token.type === "label") {
+        const top = stack[stack.length - 1];
+        if (top?.kind === "image" && top.labelEnd === -1) {
+          top.labelEnd = token.end.offset - 1;
+        }
+      } else if (token.type === "resourceDestination") {
+        const top = stack[stack.length - 1];
+        if (top?.kind === "image") {
+          activeImageDest = top;
+          top.destStart = token.start.offset;
+          top.destEnd = token.end.offset;
+          top.angleBracketed = false;
+          top.hasDest = true;
+          top.rawDest = "";
+        }
+      } else if (
+        token.type === "resourceDestinationLiteral" &&
+        activeImageDest !== null
       ) {
-        tickCount += 1;
+        activeImageDest.angleBracketed = true;
+      } else if (
+        token.type === "resourceDestinationString" &&
+        activeImageDest !== null
+      ) {
+        activeImageDest.rawDest = ctx.sliceSerialize(token);
       }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(
-        markdown,
-        i,
-        tickCount,
-        containerState.frames,
-      );
-      i = spanEnd ?? i + tickCount;
-      atLineStart = false;
-      continue;
-    }
-
-    if (
-      ch === "!" &&
-      markdown[i + 1] === "[" &&
-      countPrecedingBackslashes(markdown, i) % 2 === 0
-    ) {
-      const closeBracket = findMatchingMarkdownCloseBracket(
-        markdown,
-        i + 1,
-        containerState.frames,
-      );
-      if (closeBracket !== -1 && markdown[closeBracket + 1] === "(") {
-        const closeParen = findMatchingMarkdownCloseParen(
-          markdown,
-          closeBracket + 1,
-          containerState.frames,
-        );
-        if (closeParen !== -1) {
-          const parsed = parseMarkdownDestinationSpan(
-            markdown,
-            closeBracket + 2,
-            closeParen,
-            containerState.frames,
-          );
-          if (parsed !== null) {
-            const lower = parsed.url.toLowerCase();
-            const matchesScheme = allowedSchemes.some((scheme) =>
-              lower.startsWith(scheme),
-            );
-            if (matchesScheme) {
-              occurrences.push({
-                url: parsed.url,
-                fullStart: i,
-                fullEnd: closeParen + 1,
-                destStart: parsed.spanStart,
-                destEnd: parsed.spanEnd,
-                angleBracketed: parsed.angleBracketed,
-              });
+    } else if (kind === "exit") {
+      if (token.type === "resourceDestination") {
+        activeImageDest = null;
+      } else if (token.type === "link") {
+        const top = stack[stack.length - 1];
+        if (top?.kind === "link") stack.pop();
+      } else if (token.type === "image") {
+        const top = stack[stack.length - 1];
+        if (top?.kind === "image") {
+          stack.pop();
+          if (top.hasDest) {
+            const url = unescapeCommonMarkUrl(top.rawDest);
+            if (url.length > 0) {
+              const lower = url.toLowerCase();
+              const matchesScheme = allowedSchemes.some((scheme) =>
+                lower.startsWith(scheme),
+              );
+              if (matchesScheme) {
+                occurrences.push({
+                  url,
+                  fullStart: top.fullStart,
+                  fullEnd: token.end.offset,
+                  labelEnd: top.labelEnd,
+                  destStart: top.destStart,
+                  destEnd: top.destEnd,
+                  angleBracketed: top.angleBracketed,
+                });
+              }
             }
           }
-          i = closeParen + 1;
-          atLineStart = false;
-          continue;
         }
       }
     }
-
-    atLineStart = ch === "\n";
-    i += 1;
   }
 
   return occurrences;
@@ -1775,47 +909,25 @@ function matchesHtmlTagAt(input: string, ltIndex: number): boolean {
 
 export function looksLikeHtmlFragment(input: string): boolean {
   if (!input.includes("<")) return false;
-  const containerState = createMarkdownContainerState();
+  const codeRanges = scanCommonMarkCodeRanges(input);
+  let rangeIdx = 0;
   let i = 0;
-  let atLineStart = true;
-
   while (i < input.length) {
-    if (atLineStart) {
-      const fence = matchMarkdownFenceOpen(input, i, containerState);
-      if (fence !== null) {
-        i = findMarkdownFenceBlockEnd(input, fence);
-        atLineStart = false;
-        continue;
+    const activeRange = codeRanges[rangeIdx];
+    if (activeRange !== undefined && i >= activeRange.start) {
+      if (i < activeRange.end) {
+        i = activeRange.end;
       }
-    }
-
-    const ch = input[i];
-    if (ch === "`" && countPrecedingBackslashes(input, i) % 2 === 0) {
-      let tickCount = 0;
-      while (i + tickCount < input.length && input[i + tickCount] === "`") {
-        tickCount += 1;
-      }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(
-        input,
-        i,
-        tickCount,
-        containerState.frames,
-      );
-      i = spanEnd ?? i + tickCount;
-      atLineStart = false;
+      rangeIdx += 1;
       continue;
     }
-
-    if (ch === "<" && countPrecedingBackslashes(input, i) % 2 === 0) {
+    if (input[i] === "<" && countPrecedingBackslashes(input, i) % 2 === 0) {
       if (matchesHtmlTagAt(input, i)) {
         return true;
       }
     }
-
-    atLineStart = ch === "\n";
     i += 1;
   }
-
   return false;
 }
 

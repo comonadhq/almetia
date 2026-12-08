@@ -858,4 +858,35 @@ Next paragraph.]]></description>
       "Project link: <https://example.com/details>\n\nHere is `<p>hi</p>`.\n\nNext paragraph.",
     );
   });
+
+  test("matches CommonMark thematic break indented code and non-interrupting ordered list markers when deduplicating feed media", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <title>CommonMark Edge Feed</title>
+        <entry>
+          <id>urn:atom:cm-edge:1</id>
+          <title>HR Indented Code</title>
+          <media:thumbnail url="https://cdn.example/after-hr-code.png" />
+          <content type="text">- - -
+    ![CodeFigure](https://cdn.example/after-hr-code.png)</content>
+        </entry>
+        <entry>
+          <id>urn:atom:cm-edge:2</id>
+          <title>Two Dot Continuation</title>
+          <media:thumbnail url="https://cdn.example/after-two-dot.png" />
+          <content type="text">Paragraph text.
+2. \`\`\`
+   ![VisibleFigure](https://cdn.example/after-two-dot.png)</content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.com/atom.xml");
+    const firstBody = parsed.entries[0]?.markdownBody ?? "";
+    const secondBody = parsed.entries[1]?.markdownBody ?? "";
+    expect(
+      firstBody.startsWith("![](https://cdn.example/after-hr-code.png)"),
+    ).toBe(true);
+    expect(secondBody).not.toContain(
+      "![](https://cdn.example/after-two-dot.png)",
+    );
+  });
 });

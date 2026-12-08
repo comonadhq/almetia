@@ -76,6 +76,18 @@
       "obligation": "B07-SOURCES-1"
     },
     {
+      "path": "package.json",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/package.json",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
       "path": "packages/connectors/src/canonical.ts",
       "obligation": "B07-SOURCES-1"
     },

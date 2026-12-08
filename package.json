@@ -79,6 +79,7 @@
       "lefthook": "2.2.2",
       "linkedom": "0.18.15",
       "lucide-react": "1.16.0",
+      "micromark": "4.0.3",
       "next": "16.2.6",
       "oxlint": "1.94.0",
       "papaparse": "5.7.1",

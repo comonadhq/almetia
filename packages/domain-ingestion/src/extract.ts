@@ -8,13 +8,8 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import {
   type CommonMarkImageOccurrence,
-  createMarkdownContainerState,
-  findMarkdownFenceBlockEnd,
-  findMarkdownInlineCodeSpanEnd,
-  findMatchingMarkdownCloseBracket,
-  findMatchingMarkdownCloseParen,
-  matchMarkdownFenceOpen,
   parseRankedSrcsetUrls,
+  scanCommonMarkCodeRanges,
   scanCommonMarkImageOccurrences,
 } from "@almetia/connectors";
 import {
@@ -2085,12 +2080,12 @@ export function scanMarkdownImageOccurrences(
   markdown: string,
   options?: { readonly includeSchemes?: readonly string[] },
 ): readonly MarkdownImageOccurrence[] {
-  return scanCommonMarkImageOccurrences(markdown, {
-    ...(options?.includeSchemes !== undefined
+  return scanCommonMarkImageOccurrences(
+    markdown,
+    options?.includeSchemes !== undefined
       ? { includeSchemes: options.includeSchemes }
-      : {}),
-    skipRawHtmlAt: findRawHtmlEnd,
-  });
+      : undefined,
+  );
 }
 
 export function extractMarkdownImageUrls(markdown: string): string[] {
@@ -2120,21 +2115,20 @@ export function isEmbeddedMediaPlaceholderUri(raw: string): boolean {
 export function stripUnresolvedEmbeddedImagePlaceholders(
   markdown: string,
 ): string {
-  const occurrences = scanMarkdownImageOccurrences(markdown, {
-    includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
-  });
+  const occurrences = [
+    ...scanMarkdownImageOccurrences(markdown, {
+      includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+    }),
+  ].sort((a, b) => a.fullStart - b.fullStart || b.fullEnd - a.fullEnd);
   if (occurrences.length === 0) return markdown;
   let out = "";
   let cursor = 0;
   for (const occ of occurrences) {
+    if (occ.fullStart < cursor) continue;
     out += markdown.slice(cursor, occ.fullStart);
-    const closeBracket = findMatchingMarkdownCloseBracket(
-      markdown,
-      occ.fullStart + 1,
-    );
-    if (closeBracket !== -1 && closeBracket < occ.destStart) {
+    if (occ.labelEnd >= occ.fullStart + 2 && occ.labelEnd < occ.destStart) {
       const rawAlt = markdown
-        .slice(occ.fullStart + 2, closeBracket)
+        .slice(occ.fullStart + 2, occ.labelEnd)
         .replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
       out += rawAlt.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
     }
@@ -2912,72 +2906,120 @@ type MarkdownSegment = {
 function splitMarkdownCodeSegments(
   content: string,
 ): readonly MarkdownSegment[] {
+  const codeRanges = scanCommonMarkCodeRanges(content);
+  if (codeRanges.length === 0) {
+    return content.length > 0 ? [{ kind: "prose", text: content }] : [];
+  }
   const segments: MarkdownSegment[] = [];
-  const containerState = createMarkdownContainerState();
-  let proseStart = 0;
-  let i = 0;
-  let atLineStart = true;
-
-  const flushProse = (end: number) => {
-    if (end > proseStart) {
-      segments.push({ kind: "prose", text: content.slice(proseStart, end) });
+  let cursor = 0;
+  for (const range of codeRanges) {
+    if (range.start > cursor) {
+      segments.push({
+        kind: "prose",
+        text: content.slice(cursor, range.start),
+      });
     }
-  };
+    segments.push({
+      kind: "code",
+      text: content.slice(range.start, range.end),
+    });
+    cursor = range.end;
+  }
+  if (cursor < content.length) {
+    segments.push({ kind: "prose", text: content.slice(cursor) });
+  }
+  return segments;
+}
 
-  while (i < content.length) {
-    if (atLineStart) {
-      const fence = matchMarkdownFenceOpen(content, i, containerState);
-      if (fence !== null) {
-        flushProse(i);
-        const fenceEnd = findMarkdownFenceBlockEnd(content, fence);
-        segments.push({ kind: "code", text: content.slice(i, fenceEnd) });
-        i = fenceEnd;
-        proseStart = i;
-        atLineStart = false;
-        continue;
-      }
-    }
-
-    const ch = content[i];
-    if (ch === "<" && countPrecedingBackslashes(content, i) % 2 === 0) {
-      const htmlEnd = findRawHtmlEnd(content, i);
-      if (htmlEnd !== null) {
-        atLineStart = content[htmlEnd - 1] === "\n";
-        i = htmlEnd;
-        continue;
-      }
-    }
-
-    if (ch === "`" && countPrecedingBackslashes(content, i) % 2 === 0) {
-      let tickCount = 0;
-      while (i + tickCount < content.length && content[i + tickCount] === "`") {
-        tickCount += 1;
-      }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(
-        content,
-        i,
-        tickCount,
-        containerState.frames,
-      );
-      if (spanEnd !== null) {
-        flushProse(i);
-        segments.push({ kind: "code", text: content.slice(i, spanEnd) });
-        i = spanEnd;
-        proseStart = i;
-        atLineStart = false;
-        continue;
-      }
-      i += tickCount;
-      atLineStart = false;
+function findMatchingProseCloseBracket(
+  source: string,
+  openBracketIdx: number,
+): number {
+  let depth = 1;
+  let i = openBracketIdx + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
       continue;
     }
-
-    atLineStart = ch === "\n";
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
     i += 1;
   }
+  return -1;
+}
 
-  flushProse(content.length);
-  return segments;
+function findMatchingProseCloseParen(
+  source: string,
+  openParenIdx: number,
+): number {
+  let i = openParenIdx + 1;
+  while (i < source.length && (source[i] === " " || source[i] === "\t")) {
+    i += 1;
+  }
+  if (source[i] === "<") {
+    let j = i + 1;
+    while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
+      if (
+        source[j] === "\\" &&
+        j + 1 < source.length &&
+        source[j + 1] !== "\n"
+      ) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === "<") return -1;
+      if (source[j] === ">") {
+        let after = j + 1;
+        while (after < source.length && /\s/.test(source[after] ?? "")) {
+          after += 1;
+        }
+        if (source[after] === ")") return after;
+        const quote = source[after];
+        if (quote === '"' || quote === "'") {
+          let q = after + 1;
+          while (q < source.length) {
+            if (source[q] === "\\" && q + 1 < source.length) {
+              q += 2;
+              continue;
+            }
+            if (source[q] === quote) {
+              after = q + 1;
+              while (after < source.length && /\s/.test(source[after] ?? "")) {
+                after += 1;
+              }
+              return source[after] === ")" ? after : -1;
+            }
+            q += 1;
+          }
+        }
+        return -1;
+      }
+      j += 1;
+    }
+    return -1;
+  }
+  let depth = 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
 }
 
 function extractMarkdownLinkTarget(rawDest: string): string {
@@ -3027,13 +3069,13 @@ function stripUnsafeMarkdownLinks(
       i += 1;
       continue;
     }
-    const closeBracket = findMatchingMarkdownCloseBracket(prose, bracketStart);
+    const closeBracket = findMatchingProseCloseBracket(prose, bracketStart);
     if (closeBracket === -1 || prose[closeBracket + 1] !== "(") {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
-    const closeParen = findMatchingMarkdownCloseParen(prose, closeBracket + 1);
+    const closeParen = findMatchingProseCloseParen(prose, closeBracket + 1);
     if (closeParen === -1) {
       out += prose[i] ?? "";
       i += 1;
