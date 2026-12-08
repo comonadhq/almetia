@@ -2610,6 +2610,19 @@ function serializeSanitizedNode(
           continue;
         }
       }
+      if (
+        tag === "img" &&
+        scrubRemoteImages === undefined &&
+        lowerName === "src" &&
+        baseUrl !== undefined &&
+        baseUrl !== null
+      ) {
+        const resolved = resolveHtmlImageSrc(attr.value, baseUrl);
+        if (resolved !== null) {
+          attrs.push(` src="${escapeHtmlAttr(resolved)}"`);
+          continue;
+        }
+      }
       const cleaned = sanitizeAttribute(tag, attr.name, attr.value);
       if (cleaned === null) continue;
       if (lowerName === "target" && cleaned === "_blank") {
@@ -2689,8 +2702,8 @@ export function extractHtmlImageUrls(
   return Array.from(urls);
 }
 
-export function sanitize(html: string): string {
-  return sanitizeHtmlFragment(html).trim();
+export function sanitize(html: string, baseUrl?: string | null): string {
+  return sanitizeHtmlFragment(html, undefined, undefined, baseUrl).trim();
 }
 
 const RAW_HTML_BLOCK_TAGS = new Set([

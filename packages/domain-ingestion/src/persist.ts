@@ -671,7 +671,7 @@ function buildSnapshotContentWithStagedMedia(input: {
   readonly bodyFormat: CanonicalContentFormat;
   readonly sourceKind: CanonicalImportBatch["sourceKind"];
   readonly hasExplicitBodyFormat: boolean;
-  readonly normalizedUrl: string | null;
+  readonly sourceBaseUrl: string | null;
   readonly embeddedMedia: readonly CanonicalEmbeddedMedia[];
   readonly stagedBatch: StagedEmbeddedMediaBatch | undefined;
   readonly hasSnapshotCallback: boolean;
@@ -699,10 +699,10 @@ function buildSnapshotContentWithStagedMedia(input: {
   ) {
     const converted = htmlToCleanMarkdown(
       input.rawHtmlContent,
-      input.normalizedUrl ?? undefined,
+      input.sourceBaseUrl ?? undefined,
     );
     snapshotContent = {
-      sanitizedHtml: sanitize(input.rawHtmlContent),
+      sanitizedHtml: sanitize(input.rawHtmlContent, input.sourceBaseUrl),
       markdownContent: sanitizeMarkdown(
         converted.length > 0
           ? escapeMarkdownHtmlTags(converted)
@@ -716,17 +716,17 @@ function buildSnapshotContentWithStagedMedia(input: {
   ) {
     const normalizedMixed = normalizeMixedMarkdownImages(
       input.rawHtmlContent,
-      input.normalizedUrl ?? undefined,
+      input.sourceBaseUrl ?? undefined,
     );
     snapshotContent = {
-      sanitizedHtml: sanitize(input.rawHtmlContent),
+      sanitizedHtml: sanitize(input.rawHtmlContent, input.sourceBaseUrl),
       markdownContent: sanitizeMarkdown(normalizedMixed, {
         allowEmbeddedPlaceholders,
       }),
     };
   } else {
     snapshotContent = {
-      sanitizedHtml: sanitize(input.rawHtmlContent),
+      sanitizedHtml: sanitize(input.rawHtmlContent, input.sourceBaseUrl),
       markdownContent: sanitizeMarkdown(input.rawHtmlContent, {
         allowEmbeddedPlaceholders,
       }),
@@ -1154,7 +1154,7 @@ export async function persistImportBatch(
             bodyFormat,
             sourceKind: normalizedBatch.sourceKind,
             hasExplicitBodyFormat: options?.bodyFormat !== undefined,
-            normalizedUrl,
+            sourceBaseUrl: doc.canonicalUrl ?? normalizedUrl,
             embeddedMedia: doc.embeddedMedia ?? [],
             stagedBatch: options?.stagedEmbeddedMedia,
             hasSnapshotCallback: options?.onSnapshotCreated !== undefined,
@@ -1192,8 +1192,10 @@ export async function persistImportBatch(
               hasExternalMedia:
                 extractMarkdownImageUrls(markdownContent).length > 0 ||
                 (sanitizedHtml.length > 0 &&
-                  extractHtmlImageUrls(sanitizedHtml, normalizedUrl).length >
-                    0),
+                  extractHtmlImageUrls(
+                    sanitizedHtml,
+                    doc.canonicalUrl ?? normalizedUrl,
+                  ).length > 0),
               embeddedMedia: remainingEmbeddedMedia,
               ...(stagedMediaEntries !== undefined
                 ? { stagedMediaIds: stagedMediaEntries.map((e) => e.mediaId) }

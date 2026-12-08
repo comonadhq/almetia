@@ -1531,4 +1531,76 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       "Intro ![Figure](https://example.com/issues/fig.png)",
     );
   });
+
+  test("resolves relative Readwise Markdown and HTML images against source_url before canonicalization strips trailing slashes", async () => {
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-trailing-slash-md-1",
+          title: "Relative Directory Markdown",
+          source_url: "https://example.test/posts/relative/",
+          category: "article",
+          location: "new",
+          html_content: "![Figure](p.png)",
+        },
+        {
+          id: "rw-v3-trailing-slash-html-1",
+          title: "Relative Directory HTML",
+          source_url: "https://example.test/posts/relative-html/",
+          category: "article",
+          location: "new",
+          html_content: '<p><img src="p.png" alt="Figure"></p>',
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(2);
+    const mdTarget = createdSnapshots[0];
+    const htmlTarget = createdSnapshots[1];
+    if (mdTarget === undefined || htmlTarget === undefined) {
+      throw new Error("Expected two snapshot targets");
+    }
+    expect(mdTarget.hasExternalMedia).toBe(true);
+    expect(htmlTarget.hasExternalMedia).toBe(true);
+
+    const { mdSnap, htmlSnap } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [mdRow] = await tx
+          .select({
+            markdownContent: documentSnapshots.markdownContent,
+            sanitizedHtml: documentSnapshots.sanitizedHtml,
+          })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, mdTarget.snapshotId));
+        const [htmlRow] = await tx
+          .select({
+            markdownContent: documentSnapshots.markdownContent,
+            sanitizedHtml: documentSnapshots.sanitizedHtml,
+          })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, htmlTarget.snapshotId));
+        return { mdSnap: mdRow, htmlSnap: htmlRow };
+      },
+    );
+    expect(mdSnap?.markdownContent).toBe(
+      "![Figure](https://example.test/posts/relative/p.png)",
+    );
+    expect(htmlSnap?.markdownContent).toBe(
+      "![Figure](https://example.test/posts/relative-html/p.png)",
+    );
+    expect(htmlSnap?.sanitizedHtml).toContain(
+      'src="https://example.test/posts/relative-html/p.png"',
+    );
+  });
 });
