@@ -881,4 +881,112 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(result.completed).toBe(1);
     expect(result.remaining).toBe(0);
   });
+
+  test("checkpoints successful transcript attachment so retrying a transient Highlight failure does not re-attach transcript", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    const captureId = "aaaaaaaa-7777-4777-8777-777777777777";
+    const docId = "bbbbbbbb-8888-4888-8888-888888888888";
+
+    await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title: "Lecture Video",
+        mode: "url_only",
+        captureEventId: captureId,
+        initialStatus: "polling",
+        transcriptText: "00:00 Welcome to the lecture on memory.",
+        highlightText: "Welcome to the lecture on memory.",
+      },
+    );
+
+    let transcriptCalls = 0;
+    let highlightCalls = 0;
+    const fakeFetch: FetchLike = async (url) => {
+      if (url.includes("/v1/captures/detail")) {
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: captureId,
+              provider: "web_clip",
+              state: "completed",
+              resultDocumentId: docId,
+              errorCode: null,
+              errorMessage: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/documents/attach-transcript")) {
+        transcriptCalls += 1;
+        return new Response(
+          JSON.stringify({
+            documentId: docId,
+            snapshotId: "cccccccc-9999-4999-8999-999999999999",
+            format: "txt",
+            cueCount: 1,
+            wordCount: 7,
+            chunksCreated: 1,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        highlightCalls += 1;
+        if (highlightCalls === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: "Temporary 503" } }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "hl-retry-ok",
+              documentId: docId,
+              text: "Welcome to the lecture on memory.",
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const firstRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => 1_700_000_001_000,
+    });
+    expect(firstRun.retried).toBe(1);
+    expect(transcriptCalls).toBe(1);
+    expect(highlightCalls).toBe(1);
+
+    const queuedAfterFirst = await readOfflineQueue(storage);
+    expect(queuedAfterFirst).toHaveLength(1);
+    expect(queuedAfterFirst[0]?.documentId).toBe(docId);
+    expect(queuedAfterFirst[0]?.transcriptText).toBeUndefined();
+
+    const secondRun = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      force: true,
+      nowMs: () => 1_700_000_010_000,
+    });
+    expect(secondRun.completed).toBe(1);
+    expect(secondRun.remaining).toBe(0);
+    expect(transcriptCalls).toBe(1);
+    expect(highlightCalls).toBe(2);
+  });
 });

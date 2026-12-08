@@ -504,6 +504,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
     const hasTranscript =
       msg.transcriptText !== undefined && msg.transcriptText.trim().length > 0;
     let submittedCaptureEventId: string | null = null;
+    let transcriptAttached = false;
 
     try {
       if (
@@ -560,7 +561,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             readingStatus: msg.readingStatus ?? "inbox",
             highlightText: msg.selectionText,
             highlightNote: msg.note,
-            transcriptText: msg.transcriptText,
+            transcriptText: transcriptAttached ? undefined : msg.transcriptText,
             idempotencyKey,
             ownerSpaceId: config.spaceId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
@@ -607,6 +608,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
               { documentId, transcript: msg.transcriptText },
               fetchImpl,
             );
+            transcriptAttached = true;
           }
           if (hasHighlight && msg.selectionText !== undefined) {
             const hl = await createDocumentHighlight(
@@ -692,7 +694,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             readingStatus: msg.readingStatus ?? "inbox",
             highlightText: msg.selectionText,
             highlightNote: msg.note,
-            transcriptText: msg.transcriptText,
+            transcriptText: transcriptAttached ? undefined : msg.transcriptText,
             idempotencyKey,
             ownerSpaceId: config.spaceId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),
@@ -746,7 +748,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             readingStatus: msg.readingStatus ?? "inbox",
             highlightText: msg.selectionText,
             highlightNote: msg.note,
-            transcriptText: msg.transcriptText,
+            transcriptText: transcriptAttached ? undefined : msg.transcriptText,
             idempotencyKey,
             ownerSpaceId: config.spaceId ?? null,
             ownerApiBaseUrl: normalizeBaseUrl(config.apiBaseUrl),

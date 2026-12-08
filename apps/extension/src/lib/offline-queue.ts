@@ -757,40 +757,6 @@ function hasChainedWork(entry: OfflineQueueEntry): boolean {
   return hasHighlight || hasTranscript;
 }
 
-async function runChainedAttachments(
-  config: ExtensionConfig,
-  entry: OfflineQueueEntry,
-  documentId: string,
-  fetchImpl: FetchLike,
-): Promise<void> {
-  if (
-    entry.transcriptText !== undefined &&
-    entry.transcriptText.trim().length > 0
-  ) {
-    await attachDocumentTranscript(
-      config,
-      { documentId, transcript: entry.transcriptText },
-      fetchImpl,
-    );
-  }
-  if (
-    entry.highlightText !== undefined &&
-    entry.highlightText.trim().length > 0
-  ) {
-    await createDocumentHighlight(
-      config,
-      {
-        documentId,
-        text: entry.highlightText,
-        note: entry.highlightNote,
-        color: entry.highlightColor,
-        idempotencyKey: `${entry.idempotencyKey}:hl`,
-      },
-      fetchImpl,
-    );
-  }
-}
-
 /** Flushes due offline queue entries, pausing intact on 401/expiry and chaining Highlights onto `resultDocumentId`. */
 export async function flushOfflineQueue(deps: {
   readonly config: ExtensionConfig | null;
@@ -987,6 +953,7 @@ export async function flushOfflineQueue(deps: {
         let persistedServerCaptureFailed = entry.serverCaptureFailed;
         let persistedUploadedMedia = entry.uploadedMedia;
         let persistedRemoteMediaUrls = entry.remoteMediaUrls;
+        let persistedTranscriptText = entry.transcriptText;
 
         try {
           if (entry.kind === "standalone_highlight") {
@@ -1326,11 +1293,55 @@ export async function flushOfflineQueue(deps: {
             continue;
           }
 
-          if (hasChainedWork(entry)) {
-            await runChainedAttachments(
+          if (
+            persistedTranscriptText !== undefined &&
+            persistedTranscriptText.trim().length > 0
+          ) {
+            await attachDocumentTranscript(
               activeConfig,
-              entry,
-              persistedDocumentId,
+              {
+                documentId: persistedDocumentId,
+                transcript: persistedTranscriptText,
+              },
+              fetchImpl,
+            );
+            persistedTranscriptText = undefined;
+            if (
+              entry.highlightText !== undefined &&
+              entry.highlightText.trim().length > 0
+            ) {
+              await mutateOfflineQueue(deps.storage, (currentEntries) => {
+                let changed = false;
+                const next = currentEntries.map((current) => {
+                  if (current.id !== entry.id) return current;
+                  changed = true;
+                  const {
+                    transcriptText: _clearedTranscript,
+                    ...withoutTranscript
+                  } = current;
+                  return {
+                    ...withoutTranscript,
+                    documentId: persistedDocumentId,
+                    updatedAt: now,
+                  };
+                });
+                return { next, result: undefined, changed };
+              });
+            }
+          }
+          if (
+            entry.highlightText !== undefined &&
+            entry.highlightText.trim().length > 0
+          ) {
+            await createDocumentHighlight(
+              activeConfig,
+              {
+                documentId: persistedDocumentId,
+                text: entry.highlightText,
+                note: entry.highlightNote,
+                color: entry.highlightColor,
+                idempotencyKey: `${entry.idempotencyKey}:hl`,
+              },
               fetchImpl,
             );
           }
@@ -1342,8 +1353,15 @@ export async function flushOfflineQueue(deps: {
           completed += 1;
           entryUpdates.set(entry.id, null);
         } catch (error) {
+          const {
+            transcriptText: _ignoredTranscript,
+            ...entryWithoutTranscript
+          } = entry;
           const updatedBase = {
-            ...entry,
+            ...entryWithoutTranscript,
+            ...(persistedTranscriptText !== undefined
+              ? { transcriptText: persistedTranscriptText }
+              : {}),
             captureEventId: persistedCaptureEventId,
             serverCaptureFailed: persistedServerCaptureFailed,
             documentId: persistedDocumentId,
