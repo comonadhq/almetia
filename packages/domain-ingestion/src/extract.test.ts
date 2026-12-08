@@ -3670,4 +3670,83 @@ describe("@almetia/domain-ingestion", () => {
       );
     }
   });
+
+  test("preserves headings inside list and nested-list blockquotes across multiline comments and scripts in sanitizeMarkdown", () => {
+    const commentInListQuote = [
+      "10. > `x` <!-- note",
+      "    > -->",
+      "    > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(commentInListQuote)).toBe("10. > `x`\n    > # H");
+
+    const nestedListQuote = [
+      "10. - first",
+      "    - > <script></script>",
+      "      > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(nestedListQuote)).toBe("10. - first\n    - > # H");
+
+    const listFollowedByQuote = [
+      "10. first",
+      "    > <script></script>",
+      "    > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(listFollowedByQuote)).toBe("10. first\n    > # H");
+
+    const tripleNestedListQuote = [
+      "10. - first",
+      "    - 2. > <script></script>",
+      "         > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(tripleNestedListQuote)).toBe(
+      "10. - first\n    - 2. > # H",
+    );
+
+    const nestedListCommentQuote = [
+      "10. - first",
+      "    - > `x` <!-- note",
+      "      > -->",
+      "      > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(nestedListCommentQuote)).toBe(
+      "10. - first\n    - > `x`\n      > # H",
+    );
+
+    const topLevelCommentQuote = ["> `x` <!-- note", "> -->", "> # H"].join(
+      "\n",
+    );
+    expect(sanitizeMarkdown(topLevelCommentQuote)).toBe("> `x`\n> # H");
+
+    const quotedNestedListQuote = [
+      "> 10. - first",
+      ">     - > <script></script>",
+      ">       > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(quotedNestedListQuote)).toBe(
+      "> 10. - first\n>     - > # H",
+    );
+
+    const multilineScriptInListQuote = [
+      "10. > `x` <script>",
+      "    > alert(1)",
+      "    > </script>",
+      "    > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(multilineScriptInListQuote)).toBe(
+      "10. > `x`\n    > # H",
+    );
+
+    const nestedListPromotionAfterBlank = [
+      "10. - first",
+      "    - > <script></script>",
+      "",
+      "      > # H",
+    ].join("\n");
+    expect(sanitizeMarkdown(nestedListPromotionAfterBlank)).toBe(
+      "10. - first\n    - > # H",
+    );
+
+    const lazyParagraphNotQuote = "Hello <em>world</em>\n    > # H";
+    expect(sanitizeMarkdown(lazyParagraphNotQuote)).toContain("&gt; # H");
+  });
 });

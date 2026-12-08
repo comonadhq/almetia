@@ -843,6 +843,12 @@ export interface CommonMarkCodeRange {
   readonly end: number;
 }
 
+export interface CommonMarkBlockquoteLineMarker {
+  readonly lineStart: number;
+  readonly markerOffset: number;
+  readonly blockQuoteEnd: number;
+}
+
 function tokenizeCommonMark(markdown: string) {
   return {
     events: postprocess(
@@ -852,6 +858,47 @@ function tokenizeCommonMark(markdown: string) {
     ),
     offsetShift: markdown.startsWith("\uFEFF") ? 1 : 0,
   };
+}
+
+export function scanCommonMarkBlockquoteLineMarkers(
+  markdown: string,
+): ReadonlyMap<number, CommonMarkBlockquoteLineMarker> {
+  const markers = new Map<number, CommonMarkBlockquoteLineMarker>();
+  if (!markdown.includes(">")) {
+    return markers;
+  }
+  const { events, offsetShift } = tokenizeCommonMark(markdown);
+  let blockQuoteDepth = 0;
+  let outerBlockQuoteEnd = -1;
+  for (const [kind, token] of events) {
+    if (token.type === "blockQuote") {
+      if (kind === "enter") {
+        if (blockQuoteDepth === 0) {
+          outerBlockQuoteEnd = token.end.offset + offsetShift;
+        }
+        blockQuoteDepth += 1;
+      } else {
+        blockQuoteDepth = Math.max(0, blockQuoteDepth - 1);
+      }
+      continue;
+    }
+    if (kind === "enter" && token.type === "blockQuoteMarker") {
+      const markerOffset = token.start.offset + offsetShift;
+      const prevNl = Math.max(
+        markdown.lastIndexOf("\n", markerOffset - 1),
+        markdown.lastIndexOf("\r", markerOffset - 1),
+      );
+      const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+      if (!markers.has(lineStart)) {
+        markers.set(lineStart, {
+          lineStart,
+          markerOffset,
+          blockQuoteEnd: outerBlockQuoteEnd,
+        });
+      }
+    }
+  }
+  return markers;
 }
 
 export function scanCommonMarkCodeRanges(

@@ -7,9 +7,11 @@ import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import {
+  type CommonMarkBlockquoteLineMarker,
   type CommonMarkImageOccurrence,
   normalizeCommonMarkReferenceImages,
   parseRankedSrcsetUrls,
+  scanCommonMarkBlockquoteLineMarkers,
   scanCommonMarkCodeRanges,
   scanCommonMarkImageOccurrences,
   trimMarkdownEdges,
@@ -3309,10 +3311,9 @@ function sanitizeProseBlock(block: string): string {
   return `${leading}${cleaned}${trailing}`;
 }
 
-interface BlockquoteLineMatch {
-  readonly firstLinePrefix: string;
-  readonly continuationPrefix: string;
-  readonly content: string;
+interface RunBlockquoteLineMarker {
+  readonly lineStartInRun: number;
+  readonly markerOffsetInRun: number;
 }
 
 function stripAfterGt(rawAfterGt: string, colAfterGt: number): string {
@@ -3332,7 +3333,7 @@ function measureColumns(str: string): number {
   for (let i = 0; i < str.length; i += 1) {
     if (str[i] === "\t") {
       cols += 4 - (cols % 4);
-    } else {
+    } else if (str[i] !== "\uFEFF") {
       cols += 1;
     }
   }
@@ -3371,70 +3372,6 @@ function stripIndentCols(
   return { rest: line.slice(idx), consumedCols: cols };
 }
 
-function matchBlockquoteStart(
-  line: string,
-  allowDeepIndent: boolean,
-): BlockquoteLineMatch | null {
-  const listMatch = /^( {0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)+)( {0,3})>(.*)$/.exec(
-    line,
-  );
-  if (
-    listMatch !== null &&
-    listMatch[1] !== undefined &&
-    listMatch[2] !== undefined &&
-    listMatch[3] !== undefined
-  ) {
-    const listPrefix = listMatch[1];
-    const extraSpaces = listMatch[2];
-    const listWidth = measureColumns(listPrefix);
-    const colAfterGt = listWidth + extraSpaces.length + 1;
-    return {
-      firstLinePrefix: `${listPrefix}${extraSpaces}`,
-      continuationPrefix: `${" ".repeat(listWidth)}${extraSpaces}`,
-      content: stripAfterGt(listMatch[3], colAfterGt),
-    };
-  }
-  const plainMatch = allowDeepIndent
-    ? /^([ \t]*)>(.*)$/.exec(line)
-    : /^( {0,3})>(.*)$/.exec(line);
-  if (
-    plainMatch === null ||
-    plainMatch[1] === undefined ||
-    plainMatch[2] === undefined
-  ) {
-    return null;
-  }
-  const indent = plainMatch[1];
-  const indentWidth = measureColumns(indent);
-  return {
-    firstLinePrefix: indent,
-    continuationPrefix: indent,
-    content: stripAfterGt(plainMatch[2], indentWidth + 1),
-  };
-}
-
-function stripBlockquoteContinuation(
-  line: string,
-  continuationPrefix: string,
-): { readonly content: string } | null {
-  const requiredCols = measureColumns(continuationPrefix);
-  if (requiredCols > 0) {
-    const stripped = stripIndentCols(line, requiredCols);
-    if (stripped === null) return null;
-    const match = /^( {0,3})>(.*)$/.exec(stripped.rest);
-    if (match === null || match[1] === undefined || match[2] === undefined) {
-      return null;
-    }
-    const baseCols = stripped.consumedCols + match[1].length + 1;
-    return { content: stripAfterGt(match[2], baseCols) };
-  }
-  const match = /^( {0,3})>(.*)$/.exec(line);
-  if (match === null || match[1] === undefined || match[2] === undefined) {
-    return null;
-  }
-  return { content: stripAfterGt(match[2], match[1].length + 1) };
-}
-
 type ProseQuoteRun =
   | { readonly kind: "plain"; readonly text: string }
   | {
@@ -3442,90 +3379,79 @@ type ProseQuoteRun =
       readonly text: string;
       readonly firstLinePrefix: string;
       readonly continuationPrefix: string;
+      readonly lineMarkers: readonly RunBlockquoteLineMarker[];
     };
 
 function splitProseQuoteRuns(
   prose: string,
+  segStart: number,
   startsAtLineStart: boolean,
-  allowDeepIndentAfterFirstNewline = false,
+  blockquoteLineMarkers: ReadonlyMap<number, CommonMarkBlockquoteLineMarker>,
 ): readonly ProseQuoteRun[] {
   const runs: ProseQuoteRun[] = [];
   let plainStart = 0;
   let i = 0;
   let atLineStart = startsAtLineStart;
-  let prevLineWasBlankOrStart = startsAtLineStart;
-  let seenFirstNewline = false;
 
   while (i < prose.length) {
     if (atLineStart) {
-      const nl = prose.indexOf("\n", i);
-      const lineEnd = nl === -1 ? prose.length : nl;
-      const line = prose.slice(i, lineEnd);
-      const startMatch = matchBlockquoteStart(line, prevLineWasBlankOrStart);
-      if (startMatch !== null) {
+      const absLineStart = segStart + i;
+      const startMarker = blockquoteLineMarkers.get(absLineStart);
+      if (startMarker !== undefined) {
         if (i > plainStart) {
           runs.push({ kind: "plain", text: prose.slice(plainStart, i) });
         }
         const quoteStart = i;
+        const firstMarkerInLine = startMarker.markerOffset - absLineStart;
+        const firstLinePrefix = prose.slice(i, i + firstMarkerInLine);
+        const hasListMarker = /[^ \t\uFEFF]/.test(firstLinePrefix);
+        const continuationPrefix = hasListMarker
+          ? " ".repeat(measureColumns(firstLinePrefix))
+          : firstLinePrefix;
+        const lineMarkers: RunBlockquoteLineMarker[] = [
+          { lineStartInRun: 0, markerOffsetInRun: firstMarkerInLine },
+        ];
+        const nl = prose.indexOf("\n", i);
         i = nl === -1 ? prose.length : nl + 1;
         while (i < prose.length) {
-          const nextNl = prose.indexOf("\n", i);
-          const nextEnd = nextNl === -1 ? prose.length : nextNl;
-          if (
-            stripBlockquoteContinuation(
-              prose.slice(i, nextEnd),
-              startMatch.continuationPrefix,
-            ) === null
-          ) {
+          const nextAbsLineStart = segStart + i;
+          if (nextAbsLineStart >= startMarker.blockQuoteEnd) {
             break;
           }
+          const nextMarker = blockquoteLineMarkers.get(nextAbsLineStart);
+          if (nextMarker === undefined) {
+            break;
+          }
+          lineMarkers.push({
+            lineStartInRun: i - quoteStart,
+            markerOffsetInRun: nextMarker.markerOffset - segStart - quoteStart,
+          });
+          const nextNl = prose.indexOf("\n", i);
           i = nextNl === -1 ? prose.length : nextNl + 1;
         }
         runs.push({
           kind: "blockquote",
           text: prose.slice(quoteStart, i),
-          firstLinePrefix: startMatch.firstLinePrefix,
-          continuationPrefix: startMatch.continuationPrefix,
+          firstLinePrefix,
+          continuationPrefix,
+          lineMarkers,
         });
         plainStart = i;
         atLineStart = i === prose.length || prose[i - 1] === "\n";
-        prevLineWasBlankOrStart = false;
-        seenFirstNewline = true;
         continue;
       }
-      if (line.trim().length === 0) {
-        i = nl === -1 ? prose.length : nl + 1;
-        atLineStart = nl !== -1;
-        prevLineWasBlankOrStart = true;
-        seenFirstNewline = true;
-        continue;
-      }
-      prevLineWasBlankOrStart = false;
+      atLineStart = false;
     }
 
     if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
       const htmlEnd = findRawHtmlEnd(prose, i);
       if (htmlEnd !== null) {
-        if (!seenFirstNewline && prose.slice(i, htmlEnd).includes("\n")) {
-          seenFirstNewline = true;
-        }
         i = htmlEnd;
         atLineStart = i > 0 && prose[i - 1] === "\n";
-        prevLineWasBlankOrStart = false;
         continue;
       }
     }
 
-    if (prose[i] === "\n") {
-      if (
-        !startsAtLineStart &&
-        !seenFirstNewline &&
-        allowDeepIndentAfterFirstNewline
-      ) {
-        prevLineWasBlankOrStart = true;
-      }
-      seenFirstNewline = true;
-    }
     atLineStart = prose[i] === "\n";
     i += 1;
   }
@@ -3556,6 +3482,17 @@ function sanitizePlainProse(prose: string): string {
   return out.replace(/\n{3,}/g, "\n\n");
 }
 
+function stripBlockquoteLineByMarker(
+  line: string,
+  marker: RunBlockquoteLineMarker | undefined,
+): string {
+  if (marker === undefined) return line;
+  const markerInLine = marker.markerOffsetInRun - marker.lineStartInRun;
+  if (line[markerInLine] !== ">") return line;
+  const colAfterGt = measureColumns(line.slice(0, markerInLine)) + 1;
+  return stripAfterGt(line.slice(markerInLine + 1), colAfterGt);
+}
+
 function sanitizeBlockquoteRun(
   run: Extract<ProseQuoteRun, { readonly kind: "blockquote" }>,
   allowEmbeddedPlaceholders: boolean,
@@ -3563,16 +3500,18 @@ function sanitizeBlockquoteRun(
 ): string {
   let trailingQuotePrefix = "";
   let activeRun = run.text;
+  let activeLineMarkers = run.lineMarkers;
   if (hasFollowingCodeOnSameLine && !activeRun.endsWith("\n")) {
     const lastNl = activeRun.lastIndexOf("\n");
     const lastLine = lastNl === -1 ? activeRun : activeRun.slice(lastNl + 1);
-    const strippedLast =
-      lastNl === -1
-        ? matchBlockquoteStart(lastLine, true)
-        : stripBlockquoteContinuation(lastLine, run.continuationPrefix);
-    if (strippedLast !== null && strippedLast.content.trim().length === 0) {
+    const lastMarker = activeLineMarkers[activeLineMarkers.length - 1];
+    if (
+      lastMarker !== undefined &&
+      stripBlockquoteLineByMarker(lastLine, lastMarker).trim().length === 0
+    ) {
       trailingQuotePrefix = lastLine;
       activeRun = lastNl === -1 ? "" : activeRun.slice(0, lastNl + 1);
+      activeLineMarkers = activeLineMarkers.slice(0, -1);
     }
   }
   if (activeRun.length === 0) {
@@ -3582,14 +3521,9 @@ function sanitizeBlockquoteRun(
   const hadTrailingNewline = activeRun.endsWith("\n");
   const body = hadTrailingNewline ? activeRun.slice(0, -1) : activeRun;
   const rawLines = body.split("\n");
-  const strippedLines = rawLines.map((line, index) => {
-    if (index === 0) {
-      const firstMatch = matchBlockquoteStart(line, true);
-      return firstMatch !== null ? firstMatch.content : line;
-    }
-    const contMatch = stripBlockquoteContinuation(line, run.continuationPrefix);
-    return contMatch !== null ? contMatch.content : line;
-  });
+  const strippedLines = rawLines.map((line, index) =>
+    stripBlockquoteLineByMarker(line, activeLineMarkers[index]),
+  );
   const originalInner = strippedLines.join("\n");
   let cleanedInner = sanitizeProseSegment(
     originalInner,
@@ -3658,22 +3592,24 @@ function sanitizeProseSegment(
   allowEmbeddedPlaceholders = false,
   startsAtLineStart = true,
   hasFollowingCodeOnSameLine = false,
-  allowDeepIndentAfterFirstNewline = false,
+  segStart = 0,
+  blockquoteLineMarkers?: ReadonlyMap<number, CommonMarkBlockquoteLineMarker>,
 ): string {
-  const withoutUnsafeLinks = stripUnsafeMarkdownLinks(
-    prose,
-    allowEmbeddedPlaceholders,
-  );
-  if (!containsRawHtml(withoutUnsafeLinks)) {
-    return withoutUnsafeLinks;
+  if (!containsRawHtml(prose)) {
+    return stripUnsafeMarkdownLinks(prose, allowEmbeddedPlaceholders);
   }
+  const effectiveMarkers =
+    blockquoteLineMarkers ?? scanCommonMarkBlockquoteLineMarkers(prose);
   const runs = splitProseQuoteRuns(
-    withoutUnsafeLinks,
+    prose,
+    segStart,
     startsAtLineStart,
-    allowDeepIndentAfterFirstNewline,
+    effectiveMarkers,
   );
   if (runs.length === 1 && runs[0]?.kind === "plain") {
-    return sanitizePlainProse(withoutUnsafeLinks);
+    return sanitizePlainProse(
+      stripUnsafeMarkdownLinks(prose, allowEmbeddedPlaceholders),
+    );
   }
   let out = "";
   let pendingPromotion: PendingListPromotion | null = null;
@@ -3684,9 +3620,20 @@ function sanitizeProseSegment(
     const isLast = idx === runs.length - 1;
     let cleanedRun = "";
     switch (run.kind) {
-      case "plain":
-        cleanedRun = sanitizePlainProse(run.text);
+      case "plain": {
+        cleanedRun = sanitizePlainProse(
+          stripUnsafeMarkdownLinks(run.text, allowEmbeddedPlaceholders),
+        );
+        if (
+          cleanedRun.length === 0 &&
+          run.text.endsWith("\n") &&
+          idx + 1 < runs.length &&
+          (!startsAtLineStart || (out.length > 0 && !out.endsWith("\n")))
+        ) {
+          cleanedRun = "\n";
+        }
         break;
+      }
       case "blockquote":
         cleanedRun = sanitizeBlockquoteRun(
           run,
@@ -3838,6 +3785,9 @@ export function sanitizeMarkdown(
       (url) => isSafeHtmlUrl(url, false, allowEmbeddedPlaceholders),
     );
     const segments = splitMarkdownCodeSegments(normalizedContent);
+    const blockquoteLineMarkers = containsRawHtml(normalizedContent)
+      ? scanCommonMarkBlockquoteLineMarkers(normalizedContent)
+      : undefined;
     let out = "";
     let segStart = 0;
     for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
@@ -3852,22 +3802,13 @@ export function sanitizeMarkdown(
             segStart === 0 || normalizedContent[segStart - 1] === "\n";
           const hasFollowingCodeOnSameLine =
             segIdx + 1 < segments.length && !segment.text.endsWith("\n");
-          let allowDeepIndentAfterFirstNewline = false;
-          if (!startsAtLineStart) {
-            const prevLineStart =
-              normalizedContent.lastIndexOf("\n", segStart - 1) + 1;
-            const prevLine = normalizedContent.slice(prevLineStart, segStart);
-            allowDeepIndentAfterFirstNewline =
-              matchBlockquoteStart(prevLine, true) !== null ||
-              /^ {0,3}(?:[-*+]|\d+[.)])[ \t]+/.test(prevLine) ||
-              /^(?: {4,}|\t)/.test(prevLine);
-          }
           out += sanitizeProseSegment(
             segment.text,
             allowEmbeddedPlaceholders,
             startsAtLineStart,
             hasFollowingCodeOnSameLine,
-            allowDeepIndentAfterFirstNewline,
+            segStart,
+            blockquoteLineMarkers,
           );
           break;
         }
