@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { deflateRawSync, deflateSync } from "node:zlib";
 import {
   parseInboundNewsletter,
   parseKindleClippings,
@@ -10,6 +11,7 @@ import {
 import {
   bootSpaceDb,
   chunks,
+  documentMediaLinks,
   documentSnapshots,
   documents,
   highlights,
@@ -18,7 +20,14 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
+import { buildEmailImportBatchWithAttachments } from "./email";
+import {
+  rehostSnapshotMedia,
+  type RehostStorageClient,
+  stageEmbeddedMediaForBatch,
+} from "./media-rehost";
 import {
   type PersistedSnapshotMediaTarget,
   persistImportBatch,
@@ -1785,6 +1794,284 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       expect(snap?.markdownContent).toBe(expectedMd);
       expect(snap?.sanitizedHtml).not.toContain("<img");
       expect(snap?.sanitizedHtml).toContain("&lt;img");
+    }
+  });
+
+  test("rehosts images following literal unclosed <pre text across Newsletter HTTPS, Newsletter CID, EPUB, and Readwise Reader HTML", async () => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const pngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = new Uint8Array(
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", idat),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]),
+    );
+    const buildZip = (
+      entries: readonly { readonly name: string; readonly data: Uint8Array }[],
+    ): Uint8Array => {
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, "utf8");
+        const comp = deflateRawSync(entry.data);
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(20, 4);
+        lh.writeUInt16LE(8, 8);
+        lh.writeUInt32LE(comp.length, 18);
+        lh.writeUInt32LE(entry.data.byteLength, 22);
+        lh.writeUInt16LE(nameBuf.length, 26);
+        const ch = Buffer.alloc(46);
+        ch.writeUInt32LE(0x02014b50, 0);
+        ch.writeUInt16LE(20, 4);
+        ch.writeUInt16LE(20, 6);
+        ch.writeUInt16LE(8, 10);
+        ch.writeUInt32LE(comp.length, 20);
+        ch.writeUInt32LE(entry.data.byteLength, 24);
+        ch.writeUInt16LE(nameBuf.length, 28);
+        ch.writeUInt32LE(offset, 42);
+        localParts.push(lh, nameBuf, comp);
+        centralParts.push(ch, nameBuf);
+        offset += lh.length + nameBuf.length + comp.length;
+      }
+      const centralBuf = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(centralBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return new Uint8Array(Buffer.concat([...localParts, centralBuf, eocd]));
+    };
+
+    const uploadedObjects = new Map<string, Uint8Array>();
+    const storage: RehostStorageClient = {
+      uploadObject: async (key, bytes) => {
+        uploadedObjects.set(key, new Uint8Array(bytes));
+        return { ok: true };
+      },
+      deleteObject: async (key) => {
+        const existed = uploadedObjects.delete(key);
+        return { ok: true, alreadyAbsent: !existed };
+      },
+    };
+
+    const httpsHtml = [
+      "<p>&lt;pre</p>",
+      '<p><img src="https://example.test/fig.png" alt="Figure"></p>',
+    ].join("\n");
+    const cidHtml = [
+      "<p>&lt;pre</p>",
+      '<p><img src="cid:fig" alt="Figure"></p>',
+    ].join("\n");
+    const epubXhtml = [
+      "<html><body>",
+      "<p>&lt;pre</p>",
+      '<p><img src="fig.png" alt="Figure"/></p>',
+      "</body></html>",
+    ].join("");
+    const epubBytes = buildZip([
+      {
+        name: "META-INF/container.xml",
+        data: Buffer.from(
+          '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+          "utf8",
+        ),
+      },
+      {
+        name: "OEBPS/content.opf",
+        data: Buffer.from(
+          '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Unclosed Pre Book</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="fig.png" media-type="image/png"/></manifest><spine><itemref idref="ch1"/></spine></package>',
+          "utf8",
+        ),
+      },
+      { name: "OEBPS/ch1.xhtml", data: Buffer.from(epubXhtml, "utf8") },
+      { name: "OEBPS/fig.png", data: validPng },
+    ]);
+
+    const nlHttps = parseInboundNewsletter({
+      from: "sender@example.test",
+      to: "0123456789@inbox.almetia.com",
+      subject: "Unclosed Pre HTTPS Newsletter",
+      html: httpsHtml,
+      messageId: "<unclosed-pre-nl-https@example.test>",
+    });
+    const rwBatch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-unclosed-pre-1",
+          title: "Unclosed Pre Readwise",
+          source_url: "https://example.test/docs/unclosed-pre/",
+          category: "article",
+          location: "new",
+          html_content: httpsHtml,
+        },
+      ],
+    });
+    const nlCidAndEpub = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parseInboundNewsletter({
+        from: "sender@example.test",
+        to: "0123456789@inbox.almetia.com",
+        subject: "Unclosed Pre CID Newsletter",
+        html: cidHtml,
+        messageId: "<unclosed-pre-nl-cid@example.test>",
+      }),
+      emailKey: "unclosed-pre-cid-epub",
+      attachments: [
+        {
+          id: "att-cid-fig",
+          filename: "fig.png",
+          content_type: "image/png",
+          content_disposition: "inline",
+          content_id: "<fig>",
+          content: Buffer.from(validPng).toString("base64"),
+        },
+        {
+          id: "att-epub-book",
+          filename: "book.epub",
+          content_type: "application/epub+zip",
+          content_disposition: "attachment",
+          content: Buffer.from(epubBytes).toString("base64"),
+        },
+      ],
+    });
+    const embeddedAssets = nlCidAndEpub.batch.documents.flatMap(
+      (doc) => doc.embeddedMedia ?? [],
+    );
+    expect(embeddedAssets).toHaveLength(2);
+    const stagedOutcome = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId,
+      assets: embeddedAssets,
+      storage,
+    });
+    expect(stagedOutcome.kind).toBe("ok");
+    if (stagedOutcome.kind !== "ok") return;
+
+    const remoteTargets: PersistedSnapshotMediaTarget[] = [];
+    const embeddedTargets: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await persistImportBatch(tx, spaceId, nlHttps.batch, {
+          onSnapshotCreated: (target) => remoteTargets.push(target),
+        });
+        await persistImportBatch(tx, spaceId, rwBatch, {
+          onSnapshotCreated: (target) => remoteTargets.push(target),
+        });
+        await persistImportBatch(tx, spaceId, nlCidAndEpub.batch, {
+          stagedEmbeddedMedia: stagedOutcome.staged,
+          onSnapshotCreated: (target) => embeddedTargets.push(target),
+        });
+      },
+    );
+
+    expect(remoteTargets).toHaveLength(2);
+    for (const target of remoteTargets) {
+      expect(target.hasExternalMedia).toBe(true);
+      const [beforeSnap] = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({ markdownContent: documentSnapshots.markdownContent })
+            .from(documentSnapshots)
+            .where(eq(documentSnapshots.id, target.snapshotId)),
+      );
+      const beforeReader = projectMarkdownToReaderText(
+        beforeSnap?.markdownContent ?? "",
+      );
+      const rehostResult = await rehostSnapshotMedia(
+        {
+          spaceId,
+          documentId: target.documentId,
+          snapshotId: target.snapshotId,
+        },
+        {
+          spaceDb,
+          storage,
+          fetchBinary: async () => ({
+            bytes: validPng,
+            finalUrl: "https://example.test/fig.png",
+            contentType: "image/png",
+            statusCode: 200,
+          }),
+        },
+      );
+      expect(rehostResult.status).toBe("done");
+      if (rehostResult.status !== "done") return;
+      expect(rehostResult.rehostedCount).toBe(1);
+      expect(rehostResult.paritySkippedCount).toBe(0);
+      const [afterSnap] = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({ markdownContent: documentSnapshots.markdownContent })
+            .from(documentSnapshots)
+            .where(eq(documentSnapshots.id, target.snapshotId)),
+      );
+      expect(afterSnap?.markdownContent).toMatch(
+        /^\\<pre\n\n!\[Figure\]\(almetia-media:[0-9a-f-]+\)$/,
+      );
+      expect(
+        projectMarkdownToReaderText(afterSnap?.markdownContent ?? ""),
+      ).toEqual(beforeReader);
+    }
+
+    expect(embeddedTargets).toHaveLength(2);
+    for (const target of embeddedTargets) {
+      const [snap] = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({
+              markdownContent: documentSnapshots.markdownContent,
+              sanitizedHtml: documentSnapshots.sanitizedHtml,
+            })
+            .from(documentSnapshots)
+            .where(eq(documentSnapshots.id, target.snapshotId)),
+      );
+      expect(snap?.markdownContent).toMatch(
+        /^\\<pre\n\n!\[Figure\]\(almetia-media:[0-9a-f-]+\)$/,
+      );
+      expect(snap?.markdownContent).not.toContain("almetia-cid:");
+      expect(snap?.markdownContent).not.toContain("almetia-epub-asset:");
+      expect(snap?.sanitizedHtml ?? "").not.toContain("almetia-cid:");
+      expect(snap?.sanitizedHtml ?? "").not.toContain("almetia-epub-asset:");
+      const links = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({ mediaId: documentMediaLinks.mediaId })
+            .from(documentMediaLinks)
+            .where(
+              and(
+                eq(documentMediaLinks.spaceId, spaceId),
+                eq(documentMediaLinks.snapshotId, target.snapshotId),
+              ),
+            ),
+      );
+      expect(links).toHaveLength(1);
     }
   });
 });

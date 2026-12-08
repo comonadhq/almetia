@@ -26,6 +26,7 @@ import {
   canonicalizeYouTubeUrl,
   createGuardedRenderedFallback,
   createGuardedRenderedFallbackFromEnv,
+  escapeMarkdownHtmlTags,
   extractMarkdownImageUrls,
   extractUrl,
   FEED_ACCEPT_HEADER,
@@ -4157,5 +4158,88 @@ describe("@almetia/domain-ingestion", () => {
         "Header\n\n<!-- Tail A",
       );
     }
+  });
+
+  test("escapes unclosed block-start HTML tags in escapeMarkdownHtmlTags so Newsletter, CID, EPUB, and Readwise HTML images stay rehostable", () => {
+    const prePlusImg = "<pre\n\n![Figure](https://example.test/fig.png)";
+    const snap = sanitizePlainTextSnapshot(prePlusImg);
+    expect(snap.markdownContent).toBe(
+      "\\<pre\n\n![Figure](https://example.test/fig.png)",
+    );
+    expect(extractMarkdownImageUrls(snap.markdownContent)).toEqual([
+      "https://example.test/fig.png",
+    ]);
+    const rewritten = rewriteMarkdownPreservingParity(
+      snap.markdownContent,
+      new Map([
+        [
+          "https://example.test/fig.png",
+          "almetia-media:00000000-0000-4000-8000-000000000001",
+        ],
+      ]),
+    );
+    expect(rewritten.applied.size).toBe(1);
+    expect(rewritten.paritySkipped).toEqual([]);
+
+    for (const [label, raw] of [
+      ["cid", "<pre\n\n![Figure](almetia-cid:fig)"],
+      ["epub", "<pre\n\n![Figure](almetia-epub-asset:fig.png)"],
+      ["quoted-pre", "> <pre\n> ![Figure](https://example.test/fig.png)"],
+      ["list-pre", "- <pre\n\n  ![Figure](https://example.test/fig.png)"],
+      [
+        "list-10-4sp",
+        "10. item\n\n    <pre\n\n    ![Figure](https://example.test/fig.png)",
+      ],
+      [
+        "code-interrupt",
+        "`code\n<pre\nmore`\n\n![Figure](https://example.test/fig.png)",
+      ],
+      [
+        "unclosed-div-inline",
+        '<div id="x" ![Figure](https://example.test/fig.png)',
+      ],
+      [
+        "after-code-newline",
+        "`x`\n\n<script\n\n![Figure](https://example.test/fig.png)",
+      ],
+    ] as const) {
+      const escaped = sanitizeMarkdown(escapeMarkdownHtmlTags(raw), {
+        allowEmbeddedPlaceholders: true,
+      });
+      if (label === "cid" || label === "epub") {
+        expect(escaped).toContain("\\<pre");
+        expect(escaped).toContain(
+          label === "cid" ? "almetia-cid:fig" : "almetia-epub-asset:fig.png",
+        );
+      } else {
+        expect(extractMarkdownImageUrls(escaped)).toEqual([
+          "https://example.test/fig.png",
+        ]);
+      }
+    }
+
+    for (const opener of ["<pre", "<!--", "<?xml", "<!DOCTYPE", "<![CDATA["]) {
+      const withFollowingFence = `${opener}\n\n\`\`\`\n<script>alert(1)</script>\n\`\`\`\n\n![Figure](https://example.test/fig.png)`;
+      const escapedWithFence = sanitizeMarkdown(
+        escapeMarkdownHtmlTags(withFollowingFence),
+      );
+      expect(escapedWithFence).toContain("```\n<script>alert(1)</script>\n```");
+      expect(extractMarkdownImageUrls(escapedWithFence)).toEqual([
+        "https://example.test/fig.png",
+      ]);
+    }
+
+    const bqUnclosedFence =
+      "> ```\n> <pre\n\n<pre\n\n![Figure](https://example.test/fig.png)";
+    const escapedBqFence = sanitizeMarkdown(
+      escapeMarkdownHtmlTags(bqUnclosedFence),
+    );
+    expect(escapedBqFence).toContain("> ```\n> <pre");
+    expect(extractMarkdownImageUrls(escapedBqFence)).toEqual([
+      "https://example.test/fig.png",
+    ]);
+
+    const indentedCodePre = "    <pre\n    code";
+    expect(escapeMarkdownHtmlTags(indentedCodePre)).toBe(indentedCodePre);
   });
 });

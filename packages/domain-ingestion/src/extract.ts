@@ -13,6 +13,8 @@ import {
   parseRankedSrcsetUrls,
   scanCommonMarkBlockquoteLineMarkers,
   scanCommonMarkCodeRanges,
+  scanCommonMarkCodeRangesWithoutHtmlFlow,
+  scanCommonMarkHtmlTokens,
   scanCommonMarkImageOccurrences,
   trimMarkdownEdges,
 } from "@almetia/connectors";
@@ -2998,8 +3000,10 @@ type MarkdownSegment = {
 
 function splitMarkdownCodeSegments(
   content: string,
+  codeRanges: ReturnType<
+    typeof scanCommonMarkCodeRanges
+  > = scanCommonMarkCodeRanges(content),
 ): readonly MarkdownSegment[] {
-  const codeRanges = scanCommonMarkCodeRanges(content);
   if (codeRanges.length === 0) {
     return content.length > 0 ? [{ kind: "prose", text: content }] : [];
   }
@@ -3714,7 +3718,69 @@ export function plainTextToSanitizedHtml(content: string): string {
     .join("\n");
 }
 
-function escapeMarkdownHtmlTagsInProse(prose: string): string {
+const BLOCK_START_HTML_PREFIX_RE =
+  /^(?: {0,3}>[ \t]?| {0,3}(?:[-*+]|\d+[.)])[ \t]+)* {0,3}$/;
+const BLOCK_START_HTML_TAG_RE =
+  /^<\/?[A-Za-z][A-Za-z0-9-]*(?:[ \t\r\n>]|\/(?=>)|$)/;
+const MAX_REMAINING_HTML_ESCAPE_PASSES = 64;
+
+function isBlockStartHtmlTagAt(
+  prose: string,
+  pos: number,
+  startsAtLineStart: boolean,
+): boolean {
+  const prevNl = prose.lastIndexOf("\n", pos - 1);
+  if (prevNl === -1 && !startsAtLineStart) {
+    return false;
+  }
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  return (
+    BLOCK_START_HTML_PREFIX_RE.test(prose.slice(lineStart, pos)) &&
+    BLOCK_START_HTML_TAG_RE.test(prose.slice(pos))
+  );
+}
+
+function escapeRemainingCommonMarkHtmlTokens(content: string): string {
+  let current = content;
+  for (let pass = 0; pass < MAX_REMAINING_HTML_ESCAPE_PASSES; pass += 1) {
+    const tokens = scanCommonMarkHtmlTokens(current);
+    if (tokens.length === 0) {
+      return current;
+    }
+    const escapeOffsets: number[] = [];
+    let lastOffset = -1;
+    for (const token of tokens) {
+      const firstLt = current.indexOf("<", token.start);
+      if (
+        firstLt !== -1 &&
+        firstLt < token.end &&
+        firstLt > lastOffset &&
+        countPrecedingBackslashes(current, firstLt) % 2 === 0
+      ) {
+        escapeOffsets.push(firstLt);
+        lastOffset = firstLt;
+      }
+    }
+    if (escapeOffsets.length === 0) {
+      return current;
+    }
+    let out = "";
+    let lastCopied = 0;
+    for (const pos of escapeOffsets) {
+      out += current.slice(lastCopied, pos);
+      out += "\\<";
+      lastCopied = pos + 1;
+    }
+    out += current.slice(lastCopied);
+    current = out;
+  }
+  return current;
+}
+
+function escapeMarkdownHtmlTagsInProse(
+  prose: string,
+  startsAtLineStart: boolean,
+): string {
   let out = "";
   let lastCopied = 0;
   let pos = prose.indexOf("<");
@@ -3722,7 +3788,10 @@ function escapeMarkdownHtmlTagsInProse(prose: string): string {
     const nextCh = prose[pos + 1];
     if (
       countPrecedingBackslashes(prose, pos) % 2 === 0 &&
-      (nextCh === "!" || nextCh === "?" || findRawHtmlEnd(prose, pos) !== null)
+      (nextCh === "!" ||
+        nextCh === "?" ||
+        findRawHtmlEnd(prose, pos) !== null ||
+        isBlockStartHtmlTagAt(prose, pos, startsAtLineStart))
     ) {
       out += prose.slice(lastCopied, pos);
       out += "\\<";
@@ -3735,23 +3804,32 @@ function escapeMarkdownHtmlTagsInProse(prose: string): string {
 }
 
 export function escapeMarkdownHtmlTags(content: string): string {
-  const segments = splitMarkdownCodeSegments(content);
+  if (!content.includes("<")) return content;
+  const segments = splitMarkdownCodeSegments(
+    content,
+    scanCommonMarkCodeRangesWithoutHtmlFlow(content),
+  );
   let out = "";
+  let segStart = 0;
   for (const segment of segments) {
     switch (segment.kind) {
       case "code":
         out += segment.text;
         break;
-      case "prose":
-        out += escapeMarkdownHtmlTagsInProse(segment.text);
+      case "prose": {
+        const startsAtLineStart =
+          segStart === 0 || content[segStart - 1] === "\n";
+        out += escapeMarkdownHtmlTagsInProse(segment.text, startsAtLineStart);
         break;
+      }
       default: {
         const unhandled: never = segment.kind;
         return unhandled;
       }
     }
+    segStart += segment.text.length;
   }
-  return out;
+  return escapeRemainingCommonMarkHtmlTokens(out);
 }
 
 export interface SanitizedSnapshotContent {

@@ -853,10 +853,20 @@ export interface CommonMarkBlockquoteLineMarker {
   readonly blockQuoteEnd: number;
 }
 
-function tokenizeCommonMark(markdown: string) {
+export interface CommonMarkHtmlToken {
+  readonly kind: "flow" | "text";
+  readonly start: number;
+  readonly end: number;
+}
+
+const DISABLE_HTML_FLOW_OPTIONS = {
+  extensions: [{ disable: { null: ["htmlFlow"] } }],
+};
+
+function tokenizeCommonMark(markdown: string, disableHtmlFlow = false) {
   return {
     events: postprocess(
-      parse()
+      parse(disableHtmlFlow ? DISABLE_HTML_FLOW_OPTIONS : undefined)
         .document()
         .write(preprocess()(markdown, "utf8", true)),
     ),
@@ -905,13 +915,11 @@ export function scanCommonMarkBlockquoteLineMarkers(
   return markers;
 }
 
-export function scanCommonMarkCodeRanges(
-  markdown: string,
+function collectCommonMarkCodeRanges(
+  events: ReturnType<typeof tokenizeCommonMark>["events"],
+  offsetShift: number,
 ): readonly CommonMarkCodeRange[] {
   const ranges: CommonMarkCodeRange[] = [];
-  const { events, offsetShift } = tokenizeCommonMark(
-    maskClosedRawTextHtmlOutsideCode(markdown, false),
-  );
   for (const [kind, token] of events) {
     if (
       kind === "enter" &&
@@ -927,6 +935,43 @@ export function scanCommonMarkCodeRanges(
     }
   }
   return ranges;
+}
+
+export function scanCommonMarkCodeRanges(
+  markdown: string,
+): readonly CommonMarkCodeRange[] {
+  const { events, offsetShift } = tokenizeCommonMark(
+    maskClosedRawTextHtmlOutsideCode(markdown, false),
+  );
+  return collectCommonMarkCodeRanges(events, offsetShift);
+}
+
+export function scanCommonMarkCodeRangesWithoutHtmlFlow(
+  markdown: string,
+): readonly CommonMarkCodeRange[] {
+  const { events, offsetShift } = tokenizeCommonMark(markdown, true);
+  return collectCommonMarkCodeRanges(events, offsetShift);
+}
+
+export function scanCommonMarkHtmlTokens(
+  markdown: string,
+): readonly CommonMarkHtmlToken[] {
+  if (!markdown.includes("<")) {
+    return [];
+  }
+  const tokens: CommonMarkHtmlToken[] = [];
+  const { events, offsetShift } = tokenizeCommonMark(markdown);
+  for (const [kind, token] of events) {
+    if (kind !== "enter") continue;
+    if (token.type === "htmlFlow" || token.type === "htmlText") {
+      tokens.push({
+        kind: token.type === "htmlFlow" ? "flow" : "text",
+        start: token.start.offset + offsetShift,
+        end: token.end.offset + offsetShift,
+      });
+    }
+  }
+  return tokens;
 }
 
 function decodeNumericCharacterReference(
