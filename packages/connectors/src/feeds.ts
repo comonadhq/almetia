@@ -2075,6 +2075,7 @@ function findRawTextCloseTagEnd(
         const fenceChar = fenceMatch[1][0] ?? "`";
         const fenceLen = fenceMatch[1].length;
         let scan = nlIdx === -1 ? len : nlIdx + 1;
+        let foundClose = false;
         while (scan < len) {
           const nextNl = input.indexOf("\n", scan);
           const nextLineEnd = nextNl === -1 ? len : nextNl;
@@ -2087,11 +2088,17 @@ function findRawTextCloseTagEnd(
             trimmedClose.length >= fenceLen &&
             trimmedClose.replaceAll(fenceChar, "").length === 0
           ) {
+            foundClose = true;
             break;
           }
         }
-        i = scan;
-        canStartIndentedCode = true;
+        if (foundClose) {
+          i = scan;
+          canStartIndentedCode = true;
+          continue;
+        }
+        i = nlIdx === -1 ? len : nlIdx + 1;
+        canStartIndentedCode = false;
         continue;
       }
       if (canStartIndentedCode && measureLeadingColumns(line) >= 4) {

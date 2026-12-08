@@ -1814,4 +1814,38 @@ After.]]></description>
       ).toEqual(["https://example.com/a.png"]);
     }
   });
+
+  test("does not let an unclosed fence-like line inside a valid HTML title skip the closing title tag", () => {
+    const htmlWithTildeLineInTitle = [
+      "<title>Title",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      '<p>Visible</p><img src="feed.png" alt="Figure">',
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(htmlWithTildeLineInTitle)).toBe(true);
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Tilde Title RSS</title>
+          <item>
+            <guid>urn:rss:tilde-title:1</guid>
+            <title>Tilde Title</title>
+            <description><![CDATA[${htmlWithTildeLineInTitle}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r23.rss.xml",
+    );
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain("Visible");
+    expect(body).toContain(
+      "![Figure](http://fixture.almetia.test/assets/feed.png)",
+    );
+  });
 });
