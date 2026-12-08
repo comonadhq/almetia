@@ -567,6 +567,30 @@ export async function resumeAuthPausedQueueEntries(
   });
 }
 
+export async function resumeLapsedPausedQueueEntries(
+  storage: WebExtStorageArea,
+  nowMs: () => number = Date.now,
+): Promise<number> {
+  const now = nowMs();
+  return mutateOfflineQueue(storage, (entries) => {
+    let resumed = 0;
+    const updated = entries.map((entry) => {
+      if (entry.status !== "paused_lapsed") return entry;
+      resumed += 1;
+      const nextStatus: QueueEntryStatus =
+        entry.captureEventId !== null ? "polling" : "pending";
+      return {
+        ...entry,
+        status: nextStatus,
+        nextAttemptAt: now,
+        lastError: null,
+        updatedAt: now,
+      };
+    });
+    return { next: updated, result: resumed, changed: resumed > 0 };
+  });
+}
+
 export interface QueueFlushSummary {
   readonly completed: number;
   readonly polling: number;
@@ -730,11 +754,12 @@ export async function flushOfflineQueue(deps: {
           continue;
         }
 
+        const isRunnableStatus =
+          entry.status === "pending" ||
+          entry.status === "polling" ||
+          (deps.force === true && entry.status === "paused_lapsed");
         const isDue = deps.force === true || entry.nextAttemptAt <= now;
-        if (
-          (entry.status !== "pending" && entry.status !== "polling") ||
-          !isDue
-        ) {
+        if (!isRunnableStatus || !isDue) {
           continue;
         }
 
@@ -971,6 +996,15 @@ export async function flushOfflineQueue(deps: {
             });
           }
         }
+      }
+
+      if (
+        deps.config.authStatus === "lapsed" &&
+        !pausedLapsed &&
+        !pausedAuth &&
+        (completed > 0 || polling > 0)
+      ) {
+        await updateExtensionAuthStatus("valid", deps.storage);
       }
 
       const remainingCount = await mutateOfflineQueue(

@@ -45,6 +45,7 @@ import {
   type QueuePayloadStore,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
+  resumeLapsedPausedQueueEntries,
   retryOfflineQueueEntry,
 } from "./lib/offline-queue";
 import { openExtensionSidePanel, tryGetWebExtApi } from "./lib/webext";
@@ -309,6 +310,20 @@ export function createBackgroundController(deps: BackgroundDeps) {
     ((tabId: number, pageUrl: string) =>
       captureTabDomAndMediaViaScripting(deps.api, tabId, pageUrl));
 
+  async function recoverLapsedAuthIfNeeded(
+    config: ExtensionConfig,
+  ): Promise<void> {
+    if (config.authStatus !== "lapsed") return;
+    await updateExtensionAuthStatus("valid", deps.api.storage.local);
+    const resumed = await resumeLapsedPausedQueueEntries(
+      deps.api.storage.local,
+      nowMs,
+    );
+    if (resumed > 0) {
+      await scheduleQueueAlarmIfNeeded();
+    }
+  }
+
   async function flashBadge(
     tabId: number | undefined,
     text: string,
@@ -524,6 +539,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         }
       }
 
+      await recoverLapsedAuthIfNeeded(config);
       await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
       return {
         ok: true,
@@ -668,6 +684,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
           },
           fetchImpl,
         );
+        await recoverLapsedAuthIfNeeded(config);
         await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
         return {
           ok: true,
@@ -755,6 +772,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
           },
           fetchImpl,
         );
+        await recoverLapsedAuthIfNeeded(config);
         await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
         return {
           ok: true,

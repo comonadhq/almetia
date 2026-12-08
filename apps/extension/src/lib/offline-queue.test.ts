@@ -401,4 +401,60 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     expect(res1.completed + res2.completed).toBe(2);
     expect(await readOfflineQueue(storage)).toEqual([]);
   });
+
+  test("recovers paused_lapsed entries and resets authStatus to valid on forced flush after billing renewal", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/lapsed-recovery",
+        mode: "page_as_seen",
+        html: "<article><p>Survives 402</p></article>",
+      },
+    );
+
+    const lapsed = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      nowMs: () => 1_700_000_000_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ message: "Space lapsed" }), {
+          status: 402,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    expect(lapsed.pausedLapsed).toBe(true);
+    expect((await readExtensionConfig(storage))?.authStatus).toBe("lapsed");
+    expect((await readOfflineQueue(storage))[0]?.status).toBe("paused_lapsed");
+
+    const lapsedConfig = await readExtensionConfig(storage);
+    const recovered = await flushOfflineQueue({
+      config: lapsedConfig,
+      storage,
+      payloadStore,
+      force: true,
+      nowMs: () => 1_700_000_005_000,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            captureEventId: "aaaaaaaa-1111-4111-8111-111111111111",
+            documentId: "bbbbbbbb-2222-4222-8222-222222222222",
+            uploadId: "cccccccc-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    expect(recovered.completed).toBe(1);
+    expect(recovered.remaining).toBe(0);
+    expect((await readExtensionConfig(storage))?.authStatus).toBe("valid");
+  });
 });

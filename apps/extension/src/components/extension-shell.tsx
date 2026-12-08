@@ -994,6 +994,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         });
       }
       setQueueEntries(await readOfflineQueue(webext.storage.local));
+      const refreshedConfig = await readExtensionConfig(webext.storage.local);
+      if (refreshedConfig !== null) {
+        setActiveConfig(refreshedConfig);
+      }
       toast.info("Queue sync finished.");
     } finally {
       setSyncingQueue(false);
@@ -1011,6 +1015,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           entryId,
         });
         setQueueEntries(await readOfflineQueue(webext.storage.local));
+        const refreshedConfig = await readExtensionConfig(webext.storage.local);
+        if (refreshedConfig !== null) {
+          setActiveConfig(refreshedConfig);
+        }
         toast.info("Queue sync finished.");
       } else {
         await retryOfflineQueueEntry(webext.storage.local, entryId);
@@ -1140,15 +1148,26 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                 Your token stays saved. Update billing in Settings to resume
                 saves.
               </p>
-              <a
-                href={buildPortalSettingsBillingUrl(activePortalBase)}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 text-xs font-medium text-foreground underline underline-offset-2"
-              >
-                Open Billing Settings
-                <ArrowUpRight className="size-3" aria-hidden="true" />
-              </a>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={buildPortalSettingsBillingUrl(activePortalBase)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-foreground underline underline-offset-2"
+                >
+                  Open Billing Settings
+                  <ArrowUpRight className="size-3" aria-hidden="true" />
+                </a>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={syncingQueue}
+                  onClick={() => void handleSyncQueueNow()}
+                >
+                  {syncingQueue ? "Checking..." : "Retry sync"}
+                </Button>
+              </div>
             </CardContent>
           </Card>
         )}
