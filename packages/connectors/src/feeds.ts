@@ -679,16 +679,89 @@ function normalizeCommonMarkIdentifier(raw: string): string {
     .toUpperCase();
 }
 
+function escapeUnescapedChars(
+  input: string,
+  targets: ReadonlySet<string>,
+): string {
+  let out = "";
+  let lastCopied = 0;
+  let backslashes = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === undefined) break;
+    if (ch === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (targets.has(ch) && backslashes % 2 === 0) {
+      out += input.slice(lastCopied, i);
+      out += `\\${ch}`;
+      lastCopied = i + 1;
+    }
+    backslashes = 0;
+  }
+  return lastCopied === 0 ? input : out + input.slice(lastCopied);
+}
+
+const TITLE_PAREN_ESCAPE_SET: ReadonlySet<string> = new Set([")"]);
+const TITLE_PAREN_AND_QUOTE_ESCAPE_SET: ReadonlySet<string> = new Set([
+  '"',
+  ")",
+]);
+const ALT_BRACKET_ESCAPE_SET: ReadonlySet<string> = new Set(["[", "]"]);
+
 function formatNormalizedImageTitle(rawTitle: string): string {
   const singleLine = rawTitle.replace(/\r?\n/g, " ");
   if (singleLine.startsWith("(") && singleLine.endsWith(")")) {
-    const inner = singleLine
-      .slice(1, -1)
-      .replace(/(^|[^\\])"/g, '$1\\"')
-      .replace(/(^|[^\\])\)/g, "$1\\)");
+    const inner = escapeUnescapedChars(
+      singleLine.slice(1, -1),
+      TITLE_PAREN_AND_QUOTE_ESCAPE_SET,
+    );
     return `"${inner}"`;
   }
-  return singleLine.replace(/(^|[^\\])\)/g, "$1\\)");
+  return escapeUnescapedChars(singleLine, TITLE_PAREN_ESCAPE_SET);
+}
+
+function escapeReferenceImageAlt(alt: string): string {
+  if (!alt.includes("[") && !alt.includes("]")) return alt;
+  const { events, offsetShift } = tokenizeCommonMark(alt);
+  const protectedRanges: { readonly start: number; readonly end: number }[] =
+    [];
+  for (const [kind, token] of events) {
+    if (
+      kind === "enter" &&
+      (token.type === "codeText" ||
+        token.type === "image" ||
+        token.type === "link")
+    ) {
+      protectedRanges.push({
+        start: token.start.offset + offsetShift,
+        end: token.end.offset + offsetShift,
+      });
+    }
+  }
+  if (protectedRanges.length === 0) {
+    return escapeUnescapedChars(alt, ALT_BRACKET_ESCAPE_SET);
+  }
+  protectedRanges.sort((a, b) => a.start - b.start || b.end - a.end);
+  let out = "";
+  let cursor = 0;
+  for (const range of protectedRanges) {
+    if (range.end <= cursor) continue;
+    if (range.start > cursor) {
+      out += escapeUnescapedChars(
+        alt.slice(cursor, range.start),
+        ALT_BRACKET_ESCAPE_SET,
+      );
+    }
+    const copyStart = Math.max(cursor, range.start);
+    out += alt.slice(copyStart, range.end);
+    cursor = range.end;
+  }
+  if (cursor < alt.length) {
+    out += escapeUnescapedChars(alt.slice(cursor), ALT_BRACKET_ESCAPE_SET);
+  }
+  return out;
 }
 
 interface ParsedCommonMarkDefinition {
@@ -1095,10 +1168,11 @@ export function normalizeCommonMarkReferenceImages(
       inlinedDefIds.add(img.refId);
       next += working.slice(cursor, img.fullStart);
       if (def.url.length > 0 && isAllowedUrl(def.url)) {
-        const alt =
+        const rawAlt =
           img.labelEnd >= img.fullStart + 2
             ? working.slice(img.fullStart + 2, img.labelEnd)
             : "";
+        const alt = escapeReferenceImageAlt(rawAlt);
         const titlePart = def.title !== null ? ` ${def.title}` : "";
         next += `![${alt}](${escapeMarkdownImageDestination(def.url)}${titlePart})`;
       }

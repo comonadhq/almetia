@@ -1340,4 +1340,27 @@ After.]]></description>
       "/assets/chart.png?sig=abc%09(1)&expires=20",
     ]);
   });
+
+  test("escapes unescaped alt brackets outside code spans and nested parens in titles when normalizing reference images", () => {
+    const markdown = [
+      "Before 🧭.",
+      "",
+      "![Revenue [USD]][chart]",
+      "",
+      "![Revenue [USD] and `[EUR]`][titled]",
+      "",
+      "[chart]: http://fixture.almetia.test/assets/paren(1).png",
+      '[titled]: http://fixture.almetia.test/assets/paren(2).png "Notes ((USD))"',
+      "",
+      "After.",
+    ].join("\n");
+
+    const normalized = normalizeCommonMarkReferenceImages(markdown, () => true);
+    expect(normalized).toContain(
+      "![Revenue \\[USD\\]](http://fixture.almetia.test/assets/paren\\(1\\).png)",
+    );
+    expect(normalized).toContain(
+      '![Revenue \\[USD\\] and `[EUR]`](http://fixture.almetia.test/assets/paren\\(2\\).png "Notes ((USD\\)\\)")',
+    );
+  });
 });

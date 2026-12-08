@@ -2458,4 +2458,42 @@ describe("@almetia/domain-ingestion", () => {
     expect(result.paritySkipped).toEqual([]);
     expect(result.applied.size).toBe(2);
   });
+
+  test("normalizes reference images with bracketed alt text and nested-paren titles with zero Highlight parity skips", () => {
+    const markdown = [
+      "Before 🧭.",
+      "",
+      "![Revenue [USD]][chart]",
+      "",
+      "![Revenue [USD] and `[EUR]`][titled]",
+      "",
+      "[chart]: http://fixture.almetia.test/assets/paren(1).png",
+      '[titled]: http://fixture.almetia.test/assets/paren(2).png "Notes ((USD))"',
+      "",
+      "After.",
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(markdown);
+    const urls = extractMarkdownImageUrls(cleaned);
+    expect(urls).toEqual([
+      "http://fixture.almetia.test/assets/paren(1).png",
+      "http://fixture.almetia.test/assets/paren(2).png",
+    ]);
+
+    const ref1 = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const ref2 = "almetia-media:22222222-2222-4222-8222-222222222222";
+    const result = rewriteMarkdownPreservingParity(
+      cleaned,
+      new Map([
+        [urls[0] ?? "", ref1],
+        [urls[1] ?? "", ref2],
+      ]),
+    );
+    expect(result.paritySkipped).toEqual([]);
+    expect(result.applied.size).toBe(2);
+    expect(result.markdown).toContain(`![Revenue \\[USD\\]](${ref1})`);
+    expect(result.markdown).toContain(
+      `![Revenue \\[USD\\] and \`[EUR]\`](${ref2} "Notes ((USD\\)\\)")`,
+    );
+  });
 });
