@@ -13,6 +13,7 @@ create table public.capture_uploads (
   constraint capture_uploads_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint capture_uploads_provider_check check (
     provider in (
+      'web_clip',
       'readwise',
       'kindle_clippings',
       'kindle_cloud',

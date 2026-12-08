@@ -43,8 +43,10 @@ export const DEFAULT_CAPTURE_MAX_RETRIES = 5;
 export const DEFAULT_CAPTURE_LEASE_SECONDS = 300;
 export const DEFAULT_CAPTURE_PURGE_DAYS = 30;
 export const MAX_CAPTURE_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_WEB_CLIP_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 export const CAPTURE_UPLOAD_PROVIDERS = [
+  "web_clip",
   "readwise",
   "kindle_clippings",
   "kindle_cloud",

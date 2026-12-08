@@ -1,6 +1,6 @@
 begin;
 
-select plan(385);
+select plan(395);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 26 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -44,6 +44,17 @@ select ok(
   and not has_table_privilege('authenticated', 'private.space_inbox_slugs', 'INSERT')
   and not has_table_privilege('anon', 'private.space_inbox_slugs', 'SELECT'),
   'private.space_inbox_slugs grants zero privileges to authenticated or anon'
+);
+select ok(
+  not has_table_privilege('anon', 'private.extension_auth_codes', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.extension_auth_codes', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.extension_auth_codes', 'INSERT')
+  and not has_table_privilege('almetia_agent', 'private.extension_auth_codes', 'SELECT')
+  and not has_table_privilege('almetia_agent', 'private.extension_auth_codes', 'INSERT')
+  and not has_function_privilege('anon', 'private.purge_expired_extension_auth_codes(interval, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('authenticated', 'private.purge_expired_extension_auth_codes(interval, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('almetia_agent', 'private.purge_expired_extension_auth_codes(interval, timestamptz)', 'EXECUTE'),
+  'private.extension_auth_codes and purge function grant zero privileges to anon, authenticated, and almetia_agent'
 );
 
 -- 3. [criterion:SIGNUP-1] Sign-up trigger creates 1 user + 1 Space atomically.
@@ -1703,6 +1714,13 @@ begin
       values (s_id, 9000000000::bigint + idx, 'b17_tg_' || idx, 'User ' || idx);
     insert into private.telegram_link_tokens (space_id, token_hash, expires_at)
       values (s_id, encode(sha256(convert_to('b17-tg-tok-' || idx, 'UTF8')), 'hex'), now() + interval '10 minutes');
+    insert into private.extension_auth_codes (
+      code_hash, space_id, user_id, browser, redirect_uri, device_label, code_challenge, expires_at
+    ) values (
+      encode(sha256(convert_to('b17-ext-code-' || idx, 'UTF8')), 'hex'),
+      s_id, u_id, 'chrome', 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/',
+      'Chrome Test', repeat('a', 43), now() + interval '90 seconds'
+    );
     insert into public.digest_deliveries (space_id, digest_date, channel, status, item_count, sent_at)
       values (s_id, '2026-12-03', 'email', 'sent', 3, now());
     insert into public.project_routing_dismissals (space_id, project_id, document_id)
@@ -1764,6 +1782,7 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.d_space)
       + (select count(*) from private.telegram_links where space_id = s.d_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.d_space)
+      + (select count(*) from private.extension_auth_codes where space_id = s.d_space)
       + (select count(*) from public.digest_deliveries where space_id = s.d_space)
       + (select count(*) from public.project_routing_dismissals where space_id = s.d_space)
       + (select count(*) from public.document_media where space_id = s.d_space)
@@ -1832,6 +1851,7 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.f_space)
       + (select count(*) from private.telegram_links where space_id = s.f_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.f_space)
+      + (select count(*) from private.extension_auth_codes where space_id = s.f_space)
       + (select count(*) from public.digest_deliveries where space_id = s.f_space)
       + (select count(*) from public.project_routing_dismissals where space_id = s.f_space)
       + (select count(*) from public.document_media where space_id = s.f_space)
@@ -1888,14 +1908,15 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
       + (select count(*) from private.telegram_links where space_id = s.e_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.e_space)
+      + (select count(*) from private.extension_auth_codes where space_id = s.e_space)
       + (select count(*) from public.digest_deliveries where space_id = s.e_space)
       + (select count(*) from public.project_routing_dismissals where space_id = s.e_space)
       + (select count(*) from public.document_media where space_id = s.e_space)
       + (select count(*) from public.document_media_links where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  35,
-  'sibling Space E preserves all 35 rows across auth.users, users, spaces, and all 31 Space tables (including 2 inbox slugs)'
+  36,
+  'sibling Space E preserves all 36 rows across auth.users, users, spaces, and all 32 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1906,8 +1927,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  32,
-  'exact count of space_id tables across public and private is 32 so cascade coverage cannot drift silently'
+  33,
+  'exact count of space_id tables across public and private is 33 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -3881,6 +3902,158 @@ select throws_ok(
   '54000',
   null,
   'document_media_links enforces max 200 distinct media rows per Document with SQLSTATE 54000'
+);
+
+-- B09: private.extension_auth_codes constraints, composite minted_token_id FK, purge, and web_clip capture_uploads
+do $b09_seed$
+declare
+  s_a uuid;
+  s_b uuid;
+  tok_a uuid;
+  tok_b uuid;
+begin
+  select id into s_a from public.spaces where owner_id = '11111111-1111-4111-8111-111111111111';
+  select id into s_b from public.spaces where owner_id = '22222222-2222-4222-8222-222222222222';
+  insert into private.api_tokens (space_id, name, token_hash, scopes, expires_at)
+  values (s_a, 'B09 Ext A', encode(sha256(convert_to('b09-pat-a', 'UTF8')), 'hex'), array['space:read'], now() + interval '180 days')
+  returning id into tok_a;
+  insert into private.api_tokens (space_id, name, token_hash, scopes, expires_at)
+  values (s_b, 'B09 Ext B', encode(sha256(convert_to('b09-pat-b', 'UTF8')), 'hex'), array['space:read'], now() + interval '180 days')
+  returning id into tok_b;
+  create temp table _b09 (
+    user_a uuid,
+    space_a uuid,
+    tok_a uuid,
+    space_b uuid,
+    tok_b uuid,
+    upload_failed uuid,
+    upload_old uuid
+  );
+  insert into _b09 values (
+    '11111111-1111-4111-8111-111111111111', s_a, tok_a, s_b, tok_b, gen_random_uuid(), gen_random_uuid()
+  );
+end $b09_seed$;
+
+select throws_ok(
+  $$insert into private.extension_auth_codes (
+      code_hash, space_id, user_id, browser, redirect_uri, device_label, code_challenge, expires_at
+    )
+    select encode(sha256(convert_to('b09-ttl-over', 'UTF8')), 'hex'),
+           space_a, user_a, 'chrome', 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/',
+           'Chrome', repeat('a', 43), now() + interval '121 seconds'
+      from _b09$$,
+  '23514',
+  null,
+  'private.extension_auth_codes rejects TTL exceeding 120 seconds with SQLSTATE 23514'
+);
+
+select throws_ok(
+  $$insert into private.extension_auth_codes (
+      code_hash, space_id, user_id, browser, redirect_uri, device_label, code_challenge, code_challenge_method, expires_at
+    )
+    select encode(sha256(convert_to('b09-plain-method', 'UTF8')), 'hex'),
+           space_a, user_a, 'chrome', 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/',
+           'Chrome', repeat('a', 43), 'plain', now() + interval '60 seconds'
+      from _b09$$,
+  '23514',
+  null,
+  'private.extension_auth_codes enforces code_challenge_method = S256 with SQLSTATE 23514'
+);
+
+select throws_ok(
+  $$insert into private.extension_auth_codes (
+      code_hash, space_id, user_id, browser, redirect_uri, device_label, code_challenge, expires_at, minted_token_id
+    )
+    select encode(sha256(convert_to('b09-cross-space-tok', 'UTF8')), 'hex'),
+           space_a, user_a, 'chrome', 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/',
+           'Chrome', repeat('a', 43), now() + interval '60 seconds', tok_b
+      from _b09$$,
+  '23503',
+  null,
+  'private.extension_auth_codes composite minted_token_id FK rejects cross-Space token references'
+);
+
+insert into private.extension_auth_codes (
+  code_hash, space_id, user_id, browser, redirect_uri, device_label, code_challenge, created_at, expires_at, consumed_at, minted_token_id
+)
+select encode(sha256(convert_to('b09-consumed-recent', 'UTF8')), 'hex'),
+       space_a, user_a, 'firefox', 'https://abc123.extensions.allizom.org/',
+       'Firefox', repeat('b', 43), now() - interval '30 seconds', now() + interval '90 seconds', now() - interval '10 seconds', tok_a
+  from _b09;
+
+delete from private.api_tokens where id = (select tok_a from _b09);
+
+select ok(
+  (
+    select minted_token_id is null and space_id = (select space_a from _b09)
+      from private.extension_auth_codes
+     where code_hash = encode(sha256(convert_to('b09-consumed-recent', 'UTF8')), 'hex')
+  ),
+  'deleting private.api_tokens sets minted_token_id null while keeping space_id intact'
+);
+
+insert into private.extension_auth_codes (
+  code_hash, space_id, user_id, browser, redirect_uri, device_label, code_challenge, created_at, expires_at
+)
+select encode(sha256(convert_to('b09-active', 'UTF8')), 'hex'),
+       space_a, user_a, 'edge', 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/',
+       'Edge', repeat('c', 43), now(), now() + interval '100 seconds'
+  from _b09
+union all
+select encode(sha256(convert_to('b09-stale', 'UTF8')), 'hex'),
+       space_a, user_a, 'chrome', 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/',
+       'Chrome', repeat('d', 43), now() - interval '2 hours', now() - interval '119 minutes'
+  from _b09;
+
+select is(
+  private.purge_expired_extension_auth_codes(interval '1 hour', now()),
+  1,
+  'private.purge_expired_extension_auth_codes purges only rows expired past the 1 hour grace window'
+);
+
+select is(
+  (
+    select count(*)::integer
+      from private.extension_auth_codes
+     where space_id = (select space_a from _b09)
+  ),
+  2,
+  'private.purge_expired_extension_auth_codes retains active and recently consumed codes inside grace window'
+);
+
+select lives_ok(
+  $$insert into public.capture_uploads (id, space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    select upload_failed, space_a, 'web_clip', 'page.html', 'text/html', 15,
+           encode(sha256(convert_to('<p>hi fail</p>!', 'UTF8')), 'hex'), '<p>hi fail</p>!'
+      from _b09
+    union all
+    select upload_old, space_a, 'web_clip', 'old.html', 'text/html', 14,
+           encode(sha256(convert_to('<p>hi old</p>!', 'UTF8')), 'hex'), '<p>hi old</p>!'
+      from _b09$$,
+  'public.capture_uploads accepts web_clip HTML uploads'
+);
+
+insert into public.capture_events (
+  space_id, provider, idempotency_key, payload_digest, state, payload, upload_id, completed_at
+)
+select space_a, 'web_clip', 'b09-fail-upload', lpad('1', 64, '1'), 'failed', '{"mode":"page_as_seen"}'::jsonb, upload_failed, null
+  from _b09
+union all
+select space_a, 'web_clip', 'b09-old-upload', lpad('2', 64, '2'), 'completed', '{"mode":"page_as_seen"}'::jsonb, upload_old, now() - interval '35 days'
+  from _b09;
+
+select private.purge_completed_capture_payloads(30);
+
+select is(
+  (select count(*)::integer from public.capture_uploads where id = (select upload_failed from _b09)),
+  1,
+  'purge_completed_capture_payloads retains web_clip upload referenced by failed capture_event'
+);
+
+select is(
+  (select count(*)::integer from public.capture_uploads where id = (select upload_old from _b09)),
+  0,
+  'purge_completed_capture_payloads deletes web_clip upload referenced by completed capture_event older than 30 days'
 );
 
 select * from finish();
