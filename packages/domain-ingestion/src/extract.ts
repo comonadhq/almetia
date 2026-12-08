@@ -4437,6 +4437,61 @@ function extractBoundMediaIdsFromSanitizedHtml(
   return Array.from(ids);
 }
 
+/** Removes dropped or unauthorized `almetia-media` references from sanitized HTML. */
+export function stripMediaIdsFromSanitizedHtml(
+  html: string,
+  droppedMediaIds: ReadonlySet<string>,
+): string {
+  if (droppedMediaIds.size === 0 || html.trim().length === 0) {
+    return html;
+  }
+  const droppedLower = new Set<string>();
+  for (const id of droppedMediaIds) {
+    droppedLower.add(id.toLowerCase());
+  }
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${html}</body></html>`,
+  );
+  const body = document.body;
+  if (body === null) return "";
+  const elementsToRemove: { remove(): void }[] = [];
+  for (const el of body.querySelectorAll("*")) {
+    let removedMediaSource = false;
+    const dataMedia = el.getAttribute("data-almetia-media");
+    if (dataMedia !== null) {
+      const parsed = parseMediaRef(`almetia-media:${dataMedia.trim()}`);
+      if (parsed === null || droppedLower.has(parsed.toLowerCase())) {
+        el.removeAttribute("data-almetia-media");
+        removedMediaSource = true;
+      }
+    }
+    for (const attrName of ["src", "href"] as const) {
+      const val = el.getAttribute(attrName);
+      if (val === null) continue;
+      const parsed = parseMediaRef(val.trim());
+      if (parsed !== null && droppedLower.has(parsed.toLowerCase())) {
+        el.removeAttribute(attrName);
+        if (attrName === "src") {
+          removedMediaSource = true;
+        }
+      }
+    }
+    if (
+      removedMediaSource &&
+      el.tagName.toLowerCase() === "img" &&
+      el.getAttribute("src") === null &&
+      el.getAttribute("data-almetia-media") === null &&
+      el.getAttribute("data-almetia-retry-url") === null
+    ) {
+      elementsToRemove.push(el);
+    }
+  }
+  for (const el of elementsToRemove) {
+    el.remove();
+  }
+  return body.innerHTML.trim();
+}
+
 export interface ExtractHtmlUploadedMediaEntry {
   readonly sourceUrl: string;
   readonly mediaId: string;
