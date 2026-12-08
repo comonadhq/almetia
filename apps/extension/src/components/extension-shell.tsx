@@ -990,6 +990,8 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     const submissionGen = tabGenRef.current;
     const chosenProjectId =
       selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
+    let savedDocId: string | null = null;
+    let youtubeTranscriptAttached = false;
 
     try {
       if (isYouTubeTab) {
@@ -1002,6 +1004,14 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             note,
             projectId: chosenProjectId,
             ...(transcriptText.trim().length > 0 ? { transcriptText } : {}),
+            onProgress: (progress) => {
+              if (progress.documentId !== undefined) {
+                savedDocId = progress.documentId;
+              }
+              if (progress.transcriptAttached === true) {
+                youtubeTranscriptAttached = true;
+              }
+            },
           },
           effectiveFetch,
         );
@@ -1087,6 +1097,9 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         },
         effectiveFetch,
       );
+      if (submitted.documentId !== null) {
+        savedDocId = submitted.documentId;
+      }
 
       let highlightId: string | null = null;
       const trimmedSel = selectionText.trim();
@@ -1155,35 +1168,57 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         if (updated !== null) setActiveConfig(updated);
         toast.error(error.message);
       } else if (isRetryableCaptureError(error)) {
-        await enqueuePageCapture(
-          {
-            storage: webext.storage.local,
-            payloadStore: createDefaultPayloadStore(),
-          },
-          {
-            url: urlCheck.url,
-            title: activeTab.title,
-            mode: isYouTubeTab
-              ? "url_only"
-              : pageAsSeen
-                ? "page_as_seen"
-                : "url_only",
-            projectId: chosenProjectId,
-            highlightText:
-              selectionText.trim().length > 0
-                ? selectionText.trim()
-                : undefined,
-            highlightNote: note.trim().length > 0 ? note.trim() : undefined,
-            transcriptText:
-              transcriptText.trim().length > 0
-                ? transcriptText.trim()
-                : undefined,
-            ownerSpaceId: activeConfig.spaceId ?? null,
-            ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
-            lastError:
-              error instanceof Error ? error.message : "Queued offline",
-          },
-        );
+        const remainingTranscript =
+          !youtubeTranscriptAttached && transcriptText.trim().length > 0
+            ? transcriptText.trim()
+            : undefined;
+        const remainingHighlight =
+          selectionText.trim().length > 0 ? selectionText.trim() : undefined;
+        const remainingNote = note.trim().length > 0 ? note.trim() : undefined;
+
+        if (
+          savedDocId !== null &&
+          remainingTranscript === undefined &&
+          remainingHighlight !== undefined
+        ) {
+          await enqueueDocumentHighlight(
+            { storage: webext.storage.local },
+            {
+              url: urlCheck.url,
+              documentId: savedDocId,
+              title: activeTab.title,
+              text: remainingHighlight,
+              note: remainingNote,
+              ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
+            },
+          );
+        } else {
+          await enqueuePageCapture(
+            {
+              storage: webext.storage.local,
+              payloadStore: createDefaultPayloadStore(),
+            },
+            {
+              url: urlCheck.url,
+              title: activeTab.title,
+              mode: isYouTubeTab
+                ? "url_only"
+                : pageAsSeen
+                  ? "page_as_seen"
+                  : "url_only",
+              projectId: chosenProjectId,
+              documentId: savedDocId,
+              highlightText: remainingHighlight,
+              highlightNote: remainingNote,
+              transcriptText: remainingTranscript,
+              ownerSpaceId: activeConfig.spaceId ?? null,
+              ownerApiBaseUrl: normalizeBaseUrl(activeConfig.apiBaseUrl),
+              lastError:
+                error instanceof Error ? error.message : "Queued offline",
+            },
+          );
+        }
         scheduleQueueRetryAlarm(webext);
         setQueueEntries(await readOfflineQueue(webext.storage.local));
         if (submissionGen === tabGenRef.current) {

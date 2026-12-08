@@ -666,4 +666,102 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
     });
     expect(capturePosts).toBe(0);
   });
+
+  test("queues only the remaining Document Highlight when YouTube save and transcript succeed before Highlight fails", async () => {
+    const docId = "dddddddd-1111-4111-8111-111111111111";
+    const mock = installMockChrome({
+      stored: {
+        [STORAGE_KEY_CONFIG]: {
+          apiBaseUrl: "https://api.almetia.com",
+          token: "alm_pat_yt_partial_retry",
+        },
+      },
+      tab: {
+        id: 89,
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title: "Systems Talk - YouTube",
+      },
+      scriptResult: {
+        selection: "Important quote from talk",
+        transcript: "[0:00] Important quote from talk",
+        title: "Systems Talk",
+      },
+    });
+
+    const user = userEvent.setup();
+    render(
+      <ClipperPopup
+        fetchImpl={async (url) => {
+          if (url.includes("/v1/projects")) {
+            return new Response(JSON.stringify({ projects: [] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (url.includes("/v1/documents?url=")) {
+            return new Response(
+              JSON.stringify({ documents: [], nextCursor: null }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/v1/documents/save-url")) {
+            return new Response(
+              JSON.stringify({
+                document: {
+                  id: docId,
+                  title: "Systems Talk",
+                  canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                  readingStatus: "inbox",
+                  fetchStatus: "ready",
+                },
+                jobQueued: false,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/v1/documents/attach-transcript")) {
+            return new Response(
+              JSON.stringify({
+                documentId: docId,
+                snapshotId: "eeeeeeee-2222-4222-8222-222222222222",
+                format: "txt",
+                cueCount: 1,
+                wordCount: 5,
+                chunksCreated: 1,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/v1/highlights")) {
+            return new Response(
+              JSON.stringify({ error: { message: "Temporary 503" } }),
+              { status: 503, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        }}
+      />,
+    );
+
+    const saveBtn = await waitFor(() =>
+      screen.getByRole("button", { name: "Save video and transcript" }),
+    );
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      const queued = mock.store.get(STORAGE_KEY_OFFLINE_QUEUE);
+      expect(Array.isArray(queued)).toBe(true);
+      const first = Array.isArray(queued) ? queued[0] : undefined;
+      expect(first).toMatchObject({
+        kind: "document_highlight",
+        documentId: docId,
+        highlightText: "Important quote from talk",
+      });
+      expect(
+        typeof first === "object" && first !== null && "transcriptText" in first
+          ? first.transcriptText
+          : undefined,
+      ).toBeUndefined();
+    });
+  });
 });

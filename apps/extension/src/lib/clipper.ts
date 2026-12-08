@@ -932,6 +932,12 @@ export interface ClipInput {
   readonly note?: string | undefined;
   readonly transcriptText?: string | undefined;
   readonly projectId?: string | null | undefined;
+  readonly onProgress?:
+    | ((progress: {
+        readonly documentId?: string | undefined;
+        readonly transcriptAttached?: boolean | undefined;
+      }) => void)
+    | undefined;
 }
 
 export interface ClipResult {
@@ -978,6 +984,7 @@ export async function clipPageAndOptionalHighlight(
     SaveUrlResponseSchema,
     fetchImpl,
   );
+  input.onProgress?.({ documentId: saved.document.id });
 
   const trimmedTranscript = input.transcriptText?.trim() ?? "";
   let transcriptAttached = false;
@@ -991,6 +998,10 @@ export async function clipPageAndOptionalHighlight(
       fetchImpl,
     );
     transcriptAttached = true;
+    input.onProgress?.({
+      documentId: saved.document.id,
+      transcriptAttached: true,
+    });
   }
 
   const trimmedSelection = input.selectionText?.trim() ?? "";

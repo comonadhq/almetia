@@ -365,6 +365,7 @@ export interface EnqueuePageCaptureInput {
   readonly idempotencyKey?: string | undefined;
   readonly ownerSpaceId?: string | null | undefined;
   readonly ownerApiBaseUrl?: string | null | undefined;
+  readonly documentId?: string | null | undefined;
   readonly captureEventId?: string | null | undefined;
   readonly serverCaptureFailed?: boolean | undefined;
   readonly initialStatus?: "pending" | "polling" | "failed" | undefined;
@@ -422,7 +423,7 @@ export async function enqueuePageCapture(
     payloadBlobKey,
     uploadedMedia: [...(input.uploadedMedia ?? [])],
     remoteMediaUrls: [...(input.remoteMediaUrls ?? [])],
-    documentId: null,
+    documentId: input.documentId ?? null,
     captureEventId: input.captureEventId ?? null,
     serverCaptureFailed: input.serverCaptureFailed ?? false,
     ...(input.highlightText !== undefined
@@ -1002,7 +1003,10 @@ export async function flushOfflineQueue(deps: {
             continue;
           }
 
-          if (persistedCaptureEventId === null) {
+          if (
+            persistedDocumentId === null &&
+            persistedCaptureEventId === null
+          ) {
             let html: string | undefined;
             let effectiveMode: "page_as_seen" | "url_only" =
               entry.mode ?? "page_as_seen";
