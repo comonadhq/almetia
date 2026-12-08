@@ -1325,4 +1325,150 @@ describe("@almetia/domain-ingestion email attachments", () => {
       );
     }
   });
+
+  test("prefers inline bytes and tries sibling records for the same Content-ID before failing on 503", async () => {
+    const makePngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", idat),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    let downloadCalls = 0;
+    const parsedNative = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Duplicate CID Remote 503 Then Inline Valid",
+      html: '<p>Before <img src="https://cdn.example.test/figure.png" srcset="cid:low@example.test .5x, cid:good@example.test .75x" data-src="https://cdn.example.test/lazy.png" alt="Figure"> after.</p>',
+      messageId: "<cid-dup-inline-wins@trusted.example>",
+    });
+    const builtNative = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedNative,
+      emailKey: "email_cid_dup_inline_wins",
+      attachments: [
+        {
+          id: "att_good_remote",
+          filename: "good.png",
+          content_id: "<good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/good.png",
+        },
+        {
+          id: "att_good_inline",
+          filename: "good.png",
+          content_id: "<good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+      downloadBytes: async (url) => {
+        downloadCalls += 1;
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      },
+    });
+    expect(builtNative.batch.documents[0]?.htmlContent).toBe(
+      "Before ![Figure](https://cdn.example.test/figure.png) after.",
+    );
+    expect(builtNative.batch.documents[0]?.embeddedMedia).toBeUndefined();
+    expect(downloadCalls).toBe(0);
+
+    const parsedDirect = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Duplicate CID Two Remotes First 503 Second Valid",
+      html: '<p><img src="cid:good@example.test" alt="Figure"></p>',
+      messageId: "<cid-dup-remote-fallback@trusted.example>",
+    });
+    const builtDirect = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedDirect,
+      emailKey: "email_cid_dup_remote_fallback",
+      attachments: [
+        {
+          id: "att_good_503",
+          filename: "good-503.png",
+          content_id: "<good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/good-503.png",
+        },
+        {
+          id: "att_good_200",
+          filename: "good-200.png",
+          content_id: "<good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/good-200.png",
+        },
+      ],
+      downloadBytes: async (url) => {
+        if (url.endsWith("good-200.png")) {
+          return validPng;
+        }
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      },
+    });
+    expect(builtDirect.batch.documents[0]?.htmlContent).toBe(
+      "![Figure](almetia-cid:good%40example.test)",
+    );
+    expect(builtDirect.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+
+    await expect(
+      buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsedDirect,
+        emailKey: "email_cid_dup_corrupt_and_503",
+        attachments: [
+          {
+            id: "att_good_503",
+            filename: "good-503.png",
+            content_id: "<good@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/good-503.png",
+          },
+          {
+            id: "att_good_corrupt",
+            filename: "good-corrupt.png",
+            content_id: "<good@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: Buffer.from("corrupt").toString("base64"),
+          },
+        ],
+        downloadBytes: async (url) => {
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+      }),
+    ).rejects.toThrow(/503/);
+  });
 });

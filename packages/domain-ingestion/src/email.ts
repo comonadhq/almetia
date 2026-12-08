@@ -330,7 +330,12 @@ export async function buildEmailImportBatchWithAttachments(input: {
     }
     attemptedCidNormIds.add(normCid);
     const metas = cidCandidatesByNormId.get(normCid) ?? [];
-    for (const meta of metas) {
+    const orderedMetas = [
+      ...metas.filter((meta) => meta.content != null),
+      ...metas.filter((meta) => meta.content == null),
+    ];
+    let firstRetryableError: RetryableAttachmentDownloadError | null = null;
+    for (const meta of orderedMetas) {
       if (
         cidEmbeddedByNormId.has(normCid) ||
         cidEmbeddedByNormId.size >= MAX_MEDIA_PER_DOCUMENT ||
@@ -356,11 +361,14 @@ export async function buildEmailImportBatchWithAttachments(input: {
               : err instanceof Error
                 ? err.message
                 : String(err);
-          throw new RetryableAttachmentDownloadError(
-            meta.filename,
-            reason,
-            err,
-          );
+          if (firstRetryableError === null) {
+            firstRetryableError = new RetryableAttachmentDownloadError(
+              meta.filename,
+              reason,
+              err,
+            );
+          }
+          continue;
         }
         continue;
       }
@@ -381,6 +389,9 @@ export async function buildEmailImportBatchWithAttachments(input: {
       });
       resolvedCidState.set(normCid, "valid");
       return true;
+    }
+    if (firstRetryableError !== null) {
+      throw firstRetryableError;
     }
     resolvedCidState.set(normCid, "invalid");
     return false;
