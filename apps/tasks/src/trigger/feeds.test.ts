@@ -3,6 +3,7 @@ import {
   bootSpaceDb,
   captureUploads,
   documents,
+  documentSnapshots,
   projects,
   type SpaceDb,
   sources,
@@ -16,6 +17,7 @@ import {
   materializeFeedEntryDocumentInTx,
 } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { executeCaptureReplay } from "./captures";
 import { executePollFeedSource, executePollScheduledFeeds } from "./feeds";
@@ -1394,5 +1396,111 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
       (run) => run.taskId === "document.rehost_media",
     );
     expect(rehostRuns).toHaveLength(2);
+  });
+
+  test("preserves explicit Atom text entries literally without dispatching image rehosting or stripping script tags", async () => {
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Explicit Plain-Text Atom</title>
+        <entry>
+          <id>urn:atom:text-literal:1</id>
+          <title>Literal Markdown Image Syntax</title>
+          <content type="text"><![CDATA[![Literal](http://fixture.almetia.test/assets/feed.png)]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:text-literal:2</id>
+          <title>Literal Script Tag</title>
+          <content type="text">Use &lt;script&gt;x&lt;/script&gt; literally.</content>
+        </entry>
+        <entry>
+          <id>urn:atom:text-enclosure:3</id>
+          <title>Literal Text With Image Enclosure</title>
+          <link rel="enclosure" type="image/png" href="http://fixture.almetia.test/assets/enclosure.png" />
+          <content type="text"><![CDATA[![Literal](http://fixture.almetia.test/assets/enclosure.png)]]></content>
+        </entry>
+      </feed>`;
+
+    const [atomSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Explicit Plain-Text Atom",
+        externalId: "http://fixture.almetia.test/assets/r23-text.atom.xml",
+      })
+      .returning({ id: sources.id });
+    if (atomSource === undefined) {
+      throw new Error("Expected Atom feed source");
+    }
+
+    const transport = createInMemoryJobTransport();
+    const pollResult = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: atomSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          body: atomXml,
+          finalUrl: url,
+          contentType: "application/atom+xml",
+          etag: null,
+          lastModified: null,
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(pollResult.status).toBe("ok");
+    expect(pollResult.entriesIngested).toBe(3);
+
+    const rehostRuns = transport.runs.filter(
+      (run) => run.taskId === "document.rehost_media",
+    );
+    expect(rehostRuns).toHaveLength(1);
+
+    const rows = await spaceDb.db
+      .select({
+        title: documents.title,
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documents)
+      .innerJoin(
+        documentSnapshots,
+        eq(documentSnapshots.documentId, documents.id),
+      )
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, atomSource.id),
+        ),
+      );
+
+    const byTitle = new Map(rows.map((row) => [row.title, row]));
+    const imageSyntaxDoc = byTitle.get("Literal Markdown Image Syntax");
+    const scriptDoc = byTitle.get("Literal Script Tag");
+    const enclosureDoc = byTitle.get("Literal Text With Image Enclosure");
+    expect(imageSyntaxDoc).toBeDefined();
+    expect(scriptDoc).toBeDefined();
+    expect(enclosureDoc).toBeDefined();
+
+    expect(
+      projectMarkdownToReaderText(imageSyntaxDoc?.markdownContent ?? "")
+        .plainText,
+    ).toBe("![Literal](http://fixture.almetia.test/assets/feed.png)");
+    expect(
+      projectMarkdownToReaderText(scriptDoc?.markdownContent ?? "").plainText,
+    ).toBe("Use <script>x</script> literally.");
+    expect(scriptDoc?.sanitizedHtml).toContain(
+      "Use &lt;script&gt;x&lt;/script&gt; literally.",
+    );
+    expect(enclosureDoc?.markdownContent).toContain(
+      "![](http://fixture.almetia.test/assets/enclosure.png)",
+    );
+    expect(
+      projectMarkdownToReaderText(enclosureDoc?.markdownContent ?? "")
+        .plainText,
+    ).toBe("![Literal](http://fixture.almetia.test/assets/enclosure.png)");
   });
 });

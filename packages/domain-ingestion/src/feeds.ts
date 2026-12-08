@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  escapeMarkdownImageDestination,
   type ParsedFeedDocument,
   type ParsedFeedEntry,
   type ParsedOpmlFeed,
@@ -173,6 +174,60 @@ export function renderFeedMarkdownToSafeHtml(markdown: string): string {
   return sanitize(paragraphs.join("\n"));
 }
 
+function escapePlainTextAsLiteralMarkdown(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.replace(/^[ \t]+/, "");
+      if (trimmed.length === 0) return "";
+      let escaped = trimmed.replace(/[\\`*_[\]!~<&]/g, "\\$&");
+      escaped = escaped.replace(/^([#>+=-])/, "\\$1");
+      escaped = escaped.replace(/^(\d+)([.)])(?=[ \t]|$)/, "$1\\$2");
+      return escaped;
+    })
+    .join("\n")
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/(?:\n[ \t]*)+$/, "");
+}
+
+export function prepareFeedEntrySnapshotContent(entry: ParsedFeedEntry): {
+  readonly cleanedMarkdown: string;
+  readonly sanitizedHtml: string;
+} {
+  if (entry.bodyFormat === "text") {
+    const rawPlainText = entry.plainTextBody ?? entry.markdownBody;
+    const escapedText = escapePlainTextAsLiteralMarkdown(rawPlainText);
+    const mediaPrefix = (entry.mediaImageUrls ?? [])
+      .map((url) => `![](${escapeMarkdownImageDestination(url)})`)
+      .join("\n\n");
+    const combined =
+      mediaPrefix.length > 0 && escapedText.length > 0
+        ? `${mediaPrefix}\n\n${escapedText}`
+        : mediaPrefix.length > 0
+          ? mediaPrefix
+          : escapedText;
+    const cleanedMarkdown =
+      combined.length > 0 ? sanitizeMarkdown(combined) : "";
+    const htmlSource =
+      entry.markdownBody.length > 0 ? entry.markdownBody : rawPlainText;
+    return {
+      cleanedMarkdown,
+      sanitizedHtml:
+        htmlSource.length > 0 ? renderFeedMarkdownToSafeHtml(htmlSource) : "",
+    };
+  }
+  const cleanedMarkdown =
+    entry.markdownBody.length > 0 ? sanitizeMarkdown(entry.markdownBody) : "";
+  return {
+    cleanedMarkdown,
+    sanitizedHtml:
+      cleanedMarkdown.length > 0
+        ? renderFeedMarkdownToSafeHtml(cleanedMarkdown)
+        : "",
+  };
+}
+
 export interface MaterializeFeedEntryInput {
   readonly spaceId: string;
   readonly sourceId: string;
@@ -304,10 +359,9 @@ export async function materializeFeedEntryDocumentInTx(
   }
 
   const shouldQueueCache = input.entry.needsFullFetch && canonicalUrl !== null;
-  const cleanedMarkdown =
-    input.entry.markdownBody.length > 0
-      ? sanitizeMarkdown(input.entry.markdownBody)
-      : "";
+  const { cleanedMarkdown, sanitizedHtml } = prepareFeedEntrySnapshotContent(
+    input.entry,
+  );
   const extractedImageUrls =
     cleanedMarkdown.length > 0 ? extractMarkdownImageUrls(cleanedMarkdown) : [];
   const feedMediaUrls = shouldQueueCache ? extractedImageUrls.slice(0, 10) : [];
@@ -426,7 +480,7 @@ export async function materializeFeedEntryDocumentInTx(
         spaceId: input.spaceId,
         documentId: created.id,
         markdownContent: cleanedMarkdown,
-        sanitizedHtml: renderFeedMarkdownToSafeHtml(cleanedMarkdown),
+        sanitizedHtml,
         extractedWith: "rss",
         contentHash,
       })
@@ -567,6 +621,18 @@ export async function ingestFeedEntryWithCaptureInTx(
     author: input.entry.author,
     publishedAt: input.entry.publishedAt,
     markdownBody: input.entry.markdownBody,
+    ...(input.entry.bodyFormat === "text"
+      ? {
+          bodyFormat: "text",
+          ...(input.entry.plainTextBody !== undefined
+            ? { plainTextBody: input.entry.plainTextBody }
+            : {}),
+          ...(input.entry.mediaImageUrls !== undefined &&
+          input.entry.mediaImageUrls.length > 0
+            ? { mediaImageUrls: [...input.entry.mediaImageUrls] }
+            : {}),
+        }
+      : {}),
     wordCount: input.entry.wordCount,
     needsFullFetch: input.entry.needsFullFetch,
     defaultProjectId: input.defaultProjectId,
@@ -1407,8 +1473,8 @@ export async function pollFeedSourceCore(
     const allTexts: string[] = [];
 
     for (const entry of selectedEntries) {
-      if (entry.markdownBody.length === 0) continue;
-      const cleaned = sanitizeMarkdown(entry.markdownBody);
+      const { cleanedMarkdown: cleaned } =
+        prepareFeedEntrySnapshotContent(entry);
       if (cleaned.length === 0) continue;
       const entryChunks = chunkMarkdown(cleaned);
       if (entryChunks.length === 0) continue;

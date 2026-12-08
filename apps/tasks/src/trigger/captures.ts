@@ -58,11 +58,11 @@ import {
   parseResendEmailAttachmentList,
   type PersistedSnapshotMediaTarget,
   persistImportBatch,
+  prepareFeedEntrySnapshotContent,
   type RehostStorageClient,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
-  sanitizeMarkdown,
   type StagedEmbeddedMediaBatch,
   stageEmbeddedMediaForBatch,
   TelegramCapturePayloadSchema,
@@ -230,6 +230,9 @@ const RssCapturePayloadSchema = z.object({
   author: z.string().nullable().optional(),
   publishedAt: z.string().nullable().optional(),
   markdownBody: z.string().default(""),
+  bodyFormat: z.enum(["markdown", "text"]).optional(),
+  plainTextBody: z.string().optional(),
+  mediaImageUrls: z.array(z.string()).optional(),
   wordCount: z.number().int().nonnegative().default(0),
   needsFullFetch: z.boolean().default(false),
   defaultProjectId: z.uuid().nullable().optional(),
@@ -1909,8 +1912,24 @@ export async function executeCaptureReplay(
 
     if (provider === "rss") {
       const rss = RssCapturePayloadSchema.parse(loaded.payload);
-      const cleanedMarkdown =
-        rss.markdownBody.length > 0 ? sanitizeMarkdown(rss.markdownBody) : "";
+      const rssEntry = {
+        entryKey: rss.entryKey,
+        title: rss.title,
+        url: rss.url ?? null,
+        author: rss.author ?? null,
+        publishedAt: rss.publishedAt ?? null,
+        markdownBody: rss.markdownBody,
+        ...(rss.bodyFormat !== undefined ? { bodyFormat: rss.bodyFormat } : {}),
+        ...(rss.plainTextBody !== undefined
+          ? { plainTextBody: rss.plainTextBody }
+          : {}),
+        ...(rss.mediaImageUrls !== undefined
+          ? { mediaImageUrls: rss.mediaImageUrls }
+          : {}),
+        wordCount: rss.wordCount,
+        needsFullFetch: rss.needsFullFetch,
+      };
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(rssEntry);
       const rawChunks =
         cleanedMarkdown.length > 0 ? chunkMarkdown(cleanedMarkdown) : [];
       const vectors =
@@ -1946,16 +1965,7 @@ export async function executeCaptureReplay(
             spaceId: payload.spaceId,
             sourceId: rss.sourceId,
             feedUrl: rss.feedUrl,
-            entry: {
-              entryKey: rss.entryKey,
-              title: rss.title,
-              url: rss.url ?? null,
-              author: rss.author ?? null,
-              publishedAt: rss.publishedAt ?? null,
-              markdownBody: rss.markdownBody,
-              wordCount: rss.wordCount,
-              needsFullFetch: rss.needsFullFetch,
-            },
+            entry: rssEntry,
             activeProjectId,
             precomputedChunks,
           });

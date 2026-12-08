@@ -680,7 +680,7 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
           <title>Trailing Backticks Before Fence</title>
           <link rel="alternate" href="https://example.com/posts/backticks" />
           <media:thumbnail url="https://cdn.example/sample.png" />
-          <content type="text">Paragraph ending with literal backticks \`\`\`
+          <content type="text/markdown">Paragraph ending with literal backticks \`\`\`
 \`\`\`
 ![code-sample](https://cdn.example/sample.png)
 \`\`\`
@@ -818,7 +818,7 @@ Intro with unmatched \`
           <link rel="alternate" href="https://example.com/posts/listfence" />
           <media:thumbnail url="https://cdn.example/list-sample.png" />
           <media:thumbnail url="https://cdn.example/bq-inner-sample.png" />
-          <content type="text">- \`\`\`
+          <content type="text/markdown">- \`\`\`
   ![Sample](https://cdn.example/list-sample.png)
   \`\`\`
 
@@ -871,14 +871,14 @@ Next paragraph.]]></description>
           <id>urn:atom:cm-edge:1</id>
           <title>HR Indented Code</title>
           <media:thumbnail url="https://cdn.example/after-hr-code.png" />
-          <content type="text">- - -
+          <content type="text/markdown">- - -
     ![CodeFigure](https://cdn.example/after-hr-code.png)</content>
         </entry>
         <entry>
           <id>urn:atom:cm-edge:2</id>
           <title>Two Dot Continuation</title>
           <media:thumbnail url="https://cdn.example/after-two-dot.png" />
-          <content type="text">Paragraph text.
+          <content type="text/markdown">Paragraph text.
 2. \`\`\`
    ![VisibleFigure](https://cdn.example/after-two-dot.png)</content>
         </entry>

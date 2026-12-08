@@ -15,6 +15,9 @@ export interface ParsedFeedEntry {
   readonly author: string | null;
   readonly publishedAt: string | null;
   readonly markdownBody: string;
+  readonly bodyFormat?: "markdown" | "text";
+  readonly plainTextBody?: string;
+  readonly mediaImageUrls?: readonly string[];
   readonly wordCount: number;
   readonly needsFullFetch: boolean;
 }
@@ -424,6 +427,11 @@ function isAtomHtmlType(rawType: string): boolean {
   );
 }
 
+function isAtomMarkdownType(rawType: string): boolean {
+  const mediaType = rawType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "text/markdown" || mediaType === "text/x-markdown";
+}
+
 function extractAtomContent(
   node: XmlElementLike | undefined,
 ): ExtractedAtomContent | null {
@@ -432,7 +440,7 @@ function extractAtomContent(
   const rawType = rawTypeAttr ?? "text";
   const format: EntryBodyFormat = isAtomHtmlType(rawType)
     ? "html"
-    : rawTypeAttr === null
+    : rawTypeAttr === null || isAtomMarkdownType(rawType)
       ? "auto"
       : "text";
   if (
@@ -2853,8 +2861,11 @@ function extractMarkdownImageDestinations(
 function prependFeedMediaImages(
   markdownBody: string,
   mediaUrls: readonly string[],
+  skipBodyScan = false,
 ): string {
-  const existingImageUrls = extractMarkdownImageDestinations(markdownBody);
+  const existingImageUrls = skipBodyScan
+    ? new Set<string>()
+    : extractMarkdownImageDestinations(markdownBody);
   const toAdd = mediaUrls.filter((url) => !existingImageUrls.has(url));
   if (toAdd.length === 0) return markdownBody;
   const imgLines = toAdd
@@ -3019,6 +3030,8 @@ export function parseFeedDocument(
         entryUrl ??
         siteUrl ??
         feedUrl;
+      const isExplicitPlainText =
+        chosenBody !== null && chosenBody.format === "text";
       const baseMarkdownBody =
         chosenBody !== null
           ? normalizeEntryBody(chosenBody.value, chosenBody.format, bodyBaseUrl)
@@ -3030,6 +3043,7 @@ export function parseFeedDocument(
       const markdownBody = prependFeedMediaImages(
         baseMarkdownBody,
         mediaImageUrls,
+        isExplicitPlainText,
       );
       const wordCount = countWords(baseMarkdownBody);
       const entryKey = deriveEntryKey(
@@ -3041,6 +3055,17 @@ export function parseFeedDocument(
       if (seenKeys.has(entryKey)) continue;
       seenKeys.add(entryKey);
 
+      const plainTextFields: Pick<
+        ParsedFeedEntry,
+        "bodyFormat" | "plainTextBody" | "mediaImageUrls"
+      > = isExplicitPlainText
+        ? {
+            bodyFormat: "text",
+            plainTextBody: baseMarkdownBody,
+            ...(mediaImageUrls.length > 0 ? { mediaImageUrls } : {}),
+          }
+        : {};
+
       entries.push({
         entryKey,
         title: entryTitle,
@@ -3048,6 +3073,7 @@ export function parseFeedDocument(
         author,
         publishedAt,
         markdownBody,
+        ...plainTextFields,
         wordCount,
         needsFullFetch:
           entryUrl !== null &&
