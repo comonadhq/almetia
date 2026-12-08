@@ -475,6 +475,9 @@ function ActiveProjectsSection({
 }: {
   readonly items: readonly TodayProject[];
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    items.map((project) => project.descriptionMarkdown),
+  );
   return (
     <section
       aria-labelledby="today-projects-heading"
@@ -533,6 +536,7 @@ function ActiveProjectsSection({
                     <MarkdownContent
                       content={project.descriptionMarkdown}
                       variant="compact"
+                      resolveMediaUrl={resolveMediaUrl}
                       className="line-clamp-2 text-xs text-muted-foreground"
                     />
                   ) : null}

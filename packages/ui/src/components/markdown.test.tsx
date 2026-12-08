@@ -1362,4 +1362,80 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(passage.querySelector(".katex")).not.toBeNull();
     expect(passage.querySelector("sup")?.textContent).toBe("9/4");
   });
+
+  test("strips external url(...) paint servers in MermaidDiagram, parses math after currency or escaped $, and guards LaTeX in detectLossyMarkdown", () => {
+    const { container: mermaidContainer } = render(
+      <MermaidDiagram
+        code={[
+          "graph TD",
+          "  A[Node] --> B[Target]",
+          "  style A fill:url(https://attacker.example/fill.svg#p),stroke:url(https://attacker.example/stroke.svg#s)",
+        ].join("\n")}
+      />,
+    );
+    expect(mermaidContainer.innerHTML).not.toContain("attacker.example");
+
+    const { container: currencyMd } = render(
+      <MarkdownContent content="Price is $5 and $O(n)$ end. Escaped \$5 and $O(n^2)$ end." />,
+    );
+    expect(currencyMd.querySelectorAll(".katex")).toHaveLength(2);
+    expect(currencyMd.textContent).toContain("Price is $5 and");
+
+    const { container: currencyPassage } = render(
+      <PassageContent text="Price is $5 and $O(n)$ end. Escaped \$5 and $O(n^2)$ end." />,
+    );
+    expect(currencyPassage.querySelectorAll(".katex")).toHaveLength(2);
+    expect(currencyPassage.textContent).toContain("Price is $5 and");
+
+    expect(detectLossyMarkdown("Formula $a_1 + b_2$ here.")).toBe("math");
+    expect(detectLossyMarkdown("$$\n\\frac{1}{2}\n$$")).toBe("math");
+    expect(detectLossyMarkdown("Costs $5 and $10.")).toBeNull();
+
+    const codeCloze =
+      "Run `{{c1::git status}}` or:\n\n```bash\n{{c2::git diff --staged}}\n```";
+    const { container: maskedCode } = render(
+      <MarkdownContent content={codeCloze} clozeMode="masked" />,
+    );
+    expect(maskedCode.textContent).not.toContain("git status");
+    expect(maskedCode.textContent).not.toContain("git diff --staged");
+    expect(maskedCode.querySelectorAll("code").length).toBe(2);
+    expect(
+      maskedCode.querySelectorAll('[data-slot="cloze-blank"]').length,
+    ).toBe(2);
+
+    const { container: revealedCode } = render(
+      <MarkdownContent content={codeCloze} clozeMode="revealed" />,
+    );
+    expect(revealedCode.textContent).toContain("git status");
+    expect(revealedCode.textContent).toContain("git diff --staged");
+    expect(
+      revealedCode.querySelectorAll('code [data-slot="cloze-reveal"]').length,
+    ).toBe(2);
+
+    const mediaId = "22222222-2222-4222-8222-222222222222";
+    const { container: imgView, rerender: rerenderImg } = render(
+      <MarkdownContent
+        content={`![Chart](almetia-media:${mediaId})`}
+        resolveMediaUrl={() => "https://storage.almetia.test/sign/v1.png"}
+      />,
+    );
+    const imgEl = imgView.querySelector("img");
+    expect(imgEl).not.toBeNull();
+    if (imgEl !== null) {
+      fireEvent.error(imgEl);
+    }
+    expect(imgView.querySelector("img")).toBeNull();
+    expect(
+      imgView.querySelector('[data-slot="markdown-media-placeholder"]'),
+    ).not.toBeNull();
+    rerenderImg(
+      <MarkdownContent
+        content={`![Chart](almetia-media:${mediaId})`}
+        resolveMediaUrl={() => "https://storage.almetia.test/sign/v2.png"}
+      />,
+    );
+    expect(imgView.querySelector("img")?.getAttribute("src")).toBe(
+      "https://storage.almetia.test/sign/v2.png",
+    );
+  });
 });

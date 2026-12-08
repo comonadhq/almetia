@@ -98,6 +98,7 @@ import {
   formatSourceLabel,
   membershipBadgeVariant,
 } from "@/lib/portal-m2";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { downloadExportZip } from "@/lib/zip";
 
 type LoadStatus = "loading" | "ready" | "not_found" | "error";
@@ -597,6 +598,7 @@ function ProjectHighlightsSection({
   enrolledHighlightIds,
   busyEnrolmentKey,
   busyKey,
+  resolveMediaUrl,
   onToggleEnrolment,
   onRemove,
 }: {
@@ -605,6 +607,7 @@ function ProjectHighlightsSection({
   readonly enrolledHighlightIds: ReadonlySet<string>;
   readonly busyEnrolmentKey: string | null;
   readonly busyKey: string | null;
+  readonly resolveMediaUrl: (mediaId: string) => string | null;
   readonly onToggleEnrolment: (
     subject: LearningSubject,
     enrol: boolean,
@@ -692,6 +695,7 @@ function ProjectHighlightsSection({
                       <MarkdownContent
                         content={hl.note}
                         variant="compact"
+                        resolveMediaUrl={resolveMediaUrl}
                         className="text-sm text-muted-foreground"
                       />
                     ) : null}
@@ -729,6 +733,7 @@ function ProjectNotesSection({
   enrolledNoteIds,
   busyEnrolmentKey,
   busyKey,
+  resolveMediaUrl,
   onToggleEnrolment,
   onRemove,
 }: {
@@ -736,6 +741,7 @@ function ProjectNotesSection({
   readonly enrolledNoteIds: ReadonlySet<string>;
   readonly busyEnrolmentKey: string | null;
   readonly busyKey: string | null;
+  readonly resolveMediaUrl: (mediaId: string) => string | null;
   readonly onToggleEnrolment: (
     subject: LearningSubject,
     enrol: boolean,
@@ -781,6 +787,7 @@ function ProjectNotesSection({
                           <MarkdownContent
                             content={note.bodyMarkdown}
                             variant="compact"
+                            resolveMediaUrl={resolveMediaUrl}
                             className="mt-1 line-clamp-3 text-sm text-muted-foreground"
                           />
                         ) : null}
@@ -989,6 +996,15 @@ export default function ProjectDetailPage() {
   const [deleting, setDeleting] = useState(false);
   const [detailGuard] = useState(() =>
     createLatestRequestGuard<string>(projectId),
+  );
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    detail === null
+      ? []
+      : [
+          detail.project.descriptionMarkdown,
+          ...detail.highlights.map((hl) => hl.note),
+          ...detail.notes.map((note) => note.bodyMarkdown),
+        ],
   );
 
   const loadDetailForId = useCallback(
@@ -1459,6 +1475,7 @@ export default function ProjectDetailPage() {
         {detail.project.descriptionMarkdown.trim().length > 0 ? (
           <MarkdownContent
             content={detail.project.descriptionMarkdown}
+            resolveMediaUrl={resolveMediaUrl}
             className="max-w-3xl text-sm leading-relaxed text-muted-foreground"
           />
         ) : null}
@@ -1535,6 +1552,7 @@ export default function ProjectDetailPage() {
         enrolledHighlightIds={enrolledHighlightIds}
         busyEnrolmentKey={busyEnrolmentKey}
         busyKey={busyKey}
+        resolveMediaUrl={resolveMediaUrl}
         onToggleEnrolment={(subject, enrol) =>
           void handleToggleEnrolment(subject, enrol)
         }
@@ -1546,6 +1564,7 @@ export default function ProjectDetailPage() {
         enrolledNoteIds={enrolledNoteIds}
         busyEnrolmentKey={busyEnrolmentKey}
         busyKey={busyKey}
+        resolveMediaUrl={resolveMediaUrl}
         onToggleEnrolment={(subject, enrol) =>
           void handleToggleEnrolment(subject, enrol)
         }

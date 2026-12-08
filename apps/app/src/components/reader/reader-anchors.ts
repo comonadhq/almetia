@@ -187,6 +187,10 @@ export function buildBlockSegments(
   }
 
   const blockInlineSpans: ReaderInlineStyleSpan[] = [];
+  const atomicMathRanges: {
+    readonly startOffset: number;
+    readonly endOffset: number;
+  }[] = [];
   if (block.inlineSpans !== undefined) {
     for (const span of block.inlineSpans) {
       const start = Math.max(block.startOffset, span.startOffset);
@@ -195,10 +199,25 @@ export function buildBlockSegments(
         blockInlineSpans.push(span);
         points.add(start);
         points.add(end);
+        if (span.math !== undefined) {
+          atomicMathRanges.push({ startOffset: start, endOffset: end });
+        }
       }
     }
     if (blockInlineSpans.length > 1) {
       blockInlineSpans.sort((a, b) => a.startOffset - b.startOffset);
+    }
+  }
+
+  if (atomicMathRanges.length > 0) {
+    for (const pt of Array.from(points)) {
+      if (
+        atomicMathRanges.some(
+          (range) => pt > range.startOffset && pt < range.endOffset,
+        )
+      ) {
+        points.delete(pt);
+      }
     }
   }
 
@@ -224,8 +243,8 @@ export function buildBlockSegments(
     const candidateMatch = blockMatches[matchCursor];
     const coveringMatch =
       candidateMatch !== undefined &&
-      candidateMatch.startOffset <= segStart &&
-      candidateMatch.endOffset >= segEnd
+      candidateMatch.startOffset < segEnd &&
+      candidateMatch.endOffset > segStart
         ? candidateMatch
         : undefined;
 
@@ -233,7 +252,7 @@ export function buildBlockSegments(
       blockHighlights.length === 0
         ? []
         : blockHighlights.filter(
-            (span) => span.startOffset <= segStart && span.endOffset >= segEnd,
+            (span) => span.startOffset < segEnd && span.endOffset > segStart,
           );
     const coveringHighlight = coveringHighlights[0];
 

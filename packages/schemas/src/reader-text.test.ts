@@ -608,6 +608,42 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(mermaidBlock?.text).toBe("graph TD\n  A --> B");
   });
 
+  test("terminates cleanly on unclosed $$ fences and keeps formatted inline image alt bounds exact", () => {
+    const unclosedSolo = projectMarkdownToReaderText("$$\nhello");
+    expect(unclosedSolo.blocks.length).toBeGreaterThan(0);
+    expect(unclosedSolo.plainText).toContain("hello");
+
+    const unclosedAfterProse = projectMarkdownToReaderText("Intro\n$$\nhello");
+    expect(unclosedAfterProse.plainText).toContain("Intro");
+    expect(unclosedAfterProse.plainText).toContain("hello");
+
+    const formattedAlt = projectMarkdownToReaderText(
+      "Before ![**bold alt** and `code`](almetia-media:11111111-1111-4111-8111-111111111111) after.",
+    );
+    const block = formattedAlt.blocks[0];
+    expect(block?.text).toBe("Before bold alt and code after.");
+    const slot = formattedAlt.media[0];
+    expect(slot?.alt).toBe("bold alt and code");
+    expect(slot?.placement).toBe("inline");
+    if (block !== undefined && slot !== undefined) {
+      expect(
+        block.text.slice(
+          slot.anchorOffset - block.startOffset,
+          slot.anchorOffset - block.startOffset + slot.alt.length,
+        ),
+      ).toBe(slot.alt);
+      const segments = segmentReaderBlock(block, formattedAlt.media);
+      expect(segments.map((seg) => seg.kind)).toEqual([
+        "text",
+        "media",
+        "text",
+      ]);
+      expect(segments[2]?.kind === "text" ? segments[2].text : "").toBe(
+        " after.",
+      );
+    }
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({

@@ -26,7 +26,7 @@ export interface ReaderMediaFigureProps {
   readonly slot: ReaderMediaSlot;
   readonly resolved: ResolvedReaderMediaItem | undefined;
   readonly loading: boolean;
-  readonly onRequestRefreshUrl?: (mediaId: string) => Promise<void>;
+  readonly onRequestRefreshUrl?: (mediaId: string) => Promise<string | null>;
   readonly caption?: ReactNode;
   readonly inline?: boolean;
 }
@@ -93,11 +93,11 @@ export function ReaderMediaFigure({
   inline = false,
 }: ReaderMediaFigureProps) {
   const [zoomOpen, setZoomOpen] = useState(false);
-  const retriedUrlRef = useRef<string | null>(null);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const retriedMediaIdRef = useRef<string | null>(null);
+  const [failedMediaId, setFailedMediaId] = useState<string | null>(null);
 
   const activeUrl = resolved?.signedUrl ?? null;
-  const hasFailed = activeUrl !== null && failedUrl === activeUrl;
+  const hasFailed = activeUrl !== null && failedMediaId === slot.mediaId;
   const altLabel =
     slot.alt.trim().length > 0 ? slot.alt.trim() : "Document image";
   const imgWidth = resolved?.width ?? undefined;
@@ -106,14 +106,24 @@ export function ReaderMediaFigure({
   function handleImageError() {
     if (activeUrl === null) return;
     if (
-      retriedUrlRef.current !== activeUrl &&
+      retriedMediaIdRef.current !== slot.mediaId &&
       onRequestRefreshUrl !== undefined
     ) {
-      retriedUrlRef.current = activeUrl;
-      void onRequestRefreshUrl(slot.mediaId);
+      retriedMediaIdRef.current = slot.mediaId;
+      const failedAttemptUrl = activeUrl;
+      const targetMediaId = slot.mediaId;
+      void onRequestRefreshUrl(targetMediaId)
+        .then((nextUrl) => {
+          if (nextUrl === null || nextUrl === failedAttemptUrl) {
+            setFailedMediaId(targetMediaId);
+          }
+        })
+        .catch(() => {
+          setFailedMediaId(targetMediaId);
+        });
       return;
     }
-    setFailedUrl(activeUrl);
+    setFailedMediaId(slot.mediaId);
   }
 
   if (inline) {

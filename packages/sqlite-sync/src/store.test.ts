@@ -4758,4 +4758,265 @@ describe("@almetia/sqlite-sync", () => {
     ).toBe("/cache/media-fresh.png");
     store.close();
   });
+
+  test("deduplicates shared local_path bytes across mediaIds and reclaims orphaned media when a Document is tombstoned", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 800 });
+    store.initSchema();
+
+    const spaceId = "space-media-reclaim";
+    const t1 = "2026-12-08T10:00:00.000Z";
+    const t2 = "2026-12-08T10:05:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-tomb",
+          spaceId,
+          kind: "web",
+          title: "Tombstone Me",
+          author: null,
+          canonicalUrl: "https://example.com/tomb",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-tomb",
+        spaceId,
+        documentId: "doc-tomb",
+        markdownContent: "A".repeat(40),
+        extractedWith: "defuddle",
+        contentHash: "hash-tomb",
+        syncSeq: 2,
+        syncXid: 10,
+        capturedAt: t1,
+        deletedAt: null,
+      },
+      { nowIso: t1 },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-tomb",
+        mediaId: "media-a",
+        spaceId,
+        localPath: "/cache/shared-by-hash.png",
+        mimeType: "image/png",
+        byteSize: 600,
+        width: 800,
+        height: 400,
+      },
+      { nowIso: t1 },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-tomb",
+        mediaId: "media-b",
+        spaceId,
+        localPath: "/cache/shared-by-hash.png",
+        mimeType: "image/png",
+        byteSize: 600,
+        width: 800,
+        height: 400,
+      },
+      { nowIso: t1 },
+    );
+
+    expect(store.getSnapshotCacheStats().mediaBytes).toBe(600);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+
+    store.applyDelta({
+      cursorXid: 11,
+      cursorSeq: 3,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-tomb",
+          spaceId,
+          kind: "web",
+          title: "Tombstone Me",
+          author: null,
+          canonicalUrl: "https://example.com/tomb",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 3,
+          syncXid: 11,
+          updatedAt: t2,
+          deletedAt: t2,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    const reclaimReport = store.evictSnapshotsToCap({ nowIso: t2 });
+    expect(reclaimReport.evictedMediaPaths).toEqual([
+      "/cache/shared-by-hash.png",
+    ]);
+    expect(store.listPendingMediaDeletes()).toEqual([
+      "/cache/shared-by-hash.png",
+    ]);
+    store.acknowledgeMediaDeletes(["/cache/shared-by-hash.png"]);
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.getSnapshotCacheStats().mediaBytes).toBe(0);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+
+    store.applyDelta({
+      cursorXid: 12,
+      cursorSeq: 4,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-auto-evict",
+          spaceId,
+          kind: "web",
+          title: "Archived With Media",
+          author: null,
+          canonicalUrl: "https://example.com/archived",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 4,
+          syncXid: 12,
+          updatedAt: t2,
+          deletedAt: null,
+        },
+        {
+          id: "doc-incoming",
+          spaceId,
+          kind: "web",
+          title: "Incoming Unread",
+          author: null,
+          canonicalUrl: "https://example.com/incoming",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 12,
+          updatedAt: t2,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-auto-evict",
+        spaceId,
+        documentId: "doc-auto-evict",
+        markdownContent: "X".repeat(100),
+        extractedWith: "defuddle",
+        contentHash: "hash-auto-evict",
+        syncSeq: 6,
+        syncXid: 12,
+        capturedAt: t2,
+        deletedAt: null,
+      },
+      { nowIso: t2, pinDocument: false },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-auto-evict",
+        mediaId: "media-auto",
+        spaceId,
+        localPath: "/cache/auto-evicted.png",
+        mimeType: "image/png",
+        byteSize: 600,
+        width: 400,
+        height: 200,
+      },
+      { nowIso: t2, pinDocument: false },
+    );
+
+    store.applyDelta({
+      cursorXid: 13,
+      cursorSeq: 7,
+      hasMore: false,
+      documents: [],
+      snapshots: [
+        {
+          id: "snap-incoming",
+          spaceId,
+          documentId: "doc-incoming",
+          markdownContent: "Y".repeat(200),
+          extractedWith: "defuddle",
+          contentHash: "hash-incoming",
+          syncSeq: 7,
+          syncXid: 13,
+          capturedAt: t2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    expect(store.listPendingMediaDeletes()).toEqual([
+      "/cache/auto-evicted.png",
+    ]);
+    expect(store.evictSnapshotsToCap({ nowIso: t2 }).evictedMediaPaths).toEqual(
+      ["/cache/auto-evicted.png"],
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-incoming",
+        mediaId: "media-auto-reused",
+        spaceId,
+        localPath: "/cache/auto-evicted.png",
+        mimeType: "image/png",
+        byteSize: 500,
+        width: 400,
+        height: 200,
+      },
+      { nowIso: t2 },
+    );
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    store.close();
+  });
 });

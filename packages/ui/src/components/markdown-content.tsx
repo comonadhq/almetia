@@ -9,6 +9,7 @@ import {
   type ReactElement,
   type ReactNode,
   useContext,
+  useState,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -32,9 +33,153 @@ const ALMETIA_MEDIA_URI_RE =
 const SAFE_FRAGMENT_RE = /^#[A-Za-z0-9._-]+$/;
 const CURRENCY_INLINE_MATH_RE = /^\d[\d,.]*\s+[A-Za-z]{2,}/;
 
+function countBackslashesBefore(text: string, index: number): number {
+  let count = 0;
+  let i = index - 1;
+  while (i >= 0 && text[i] === "\\") {
+    count += 1;
+    i -= 1;
+  }
+  return count;
+}
+
+function escapeCurrencyDollarsInSegment(segment: string): string {
+  if (!segment.includes("$")) return segment;
+  let out = "";
+  let i = 0;
+  while (i < segment.length) {
+    if (segment[i] !== "$") {
+      out += segment[i];
+      i += 1;
+      continue;
+    }
+    if (countBackslashesBefore(segment, i) % 2 === 1) {
+      out += "$";
+      i += 1;
+      continue;
+    }
+    if (segment[i + 1] === "$") {
+      const closeDouble = segment.indexOf("$$", i + 2);
+      if (closeDouble !== -1) {
+        out += segment.slice(i, closeDouble + 2);
+        i = closeDouble + 2;
+        continue;
+      }
+      out += "$$";
+      i += 2;
+      continue;
+    }
+    const lineEnd = segment.indexOf("\n", i + 1);
+    const searchLimit = lineEnd === -1 ? segment.length : lineEnd;
+    let nextDollar = -1;
+    for (let j = i + 1; j < searchLimit; j += 1) {
+      if (segment[j] === "$" && countBackslashesBefore(segment, j) % 2 === 0) {
+        nextDollar = j;
+        break;
+      }
+    }
+    if (nextDollar === -1) {
+      out += "$";
+      i += 1;
+      continue;
+    }
+    const candidate = segment.slice(i + 1, nextDollar);
+    const looksLikeCurrency =
+      CURRENCY_INLINE_MATH_RE.test(candidate) ||
+      /^\d[\d,.]*(?:\s|$)/.test(candidate);
+    if (
+      looksLikeCurrency &&
+      !/[\\^_{}=+\-*/()[\]<>]/.test(
+        candidate.slice(
+          0,
+          candidate.indexOf(" ") === -1
+            ? candidate.length
+            : candidate.indexOf(" "),
+        ),
+      ) &&
+      CURRENCY_INLINE_MATH_RE.test(candidate)
+    ) {
+      out += "\\$";
+      i += 1;
+      continue;
+    }
+    if (/^\s|\s$/.test(candidate) && candidate.trim().length > 0) {
+      out += "\\$";
+      i += 1;
+      continue;
+    }
+    out += segment.slice(i, nextDollar + 1);
+    i = nextDollar + 1;
+  }
+  return out;
+}
+
+function escapeCurrencyDollarsOutsideCode(markdown: string): string {
+  if (!markdown.includes("$")) return markdown;
+  const lines = markdown.split("\n");
+  const outLines: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (fenceChar === null) {
+      const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (openMatch?.[1] !== undefined) {
+        const ch = openMatch[1][0];
+        if (ch === "`" || ch === "~") {
+          fenceChar = ch;
+          fenceLen = openMatch[1].length;
+        }
+        outLines.push(line);
+        continue;
+      }
+    } else {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      outLines.push(line);
+      continue;
+    }
+
+    if (!line.includes("$")) {
+      outLines.push(line);
+      continue;
+    }
+    let processed = "";
+    let cursor = 0;
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === "`" && countBackslashesBefore(line, i) % 2 === 0) {
+        let ticks = 0;
+        while (i + ticks < line.length && line[i + ticks] === "`") {
+          ticks += 1;
+        }
+        const closeTick = line.indexOf("`".repeat(ticks), i + ticks);
+        if (closeTick !== -1) {
+          processed += escapeCurrencyDollarsInSegment(line.slice(cursor, i));
+          processed += line.slice(i, closeTick + ticks);
+          i = closeTick + ticks;
+          cursor = i;
+          continue;
+        }
+        i += ticks;
+        continue;
+      }
+      i += 1;
+    }
+    processed += escapeCurrencyDollarsInSegment(line.slice(cursor));
+    outLines.push(processed);
+  }
+  return outLines.join("\n");
+}
+
 interface MdastNodeLike {
   type: string;
   value?: string;
+  lang?: string | null | undefined;
   children?: MdastNodeLike[];
   data?: Record<string, unknown>;
 }
@@ -144,13 +289,17 @@ function remarkSafeInlineSupSub() {
 const CLOZE_OPEN_RE = /\{\{c\d+::/g;
 const CLOZE_PILL_CLASS =
   "rounded-material-small bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground";
+const CLOZE_CODE_PILL_CLASS =
+  "rounded-material-small bg-highlight px-1 py-0.5 font-mono font-semibold text-highlight-foreground";
 
 export type MarkdownClozeMode = "masked" | "revealed";
 
 function buildClozeSpanNode(
   mode: MarkdownClozeMode,
   innerNodes: MdastNodeLike[],
+  inCode = false,
 ): MdastNodeLike {
+  const pillClass = inCode ? CLOZE_CODE_PILL_CLASS : CLOZE_PILL_CLASS;
   if (mode === "masked") {
     return {
       type: "cloze",
@@ -158,7 +307,7 @@ function buildClozeSpanNode(
         hName: "span",
         hProperties: {
           "data-slot": "cloze-blank",
-          className: CLOZE_PILL_CLASS,
+          className: pillClass,
         },
       },
       children: [{ type: "text", value: "[...]" }],
@@ -170,11 +319,93 @@ function buildClozeSpanNode(
       hName: "span",
       hProperties: {
         "data-slot": "cloze-reveal",
-        className: CLOZE_PILL_CLASS,
+        className: pillClass,
       },
     },
     children: innerNodes,
   };
+}
+
+function splitClozeValueNodes(
+  value: string,
+  mode: MarkdownClozeMode,
+  inCode: boolean,
+): MdastNodeLike[] {
+  const out: MdastNodeLike[] = [];
+  let pos = 0;
+  while (pos < value.length) {
+    CLOZE_OPEN_RE.lastIndex = pos;
+    const match = CLOZE_OPEN_RE.exec(value);
+    if (match === null) {
+      out.push({ type: "text", value: value.slice(pos) });
+      break;
+    }
+    const contentStart = match.index + match[0].length;
+    const closeIdx = value.indexOf("}}", contentStart);
+    if (closeIdx === -1) {
+      out.push({ type: "text", value: value.slice(pos) });
+      break;
+    }
+    if (match.index > pos) {
+      out.push({ type: "text", value: value.slice(pos, match.index) });
+    }
+    const answerText = value.slice(contentStart, closeIdx);
+    out.push(
+      buildClozeSpanNode(
+        mode,
+        answerText.length > 0 ? [{ type: "text", value: answerText }] : [],
+        inCode,
+      ),
+    );
+    pos = closeIdx + 2;
+  }
+  return out;
+}
+
+function transformClozeCodeNode(
+  child: MdastNodeLike,
+  mode: MarkdownClozeMode,
+): MdastNodeLike {
+  if (typeof child.value !== "string" || !child.value.includes("{{c")) {
+    return child;
+  }
+  if (child.type === "inlineCode") {
+    const split = splitClozeValueNodes(child.value, mode, true);
+    if (split.some((part) => part.type === "cloze")) {
+      return {
+        type: "clozeInlineCode",
+        data: { hName: "code" },
+        children: split,
+      };
+    }
+    return child;
+  }
+  if (child.type === "code") {
+    const lang = typeof child.lang === "string" ? child.lang.toLowerCase() : "";
+    if (lang === "mermaid" || lang === "math" || lang === "latex") {
+      return child;
+    }
+    const split = splitClozeValueNodes(child.value, mode, true);
+    if (split.some((part) => part.type === "cloze")) {
+      return {
+        type: "clozeCodeBlock",
+        data: { hName: "pre" },
+        children: [
+          {
+            type: "clozeCode",
+            data: {
+              hName: "code",
+              ...(lang.length > 0
+                ? { hProperties: { className: [`language-${lang}`] } }
+                : {}),
+            },
+            children: split,
+          },
+        ],
+      };
+    }
+  }
+  return child;
 }
 
 function transformClozeTree(
@@ -232,11 +463,15 @@ function transformClozeTree(
       continue;
     }
 
-    transformClozeTree(child, mode);
+    const transformedChild =
+      child.type === "inlineCode" || child.type === "code"
+        ? transformClozeCodeNode(child, mode)
+        : child;
+    transformClozeTree(transformedChild, mode);
     if (openCloze !== null) {
-      openCloze.nodes.push(child);
+      openCloze.nodes.push(transformedChild);
     } else {
-      nextChildren.push(child);
+      nextChildren.push(transformedChild);
     }
   }
 
@@ -303,19 +538,21 @@ function MarkdownImageFallback({
   readonly resolveMediaUrl?: MarkdownContentProps["resolveMediaUrl"];
 }): ReactElement {
   const insideLink = useContext(InsideMarkdownLinkContext);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const rawSrc = typeof src === "string" ? src.trim() : "";
   const mediaMatch = ALMETIA_MEDIA_URI_RE.exec(rawSrc);
   const label =
     typeof alt === "string" && alt.trim().length > 0 ? alt.trim() : "Image";
   if (mediaMatch !== null && mediaMatch[1] !== undefined) {
     const resolved = resolveMediaUrl?.(mediaMatch[1].toLowerCase()) ?? null;
-    if (resolved !== null && isHttpUrl(resolved)) {
+    if (resolved !== null && isHttpUrl(resolved) && failedSrc !== resolved) {
       return (
         <img
           src={resolved}
           alt={label}
           loading="lazy"
           referrerPolicy="no-referrer"
+          onError={() => setFailedSrc(resolved)}
           className="my-2 max-w-full rounded-material-base border border-border bg-white p-1"
         />
       );
@@ -862,7 +1099,7 @@ export function renderMarkdownAst(props: MarkdownContentProps): ReactElement {
         }}
         components={components}
       >
-        {content}
+        {escapeCurrencyDollarsOutsideCode(content)}
       </Markdown>
     </div>
   );
@@ -873,8 +1110,7 @@ export function MarkdownContent(props: MarkdownContentProps): ReactElement {
   return renderMarkdownAst(props);
 }
 
-const PASSAGE_TOKEN_RE =
-  /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$|<(sup|sub)>([^<]+)<\/\3>/gi;
+const PASSAGE_SUP_SUB_AT_RE = /^<(sup|sub)>([^<]+)<\/\1>/i;
 
 /** Renders a verbatim Highlight passage keeping Markdown punctuation literal while rendering KaTeX math and safe sup/sub. */
 export function PassageContent({
@@ -886,60 +1122,124 @@ export function PassageContent({
     return <>{text}</>;
   }
   const nodes: ReactNode[] = [];
-  let cursor = 0;
+  let plainBuffer = "";
   let keyIdx = 0;
-  PASSAGE_TOKEN_RE.lastIndex = 0;
-  for (const match of text.matchAll(PASSAGE_TOKEN_RE)) {
-    const start = match.index ?? 0;
-    const raw = match[0];
-    const displayLatex = match[1];
-    const inlineLatex = match[2];
-    const tag = match[3]?.toLowerCase();
-    const tagBody = match[4];
+  let i = 0;
 
-    if (
-      inlineLatex !== undefined &&
-      (CURRENCY_INLINE_MATH_RE.test(inlineLatex) ||
-        /^\s|\s$/.test(inlineLatex) ||
-        (start > 0 && text[start - 1] === "\\"))
-    ) {
+  const flushPlain = () => {
+    if (plainBuffer.length > 0) {
+      nodes.push(<Fragment key={`t-${keyIdx}`}>{plainBuffer}</Fragment>);
+      keyIdx += 1;
+      plainBuffer = "";
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "<") {
+      const tagMatch = PASSAGE_SUP_SUB_AT_RE.exec(text.slice(i));
+      if (tagMatch !== null) {
+        const tag = tagMatch[1]?.toLowerCase();
+        const body = tagMatch[2] ?? "";
+        flushPlain();
+        if (tag === "sup") {
+          nodes.push(<sup key={`sup-${keyIdx}`}>{body}</sup>);
+        } else {
+          nodes.push(<sub key={`sub-${keyIdx}`}>{body}</sub>);
+        }
+        keyIdx += 1;
+        i += tagMatch[0].length;
+        continue;
+      }
+      plainBuffer += ch;
+      i += 1;
       continue;
     }
 
-    if (start > cursor) {
-      nodes.push(
-        <Fragment key={`t-${keyIdx}`}>{text.slice(cursor, start)}</Fragment>,
-      );
-      keyIdx += 1;
+    if (ch === "$") {
+      if (countBackslashesBefore(text, i) % 2 === 1) {
+        plainBuffer += ch;
+        i += 1;
+        continue;
+      }
+      if (text[i + 1] === "$") {
+        const closeDouble = text.indexOf("$$", i + 2);
+        if (closeDouble !== -1) {
+          const displayLatex = text.slice(i + 2, closeDouble).trim();
+          if (displayLatex.length > 0) {
+            flushPlain();
+            nodes.push(
+              <MathFormula
+                key={`dm-${keyIdx}`}
+                latex={displayLatex}
+                displayMode
+              />,
+            );
+            keyIdx += 1;
+            i = closeDouble + 2;
+            continue;
+          }
+        }
+        plainBuffer += "$$";
+        i += 2;
+        continue;
+      }
+
+      const nextCh = text[i + 1];
+      if (
+        nextCh === undefined ||
+        nextCh === " " ||
+        nextCh === "\t" ||
+        nextCh === "\n"
+      ) {
+        plainBuffer += ch;
+        i += 1;
+        continue;
+      }
+
+      const lineEnd = text.indexOf("\n", i + 1);
+      const limit = lineEnd === -1 ? text.length : lineEnd;
+      let closeIdx = -1;
+      for (let j = i + 2; j < limit; j += 1) {
+        if (
+          text[j] === "$" &&
+          countBackslashesBefore(text, j) % 2 === 0 &&
+          text[j + 1] !== "$"
+        ) {
+          const prev = text[j - 1];
+          const after = text[j + 1];
+          if (
+            prev !== " " &&
+            prev !== "\t" &&
+            !(after !== undefined && after >= "0" && after <= "9")
+          ) {
+            closeIdx = j;
+            break;
+          }
+        }
+      }
+      if (closeIdx !== -1) {
+        const inlineLatex = text.slice(i + 1, closeIdx);
+        if (
+          inlineLatex.length > 0 &&
+          !CURRENCY_INLINE_MATH_RE.test(inlineLatex)
+        ) {
+          flushPlain();
+          nodes.push(<MathFormula key={`im-${keyIdx}`} latex={inlineLatex} />);
+          keyIdx += 1;
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      plainBuffer += ch;
+      i += 1;
+      continue;
     }
 
-    if (displayLatex !== undefined && displayLatex.trim().length > 0) {
-      nodes.push(
-        <MathFormula
-          key={`dm-${keyIdx}`}
-          latex={displayLatex.trim()}
-          displayMode
-        />,
-      );
-      keyIdx += 1;
-    } else if (inlineLatex !== undefined) {
-      nodes.push(<MathFormula key={`im-${keyIdx}`} latex={inlineLatex} />);
-      keyIdx += 1;
-    } else if (tag === "sup" && tagBody !== undefined) {
-      nodes.push(<sup key={`sup-${keyIdx}`}>{tagBody}</sup>);
-      keyIdx += 1;
-    } else if (tag === "sub" && tagBody !== undefined) {
-      nodes.push(<sub key={`sub-${keyIdx}`}>{tagBody}</sub>);
-      keyIdx += 1;
-    } else {
-      nodes.push(<Fragment key={`r-${keyIdx}`}>{raw}</Fragment>);
-      keyIdx += 1;
-    }
-    cursor = start + raw.length;
+    plainBuffer += ch;
+    i += 1;
   }
 
-  if (cursor < text.length) {
-    nodes.push(<Fragment key={`end-${keyIdx}`}>{text.slice(cursor)}</Fragment>);
-  }
+  flushPlain();
   return <>{nodes}</>;
 }

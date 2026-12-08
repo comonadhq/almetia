@@ -4257,7 +4257,7 @@ async function runDefuddle(html: string, url: string) {
     separateMarkdown: true,
   });
   const allowEmbeddedPlaceholders = embeddedByPlaceholder.size > 0;
-  const markdown = sanitizeMarkdown(result.contentMarkdown ?? "", {
+  let markdown = sanitizeMarkdown(result.contentMarkdown ?? "", {
     allowEmbeddedPlaceholders,
   });
   const usedEmbedded: ExtractedEmbeddedMedia[] = [];
@@ -4272,6 +4272,9 @@ async function runDefuddle(html: string, url: string) {
         seen.add(occ.url);
         usedEmbedded.push(asset);
       }
+    }
+    if (usedEmbedded.length === 0) {
+      markdown = stripUnresolvedEmbeddedImagePlaceholders(markdown);
     }
   }
   return {

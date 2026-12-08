@@ -62,6 +62,11 @@ export const localDocumentMedia = sqliteTable("document_media_cache", {
   lastAccessedAt: text("last_accessed_at").notNull().default(""),
 });
 
+export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
+  localPath: text("local_path").primaryKey(),
+  queuedAt: text("queued_at").notNull(),
+});
+
 export const UpsertDocumentMediaCacheInputSchema = z.object({
   documentId: z.string().min(1),
   mediaId: z.string().min(1),
@@ -543,6 +548,11 @@ create table if not exists document_media_cache (
 
 create index if not exists idx_document_media_cache_media_id
   on document_media_cache (media_id);
+
+create table if not exists pending_media_deletes (
+  local_path text primary key,
+  queued_at text not null
+);
 
 create table if not exists highlights (
   id text primary key,

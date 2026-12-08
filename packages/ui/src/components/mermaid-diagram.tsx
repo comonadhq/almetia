@@ -39,6 +39,17 @@ interface HastNodeLike {
 
 const CSS_IMPORT_RULE_RE =
   /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;\n]*;?/gi;
+const CSS_URL_RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi;
+const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+
+function sanitizeSvgCssValue(raw: string): string {
+  return raw
+    .replace(CSS_IMPORT_RULE_RE, "")
+    .replace(CSS_URL_RE, (_full, _quote: string, target: string) => {
+      const trimmed = target.trim();
+      return SAFE_FRAGMENT_REF_RE.test(trimmed) ? `url(${trimmed})` : "none";
+    });
+}
 
 function isHastNodeLike(value: unknown): value is HastNodeLike {
   return (
@@ -55,6 +66,22 @@ function stripUnsafeSvgHastNodes(node: HastNodeLike): void {
       const lower = key.toLowerCase();
       if (lower.startsWith("on")) {
         delete node.properties[key];
+        continue;
+      }
+      const val = node.properties[key];
+      if (
+        lower === "href" ||
+        lower === "xlink:href" ||
+        lower === "xlinkhref" ||
+        lower === "src"
+      ) {
+        if (typeof val !== "string" || !SAFE_FRAGMENT_REF_RE.test(val.trim())) {
+          delete node.properties[key];
+        }
+        continue;
+      }
+      if (typeof val === "string" && /url\(/i.test(val)) {
+        node.properties[key] = sanitizeSvgCssValue(val);
       }
     }
   }
@@ -73,7 +100,7 @@ function stripUnsafeSvgHastNodes(node: HastNodeLike): void {
       child.type === "text" &&
       typeof child.value === "string"
     ) {
-      child.value = child.value.replace(CSS_IMPORT_RULE_RE, "");
+      child.value = sanitizeSvgCssValue(child.value);
       continue;
     }
     if (

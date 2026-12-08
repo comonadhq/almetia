@@ -2962,6 +2962,27 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         reason: "queued",
         documentId: docExplicit.documentId,
       });
+
+      await spaceDb.client`
+        update public.documents
+        set kind = 'book',
+            fetch_status = 'ready'
+        where id = ${docExplicit.documentId}::uuid
+      `;
+      const restRefreshNonWeb = await app.request("/v1/documents/refresh", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ documentId: docExplicit.documentId }),
+      });
+      expect(restRefreshNonWeb.status).toBe(200);
+      expect(await restRefreshNonWeb.json()).toEqual({
+        queued: false,
+        reason: "not_web",
+        documentId: docExplicit.documentId,
+      });
     } finally {
       await spaceDb.client`delete from auth.users where id = ${USER_REHOST}`;
     }

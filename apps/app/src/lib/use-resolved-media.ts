@@ -40,6 +40,8 @@ export function useResolvedMarkdownMedia(
   const mediaKey = mediaIds.join(",");
   const ownerId = options?.ownerId;
   const [urlById, setUrlById] = useState<Readonly<Record<string, string>>>({});
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [nextRefreshAtMs, setNextRefreshAtMs] = useState<number | null>(null);
 
   const stableIds = useMemo(
     () => (mediaKey.length > 0 ? mediaKey.split(",") : []),
@@ -48,6 +50,7 @@ export function useResolvedMarkdownMedia(
 
   useEffect(() => {
     if (stableIds.length === 0) {
+      setNextRefreshAtMs(null);
       return;
     }
     let cancelled = false;
@@ -55,6 +58,7 @@ export function useResolvedMarkdownMedia(
     for (let i = 0; i < stableIds.length; i += MAX_MEDIA_RESOLVE_IDS) {
       chunks.push(stableIds.slice(i, i + MAX_MEDIA_RESOLVE_IDS));
     }
+    const fetchedAtMs = Date.now();
     const client = createApiClient(
       ownerId !== undefined && ownerId !== null
         ? { expectedOwnerId: ownerId }
@@ -64,18 +68,60 @@ export function useResolvedMarkdownMedia(
       .then((results) => {
         if (cancelled) return;
         const next: Record<string, string> = {};
+        let earliestExpiresAtMs: number | null = null;
         for (const res of results) {
           for (const item of res.items) {
             next[item.mediaId.toLowerCase()] = item.url;
+            const parsedExpiry = Date.parse(item.expiresAt);
+            if (
+              Number.isFinite(parsedExpiry) &&
+              (earliestExpiresAtMs === null ||
+                parsedExpiry < earliestExpiresAtMs)
+            ) {
+              earliestExpiresAtMs = parsedExpiry;
+            }
           }
         }
         setUrlById((prev) => ({ ...prev, ...next }));
+        if (earliestExpiresAtMs !== null && earliestExpiresAtMs > fetchedAtMs) {
+          const ttlMs = earliestExpiresAtMs - fetchedAtMs;
+          const leadMs = Math.min(30_000, Math.floor(ttlMs / 4));
+          const refreshWaitMs = Math.max(50, ttlMs - leadMs);
+          setNextRefreshAtMs(fetchedAtMs + refreshWaitMs);
+        } else {
+          setNextRefreshAtMs(null);
+        }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [ownerId, stableIds]);
+  }, [ownerId, refreshTick, stableIds]);
+
+  useEffect(() => {
+    if (nextRefreshAtMs === null) return;
+    const delayMs = Math.max(50, nextRefreshAtMs - Date.now());
+    const timer = window.setTimeout(() => {
+      setRefreshTick((tick) => tick + 1);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [nextRefreshAtMs]);
+
+  useEffect(() => {
+    if (nextRefreshAtMs === null) return;
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() >= nextRefreshAtMs
+      ) {
+        setRefreshTick((tick) => tick + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [nextRefreshAtMs]);
 
   return useCallback(
     (mediaId: string) => urlById[mediaId.toLowerCase()] ?? null,

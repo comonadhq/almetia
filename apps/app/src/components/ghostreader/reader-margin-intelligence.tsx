@@ -12,6 +12,7 @@ import {
   FieldLabel,
   Input,
   MarkdownContent,
+  PassageContent,
   toast,
 } from "@almetia/ui";
 import { BookOpen, Sparkles } from "lucide-react";
@@ -24,6 +25,7 @@ import {
   type RelatedHighlightItem,
 } from "@/lib/api";
 import { formatSourceLabel } from "@/lib/portal-m2";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { GhostreaderRenderer } from "./ghostreader-renderer";
 
 const QUICK_PROMPTS = [
@@ -41,6 +43,9 @@ export function ReaderMarginIntelligence({
   const [loadingGhost, setLoadingGhost] = useState(false);
   const [ghostResponse, setGhostResponse] =
     useState<GhostreaderResponse | null>(null);
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    related.map((item) => item.note),
+  );
 
   useEffect(() => {
     let active = true;
@@ -197,12 +202,13 @@ export function ReaderMarginIntelligence({
                   ) : null}
                 </div>
                 <blockquote className="rounded-material-small bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
-                  {item.text}
+                  <PassageContent text={item.text} />
                 </blockquote>
                 {item.note ? (
                   <MarkdownContent
                     content={item.note}
                     variant="compact"
+                    resolveMediaUrl={resolveMediaUrl}
                     className="text-xs text-muted-foreground"
                   />
                 ) : null}

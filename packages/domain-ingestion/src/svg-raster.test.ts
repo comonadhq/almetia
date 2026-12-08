@@ -50,4 +50,27 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     );
     expect(humanizeSvgAltText("")).toBe("Diagram");
   });
+
+  test("bounds physical CSS units (in/mm) and strips external url(...) paint servers in rasterizeInlineSvgToPng", async () => {
+    const inchSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="100in" height="50in" viewBox="0 0 200 100"><rect width="200" height="100" fill="url(https://attacker.example/p.svg#g)" stroke="#111"/></svg>`;
+    const inchResult = await rasterizeInlineSvgToPng(inchSvg);
+    expect(inchResult).not.toBeNull();
+    if (inchResult !== null) {
+      expect(inchResult.width).toBeLessThanOrEqual(3200);
+      expect(inchResult.height).toBeLessThanOrEqual(3200);
+      expect(inchResult.width * inchResult.height).toBeLessThanOrEqual(
+        12_000_000,
+      );
+      expect(Math.round(inchResult.width / inchResult.height)).toBe(2);
+    }
+
+    const mmSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="1000mm" height="1000mm" viewBox="0 0 200 100"><rect width="200" height="100" fill="#eef4f9"/></svg>`;
+    const mmResult = await rasterizeInlineSvgToPng(mmSvg);
+    expect(mmResult).not.toBeNull();
+    if (mmResult !== null) {
+      expect(mmResult.width).toBeLessThanOrEqual(3200);
+      expect(mmResult.height).toBeLessThanOrEqual(3200);
+      expect(mmResult.width * mmResult.height).toBeLessThanOrEqual(12_000_000);
+    }
+  });
 });

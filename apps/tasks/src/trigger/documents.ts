@@ -5,6 +5,7 @@ import {
   bootSpaceDb,
   captureEvents,
   chunks,
+  documentMediaLinks,
   documents,
   documentSnapshots,
   type SpaceDb,
@@ -28,7 +29,6 @@ import {
   type FetchSettled,
   IngestionError,
   isPlaceholderDocumentTitle,
-  linkStagedEmbeddedMedia,
   makeDefaultWebFetchLayer,
   markSnapshotMediaRehostDispatched,
   type RehostStorageClient,
@@ -386,6 +386,7 @@ export async function executeCacheDocumentUrl(
           and(
             eq(documents.spaceId, payload.spaceId),
             eq(documents.id, payload.documentId),
+            inArray(documents.kind, ["web", "video"]),
             eq(documents.fetchStatus, "pending"),
             or(
               isNull(documents.fetchError),
@@ -750,7 +751,10 @@ export async function executeCacheDocumentUrl(
   const extracted = exit.value;
   let stagedMarkdown = extracted.markdown;
   let stagedContentHash = extracted.contentHash;
-  const stagedMediaIds: string[] = [];
+  const stagedMediaLinks: {
+    readonly mediaId: string;
+    readonly contentHash: string;
+  }[] = [];
 
   if (
     extracted.embeddedMedia !== undefined &&
@@ -762,14 +766,14 @@ export async function executeCacheDocumentUrl(
       storage: deps.mediaStorage,
     });
     const rewrites = new Map<string, string>();
-    const stagedIdsSet = new Set<string>();
+    const hashByMediaId = new Map<string, string>();
     if (stageOutcome.kind === "ok") {
       for (const asset of extracted.embeddedMedia) {
         const hash = createHash("sha256").update(asset.bytes).digest("hex");
         const mediaId = stageOutcome.staged.mediaIdByContentHash.get(hash);
         if (mediaId !== undefined) {
           rewrites.set(asset.placeholderUri, formatMediaRef(mediaId));
-          stagedIdsSet.add(mediaId);
+          hashByMediaId.set(mediaId, hash);
         }
       }
     }
@@ -780,16 +784,27 @@ export async function executeCacheDocumentUrl(
           })
         : stagedMarkdown;
     stagedMarkdown = stripUnresolvedEmbeddedImagePlaceholders(rewritten);
-    for (const mediaId of stagedIdsSet) {
+    for (const [mediaId, contentHash] of hashByMediaId.entries()) {
       if (stagedMarkdown.includes(formatMediaRef(mediaId))) {
-        stagedMediaIds.push(mediaId);
+        stagedMediaLinks.push({ mediaId, contentHash });
       }
     }
-    if (stagedMarkdown !== extracted.markdown) {
-      stagedContentHash = createHash("sha256")
-        .update(stagedMarkdown, "utf8")
-        .digest("hex");
-    }
+    stagedMediaLinks.sort(
+      (a, b) =>
+        a.contentHash.localeCompare(b.contentHash) ||
+        a.mediaId.localeCompare(b.mediaId),
+    );
+  } else if (
+    EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES.some((scheme) =>
+      stagedMarkdown.toLowerCase().includes(scheme),
+    )
+  ) {
+    stagedMarkdown = stripUnresolvedEmbeddedImagePlaceholders(stagedMarkdown);
+  }
+  if (stagedMarkdown !== extracted.markdown) {
+    stagedContentHash = createHash("sha256")
+      .update(stagedMarkdown, "utf8")
+      .digest("hex");
   }
 
   const sanitizedHtml = sanitize(extracted.sanitizedHtml);
@@ -937,12 +952,17 @@ export async function executeCacheDocumentUrl(
             titleSource: TITLE_SOURCE_EXTRACTED,
           }
         : mergedMetadata;
-    const nextMetadata = hasRehostableMedia
-      ? {
-          ...(baseMetadata ?? existingMetadata),
-          rehostDispatchPending: true,
-        }
-      : baseMetadata;
+    let nextMetadata: Record<string, unknown> | undefined = baseMetadata;
+    if (hasRehostableMedia) {
+      const restMetadata: Record<string, unknown> = {
+        ...(baseMetadata ?? existingMetadata),
+      };
+      delete restMetadata.mediaRehost;
+      nextMetadata = {
+        ...restMetadata,
+        rehostDispatchPending: true,
+      };
+    }
 
     const updatedRows = await tx
       .update(documents)
@@ -1018,6 +1038,18 @@ export async function executeCacheDocumentUrl(
       throw new Error("Failed to persist document snapshot");
     }
 
+    for (const link of stagedMediaLinks) {
+      await tx
+        .insert(documentMediaLinks)
+        .values({
+          spaceId: payload.spaceId,
+          mediaId: link.mediaId,
+          documentId: payload.documentId,
+          snapshotId: snap.id,
+        })
+        .onConflictDoNothing();
+    }
+
     await tx
       .update(chunks)
       .set({ deletedAt: new Date() })
@@ -1071,31 +1103,6 @@ export async function executeCacheDocumentUrl(
   });
 
   if (settledReady.committed && settledReady.outcome.status === "ready") {
-    if (
-      stagedMediaIds.length > 0 &&
-      settledReady.outcome.snapshotId.length > 0
-    ) {
-      await linkStagedEmbeddedMedia(deps.spaceDb, {
-        spaceId: payload.spaceId,
-        links: [
-          {
-            documentId: payload.documentId,
-            snapshotId: settledReady.outcome.snapshotId,
-            mediaIds: stagedMediaIds,
-          },
-        ],
-      }).catch((err: unknown) => {
-        logError("task.document.cache_url.link_embedded_media_failed", {
-          spaceId: payload.spaceId,
-          documentId: payload.documentId,
-          snapshotId:
-            settledReady.outcome.status === "ready"
-              ? settledReady.outcome.snapshotId
-              : "",
-          error: err instanceof Error ? err.message : "link_failed",
-        });
-      });
-    }
     logInfo("task.document.cache_url.ready", {
       spaceId: payload.spaceId,
       documentId: payload.documentId,

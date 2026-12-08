@@ -152,10 +152,16 @@ interface InlineCharMeta {
   readonly href: string | null;
 }
 
-interface PendingMediaRef {
-  readonly mediaId: string;
-  readonly alt: string;
-}
+type PendingMediaRef =
+  | {
+      readonly kind: "start";
+      readonly tokenId: number;
+      readonly mediaId: string;
+    }
+  | {
+      readonly kind: "end";
+      readonly tokenId: number;
+    };
 
 interface InlineProjectionState {
   readonly text: string;
@@ -364,7 +370,6 @@ function applyRegexWithMeta(
     readonly text: string;
     readonly meta: readonly InlineCharMeta[];
     readonly gaps?: readonly (readonly PendingMediaRef[])[];
-    readonly attachedMedia?: PendingMediaRef;
   },
 ): InlineProjectionState {
   const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
@@ -407,9 +412,6 @@ function applyRegexWithMeta(
       matchGaps[end - start] = EMPTY_MEDIA_GAP;
     }
     const replaced = replacer(match, state.meta.slice(start, end), matchGaps);
-    if (replaced.attachedMedia !== undefined) {
-      ensureGapAt(matchStartOut).push(replaced.attachedMedia);
-    }
     if (replaced.gaps !== undefined) {
       appendGapItems(ensureGapAt(matchStartOut), replaced.gaps[0]);
       textParts.push(replaced.text);
@@ -703,10 +705,11 @@ function projectInlineMarkdown(raw: string): {
     const escaped = match[1] ?? "";
     return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
   });
+  let nextMediaTokenId = 1;
   state = applyRegexWithMeta(
     state,
     /!\[([^\]]*)\]\([^)]*\)/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const alt = match[1] ?? "";
       const openParenIdx = match.index + 2 + alt.length + 1;
       const rawDestination = restoreLiteralsInString(
@@ -715,17 +718,22 @@ function projectInlineMarkdown(raw: string): {
         literals,
       );
       const mediaId = parseMediaRef(rawDestination);
+      const altGaps: PendingMediaRef[][] = matchGaps
+        .slice(2, 2 + alt.length + 1)
+        .map((g) => [...g]);
+      while (altGaps.length <= alt.length) {
+        altGaps.push([]);
+      }
+      if (mediaId !== null) {
+        const tokenId = nextMediaTokenId;
+        nextMediaTokenId += 1;
+        altGaps[0]?.push({ kind: "start", tokenId, mediaId });
+        altGaps[alt.length]?.push({ kind: "end", tokenId });
+      }
       return {
         text: alt,
         meta: matchMeta.slice(2, 2 + alt.length),
-        ...(mediaId !== null
-          ? {
-              attachedMedia: {
-                mediaId,
-                alt: restoreLiteralsInString(alt, marker, literals),
-              },
-            }
-          : {}),
+        gaps: altGaps,
       };
     },
   );
@@ -986,7 +994,12 @@ function projectInlineMarkdown(raw: string): {
   const finalText = state.text.slice(trimmedStart, trimmedEnd);
   const finalMeta = state.meta.slice(trimmedStart, trimmedEnd);
 
-  const mediaAnchors: RawLocalMediaAnchor[] = [];
+  const startEntries: {
+    readonly tokenId: number;
+    readonly mediaId: string;
+    readonly localStart: number;
+  }[] = [];
+  const endByToken = new Map<number, number>();
   for (let g = 0; g < state.gaps.length; g += 1) {
     const bucket = state.gaps[g];
     if (bucket === undefined || bucket.length === 0) continue;
@@ -995,13 +1008,29 @@ function projectInlineMarkdown(raw: string): {
       Math.min(finalText.length, g - trimmedStart),
     );
     for (const ref of bucket) {
-      mediaAnchors.push({
-        mediaId: ref.mediaId,
-        alt: ref.alt,
-        localOffset,
-      });
+      if (ref.kind === "start") {
+        startEntries.push({
+          tokenId: ref.tokenId,
+          mediaId: ref.mediaId,
+          localStart: localOffset,
+        });
+      } else {
+        endByToken.set(ref.tokenId, localOffset);
+      }
     }
   }
+
+  const mediaAnchors: RawLocalMediaAnchor[] = startEntries.map((entry) => {
+    const localEnd = Math.max(
+      entry.localStart,
+      endByToken.get(entry.tokenId) ?? entry.localStart,
+    );
+    return {
+      mediaId: entry.mediaId,
+      alt: finalText.slice(entry.localStart, localEnd),
+      localOffset: entry.localStart,
+    };
+  });
 
   return {
     text: finalText,
@@ -1020,6 +1049,18 @@ function isStandaloneMediaMarkdown(raw: string): boolean {
 
 function isHorizontalRule(trimmed: string): boolean {
   return /^(?:[-*_]\s*){3,}$/.test(trimmed);
+}
+
+function findClosingDisplayMathIndex(
+  lines: readonly string[],
+  startIndex: number,
+): number {
+  for (let scan = startIndex + 1; scan < lines.length; scan += 1) {
+    if ((lines[scan] ?? "").trim() === "$$") {
+      return scan;
+    }
+  }
+  return -1;
 }
 
 /** Projects Markdown into deterministic UTF-16 blocks, plain text, and zero-drift side-channel media shared across web and Expo. */
@@ -1087,13 +1128,7 @@ export function projectMarkdownToReaderText(
     }
 
     if (trimmed === "$$") {
-      let closingIdx = -1;
-      for (let scan = index + 1; scan < lines.length; scan += 1) {
-        if ((lines[scan] ?? "").trim() === "$$") {
-          closingIdx = scan;
-          break;
-        }
-      }
+      const closingIdx = findClosingDisplayMathIndex(lines, index);
       if (closingIdx !== -1) {
         const mathBody = lines
           .slice(index + 1, closingIdx)
@@ -1221,11 +1256,13 @@ export function projectMarkdownToReaderText(
     const paragraphLines: string[] = [];
     while (index < lines.length) {
       const current = (lines[index] ?? "").trim();
+      const startsClosedDisplayMath =
+        current === "$$" && findClosingDisplayMathIndex(lines, index) !== -1;
       if (
         current.length === 0 ||
         isHorizontalRule(current) ||
         /^(`{3,}|~{3,})/.test(current) ||
-        current === "$$" ||
+        startsClosedDisplayMath ||
         /^\$\$[^\n$]+?\$\$$/.test(current) ||
         /^#{1,6}\s+/.test(current) ||
         current.startsWith(">") ||
@@ -1235,6 +1272,10 @@ export function projectMarkdownToReaderText(
         break;
       }
       paragraphLines.push(current);
+      index += 1;
+    }
+    if (paragraphLines.length === 0) {
+      paragraphLines.push(trimmed);
       index += 1;
     }
     const rawParagraph = paragraphLines.join(" ");

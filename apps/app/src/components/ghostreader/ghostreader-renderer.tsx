@@ -26,7 +26,32 @@ import {
   Lightbulb,
   Sparkles,
 } from "lucide-react";
+import { createContext, useContext } from "react";
 import { formatSourceLabel } from "@/lib/portal-m2";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+
+const GhostreaderMediaContext = createContext<
+  ((mediaId: string) => string | null) | undefined
+>(undefined);
+
+function GhostreaderMarkdown({
+  content,
+  className,
+}: {
+  readonly content: string;
+  readonly className: string;
+}) {
+  const resolveMediaUrl = useContext(GhostreaderMediaContext);
+  return (
+    <MarkdownContent
+      content={content}
+      variant="compact"
+      allowRemoteImages={false}
+      resolveMediaUrl={resolveMediaUrl}
+      className={className}
+    />
+  );
+}
 
 function formatActionPromptKind(kind: "cloze" | "qa" | "note"): string {
   switch (kind) {
@@ -100,10 +125,8 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
             {props.bullets.map((bullet) => (
               <li key={bullet} className="flex items-start gap-2">
                 <span className="mt-1.5 size-1 shrink-0 rounded-full bg-evergreen" />
-                <MarkdownContent
+                <GhostreaderMarkdown
                   content={bullet}
-                  variant="compact"
-                  allowRemoteImages={false}
                   className="min-w-0 flex-1 text-xs leading-relaxed text-foreground"
                 />
               </li>
@@ -133,10 +156,8 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
             <PassageContent text={props.excerpt} />
           </blockquote>
           {props.note ? (
-            <MarkdownContent
+            <GhostreaderMarkdown
               content={props.note}
-              variant="compact"
-              allowRemoteImages={false}
               className="text-xs text-muted-foreground"
             />
           ) : null}
@@ -157,19 +178,15 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
         <CardContent className="space-y-2 text-xs leading-relaxed">
           <div className="rounded-material-base bg-evergreen-surface p-2 text-foreground">
             <p className="font-semibold text-evergreen">Supports</p>
-            <MarkdownContent
+            <GhostreaderMarkdown
               content={props.supports}
-              variant="compact"
-              allowRemoteImages={false}
               className="mt-0.5 text-xs leading-relaxed text-foreground"
             />
           </div>
           <div className="rounded-material-base bg-muted p-2 text-foreground">
             <p className="font-semibold text-accent">Tension</p>
-            <MarkdownContent
+            <GhostreaderMarkdown
               content={props.tension}
-              variant="compact"
-              allowRemoteImages={false}
               className="mt-0.5 text-xs leading-relaxed text-foreground"
             />
           </div>
@@ -190,19 +207,15 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
           </div>
         </CardHeader>
         <CardContent className="space-y-1.5 text-xs">
-          <MarkdownContent
+          <GhostreaderMarkdown
             content={props.prompt}
-            variant="compact"
-            allowRemoteImages={false}
             className="font-serif text-sm leading-relaxed text-foreground"
           />
           {props.answer ? (
             <div className="text-muted-foreground">
               <p className="font-medium text-foreground">Answer</p>
-              <MarkdownContent
+              <GhostreaderMarkdown
                 content={props.answer}
-                variant="compact"
-                allowRemoteImages={false}
                 className="mt-0.5 text-xs text-muted-foreground"
               />
             </div>
@@ -213,14 +226,52 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
   },
 });
 
+function collectGhostreaderMarkdown(spec: GhostreaderSpec): readonly string[] {
+  const sources: string[] = [];
+  for (const el of Object.values(spec.elements)) {
+    if (typeof el.props !== "object" || el.props === null) {
+      continue;
+    }
+    const props = el.props;
+    if ("note" in props && typeof props.note === "string") {
+      sources.push(props.note);
+    }
+    if ("supports" in props && typeof props.supports === "string") {
+      sources.push(props.supports);
+    }
+    if ("tension" in props && typeof props.tension === "string") {
+      sources.push(props.tension);
+    }
+    if ("prompt" in props && typeof props.prompt === "string") {
+      sources.push(props.prompt);
+    }
+    if ("answer" in props && typeof props.answer === "string") {
+      sources.push(props.answer);
+    }
+    if ("bullets" in props && Array.isArray(props.bullets)) {
+      for (const bullet of props.bullets) {
+        if (typeof bullet === "string") {
+          sources.push(bullet);
+        }
+      }
+    }
+  }
+  return sources;
+}
+
 export function GhostreaderRenderer({
   spec,
 }: {
   readonly spec: GhostreaderSpec;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    collectGhostreaderMarkdown(spec),
+  );
   return (
-    <JSONUIProvider registry={ghostreaderRegistry}>
-      <Renderer spec={spec} registry={ghostreaderRegistry} />
-    </JSONUIProvider>
+    <GhostreaderMediaContext.Provider value={resolveMediaUrl}>
+      <JSONUIProvider registry={ghostreaderRegistry}>
+        <Renderer spec={spec} registry={ghostreaderRegistry} />
+      </JSONUIProvider>
+    </GhostreaderMediaContext.Provider>
   );
 }

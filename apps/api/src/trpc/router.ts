@@ -3560,6 +3560,7 @@ export const appRouter = createTRPCRouter({
             const rows = await tx
               .select({
                 id: documents.id,
+                kind: documents.kind,
                 canonicalUrl: documents.canonicalUrl,
                 fetchStatus: documents.fetchStatus,
                 fetchError: documents.fetchError,
@@ -3578,6 +3579,9 @@ export const appRouter = createTRPCRouter({
             const doc = rows[0];
             if (doc === undefined) {
               return { kind: "not_found" as const };
+            }
+            if (doc.kind !== "web") {
+              return { kind: "not_web" as const, documentId: doc.id };
             }
             if (
               doc.canonicalUrl === null ||
@@ -3624,6 +3628,12 @@ export const appRouter = createTRPCRouter({
             return {
               queued: false,
               reason: "missing_url",
+              documentId: prepared.documentId,
+            };
+          case "not_web":
+            return {
+              queued: false,
+              reason: "not_web",
               documentId: prepared.documentId,
             };
           case "blocked_target":

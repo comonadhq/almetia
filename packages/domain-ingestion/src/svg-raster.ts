@@ -31,7 +31,7 @@ const VECTOR_CONTENT_SELECTOR =
   "path, rect, circle, ellipse, line, polyline, polygon, text";
 
 const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
-const CSS_IMPORT_RE = /@import\b[^;]*(?:;|$)/gi;
+const CSS_IMPORT_RE = /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;\n]*;?/gi;
 const CSS_URL_RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi;
 
 export interface RasterizedSvgResult {
@@ -113,12 +113,19 @@ function parseSvgLength(raw: string | null): number | null {
   if (raw === null) return null;
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.endsWith("%")) return null;
-  const match = /^([0-9]+(?:\.[0-9]+)?)(px|pt|em|rem)?$/i.exec(trimmed);
+  const match = /^([0-9]+(?:\.[0-9]+)?)(px|pt|pc|in|cm|mm|q|em|rem)?$/i.exec(
+    trimmed,
+  );
   if (match === null) return null;
   const value = Number.parseFloat(match[1] ?? "");
   if (!Number.isFinite(value) || value <= 0) return null;
   const unit = (match[2] ?? "px").toLowerCase();
   if (unit === "pt") return value * (4 / 3);
+  if (unit === "pc") return value * 16;
+  if (unit === "in") return value * 96;
+  if (unit === "cm") return value * (96 / 2.54);
+  if (unit === "mm") return value * (96 / 25.4);
+  if (unit === "q") return value * (96 / 101.6);
   if (unit === "em" || unit === "rem") return value * 16;
   return value;
 }
@@ -223,6 +230,11 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
       if (lower === "style") {
         const val = el.getAttribute(name) ?? "";
         el.setAttribute(name, sanitizeSvgCssText(val));
+        continue;
+      }
+      const attrVal = el.getAttribute(name);
+      if (attrVal !== null && /url\(/i.test(attrVal)) {
+        el.setAttribute(name, sanitizeSvgCssText(attrVal));
       }
     }
   }
@@ -256,17 +268,15 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
   if (!svg.hasAttribute("color")) {
     svg.setAttribute("color", "#111827");
   }
-  if (!svg.hasAttribute("width")) {
-    svg.setAttribute("width", String(Math.round(size.width)));
-  }
-  if (!svg.hasAttribute("height")) {
-    svg.setAttribute("height", String(Math.round(size.height)));
-  }
+  const normalizedWidth = Math.max(1, Math.round(size.width));
+  const normalizedHeight = Math.max(1, Math.round(size.height));
+  svg.setAttribute("width", String(normalizedWidth));
+  svg.setAttribute("height", String(normalizedHeight));
 
   return {
     svgMarkup: svg.outerHTML,
-    width: size.width,
-    height: size.height,
+    width: normalizedWidth,
+    height: normalizedHeight,
   };
 }
 
@@ -312,12 +322,22 @@ export async function rasterizeInlineSvgToPng(
     return null;
   }
 
+  const targetWidth = Math.max(1, Math.round(sanitized.width * zoom));
+  const targetHeight = Math.max(1, Math.round(sanitized.height * zoom));
+  if (
+    targetWidth > MAX_RASTER_SIDE ||
+    targetHeight > MAX_RASTER_SIDE ||
+    targetWidth * targetHeight > MAX_RASTER_PIXELS
+  ) {
+    return null;
+  }
+
   try {
     await ensureResvgInitialized();
     const fontBuffers = loadBundledFontBuffers();
     const resvg = new Resvg(sanitized.svgMarkup, {
       background: "#ffffff",
-      fitTo: { mode: "zoom", value: zoom },
+      fitTo: { mode: "width", value: targetWidth },
       font: {
         fontBuffers: [...fontBuffers],
         loadSystemFonts: false,
@@ -327,21 +347,27 @@ export async function rasterizeInlineSvgToPng(
         serifFamily: "KaTeX_Main",
       },
     });
-    const rendered = resvg.render();
-    const png = new Uint8Array(rendered.asPng());
-    if (png.byteLength === 0 || png.byteLength > MAX_MEDIA_BYTES) {
-      return null;
+    let rendered: ReturnType<typeof resvg.render> | null = null;
+    try {
+      rendered = resvg.render();
+      const png = new Uint8Array(rendered.asPng());
+      if (png.byteLength === 0 || png.byteLength > MAX_MEDIA_BYTES) {
+        return null;
+      }
+      const verified = verifyRehostImageBytes(png);
+      if (!verified.ok || verified.mimeType !== "image/png") {
+        return null;
+      }
+      return {
+        bytes: png,
+        width: verified.width,
+        height: verified.height,
+        mimeType: "image/png",
+      };
+    } finally {
+      rendered?.free();
+      resvg.free();
     }
-    const verified = verifyRehostImageBytes(png);
-    if (!verified.ok || verified.mimeType !== "image/png") {
-      return null;
-    }
-    return {
-      bytes: png,
-      width: verified.width,
-      height: verified.height,
-      mimeType: "image/png",
-    };
   } catch {
     return null;
   }

@@ -167,7 +167,7 @@ function ReaderBlockContent({
   readonly blockMedia: readonly ReaderMediaSlot[];
   readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
   readonly mediaLoading: boolean;
-  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<void>;
+  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
   readonly focusedHighlightId: string | null;
 }) {
   const inlineMedia = blockMedia.filter((slot) => slot.placement === "inline");
@@ -319,7 +319,7 @@ function ReaderBlockElement({
   readonly blockMedia: readonly ReaderMediaSlot[];
   readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
   readonly mediaLoading: boolean;
-  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<void>;
+  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
   readonly focusedHighlightId: string | null;
   readonly headingLevel: ReaderHeadingLevel;
 }) {
@@ -518,7 +518,7 @@ export function ReaderSurface({
   readonly proseContainerRef?: React.RefObject<HTMLDivElement | null>;
   readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
   readonly mediaLoading?: boolean;
-  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<void>;
+  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
   readonly savingSelection: boolean;
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;

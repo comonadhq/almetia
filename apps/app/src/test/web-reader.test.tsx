@@ -2215,4 +2215,152 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       expect(refreshCalled).toBe(1);
     });
   });
+
+  test("keeps Find inside inline math atomic, bounds ReaderMediaFigure retry to 1 attempt, and hides Refresh copy on non-web Documents", async () => {
+    const user = userEvent.setup();
+    const mediaFailId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const mediaSameId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let resolveCalls = 0;
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "book",
+            title: "Imported Book With URL",
+            author: null,
+            canonicalUrl: "https://books.example.com/book-1",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-12-08T10:00:00.000Z",
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: [
+              "Let $O(n \\log n)$ run.",
+              "",
+              `![Changing Failing](almetia-media:${mediaFailId})`,
+              "",
+              `![Same URL Failing](almetia-media:${mediaSameId})`,
+            ].join("\n"),
+            sanitizedHtml: null,
+            contentHash: "book-math-hash",
+            extractedWith: "epub",
+            syncSeq: 21,
+            syncXid: 411,
+            capturedAt: "2026-12-08T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/media.resolve")) {
+        resolveCalls += 1;
+        return trpcOk({
+          items: [
+            {
+              mediaId: mediaFailId,
+              url: `https://storage.almetia.test/sign/fail-v${resolveCalls}.png`,
+              mimeType: "image/png",
+              byteSize: 1000,
+              width: 400,
+              height: 200,
+              contentHash: "c".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+            {
+              mediaId: mediaSameId,
+              url: "https://storage.almetia.test/sign/same-static.png",
+              mimeType: "image/png",
+              byteSize: 1000,
+              width: 400,
+              height: 200,
+              contentHash: "d".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({ suggestions: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolmentsForSubjects")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { container } = render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+      ).toHaveLength(2);
+    });
+
+    expect(screen.queryByRole("button", { name: "Refresh copy" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Find in Document" }));
+    const findInput = screen.getByRole("textbox", {
+      name: "Search passage text",
+    });
+    await user.type(findInput, "log");
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="math-inline"] .katex'),
+      ).toHaveLength(1);
+    });
+
+    const imgs = container.querySelectorAll(
+      '[data-slot="reader-media-figure"] img',
+    );
+    const changingImg = imgs[0];
+    const sameImg = imgs[1];
+    expect(changingImg).toBeDefined();
+    expect(sameImg).toBeDefined();
+
+    if (changingImg !== undefined) {
+      fireEvent.error(changingImg);
+    }
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-slot="reader-media-figure"] img')
+          ?.getAttribute("src"),
+      ).toBe("https://storage.almetia.test/sign/fail-v2.png");
+    });
+
+    const retriedImg = container.querySelector(
+      '[data-slot="reader-media-figure"] img',
+    );
+    if (retriedImg !== null) {
+      fireEvent.error(retriedImg);
+    }
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+      ).toHaveLength(1);
+    });
+    const callsAfterFirstFallback = resolveCalls;
+
+    if (sameImg !== undefined) {
+      fireEvent.error(sameImg);
+    }
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+      ).toHaveLength(0);
+    });
+    expect(resolveCalls).toBe(callsAfterFirstFallback + 1);
+  });
 });

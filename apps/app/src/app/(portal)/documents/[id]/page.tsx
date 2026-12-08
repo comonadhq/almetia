@@ -853,27 +853,31 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     };
   }, [mediaIdsKey]);
 
-  const handleRefreshMediaUrl = useCallback(async (mediaId: string) => {
-    try {
-      const client = createApiClient();
-      const result = await resolveMediaUrls(client, [mediaId]);
-      const refreshed = result.items[0];
-      if (refreshed === undefined) return;
-      setMediaById((prev) => {
-        const next = new Map(prev);
-        next.set(refreshed.mediaId, {
-          mediaId: refreshed.mediaId,
-          signedUrl: refreshed.url,
-          mimeType: refreshed.mimeType,
-          width: refreshed.width,
-          height: refreshed.height,
+  const handleRefreshMediaUrl = useCallback(
+    async (mediaId: string): Promise<string | null> => {
+      try {
+        const client = createApiClient();
+        const result = await resolveMediaUrls(client, [mediaId]);
+        const refreshed = result.items.find((item) => item.mediaId === mediaId);
+        if (refreshed === undefined) return null;
+        setMediaById((prev) => {
+          const next = new Map(prev);
+          next.set(refreshed.mediaId, {
+            mediaId: refreshed.mediaId,
+            signedUrl: refreshed.url,
+            mimeType: refreshed.mimeType,
+            width: refreshed.width,
+            height: refreshed.height,
+          });
+          return next;
         });
-        return next;
-      });
-    } catch {
-      return;
-    }
-  }, []);
+        return refreshed.url;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
 
   async function handleRefreshCopy() {
     if (detail === null || busyRefresh) return;
@@ -1120,7 +1124,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               </Button>
             ) : null}
 
-            {detail.document.canonicalUrl !== null ? (
+            {detail.document.kind === "web" &&
+            detail.document.canonicalUrl !== null ? (
               <Button
                 type="button"
                 size="sm"

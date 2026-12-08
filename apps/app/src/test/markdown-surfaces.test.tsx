@@ -684,11 +684,127 @@ describe("B04 web Markdown edit and display surfaces [criterion:B04-EDIT-1] [cri
     expect(reflect.querySelector("blockquote sub")?.textContent).toBe("1");
     unmountReflect();
 
-    const { container: agentGrades } = render(<PendingAgentGrades />);
+    const { container: agentGrades, unmount: unmountAgentGrades } = render(
+      <PendingAgentGrades />,
+    );
     await screen.findByText("Math Coach");
     expect(
       agentGrades.querySelector('[data-slot="cloze-reveal"] .katex'),
     ).not.toBeNull();
     expect(agentGrades.querySelector("sup")?.textContent).toBe("9/4");
+    unmountAgentGrades();
+
+    const { container: backlinks, unmount: unmountBacklinks } = render(
+      <NoteBacklinks
+        backlinks={[
+          {
+            linkId: HL_ID,
+            fromNoteId: NOTE_ID,
+            fromNoteTitle: "FFT Note",
+            fromNoteSlug: "fft-note",
+            relation: "supports",
+            excerpt: `See ![FFT](almetia-media:${mediaId}) and $O(n \\log n)$.`,
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+    await waitFor(() => {
+      expect(backlinks.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/fft.png",
+      );
+    });
+    expect(backlinks.querySelector(".katex")).not.toBeNull();
+    unmountBacklinks();
+
+    const { container: ghost } = render(
+      <GhostreaderRenderer
+        spec={{
+          root: "stack",
+          elements: {
+            stack: {
+              type: "GhostreaderStack",
+              props: { title: "Synthesis" },
+              children: ["cite"],
+            },
+            cite: {
+              type: "CitationCard",
+              props: {
+                sourceTitle: "Sub-n-log-n",
+                excerpt: "FFT runs in $O(n \\log n)$.",
+                note: `Figure ![FFT](almetia-media:${mediaId})`,
+              },
+              children: [],
+            },
+          },
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(ghost.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/fft.png",
+      );
+    });
+    expect(ghost.querySelector(".katex")).not.toBeNull();
+  });
+
+  test("renews signed Markdown media URLs before expiresAt so long-lived views never keep stale URLs", async () => {
+    const mediaId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let resolveVersion = 0;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/media.resolve")) {
+        resolveVersion += 1;
+        const expiresAt =
+          resolveVersion === 1
+            ? new Date(Date.now() + 120).toISOString()
+            : new Date(Date.now() + 600_000).toISOString();
+        return trpcOk({
+          items: [
+            {
+              mediaId,
+              url: `https://storage.almetia.test/object/sign/document-media/renew-v${resolveVersion}.png`,
+              mimeType: "image/png",
+              byteSize: 5000,
+              width: 600,
+              height: 400,
+              contentHash: "b".repeat(64),
+              expiresAt,
+            },
+          ],
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { container } = render(
+      <NoteBacklinks
+        backlinks={[
+          {
+            linkId: HL_ID,
+            fromNoteId: NOTE_ID,
+            fromNoteTitle: "Renew Test",
+            fromNoteSlug: "renew-test",
+            relation: "supports",
+            excerpt: `![Renewed](almetia-media:${mediaId})`,
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/renew-v1.png",
+      );
+    });
+    await waitFor(
+      () => {
+        expect(container.querySelector("img")?.getAttribute("src")).toBe(
+          "https://storage.almetia.test/object/sign/document-media/renew-v2.png",
+        );
+      },
+      { timeout: 1500 },
+    );
+    expect(resolveVersion).toBe(2);
   });
 });

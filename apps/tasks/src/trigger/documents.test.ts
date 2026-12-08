@@ -5,6 +5,8 @@ import {
   bootSpaceDb,
   captureEvents,
   chunks,
+  documentMedia,
+  documentMediaLinks,
   documents,
   documentSnapshots,
   type SpaceDb,
@@ -1469,7 +1471,10 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(uploadedKeys).toHaveLength(1);
 
       const [snapWithStorage] = await spaceDb.db
-        .select({ markdownContent: documentSnapshots.markdownContent })
+        .select({
+          id: documentSnapshots.id,
+          markdownContent: documentSnapshots.markdownContent,
+        })
         .from(documentSnapshots)
         .where(eq(documentSnapshots.documentId, docWithStorage));
       expect(snapWithStorage?.markdownContent).toMatch(
@@ -1478,6 +1483,24 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(snapWithStorage?.markdownContent).not.toContain(
         "almetia-inline-media:",
       );
+      const linkedRows = await spaceDb.db
+        .select({
+          mediaId: documentMediaLinks.mediaId,
+          expiresAt: documentMedia.expiresAt,
+        })
+        .from(documentMediaLinks)
+        .innerJoin(
+          documentMedia,
+          eq(documentMedia.id, documentMediaLinks.mediaId),
+        )
+        .where(
+          and(
+            eq(documentMediaLinks.documentId, docWithStorage),
+            eq(documentMediaLinks.snapshotId, snapWithStorage?.id ?? ""),
+          ),
+        );
+      expect(linkedRows).toHaveLength(1);
+      expect(linkedRows[0]?.expiresAt).toBeNull();
 
       const docNoStorage = await seedPending(
         "SVG No Storage",
@@ -1500,6 +1523,40 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
         "almetia-inline-media:",
       );
       expect(snapNoStorage?.markdownContent).toContain("FFT Architecture");
+
+      const docRefreshRehost = await seedPending(
+        "Refreshed Article",
+        "https://fixtures.almetia.test/b08/refresh-rehost-clear",
+        {
+          mediaRehost: {
+            snapshotId: "00000000-0000-4000-8000-000000000001",
+            claimToken: "00000000-0000-4000-8000-000000000002",
+            status: "done",
+            retryCount: 0,
+            dispatchConfirmed: true,
+          },
+        },
+      );
+      const htmlWithImgAndLiteralPlaceholder = `<!doctype html><html><head><title>Refreshed Article</title></head><body><article><h1>Refreshed Article</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><img src="https://example.com/fresh.png" alt="Fresh"></p><p><img src="almetia-inline-media:deadbeef" alt="Stale"></p></article></body></html>`;
+      const refreshTransport = createInMemoryJobTransport();
+      const settledRefresh = await executeCacheDocumentUrl(
+        { spaceId, documentId: docRefreshRehost },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImgAndLiteralPlaceholder),
+          jobTransport: refreshTransport,
+        },
+      );
+      expect(settledRefresh.status).toBe("ready");
+      const [refreshedSnap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.documentId, docRefreshRehost));
+      expect(refreshedSnap?.markdownContent).not.toContain(
+        "almetia-inline-media:",
+      );
+      expect(refreshTransport.runs).toHaveLength(1);
+      expect(refreshTransport.runs[0]?.taskId).toBe("document.rehost_media");
     });
   });
 });

@@ -1322,6 +1322,7 @@ export const DocumentRefreshResultSchema = z.strictObject({
     "queued",
     "already_fetching",
     "missing_url",
+    "not_web",
     "blocked_target",
     "dispatch_unavailable",
   ]),
