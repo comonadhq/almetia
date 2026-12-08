@@ -705,7 +705,9 @@ export async function claimSnapshotMediaRehost(
         ? existing.failedUrlHashes
         : [];
     const preservedTransientScanCursor =
-      !force && existing !== null && existing.snapshotId === input.snapshotId
+      existing !== null &&
+      existing.snapshotId === input.snapshotId &&
+      (!force || existing.status === "done")
         ? existing.transientScanCursor
         : 0;
     const nextRetryCount =
@@ -1207,9 +1209,9 @@ export async function rehostSnapshotMedia(
         : [],
     );
     const priorScanCursor =
-      !force &&
       existingState !== null &&
-      existingState.snapshotId === input.snapshotId
+      existingState.snapshotId === input.snapshotId &&
+      (!force || existingState.status === "done")
         ? existingState.transientScanCursor
         : 0;
 
@@ -1309,6 +1311,7 @@ export async function rehostSnapshotMedia(
       priorRetryCount: nextClaimState.retryCount,
       markdownUrlSet,
       htmlUrlSet,
+      allExternalUrls,
       ytThumbUrl,
       rawCandidates,
     };
@@ -2138,7 +2141,18 @@ export async function rehostSnapshotMedia(
       let nextScanCursor: number;
       let nextRetryCount: number;
       if (!hasMoreWork) {
-        nextScanCursor = 0;
+        if (terminalHashCapExhausted && candidatesAhead.length > 0) {
+          const firstUntried = candidatesAhead[0];
+          const untriedIndex =
+            firstUntried !== undefined
+              ? firstUntried.isYouTubeThumbnail
+                ? loaded.allExternalUrls.length
+                : loaded.allExternalUrls.indexOf(firstUntried.url)
+              : -1;
+          nextScanCursor = untriedIndex >= 0 ? untriedIndex : 0;
+        } else {
+          nextScanCursor = 0;
+        }
         nextRetryCount = loaded.priorRetryCount;
       } else if (reachedEndOfPass) {
         nextScanCursor = 0;

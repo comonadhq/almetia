@@ -4185,4 +4185,93 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       "![Recovering 851](almetia-media:",
     );
   });
+
+  test("resumes at the preserved untried PNG on force retry after 800 Markdown 404s exhaust the terminal hash cap", async () => {
+    const png = makeRealPng(16, 16, 0xbb);
+    const storage = createInMemoryStorage();
+    const md404s = Array.from(
+      { length: 800 },
+      (_, i) => `![Dead ${i}](https://cdn.example/md404-${i}.png)`,
+    ).join("\n\n");
+    const doc = await seedSpaceDocSnap({
+      markdown: md404s,
+      sanitizedHtml:
+        '<p>Article</p><img src="https://cdn.example/preserved-after-800.png" alt="Preserved" />',
+    });
+
+    let pngFetches = 0;
+    const fetchBinary = async (url: string) => {
+      if (url.includes("md404-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 404",
+          retryable: false,
+        });
+      }
+      pngFetches += 1;
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    for (let batch = 0; batch < 16; batch += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        { spaceDb, storage: storage.client, fetchBinary },
+      );
+      expect(out.status).toBe(batch < 15 ? "partial" : "done");
+    }
+    expect(pngFetches).toBe(0);
+
+    const forcedClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      force: true,
+    });
+    expect(forcedClaim.claimed).toBe(true);
+    if (!forcedClaim.claimed) return;
+
+    const forcedBatch1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: forcedClaim.claimToken,
+      },
+      { spaceDb, storage: storage.client, fetchBinary },
+    );
+    expect(pngFetches).toBe(1);
+    expect(
+      forcedBatch1.status === "done" || forcedBatch1.status === "partial",
+    ).toBe(true);
+    if (forcedBatch1.status === "done" || forcedBatch1.status === "partial") {
+      expect(forcedBatch1.rehostedCount).toBe(1);
+    }
+
+    const [snapAfterForce] = await spaceDb.db
+      .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(snapAfterForce?.sanitizedHtml).toContain("data-almetia-media=");
+    expect(snapAfterForce?.sanitizedHtml).not.toContain(
+      "preserved-after-800.png",
+    );
+  });
 });
