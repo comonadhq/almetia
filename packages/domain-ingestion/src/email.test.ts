@@ -1186,4 +1186,73 @@ describe("@almetia/domain-ingestion email attachments", () => {
       }),
     ).rejects.toThrow(/503/);
   });
+
+  test("does not let unused inline cid images consume document attachment slots", async () => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const html = Array.from(
+      { length: 5 },
+      (_, idx) =>
+        `<p><img srcset="https://cdn.example.test/figure.png 2x" data-src="cid:image${String(idx)}@example.test" alt="Figure"></p>`,
+    ).join("\n");
+    const parsed = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Five Unused Inline Images Plus Markdown Attachment",
+      html,
+      messageId: "<cid-five-unused-plus-md@trusted.example>",
+    });
+
+    const attachments = [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        id: `att_img_${String(idx)}`,
+        filename: `image${String(idx)}.png`,
+        content_id: `<image${String(idx)}@example.test>`,
+        content_disposition: "inline",
+        content_type: "image/png",
+        content: validPng.toString("base64"),
+      })),
+      {
+        id: "att_notes",
+        filename: "notes.md",
+        content_type: "text/markdown",
+        content: Buffer.from(
+          "# Important notes\n\nAn attached document.",
+          "utf8",
+        ).toString("base64"),
+      },
+    ];
+
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_five_unused_plus_md",
+      attachments,
+    });
+    expect(built.attachmentsExtracted).toBe(1);
+    expect(built.batch.documents).toHaveLength(2);
+    expect(built.batch.documents[1]?.htmlContent).toContain(
+      "An attached document.",
+    );
+  });
 });

@@ -520,6 +520,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
   }
 
   const documentAttachments: ResendEmailAttachmentMeta[] = [];
+  let attachmentsSkipped = 0;
   for (const meta of input.attachments) {
     const normCid = normalizeContentId(meta.content_id);
     if (
@@ -527,6 +528,10 @@ export async function buildEmailImportBatchWithAttachments(input: {
       attemptedCidNormIds.has(normCid) &&
       isImageCidAttachmentMeta(meta)
     ) {
+      continue;
+    }
+    if (detectAttachmentFormat(meta.filename, meta.content_type) === null) {
+      attachmentsSkipped += 1;
       continue;
     }
     documentAttachments.push(meta);
@@ -570,7 +575,6 @@ export async function buildEmailImportBatchWithAttachments(input: {
   }
 
   const attachmentDocs: CanonicalDocument[] = [];
-  let attachmentsSkipped = 0;
   let totalExtractedBytes = 0;
 
   const limited = documentAttachments.slice(0, MAX_EMAIL_ATTACHMENTS);
@@ -581,11 +585,6 @@ export async function buildEmailImportBatchWithAttachments(input: {
   for (let idx = 0; idx < limited.length; idx += 1) {
     const meta = limited[idx];
     if (meta === undefined) continue;
-
-    if (detectAttachmentFormat(meta.filename, meta.content_type) === null) {
-      attachmentsSkipped += 1;
-      continue;
-    }
 
     let bytes: Uint8Array | null = null;
     try {
