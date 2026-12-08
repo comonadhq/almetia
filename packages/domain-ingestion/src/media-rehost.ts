@@ -382,6 +382,36 @@ export function verifyRehostImageBytes(
   return base;
 }
 
+function inlineSpansAreIdentical(
+  a: ReturnType<
+    typeof projectMarkdownToReaderText
+  >["blocks"][number]["inlineSpans"],
+  b: ReturnType<
+    typeof projectMarkdownToReaderText
+  >["blocks"][number]["inlineSpans"],
+): boolean {
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    const sa = listA[i];
+    const sb = listB[i];
+    if (sa === undefined || sb === undefined) return false;
+    if (
+      sa.startOffset !== sb.startOffset ||
+      sa.endOffset !== sb.endOffset ||
+      sa.bold !== sb.bold ||
+      sa.italic !== sb.italic ||
+      sa.strike !== sb.strike ||
+      sa.code !== sb.code ||
+      sa.href !== sb.href
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function projectionsAreIdentical(
   a: ReturnType<typeof projectMarkdownToReaderText>,
   b: ReturnType<typeof projectMarkdownToReaderText>,
@@ -393,10 +423,15 @@ function projectionsAreIdentical(
     const bb = b.blocks[i];
     if (ba === undefined || bb === undefined) return false;
     if (
+      ba.id !== bb.id ||
       ba.kind !== bb.kind ||
+      ba.level !== bb.level ||
+      ba.ordered !== bb.ordered ||
+      ba.orderIndex !== bb.orderIndex ||
       ba.startOffset !== bb.startOffset ||
       ba.endOffset !== bb.endOffset ||
-      ba.text !== bb.text
+      ba.text !== bb.text ||
+      !inlineSpansAreIdentical(ba.inlineSpans, bb.inlineSpans)
     ) {
       return false;
     }

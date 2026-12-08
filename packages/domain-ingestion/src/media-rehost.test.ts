@@ -4593,4 +4593,44 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
         typeof meta.thumbnailMediaId === "string",
     ).toBe(true);
   });
+
+  test("skips legacy Markdown image rewrites that would alter Reader inlineSpans links while preserving safe siblings", () => {
+    const innerUrl = "http://fixture.almetia.test/assets/inner.png";
+    const outerUrl = "http://fixture.almetia.test/assets/outer.png";
+    const siblingUrl = "http://fixture.almetia.test/assets/sibling.png";
+    const legacyMarkdown = [
+      `![Outer ![Inner](${innerUrl})](${outerUrl})`,
+      "",
+      `![Sibling](${siblingUrl})`,
+    ].join("\n");
+
+    const baseProjection = projectMarkdownToReaderText(legacyMarkdown);
+    expect(baseProjection.blocks[0]?.inlineSpans).toEqual([
+      {
+        startOffset: 7,
+        endOffset: 12,
+        href: outerUrl,
+      },
+    ]);
+
+    const outerRef = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const siblingRef = "almetia-media:22222222-2222-4222-8222-222222222222";
+    const result = rewriteMarkdownPreservingParity(
+      legacyMarkdown,
+      new Map([
+        [outerUrl, outerRef],
+        [siblingUrl, siblingRef],
+      ]),
+    );
+    expect(result.paritySkipped).toEqual([outerUrl]);
+    expect(result.applied.get(siblingUrl)).toBe(siblingRef);
+    expect(result.applied.has(outerUrl)).toBe(false);
+    expect(result.markdown).toContain(
+      `![Outer ![Inner](${innerUrl})](${outerUrl})`,
+    );
+    expect(result.markdown).toContain(`![Sibling](${siblingRef})`);
+    expect(projectMarkdownToReaderText(result.markdown)).toEqual(
+      baseProjection,
+    );
+  });
 });
