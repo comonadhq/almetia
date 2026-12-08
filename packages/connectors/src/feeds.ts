@@ -1097,11 +1097,7 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
           token.type === "autolinkEmail"
         ) {
           outerAltImage.plainAltParts.push(ctx.sliceSerialize(token));
-        } else if (
-          token.type === "hardBreakEscape" ||
-          token.type === "hardBreakTrailing" ||
-          token.type === "lineEnding"
-        ) {
+        } else if (token.type === "lineEnding") {
           outerAltImage.plainAltParts.push("\n");
         } else if (token.type === "characterReference") {
           pendingAltRef = {

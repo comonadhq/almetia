@@ -1541,4 +1541,23 @@ After.]]></description>
       "![Outer Inner Middle Deep](http://fixture.almetia.test/assets/paren\\(1\\).png?o)",
     );
   });
+
+  test("preserves valid images when flattening alt text containing trailing-space or backslash hard breaks", () => {
+    const trailingHardBreak =
+      "![A [B](https://example.com)  \nC](https://example.com/a.png)";
+    const backslashHardBreak =
+      "![A [B](https://example.com)\\\nC](https://example.com/a.png)";
+
+    for (const sample of [trailingHardBreak, backslashHardBreak]) {
+      const normalized = normalizeCommonMarkReferenceImages(sample, () => true);
+      expect(normalized).toBe("![A B\nC](https://example.com/a.png)");
+      expect(micromark(normalized)).toBe(micromark(sample));
+      expect(
+        scanCommonMarkImageOccurrences(normalized).map((occ) => occ.url),
+      ).toEqual(["https://example.com/a.png"]);
+      expect(normalizeCommonMarkReferenceImages(normalized, () => true)).toBe(
+        normalized,
+      );
+    }
+  });
 });
