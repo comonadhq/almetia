@@ -2027,4 +2027,51 @@ After.]]></description>
       "# Heading\n\n- > ![C](http://fixture.almetia.test/assets/feed.png)\n  > Still quoted.",
     );
   });
+
+  test("preserves raster picture sources even when a blank line appears inside picture", () => {
+    const bodyWithBlankLine = [
+      "# Heading",
+      "",
+      "Before <picture>",
+      "",
+      '<source srcset="feed.png" type="image/png">',
+      '<img src="vector.svg" alt="A">',
+      "</picture> afterwards.",
+    ].join("\n");
+    const bodyWithIndentedSource = [
+      "# Heading",
+      "",
+      "Before <picture>",
+      "",
+      '    <source srcset="feed.png" type="image/png">',
+      '    <img src="vector.svg" alt="B">',
+      "</picture> afterwards.",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Blank-Line Picture RSS</title>
+          <item>
+            <guid>urn:rss:picture-blank:1</guid>
+            <title>Picture With Blank Line</title>
+            <description><![CDATA[${bodyWithBlankLine}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:picture-blank:2</guid>
+            <title>Picture With Indented Source After Blank Line</title>
+            <description><![CDATA[${bodyWithIndentedSource}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r24.rss.xml",
+    );
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "# Heading\n\nBefore ![A](http://fixture.almetia.test/assets/feed.png) afterwards.",
+    );
+    expect(parsed.entries[1]?.markdownBody).toBe(
+      "# Heading\n\nBefore ![B](http://fixture.almetia.test/assets/feed.png) afterwards.",
+    );
+  });
 });
