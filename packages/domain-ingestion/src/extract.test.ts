@@ -2627,4 +2627,32 @@ describe("@almetia/domain-ingestion", () => {
     expect(rewritten.paritySkipped).toEqual([]);
     expect(rewritten.applied.size).toBe(1);
   });
+
+  test("normalizes images exposed after stripping leading HTML comments so sanitizeMarkdown is idempotent and preserves rehost parity", () => {
+    const commentedInline =
+      "<!-- note --> ![A [B](https://example.com)](https://example.com/a.png)";
+    const commentedRef = [
+      "<!-- note --> ![Caption][ref]",
+      "",
+      "[ref]: https://example.com/b(1).png",
+    ].join("\n");
+
+    const cleanedInline = sanitizeMarkdown(commentedInline);
+    expect(cleanedInline).toBe("![A B](https://example.com/a.png)");
+    expect(sanitizeMarkdown(cleanedInline)).toBe(cleanedInline);
+    const inlineProj = projectMarkdownToReaderText(cleanedInline);
+    expect(inlineProj.blocks[0]?.inlineSpans).toBeUndefined();
+
+    const ref1 = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const rewrittenInline = rewriteMarkdownPreservingParity(
+      cleanedInline,
+      new Map([["https://example.com/a.png", ref1]]),
+    );
+    expect(rewrittenInline.paritySkipped).toEqual([]);
+    expect(rewrittenInline.applied.size).toBe(1);
+
+    const cleanedRef = sanitizeMarkdown(commentedRef);
+    expect(cleanedRef).toBe("![Caption](https://example.com/b\\(1\\).png)");
+    expect(sanitizeMarkdown(cleanedRef)).toBe(cleanedRef);
+  });
 });

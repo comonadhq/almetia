@@ -3410,26 +3410,35 @@ export function sanitizeMarkdown(
   options?: SanitizeMarkdownOptions,
 ): string {
   const allowEmbeddedPlaceholders = options?.allowEmbeddedPlaceholders ?? false;
-  const normalizedContent = normalizeCommonMarkReferenceImages(content, (url) =>
-    isSafeHtmlUrl(url, false, allowEmbeddedPlaceholders),
-  );
-  const segments = splitMarkdownCodeSegments(normalizedContent);
-  let out = "";
-  for (const segment of segments) {
-    switch (segment.kind) {
-      case "code":
-        out += segment.text;
-        break;
-      case "prose":
-        out += sanitizeProseSegment(segment.text, allowEmbeddedPlaceholders);
-        break;
-      default: {
-        const unhandled: never = segment.kind;
-        return unhandled;
+  let current = content;
+  for (let pass = 0; pass < 3; pass += 1) {
+    const normalizedContent = normalizeCommonMarkReferenceImages(
+      current,
+      (url) => isSafeHtmlUrl(url, false, allowEmbeddedPlaceholders),
+    );
+    const segments = splitMarkdownCodeSegments(normalizedContent);
+    let out = "";
+    for (const segment of segments) {
+      switch (segment.kind) {
+        case "code":
+          out += segment.text;
+          break;
+        case "prose":
+          out += sanitizeProseSegment(segment.text, allowEmbeddedPlaceholders);
+          break;
+        default: {
+          const unhandled: never = segment.kind;
+          return unhandled;
+        }
       }
     }
+    const trimmed = trimMarkdownEdges(out);
+    if (trimmed === normalizedContent) {
+      return trimmed;
+    }
+    current = trimmed;
   }
-  return trimMarkdownEdges(out);
+  return current;
 }
 
 function resolveSafeHttpUrlForDefuddle(
