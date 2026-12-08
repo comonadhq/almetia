@@ -559,4 +559,90 @@ describe("@almetia/domain-ingestion email attachments", () => {
     );
     expect(parsed.batch.documents[0]?.htmlContent).toBe("First\n\nSecond");
   });
+
+  test("selects lazy CID attachment when native srcset only references a missing or corrupt CID", async () => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0);
+    const idatData = deflateSync(rawScanlines);
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const parsedMissing = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Missing Native CID With Lazy CID",
+      html: '<p><img src="https://images.example.test/pixel.gif" srcset="cid:missing@example.test .5x" data-srcset="cid:chart@example.test 2x" alt="Chart"></p>',
+      messageId: "<cid-missing-native@trusted.example>",
+    });
+    const builtMissing = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedMissing,
+      emailKey: "email_cid_missing_native",
+      attachments: [
+        {
+          id: "att_chart",
+          filename: "chart.png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+    });
+    expect(builtMissing.batch.documents[0]?.htmlContent).toBe(
+      "![Chart](almetia-cid:chart%40example.test)",
+    );
+    expect(builtMissing.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+
+    const parsedCorrupt = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Corrupt Native CID With Lazy CID",
+      html: '<p><img src="https://images.example.test/pixel.gif" srcset="cid:broken@example.test .5x" data-srcset="cid:chart@example.test 2x" alt="Chart"></p>',
+      messageId: "<cid-corrupt-native@trusted.example>",
+    });
+    const builtCorrupt = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedCorrupt,
+      emailKey: "email_cid_corrupt_native",
+      attachments: [
+        {
+          id: "att_broken",
+          filename: "broken.png",
+          content_id: "<broken@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: Buffer.from("not a png").toString("base64"),
+        },
+        {
+          id: "att_chart",
+          filename: "chart.png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+    });
+    expect(builtCorrupt.batch.documents[0]?.htmlContent).toBe(
+      "![Chart](almetia-cid:chart%40example.test)",
+    );
+    expect(builtCorrupt.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+  });
 });

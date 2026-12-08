@@ -285,12 +285,10 @@ export async function buildEmailImportBatchWithAttachments(input: {
   const referencedCids = new Set<string>();
   if (rawHtml !== null && /cid:/i.test(rawHtml)) {
     htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
-      canResolveImageSrc: (rawSrc) => parseCidUriCandidates(rawSrc).length > 0,
-      resolveImageSrc: (rawSrc) => {
+      onRawImageCandidate: (rawSrc) => {
         for (const candidate of parseCidUriCandidates(rawSrc)) {
           referencedCids.add(candidate);
         }
-        return null;
       },
     });
   }
@@ -396,11 +394,16 @@ export async function buildEmailImportBatchWithAttachments(input: {
         },
       },
     );
+    const usedEmbeddedMedia = Array.from(cidEmbeddedByNormId.values()).filter(
+      (asset) => resolvedMarkdown.includes(asset.placeholderUri),
+    );
     effectiveParentMarkdown = resolvedMarkdown;
     effectiveParentDoc = {
       ...parentDoc,
       htmlContent: resolvedMarkdown.length > 0 ? resolvedMarkdown : null,
-      embeddedMedia: Array.from(cidEmbeddedByNormId.values()),
+      ...(usedEmbeddedMedia.length > 0
+        ? { embeddedMedia: usedEmbeddedMedia }
+        : {}),
     };
   }
 

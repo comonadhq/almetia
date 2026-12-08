@@ -631,6 +631,7 @@ interface DomNodeLike {
 export interface HtmlToCleanMarkdownOptions {
   readonly resolveImageSrc?: (rawSrc: string) => string | null;
   readonly canResolveImageSrc?: (rawSrc: string) => boolean;
+  readonly onRawImageCandidate?: (rawSrc: string) => void;
   readonly legacyImageRendering?: boolean | undefined;
   readonly escapeLiteralHtml?: boolean | undefined;
 }
@@ -1009,8 +1010,11 @@ function collectImageRawSrcCandidates(
   let hasCidCandidate = false;
   const noteRawCandidate = (raw: string | null | undefined) => {
     const val = raw?.trim();
-    if (val !== undefined && /^cid:/i.test(val)) {
-      hasCidCandidate = true;
+    if (val !== undefined && val.length > 0) {
+      options?.onRawImageCandidate?.(val);
+      if (/^cid:/i.test(val)) {
+        hasCidCandidate = true;
+      }
     }
   };
   const pushUnique = (raw: string | null | undefined) => {
