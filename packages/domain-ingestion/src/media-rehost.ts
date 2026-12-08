@@ -2202,10 +2202,8 @@ export async function rehostSnapshotMedia(
         ? loaded.priorRetryCount + 1
         : loaded.priorRetryCount;
 
-      const willRetryAutomatically =
-        hasMoreWork && nextRetryCount < MAX_REHOST_ATTEMPTS;
       const preserveRemoteHtmlUrls = new Set<string>();
-      if (willRetryAutomatically) {
+      if (hasMoreWork) {
         for (const retryUrl of effectiveTransientFailed) {
           preserveRemoteHtmlUrls.add(retryUrl);
         }

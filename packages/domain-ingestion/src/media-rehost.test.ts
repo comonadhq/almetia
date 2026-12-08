@@ -3620,10 +3620,8 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
       .from(documentSnapshots)
       .where(eq(documentSnapshots.id, doc.snapshotId));
-    expect(snapAfterExhaustion?.sanitizedHtml).not.toContain(
-      "https://cdn.example/always-503.png",
-    );
-    expect(snapAfterExhaustion?.sanitizedHtml).not.toContain("src=");
+    expect(snapAfterExhaustion?.sanitizedHtml).not.toContain('src="https://');
+    expect(snapAfterExhaustion?.sanitizedHtml).not.toContain(" src=");
   });
 
   test("counts only published HTML-only images in rehostedCount so stalled uploads increment retryCount", async () => {
@@ -3759,6 +3757,108 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documentSnapshots.id, doc.snapshotId));
     expect(updatedSnap?.markdownContent).toContain(
       "![Healthy 851](almetia-media:",
+    );
+  });
+
+  test("scrubs live img src on HTML-only retry exhaustion while keeping inert data-almetia-retry-url so force retry succeeds", async () => {
+    const png = makeRealPng(18, 18, 0xd4);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "Legacy prose only without markdown image syntax.",
+      sanitizedHtml:
+        '<p>Legacy prose</p><img src="https://cdn.example/html-only-503.png" alt="Diagram" />',
+    });
+
+    let recovered = false;
+    const fetchBinary = async (url: string) => {
+      if (!recovered) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        { spaceDb, storage: storage.client, fetchBinary },
+      );
+      expect(out.status).toBe("partial");
+    }
+
+    const [snapExhausted] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(snapExhausted?.sanitizedHtml).not.toContain('src="https://');
+    expect(snapExhausted?.sanitizedHtml).not.toContain(" src=");
+
+    const autoClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(autoClaim).toEqual({ claimed: false, reason: "retries_exhausted" });
+
+    recovered = true;
+    const forcedClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      force: true,
+    });
+    expect(forcedClaim.claimed).toBe(true);
+    if (!forcedClaim.claimed) return;
+
+    const forcedOut = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: forcedClaim.claimToken,
+        force: true,
+      },
+      { spaceDb, storage: storage.client, fetchBinary },
+    );
+    expect(forcedOut.status).toBe("done");
+    if (forcedOut.status === "done") {
+      expect(forcedOut.rehostedCount).toBe(1);
+    }
+
+    const [snapRecovered] = await spaceDb.db
+      .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(snapRecovered?.sanitizedHtml).toContain("data-almetia-media=");
+    expect(snapRecovered?.sanitizedHtml).not.toContain(
+      "data-almetia-retry-url=",
+    );
+    expect(snapRecovered?.sanitizedHtml).not.toContain(
+      "https://cdn.example/html-only-503.png",
     );
   });
 });

@@ -2687,12 +2687,14 @@ function serializeSanitizedNode(
   const attrs: string[] = [];
   let hasTargetBlank = false;
   let hasRel = false;
+  let emittedMediaAttr = false;
+  let emittedRetrySrcAttr = false;
   if (node.attributes !== undefined) {
     for (const attr of node.attributes) {
       const lowerName = toAsciiLowerCase(attr.name);
       if (tag === "img" && scrubRemoteImages !== undefined) {
         if (lowerName === "srcset") continue;
-        if (lowerName === "src") {
+        if (lowerName === "src" || lowerName === "data-almetia-retry-url") {
           const trimmed = attr.value.trim();
           const resolved = resolveHtmlImageSrc(trimmed, baseUrl);
           const rewritten =
@@ -2700,25 +2702,40 @@ function serializeSanitizedNode(
             (resolved !== null ? scrubRemoteImages.get(resolved) : undefined);
           if (rewritten !== undefined) {
             const mediaId = parseMediaRef(rewritten);
-            if (mediaId !== null) {
+            if (mediaId !== null && !emittedMediaAttr) {
+              emittedMediaAttr = true;
               attrs.push(` data-almetia-media="${escapeHtmlAttr(mediaId)}"`);
             }
             continue;
           }
           if (
-            preserveRemoteUrls?.has(trimmed) === true ||
-            (resolved !== null && preserveRemoteUrls?.has(resolved) === true)
+            resolved !== null &&
+            (preserveRemoteUrls?.has(trimmed) === true ||
+              preserveRemoteUrls?.has(resolved) === true)
           ) {
-            attrs.push(` src="${escapeHtmlAttr(trimmed)}"`);
+            if (!emittedRetrySrcAttr) {
+              emittedRetrySrcAttr = true;
+              attrs.push(
+                ` data-almetia-retry-url="${escapeHtmlAttr(trimmed)}"`,
+              );
+            }
             continue;
           }
-          if (/^https?:\/\//i.test(trimmed) || resolved !== null) {
+          if (
+            lowerName === "data-almetia-retry-url" ||
+            /^https?:\/\//i.test(trimmed) ||
+            resolved !== null
+          ) {
             continue;
           }
         }
         if (lowerName === "data-almetia-media") {
           const trimmed = attr.value.trim();
-          if (parseMediaRef(`almetia-media:${trimmed}`) !== null) {
+          if (
+            parseMediaRef(`almetia-media:${trimmed}`) !== null &&
+            !emittedMediaAttr
+          ) {
+            emittedMediaAttr = true;
             attrs.push(` data-almetia-media="${escapeHtmlAttr(trimmed)}"`);
           }
           continue;
@@ -2784,7 +2801,8 @@ export function extractHtmlImageUrls(
     if (DROP_WITH_CONTENT_TAGS.has(tag)) return;
     if (tag === "img" && node.attributes !== undefined) {
       for (const attr of node.attributes) {
-        if (toAsciiLowerCase(attr.name) === "src") {
+        const attrName = toAsciiLowerCase(attr.name);
+        if (attrName === "src" || attrName === "data-almetia-retry-url") {
           const resolved = resolveHtmlImageSrc(attr.value, baseUrl);
           if (resolved !== null) {
             urls.add(resolved);
