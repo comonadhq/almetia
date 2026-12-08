@@ -1335,5 +1335,68 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(secondReplay.status).toBe("ready");
       expect(transport.runs).toHaveLength(1);
     });
+
+    test("recovers unconfirmed YouTube thumbnail rehost on cache replay after a transcript creates a newer Snapshot", async () => {
+      const ytUrl = "https://www.youtube.com/watch?v=ytB07Repl01";
+      const documentId = await seedPending(ytUrl, ytUrl);
+      const ytLayer = Layer.succeed(WebFetchService, {
+        fetchHtml: async () =>
+          JSON.stringify({
+            title: "Transcript Replay Lecture",
+            author_name: "Almetia Lectures",
+            thumbnail_url: "https://i.ytimg.com/vi/ytB07Repl01/hqdefault.jpg",
+            thumbnail_width: 480,
+            thumbnail_height: 360,
+          }),
+      });
+
+      const failingTransport = {
+        async trigger() {
+          throw new Error("HTTP 503 queue outage");
+        },
+      };
+      const firstRun = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: ytLayer,
+          jobTransport: failingTransport,
+        },
+      );
+      expect(firstRun.status).toBe("ready");
+
+      const [transcriptSnap] = await spaceDb.db
+        .insert(documentSnapshots)
+        .values({
+          spaceId,
+          documentId,
+          markdownContent: "Attached YouTube transcript text.",
+          sanitizedHtml: "<p>Attached YouTube transcript text.</p>",
+          extractedWith: "youtube_transcript_txt",
+          contentHash: "a".repeat(64),
+          capturedAt: new Date(Date.now() + 60_000),
+        })
+        .returning({ id: documentSnapshots.id });
+      if (transcriptSnap === undefined) {
+        throw new Error("Expected transcript Snapshot");
+      }
+
+      const healthyTransport = createInMemoryJobTransport();
+      const replayRun = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: ytLayer,
+          jobTransport: healthyTransport,
+        },
+      );
+      expect(replayRun.status).toBe("ready");
+      expect(healthyTransport.runs).toHaveLength(1);
+      expect(healthyTransport.runs[0]?.taskId).toBe("document.rehost_media");
+      expect(healthyTransport.runs[0]?.payload).toMatchObject({
+        documentId,
+        snapshotId: transcriptSnap.id,
+      });
+    });
   });
 });

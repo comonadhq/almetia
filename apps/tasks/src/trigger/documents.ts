@@ -301,8 +301,7 @@ function hasPendingRehostDispatch(
   if (parsedState.success) {
     return (
       parsedState.data.status === "queued" &&
-      !parsedState.data.dispatchConfirmed &&
-      parsedState.data.snapshotId === snapshotId
+      !parsedState.data.dispatchConfirmed
     );
   }
   return (
