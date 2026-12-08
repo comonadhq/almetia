@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ExtensionRuntimeMessageSchema } from "./messages";
 import {
   SaveUrlInputSchema,
   StandaloneHighlightCreateInputSchema,
@@ -12,6 +13,7 @@ import {
   createStandaloneHighlight,
   ExtensionApiError,
   type ExtensionConfig,
+  ExtensionConfigSchema,
   type FetchLike,
   findDocumentByUrl,
   formatSpaceDisplayName,
@@ -555,5 +557,27 @@ describe("clipPageAndOptionalHighlight", () => {
         status: "active",
       },
     ]);
+  });
+
+  test("rejects non-http(s) URLs in ExtensionConfigSchema and ExtensionRuntimeMessageSchema", () => {
+    expect(
+      ExtensionConfigSchema.safeParse({
+        apiBaseUrl: "javascript:alert(1)",
+        token: "alm_pat_test",
+      }).success,
+    ).toBe(false);
+    expect(
+      ExtensionConfigSchema.safeParse({
+        apiBaseUrl: "https://api.almetia.com",
+        portalBaseUrl: "file:///etc/passwd",
+        token: "alm_pat_test",
+      }).success,
+    ).toBe(false);
+    expect(
+      ExtensionRuntimeMessageSchema.safeParse({
+        type: "almetia:authenticate",
+        apiBaseUrl: "javascript:alert(1)",
+      }).success,
+    ).toBe(false);
   });
 });

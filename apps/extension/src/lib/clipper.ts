@@ -2,6 +2,7 @@ import {
   CaptureEventDetailSchema,
   type ExtensionBrowser,
   ExtensionTokenExchangeSuccessSchema,
+  HttpUrlSchema,
   type MediaMime,
   MediaCreateUploadResultSchema,
   MediaFinalizeResultSchema,
@@ -17,11 +18,10 @@ export const DEFAULT_PORTAL_BASE_URL = "https://app.almetia.com";
 export const STORAGE_KEY_CONFIG = "almetia_clipper_config_v1";
 export const STORAGE_KEY_PREFERENCES = "almetia_clipper_prefs_v1";
 export const STORAGE_KEY_PROJECTS_CACHE = "almetia_clipper_projects_v1";
-export const STORAGE_KEY_URL_INDEX = "almetia_clipper_url_index_v1";
 
 export const ExtensionConfigSchema = z.object({
-  apiBaseUrl: z.url(),
-  portalBaseUrl: z.url().optional(),
+  apiBaseUrl: HttpUrlSchema,
+  portalBaseUrl: HttpUrlSchema.optional(),
   token: z.string().trim().min(1),
   tokenId: z.string().optional(),
   expiresAt: z.string().nullable().optional(),

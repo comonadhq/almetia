@@ -1,6 +1,5 @@
-import { ExtensionBrowserSchema } from "@almetia/schemas";
+import { ExtensionBrowserSchema, HttpUrlSchema } from "@almetia/schemas";
 import { z } from "zod";
-import { DocumentDetailHighlightSchema } from "./clipper";
 
 export const PageHighlightRenderItemSchema = z.object({
   id: z.string().min(1),
@@ -15,8 +14,8 @@ export type PageHighlightRenderItem = z.infer<
 export const ExtensionRuntimeMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("almetia:authenticate"),
-    apiBaseUrl: z.url().optional(),
-    portalBaseUrl: z.url().optional(),
+    apiBaseUrl: HttpUrlSchema.optional(),
+    portalBaseUrl: HttpUrlSchema.optional(),
     browser: ExtensionBrowserSchema.optional(),
     deviceLabel: z.string().trim().min(1).max(80).optional(),
   }),
@@ -89,26 +88,3 @@ export const ContentScriptMessageSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type ContentScriptMessage = z.infer<typeof ContentScriptMessageSchema>;
-
-export const LookupPageResponseSchema = z.object({
-  ok: z.literal(true),
-  document: z
-    .object({
-      id: z.string(),
-      title: z.string(),
-      canonicalUrl: z.string().nullable(),
-      readingStatus: z.string(),
-      fetchStatus: z.string(),
-    })
-    .nullable(),
-  highlights: z.array(DocumentDetailHighlightSchema),
-  assignedProjects: z.array(
-    z.object({
-      id: z.string(),
-      name: z.string(),
-      status: z.enum(["active", "archived"]),
-    }),
-  ),
-  authStatus: z.enum(["valid", "expired", "lapsed", "disconnected"]),
-});
-export type LookupPageResponse = z.infer<typeof LookupPageResponseSchema>;
