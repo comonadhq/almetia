@@ -6,6 +6,7 @@ import { projectMarkdownToReaderText } from "@almetia/schemas";
 import {
   buildEmailImportBatchWithAttachments,
   downloadAttachmentBytesGuarded,
+  mergeResendEmailAttachments,
   parseResendEmailAttachmentList,
 } from "./email";
 import { BlockedTarget, FetchFailed } from "./extract";
@@ -1470,5 +1471,165 @@ describe("@almetia/domain-ingestion email attachments", () => {
         },
       }),
     ).rejects.toThrow(/503/);
+  });
+
+  test("mergeResendEmailAttachments never binds inline bytes across conflicting attachment IDs, Content-IDs, or ambiguous filenames", () => {
+    const mergedReordered = mergeResendEmailAttachments(
+      [
+        {
+          id: "att_chart",
+          filename: "image.png",
+          content_id: "<chart@example.test>",
+          content_type: "image/png",
+          content: "CHART_INLINE",
+        },
+        {
+          id: "att_note",
+          filename: "note.md",
+          content_type: "text/markdown",
+        },
+      ],
+      [
+        {
+          id: "att_side",
+          filename: "image.png",
+          content_id: "<side@example.test>",
+          content_type: "image/png",
+          download_url: "https://files.example.test/side.png",
+        },
+        {
+          id: "att_chart",
+          filename: "image.png",
+          content_id: "<chart@example.test>",
+          content_type: "image/png",
+          download_url: "https://files.example.test/chart.png",
+        },
+        {
+          id: "att_note",
+          filename: "note.md",
+          content_type: "text/markdown",
+          download_url: "https://files.example.test/note.md",
+        },
+      ],
+    );
+    expect(mergedReordered).toHaveLength(3);
+    expect(mergedReordered[0]).toMatchObject({
+      id: "att_side",
+      content_id: "<side@example.test>",
+      download_url: "https://files.example.test/side.png",
+    });
+    expect(mergedReordered[0]?.content).toBeUndefined();
+    expect(mergedReordered[1]).toMatchObject({
+      id: "att_chart",
+      content_id: "<chart@example.test>",
+      content: "CHART_INLINE",
+      download_url: "https://files.example.test/chart.png",
+    });
+
+    const mergedAmbiguous = mergeResendEmailAttachments(
+      [
+        {
+          filename: "image.png",
+          content_type: "image/png",
+          content: "UNKNOWN_INLINE",
+        },
+      ],
+      [
+        {
+          id: "att_side",
+          filename: "image.png",
+          content_id: "<side@example.test>",
+          content_type: "image/png",
+          download_url: "https://files.example.test/side.png",
+        },
+        {
+          id: "att_chart",
+          filename: "image.png",
+          content_id: "<chart@example.test>",
+          content_type: "image/png",
+          download_url: "https://files.example.test/chart.png",
+        },
+      ],
+    );
+    expect(mergedAmbiguous[0]?.content).toBeUndefined();
+    expect(mergedAmbiguous[1]?.content).toBeUndefined();
+
+    const mergedConflictingUniqueFilename = mergeResendEmailAttachments(
+      [
+        {
+          id: "att_chart",
+          filename: "image.png",
+          content_id: "<chart@example.test>",
+          content_type: "image/png",
+          content: "CHART_INLINE",
+        },
+      ],
+      [
+        {
+          id: "att_side",
+          filename: "image.png",
+          content_id: "<side@example.test>",
+          content_type: "image/png",
+          download_url: "https://files.example.test/side.png",
+        },
+      ],
+    );
+    expect(mergedConflictingUniqueFilename).toHaveLength(2);
+    expect(mergedConflictingUniqueFilename[0]).toMatchObject({
+      id: "att_side",
+      content_id: "<side@example.test>",
+      download_url: "https://files.example.test/side.png",
+    });
+    expect(mergedConflictingUniqueFilename[0]?.content).toBeUndefined();
+    expect(mergedConflictingUniqueFilename[1]).toMatchObject({
+      id: "att_chart",
+      content_id: "<chart@example.test>",
+      content: "CHART_INLINE",
+    });
+
+    const mergedNonCidVsCid = mergeResendEmailAttachments(
+      [
+        {
+          filename: "image.png",
+          content_type: "image/png",
+          content: "REGULAR_PNG",
+        },
+      ],
+      [
+        {
+          id: "att_side",
+          filename: "image.png",
+          content_id: "<side@example.test>",
+          content_type: "image/png",
+          download_url: "https://files.example.test/side.png",
+        },
+      ],
+    );
+    expect(mergedNonCidVsCid[0]?.content).toBeUndefined();
+
+    const mergedUniqueDocument = mergeResendEmailAttachments(
+      [
+        {
+          filename: "report.pdf",
+          content_type: "application/pdf",
+          content: "PDF_INLINE",
+        },
+      ],
+      [
+        {
+          id: "att_pdf",
+          filename: "report.pdf",
+          content_type: "application/pdf",
+          download_url: "https://files.example.test/report.pdf",
+        },
+      ],
+    );
+    expect(mergedUniqueDocument).toHaveLength(1);
+    expect(mergedUniqueDocument[0]).toMatchObject({
+      id: "att_pdf",
+      filename: "report.pdf",
+      content: "PDF_INLINE",
+      download_url: "https://files.example.test/report.pdf",
+    });
   });
 });

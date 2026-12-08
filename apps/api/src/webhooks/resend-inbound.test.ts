@@ -1142,4 +1142,161 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
       .where(eq(documentMediaLinks.snapshotId, snap?.id ?? ""));
     expect(links).toHaveLength(2);
   });
+
+  test("keeps distinct inline and fetched CID bytes separate when repeated image.png filenames arrive out of order", async () => {
+    const buildPng = (fill: number): Buffer => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(4, 0);
+      ihdr.writeUInt32BE(4, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let y = 0; y < 4; y += 1) {
+        rawScanlines[y * (1 + 4 * 3)] = 0;
+      }
+      const idat = deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const chartPng = buildPng(0x55);
+    const sidePng = buildPng(0xaa);
+
+    for (const [label, reverseOrder] of [
+      ["side-first", false],
+      ["chart-first", true],
+    ] as const) {
+      const downloadedUrls: string[] = [];
+      const fetchedImages = [
+        {
+          id: "att_side",
+          filename: "image.png",
+          content_id: "<side@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/side.png",
+        },
+        {
+          id: "att_chart",
+          filename: "image.png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/chart.png",
+        },
+      ];
+      const fetchedList = [
+        ...(reverseOrder ? [...fetchedImages].reverse() : fetchedImages),
+        {
+          id: "att_note",
+          filename: "note.md",
+          content_type: "text/markdown",
+          download_url: "https://files.example.test/note.md",
+        },
+      ];
+
+      const app = createInboundWebhookApp(spaceDb, {
+        webhookSecret: SVIX_SECRET,
+        fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+          id: emailId,
+          from: "repeat-name@research.example",
+          to: [`${inboxSlug}@inbox.almetia.com`],
+          subject: `Repeated Filename ${label}`,
+          html: '<p>Before <img src="cid:chart@example.test" alt="Chart"> and <img src="cid:side@example.test" alt="Side"> after.</p>',
+          text: null,
+          message_id: `<${emailId}@research.example>`,
+          attachments: [
+            {
+              id: "att_chart",
+              filename: "image.png",
+              content_id: "<chart@example.test>",
+              content_disposition: "inline",
+              content_type: "image/png",
+              content: chartPng.toString("base64"),
+            },
+            {
+              id: "att_note",
+              filename: "note.md",
+              content_type: "text/markdown",
+            },
+          ],
+        }),
+        fetchEmailAttachments: async () => fetchedList,
+        downloadAttachmentBytes: async (url) => {
+          downloadedUrls.push(url);
+          if (url.endsWith("side.png")) {
+            return sidePng;
+          }
+          if (url.endsWith("note.md")) {
+            return Buffer.from("# Attached note\n\nBody text.", "utf8");
+          }
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      });
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const body = JSON.stringify({
+        type: "email.received",
+        data: {
+          email_id: `evt_b07_repeat_${label}`,
+          from: "repeat-name@research.example",
+          to: [`${inboxSlug}@inbox.almetia.com`],
+          subject: `Repeated Filename ${label}`,
+        },
+      });
+      const res = await app.request("/resend/inbound", {
+        method: "POST",
+        headers: signSvix(body, `msg_b07_repeat_${label}`, nowSec),
+        body,
+      });
+      expect(res.status).toBe(200);
+      expect(downloadedUrls).not.toContain(
+        "https://files.example.test/chart.png",
+      );
+      expect(downloadedUrls).toContain("https://files.example.test/side.png");
+
+      const json = z
+        .object({ captureEventId: z.string() })
+        .parse(await res.json());
+      const [capture] = await spaceDb.db
+        .select({ resultDocumentId: captureEvents.resultDocumentId })
+        .from(captureEvents)
+        .where(eq(captureEvents.id, json.captureEventId));
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(
+          eq(documentSnapshots.documentId, capture?.resultDocumentId ?? ""),
+        );
+      const match =
+        /^Before !\[Chart\]\(almetia-media:([0-9a-f-]+)\) and !\[Side\]\(almetia-media:([0-9a-f-]+)\) after\.$/.exec(
+          snap?.markdownContent ?? "",
+        );
+      expect(match).not.toBeNull();
+      expect(match?.[1]).not.toBe(match?.[2]);
+    }
+  });
 });

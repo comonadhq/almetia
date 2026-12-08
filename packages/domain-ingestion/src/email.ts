@@ -205,6 +205,75 @@ export function parseResendEmailAttachmentList(
   return parsed;
 }
 
+function normalizeAttachmentId(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeAttachmentMime(raw: string | null | undefined): string {
+  return (raw ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
+function normalizeAttachmentDisposition(
+  raw: string | null | undefined,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function hasConflictingAttachmentIdentity(
+  left: ResendEmailAttachmentMeta,
+  right: ResendEmailAttachmentMeta,
+): boolean {
+  const leftId = normalizeAttachmentId(left.id);
+  const rightId = normalizeAttachmentId(right.id);
+  if (leftId !== null && rightId !== null && leftId !== rightId) {
+    return true;
+  }
+  const leftCid = normalizeContentId(left.content_id);
+  const rightCid = normalizeContentId(right.content_id);
+  if (leftCid !== null && rightCid !== null && leftCid !== rightCid) {
+    return true;
+  }
+  return false;
+}
+
+function attachmentFileMimeKey(meta: ResendEmailAttachmentMeta): string | null {
+  const filename = meta.filename.trim().toLowerCase();
+  if (filename.length === 0) return null;
+  return `${filename}\0${normalizeAttachmentMime(meta.content_type)}`;
+}
+
+function pickNonEmptyString(
+  primary: string | null | undefined,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  if (primary !== null && primary !== undefined && primary.trim().length > 0) {
+    return primary;
+  }
+  if (
+    fallback !== null &&
+    fallback !== undefined &&
+    fallback.trim().length > 0
+  ) {
+    return fallback;
+  }
+  return primary ?? fallback;
+}
+
+function hasUsableAttachmentSource(meta: ResendEmailAttachmentMeta): boolean {
+  return (
+    (meta.content !== null &&
+      meta.content !== undefined &&
+      meta.content.trim().length > 0) ||
+    (meta.download_url !== null &&
+      meta.download_url !== undefined &&
+      meta.download_url.trim().length > 0)
+  );
+}
+
 /** Merges fetched Resend attachment metadata with initial metadata while preserving usable inline bytes and download URLs. */
 export function mergeResendEmailAttachments(
   initial: readonly ResendEmailAttachmentMeta[],
@@ -216,85 +285,188 @@ export function mergeResendEmailAttachments(
   if (initial.length === 0) {
     return fetched;
   }
+
+  const matchedInitialIndexByFetched: (number | null)[] = fetched.map(
+    () => null,
+  );
   const usedInitial = new Set<number>();
-  const findInitialMatch = (
-    target: ResendEmailAttachmentMeta,
-  ): ResendEmailAttachmentMeta | undefined => {
-    const targetId = target.id?.trim() ?? "";
-    if (targetId.length > 0) {
-      for (let i = 0; i < initial.length; i += 1) {
-        if (usedInitial.has(i)) continue;
-        const cand = initial[i];
-        if (cand !== undefined && (cand.id?.trim() ?? "") === targetId) {
-          usedInitial.add(i);
-          return cand;
-        }
+
+  for (let f = 0; f < fetched.length; f += 1) {
+    const target = fetched[f];
+    if (target === undefined) continue;
+    const targetId = normalizeAttachmentId(target.id);
+    if (targetId === null) continue;
+    for (let i = 0; i < initial.length; i += 1) {
+      if (usedInitial.has(i)) continue;
+      const cand = initial[i];
+      if (
+        cand !== undefined &&
+        normalizeAttachmentId(cand.id) === targetId &&
+        !hasConflictingAttachmentIdentity(target, cand)
+      ) {
+        matchedInitialIndexByFetched[f] = i;
+        usedInitial.add(i);
+        break;
       }
     }
-    const targetCid = normalizeContentId(target.content_id);
-    if (targetCid !== null) {
-      for (let i = 0; i < initial.length; i += 1) {
-        if (usedInitial.has(i)) continue;
-        const cand = initial[i];
-        if (
-          cand !== undefined &&
-          normalizeContentId(cand.content_id) === targetCid
-        ) {
-          usedInitial.add(i);
-          return cand;
-        }
+  }
+
+  const countUnmatchedByCid = (
+    items: readonly ResendEmailAttachmentMeta[],
+    isMatched: (index: number) => boolean,
+  ): {
+    readonly byCid: Map<string, number>;
+    readonly byCidFile: Map<string, number>;
+  } => {
+    const byCid = new Map<string, number>();
+    const byCidFile = new Map<string, number>();
+    for (let idx = 0; idx < items.length; idx += 1) {
+      if (isMatched(idx)) continue;
+      const item = items[idx];
+      if (item === undefined) continue;
+      const cid = normalizeContentId(item.content_id);
+      if (cid === null) continue;
+      byCid.set(cid, (byCid.get(cid) ?? 0) + 1);
+      const fileKey = attachmentFileMimeKey(item);
+      if (fileKey !== null) {
+        const composite = `${cid}\0${fileKey}`;
+        byCidFile.set(composite, (byCidFile.get(composite) ?? 0) + 1);
       }
     }
-    const targetFile = target.filename.trim().toLowerCase();
-    const targetMime = (target.content_type ?? "")
-      .split(";")[0]
-      ?.trim()
-      .toLowerCase();
-    if (targetFile.length > 0) {
-      for (let i = 0; i < initial.length; i += 1) {
-        if (usedInitial.has(i)) continue;
-        const cand = initial[i];
-        if (cand === undefined) continue;
-        const candMime = (cand.content_type ?? "")
-          .split(";")[0]
-          ?.trim()
-          .toLowerCase();
-        if (
-          cand.filename.trim().toLowerCase() === targetFile &&
-          candMime === targetMime
-        ) {
-          usedInitial.add(i);
-          return cand;
-        }
-      }
-    }
-    return undefined;
+    return { byCid, byCidFile };
   };
 
-  const merged: ResendEmailAttachmentMeta[] = [];
+  const unmatchedFetchedCids = countUnmatchedByCid(
+    fetched,
+    (f) => matchedInitialIndexByFetched[f] !== null,
+  );
+  const unmatchedInitialCids = countUnmatchedByCid(initial, (i) =>
+    usedInitial.has(i),
+  );
+
+  for (let f = 0; f < fetched.length; f += 1) {
+    if (matchedInitialIndexByFetched[f] !== null) continue;
+    const target = fetched[f];
+    if (target === undefined) continue;
+    const targetCid = normalizeContentId(target.content_id);
+    if (targetCid === null) continue;
+    const uniqueByCid =
+      unmatchedFetchedCids.byCid.get(targetCid) === 1 &&
+      unmatchedInitialCids.byCid.get(targetCid) === 1;
+    const targetFileKey = attachmentFileMimeKey(target);
+    const targetCidFileKey =
+      targetFileKey !== null ? `${targetCid}\0${targetFileKey}` : null;
+    const uniqueByCidFile =
+      targetCidFileKey !== null &&
+      unmatchedFetchedCids.byCidFile.get(targetCidFileKey) === 1 &&
+      unmatchedInitialCids.byCidFile.get(targetCidFileKey) === 1;
+    if (!uniqueByCid && !uniqueByCidFile) continue;
+
+    for (let i = 0; i < initial.length; i += 1) {
+      if (usedInitial.has(i)) continue;
+      const cand = initial[i];
+      if (cand === undefined) continue;
+      if (normalizeContentId(cand.content_id) !== targetCid) continue;
+      if (hasConflictingAttachmentIdentity(target, cand)) continue;
+      if (
+        !uniqueByCid &&
+        (targetFileKey === null ||
+          attachmentFileMimeKey(cand) !== targetFileKey)
+      ) {
+        continue;
+      }
+      matchedInitialIndexByFetched[f] = i;
+      usedInitial.add(i);
+      break;
+    }
+  }
+
+  const allFetchedKeyCounts = new Map<string, number>();
   for (const item of fetched) {
-    const matched = findInitialMatch(item);
+    const key = attachmentFileMimeKey(item);
+    if (key !== null) {
+      allFetchedKeyCounts.set(key, (allFetchedKeyCounts.get(key) ?? 0) + 1);
+    }
+  }
+  const allInitialKeyCounts = new Map<string, number>();
+  for (const item of initial) {
+    const key = attachmentFileMimeKey(item);
+    if (key !== null) {
+      allInitialKeyCounts.set(key, (allInitialKeyCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  for (let f = 0; f < fetched.length; f += 1) {
+    if (matchedInitialIndexByFetched[f] !== null) continue;
+    const target = fetched[f];
+    if (target === undefined) continue;
+    if (normalizeContentId(target.content_id) !== null) continue;
+    const targetKey = attachmentFileMimeKey(target);
+    if (targetKey === null) continue;
+    if (
+      allFetchedKeyCounts.get(targetKey) !== 1 ||
+      allInitialKeyCounts.get(targetKey) !== 1
+    ) {
+      continue;
+    }
+    const targetDisposition = normalizeAttachmentDisposition(
+      target.content_disposition,
+    );
+    for (let i = 0; i < initial.length; i += 1) {
+      if (usedInitial.has(i)) continue;
+      const cand = initial[i];
+      if (cand === undefined) continue;
+      if (normalizeContentId(cand.content_id) !== null) continue;
+      if (attachmentFileMimeKey(cand) !== targetKey) continue;
+      if (hasConflictingAttachmentIdentity(target, cand)) continue;
+      const candDisposition = normalizeAttachmentDisposition(
+        cand.content_disposition,
+      );
+      if (
+        targetDisposition !== null &&
+        candDisposition !== null &&
+        targetDisposition !== candDisposition
+      ) {
+        continue;
+      }
+      matchedInitialIndexByFetched[f] = i;
+      usedInitial.add(i);
+      break;
+    }
+  }
+
+  const merged: ResendEmailAttachmentMeta[] = [];
+  for (let f = 0; f < fetched.length; f += 1) {
+    const item = fetched[f];
+    if (item === undefined) continue;
+    const matchedIdx = matchedInitialIndexByFetched[f];
+    const matched =
+      matchedIdx !== null && matchedIdx !== undefined
+        ? initial[matchedIdx]
+        : undefined;
     if (matched === undefined) {
       merged.push(item);
       continue;
     }
+    const mergedId =
+      normalizeAttachmentId(item.id) ?? normalizeAttachmentId(matched.id);
     merged.push({
       ...item,
-      content: item.content ?? matched.content,
-      download_url: item.download_url ?? matched.download_url,
-      content_id: item.content_id ?? matched.content_id,
-      content_disposition:
-        item.content_disposition ?? matched.content_disposition,
+      ...(mergedId !== null ? { id: mergedId } : {}),
+      content: pickNonEmptyString(item.content, matched.content),
+      download_url: pickNonEmptyString(item.download_url, matched.download_url),
+      content_id: pickNonEmptyString(item.content_id, matched.content_id),
+      content_disposition: pickNonEmptyString(
+        item.content_disposition,
+        matched.content_disposition,
+      ),
     });
   }
 
   for (let i = 0; i < initial.length; i += 1) {
     if (usedInitial.has(i)) continue;
     const leftover = initial[i];
-    if (
-      leftover !== undefined &&
-      (leftover.content != null || leftover.download_url != null)
-    ) {
+    if (leftover !== undefined && hasUsableAttachmentSource(leftover)) {
       merged.push(leftover);
     }
   }
