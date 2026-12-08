@@ -688,4 +688,55 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     const body = parsed.entries[0]?.markdownBody ?? "";
     expect(body.startsWith("![](https://cdn.example/sample.png)")).toBe(true);
   });
+
+  test("ignores foreign enclosure, foreign link, and case-mismatched MRSS namespace elements", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:other="https://foreign.example/ns" xmlns:x="http://search.yahoo.com/MRSS/">
+        <title>Strict Namespace Atom</title>
+        <entry>
+          <id>urn:atom:strictns:1</id>
+          <title>Only Genuine Enclosure</title>
+          <link rel="alternate" href="https://example.com/posts/strict" />
+          <link rel="enclosure" type="image/png" href="https://cdn.example/genuine.png" />
+          <other:enclosure type="image/png" url="https://cdn.example/foreign-enclosure.png" />
+          <enclosure type="image/png" url="https://cdn.example/atom-ns-enclosure.png" />
+          <other:link rel="enclosure" type="image/png" href="https://cdn.example/foreign-link.png" />
+          <x:thumbnail url="https://cdn.example/wrong-case-mrss.png" />
+          <summary>Body text.</summary>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atom, "https://example.com/atom.xml");
+    const atomBody = parsedAtom.entries[0]?.markdownBody ?? "";
+    expect(atomBody).toContain("![](https://cdn.example/genuine.png)");
+    expect(atomBody).not.toContain("foreign-enclosure.png");
+    expect(atomBody).not.toContain("atom-ns-enclosure.png");
+    expect(atomBody).not.toContain("foreign-link.png");
+    expect(atomBody).not.toContain("wrong-case-mrss.png");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:other="https://foreign.example/ns" xmlns:x="http://search.yahoo.com/MRSS/">
+        <channel>
+          <title>Strict Namespace RSS</title>
+          <link>https://example.com/</link>
+          <item>
+            <title>RSS Strict NS</title>
+            <link>https://example.com/posts/rss-strict</link>
+            <guid>urn:rss:strictns:1</guid>
+            <enclosure type="image/png" url="https://cdn.example/rss-genuine.png" />
+            <other:enclosure type="image/png" url="https://cdn.example/rss-foreign-enclosure.png" />
+            <enclosure xmlns="https://foreign.example/ns" type="image/png" url="https://cdn.example/rss-default-foreign-enclosure.png" />
+            <other:link rel="enclosure" type="image/png" href="https://cdn.example/rss-foreign-link.png" />
+            <x:thumbnail url="https://cdn.example/rss-wrong-case-mrss.png" />
+            <description>Summary.</description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const rssBody = parsedRss.entries[0]?.markdownBody ?? "";
+    expect(rssBody).toContain("![](https://cdn.example/rss-genuine.png)");
+    expect(rssBody).not.toContain("rss-foreign-enclosure.png");
+    expect(rssBody).not.toContain("rss-default-foreign-enclosure.png");
+    expect(rssBody).not.toContain("rss-foreign-link.png");
+    expect(rssBody).not.toContain("rss-wrong-case-mrss.png");
+  });
 });

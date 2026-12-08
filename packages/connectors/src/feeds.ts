@@ -46,7 +46,7 @@ interface XmlElementLike {
   querySelectorAll?(selector: string): Iterable<XmlElementLike>;
 }
 
-const ATOM_NAMESPACE = "http://www.w3.org/2005/atom";
+const ATOM_NAMESPACE = "http://www.w3.org/2005/Atom";
 const MRSS_NAMESPACES = new Set([
   "http://search.yahoo.com/mrss/",
   "http://search.yahoo.com/mrss",
@@ -65,6 +65,12 @@ function isMediaRssElement(
     return MRSS_NAMESPACES.has(ns);
   }
   return prefix.toLowerCase() === "media";
+}
+
+function isRssEnclosureElement(el: XmlElementLike): boolean {
+  const { prefix, localName } = splitQualifiedName(el.tagName);
+  if (prefix.length > 0 || localName !== "enclosure") return false;
+  return resolveElementNamespace(el, "") === null;
 }
 
 function splitQualifiedName(tagName: string): {
@@ -86,16 +92,11 @@ function resolveElementNamespace(
   prefix: string,
 ): string | null {
   const attrName = prefix.length > 0 ? `xmlns:${prefix}` : "xmlns";
-  const loweredAttrName = attrName.toLowerCase();
   let current: XmlElementLike | null | undefined = el;
   while (current !== null && current !== undefined) {
-    const value =
-      current.getAttribute(attrName) ??
-      (loweredAttrName !== attrName
-        ? current.getAttribute(loweredAttrName)
-        : null);
+    const value = current.getAttribute(attrName);
     if (value !== null) {
-      const trimmed = value.trim().toLowerCase();
+      const trimmed = value.trim();
       return trimmed.length > 0 ? trimmed : null;
     }
     current = current.parentElement;
@@ -390,7 +391,11 @@ function parseXmlRoot(xml: string): XmlElementLike | null {
 function extractFeedEntryMediaImageUrls(
   element: XmlElementLike,
   documentBaseUrl: string,
-  fallbackBaseUrl?: string,
+  options: {
+    readonly format: "rss" | "atom";
+    readonly allowUnqualifiedAtomDefault: boolean;
+    readonly fallbackBaseUrl?: string;
+  },
 ): readonly string[] {
   const urls = new Set<string>();
   const addSafe = (raw: string | null, effectiveBase: string | undefined) => {
@@ -406,7 +411,7 @@ function extractFeedEntryMediaImageUrls(
       const childBase = resolveElementBaseUrl(
         child,
         documentBaseUrl,
-        fallbackBaseUrl,
+        options.fallbackBaseUrl,
       );
       if (isMediaRssElement(child, ["group"])) {
         visit(child, depth + 1);
@@ -421,9 +426,8 @@ function extractFeedEntryMediaImageUrls(
           addSafe(child.getAttribute("url"), childBase);
         }
         visit(child, depth + 1);
-      } else {
-        const { localName } = splitQualifiedName(child.tagName);
-        if (localName === "enclosure") {
+      } else if (depth === 0) {
+        if (options.format === "rss" && isRssEnclosureElement(child)) {
           const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
           if (type.startsWith("image/")) {
             addSafe(
@@ -431,7 +435,13 @@ function extractFeedEntryMediaImageUrls(
               childBase,
             );
           }
-        } else if (localName === "link") {
+        } else if (
+          isAtomElement(
+            child,
+            ["link"],
+            options.format === "atom" && options.allowUnqualifiedAtomDefault,
+          )
+        ) {
           const rel = (child.getAttribute("rel") ?? "").trim().toLowerCase();
           const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
           if (rel === "enclosure" && type.startsWith("image/")) {
@@ -744,11 +754,11 @@ export function parseFeedDocument(
         "auto",
         baseForEntry,
       );
-      const mediaImageUrls = extractFeedEntryMediaImageUrls(
-        item,
-        feedUrl,
-        baseForEntry,
-      );
+      const mediaImageUrls = extractFeedEntryMediaImageUrls(item, feedUrl, {
+        format: "rss",
+        allowUnqualifiedAtomDefault: false,
+        fallbackBaseUrl: baseForEntry,
+      });
       const markdownBody = prependFeedMediaImages(
         baseMarkdownBody,
         mediaImageUrls,
@@ -853,7 +863,10 @@ export function parseFeedDocument(
         chosenBody !== null
           ? normalizeEntryBody(chosenBody.value, chosenBody.format, bodyBaseUrl)
           : "";
-      const mediaImageUrls = extractFeedEntryMediaImageUrls(entry, feedUrl);
+      const mediaImageUrls = extractFeedEntryMediaImageUrls(entry, feedUrl, {
+        format: "atom",
+        allowUnqualifiedAtomDefault: allowUnqualifiedDefault,
+      });
       const markdownBody = prependFeedMediaImages(
         baseMarkdownBody,
         mediaImageUrls,
