@@ -109,6 +109,8 @@ async function captureTabDomAndMediaViaScripting(
       func: async (urlArg: string) => {
         const MAX_HTML_BYTES = 5 * 1024 * 1024;
         const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+        const MAX_TOTAL_IPC_IMAGE_BYTES = 24 * 1024 * 1024;
+        const MAX_MEDIA_URL_LENGTH = 2048;
         const MAX_IMAGES = 200;
 
         const baseEl = document.querySelector("base[href]");
@@ -143,21 +145,21 @@ async function captureTabDomAndMediaViaScripting(
                 img.getAttribute("data-original") ??
                 img.getAttribute("data-lazy-src"))) ?? "";
           const trimmed = raw.trim();
+          const lower = trimmed.toLowerCase();
           if (
             trimmed.length === 0 ||
-            trimmed.toLowerCase().startsWith("data:")
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:")
           ) {
             resolvedByIdx.push(null);
             continue;
           }
-          if (trimmed.toLowerCase().startsWith("blob:")) {
-            resolvedByIdx.push(trimmed);
-            if (candidateSet.size < MAX_IMAGES) candidateSet.add(trimmed);
-            continue;
-          }
           try {
             const parsed = new URL(trimmed, baseHref);
-            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            if (
+              (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+              parsed.href.length <= MAX_MEDIA_URL_LENGTH
+            ) {
               resolvedByIdx.push(parsed.href);
               if (candidateSet.size < MAX_IMAGES) candidateSet.add(parsed.href);
             } else {
@@ -216,8 +218,10 @@ async function captureTabDomAndMediaViaScripting(
 
         if (!truncatedToUrlOnly && candidateImageUrls.length > 0) {
           let cursor = 0;
+          let totalEncodedBytes = 0;
           const worker = async (): Promise<void> => {
             while (cursor < candidateImageUrls.length) {
+              if (totalEncodedBytes >= MAX_TOTAL_IPC_IMAGE_BYTES) return;
               const nextIdx = cursor;
               cursor += 1;
               const imgUrl = candidateImageUrls[nextIdx];
@@ -226,9 +230,14 @@ async function captureTabDomAndMediaViaScripting(
                 const resp = await fetch(imgUrl, { credentials: "include" });
                 if (!resp.ok) continue;
                 const buf = await resp.arrayBuffer();
-                if (buf.byteLength === 0 || buf.byteLength > MAX_IMAGE_BYTES) {
+                if (
+                  buf.byteLength === 0 ||
+                  buf.byteLength > MAX_IMAGE_BYTES ||
+                  totalEncodedBytes + buf.byteLength > MAX_TOTAL_IPC_IMAGE_BYTES
+                ) {
                   continue;
                 }
+                totalEncodedBytes += buf.byteLength;
                 const bytes = new Uint8Array(buf);
                 let binary = "";
                 const chunkSize = 0x8000;
@@ -423,22 +432,13 @@ export function createBackgroundController(deps: BackgroundDeps) {
     let remoteMediaUrls: readonly string[] = [];
     let truncatedToUrlOnly = false;
 
+    let capturedForUpload: TabDomAndMediaPayload | null = null;
     if (mode === "page_as_seen" && msg.tabId !== undefined) {
       const captured = await captureTabDomAndMedia(msg.tabId, validUrl.url);
       if (captured !== null && captured.snapshot.mode === "page_as_seen") {
         html = captured.snapshot.html;
-        if (captured.snapshot.candidateImageUrls.length > 0) {
-          const uploaded = await uploadCapturedImages(
-            config,
-            {
-              candidateUrls: captured.snapshot.candidateImageUrls,
-              fetchedImages: captured.fetchedImages,
-            },
-            fetchImpl,
-          );
-          uploadedMedia = uploaded.uploadedMedia;
-          remoteMediaUrls = uploaded.remoteMediaUrls;
-        }
+        capturedForUpload = captured;
+        remoteMediaUrls = captured.snapshot.candidateImageUrls;
       } else {
         mode = "url_only";
         truncatedToUrlOnly = captured?.snapshot.truncatedToUrlOnly ?? false;
@@ -454,6 +454,22 @@ export function createBackgroundController(deps: BackgroundDeps) {
       msg.transcriptText !== undefined && msg.transcriptText.trim().length > 0;
 
     try {
+      if (
+        capturedForUpload !== null &&
+        capturedForUpload.snapshot.candidateImageUrls.length > 0
+      ) {
+        const uploaded = await uploadCapturedImages(
+          config,
+          {
+            candidateUrls: capturedForUpload.snapshot.candidateImageUrls,
+            fetchedImages: capturedForUpload.fetchedImages,
+          },
+          fetchImpl,
+        );
+        uploadedMedia = uploaded.uploadedMedia;
+        remoteMediaUrls = uploaded.remoteMediaUrls;
+      }
+
       const submitted = await captureActivePage(
         config,
         {

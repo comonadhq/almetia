@@ -1,7 +1,11 @@
 import { deflateSync } from "node:zlib";
 import { describe, expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
-import type { ExtensionConfig, FetchLike } from "./clipper";
+import {
+  ExtensionApiError,
+  type ExtensionConfig,
+  type FetchLike,
+} from "./clipper";
 import {
   captureDocumentHtmlSnapshot,
   uploadCapturedImages,
@@ -229,5 +233,84 @@ describe("DOM capture and cookie-gated image upload [control:b10-dom-and-highlig
     expect(result.uploadedCount).toBe(1);
     expect(result.deduplicatedCount).toBe(1);
     expect(result.skippedCount).toBe(2);
+  });
+
+  test("skips over-2048-char and blob URLs and aborts immediately on 401 without request storm", async () => {
+    const validPng = makeValidPng(24, 24);
+    const overLongUrl = `https://cdn.example.invalid/signed.png?sig=${"a".repeat(2100)}`;
+    const blobUrl = "blob:https://example.invalid/1234-5678";
+
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <img src="${overLongUrl}" />
+        <img src="${blobUrl}" />
+        <img src="https://cdn.example.invalid/ok.png" />
+      </body></html>`,
+    );
+    const snap = captureDocumentHtmlSnapshot(
+      dom.window.document,
+      "https://example.invalid/",
+    );
+    expect(snap.candidateImageUrls).toEqual([
+      "https://cdn.example.invalid/ok.png",
+    ]);
+
+    let blobUploadAttempts = 0;
+    const blobRes = await uploadCapturedImages(
+      TEST_CONFIG,
+      {
+        candidateUrls: [overLongUrl, blobUrl],
+        fetchedImages: [{ sourceUrl: blobUrl, bytes: validPng }],
+      },
+      async () => {
+        blobUploadAttempts += 1;
+        return new Response("{}", { status: 200 });
+      },
+    );
+    expect(blobUploadAttempts).toBe(0);
+    expect(blobRes.uploadedMedia).toEqual([]);
+    expect(blobRes.remoteMediaUrls).toEqual([]);
+
+    let authCalls = 0;
+    let thrown: unknown = null;
+    try {
+      await uploadCapturedImages(
+        TEST_CONFIG,
+        {
+          candidateUrls: [
+            "https://cdn.example.invalid/1.png",
+            "https://cdn.example.invalid/2.png",
+            "https://cdn.example.invalid/3.png",
+          ],
+          fetchedImages: [
+            { sourceUrl: "https://cdn.example.invalid/1.png", bytes: validPng },
+            {
+              sourceUrl: "https://cdn.example.invalid/2.png",
+              bytes: makeValidPng(25, 25),
+            },
+            {
+              sourceUrl: "https://cdn.example.invalid/3.png",
+              bytes: makeValidPng(26, 26),
+            },
+          ],
+          concurrency: 1,
+        },
+        async () => {
+          authCalls += 1;
+          return new Response(JSON.stringify({ message: "Unauthorized" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      );
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(authCalls).toBe(1);
+    expect(thrown instanceof ExtensionApiError).toBe(true);
+    if (thrown instanceof ExtensionApiError) {
+      expect(thrown.isAuthError).toBe(true);
+    }
   });
 });

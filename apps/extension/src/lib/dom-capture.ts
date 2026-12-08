@@ -7,13 +7,16 @@ import {
 } from "@almetia/schemas";
 import {
   createMediaUpload,
+  ExtensionApiError,
   type ExtensionConfig,
   type FetchLike,
   finalizeMediaUpload,
+  isRetryableCaptureError,
   uploadMediaBytes,
 } from "./clipper";
 
 export const DEFAULT_IMAGE_UPLOAD_CONCURRENCY = 3;
+export const MAX_MEDIA_HTTP_URL_LENGTH = 2048;
 
 export interface CapturedDomSnapshot {
   readonly mode: "page_as_seen" | "url_only";
@@ -46,11 +49,14 @@ function resolveCandidateUrl(
 ): string | null {
   const trimmed = raw?.trim();
   if (trimmed === undefined || trimmed.length === 0) return null;
-  if (trimmed.toLowerCase().startsWith("data:")) return null;
-  if (trimmed.toLowerCase().startsWith("blob:")) return trimmed;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:") || lower.startsWith("blob:")) return null;
   try {
     const resolved = new URL(trimmed, baseUrl);
     if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      return null;
+    }
+    if (resolved.href.length > MAX_MEDIA_HTTP_URL_LENGTH) {
       return null;
     }
     return resolved.href;
@@ -220,7 +226,10 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return hex;
 }
 
-function isHttpOrHttps(url: string): boolean {
+function isValidMediaHttpUrl(url: string): boolean {
+  if (url.length === 0 || url.length > MAX_MEDIA_HTTP_URL_LENGTH) {
+    return false;
+  }
   try {
     const parsed = new URL(url);
     return parsed.protocol === "http:" || parsed.protocol === "https:";
@@ -246,13 +255,15 @@ export async function uploadCapturedImages(
   const fetchedByUrl = new Map<string, Uint8Array>();
   for (const item of input.fetchedImages) {
     const trimmed = item.sourceUrl.trim();
-    if (trimmed.length === 0 || fetchedByUrl.has(trimmed)) continue;
+    if (!isValidMediaHttpUrl(trimmed) || fetchedByUrl.has(trimmed)) continue;
     fetchedByUrl.set(trimmed, item.bytes);
   }
 
   const orderedCandidates = Array.from(
     new Set([
-      ...input.candidateUrls.map((u) => u.trim()).filter((u) => u.length > 0),
+      ...input.candidateUrls
+        .map((u) => u.trim())
+        .filter((u) => isValidMediaHttpUrl(u)),
       ...Array.from(fetchedByUrl.keys()),
     ]),
   ).slice(0, MAX_MEDIA_PER_DOCUMENT);
@@ -263,22 +274,26 @@ export async function uploadCapturedImages(
   let uploadedCount = 0;
   let deduplicatedCount = 0;
   let skippedCount = 0;
+  let fatalApiError: ExtensionApiError | null = null;
+  let abortUploads = false;
 
   let cursor = 0;
   const worker = async (): Promise<void> => {
     while (cursor < orderedCandidates.length) {
+      if (fatalApiError !== null) return;
       const idx = cursor;
       cursor += 1;
       const sourceUrl = orderedCandidates[idx];
       if (sourceUrl === undefined) continue;
 
+      if (abortUploads) {
+        remoteFallbackUrls.push(sourceUrl);
+        continue;
+      }
+
       const bytes = fetchedByUrl.get(sourceUrl);
       if (bytes === undefined) {
-        if (isHttpOrHttps(sourceUrl)) {
-          remoteFallbackUrls.push(sourceUrl);
-        } else {
-          skippedCount += 1;
-        }
+        remoteFallbackUrls.push(sourceUrl);
         continue;
       }
 
@@ -300,10 +315,8 @@ export async function uploadCapturedImages(
         if (reusedId !== null) {
           uploadedBySourceUrl.set(sourceUrl, reusedId);
           deduplicatedCount += 1;
-        } else if (isHttpOrHttps(sourceUrl)) {
-          remoteFallbackUrls.push(sourceUrl);
         } else {
-          skippedCount += 1;
+          remoteFallbackUrls.push(sourceUrl);
         }
         continue;
       }
@@ -315,7 +328,7 @@ export async function uploadCapturedImages(
             {
               mimeType: inspected.mimeType,
               byteSize: bytes.byteLength,
-              sourceUrl: isHttpOrHttps(sourceUrl) ? sourceUrl : undefined,
+              sourceUrl,
             },
             fetchImpl,
           );
@@ -334,20 +347,28 @@ export async function uploadCapturedImages(
             fetchImpl,
           );
           return finalized.media.id;
-        } catch {
+        } catch (error) {
+          if (
+            error instanceof ExtensionApiError &&
+            (error.isAuthError || error.isLapsedError)
+          ) {
+            fatalApiError = error;
+            abortUploads = true;
+          } else if (isRetryableCaptureError(error)) {
+            abortUploads = true;
+          }
           return null;
         }
       })();
 
       inflightByHash.set(contentHash, uploadTask);
       const mediaId = await uploadTask;
+      if (fatalApiError !== null) return;
       if (mediaId !== null) {
         uploadedBySourceUrl.set(sourceUrl, mediaId);
         uploadedCount += 1;
-      } else if (isHttpOrHttps(sourceUrl)) {
-        remoteFallbackUrls.push(sourceUrl);
       } else {
-        skippedCount += 1;
+        remoteFallbackUrls.push(sourceUrl);
       }
     }
   };
@@ -359,10 +380,14 @@ export async function uploadCapturedImages(
     ),
   );
 
+  if (fatalApiError !== null) {
+    throw fatalApiError;
+  }
+
   const uploadedMedia: PageCaptureUploadedMedia[] = [];
   for (const sourceUrl of orderedCandidates) {
     const mediaId = uploadedBySourceUrl.get(sourceUrl);
-    if (mediaId !== undefined && isHttpOrHttps(sourceUrl)) {
+    if (mediaId !== undefined) {
       uploadedMedia.push({ sourceUrl, mediaId });
     }
   }
