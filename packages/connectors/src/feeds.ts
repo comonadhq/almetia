@@ -2983,16 +2983,53 @@ function hasMarkdownSyntaxInHtmlSpan(
   return false;
 }
 
-function isInsidePrecedingHtmlFlow(
+function findPrecedingHtmlFlow(
   htmlFlowRanges: readonly { readonly start: number; readonly end: number }[],
   offset: number,
-): boolean {
+): { readonly start: number; readonly end: number } | null {
   for (const range of htmlFlowRanges) {
     if (range.start < offset && offset < range.end) {
-      return true;
+      return range;
     }
   }
-  return false;
+  return null;
+}
+
+function buildPrecedingHtmlFlowBreak(
+  markdown: string,
+  offset: number,
+  fallbackContinuationPrefix: string,
+  htmlFlowRanges: readonly { readonly start: number; readonly end: number }[],
+): {
+  readonly editStart: number;
+  readonly prefixBreak: string;
+  readonly continuationPrefix: string;
+} {
+  const precedingFlow = findPrecedingHtmlFlow(htmlFlowRanges, offset);
+  if (precedingFlow === null) {
+    return {
+      editStart: offset,
+      prefixBreak: "",
+      continuationPrefix: fallbackContinuationPrefix,
+    };
+  }
+  const effectiveContinuationPrefix = extractContainerLineInfo(
+    markdown,
+    precedingFlow.start,
+  ).continuationPrefix;
+  if (isAtBlockTagStart(markdown, offset)) {
+    const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
+    return {
+      editStart: lineStart,
+      prefixBreak: `${effectiveContinuationPrefix}\n${effectiveContinuationPrefix}`,
+      continuationPrefix: effectiveContinuationPrefix,
+    };
+  }
+  return {
+    editStart: offset,
+    prefixBreak: `\n${effectiveContinuationPrefix}\n${effectiveContinuationPrefix}`,
+    continuationPrefix: effectiveContinuationPrefix,
+  };
 }
 
 function findBalancedHtmlElementEnd(
@@ -3734,19 +3771,20 @@ function convertInlineHtmlImagesToMarkdown(
               allowListIndent,
             );
             const converted = htmlToCleanMarkdown(cleanSpan, baseUrl);
+            const flowBreak = buildPrecedingHtmlFlowBreak(
+              markdown,
+              i,
+              continuationPrefix,
+              htmlFlowRanges,
+            );
             const formatted =
-              continuationPrefix.length > 0
-                ? converted.replace(/\n/g, `\n${continuationPrefix}`)
+              flowBreak.continuationPrefix.length > 0
+                ? converted.replace(/\n/g, `\n${flowBreak.continuationPrefix}`)
                 : converted;
-            const prefixBreak = isInsidePrecedingHtmlFlow(htmlFlowRanges, i)
-              ? isAtBlockTagStart(markdown, i)
-                ? `\n${continuationPrefix}`
-                : `\n${continuationPrefix}\n${continuationPrefix}`
-              : "";
             edits.push({
-              start: i,
+              start: flowBreak.editStart,
               end: spanEnd,
-              text: `${prefixBreak}${formatted}`,
+              text: `${flowBreak.prefixBreak}${formatted}`,
             });
             i = spanEnd;
             atLineStart = i === 0 || markdown[i - 1] === "\n";
@@ -3760,15 +3798,16 @@ function convertInlineHtmlImagesToMarkdown(
             allowListIndent,
           );
           const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
-          const prefixBreak = isInsidePrecedingHtmlFlow(htmlFlowRanges, i)
-            ? isAtBlockTagStart(markdown, i)
-              ? `\n${continuationPrefix}`
-              : `\n${continuationPrefix}\n${continuationPrefix}`
-            : "";
+          const flowBreak = buildPrecedingHtmlFlowBreak(
+            markdown,
+            i,
+            continuationPrefix,
+            htmlFlowRanges,
+          );
           edits.push({
-            start: i,
+            start: flowBreak.editStart,
             end: tag.end,
-            text: `${prefixBreak}${converted}`,
+            text: `${flowBreak.prefixBreak}${converted}`,
           });
           i = tag.end;
           atLineStart = i === 0 || markdown[i - 1] === "\n";

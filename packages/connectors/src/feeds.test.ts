@@ -3077,4 +3077,148 @@ After.]]></description>
       "![Literal](figures/p.png)",
     );
   });
+
+  test("converts 4-space and tab indented HTML images inside mixed HTML wrappers without turning them into indented code blocks", () => {
+    const fourSpaceImg = [
+      "<div>",
+      '    <img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const tabImg = [
+      "<div>",
+      '\t<img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const indentedFigure = [
+      "<div>",
+      "    <figure>",
+      '        <img src="p.png" alt="Figure">',
+      "        <figcaption>Caption line</figcaption>",
+      "    </figure>",
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const twoIndentedImgs = [
+      "<div>",
+      '    <img src="p.png" alt="First">',
+      '    <img src="q.png" alt="Second">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const listIndentedDivImg = [
+      "10. item",
+      "",
+      "    <div>",
+      '        <img src="p.png" alt="Figure">',
+      "",
+      "    # Keep Heading",
+      "",
+      "    </div>",
+    ].join("\n");
+    const realIndentedCode = [
+      "# Keep Heading",
+      "",
+      '    <img src="code.png" alt="Code">',
+    ].join("\n");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Indented Mixed HTML RSS</title>
+          <item>
+            <guid>urn:rss:indented-mixed:1</guid>
+            <title>Four Space Img</title>
+            <content:encoded><![CDATA[${fourSpaceImg}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:indented-mixed:2</guid>
+            <title>Tab Img</title>
+            <content:encoded><![CDATA[${tabImg}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:indented-mixed:3</guid>
+            <title>Indented Figure</title>
+            <content:encoded><![CDATA[${indentedFigure}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:indented-mixed:4</guid>
+            <title>Two Indented Imgs</title>
+            <content:encoded><![CDATA[${twoIndentedImgs}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:indented-mixed:5</guid>
+            <title>List Indented Div Img</title>
+            <content:encoded><![CDATA[${listIndentedDivImg}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:indented-mixed:6</guid>
+            <title>Real Indented Code</title>
+            <content:encoded><![CDATA[${realIndentedCode}]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(
+      rss,
+      "https://example.test/base/feed.xml",
+    );
+    for (const idx of [0, 1, 2, 4]) {
+      const md = parsedRss.entries[idx]?.markdownBody ?? "";
+      const html = micromark(md, { allowDangerousHtml: true });
+      expect(html).toContain("<h1>Keep Heading</h1>");
+      expect(html).toContain(
+        '<img src="https://example.test/base/p.png" alt="Figure"',
+      );
+      expect(html).not.toContain("<code>![Figure]");
+      expect(scanCommonMarkImageOccurrences(md).map((o) => o.url)).toEqual([
+        "https://example.test/base/p.png",
+      ]);
+    }
+    const figureHtml = micromark(parsedRss.entries[2]?.markdownBody ?? "", {
+      allowDangerousHtml: true,
+    });
+    expect(figureHtml).toContain("<p>Caption line</p>");
+    expect(figureHtml).not.toContain("<code>Caption line");
+
+    const twoMd = parsedRss.entries[3]?.markdownBody ?? "";
+    expect(scanCommonMarkImageOccurrences(twoMd).map((o) => o.url)).toEqual([
+      "https://example.test/base/p.png",
+      "https://example.test/base/q.png",
+    ]);
+
+    const codeMd = parsedRss.entries[5]?.markdownBody ?? "";
+    expect(scanCommonMarkImageOccurrences(codeMd)).toEqual([]);
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Indented Mixed HTML Atom</title>
+        <entry>
+          <id>urn:atom:indented-mixed:1</id>
+          <title>Untyped Indented Img</title>
+          <content><![CDATA[${fourSpaceImg}]]></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(
+      atom,
+      "https://example.test/base/atom.xml",
+    );
+    const atomMd = parsedAtom.entries[0]?.markdownBody ?? "";
+    const atomHtml = micromark(atomMd, { allowDangerousHtml: true });
+    expect(atomHtml).toContain("<h1>Keep Heading</h1>");
+    expect(atomHtml).toContain(
+      '<img src="https://example.test/base/p.png" alt="Figure"',
+    );
+    expect(scanCommonMarkImageOccurrences(atomMd).map((o) => o.url)).toEqual([
+      "https://example.test/base/p.png",
+    ]);
+  });
 });
