@@ -3,6 +3,7 @@ import { inflateRawSync, inflateSync } from "node:zlib";
 import { MAX_MEDIA_PER_DOCUMENT, type DocumentKind } from "@almetia/schemas";
 import { DOMParser } from "linkedom";
 import type { CanonicalEmbeddedMedia } from "./canonical";
+import { verifyRehostImageBytes } from "./image-verify";
 import { htmlToCleanMarkdown } from "./newsletter";
 
 export const MAX_EMAIL_ATTACHMENTS = 5 as const;
@@ -3650,6 +3651,37 @@ function extractEpubAttachment(
   const opfDir = posixPath.dirname(opfPathRaw);
   const chapterMarkdowns: string[] = [];
   const embeddedMediaByPlaceholder = new Map<string, CanonicalEmbeddedMedia>();
+  const validatedEpubAssets = new Map<string, Uint8Array | null>();
+
+  const encodeEpubAssetPlaceholder = (assetPath: string): string => {
+    const encodedAssetPath = encodeURIComponent(assetPath).replace(
+      /[()]/g,
+      (ch) => (ch === "(" ? "%28" : "%29"),
+    );
+    return `almetia-epub-asset:${encodedAssetPath}`;
+  };
+
+  const loadValidatedEpubAssetBytes = (
+    assetPath: string,
+  ): Uint8Array | null => {
+    const cached = validatedEpubAssets.get(assetPath);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const assetBytesRes = readEntryBytes(assetPath);
+    if (!assetBytesRes.ok) {
+      validatedEpubAssets.set(assetPath, null);
+      return null;
+    }
+    const assetCopy = new Uint8Array(assetBytesRes.data.byteLength);
+    assetCopy.set(assetBytesRes.data);
+    if (!verifyRehostImageBytes(assetCopy).ok) {
+      validatedEpubAssets.set(assetPath, null);
+      return null;
+    }
+    validatedEpubAssets.set(assetPath, assetCopy);
+    return assetCopy;
+  };
 
   for (const idref of spineIds) {
     const manifestItem = manifestMap.get(idref);
@@ -3685,33 +3717,39 @@ function extractEpubAttachment(
       return assetPath !== null && entryMap.has(assetPath) ? assetPath : null;
     };
     const chapterMd = htmlToCleanMarkdown(chapterRes.text, undefined, {
-      canResolveImageSrc: (rawSrc) =>
-        resolveEpubChapterAssetPath(rawSrc) !== null,
+      canResolveImageSrc: (rawSrc) => {
+        const assetPath = resolveEpubChapterAssetPath(rawSrc);
+        if (assetPath === null) {
+          return false;
+        }
+        const placeholderUri = encodeEpubAssetPlaceholder(assetPath);
+        if (
+          !embeddedMediaByPlaceholder.has(placeholderUri) &&
+          embeddedMediaByPlaceholder.size >= MAX_MEDIA_PER_DOCUMENT
+        ) {
+          return false;
+        }
+        return loadValidatedEpubAssetBytes(assetPath) !== null;
+      },
       resolveImageSrc: (rawSrc) => {
         const assetPath = resolveEpubChapterAssetPath(rawSrc);
         if (assetPath === null) {
           return null;
         }
-        const encodedAssetPath = encodeURIComponent(assetPath).replace(
-          /[()]/g,
-          (ch) => (ch === "(" ? "%28" : "%29"),
-        );
-        const placeholderUri = `almetia-epub-asset:${encodedAssetPath}`;
+        const placeholderUri = encodeEpubAssetPlaceholder(assetPath);
         if (embeddedMediaByPlaceholder.has(placeholderUri)) {
           return placeholderUri;
         }
         if (embeddedMediaByPlaceholder.size >= MAX_MEDIA_PER_DOCUMENT) {
           return null;
         }
-        const assetBytesRes = readEntryBytes(assetPath);
-        if (!assetBytesRes.ok) {
+        const validBytes = loadValidatedEpubAssetBytes(assetPath);
+        if (validBytes === null) {
           return null;
         }
-        const assetCopy = new Uint8Array(assetBytesRes.data.byteLength);
-        assetCopy.set(assetBytesRes.data);
         embeddedMediaByPlaceholder.set(placeholderUri, {
           placeholderUri,
-          bytes: assetCopy,
+          bytes: validBytes,
           sourceUrl: null,
         });
         return placeholderUri;

@@ -1413,10 +1413,33 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
     }
   });
 
-  test("extracts EPUB chapter-relative images into embeddedMedia with encoded placeholders and blocks path traversal [criterion:B07-SOURCES-1]", () => {
-    const pngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  const makeTestPng = (width = 4, height = 4): Buffer => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(width, 0);
+    ihdrData.writeUInt32BE(height, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(height * (1 + width * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
     ]);
+  };
+
+  test("extracts EPUB chapter-relative images into embeddedMedia with encoded placeholders and blocks path traversal [criterion:B07-SOURCES-1]", () => {
+    const pngBytes = makeTestPng();
     const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
     const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Illustrated Monograph</dc:title></metadata><manifest><item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
     const xhtml = `<html><body><h1>Chapter 1</h1><p>Diagram below:</p><img src="../images/fig (1).png" alt="Figure 1" /><img src="../../../etc/passwd" alt="Escape" /></body></html>`;
@@ -1447,9 +1470,7 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
   });
 
   test("extracts EPUB chapter-relative images nested inside pre blocks into embeddedMedia", () => {
-    const pngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    ]);
+    const pngBytes = makeTestPng();
     const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
     const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Pre Image Monograph</dc:title></metadata><manifest><item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
     const xhtml = `<html><body><h1>Chapter 1</h1><pre>Output\n<img src="../images/fig (1).png" alt="Figure 1" /></pre></body></html>`;
@@ -1471,5 +1492,52 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
     const placeholder = res.embeddedMedia?.[0]?.placeholderUri ?? "";
     expect(res.markdownBody).toContain("Output");
     expect(res.markdownBody).toContain(`![Figure 1](${placeholder})`);
+  });
+
+  test("ignores unsupported SVG, corrupt PNG, and 1x1 GIF EPUB srcset placeholders in favor of a valid lazy raster", () => {
+    const chartPng = makeTestPng(4, 4);
+    const corruptPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const pixelGif = Buffer.from(
+      "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+      "base64",
+    );
+    const placeholderSvg = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>',
+      "utf8",
+    );
+
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Lazy Raster Book</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const xhtml = `<html><body><p><img src="pixel.gif" srcset="placeholder.svg .5x" data-srcset="chart.png 2x" alt="Chart" /></p><p><img src="pixel.gif" srcset="corrupt.png .5x" data-lazy-srcset="chart.png 2x" alt="Chart 2" /></p><p><img src="pixel.gif" srcset="chart.png .5x" alt="Chart 3" /></p></body></html>`;
+    const epubBytes = buildZipBuffer([
+      { name: "META-INF/container.xml", content: containerXml },
+      { name: "OEBPS/content.opf", content: opf },
+      { name: "OEBPS/ch1.xhtml", content: xhtml },
+      { name: "OEBPS/pixel.gif", content: pixelGif },
+      { name: "OEBPS/placeholder.svg", content: placeholderSvg },
+      { name: "OEBPS/corrupt.png", content: corruptPng },
+      { name: "OEBPS/chart.png", content: chartPng },
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "lazy-raster.epub",
+      contentType: "application/epub+zip",
+      bytes: epubBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toBe(
+      [
+        "![Chart](almetia-epub-asset:OEBPS%2Fchart.png)",
+        "![Chart 2](almetia-epub-asset:OEBPS%2Fchart.png)",
+        "![Chart 3](almetia-epub-asset:OEBPS%2Fchart.png)",
+      ].join("\n\n"),
+    );
+    expect(res.embeddedMedia).toHaveLength(1);
+    expect(res.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:OEBPS%2Fchart.png",
+    );
   });
 });

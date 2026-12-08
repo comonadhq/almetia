@@ -3,6 +3,7 @@ export * from "./attachments";
 export * from "./canonical";
 export * from "./feeds";
 export * from "./google-play-books";
+export * from "./image-verify";
 export * from "./instapaper";
 export * from "./kindle-clippings";
 export * from "./kindle-cloud";
