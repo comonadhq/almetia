@@ -103,16 +103,35 @@ const RawTabDomPayloadSchema = z.object({
   ),
 });
 
-async function captureTabDomAndMediaViaScripting(
+const DEFAULT_IMAGE_FETCH_TIMEOUT_MS = 4_000;
+const DEFAULT_IMAGE_CAPTURE_BUDGET_MS = 8_000;
+
+export async function captureTabDomAndMediaViaScripting(
   api: WebExtApi,
   tabId: number,
   pageUrl: string,
+  options?: {
+    readonly imageFetchTimeoutMs?: number;
+    readonly imageCaptureBudgetMs?: number;
+  },
 ): Promise<TabDomAndMediaPayload | null> {
+  const imageFetchTimeoutMs = Math.max(
+    1,
+    options?.imageFetchTimeoutMs ?? DEFAULT_IMAGE_FETCH_TIMEOUT_MS,
+  );
+  const imageCaptureBudgetMs = Math.max(
+    1,
+    options?.imageCaptureBudgetMs ?? DEFAULT_IMAGE_CAPTURE_BUDGET_MS,
+  );
   try {
     const results = await api.scripting.executeScript({
       target: { tabId },
-      args: [pageUrl] as const,
-      func: async (urlArg: string) => {
+      args: [pageUrl, imageFetchTimeoutMs, imageCaptureBudgetMs] as const,
+      func: async (
+        urlArg: string,
+        perImageTimeoutMs: number,
+        totalBudgetMs: number,
+      ) => {
         const MAX_HTML_BYTES = 5 * 1024 * 1024;
         const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
         const MAX_TOTAL_IPC_IMAGE_BYTES = 24 * 1024 * 1024;
@@ -250,17 +269,45 @@ async function captureTabDomAndMediaViaScripting(
         if (!truncatedToUrlOnly && candidateImageUrls.length > 0) {
           let cursor = 0;
           let totalEncodedBytes = 0;
+          const captureDeadline = Date.now() + totalBudgetMs;
           const worker = async (): Promise<void> => {
             while (cursor < candidateImageUrls.length) {
               if (totalEncodedBytes >= MAX_TOTAL_IPC_IMAGE_BYTES) return;
+              const remainingMs = captureDeadline - Date.now();
+              if (remainingMs <= 0) return;
               const nextIdx = cursor;
               cursor += 1;
               const imgUrl = candidateImageUrls[nextIdx];
               if (imgUrl === undefined) continue;
+              const controller = new AbortController();
+              const requestTimeoutMs = Math.max(
+                1,
+                Math.min(perImageTimeoutMs, remainingMs),
+              );
+              let abortListener: (() => void) | null = null;
+              const abortPromise = new Promise<never>((_resolve, reject) => {
+                abortListener = () => {
+                  reject(new Error("Image capture timed out"));
+                };
+                controller.signal.addEventListener("abort", abortListener, {
+                  once: true,
+                });
+              });
+              abortPromise.catch(() => {});
+              const timerId = setTimeout(() => {
+                controller.abort();
+              }, requestTimeoutMs);
               try {
-                const resp = await fetch(imgUrl, { credentials: "include" });
+                const fetchPromise = fetch(imgUrl, {
+                  credentials: "include",
+                  signal: controller.signal,
+                });
+                fetchPromise.catch(() => {});
+                const resp = await Promise.race([fetchPromise, abortPromise]);
                 if (!resp.ok) continue;
-                const buf = await resp.arrayBuffer();
+                const bodyPromise = resp.arrayBuffer();
+                bodyPromise.catch(() => {});
+                const buf = await Promise.race([bodyPromise, abortPromise]);
                 if (
                   buf.byteLength === 0 ||
                   buf.byteLength > MAX_IMAGE_BYTES ||
@@ -282,7 +329,12 @@ async function captureTabDomAndMediaViaScripting(
                   base64: btoa(binary),
                 });
               } catch {
-                // Cross-origin CORS-blocked images fall back to remoteMediaUrls.
+                // Cross-origin CORS-blocked or timed-out images fall back to remoteMediaUrls.
+              } finally {
+                clearTimeout(timerId);
+                if (abortListener !== null) {
+                  controller.signal.removeEventListener("abort", abortListener);
+                }
               }
             }
           };

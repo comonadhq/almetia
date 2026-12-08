@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { createBackgroundController } from "./background";
+import { JSDOM } from "jsdom";
+import {
+  captureTabDomAndMediaViaScripting,
+  createBackgroundController,
+} from "./background";
 import type { ExtensionConfig, FetchLike } from "./lib/clipper";
 import {
   createMemoryPayloadStore,
@@ -633,5 +637,95 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
     expect(recovered.completed).toBe(1);
     expect(recovered.remaining).toBe(0);
     expect(captureAuthHeaders).toEqual(["Bearer alm_pat_space_a_fresh"]);
+  });
+
+  test("aborts stalled image headers and bodies within the DOM capture deadline and still returns captured HTML", async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body><article><p>Article text</p><img src="https://slow.example.invalid/hung-headers.png" /><img src="https://slow.example.invalid/hung-body.png" /><img src="https://fast.example.invalid/ok.png" /></article></body></html>`,
+      { url: "https://example.invalid/article" },
+    );
+    const prevDocument = Reflect.get(globalThis, "document");
+    const prevElement = Reflect.get(globalThis, "Element");
+    const prevFetch = globalThis.fetch;
+    let abortedSignals = 0;
+    const okBytes = new Uint8Array([137, 80, 78, 71]);
+
+    Reflect.set(globalThis, "document", dom.window.document);
+    Reflect.set(globalThis, "Element", dom.window.Element);
+    Reflect.set(globalThis, "fetch", (url: unknown, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/ok.png")) {
+        return Promise.resolve(new Response(okBytes, { status: 200 }));
+      }
+      if (target.endsWith("/hung-body.png")) {
+        if (init?.signal !== undefined && init.signal !== null) {
+          init.signal.addEventListener("abort", () => {
+            abortedSignals += 1;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          arrayBuffer: () => new Promise<ArrayBuffer>(() => {}),
+        });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        if (init?.signal !== undefined && init.signal !== null) {
+          init.signal.addEventListener("abort", () => {
+            abortedSignals += 1;
+            reject(new Error("Aborted"));
+          });
+        }
+      });
+    });
+
+    try {
+      const env = createFakeBackgroundEnv();
+      const apiWithEval: WebExtApi = {
+        ...env.api,
+        scripting: {
+          async executeScript(injection) {
+            if ("func" in injection && injection.args !== undefined) {
+              const res = await injection.func(...injection.args);
+              return [{ result: res }];
+            }
+            return [];
+          },
+        },
+      };
+
+      const outcome = await Promise.race([
+        captureTabDomAndMediaViaScripting(
+          apiWithEval,
+          7,
+          "https://example.invalid/article",
+          { imageFetchTimeoutMs: 40, imageCaptureBudgetMs: 120 },
+        ),
+        new Promise<"timed_out">((resolve) =>
+          setTimeout(() => resolve("timed_out"), 250),
+        ),
+      ]);
+
+      expect(abortedSignals).toBe(2);
+      expect(outcome).not.toBe("timed_out");
+      if (outcome !== "timed_out") {
+        expect(outcome).not.toBeNull();
+        expect(outcome?.snapshot.html).toContain("Article text");
+        expect(outcome?.snapshot.candidateImageUrls).toEqual([
+          "https://slow.example.invalid/hung-headers.png",
+          "https://slow.example.invalid/hung-body.png",
+          "https://fast.example.invalid/ok.png",
+        ]);
+        expect(outcome?.fetchedImages).toEqual([
+          {
+            sourceUrl: "https://fast.example.invalid/ok.png",
+            bytes: okBytes,
+          },
+        ]);
+      }
+    } finally {
+      Reflect.set(globalThis, "document", prevDocument);
+      Reflect.set(globalThis, "Element", prevElement);
+      Reflect.set(globalThis, "fetch", prevFetch);
+    }
   });
 });
