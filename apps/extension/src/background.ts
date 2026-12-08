@@ -132,6 +132,29 @@ export async function captureTabDomAndMediaViaScripting(
         perImageTimeoutMs: number,
         totalBudgetMs: number,
       ) => {
+        const normalizeDocumentUrl = (raw: string): string | null => {
+          try {
+            const parsed = new URL(raw);
+            parsed.hash = "";
+            return parsed.href;
+          } catch {
+            return null;
+          }
+        };
+        const liveHref =
+          typeof document.location?.href === "string"
+            ? document.location.href
+            : "";
+        const normalizedLive = normalizeDocumentUrl(liveHref);
+        const normalizedTarget = normalizeDocumentUrl(urlArg);
+        if (
+          normalizedLive === null ||
+          normalizedTarget === null ||
+          normalizedLive !== normalizedTarget
+        ) {
+          return null;
+        }
+
         const MAX_HTML_BYTES = 5 * 1024 * 1024;
         const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
         const MAX_TOTAL_IPC_IMAGE_BYTES = 24 * 1024 * 1024;

@@ -728,4 +728,108 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
       Reflect.set(globalThis, "fetch", prevFetch);
     }
   });
+
+  test("falls back to url_only for Page A when the tab navigates to same-origin Page B before DOM capture runs", async () => {
+    const domPageB = new JSDOM(
+      `<!doctype html><html><body><article><p>Page B private content</p><img src="/secret.png" /></article></body></html>`,
+      { url: "https://example.invalid/page-b" },
+    );
+    const domPageAHash = new JSDOM(
+      `<!doctype html><html><body><article><p>Page A content</p></article></body></html>`,
+      { url: "https://example.invalid/page-a#section-2" },
+    );
+    const prevDocument = Reflect.get(globalThis, "document");
+    const prevElement = Reflect.get(globalThis, "Element");
+    const prevFetch = globalThis.fetch;
+    let imageFetchAttempts = 0;
+
+    Reflect.set(globalThis, "document", domPageB.window.document);
+    Reflect.set(globalThis, "Element", domPageB.window.Element);
+    Reflect.set(globalThis, "fetch", () => {
+      imageFetchAttempts += 1;
+      return Promise.reject(new Error("Should not fetch Page B images"));
+    });
+
+    try {
+      const env = createFakeBackgroundEnv({
+        apiBaseUrl: "https://api.almetia.com",
+        portalBaseUrl: "https://app.almetia.com",
+        token: "alm_pat_nav_check",
+      });
+      const apiWithEval: WebExtApi = {
+        ...env.api,
+        scripting: {
+          async executeScript(injection) {
+            if ("func" in injection && injection.args !== undefined) {
+              const res = await injection.func(...injection.args);
+              return [{ result: res }];
+            }
+            return [];
+          },
+        },
+      };
+
+      const capturedBodies: Record<string, unknown>[] = [];
+      const fakeFetch: FetchLike = async (url, init) => {
+        if (url.endsWith("/v1/captures/page")) {
+          const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+          if (typeof parsed === "object" && parsed !== null) {
+            capturedBodies.push(Object.fromEntries(Object.entries(parsed)));
+          }
+          return new Response(
+            JSON.stringify({
+              captureEventId: "11111111-1111-4111-8111-111111111111",
+              documentId: "22222222-2222-4222-8222-222222222222",
+              uploadId: null,
+              mode: "url_only",
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      };
+
+      const controller = createBackgroundController({
+        api: apiWithEval,
+        payloadStore: createMemoryPayloadStore(),
+        fetchImpl: fakeFetch,
+      });
+
+      const res = await controller.handleMessage({
+        type: "almetia:clip_page",
+        tabId: 7,
+        url: "https://example.invalid/page-a",
+        title: "Page A",
+        mode: "page_as_seen",
+      });
+
+      expect(res).toMatchObject({ ok: true, mode: "url_only" });
+      expect(capturedBodies).toHaveLength(1);
+      expect(capturedBodies[0]).toMatchObject({
+        url: "https://example.invalid/page-a",
+        title: "Page A",
+        mode: "url_only",
+      });
+      expect(capturedBodies[0]?.html).toBeUndefined();
+      expect(imageFetchAttempts).toBe(0);
+
+      Reflect.set(globalThis, "document", domPageAHash.window.document);
+      Reflect.set(globalThis, "Element", domPageAHash.window.Element);
+
+      const sameDoc = await captureTabDomAndMediaViaScripting(
+        apiWithEval,
+        7,
+        "https://example.invalid/page-a",
+      );
+      expect(sameDoc).not.toBeNull();
+      expect(sameDoc?.snapshot.html).toContain("Page A content");
+    } finally {
+      Reflect.set(globalThis, "document", prevDocument);
+      Reflect.set(globalThis, "Element", prevElement);
+      Reflect.set(globalThis, "fetch", prevFetch);
+    }
+  });
 });
