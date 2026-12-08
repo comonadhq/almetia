@@ -843,6 +843,8 @@ export function createBackgroundController(deps: BackgroundDeps) {
         return {
           ok: true,
           queuedOffline: true,
+          truncatedToUrlOnly,
+          mode,
           queueEntryId: queued.id,
           idempotencyKey: queued.idempotencyKey,
         };

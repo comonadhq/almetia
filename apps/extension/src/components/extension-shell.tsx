@@ -145,6 +145,7 @@ export interface ExtensionShellProps {
 
 const BgClipResponseSchema = z.object({
   ok: z.boolean(),
+  mode: z.enum(["page_as_seen", "url_only"]).optional(),
   queuedOffline: z.boolean().optional(),
   queuedChainedWork: z.boolean().optional(),
   truncatedToUrlOnly: z.boolean().optional(),
@@ -173,6 +174,8 @@ const BgAuthResponseSchema = z.object({
 const BgHighlightResponseSchema = z.object({
   ok: z.boolean(),
   standalone: z.boolean().optional(),
+  mode: z.enum(["page_as_seen", "url_only"]).optional(),
+  truncatedToUrlOnly: z.boolean().optional(),
   documentId: z.string().nullable().optional(),
   highlightId: z.string().nullable().optional(),
   queuedOffline: z.boolean().optional(),
@@ -181,6 +184,42 @@ const BgHighlightResponseSchema = z.object({
   spaceLapsed: z.boolean().optional(),
   error: z.string().optional(),
 });
+
+function formatClipOutcomeMessage(input: {
+  readonly requestedMode: "page_as_seen" | "url_only";
+  readonly actualMode: "page_as_seen" | "url_only";
+  readonly truncatedToUrlOnly: boolean;
+  readonly queuedOffline: boolean;
+  readonly queuedChainedWork: boolean;
+  readonly hasHighlight: boolean;
+}): { readonly message: string; readonly fellBackToUrlOnly: boolean } {
+  const fellBackToUrlOnly =
+    input.requestedMode === "page_as_seen" &&
+    (input.actualMode === "url_only" || input.truncatedToUrlOnly);
+  if (fellBackToUrlOnly) {
+    const prefix = input.truncatedToUrlOnly
+      ? "Page exceeded 5 MB."
+      : "Page DOM unavailable.";
+    const suffix = input.queuedOffline
+      ? "URL queued offline for server fetch."
+      : input.queuedChainedWork
+        ? "URL and highlight queued for server fetch."
+        : input.hasHighlight
+          ? "Saved URL and highlight for server fetch."
+          : "Saved URL only for server fetch.";
+    return { message: `${prefix} ${suffix}`, fellBackToUrlOnly: true };
+  }
+  const message = input.queuedOffline
+    ? "Saved to offline queue. Will sync automatically."
+    : input.queuedChainedWork
+      ? "Page and highlight queued for extraction."
+      : input.hasHighlight
+        ? "Page and highlight saved."
+        : input.actualMode === "page_as_seen"
+          ? "Page saved as seen."
+          : "URL saved to Triage Inbox.";
+  return { message, fellBackToUrlOnly: false };
+}
 
 function scheduleQueueRetryAlarm(webext: WebExtApi): void {
   void webext.alarms?.create(OFFLINE_QUEUE_ALARM_NAME, { delayInMinutes: 1 });
@@ -1059,16 +1098,16 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           );
           return;
         }
-        const message = parsed.data.queuedOffline
-          ? "Saved to offline queue. Will sync automatically."
-          : parsed.data.queuedChainedWork
-            ? "Page and highlight queued for extraction."
-            : parsed.data.highlightId !== null &&
-                parsed.data.highlightId !== undefined
-              ? "Page and highlight saved."
-              : effectiveMode === "page_as_seen"
-                ? "Page saved as seen."
-                : "URL saved to Triage Inbox.";
+        const { message, fellBackToUrlOnly } = formatClipOutcomeMessage({
+          requestedMode: effectiveMode,
+          actualMode: parsed.data.mode ?? effectiveMode,
+          truncatedToUrlOnly: parsed.data.truncatedToUrlOnly === true,
+          queuedOffline: parsed.data.queuedOffline === true,
+          queuedChainedWork: parsed.data.queuedChainedWork === true,
+          hasHighlight:
+            parsed.data.highlightId !== null &&
+            parsed.data.highlightId !== undefined,
+        });
         if (submissionGen === tabGenRef.current) {
           setOutcome({
             message,
@@ -1079,7 +1118,11 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           setNote("");
         }
         setQueueEntries(await readOfflineQueue(webext.storage.local));
-        toast.success(message);
+        if (fellBackToUrlOnly) {
+          toast.info(message);
+        } else {
+          toast.success(message);
+        }
         return;
       }
 
@@ -1138,20 +1181,24 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         setQueueEntries(await readOfflineQueue(webext.storage.local));
       }
 
-      const message =
-        highlightId !== null
-          ? "Page and highlight saved."
-          : trimmedSel.length > 0
-            ? "Page saved; highlight will attach once extraction finishes."
-            : effectiveMode === "page_as_seen"
-              ? "Page saved as seen."
-              : "Saved to Triage Inbox.";
+      const { message, fellBackToUrlOnly } = formatClipOutcomeMessage({
+        requestedMode: effectiveMode,
+        actualMode: submitted.mode,
+        truncatedToUrlOnly: false,
+        queuedOffline: false,
+        queuedChainedWork: highlightId === null && trimmedSel.length > 0,
+        hasHighlight: highlightId !== null,
+      });
       if (submissionGen === tabGenRef.current) {
         setOutcome({ message, portalUrl: submitted.portalUrl });
         setSelectionText("");
         setNote("");
       }
-      toast.success(message);
+      if (fellBackToUrlOnly) {
+        toast.info(message);
+      } else {
+        toast.success(message);
+      }
     } catch (error) {
       if (error instanceof ExtensionApiError && error.isAuthError) {
         const updated = await updateExtensionAuthStatus(
@@ -1440,13 +1487,30 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           setQuickHighlightNote("");
         }
         setQueueEntries(await readOfflineQueue(webext.storage.local));
-        toast.success(
-          parsed.data.queuedOffline
-            ? "Highlight queued offline."
-            : parsed.data.queuedChainedWork
-              ? "Page saved; highlight queued for extraction."
-              : "Highlight saved.",
-        );
+        const highlightFallback =
+          existingDoc === null &&
+          pageAsSeen &&
+          (parsed.data.mode === "url_only" ||
+            parsed.data.truncatedToUrlOnly === true);
+        if (highlightFallback) {
+          const fallbackOutcome = formatClipOutcomeMessage({
+            requestedMode: "page_as_seen",
+            actualMode: "url_only",
+            truncatedToUrlOnly: parsed.data.truncatedToUrlOnly === true,
+            queuedOffline: parsed.data.queuedOffline === true,
+            queuedChainedWork: parsed.data.queuedChainedWork === true,
+            hasHighlight: true,
+          });
+          toast.info(fallbackOutcome.message);
+        } else {
+          toast.success(
+            parsed.data.queuedOffline
+              ? "Highlight queued offline."
+              : parsed.data.queuedChainedWork
+                ? "Page saved; highlight queued for extraction."
+                : "Highlight saved.",
+          );
+        }
         return;
       }
 

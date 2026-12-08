@@ -24,6 +24,7 @@ interface MockChromeOptions {
   };
   readonly selection?: string;
   readonly scriptResult?: unknown;
+  readonly onSendMessage?: (message: unknown) => Promise<unknown>;
 }
 
 function installMockChrome(options: MockChromeOptions = {}): {
@@ -119,6 +120,9 @@ function installMockChrome(options: MockChromeOptions = {}): {
     },
     runtime: {
       onInstalled: { addListener() {} },
+      ...(options.onSendMessage !== undefined
+        ? { sendMessage: options.onSendMessage }
+        : {}),
     },
   };
 
@@ -763,5 +767,85 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
           : undefined,
       ).toBeUndefined();
     });
+  });
+
+  test("surfaces URL-only fallback explicitly instead of confirming a DOM capture when background falls back to url_only", async () => {
+    const prevFetch = globalThis.fetch;
+    Reflect.set(globalThis, "fetch", async (url: unknown) => {
+      const target = String(url);
+      if (target.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("Unexpected fetch", { status: 500 });
+    });
+
+    try {
+      let clipAttempt = 0;
+      installMockChrome({
+        stored: {
+          [STORAGE_KEY_CONFIG]: {
+            apiBaseUrl: "https://api.almetia.com",
+            token: "alm_pat_fallback_msg_test",
+          },
+        },
+        onSendMessage: async (message) => {
+          const msgType =
+            typeof message === "object" && message !== null
+              ? Reflect.get(message, "type")
+              : undefined;
+          if (msgType === "almetia:lookup_page") {
+            return { ok: true, found: false, highlights: [] };
+          }
+          if (msgType === "almetia:clip_page") {
+            clipAttempt += 1;
+            return {
+              ok: true,
+              queuedOffline: false,
+              queuedChainedWork: false,
+              truncatedToUrlOnly: clipAttempt === 1,
+              mode: "url_only",
+              captureEventId: "11111111-1111-4111-8111-111111111111",
+              documentId: "22222222-2222-4222-8222-222222222222",
+              portalUrl:
+                "https://app.almetia.com/documents/22222222-2222-4222-8222-222222222222",
+            };
+          }
+          return { ok: true };
+        },
+      });
+
+      const user = userEvent.setup();
+      render(<ClipperPopup />);
+
+      const saveBtn = await waitFor(() =>
+        screen.getByRole("button", { name: "Save page to Almetia" }),
+      );
+      await user.click(saveBtn);
+
+      await waitFor(() => {
+        expect(
+          screen.getAllByText(
+            "Page exceeded 5 MB. Saved URL only for server fetch.",
+          ).length,
+        ).toBeGreaterThanOrEqual(1);
+      });
+      expect(screen.queryByText("Page saved as seen.")).toBeNull();
+
+      await user.click(saveBtn);
+
+      await waitFor(() => {
+        expect(
+          screen.getAllByText(
+            "Page DOM unavailable. Saved URL only for server fetch.",
+          ).length,
+        ).toBeGreaterThanOrEqual(1);
+      });
+      expect(screen.queryByText("Page saved as seen.")).toBeNull();
+    } finally {
+      Reflect.set(globalThis, "fetch", prevFetch);
+    }
   });
 });
