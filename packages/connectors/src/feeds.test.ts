@@ -2711,4 +2711,83 @@ After.]]></description>
       "https://example.com/p.png",
     ]);
   });
+
+  test("preserves literal fence-like lines inside later closed fences without blocking raw-text HTML close tags", () => {
+    const titleThenLiteralInFence = [
+      "# Heading",
+      "",
+      "<title>Metadata",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      'See <img src="p.png" alt="Figure">.',
+      "",
+      "~~~",
+      "~~~literal",
+      "~~~",
+    ].join("\n");
+    const infoTitleThenLiteralInFence = titleThenLiteralInFence
+      .replace("~~~\n\n</title>", "~~~html\n\n</title>")
+      .replace('alt="Figure"', 'alt="B"');
+    const fourTildeLiteralInFence = [
+      "# Heading",
+      "",
+      "<title>Metadata",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      'See <img src="p.png" alt="C">.',
+      "",
+      "~~~~",
+      "~~~~literal",
+      "~~~~",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Literal In Later Fence RSS</title>
+          <item>
+            <guid>urn:rss:literal-later-fence:1</guid>
+            <title>Literal Tilde Inside Fence</title>
+            <description><![CDATA[${titleThenLiteralInFence}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:literal-later-fence:2</guid>
+            <title>Info Title Literal Inside Fence</title>
+            <description><![CDATA[${infoTitleThenLiteralInFence}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:literal-later-fence:3</guid>
+            <title>Four Tilde Literal Inside Fence</title>
+            <description><![CDATA[${fourTildeLiteralInFence}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/r27.rss.xml");
+
+    const md0 = parsed.entries[0]?.markdownBody ?? "";
+    expect(md0).toContain("See ![Figure](https://example.com/p.png).");
+    expect(md0).toContain("~~~\n~~~literal\n~~~");
+    expect(scanCommonMarkImageOccurrences(md0).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+
+    const md1 = parsed.entries[1]?.markdownBody ?? "";
+    expect(md1).toContain("See ![B](https://example.com/p.png).");
+    expect(md1).toContain("~~~\n~~~literal\n~~~");
+    expect(scanCommonMarkImageOccurrences(md1).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+
+    const md2 = parsed.entries[2]?.markdownBody ?? "";
+    expect(md2).toContain("See ![C](https://example.com/p.png).");
+    expect(md2).toContain("~~~~\n~~~~literal\n~~~~");
+    expect(scanCommonMarkImageOccurrences(md2).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+  });
 });

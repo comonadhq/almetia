@@ -2289,38 +2289,6 @@ function tailHasUnclosedFence(input: string, fromOffset: number): boolean {
       if (closedEnd === null) {
         return true;
       }
-      const effectiveLine =
-        activeListIndent > 0 && leadingCols >= activeListIndent
-          ? stripLeadingColumns(line, activeListIndent)
-          : line;
-      const openerMatch = FENCE_LINE_RE.exec(effectiveLine);
-      if (
-        openerMatch !== null &&
-        openerMatch[1] !== undefined &&
-        (openerMatch[2] ?? "").trim().length === 0
-      ) {
-        const openerChar = openerMatch[1][0] ?? "`";
-        const openerLen = openerMatch[1].length;
-        let bodyPos = nextLinePos;
-        while (bodyPos < closedEnd) {
-          const bodyNl = input.indexOf("\n", bodyPos);
-          const bodyLineEnd = bodyNl === -1 ? len : bodyNl;
-          const bodyLine = input.slice(bodyPos, bodyLineEnd);
-          bodyPos = bodyNl === -1 ? len : bodyNl + 1;
-          if (bodyPos >= closedEnd) break;
-          const innerFence = FENCE_LINE_RE.exec(bodyLine);
-          if (
-            innerFence !== null &&
-            innerFence[1] !== undefined &&
-            innerFence[1][0] === openerChar &&
-            innerFence[1].length >= openerLen &&
-            (innerFence[2] ?? "").trim().length > 0 &&
-            (openerChar !== "`" || !(innerFence[2] ?? "").includes("`"))
-          ) {
-            return true;
-          }
-        }
-      }
       pos = closedEnd;
       canStartIndentedCode = true;
       if (listIndentOnLine > 0) {
@@ -2397,7 +2365,27 @@ function findRawTextCloseTagEnd(
               fenceBodyStart + closeMatch.index + closeMatch[0].length;
             const nextNl = input.indexOf("\n", closeTagEnd);
             const tailStart = nextNl === -1 ? len : nextNl + 1;
-            shouldSkipFence = tailHasUnclosedFence(input, tailStart);
+            if (tailHasUnclosedFence(input, tailStart)) {
+              shouldSkipFence = true;
+            } else if (
+              (fenceMatch[2] ?? "").trim().length > 0 &&
+              !tailHasUnclosedFence(input, closeEndCandidate)
+            ) {
+              shouldSkipFence = false;
+              let probe = tailStart;
+              while (probe < closeEndCandidate) {
+                const probeNl = input.indexOf("\n", probe);
+                const probeEnd = probeNl === -1 ? len : probeNl;
+                const probeNext = probeNl === -1 ? len : probeNl + 1;
+                if (input.slice(probe, probeEnd).trim().length > 0) {
+                  shouldSkipFence = probeNext === closeEndCandidate;
+                  break;
+                }
+                probe = probeNext;
+              }
+            } else {
+              shouldSkipFence = false;
+            }
           }
         }
         if (shouldSkipFence && closeEndCandidate !== null) {
