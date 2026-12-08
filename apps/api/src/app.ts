@@ -7,6 +7,7 @@ import {
   logError,
   runWithRequestContext,
 } from "@almetia/logger";
+import { isAllowedExtensionCorsOrigin } from "@almetia/schemas";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
@@ -22,6 +23,7 @@ import { createRestApp } from "./rest/router";
 import { type BillingDeps, cancelStripePlan } from "./services/billing";
 import type { DigestDeps } from "./services/digests";
 import type { SpaceDeleteDeps } from "./services/export";
+import type { ExtensionAuthDeps } from "./services/extension-auth";
 import type { FeedFetcherFn } from "./services/feeds";
 import type { MediaStorageDeps } from "./services/media";
 import type { TelegramDeps } from "./services/telegram";
@@ -55,6 +57,8 @@ export interface CreateApiAppOptions {
   readonly feedFetcher?: FeedFetcherFn;
   readonly telegram?: TelegramDeps;
   readonly media?: MediaStorageDeps;
+  readonly extensionAuth?: ExtensionAuthDeps;
+  readonly extensionTokenRateLimit?: RateLimitOptions;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -75,21 +79,55 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
   const jwksVerifier = new Es256JwksVerifier(options.jwks);
   const resolver = createPrincipalResolver(options.spaceDb, jwksVerifier);
 
-  app.use(
-    "*",
-    cors({
-      origin: options.corsOrigins ?? ["http://localhost:3601"],
-      allowHeaders: [
-        "Authorization",
-        "Content-Type",
-        CORRELATION_ID_HEADER,
-        "Mcp-Session-Id",
-        "trpc-accept",
-      ],
-      allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-      credentials: true,
-    }),
-  );
+  const portalCorsOrigins = options.corsOrigins ?? ["http://localhost:3601"];
+  const extensionRedirectAllowlist =
+    options.extensionAuth?.redirectAllowlist ?? [];
+  const allowedCorsHeaders = [
+    "Authorization",
+    "Content-Type",
+    CORRELATION_ID_HEADER,
+    "Mcp-Session-Id",
+    "trpc-accept",
+  ];
+  const allowedCorsMethods = [
+    "GET",
+    "POST",
+    "PATCH",
+    "PUT",
+    "DELETE",
+    "OPTIONS",
+  ];
+
+  const portalCors = cors({
+    origin: portalCorsOrigins,
+    allowHeaders: allowedCorsHeaders,
+    allowMethods: allowedCorsMethods,
+    credentials: true,
+  });
+
+  app.use("*", async (c, next) => {
+    const origin = c.req.header("origin");
+    if (
+      origin !== undefined &&
+      !portalCorsOrigins.includes(origin) &&
+      c.req.path.startsWith("/v1/") &&
+      isAllowedExtensionCorsOrigin(origin, extensionRedirectAllowlist)
+    ) {
+      c.header("Access-Control-Allow-Origin", origin);
+      c.header("Vary", "Origin");
+      c.header("Access-Control-Allow-Headers", allowedCorsHeaders.join(", "));
+      c.header("Access-Control-Allow-Methods", allowedCorsMethods.join(", "));
+      if (c.req.method === "OPTIONS") {
+        return c.body(null, 204);
+      }
+      await next();
+      return;
+    }
+    if (origin !== undefined && portalCorsOrigins.includes(origin)) {
+      return portalCors(c, next);
+    }
+    await next();
+  });
 
   app.use("*", async (c, next) => {
     const correlationId = c.req.header(CORRELATION_ID_HEADER) ?? randomUUID();
@@ -100,6 +138,15 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
       return;
     }
     await runWithRequestContext({ correlationId, via }, () => next());
+  });
+
+  const extensionTokenRateLimiter = createInMemoryRateLimiter(
+    options.extensionTokenRateLimit ?? { windowMs: 60_000, maxRequests: 20 },
+  );
+  app.post("/v1/extension/token", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    c.header("Pragma", "no-cache");
+    return extensionTokenRateLimiter(c, next);
   });
 
   const rateLimiter = createInMemoryRateLimiter(
@@ -143,6 +190,11 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
       options.media?.supabaseServiceRoleKey ??
       options.spaceDelete?.supabaseServiceRoleKey,
     nowMs: options.media?.nowMs ?? options.billing?.nowMs,
+  };
+
+  const effectiveExtensionAuthDeps: ExtensionAuthDeps = {
+    redirectAllowlist: extensionRedirectAllowlist,
+    nowMs: options.extensionAuth?.nowMs ?? options.billing?.nowMs,
   };
 
   const webhookApp = createInboundWebhookApp(options.spaceDb, {
@@ -190,6 +242,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     effectiveTelegramDeps,
     effectiveDigestDeps,
     effectiveMediaDeps,
+    effectiveExtensionAuthDeps,
   );
   app.route("/v1", restApp);
 
@@ -233,6 +286,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         feedFetcher: options.feedFetcher,
         telegramDeps: effectiveTelegramDeps,
         mediaDeps: effectiveMediaDeps,
+        extensionAuthDeps: effectiveExtensionAuthDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: options.billing?.nowMs,
       }),

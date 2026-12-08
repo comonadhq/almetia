@@ -3,6 +3,8 @@ import {
   type AlmetiaDb,
   type CaptureEventsRow,
   captureEvents,
+  captureUploads,
+  documentMedia,
   documents,
   highlights,
   notes,
@@ -29,13 +31,27 @@ import {
   HighlightAnchorSchema,
   type HighlightProvenance,
   HighlightProvenanceSchema,
+  MAX_WEB_CLIP_UPLOAD_BYTES,
+  type PageCaptureInput,
+  type PageCaptureResult,
 } from "@almetia/schemas";
-import { and, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
+  tryCanonicalizeUrl,
 } from "./ingestion";
 
 export interface CaptureActor extends Pick<SpacePrincipal, "grantId"> {
@@ -1770,4 +1786,414 @@ export async function submitAgentCapture(
     deduplicated: !agentStep.insertedFresh,
     jobQueued: false,
   };
+}
+
+export type CreatePageCaptureOutcome =
+  | { readonly kind: "ok"; readonly result: PageCaptureResult }
+  | { readonly kind: "bad_request"; readonly message: string }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "conflict"; readonly message: string };
+
+class PageCaptureInsertConflictError extends Error {
+  constructor() {
+    super("Concurrent page capture insert lost race");
+    this.name = "PageCaptureInsertConflictError";
+  }
+}
+
+export async function createPageCapture(
+  spaceDb: SpaceDb,
+  jobTransport: JobTransport,
+  actor: CaptureActor,
+  input: PageCaptureInput,
+): Promise<CreatePageCaptureOutcome> {
+  const canonicalUrl = tryCanonicalizeUrl(input.url);
+  if (canonicalUrl === null) {
+    return { kind: "bad_request", message: "Invalid URL" };
+  }
+
+  let htmlByteSize = 0;
+  let htmlSha256: string | null = null;
+  let normalizedUploadedMedia: readonly {
+    readonly sourceUrl: string;
+    readonly mediaId: string;
+  }[] = [];
+  let normalizedRemoteMediaUrls: readonly string[] = [];
+
+  if (input.mode === "page_as_seen") {
+    htmlByteSize = Buffer.byteLength(input.html, "utf8");
+    if (htmlByteSize < 1 || htmlByteSize > MAX_WEB_CLIP_UPLOAD_BYTES) {
+      return {
+        kind: "bad_request",
+        message: "HTML content must be between 1 byte and 5 MB UTF-8",
+      };
+    }
+    htmlSha256 = createHash("sha256").update(input.html, "utf8").digest("hex");
+
+    const seenSourceUrls = new Set<string>();
+    const dedupUploaded: {
+      readonly sourceUrl: string;
+      readonly mediaId: string;
+    }[] = [];
+    for (const item of input.uploadedMedia) {
+      const sourceUrl = item.sourceUrl.trim();
+      if (seenSourceUrls.has(sourceUrl)) continue;
+      seenSourceUrls.add(sourceUrl);
+      dedupUploaded.push({ sourceUrl, mediaId: item.mediaId });
+    }
+    normalizedUploadedMedia = dedupUploaded;
+    normalizedRemoteMediaUrls = Array.from(
+      new Set(input.remoteMediaUrls.map((u) => u.trim())),
+    );
+  }
+
+  const requestedProjectId = input.projectId ?? null;
+  const capturePayload: Record<string, unknown> =
+    input.mode === "page_as_seen"
+      ? {
+          kind: "web_clip",
+          mode: "page_as_seen",
+          url: canonicalUrl,
+          title: input.title ?? null,
+          readingStatus: input.readingStatus,
+          requestedProjectId,
+          fallbackToInbox: input.fallbackToInbox,
+          htmlSha256,
+          htmlByteSize,
+          uploadedMedia: normalizedUploadedMedia,
+          remoteMediaUrls: normalizedRemoteMediaUrls,
+        }
+      : {
+          kind: "web_clip",
+          mode: "url_only",
+          url: canonicalUrl,
+          title: input.title ?? null,
+          readingStatus: input.readingStatus,
+          requestedProjectId,
+          fallbackToInbox: input.fallbackToInbox,
+        };
+
+  const payloadDigest = computeCapturePayloadDigest(capturePayload);
+  let idempotencyKey = deriveCaptureIdempotencyKey(
+    "web_clip",
+    capturePayload,
+    input.idempotencyKey,
+  );
+  const distinctMediaIds = Array.from(
+    new Set(normalizedUploadedMedia.map((entry) => entry.mediaId)),
+  );
+
+  type TxStep =
+    | { readonly kind: "bad_request"; readonly message: string }
+    | { readonly kind: "not_found"; readonly message: string }
+    | { readonly kind: "conflict"; readonly message: string }
+    | {
+        readonly kind: "duplicate";
+        readonly event: CaptureEventDetail;
+        readonly resolvedToInbox: boolean;
+      }
+    | {
+        readonly kind: "claimed";
+        readonly event: CaptureEventDetail;
+        readonly claimToken: string;
+        readonly resolvedToInbox: boolean;
+      }
+    | { readonly kind: "retry_fresh_key" };
+
+  const attemptTransaction = async (key: string): Promise<TxStep> => {
+    const claimToken = randomUUID();
+    const leaseSeconds = DEFAULT_CAPTURE_LEASE_SECONDS;
+    return withSpaceTransaction<TxStep>(
+      spaceDb,
+      sessionClaimsForPrincipal(actor),
+      async (tx) => {
+        const rawExisting = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.capture_events
+          where space_id = ${actor.spaceId}::uuid
+            and provider = 'web_clip'
+            and idempotency_key = ${key}::text
+          limit 1
+        `);
+        const existingRow = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawExisting))[0];
+
+        if (existingRow !== undefined) {
+          if (existingRow.payload_digest !== payloadDigest) {
+            return {
+              kind: "conflict",
+              message:
+                "Idempotency key was already used with a different capture payload",
+            };
+          }
+          const existingDetail = sqlRowToDetail(existingRow);
+
+          if (input.idempotencyKey === undefined) {
+            if (existingDetail.state === "discarded") {
+              return { kind: "retry_fresh_key" };
+            }
+            if (existingDetail.resultDocumentId !== null) {
+              const docRows = await tx
+                .select({ id: documents.id })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, actor.spaceId),
+                    eq(documents.id, existingDetail.resultDocumentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .limit(1);
+              if (docRows[0] === undefined) {
+                return { kind: "retry_fresh_key" };
+              }
+            }
+          }
+
+          if (
+            existingDetail.state === "failed" &&
+            existingDetail.retryCount < DEFAULT_CAPTURE_MAX_RETRIES
+          ) {
+            const rawReclaimed = await tx.execute(sql`
+              select ${SQL_CAPTURE_COLUMNS}
+              from public.claim_capture_retry(
+                ${actor.spaceId}::uuid,
+                ${existingDetail.id}::uuid,
+                ${claimToken}::uuid,
+                ${leaseSeconds}::integer,
+                ${DEFAULT_CAPTURE_MAX_RETRIES}::integer
+              )
+            `);
+            const reclaimed = z
+              .array(SqlCaptureRowSchema)
+              .parse(Array.from(rawReclaimed))[0];
+            if (reclaimed !== undefined) {
+              return {
+                kind: "claimed",
+                event: sqlRowToDetail(reclaimed),
+                claimToken,
+                resolvedToInbox: reclaimed.resolved_to_inbox,
+              };
+            }
+          }
+
+          return {
+            kind: "duplicate",
+            event: existingDetail,
+            resolvedToInbox: existingDetail.resolvedToInbox,
+          };
+        }
+
+        const projectCheck = await resolveProjectForCapture(
+          tx,
+          actor.spaceId,
+          requestedProjectId,
+        );
+        const missingProject = projectCheck.status === "missing";
+        if (missingProject && !input.fallbackToInbox) {
+          return {
+            kind: "not_found",
+            message: "Destination Project not found",
+          };
+        }
+        const storedProjectId =
+          projectCheck.status === "valid" ? projectCheck.projectId : null;
+        const resolvedToInbox = missingProject && input.fallbackToInbox;
+
+        if (distinctMediaIds.length > 0) {
+          const readyMediaRows = await tx
+            .select({ id: documentMedia.id })
+            .from(documentMedia)
+            .where(
+              and(
+                eq(documentMedia.spaceId, actor.spaceId),
+                inArray(documentMedia.id, distinctMediaIds),
+                eq(documentMedia.status, "ready"),
+                isNull(documentMedia.deletedAt),
+                or(
+                  isNull(documentMedia.expiresAt),
+                  sql`${documentMedia.expiresAt} > now()`,
+                ),
+              ),
+            );
+          if (readyMediaRows.length !== distinctMediaIds.length) {
+            return {
+              kind: "bad_request",
+              message:
+                "One or more uploadedMedia references are invalid or unavailable",
+            };
+          }
+        }
+
+        let uploadId: string | null = null;
+        if (input.mode === "page_as_seen" && htmlSha256 !== null) {
+          const [insertedUpload] = await tx
+            .insert(captureUploads)
+            .values({
+              spaceId: actor.spaceId,
+              provider: "web_clip",
+              filename: "page.html",
+              contentType: "text/html",
+              byteSize: htmlByteSize,
+              sha256: htmlSha256,
+              contentText: input.html,
+            })
+            .returning({ id: captureUploads.id });
+          if (insertedUpload === undefined) {
+            throw new Error("Failed to store web_clip capture upload");
+          }
+          uploadId = insertedUpload.id;
+        }
+
+        const rawInserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id,
+            provider,
+            idempotency_key,
+            payload_digest,
+            payload,
+            upload_id,
+            destination_project_id,
+            fallback_to_inbox
+          ) values (
+            ${actor.spaceId}::uuid,
+            'web_clip',
+            ${key}::text,
+            ${payloadDigest}::text,
+            ${JSON.stringify(capturePayload)}::jsonb,
+            ${uploadId}::uuid,
+            ${storedProjectId}::uuid,
+            ${input.fallbackToInbox}::boolean
+          )
+          on conflict (space_id, provider, idempotency_key) do nothing
+          returning ${SQL_CAPTURE_COLUMNS}
+        `);
+        const insertedRow = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawInserted))[0];
+        if (insertedRow === undefined) {
+          throw new PageCaptureInsertConflictError();
+        }
+
+        const rawClaimed = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.begin_capture_processing(
+            ${actor.spaceId}::uuid,
+            ${insertedRow.id}::uuid,
+            ${claimToken}::uuid,
+            ${leaseSeconds}::integer
+          )
+        `);
+        const claimedRow = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawClaimed))[0];
+        if (claimedRow === undefined) {
+          return {
+            kind: "duplicate",
+            event: sqlRowToDetail(insertedRow),
+            resolvedToInbox,
+          };
+        }
+
+        return {
+          kind: "claimed",
+          event: sqlRowToDetail(claimedRow),
+          claimToken,
+          resolvedToInbox,
+        };
+      },
+    );
+  };
+
+  let step: TxStep;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      step = await attemptTransaction(idempotencyKey);
+    } catch (err) {
+      if (err instanceof PageCaptureInsertConflictError && attempt < 2) {
+        continue;
+      }
+      throw err;
+    }
+    if (step.kind === "retry_fresh_key") {
+      idempotencyKey = `web_clip:${randomUUID()}`;
+      continue;
+    }
+    switch (step.kind) {
+      case "bad_request":
+        return step;
+      case "not_found":
+        return step;
+      case "conflict":
+        return step;
+      case "duplicate":
+        return {
+          kind: "ok",
+          result: {
+            captureEventId: step.event.id,
+            documentId: step.event.resultDocumentId,
+            uploadId: step.event.uploadId ?? null,
+            mode: input.mode,
+            duplicate: true,
+            jobQueued: false,
+            resolvedToInbox: step.resolvedToInbox,
+          },
+        };
+      case "claimed": {
+        const dispatched = await runPlainEffect(
+          dispatchJob(
+            jobTransport,
+            "capture.replay",
+            {
+              spaceId: actor.spaceId,
+              captureEventId: step.event.id,
+              claimToken: step.claimToken,
+            },
+            { retryNonce: step.claimToken },
+          ),
+        );
+        if (dispatched.ok) {
+          return {
+            kind: "ok",
+            result: {
+              captureEventId: step.event.id,
+              documentId: step.event.resultDocumentId,
+              uploadId: step.event.uploadId ?? null,
+              mode: input.mode,
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: step.resolvedToInbox,
+            },
+          };
+        }
+        await transitionCaptureEvent(spaceDb, actor, {
+          kind: "fail",
+          eventId: step.event.id,
+          claimToken: step.claimToken,
+          errorCode: "dispatch_failed",
+          errorMessage: dispatched.message,
+          resolvedToInbox: step.resolvedToInbox,
+        });
+        return {
+          kind: "ok",
+          result: {
+            captureEventId: step.event.id,
+            documentId: step.event.resultDocumentId,
+            uploadId: step.event.uploadId ?? null,
+            mode: input.mode,
+            duplicate: false,
+            jobQueued: false,
+            resolvedToInbox: step.resolvedToInbox,
+          },
+        };
+      }
+      default: {
+        const exhaustive: never = step;
+        return exhaustive;
+      }
+    }
+  }
+
+  return { kind: "conflict", message: "Could not resolve page capture race" };
 }

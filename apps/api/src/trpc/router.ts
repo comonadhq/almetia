@@ -100,6 +100,8 @@ import {
   encodeHighlightListCursor,
   ExportCreateInputSchema,
   ExportRestoreInputSchema,
+  ExtensionAuthorizeInputSchema,
+  ExtensionInspectInputSchema,
   FeedIdInputSchema,
   FeedImportOpmlInputSchema,
   FeedListInputSchema,
@@ -129,6 +131,7 @@ import {
   NoteListInputSchema,
   NoteSlugSchema,
   NoteUpdateInputSchema,
+  PageCaptureInputSchema,
   parseSpaceSettings,
   ProjectCreateInputSchema,
   ProjectIdInputSchema,
@@ -209,6 +212,7 @@ import {
   attachHighlightToProject,
   attachNoteToProject,
   computeCapturePayloadDigest,
+  createPageCapture,
   deriveCaptureIdempotencyKey,
   discardSpaceCaptureEvent,
   getCapturedDocumentById,
@@ -233,6 +237,10 @@ import {
   deleteOwnerSpace,
   restoreSpaceExport,
 } from "../services/export";
+import {
+  authorizeExtensionConnect,
+  inspectExtensionConnect,
+} from "../services/extension-auth";
 import {
   finalizeMediaUpload,
   type MediaServiceOutcome,
@@ -7275,6 +7283,64 @@ export const appRouter = createTRPCRouter({
         }
       }),
 
+    page: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/captures/page" },
+        mcp: {
+          tool: "captures_page",
+          title: "Capture browser page DOM and media",
+          description:
+            "Persists a web_clip Capture Event in page_as_seen DOM mode (up to 5 MB UTF-8 HTML plus pre-uploaded Document Media) or url_only mode and dispatches IDs-only background extraction.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: PageCaptureInputSchema,
+      })
+      .input(PageCaptureInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          input.projectId !== null &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+        const outcome = await createPageCapture(
+          ctx.spaceDb,
+          ctx.jobTransport,
+          ctx.principal,
+          input,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.result;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
     list: scopedProcedure("capture:read")
       .meta({
         agentPolicy: {
@@ -7972,6 +8038,39 @@ export const appRouter = createTRPCRouter({
             input,
             ctx.mediaDeps,
           ),
+        ),
+      ),
+  }),
+
+  extension: createTRPCRouter({
+    inspect: scopedProcedure("space:read")
+      .meta({
+        portalOnly: true,
+        reason:
+          "Portal /extension/connect consent inspection requires an interactive owner JWT session",
+        agentPolicy: { access: "owner_only" },
+        lapsedAccess: "allow",
+      })
+      .input(ExtensionInspectInputSchema)
+      .query(({ ctx, input }) =>
+        inspectExtensionConnect(ctx.principal, input, ctx.extensionAuthDeps),
+      ),
+
+    authorize: scopedProcedure("space:write")
+      .meta({
+        portalOnly: true,
+        reason:
+          "Portal /extension/connect PKCE authorization requires an interactive owner JWT session",
+        agentPolicy: { access: "owner_only" },
+        lapsedAccess: "block",
+      })
+      .input(ExtensionAuthorizeInputSchema)
+      .mutation(({ ctx, input }) =>
+        authorizeExtensionConnect(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+          ctx.extensionAuthDeps,
         ),
       ),
   }),

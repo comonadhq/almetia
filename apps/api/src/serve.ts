@@ -1,6 +1,7 @@
 import { bootSpaceDb } from "@almetia/db";
 import { selectTransport } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
+import { parseExtensionRedirectAllowlist } from "@almetia/schemas";
 import { createApiApp } from "./app";
 
 const transportSelection = selectTransport(process.env);
@@ -43,6 +44,9 @@ const rateLimitMax =
 const spaceDb = bootSpaceDb({ connectionString: databaseUrl });
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const extensionRedirectAllowlist = parseExtensionRedirectAllowlist(
+  process.env.EXTENSION_REDIRECT_URIS,
+);
 const app = createApiApp({
   spaceDb,
   jwks: { jwksUrl },
@@ -60,6 +64,9 @@ const app = createApiApp({
   media: {
     supabaseUrl,
     supabaseServiceRoleKey,
+  },
+  extensionAuth: {
+    redirectAllowlist: extensionRedirectAllowlist,
   },
   billing: {
     stripeSecretKey: process.env.STRIPE_SECRET_KEY,

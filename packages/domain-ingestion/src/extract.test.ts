@@ -4473,9 +4473,15 @@ describe("@almetia/domain-ingestion", () => {
         </body>
       </html>`;
 
-    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(() => {
-      throw new Error("extractHtml must never perform network calls");
-    });
+    const noNetworkFetch: typeof fetch = Object.assign(
+      (): Promise<Response> => {
+        throw new Error("extractHtml must never perform network calls");
+      },
+      { preconnect: globalThis.fetch.preconnect },
+    );
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      noNetworkFetch,
+    );
     try {
       const doc = await extractHtml({
         url: "https://paywall.example.invalid/report?utm_source=test",
