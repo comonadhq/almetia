@@ -2606,4 +2606,109 @@ After.]]></description>
       "<p><code>&amp;</code>copy; and &amp;<code>&amp;</code>copy; and <code>&lt;</code>https://example.com&gt;</p>",
     );
   });
+
+  test("unwraps balanced HTML wrappers with blank lines after picture or img without swallowing Markdown headings", () => {
+    const figureBlankAfterPicture = [
+      "# Heading",
+      "",
+      '<figure><picture><img src="p.png" alt="Figure"></picture>',
+      "",
+      "</figure>",
+    ].join("\n");
+    const figureBlankBeforeCaption = [
+      "# Heading",
+      "",
+      '<figure><img src="p.png" alt="B">',
+      "",
+      "<figcaption>Caption</figcaption>",
+      "</figure>",
+    ].join("\n");
+    const divBlankAfterImg = [
+      "# Heading",
+      "",
+      '<div><img src="p.png" alt="C">',
+      "",
+      "</div>",
+    ].join("\n");
+    const contiguousBlankAfterPicture = [
+      "# Heading",
+      "",
+      "<p>Lead</p>",
+      '<figure><picture><img src="p.png" alt="D"></picture>',
+      "",
+      "</figure>",
+    ].join("\n");
+    const divImgBeforeMarkdownHeading = [
+      "# Heading",
+      "",
+      '<div><img src="p.png" alt="E">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Blank After Picture RSS</title>
+          <item>
+            <guid>urn:rss:blank-after-pic:1</guid>
+            <title>Figure Blank After Picture</title>
+            <description><![CDATA[${figureBlankAfterPicture}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:blank-after-pic:2</guid>
+            <title>Figure Blank Before Caption</title>
+            <description><![CDATA[${figureBlankBeforeCaption}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:blank-after-pic:3</guid>
+            <title>Div Blank After Img</title>
+            <description><![CDATA[${divBlankAfterImg}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:blank-after-pic:4</guid>
+            <title>Contiguous Blank After Picture</title>
+            <description><![CDATA[${contiguousBlankAfterPicture}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:blank-after-pic:5</guid>
+            <title>Div Img Before Markdown Heading</title>
+            <description><![CDATA[${divImgBeforeMarkdownHeading}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/r27.rss.xml");
+
+    const md0 = parsed.entries[0]?.markdownBody ?? "";
+    expect(md0).toBe("# Heading\n\n![Figure](https://example.com/p.png)");
+    expect(scanCommonMarkImageOccurrences(md0).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+
+    const md1 = parsed.entries[1]?.markdownBody ?? "";
+    expect(md1).toBe("# Heading\n\n![B](https://example.com/p.png)\n\nCaption");
+    expect(scanCommonMarkImageOccurrences(md1).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+
+    const md2 = parsed.entries[2]?.markdownBody ?? "";
+    expect(md2).toBe("# Heading\n\n![C](https://example.com/p.png)");
+    expect(scanCommonMarkImageOccurrences(md2).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+
+    const md3 = parsed.entries[3]?.markdownBody ?? "";
+    expect(md3).toBe("# Heading\n\nLead\n\n![D](https://example.com/p.png)");
+    expect(scanCommonMarkImageOccurrences(md3).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+
+    const md4 = parsed.entries[4]?.markdownBody ?? "";
+    expect(md4).toContain("# Keep Heading");
+    expect(scanCommonMarkImageOccurrences(md4).map((occ) => occ.url)).toEqual([
+      "https://example.com/p.png",
+    ]);
+  });
 });

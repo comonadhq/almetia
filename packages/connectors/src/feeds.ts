@@ -2964,6 +2964,42 @@ function staysWithinBlockquote(
   return true;
 }
 
+const SPAN_MARKDOWN_SYNTAX_TOKENS: ReadonlySet<string> = new Set([
+  ...MARKDOWN_SYNTAX_TOKEN_TYPES,
+  "codeIndented",
+  "emphasis",
+  "strong",
+  "characterEscape",
+  "hardBreakEscape",
+]);
+
+function hasMarkdownSyntaxInHtmlSpan(cleanSpan: string): boolean {
+  const { events } = tokenizeCommonMark(
+    maskClosedRawTextHtmlOutsideCode(cleanSpan, false),
+  );
+  for (const [kind, token] of events) {
+    if (kind === "enter" && SPAN_MARKDOWN_SYNTAX_TOKENS.has(token.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function startsWithOpenBlockHtmlTagOnLine(
+  markdown: string,
+  offset: number,
+): boolean {
+  const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
+  const before = markdown.slice(lineStart, offset);
+  const rest = before.replace(
+    /^(?:(?:[ \t]*>[ \t]?)|(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+))*[ \t]*/,
+    "",
+  );
+  const openTagMatch = /^<([A-Za-z][A-Za-z0-9-]*)(?:[\s>]|$)/.exec(rest);
+  if (openTagMatch === null || openTagMatch[1] === undefined) return false;
+  return BLOCK_HTML_TAG_NAMES.has(openTagMatch[1].toLowerCase());
+}
+
 function findBalancedHtmlElementEnd(
   markdown: string,
   openTagEnd: number,
@@ -2978,9 +3014,8 @@ function findBalancedHtmlElementEnd(
   }[] = codeSkipRanges,
 ): { readonly end: number; readonly hasLiveImg: boolean } | null {
   const len = markdown.length;
-  const activeSkipRanges = allowBlankLines
-    ? nonIndentedCodeSkipRanges
-    : codeSkipRanges;
+  const activeSkipRanges =
+    tagName === "picture" ? nonIndentedCodeSkipRanges : codeSkipRanges;
   let pos = openTagEnd;
   let depth = 1;
   let hasLiveImg = false;
@@ -3119,6 +3154,62 @@ function findBalancedHtmlElementEnd(
     pos += 1;
   }
   return null;
+}
+
+function findBalancedWrapperElementEnd(
+  markdown: string,
+  openTagStart: number,
+  openTagEnd: number,
+  tagName: string,
+  bqDepth: number,
+  codeSkipRanges: readonly { readonly start: number; readonly end: number }[],
+  nonIndentedCodeSkipRanges: readonly {
+    readonly start: number;
+    readonly end: number;
+  }[],
+  allowListIndent: boolean,
+): { readonly end: number; readonly hasLiveImg: boolean } | null {
+  if (tagName === "picture") {
+    return findBalancedHtmlElementEnd(
+      markdown,
+      openTagEnd,
+      tagName,
+      bqDepth,
+      codeSkipRanges,
+      allowListIndent,
+      true,
+      nonIndentedCodeSkipRanges,
+    );
+  }
+  const contiguous = findBalancedHtmlElementEnd(
+    markdown,
+    openTagEnd,
+    tagName,
+    bqDepth,
+    codeSkipRanges,
+    allowListIndent,
+    false,
+    nonIndentedCodeSkipRanges,
+  );
+  if (contiguous !== null) return contiguous;
+  const withBlankLines = findBalancedHtmlElementEnd(
+    markdown,
+    openTagEnd,
+    tagName,
+    bqDepth,
+    codeSkipRanges,
+    allowListIndent,
+    true,
+    nonIndentedCodeSkipRanges,
+  );
+  if (withBlankLines === null || !withBlankLines.hasLiveImg) return null;
+  const cleanSpan = stripBlockquoteContinuations(
+    markdown.slice(openTagStart, withBlankLines.end),
+    bqDepth,
+    allowListIndent,
+  );
+  if (hasMarkdownSyntaxInHtmlSpan(cleanSpan)) return null;
+  return withBlankLines;
 }
 
 function stripBlockquoteContinuations(
@@ -3435,15 +3526,15 @@ function findContiguousHtmlBlockRunWithImg(
           nextTag.name === "picture" ||
           BLOCK_HTML_IMAGE_WRAPPER_TAGS.has(nextTag.name))
       ) {
-        const sub = findBalancedHtmlElementEnd(
+        const sub = findBalancedWrapperElementEnd(
           markdown,
+          pos,
           nextTag.end,
           nextTag.name,
           bqDepth,
           codeSkipRanges,
-          allowListIndent,
-          nextTag.name === "picture",
           nonIndentedCodeSkipRanges,
+          allowListIndent,
         );
         if (sub === null) break;
         if (sub.hasLiveImg) hasLiveImg = true;
@@ -3591,15 +3682,15 @@ function convertInlineHtmlImagesToMarkdown(
             (BLOCK_HTML_IMAGE_WRAPPER_TAGS.has(tag.name) &&
               isAtBlockTagStart(markdown, i)))
         ) {
-          const balanced = findBalancedHtmlElementEnd(
+          const balanced = findBalancedWrapperElementEnd(
             markdown,
+            i,
             tag.end,
             tag.name,
             bqDepth,
             codeSkipRanges,
-            allowListIndent,
-            tag.name === "picture",
             nonIndentedCodeSkipRanges,
+            allowListIndent,
           );
           let spanEnd =
             balanced !== null && balanced.hasLiveImg ? balanced.end : -1;
@@ -3629,7 +3720,16 @@ function convertInlineHtmlImagesToMarkdown(
               continuationPrefix.length > 0
                 ? converted.replace(/\n/g, `\n${continuationPrefix}`)
                 : converted;
-            edits.push({ start: i, end: spanEnd, text: formatted });
+            const prefixBreak =
+              tag.name === "picture" &&
+              startsWithOpenBlockHtmlTagOnLine(markdown, i)
+                ? `\n${continuationPrefix}\n${continuationPrefix}`
+                : "";
+            edits.push({
+              start: i,
+              end: spanEnd,
+              text: `${prefixBreak}${formatted}`,
+            });
             i = spanEnd;
             atLineStart = i === 0 || markdown[i - 1] === "\n";
             continue;
@@ -3642,7 +3742,14 @@ function convertInlineHtmlImagesToMarkdown(
             allowListIndent,
           );
           const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
-          edits.push({ start: i, end: tag.end, text: converted });
+          const prefixBreak = startsWithOpenBlockHtmlTagOnLine(markdown, i)
+            ? `\n${continuationPrefix}\n${continuationPrefix}`
+            : "";
+          edits.push({
+            start: i,
+            end: tag.end,
+            text: `${prefixBreak}${converted}`,
+          });
           i = tag.end;
           atLineStart = i === 0 || markdown[i - 1] === "\n";
           continue;
