@@ -946,4 +946,59 @@ Next paragraph.]]></description>
       scanCommonMarkImageOccurrences(secondBody).map((occ) => occ.url),
     ).toEqual([signedUrl]);
   });
+
+  test("decodes XML ampersand entities in RSS enclosures, Atom enclosures, MRSS media, and entry links without sending literal &amp;", () => {
+    const expectedUrl =
+      "https://cdn.example/figure(2026).png?signature=exact-request-target&expires=2000000000";
+    const xmlEncodedUrl = expectedUrl.replaceAll("&", "&amp;");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Signed Query RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:signed-query:1</guid>
+            <title>RSS Enclosure Query</title>
+            <link>https://example.com/post?a=1&amp;b=2</link>
+            <enclosure url="${xmlEncodedUrl}" type="image/png" />
+            <description>Short summary.</description>
+          </item>
+          <item>
+            <guid>urn:rss:signed-query:2</guid>
+            <title>MRSS Query</title>
+            <media:content url="${xmlEncodedUrl}" medium="image" />
+            <description>Short summary.</description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsedRss.entries[0]?.url).toBe("https://example.com/post?a=1&b=2");
+    expect(
+      scanCommonMarkImageOccurrences(
+        parsedRss.entries[0]?.markdownBody ?? "",
+      ).map((occ) => occ.url),
+    ).toEqual([expectedUrl]);
+    expect(
+      scanCommonMarkImageOccurrences(
+        parsedRss.entries[1]?.markdownBody ?? "",
+      ).map((occ) => occ.url),
+    ).toEqual([expectedUrl]);
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Signed Query Atom</title>
+        <entry>
+          <id>urn:atom:signed-query:1</id>
+          <title>Atom Enclosure Query</title>
+          <link rel="enclosure" type="image/png" href="${xmlEncodedUrl}" />
+          <summary>Short summary.</summary>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atom, "https://example.com/atom.xml");
+    expect(
+      scanCommonMarkImageOccurrences(
+        parsedAtom.entries[0]?.markdownBody ?? "",
+      ).map((occ) => occ.url),
+    ).toEqual([expectedUrl]);
+  });
 });

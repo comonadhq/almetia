@@ -92,6 +92,26 @@ function splitQualifiedName(tagName: string): {
   };
 }
 
+function decodeLinkedomXmlAttr(value: string): string {
+  return value.replace(/&(amp|lt|gt);/g, (match, entity: string) => {
+    switch (entity) {
+      case "amp":
+        return "&";
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      default:
+        return match;
+    }
+  });
+}
+
+function getXmlAttr(el: XmlElementLike, name: string): string | null {
+  const raw = el.getAttribute(name);
+  return raw === null ? null : decodeLinkedomXmlAttr(raw);
+}
+
 function resolveElementNamespace(
   el: XmlElementLike,
   prefix: string,
@@ -99,7 +119,7 @@ function resolveElementNamespace(
   const attrName = prefix.length > 0 ? `xmlns:${prefix}` : "xmlns";
   let current: XmlElementLike | null | undefined = el;
   while (current !== null && current !== undefined) {
-    const value = current.getAttribute(attrName);
+    const value = getXmlAttr(current, attrName);
     if (value !== null) {
       const trimmed = value.trim();
       return trimmed.length > 0 ? trimmed : null;
@@ -175,7 +195,7 @@ function getAttrInsensitive(
   names: readonly string[],
 ): string | null {
   for (const name of names) {
-    const value = el.getAttribute(name);
+    const value = getXmlAttr(el, name);
     if (value !== null && value.trim().length > 0) {
       return value.trim();
     }
@@ -421,22 +441,20 @@ function extractFeedEntryMediaImageUrls(
       if (isMediaRssElement(child, ["group"])) {
         visit(child, depth + 1);
       } else if (isMediaRssElement(child, ["thumbnail"])) {
-        addSafe(child.getAttribute("url"), childBase);
+        addSafe(getXmlAttr(child, "url"), childBase);
       } else if (isMediaRssElement(child, ["content"])) {
-        const medium = (child.getAttribute("medium") ?? "")
-          .trim()
-          .toLowerCase();
-        const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
+        const medium = (getXmlAttr(child, "medium") ?? "").trim().toLowerCase();
+        const type = (getXmlAttr(child, "type") ?? "").trim().toLowerCase();
         if (medium === "image" || type.startsWith("image/")) {
-          addSafe(child.getAttribute("url"), childBase);
+          addSafe(getXmlAttr(child, "url"), childBase);
         }
         visit(child, depth + 1);
       } else if (depth === 0) {
         if (options.format === "rss" && isRssEnclosureElement(child)) {
-          const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
+          const type = (getXmlAttr(child, "type") ?? "").trim().toLowerCase();
           if (type.startsWith("image/")) {
             addSafe(
-              child.getAttribute("url") ?? child.getAttribute("href"),
+              getXmlAttr(child, "url") ?? getXmlAttr(child, "href"),
               childBase,
             );
           }
@@ -447,11 +465,11 @@ function extractFeedEntryMediaImageUrls(
             options.format === "atom" && options.allowUnqualifiedAtomDefault,
           )
         ) {
-          const rel = (child.getAttribute("rel") ?? "").trim().toLowerCase();
-          const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
+          const rel = (getXmlAttr(child, "rel") ?? "").trim().toLowerCase();
+          const type = (getXmlAttr(child, "type") ?? "").trim().toLowerCase();
           if (rel === "enclosure" && type.startsWith("image/")) {
             addSafe(
-              child.getAttribute("href") ?? child.getAttribute("url"),
+              getXmlAttr(child, "href") ?? getXmlAttr(child, "url"),
               childBase,
             );
           }
