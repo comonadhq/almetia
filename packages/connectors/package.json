@@ -13,7 +13,9 @@
   },
   "dependencies": {
     "@almetia/schemas": "workspace:*",
+    "decode-named-character-reference": "catalog:",
     "linkedom": "catalog:",
+    "micromark": "catalog:",
     "papaparse": "catalog:",
     "zod": "catalog:"
   },

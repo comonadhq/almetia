@@ -13,9 +13,11 @@ import {
 import { AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
   derivePlaceholderTitleFromUrl,
+  extractMarkdownImageUrls,
   makeGuardedWebFetchLayer,
   WebFetchService,
 } from "@almetia/domain-ingestion";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
 import { Effect, Layer } from "effect";
 import {
@@ -1172,6 +1174,274 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(settled.status).toBe("ready");
       const after = await readTitleAndMetadata(documentId);
       expect(after?.author).toBe("User Mid-Fetch Author");
+    });
+
+    test("dispatches IDs-only document.rehost_media with fenced claimToken when cached web article contains images [criterion:B07-REHOST-1]", async () => {
+      const url = "https://fixtures.almetia.test/b07-rehost-dispatch/article";
+      const documentId = await seedPending(
+        derivePlaceholderTitleFromUrl(url),
+        url,
+      );
+      const transport = createInMemoryJobTransport();
+      const htmlWithImg = `<!doctype html><html><head><title>Illustrated Essay</title></head><body><article><h1>Illustrated Essay</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><figure><img src="https://cdn.example/illustrated.png" alt="Figure 1"></figure></article></body></html>`;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+          jobTransport: transport,
+        },
+      );
+
+      expect(settled.status).toBe("ready");
+      if (settled.status !== "ready") return;
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+      expect(transport.runs[0]?.payload).toMatchObject({
+        spaceId,
+        documentId,
+        snapshotId: settled.snapshotId,
+      });
+      expect(transport.runs[0]?.payload.claimToken).toBeDefined();
+    });
+
+    test("preserves feed-only cover images through cache_url when extracted web HTML has no images and dispatches rehost", async () => {
+      const url = "https://fixtures.almetia.test/b07-feed-cover/article";
+      const documentId = await seedPending("Feed Cover Story", url, {
+        feedEntryKey: "guid-feed-cover-1",
+        feedUrl: "https://fixtures.almetia.test/rss.xml",
+        feedMediaUrls: ["https://cdn.example/feed-cover.png"],
+      });
+      const transport = createInMemoryJobTransport();
+      const textOnlyHtml = `<!doctype html><html><head><title>Feed Cover Story</title></head><body><article><h1>Feed Cover Story</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p></article></body></html>`;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(textOnlyHtml),
+          jobTransport: transport,
+        },
+      );
+
+      expect(settled.status).toBe("ready");
+      if (settled.status !== "ready") return;
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, settled.snapshotId ?? ""));
+      expect(snap?.markdownContent).toContain(
+        "![](https://cdn.example/feed-cover.png)",
+      );
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+    });
+
+    test("merges distinct feed cover images even when extracted page already contains other images without duplicating shared URLs", async () => {
+      const url = "https://fixtures.almetia.test/b07-feed-merge/article";
+      const documentId = await seedPending("Feed Merge Story", url, {
+        feedEntryKey: "guid-feed-merge-1",
+        feedUrl: "https://fixtures.almetia.test/rss.xml",
+        feedMediaUrls: [
+          "https://cdn.example/distinct-cover.png",
+          "https://cdn.example/shared-inline.png",
+        ],
+      });
+      const transport = createInMemoryJobTransport();
+      const htmlWithInline = `<!doctype html><html><head><title>Feed Merge Story</title></head><body><article><h1>Feed Merge Story</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><img src="https://cdn.example/shared-inline.png" alt="Shared Inline" /></p></article></body></html>`;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithInline),
+          jobTransport: transport,
+        },
+      );
+
+      expect(settled.status).toBe("ready");
+      if (settled.status !== "ready") return;
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, settled.snapshotId ?? ""));
+      expect(snap?.markdownContent).toContain(
+        "![](https://cdn.example/distinct-cover.png)",
+      );
+      const sharedMatches = snap?.markdownContent.match(
+        /https:\/\/cdn\.example\/shared-inline\.png/g,
+      );
+      expect(sharedMatches).toHaveLength(1);
+    });
+
+    test("stamps rehostDispatchPending on cached Snapshots and recovers dispatch on cache replay when first claim never ran", async () => {
+      const url = "https://fixtures.almetia.test/b07-cache-replay/article";
+      const documentId = await seedPending("Cache Replay Recovery", url);
+      const htmlWithImg = `<!doctype html><html><head><title>Cache Replay Recovery</title></head><body><article><h1>Cache Replay Recovery</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><img src="https://cdn.example/cache-replay.png" alt="Replay" /></p></article></body></html>`;
+
+      const committedWithoutClaim = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+        },
+      );
+      expect(committedWithoutClaim.status).toBe("ready");
+
+      const [docBeforeReplay] = await spaceDb.db
+        .select({ metadata: documents.metadata })
+        .from(documents)
+        .where(eq(documents.id, documentId));
+      const metaBefore = docBeforeReplay?.metadata;
+      expect(
+        typeof metaBefore === "object" &&
+          metaBefore !== null &&
+          "rehostDispatchPending" in metaBefore &&
+          metaBefore.rehostDispatchPending === true,
+      ).toBe(true);
+
+      const transport = createInMemoryJobTransport();
+      const replayed = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+          jobTransport: transport,
+        },
+      );
+      expect(replayed.status).toBe("ready");
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+
+      const [docAfterReplay] = await spaceDb.db
+        .select({ metadata: documents.metadata })
+        .from(documents)
+        .where(eq(documents.id, documentId));
+      const metaAfter = docAfterReplay?.metadata;
+      expect(
+        typeof metaAfter === "object" &&
+          metaAfter !== null &&
+          "rehostDispatchPending" in metaAfter,
+      ).toBe(false);
+
+      const secondReplay = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+          jobTransport: transport,
+        },
+      );
+      expect(secondReplay.status).toBe("ready");
+      expect(transport.runs).toHaveLength(1);
+    });
+
+    test("recovers unconfirmed YouTube thumbnail rehost on cache replay after a transcript creates a newer Snapshot", async () => {
+      const ytUrl = "https://www.youtube.com/watch?v=ytB07Repl01";
+      const documentId = await seedPending(ytUrl, ytUrl);
+      const ytLayer = Layer.succeed(WebFetchService, {
+        fetchHtml: async () =>
+          JSON.stringify({
+            title: "Transcript Replay Lecture",
+            author_name: "Almetia Lectures",
+            thumbnail_url: "https://i.ytimg.com/vi/ytB07Repl01/hqdefault.jpg",
+            thumbnail_width: 480,
+            thumbnail_height: 360,
+          }),
+      });
+
+      const failingTransport = {
+        async trigger() {
+          throw new Error("HTTP 503 queue outage");
+        },
+      };
+      const firstRun = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: ytLayer,
+          jobTransport: failingTransport,
+        },
+      );
+      expect(firstRun.status).toBe("ready");
+
+      const [transcriptSnap] = await spaceDb.db
+        .insert(documentSnapshots)
+        .values({
+          spaceId,
+          documentId,
+          markdownContent: "Attached YouTube transcript text.",
+          sanitizedHtml: "<p>Attached YouTube transcript text.</p>",
+          extractedWith: "youtube_transcript_txt",
+          contentHash: "a".repeat(64),
+          capturedAt: new Date(Date.now() + 60_000),
+        })
+        .returning({ id: documentSnapshots.id });
+      if (transcriptSnap === undefined) {
+        throw new Error("Expected transcript Snapshot");
+      }
+
+      const healthyTransport = createInMemoryJobTransport();
+      const replayRun = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: ytLayer,
+          jobTransport: healthyTransport,
+        },
+      );
+      expect(replayRun.status).toBe("ready");
+      expect(healthyTransport.runs).toHaveLength(1);
+      expect(healthyTransport.runs[0]?.taskId).toBe("document.rehost_media");
+      expect(healthyTransport.runs[0]?.payload).toMatchObject({
+        documentId,
+        snapshotId: transcriptSnap.id,
+      });
+    });
+
+    test("preserves unencoded parentheses when prepending signed feedMediaUrls onto cached Snapshots", async () => {
+      const signedMediaUrl =
+        "https://cdn.example/figure(2026).png?signature=exact-request-target";
+      const pageUrl = "https://fixtures.almetia.test/b07/signed-feed-media";
+      const documentId = await seedPending("Signed Feed Page", pageUrl, {
+        feedMediaUrls: [signedMediaUrl],
+      });
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: staticLayer(pageHtml("Signed Feed Page")) },
+      );
+      expect(settled.status).toBe("ready");
+
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.documentId, documentId));
+      expect(snap?.markdownContent).not.toContain("%28");
+      expect(snap?.markdownContent).not.toContain("%29");
+      expect(extractMarkdownImageUrls(snap?.markdownContent ?? "")).toEqual([
+        signedMediaUrl,
+      ]);
+    });
+
+    test("dispatches media rehosting when a cached Web article has an image only inside sanitizedHtml code tags", async () => {
+      const pageUrl = "https://fixtures.almetia.test/b07/code-only-html-img";
+      const documentId = await seedPending("Code HTML Image Page", pageUrl);
+      const htmlWithCodeImg = `<!doctype html><html><head><title>Code HTML Image Page</title></head><body><article><h1>Code HTML Image Page</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><code><img src="https://example.com/a.png" alt="caption"></code></p></article></body></html>`;
+      const transport = createInMemoryJobTransport();
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithCodeImg),
+          jobTransport: transport,
+        },
+      );
+      expect(settled.status).toBe("ready");
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
     });
   });
 });

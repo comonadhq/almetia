@@ -151,6 +151,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     fetchReceivedEmail: options.fetchReceivedEmail,
     fetchEmailAttachments: options.fetchEmailAttachments,
     downloadAttachmentBytes: options.downloadAttachmentBytes,
+    jobTransport,
     nowMs: options.billing?.nowMs,
   });
   const stripeWebhookApp = createStripeWebhookApp(options.spaceDb, {

@@ -306,4 +306,61 @@ describe("@almetia/jobs [criterion:JOB-1] [control:trigger-ids-only]", () => {
     );
     expect(rejected._tag).toBe("Left");
   });
+
+  test("document.rehost_media enforces IDs-only payload with required claimToken and distinct retryNonce keys [criterion:B07-REHOST-1]", async () => {
+    const transport = createInMemoryJobTransport();
+    const documentId = "77777777-7777-4777-8777-777777777777";
+    const snapshotId = "88888888-8888-4888-8888-888888888888";
+    const claimA = "99999999-9999-4999-8999-999999999991";
+    const claimB = "99999999-9999-4999-8999-999999999992";
+
+    const first = await Effect.runPromise(
+      dispatchJob(
+        transport,
+        "document.rehost_media",
+        { spaceId: SPACE_ID, documentId, snapshotId, claimToken: claimA },
+        { retryNonce: claimA },
+      ),
+    );
+    const second = await Effect.runPromise(
+      dispatchJob(
+        transport,
+        "document.rehost_media",
+        { spaceId: SPACE_ID, documentId, snapshotId, claimToken: claimB },
+        { retryNonce: claimB },
+      ),
+    );
+
+    expect(first.idempotencyKey).not.toBe(second.idempotencyKey);
+    expect(transport.runs[0]?.payload).toEqual({
+      spaceId: SPACE_ID,
+      documentId,
+      snapshotId,
+      claimToken: claimA,
+    });
+
+    const missingClaim = await Effect.runPromise(
+      Effect.either(
+        dispatchJob(transport, "document.rehost_media", {
+          spaceId: SPACE_ID,
+          documentId,
+          snapshotId,
+        }),
+      ),
+    );
+    expect(missingClaim._tag).toBe("Left");
+
+    const rejected = await Effect.runPromise(
+      Effect.either(
+        dispatchJob(transport, "document.rehost_media", {
+          spaceId: SPACE_ID,
+          documentId,
+          snapshotId,
+          claimToken: claimA,
+          imageUrl: "https://cdn.example/not-allowed-in-payload.png",
+        }),
+      ),
+    );
+    expect(rejected._tag).toBe("Left");
+  });
 });

@@ -1,7 +1,10 @@
 import { posix as posixPath } from "node:path";
 import { inflateRawSync, inflateSync } from "node:zlib";
-import type { DocumentKind } from "@almetia/schemas";
+import { MAX_MEDIA_PER_DOCUMENT, type DocumentKind } from "@almetia/schemas";
+import { decodeNamedCharacterReference } from "decode-named-character-reference";
 import { DOMParser } from "linkedom";
+import type { CanonicalEmbeddedMedia } from "./canonical";
+import { verifyRehostImageBytes } from "./image-verify";
 import { htmlToCleanMarkdown } from "./newsletter";
 
 export const MAX_EMAIL_ATTACHMENTS = 5 as const;
@@ -29,6 +32,7 @@ export interface ExtractedAttachmentDocument {
   readonly author: string | null;
   readonly markdownBody: string;
   readonly wordCount: number;
+  readonly embeddedMedia?: readonly CanonicalEmbeddedMedia[];
 }
 
 export type AttachmentFailureCode =
@@ -3389,13 +3393,33 @@ function resolveOpfRelativePath(
 const EPUB_CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container";
 const EPUB_OPF_NS = "http://www.idpf.org/2007/opf";
 const EPUB_DC_NS = "http://purl.org/dc/elements/1.1/";
+const EPUB_XHTML_NS = "http://www.w3.org/1999/xhtml";
+const EPUB_OPS_NS = "http://www.idpf.org/2007/ops";
 const MAX_EPUB_XML_DEPTH = 128;
 const MAX_EPUB_XML_NODES = 100_000;
 const MAX_EPUB_XML_NS_BINDINGS = 4_096;
 
+const EPUB_HTML_VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
 interface XmlNodeLike {
   readonly nodeType: number;
   readonly tagName?: string;
+  readonly nodeValue?: string | null;
   readonly textContent?: string | null;
   readonly childNodes?: Iterable<XmlNodeLike>;
   readonly attributes?: Iterable<{
@@ -3521,6 +3545,267 @@ function findXmlElementsByLocalNameNs(
   return { ok: true, elements: matches };
 }
 
+type EpubXhtmlFrame =
+  | {
+      readonly kind: "enter";
+      readonly node: XmlNodeLike;
+      readonly depth: number;
+      readonly insideEpubSwitch?: boolean;
+    }
+  | {
+      readonly kind: "exit";
+      readonly closeTag: string | null;
+      readonly previous: readonly (readonly [string, string | undefined])[];
+    };
+
+const EPUB_XML_PREDEFINED_ENTITIES = new Set([
+  "amp",
+  "lt",
+  "gt",
+  "quot",
+  "apos",
+]);
+
+function decodeEpubXhtmlNamedEntitiesForXml(rawXml: string): string {
+  if (!rawXml.includes("&")) return rawXml;
+  return rawXml.replace(
+    /(<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<!(?:DOCTYPE|doctype)\b[^[>]*(?:\[[\s\S]*?\])?[^>]*>|<\?[\s\S]*?\?>)|&([A-Za-z][A-Za-z0-9]*);/g,
+    (
+      full,
+      protectedSeg: string | undefined,
+      entityName: string | undefined,
+    ) => {
+      if (
+        protectedSeg !== undefined ||
+        entityName === undefined ||
+        EPUB_XML_PREDEFINED_ENTITIES.has(entityName)
+      ) {
+        return full;
+      }
+      const decoded = decodeNamedCharacterReference(entityName);
+      if (decoded === false) {
+        return full;
+      }
+      return Array.from(decoded)
+        .map((ch) => `&#x${(ch.codePointAt(0) ?? 0).toString(16)};`)
+        .join("");
+    },
+  );
+}
+
+function escapeEpubXhtmlTextToHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escapeEpubXhtmlAttrToHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function normalizeEpubXhtmlChapter(
+  rawXml: string,
+  parser: DOMParser,
+): { readonly ok: true; readonly html: string } | FailedAttachmentExtraction {
+  if (!/\bxmlns(?::[^\s=/>"']+)?\s*=/i.test(rawXml)) {
+    return { ok: true, html: rawXml };
+  }
+  const xmlWithDecodedEntities = decodeEpubXhtmlNamedEntitiesForXml(rawXml);
+  const doc = parser.parseFromString(xmlWithDecodedEntities, "text/xml");
+  const root: XmlNodeLike | null = doc.documentElement ?? doc;
+  if (root === null) {
+    return { ok: true, html: rawXml };
+  }
+
+  const activeNs = new Map<string, string>();
+  const restorePrevious = (
+    previous: readonly (readonly [string, string | undefined])[] | null,
+  ) => {
+    if (previous === null) return;
+    for (let i = previous.length - 1; i >= 0; i -= 1) {
+      const entry = previous[i];
+      if (entry === undefined) continue;
+      const [key, prevVal] = entry;
+      if (prevVal === undefined) {
+        activeNs.delete(key);
+      } else {
+        activeNs.set(key, prevVal);
+      }
+    }
+  };
+
+  const out: string[] = [];
+  const stack: EpubXhtmlFrame[] = [{ kind: "enter", node: root, depth: 0 }];
+  let nodesVisited = 0;
+  let nsBindingsSeen = 0;
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+
+    if (frame.kind === "exit") {
+      if (frame.closeTag !== null) {
+        out.push(`</${frame.closeTag}>`);
+      }
+      restorePrevious(frame.previous);
+      continue;
+    }
+
+    const { node, depth } = frame;
+    if (depth > MAX_EPUB_XML_DEPTH) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: "EPUB XML nesting depth exceeds safe limit",
+      };
+    }
+    nodesVisited += 1;
+    if (nodesVisited > MAX_EPUB_XML_NODES) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: "EPUB XML node count exceeds safe limit",
+      };
+    }
+
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      if (frame.insideEpubSwitch !== true) {
+        out.push(escapeEpubXhtmlTextToHtml(node.nodeValue ?? ""));
+      }
+      continue;
+    }
+
+    if (node.nodeType !== 1) {
+      if (node.childNodes !== undefined) {
+        const children = Array.from(node.childNodes);
+        for (let i = children.length - 1; i >= 0; i -= 1) {
+          const child = children[i];
+          if (child !== undefined) {
+            stack.push({ kind: "enter", node: child, depth: depth + 1 });
+          }
+        }
+      }
+      continue;
+    }
+
+    let previous: [string, string | undefined][] | null = null;
+    const attrParts: string[] = [];
+    if (node.attributes !== undefined) {
+      for (const attr of node.attributes) {
+        if (attr.name === "xmlns" || attr.name.startsWith("xmlns:")) {
+          nsBindingsSeen += 1;
+          if (nsBindingsSeen > MAX_EPUB_XML_NS_BINDINGS) {
+            return {
+              ok: false,
+              code: "bomb_detected",
+              message: "EPUB XML namespace declarations exceed safe limit",
+            };
+          }
+          const key = attr.name === "xmlns" ? "" : attr.name.slice(6);
+          previous ??= [];
+          previous.push([key, activeNs.get(key)]);
+          activeNs.set(key, attr.value.trim());
+          continue;
+        }
+        if (/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(attr.name)) {
+          attrParts.push(
+            ` ${attr.name.toLowerCase()}="${escapeEpubXhtmlAttrToHtml(attr.value)}"`,
+          );
+        }
+      }
+    }
+
+    const rawTag = node.tagName ?? "";
+    const colonIdx = rawTag.indexOf(":");
+    const prefix = colonIdx === -1 ? "" : rawTag.slice(0, colonIdx);
+    const localName = colonIdx === -1 ? rawTag : rawTag.slice(colonIdx + 1);
+    const resolvedNs = activeNs.get(prefix) ?? "";
+    const isXhtml =
+      resolvedNs === EPUB_XHTML_NS || (prefix === "" && !activeNs.has(""));
+    const lowerLocal = localName.toLowerCase();
+
+    if (frame.insideEpubSwitch === true) {
+      if (resolvedNs === EPUB_OPS_NS && lowerLocal === "default") {
+        stack.push({
+          kind: "exit",
+          closeTag: null,
+          previous: previous ?? [],
+        });
+        if (node.childNodes !== undefined) {
+          const children = Array.from(node.childNodes);
+          for (let i = children.length - 1; i >= 0; i -= 1) {
+            const child = children[i];
+            if (child !== undefined) {
+              stack.push({ kind: "enter", node: child, depth: depth + 1 });
+            }
+          }
+        }
+        continue;
+      }
+      restorePrevious(previous);
+      continue;
+    }
+
+    if (resolvedNs === EPUB_OPS_NS && lowerLocal === "switch") {
+      stack.push({
+        kind: "exit",
+        closeTag: null,
+        previous: previous ?? [],
+      });
+      if (node.childNodes !== undefined) {
+        const children = Array.from(node.childNodes);
+        for (let i = children.length - 1; i >= 0; i -= 1) {
+          const child = children[i];
+          if (child !== undefined) {
+            stack.push({
+              kind: "enter",
+              node: child,
+              depth: depth + 1,
+              insideEpubSwitch: true,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (
+      !isXhtml ||
+      lowerLocal === "script" ||
+      lowerLocal === "style" ||
+      !/^[a-z][a-z0-9-]*$/.test(lowerLocal)
+    ) {
+      restorePrevious(previous);
+      continue;
+    }
+
+    const isVoid = EPUB_HTML_VOID_ELEMENTS.has(lowerLocal);
+    out.push(`<${lowerLocal}${attrParts.join("")}>`);
+    stack.push({
+      kind: "exit",
+      closeTag: isVoid ? null : lowerLocal,
+      previous: previous ?? [],
+    });
+
+    if (node.childNodes !== undefined) {
+      const children = Array.from(node.childNodes);
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const child = children[i];
+        if (child !== undefined) {
+          stack.push({ kind: "enter", node: child, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  return { ok: true, html: out.join("") };
+}
+
 function extractEpubAttachment(
   bytes: Uint8Array,
   filename: string,
@@ -3535,10 +3820,10 @@ function extractEpubAttachment(
   }
 
   let totalDecompressed = 0;
-  const readEntryUtf8 = (
+  const readEntryBytes = (
     name: string,
   ):
-    | { readonly ok: true; readonly text: string }
+    | { readonly ok: true; readonly data: Buffer }
     | FailedAttachmentExtraction => {
     const entry = entryMap.get(name);
     if (entry === undefined) {
@@ -3562,7 +3847,17 @@ function extractEpubAttachment(
         message: "EPUB decompressed size exceeds 20 MB limit",
       };
     }
-    return { ok: true, text: inflated.data.toString("utf8") };
+    return { ok: true, data: inflated.data };
+  };
+
+  const readEntryUtf8 = (
+    name: string,
+  ):
+    | { readonly ok: true; readonly text: string }
+    | FailedAttachmentExtraction => {
+    const bytesRes = readEntryBytes(name);
+    if (!bytesRes.ok) return bytesRes;
+    return { ok: true, text: bytesRes.data.toString("utf8") };
   };
 
   const containerRes = readEntryUtf8("META-INF/container.xml");
@@ -3637,6 +3932,38 @@ function extractEpubAttachment(
 
   const opfDir = posixPath.dirname(opfPathRaw);
   const chapterMarkdowns: string[] = [];
+  const embeddedMediaByPlaceholder = new Map<string, CanonicalEmbeddedMedia>();
+  const validatedEpubAssets = new Map<string, Uint8Array | null>();
+
+  const encodeEpubAssetPlaceholder = (assetPath: string): string => {
+    const encodedAssetPath = encodeURIComponent(assetPath).replace(
+      /[()]/g,
+      (ch) => (ch === "(" ? "%28" : "%29"),
+    );
+    return `almetia-epub-asset:${encodedAssetPath}`;
+  };
+
+  const loadValidatedEpubAssetBytes = (
+    assetPath: string,
+  ): Uint8Array | null => {
+    const cached = validatedEpubAssets.get(assetPath);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const assetBytesRes = readEntryBytes(assetPath);
+    if (!assetBytesRes.ok) {
+      validatedEpubAssets.set(assetPath, null);
+      return null;
+    }
+    const assetCopy = new Uint8Array(assetBytesRes.data.byteLength);
+    assetCopy.set(assetBytesRes.data);
+    if (!verifyRehostImageBytes(assetCopy).ok) {
+      validatedEpubAssets.set(assetPath, null);
+      return null;
+    }
+    validatedEpubAssets.set(assetPath, assetCopy);
+    return assetCopy;
+  };
 
   for (const idref of spineIds) {
     const manifestItem = manifestMap.get(idref);
@@ -3657,7 +3984,68 @@ function extractEpubAttachment(
     }
     const chapterRes = readEntryUtf8(resolvedPath);
     if (!chapterRes.ok) return chapterRes;
-    const chapterMd = htmlToCleanMarkdown(chapterRes.text);
+    const normalizedChapterRes = normalizeEpubXhtmlChapter(
+      chapterRes.text,
+      parser,
+    );
+    if (!normalizedChapterRes.ok) return normalizedChapterRes;
+    const chapterDir = posixPath.dirname(resolvedPath);
+    const resolveEpubChapterAssetPath = (rawSrc: string): string | null => {
+      const trimmed = rawSrc.trim();
+      if (
+        trimmed.length === 0 ||
+        /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+        trimmed.startsWith("//")
+      ) {
+        return null;
+      }
+      const strippedQuery = trimmed.split(/[?#]/)[0] ?? "";
+      const assetPath = resolveOpfRelativePath(chapterDir, strippedQuery);
+      return assetPath !== null && entryMap.has(assetPath) ? assetPath : null;
+    };
+    const chapterMd = htmlToCleanMarkdown(
+      normalizedChapterRes.html,
+      undefined,
+      {
+        canResolveImageSrc: (rawSrc) => {
+          const assetPath = resolveEpubChapterAssetPath(rawSrc);
+          if (assetPath === null) {
+            return false;
+          }
+          const placeholderUri = encodeEpubAssetPlaceholder(assetPath);
+          if (
+            !embeddedMediaByPlaceholder.has(placeholderUri) &&
+            embeddedMediaByPlaceholder.size >= MAX_MEDIA_PER_DOCUMENT
+          ) {
+            return false;
+          }
+          return loadValidatedEpubAssetBytes(assetPath) !== null;
+        },
+        resolveImageSrc: (rawSrc) => {
+          const assetPath = resolveEpubChapterAssetPath(rawSrc);
+          if (assetPath === null) {
+            return null;
+          }
+          const placeholderUri = encodeEpubAssetPlaceholder(assetPath);
+          if (embeddedMediaByPlaceholder.has(placeholderUri)) {
+            return placeholderUri;
+          }
+          if (embeddedMediaByPlaceholder.size >= MAX_MEDIA_PER_DOCUMENT) {
+            return null;
+          }
+          const validBytes = loadValidatedEpubAssetBytes(assetPath);
+          if (validBytes === null) {
+            return null;
+          }
+          embeddedMediaByPlaceholder.set(placeholderUri, {
+            placeholderUri,
+            bytes: validBytes,
+            sourceUrl: null,
+          });
+          return placeholderUri;
+        },
+      },
+    );
     if (chapterMd.length > 0) {
       chapterMarkdowns.push(chapterMd);
     }
@@ -3672,6 +4060,7 @@ function extractEpubAttachment(
     };
   }
 
+  const embeddedMedia = Array.from(embeddedMediaByPlaceholder.values());
   return {
     ok: true,
     format: "epub",
@@ -3680,6 +4069,7 @@ function extractEpubAttachment(
     author,
     markdownBody,
     wordCount: countWords(markdownBody),
+    ...(embeddedMedia.length > 0 ? { embeddedMedia } : {}),
   };
 }
 

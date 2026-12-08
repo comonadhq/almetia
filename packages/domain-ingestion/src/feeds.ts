@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  escapeMarkdownImageDestination,
+  escapePlainTextAsLiteralMarkdown,
   type ParsedFeedDocument,
   type ParsedFeedEntry,
   type ParsedOpmlFeed,
@@ -32,6 +34,7 @@ import {
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { chunkMarkdown } from "./chunker";
 import {
+  extractMarkdownImageUrls,
   FEED_ACCEPT_HEADER,
   FetchFailed,
   fetchGuardedResource,
@@ -172,6 +175,43 @@ export function renderFeedMarkdownToSafeHtml(markdown: string): string {
   return sanitize(paragraphs.join("\n"));
 }
 
+export function prepareFeedEntrySnapshotContent(entry: ParsedFeedEntry): {
+  readonly cleanedMarkdown: string;
+  readonly sanitizedHtml: string;
+} {
+  if (entry.bodyFormat === "text") {
+    const rawPlainText = entry.plainTextBody ?? entry.markdownBody;
+    const escapedText = escapePlainTextAsLiteralMarkdown(rawPlainText);
+    const mediaPrefix = (entry.mediaImageUrls ?? [])
+      .map((url) => `![](${escapeMarkdownImageDestination(url)})`)
+      .join("\n\n");
+    const combined =
+      mediaPrefix.length > 0 && escapedText.length > 0
+        ? `${mediaPrefix}\n\n${escapedText}`
+        : mediaPrefix.length > 0
+          ? mediaPrefix
+          : escapedText;
+    const cleanedMarkdown =
+      combined.length > 0 ? sanitizeMarkdown(combined) : "";
+    const htmlSource =
+      entry.markdownBody.length > 0 ? entry.markdownBody : rawPlainText;
+    return {
+      cleanedMarkdown,
+      sanitizedHtml:
+        htmlSource.length > 0 ? renderFeedMarkdownToSafeHtml(htmlSource) : "",
+    };
+  }
+  const cleanedMarkdown =
+    entry.markdownBody.length > 0 ? sanitizeMarkdown(entry.markdownBody) : "";
+  return {
+    cleanedMarkdown,
+    sanitizedHtml:
+      cleanedMarkdown.length > 0
+        ? renderFeedMarkdownToSafeHtml(cleanedMarkdown)
+        : "",
+  };
+}
+
 export interface MaterializeFeedEntryInput {
   readonly spaceId: string;
   readonly sourceId: string;
@@ -192,16 +232,22 @@ export type MaterializeFeedEntryResult =
   | {
       readonly kind: "created";
       readonly documentId: string;
+      readonly snapshotId: string | null;
+      readonly hasExternalMedia: boolean;
       readonly shouldQueueCache: boolean;
     }
   | {
       readonly kind: "matched";
       readonly documentId: string;
+      readonly snapshotId: null;
+      readonly hasExternalMedia: false;
       readonly shouldQueueCache: false;
     }
   | {
       readonly kind: "skipped_deleted";
       readonly documentId: null;
+      readonly snapshotId: null;
+      readonly hasExternalMedia: false;
       readonly shouldQueueCache: false;
     };
 
@@ -270,6 +316,8 @@ export async function materializeFeedEntryDocumentInTx(
       return {
         kind: "skipped_deleted",
         documentId: null,
+        snapshotId: null,
+        hasExternalMedia: false,
         shouldQueueCache: false,
       };
     }
@@ -288,15 +336,20 @@ export async function materializeFeedEntryDocumentInTx(
     return {
       kind: "matched",
       documentId: matched.id,
+      snapshotId: null,
+      hasExternalMedia: false,
       shouldQueueCache: false,
     };
   }
 
   const shouldQueueCache = input.entry.needsFullFetch && canonicalUrl !== null;
-  const cleanedMarkdown =
-    input.entry.markdownBody.length > 0
-      ? sanitizeMarkdown(input.entry.markdownBody)
-      : "";
+  const { cleanedMarkdown, sanitizedHtml } = prepareFeedEntrySnapshotContent(
+    input.entry,
+  );
+  const extractedImageUrls =
+    cleanedMarkdown.length > 0 ? extractMarkdownImageUrls(cleanedMarkdown) : [];
+  const feedMediaUrls = shouldQueueCache ? extractedImageUrls.slice(0, 10) : [];
+  const shouldQueueRehost = !shouldQueueCache && extractedImageUrls.length > 0;
 
   let created: { readonly id: string } | undefined;
   try {
@@ -322,6 +375,8 @@ export async function materializeFeedEntryDocumentInTx(
               ? { publishedAt: input.entry.publishedAt }
               : {}),
             ...(shouldQueueCache ? { cacheDispatchPending: true } : {}),
+            ...(shouldQueueRehost ? { rehostDispatchPending: true } : {}),
+            ...(feedMediaUrls.length > 0 ? { feedMediaUrls } : {}),
           },
         })
         .onConflictDoNothing()
@@ -372,6 +427,8 @@ export async function materializeFeedEntryDocumentInTx(
       return {
         kind: "skipped_deleted",
         documentId: null,
+        snapshotId: null,
+        hasExternalMedia: false,
         shouldQueueCache: false,
       };
     }
@@ -390,22 +447,29 @@ export async function materializeFeedEntryDocumentInTx(
     return {
       kind: "matched",
       documentId: conflicted.id,
+      snapshotId: null,
+      hasExternalMedia: false,
       shouldQueueCache: false,
     };
   }
 
+  let createdSnapshotId: string | null = null;
   if (cleanedMarkdown.length > 0) {
     const contentHash = createHash("sha256")
       .update(cleanedMarkdown, "utf8")
       .digest("hex");
-    await tx.insert(documentSnapshots).values({
-      spaceId: input.spaceId,
-      documentId: created.id,
-      markdownContent: cleanedMarkdown,
-      sanitizedHtml: renderFeedMarkdownToSafeHtml(cleanedMarkdown),
-      extractedWith: "rss",
-      contentHash,
-    });
+    const insertedSnap = await tx
+      .insert(documentSnapshots)
+      .values({
+        spaceId: input.spaceId,
+        documentId: created.id,
+        markdownContent: cleanedMarkdown,
+        sanitizedHtml,
+        extractedWith: "rss",
+        contentHash,
+      })
+      .returning({ id: documentSnapshots.id });
+    createdSnapshotId = insertedSnap[0]?.id ?? null;
 
     const chunkRows =
       input.precomputedChunks !== undefined
@@ -454,9 +518,13 @@ export async function materializeFeedEntryDocumentInTx(
       .onConflictDoNothing();
   }
 
+  const hasExternalMedia = shouldQueueRehost && createdSnapshotId !== null;
+
   return {
     kind: "created",
     documentId: created.id,
+    snapshotId: createdSnapshotId,
+    hasExternalMedia,
     shouldQueueCache,
   };
 }
@@ -514,6 +582,8 @@ export interface IngestFeedEntryWithCaptureInput {
 export interface IngestFeedEntryWithCaptureResult {
   readonly status: "ingested" | "duplicate" | "skipped_deleted";
   readonly documentId: string | null;
+  readonly snapshotId: string | null;
+  readonly hasExternalMedia: boolean;
   readonly captureEventId: string;
   readonly shouldQueueCache: boolean;
 }
@@ -535,6 +605,18 @@ export async function ingestFeedEntryWithCaptureInTx(
     author: input.entry.author,
     publishedAt: input.entry.publishedAt,
     markdownBody: input.entry.markdownBody,
+    ...(input.entry.bodyFormat === "text"
+      ? {
+          bodyFormat: "text",
+          ...(input.entry.plainTextBody !== undefined
+            ? { plainTextBody: input.entry.plainTextBody }
+            : {}),
+          ...(input.entry.mediaImageUrls !== undefined &&
+          input.entry.mediaImageUrls.length > 0
+            ? { mediaImageUrls: [...input.entry.mediaImageUrls] }
+            : {}),
+        }
+      : {}),
     wordCount: input.entry.wordCount,
     needsFullFetch: input.entry.needsFullFetch,
     defaultProjectId: input.defaultProjectId,
@@ -603,6 +685,8 @@ export async function ingestFeedEntryWithCaptureInTx(
       return {
         status: "duplicate",
         documentId: eventRow.result_document_id,
+        snapshotId: null,
+        hasExternalMedia: false,
         captureEventId: eventRow.id,
         shouldQueueCache: false,
       };
@@ -623,6 +707,8 @@ export async function ingestFeedEntryWithCaptureInTx(
     return {
       status: "duplicate",
       documentId: eventRow.result_document_id,
+      snapshotId: null,
+      hasExternalMedia: false,
       captureEventId: eventRow.id,
       shouldQueueCache: false,
     };
@@ -661,6 +747,8 @@ export async function ingestFeedEntryWithCaptureInTx(
     return {
       status: "skipped_deleted",
       documentId: null,
+      snapshotId: null,
+      hasExternalMedia: false,
       captureEventId: eventRow.id,
       shouldQueueCache: false,
     };
@@ -669,6 +757,8 @@ export async function ingestFeedEntryWithCaptureInTx(
   return {
     status: materialized.kind === "created" ? "ingested" : "duplicate",
     documentId: materialized.documentId,
+    snapshotId: materialized.snapshotId,
+    hasExternalMedia: materialized.hasExternalMedia,
     captureEventId: eventRow.id,
     shouldQueueCache: materialized.shouldQueueCache,
   };
@@ -786,12 +876,18 @@ export interface PollFeedSourceCoreInput {
   readonly nowMs?: (() => number) | undefined;
 }
 
+export interface FeedSnapshotRehostTarget {
+  readonly documentId: string;
+  readonly snapshotId: string;
+}
+
 export type PollFeedSourceCoreOutcome =
   | { readonly kind: "not_found" }
   | {
       readonly kind: "ok";
       readonly outcome: FeedPollOutcome;
       readonly documentIdsToCache: readonly string[];
+      readonly rehostSnapshots: readonly FeedSnapshotRehostTarget[];
     };
 
 function formatFeedFetchError(err: unknown): string {
@@ -885,6 +981,68 @@ async function listPendingCacheDocumentIdsInTx(
           ordered.push(row.id);
         }
       }
+    }
+  }
+
+  return ordered;
+}
+
+async function listPendingRehostSnapshotsInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
+  sourceId: string,
+  newlyCreated: readonly FeedSnapshotRehostTarget[],
+): Promise<FeedSnapshotRehostTarget[]> {
+  const seenDocIds = new Set<string>();
+  const ordered: FeedSnapshotRehostTarget[] = [];
+  for (const target of newlyCreated) {
+    if (!seenDocIds.has(target.documentId)) {
+      seenDocIds.add(target.documentId);
+      ordered.push(target);
+    }
+  }
+
+  const rows = await tx.execute<{
+    readonly document_id: string;
+    readonly snapshot_id: string;
+  }>(sql`
+    select
+      d.id::text as document_id,
+      latest.id::text as snapshot_id
+    from public.documents d
+    join lateral (
+      select s.id
+      from public.document_snapshots s
+      where s.space_id = d.space_id
+        and s.document_id = d.id
+        and s.deleted_at is null
+      order by s.captured_at desc, s.sync_seq desc, s.id desc
+      limit 1
+    ) latest on true
+    where d.space_id = ${spaceId}::uuid
+      and d.source_id = ${sourceId}::uuid
+      and d.deleted_at is null
+      and (
+        (
+          d.metadata->'mediaRehost'->>'status' = 'queued'
+          and coalesce(d.metadata->'mediaRehost'->>'dispatchConfirmed', 'false') = 'false'
+          and latest.id::text = d.metadata->'mediaRehost'->>'snapshotId'
+        )
+        or (
+          coalesce(d.metadata->>'rehostDispatchPending', '') = 'true'
+          and d.metadata->'mediaRehost' is null
+        )
+      )
+    order by d.created_at asc
+  `);
+
+  for (const row of rows) {
+    if (!seenDocIds.has(row.document_id)) {
+      seenDocIds.add(row.document_id);
+      ordered.push({
+        documentId: row.document_id,
+        snapshotId: row.snapshot_id,
+      });
     }
   }
 
@@ -1017,6 +1175,7 @@ export async function pollFeedSourceCore(
         error: null,
       },
       documentIdsToCache: [],
+      rehostSnapshots: [],
     };
   }
 
@@ -1099,6 +1258,12 @@ export async function pollFeedSourceCore(
               input.sourceId,
               liveCursor.pendingCacheDocumentIds ?? [],
             );
+            const pendingRehostSnapshots = await listPendingRehostSnapshotsInTx(
+              tx,
+              input.spaceId,
+              input.sourceId,
+              [],
+            );
             const safeValidators = sanitizeFeedRemoteMetadata({
               etag: res.etag ?? liveCursor.etag ?? null,
               lastModified: res.lastModified ?? liveCursor.lastModified ?? null,
@@ -1123,7 +1288,11 @@ export async function pollFeedSourceCore(
                   isNull(sources.deletedAt),
                 ),
               );
-            return { kind: "ok" as const, stillPending };
+            return {
+              kind: "ok" as const,
+              stillPending,
+              pendingRehostSnapshots,
+            };
           },
         );
         if (notModifiedResult.kind === "not_found") {
@@ -1141,6 +1310,7 @@ export async function pollFeedSourceCore(
             error: null,
           },
           documentIdsToCache: notModifiedResult.stillPending,
+          rehostSnapshots: notModifiedResult.pendingRehostSnapshots,
         };
       }
 
@@ -1183,6 +1353,7 @@ export async function pollFeedSourceCore(
           error: errorMessage,
         },
         documentIdsToCache: [],
+        rehostSnapshots: [],
       };
     }
   }
@@ -1286,8 +1457,8 @@ export async function pollFeedSourceCore(
     const allTexts: string[] = [];
 
     for (const entry of selectedEntries) {
-      if (entry.markdownBody.length === 0) continue;
-      const cleaned = sanitizeMarkdown(entry.markdownBody);
+      const { cleanedMarkdown: cleaned } =
+        prepareFeedEntrySnapshotContent(entry);
       if (cleaned.length === 0) continue;
       const entryChunks = chunkMarkdown(cleaned);
       if (entryChunks.length === 0) continue;
@@ -1459,6 +1630,7 @@ export async function pollFeedSourceCore(
       let entriesIngested = 0;
       let entriesDuplicate = liveSkippedCount;
       const documentIdsToCache: string[] = [];
+      const rehostSnapshots: FeedSnapshotRehostTarget[] = [];
 
       for (const entry of liveSelectedEntries) {
         const result = await ingestFeedEntryWithCaptureInTx(tx, {
@@ -1478,6 +1650,15 @@ export async function pollFeedSourceCore(
         }
         if (result.shouldQueueCache && result.documentId !== null) {
           documentIdsToCache.push(result.documentId);
+        } else if (
+          result.hasExternalMedia &&
+          result.documentId !== null &&
+          result.snapshotId !== null
+        ) {
+          rehostSnapshots.push({
+            documentId: result.documentId,
+            snapshotId: result.snapshotId,
+          });
         }
       }
 
@@ -1486,6 +1667,12 @@ export async function pollFeedSourceCore(
         input.spaceId,
         input.sourceId,
         [...(liveCursor.pendingCacheDocumentIds ?? []), ...documentIdsToCache],
+      );
+      const mergedPendingRehostSnapshots = await listPendingRehostSnapshotsInTx(
+        tx,
+        input.spaceId,
+        input.sourceId,
+        rehostSnapshots,
       );
 
       const safeMeta = sanitizeFeedRemoteMetadata({
@@ -1531,6 +1718,7 @@ export async function pollFeedSourceCore(
         entriesIngested,
         entriesDuplicate,
         documentIdsToCache: mergedPendingCacheIds,
+        rehostSnapshots: mergedPendingRehostSnapshots,
       };
     },
   );
@@ -1551,5 +1739,6 @@ export async function pollFeedSourceCore(
       error: null,
     },
     documentIdsToCache: txResult.documentIdsToCache,
+    rehostSnapshots: txResult.rehostSnapshots,
   };
 }

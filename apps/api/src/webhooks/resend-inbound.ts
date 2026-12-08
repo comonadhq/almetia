@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   detectAttachmentFormat,
   extractInboxSlugFromRecipients,
+  htmlHasCidImageReference,
   type InboundNewsletterPayload,
   matchesEmailAllowlist,
   parseInboundNewsletter,
@@ -13,11 +14,18 @@ import {
   type DownloadAttachmentBytesFn,
   type FetchEmailAttachmentsFn,
   fetchResendEmailAttachments,
+  finalizePersistedSnapshotMedia,
+  mergeResendEmailAttachments,
   parseResendEmailAttachmentList,
+  type PersistedSnapshotMediaTarget,
+  type RehostStorageClient,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
+  type StagedEmbeddedMediaBatch,
+  stageEmbeddedMediaForBatch,
 } from "@almetia/domain-ingestion";
+import { dispatchJobResult, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
 import {
   isSpaceEntitled,
@@ -105,6 +113,8 @@ export interface InboundWebhookOptions {
   readonly fetchReceivedEmail?: FetchReceivedEmailFn | undefined;
   readonly fetchEmailAttachments?: FetchEmailAttachmentsFn | undefined;
   readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn | undefined;
+  readonly jobTransport?: JobTransport | undefined;
+  readonly mediaStorage?: RehostStorageClient | null | undefined;
   readonly nowMs?: (() => number) | undefined;
 }
 
@@ -204,7 +214,7 @@ async function fetchResendReceivedEmail(
   apiKey: string,
 ): Promise<ResendReceivedEmail> {
   const response = await fetch(
-    `${RESEND_RECEIVING_BASE_URL}/${encodeURIComponent(emailId)}`,
+    `${RESEND_RECEIVING_BASE_URL}/${encodeURIComponent(emailId)}?html_format=cid`,
     {
       method: "GET",
       headers: {
@@ -880,9 +890,14 @@ export function createInboundWebhookApp(
           : [];
       const explicitlyEmpty =
         resendRawAttachments !== undefined && resendRawAttachments.length === 0;
+      const hasCidRefs = htmlHasCidImageReference(parsed.rawHtml);
       const inlineNeedsFetch = rawInline.some(
         (item) =>
-          detectAttachmentFormat(item.filename, item.content_type) !== null &&
+          (detectAttachmentFormat(item.filename, item.content_type) !== null ||
+            (hasCidRefs &&
+              (item.content_id != null ||
+                item.content_type?.toLowerCase().startsWith("image/") ===
+                  true))) &&
           item.download_url == null &&
           item.content == null,
       );
@@ -907,7 +922,10 @@ export function createInboundWebhookApp(
           try {
             const fetchedList = await attachmentsFetcher(resendEmailId);
             if (fetchedList.length > 0) {
-              resolvedAttachments = fetchedList;
+              resolvedAttachments = mergeResendEmailAttachments(
+                rawInline,
+                fetchedList,
+              );
             }
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
@@ -977,7 +995,75 @@ export function createInboundWebhookApp(
       readonly attachmentsSkipped: number;
       readonly projectId: string | null;
       readonly resolvedToInbox: boolean;
+      readonly firstDocumentId: string | null;
+      readonly resultSummary: Readonly<Record<string, unknown>>;
     };
+
+    const allEmbeddedAssets = built.batch.documents.flatMap(
+      (doc) => doc.embeddedMedia ?? [],
+    );
+    let stagedEmbeddedMedia: StagedEmbeddedMediaBatch | undefined;
+    if (allEmbeddedAssets.length > 0) {
+      const stagedOutcome = await stageEmbeddedMediaForBatch(spaceDb, {
+        spaceId,
+        assets: allEmbeddedAssets,
+        ...(options.mediaStorage !== undefined
+          ? { storage: options.mediaStorage }
+          : {}),
+      });
+      switch (stagedOutcome.kind) {
+        case "ok":
+          stagedEmbeddedMedia = stagedOutcome.staged;
+          break;
+        case "space_deleted":
+          return c.json(
+            {
+              error: "not_found",
+              message: "Space is no longer active",
+              captureEventId,
+            },
+            404,
+          );
+        case "space_not_entitled":
+          await transitionCaptureEvent(spaceDb, actor, {
+            kind: "fail",
+            eventId: claimedCapture.eventId,
+            claimToken: claimedCapture.claimToken,
+            errorCode: "space_not_entitled",
+            errorMessage: "Space plan does not allow media storage",
+          });
+          return c.json(
+            {
+              error: "payment_required",
+              message: "Space plan does not allow media storage",
+              captureEventId,
+            },
+            402,
+          );
+        case "storage_error":
+          await transitionCaptureEvent(spaceDb, actor, {
+            kind: "fail",
+            eventId: claimedCapture.eventId,
+            claimToken: claimedCapture.claimToken,
+            errorCode: "media_storage_upload_failed",
+            errorMessage: stagedOutcome.message,
+          });
+          return c.json(
+            {
+              error: "upstream_error",
+              message: stagedOutcome.message,
+              captureEventId,
+            },
+            502,
+          );
+        default: {
+          const exhaustive: never = stagedOutcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
 
     let fenced: Awaited<
       ReturnType<typeof runFencedCaptureMutation<InboundPersistOutcome>>
@@ -1003,6 +1089,12 @@ export function createInboundWebhookApp(
                 activeDocumentIds.push(docId);
               }
             },
+            onSnapshotCreated: (target) => {
+              createdSnapshots.push(target);
+            },
+            ...(stagedEmbeddedMedia !== undefined
+              ? { stagedEmbeddedMedia }
+              : {}),
           });
           await attachDocumentsToProjectInTx(
             tx,
@@ -1010,41 +1102,56 @@ export function createInboundWebhookApp(
             aliasResolution.activeProjectId,
             activeDocumentIds,
           );
+          const resultSummary = {
+            ...persisted,
+            attachmentsExtracted: built.attachmentsExtracted,
+            attachmentsSkipped: built.attachmentsSkipped,
+            projectId: aliasResolution.activeProjectId,
+          };
           const summaryValue: InboundPersistOutcome = {
             ...persisted,
             attachmentsExtracted: built.attachmentsExtracted,
             attachmentsSkipped: built.attachmentsSkipped,
             projectId: aliasResolution.activeProjectId,
             resolvedToInbox: aliasResolution.resolvedToInbox,
+            firstDocumentId,
+            resultSummary,
           };
           return {
             complete: true,
             value: summaryValue,
             resultDocumentId: firstDocumentId,
-            resultSummary: {
-              ...persisted,
-              attachmentsExtracted: built.attachmentsExtracted,
-              attachmentsSkipped: built.attachmentsSkipped,
-              projectId: aliasResolution.activeProjectId,
-            },
+            resultSummary,
             resolvedToInbox: aliasResolution.resolvedToInbox,
           };
         },
       });
-    } catch {
+    } catch (err) {
+      const errMessage = err instanceof Error ? err.message : String(err);
+      const isMediaLinkFault =
+        stagedEmbeddedMedia !== undefined &&
+        (errMessage.includes("document_media") ||
+          errMessage.includes("Document media"));
       await transitionCaptureEvent(spaceDb, actor, {
         kind: "fail",
         eventId: claimedCapture.eventId,
         claimToken: claimedCapture.claimToken,
-        errorCode: "inbound_persist_failed",
-        errorMessage: "Failed to persist inbound newsletter",
+        errorCode: isMediaLinkFault
+          ? "media_storage_link_failed"
+          : "inbound_persist_failed",
+        errorMessage: isMediaLinkFault
+          ? errMessage
+          : "Failed to persist inbound newsletter",
       });
       return c.json(
         {
-          error: "internal_error",
-          message: "Failed to persist inbound newsletter",
+          error: isMediaLinkFault ? "upstream_error" : "internal_error",
+          message: isMediaLinkFault
+            ? "Failed to link staged embedded media"
+            : "Failed to persist inbound newsletter",
+          ...(isMediaLinkFault ? { captureEventId } : {}),
         },
-        500,
+        isMediaLinkFault ? 502 : 500,
       );
     }
 
@@ -1059,11 +1166,51 @@ export function createInboundWebhookApp(
       );
     }
 
+    const externalMediaSnapshots = createdSnapshots.filter(
+      (snap) => snap.hasExternalMedia,
+    );
+    if (externalMediaSnapshots.length > 0) {
+      const transport = options.jobTransport;
+      try {
+        await finalizePersistedSnapshotMedia(spaceDb, {
+          spaceId,
+          snapshots: externalMediaSnapshots,
+          ...(options.mediaStorage !== undefined
+            ? { storage: options.mediaStorage }
+            : {}),
+          ...(transport !== undefined
+            ? {
+                dispatchRehost: async (rehostPayload) => {
+                  const dispatched = await dispatchJobResult(
+                    transport,
+                    "document.rehost_media",
+                    rehostPayload,
+                    { retryNonce: rehostPayload.claimToken },
+                  );
+                  return dispatched.ok;
+                },
+              }
+            : {}),
+        });
+      } catch (err) {
+        logError("webhooks.resend_media_finalize_failed", {
+          spaceId,
+          captureEventId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const {
+      firstDocumentId: _firstDocId,
+      resultSummary: _summary,
+      ...responsePayload
+    } = fenced.value;
     return c.json({
       ok: true,
       inboxSlug: parsed.inboxSlug,
       captureEventId,
-      ...fenced.value,
+      ...responsePayload,
     });
   });
 

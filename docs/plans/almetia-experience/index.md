@@ -23,7 +23,7 @@ Four milestones resolve these seams in order across Web, Media Storage, Extensio
 
 - Live `app.almetia.com` shows `0 due` on Today while `/recall` holds 8 entries, repeats `Later` and `Archived`, returns 404 on `/feeds`, and blocks `1` to `4` hotkeys.
 - `note-editor.tsx` hides its partial preview by default (`showPreview = false`), and every other Markdown field displays raw text or plain inputs.
-- `packages/schemas/src/reader-text.ts:94` strips Markdown images to alt text, `apps/tasks/src/trigger/documents.ts:658-662` keeps URL-slug titles after cache ready, and no media store exists.
+- `packages/schemas/src/reader-text.ts:415-425` strips Markdown images to alt text, `extract.ts` drops post-redirect `finalUrl` and decodes binary responses as UTF-8, and no Source rehosts images into `document-media` yet.
 - `apps/extension` builds unminified Chrome MV3 only with manual PAT paste and zero Project picker, DOM capture, or image capture.
 - `apps/mobile` runs 3 light-only tabs with old hex colors, omits Sign in with Apple, and writes `TargetAttributes[undefined]` in `with-almetia-share-extension.cjs:316-319`.
 
@@ -85,8 +85,8 @@ Demo. A saved web Document, newsletter, feed entry, and EPUB each display rehost
 Proof. `bun run test:e2e:experience-m2`
 Depends on. M1.
 Blocks.
-- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. B06.md. Ticket. 134.
-- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. stub. Ticket. 135.
+- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. done. Ticket. 134.
+- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. B07.md. Ticket. 135.
 - B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. stub. Ticket. 136.
 
 ### M3 Chrome, Edge, and Firefox extensions sign in cleanly and clip pages with images and Highlights
@@ -115,7 +115,7 @@ Blocks.
 
 ## Not yet specified
 
-- M2 (`B07` to `B08`) and M3 to M4 (`B09` to `B14`) block briefs stay stubbed until their preceding blocks exit.
+- M2 (`B08`) and M3 to M4 (`B09` to `B14`) block briefs stay stubbed until their preceding blocks exit.
 - Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, and Apple TestFlight remain at owner gates.
 
 ## Premises

@@ -1,11 +1,28 @@
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import {
+  claimSnapshotMediaRehost,
+  createRehostStorageClient,
+  markSnapshotMediaRehostDispatched,
+  type RehostSnapshotMediaDeps,
+  type RehostSnapshotMediaInput,
+  type RehostSnapshotMediaOutcome,
+  rehostSnapshotMedia,
+  type RehostStorageClient,
+  revertUnconfirmedFollowUpClaim,
+} from "@almetia/domain-ingestion";
+import {
+  dispatchJobResult,
+  JOB_SCHEMAS,
+  type JobTransport,
+  selectTransport,
+} from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
 import {
   encodeStorageKey,
   isStorageObjectNotFound,
   MEDIA_BUCKET,
 } from "@almetia/schemas";
-import { schedules } from "@trigger.dev/sdk/v3";
+import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
 import { almetiaDbQueue } from "./documents";
 
 const DEFAULT_EXPIRE_BATCH_LIMIT = 200;
@@ -256,6 +273,153 @@ export const mediaPurgeScheduledTask = schedules.task({
         failedCount: result.failedCount,
       });
       return result;
+    } finally {
+      await spaceDb.close();
+    }
+  },
+});
+
+export interface ExecuteRehostSnapshotMediaDeps {
+  readonly spaceDb: SpaceDb;
+  readonly supabaseUrl?: string | undefined;
+  readonly supabaseServiceRoleKey?: string | undefined;
+  readonly storage?: RehostStorageClient | undefined;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly fetchBinary?: RehostSnapshotMediaDeps["fetchBinary"];
+  readonly lookup?: RehostSnapshotMediaDeps["lookup"];
+  readonly createConnection?: RehostSnapshotMediaDeps["createConnection"];
+  readonly nowMs?: (() => number) | undefined;
+  readonly deadlineMs?: number | undefined;
+  readonly maxCandidates?: number | undefined;
+  readonly maxTotalBytes?: number | undefined;
+  readonly imageTimeoutMs?: number | undefined;
+  readonly concurrency?: number | undefined;
+  readonly jobTransport?: JobTransport | undefined;
+}
+
+/** Executes IDs-only document.rehost_media against Storage and Postgres with bounded caps and fenced claims. */
+export async function executeRehostSnapshotMedia(
+  payload: RehostSnapshotMediaInput,
+  deps: ExecuteRehostSnapshotMediaDeps,
+): Promise<RehostSnapshotMediaOutcome> {
+  let storage = deps.storage;
+  if (storage === undefined) {
+    const supabaseUrl = deps.supabaseUrl?.trim() ?? "";
+    const supabaseServiceRoleKey = deps.supabaseServiceRoleKey?.trim() ?? "";
+    if (supabaseUrl.length === 0 || supabaseServiceRoleKey.length === 0) {
+      throw new Error(
+        "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for document.rehost_media",
+      );
+    }
+    storage = createRehostStorageClient({
+      supabaseUrl,
+      supabaseServiceRoleKey,
+      fetchFn: deps.fetchFn,
+      timeoutMs: deps.imageTimeoutMs,
+    });
+  }
+  const outcome = await rehostSnapshotMedia(payload, {
+    spaceDb: deps.spaceDb,
+    storage,
+    fetchBinary: deps.fetchBinary,
+    lookup: deps.lookup,
+    createConnection: deps.createConnection,
+    nowMs: deps.nowMs,
+    deadlineMs: deps.deadlineMs,
+    maxCandidates: deps.maxCandidates,
+    maxTotalBytes: deps.maxTotalBytes,
+    imageTimeoutMs: deps.imageTimeoutMs,
+    concurrency: deps.concurrency,
+  });
+
+  if (outcome.status === "partial" && deps.jobTransport !== undefined) {
+    const followUpClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
+      spaceId: payload.spaceId,
+      documentId: payload.documentId,
+      snapshotId: payload.snapshotId,
+      expectedPriorClaimToken: outcome.claimToken,
+      nowMs: deps.nowMs,
+    });
+    if (followUpClaim.claimed) {
+      const dispatched = await dispatchJobResult(
+        deps.jobTransport,
+        "document.rehost_media",
+        {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          snapshotId: payload.snapshotId,
+          claimToken: followUpClaim.claimToken,
+        },
+        { retryNonce: followUpClaim.claimToken },
+      );
+      if (dispatched.ok) {
+        await markSnapshotMediaRehostDispatched(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          claimToken: followUpClaim.claimToken,
+        }).catch(() => undefined);
+      } else {
+        await revertUnconfirmedFollowUpClaim(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          snapshotId: payload.snapshotId,
+          claimToken: followUpClaim.claimToken,
+          priorClaimToken: outcome.claimToken,
+          nowMs: deps.nowMs,
+        }).catch(() => undefined);
+        throw new Error(
+          `Failed to enqueue follow-up document.rehost_media job: ${dispatched.error.message}`,
+        );
+      }
+    }
+  }
+
+  return outcome;
+}
+
+export const documentRehostMediaTask = schemaTask({
+  id: "document.rehost_media",
+  queue: almetiaDbQueue,
+  schema: JOB_SCHEMAS["document.rehost_media"],
+  run: async (payload) => {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error(
+        "DATABASE_URL is required for document.rehost_media task",
+      );
+    }
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (
+      supabaseUrl === undefined ||
+      supabaseUrl.trim().length === 0 ||
+      supabaseServiceRoleKey === undefined ||
+      supabaseServiceRoleKey.trim().length === 0
+    ) {
+      throw new Error(
+        "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for document.rehost_media task",
+      );
+    }
+
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    const transportResult = selectTransport(process.env);
+    const jobTransport = transportResult.ok
+      ? transportResult.transport
+      : undefined;
+    try {
+      const outcome = await executeRehostSnapshotMedia(payload, {
+        spaceDb,
+        supabaseUrl,
+        supabaseServiceRoleKey,
+        ...(jobTransport !== undefined ? { jobTransport } : {}),
+      });
+      logInfo("task.document.rehost_media.done", {
+        spaceId: payload.spaceId,
+        documentId: payload.documentId,
+        snapshotId: payload.snapshotId,
+        status: outcome.status,
+      });
+      return outcome;
     } finally {
       await spaceDb.close();
     }

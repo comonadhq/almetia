@@ -21,6 +21,7 @@ export interface ParsedNewsletterResult {
   readonly inboxSlug: string | null;
   readonly projectAlias: string | null;
   readonly markdownBody: string;
+  readonly rawHtml?: string | null;
   readonly batch: CanonicalImportBatch;
 }
 
@@ -562,7 +563,34 @@ function formatCodeFence(rawCode: string): string {
   return `${fence}\n${normalized}\n${fence}`;
 }
 
-function resolveSafeInlineHref(
+function encodeUnsafeDestinationChars(url: string): string {
+  let out = "";
+  let lastCopied = 0;
+  for (let i = 0; i < url.length; i += 1) {
+    const code = url.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      code === 0x3c ||
+      code === 0x3e ||
+      code === 0x5c
+    ) {
+      out += url.slice(lastCopied, i);
+      out += `%${code.toString(16).toUpperCase().padStart(2, "0")}`;
+      lastCopied = i + 1;
+    }
+  }
+  return lastCopied === 0 ? url : out + url.slice(lastCopied);
+}
+
+export function escapeMarkdownImageDestination(url: string): string {
+  return encodeUnsafeDestinationChars(url).replace(
+    /[()]|&(?:#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};|[a-zA-Z][a-zA-Z0-9]{1,31};)/g,
+    (match) => `\\${match}`,
+  );
+}
+
+function resolveSafeImageHttpUrl(
   rawHref: string | null,
   baseUrl?: string,
 ): string | null {
@@ -574,39 +602,669 @@ function resolveSafeInlineHref(
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
-    return parsed.toString().replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return parsed.toString();
   } catch {
     return null;
   }
 }
 
+function resolveSafeInlineHref(
+  rawHref: string | null,
+  baseUrl?: string,
+): string | null {
+  const safe = resolveSafeImageHttpUrl(rawHref, baseUrl);
+  if (safe === null) return null;
+  return safe.replace(/\(/g, "%28").replace(/\)/g, "%29");
+}
+
 interface DomNodeLike {
   readonly nodeType?: number;
   readonly nodeValue?: string | null;
+  readonly textContent?: string | null;
   readonly tagName?: string;
+  readonly parentNode?: DomNodeLike | null;
   readonly childNodes?: Iterable<DomNodeLike>;
   getAttribute?(name: string): string | null;
+  querySelectorAll?(selector: string): Iterable<DomNodeLike>;
 }
 
-function formatMarkdownImage(node: DomNodeLike, baseUrl?: string): string {
+export interface HtmlImageCandidateSnapshot {
+  readonly pictureSourceUrls: readonly string[];
+  readonly nativeSrcset: string | null;
+  readonly lazySrcsetUrls: readonly string[];
+  readonly fallbackAttrs: readonly string[];
+  readonly imgSrc: string | null;
+}
+
+export interface HtmlImageSelectionOptions {
+  readonly canResolveImageSrc?: (rawSrc: string) => boolean;
+  readonly resolveImageSrc?: (rawSrc: string) => string | null;
+}
+
+export interface HtmlImageSelectionResult {
+  readonly resolvedSrc: string | null;
+  readonly fromNativeImplicitSrc: boolean;
+  readonly nativeSrcsetEligibleUrls: readonly string[];
+  readonly hasCidCandidate: boolean;
+}
+
+export interface HtmlToCleanMarkdownOptions {
+  readonly resolveImageSrc?: (rawSrc: string) => string | null;
+  readonly canResolveImageSrc?: (rawSrc: string) => boolean;
+  readonly onImageSnapshot?: (snapshot: HtmlImageCandidateSnapshot) => void;
+  readonly legacyImageRendering?: boolean | undefined;
+  readonly escapeLiteralHtml?: boolean | undefined;
+}
+
+function escapeMarkdownLiteralText(text: string): string {
+  return text.replace(/([\\`*_{}[\]()#+\-.!<>~|])/g, "\\$1");
+}
+
+function countTrailingBackslashes(text: string, endExclusive: number): number {
+  let count = 0;
+  for (let i = endExclusive - 1; i >= 0 && text[i] === "\\"; i -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function appendInlineMarkdown(
+  acc: string,
+  piece: string,
+  escapeLiteralHtml = false,
+): string {
+  if (piece.length === 0) return acc;
+  if (
+    escapeLiteralHtml &&
+    acc.endsWith("<") &&
+    piece.startsWith("!") &&
+    !piece.startsWith("![")
+  ) {
+    return `${acc}\\!${piece.slice(1)}`;
+  }
+  if (
+    piece.startsWith("[") &&
+    acc.endsWith("!") &&
+    countTrailingBackslashes(acc, acc.length - 1) % 2 === 0
+  ) {
+    return `${acc.slice(0, -1)}\\!${piece}`;
+  }
+  return `${acc}${piece}`;
+}
+
+const BLOCK_START_HTML_OPENER_RE =
+  /^((?:(?:[-*+]|\d+[.)])[ \t]+)*)<(?=(?:\/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]|$)|\?))/;
+
+function escapeLeadingMarkdownBlockStart(
+  block: string,
+  escapeLiteralHtml: boolean,
+): string {
+  let out = block.startsWith(">") ? `\\${block}` : block;
+  if (escapeLiteralHtml) {
+    out = out.replace(BLOCK_START_HTML_OPENER_RE, "$1\\<");
+  }
+  return out;
+}
+
+function escapeHtmlTextNodeForMarkdown(
+  text: string,
+  insideLink: boolean,
+  escapeLiteralHtml = false,
+): string {
+  const escapedBackslashes = escapeLiteralHtml
+    ? text.replace(
+        /(\\+)(?=[[\]`~>]|!$|$)/g,
+        (slashes) => `${slashes}${slashes}`,
+      )
+    : text.replace(
+        /(\\+)(?=[[\]`~]|!$|$)/g,
+        (slashes) => `${slashes}${slashes}`,
+      );
+  let escaped = insideLink
+    ? escapedBackslashes.replace(/([[\]`~])/g, "\\$1")
+    : escapedBackslashes.replace(/([[`~])/g, "\\$1");
+  if (escapeLiteralHtml) {
+    escaped = escaped.replace(/>/g, "\\>").replace(/<(?=!)/g, "<\\");
+  }
+  return escaped;
+}
+
+function renderInlineChildrenMarkdown(
+  children: readonly DomNodeLike[],
+  baseUrl: string | undefined,
+  insideLink: boolean,
+  options: HtmlToCleanMarkdownOptions | undefined,
+): string {
+  if (options?.legacyImageRendering === true) {
+    return children
+      .map((child) => renderInlineMarkdown(child, baseUrl, insideLink, options))
+      .join("");
+  }
+  const escapeLiteralHtml = options?.escapeLiteralHtml === true;
+  let out = "";
+  let i = 0;
+  while (i < children.length) {
+    const child = children[i];
+    if (child === undefined) {
+      i += 1;
+      continue;
+    }
+    if (child.nodeType === 3) {
+      let text = child.nodeValue ?? "";
+      let j = i + 1;
+      while (j < children.length && children[j]?.nodeType === 3) {
+        text += children[j]?.nodeValue ?? "";
+        j += 1;
+      }
+      out = appendInlineMarkdown(
+        out,
+        escapeHtmlTextNodeForMarkdown(text, insideLink, escapeLiteralHtml),
+        escapeLiteralHtml,
+      );
+      i = j;
+      continue;
+    }
+    out = appendInlineMarkdown(
+      out,
+      renderInlineMarkdown(child, baseUrl, insideLink, options),
+      escapeLiteralHtml,
+    );
+    i += 1;
+  }
+  return out;
+}
+
+function isAsciiWhitespace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
+}
+
+const SRCSET_NON_NEGATIVE_INT_RE = /^[0-9]+$/;
+const SRCSET_VALID_FLOAT_RE =
+  /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+export interface ParsedSrcsetCandidate {
+  readonly url: string;
+  readonly unit: "w" | "x" | "none";
+  readonly value: number;
+  readonly descriptors: readonly string[];
+  readonly index: number;
+}
+
+/** Parses valid srcset candidates per WHATWG §4.8.4.2.1, discarding candidates with invalid or conflicting descriptors. */
+export function parseValidSrcsetCandidates(
+  rawSrcset: string | null,
+): readonly ParsedSrcsetCandidate[] {
+  if (rawSrcset === null) return [];
+  const input = rawSrcset;
+  if (input.length === 0) return [];
+  const parsed: ParsedSrcsetCandidate[] = [];
+  let i = 0;
+  let idx = 0;
+  while (i < input.length) {
+    while (
+      i < input.length &&
+      (input[i] === "," || isAsciiWhitespace(input[i]))
+    ) {
+      i += 1;
+    }
+    if (i >= input.length) break;
+    const urlStart = i;
+    while (i < input.length && !isAsciiWhitespace(input[i])) {
+      i += 1;
+    }
+    let url = input.slice(urlStart, i);
+    const descriptors: string[] = [];
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+      if (url.length === 0) continue;
+    } else {
+      while (i < input.length && isAsciiWhitespace(input[i])) {
+        i += 1;
+      }
+      let currentDescriptor = "";
+      let state: "in_descriptor" | "in_parens" | "after_descriptor" =
+        "in_descriptor";
+      while (true) {
+        const ch = i < input.length ? input[i] : undefined;
+        switch (state) {
+          case "in_descriptor":
+            if (isAsciiWhitespace(ch)) {
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+                currentDescriptor = "";
+                state = "after_descriptor";
+              }
+              i += 1;
+            } else if (ch === ",") {
+              i += 1;
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+              }
+              state = "after_descriptor";
+              currentDescriptor = "";
+              break;
+            } else if (ch === "(") {
+              currentDescriptor += ch;
+              state = "in_parens";
+              i += 1;
+            } else if (ch === undefined) {
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+              }
+              break;
+            } else {
+              currentDescriptor += ch;
+              i += 1;
+            }
+            if (ch === "," || ch === undefined) {
+              break;
+            }
+            continue;
+          case "in_parens":
+            if (ch === ")") {
+              currentDescriptor += ch;
+              state = "in_descriptor";
+              i += 1;
+              continue;
+            }
+            if (ch === undefined) {
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+              }
+              break;
+            }
+            currentDescriptor += ch;
+            i += 1;
+            continue;
+          case "after_descriptor":
+            if (isAsciiWhitespace(ch)) {
+              i += 1;
+              continue;
+            }
+            if (ch === undefined) {
+              break;
+            }
+            state = "in_descriptor";
+            continue;
+          default: {
+            const unhandled: never = state;
+            return unhandled;
+          }
+        }
+        break;
+      }
+    }
+
+    let error = false;
+    let width: number | null = null;
+    let density: number | null = null;
+    let futureCompatH: number | null = null;
+
+    for (const token of descriptors) {
+      const last = token[token.length - 1];
+      const body = token.slice(0, -1);
+      if (last === "w") {
+        if (
+          width !== null ||
+          density !== null ||
+          !SRCSET_NON_NEGATIVE_INT_RE.test(body)
+        ) {
+          error = true;
+          break;
+        }
+        const num = Number.parseInt(body, 10);
+        if (!Number.isFinite(num) || num <= 0) {
+          error = true;
+          break;
+        }
+        width = num;
+      } else if (last === "x") {
+        if (
+          width !== null ||
+          density !== null ||
+          futureCompatH !== null ||
+          !SRCSET_VALID_FLOAT_RE.test(body)
+        ) {
+          error = true;
+          break;
+        }
+        const num = Number.parseFloat(body);
+        if (!Number.isFinite(num) || num < 0) {
+          error = true;
+          break;
+        }
+        density = num === 0 ? 0 : num;
+      } else if (last === "h") {
+        if (
+          futureCompatH !== null ||
+          density !== null ||
+          !SRCSET_NON_NEGATIVE_INT_RE.test(body)
+        ) {
+          error = true;
+          break;
+        }
+        const num = Number.parseInt(body, 10);
+        if (!Number.isFinite(num) || num <= 0) {
+          error = true;
+          break;
+        }
+        futureCompatH = num;
+      } else {
+        error = true;
+        break;
+      }
+    }
+
+    if (futureCompatH !== null && width === null) {
+      error = true;
+    }
+    if (error || url.length === 0) {
+      continue;
+    }
+
+    const unit: "w" | "x" | "none" =
+      width !== null ? "w" : density !== null ? "x" : "none";
+    const value = width ?? density ?? 1;
+    parsed.push({ url, unit, value, descriptors, index: idx });
+    idx += 1;
+  }
+  return parsed;
+}
+
+/** Parses a srcset attribute per WHATWG §4.8.4.2.1 and §4.8.4.3.8, ranking an optional img src as implicit 1x only when eligible srcset candidates exist without a width or 1x descriptor. */
+export function parseRankedSrcsetUrls(
+  rawSrcset: string | null,
+  defaultSrc?: string | null,
+  isCandidateEligible?: (rawUrl: string) => boolean,
+): readonly string[] {
+  const allValid = parseValidSrcsetCandidates(rawSrcset);
+  const parsed =
+    isCandidateEligible !== undefined
+      ? allValid.filter((c) => isCandidateEligible(c.url))
+      : [...allValid];
+  if (parsed.length === 0) return [];
+  const hasWidth = parsed.some((c) => c.unit === "w");
+  const hasSrcsetWidth = allValid.some((c) => c.unit === "w");
+  const hasSrcset1x = allValid.some(
+    (c) => (c.unit === "x" && c.value === 1) || c.unit === "none",
+  );
+  const trimmedDefault = defaultSrc?.trim() ?? "";
+  if (
+    !hasSrcsetWidth &&
+    !hasSrcset1x &&
+    trimmedDefault.length > 0 &&
+    (isCandidateEligible === undefined || isCandidateEligible(trimmedDefault))
+  ) {
+    parsed.push({
+      url: trimmedDefault,
+      unit: "x",
+      value: 1,
+      descriptors: ["1x"],
+      index: parsed.length,
+    });
+  }
+  const scoreOf = (c: ParsedSrcsetCandidate): number => {
+    switch (c.unit) {
+      case "w":
+        return c.value;
+      case "x":
+        return c.value * 1000;
+      case "none":
+        return hasWidth ? 1 : 1000;
+      default: {
+        const exhaustive: never = c.unit;
+        return exhaustive;
+      }
+    }
+  };
+  parsed.sort((a, b) => scoreOf(b) - scoreOf(a) || a.index - b.index);
+  return parsed.map((c) => c.url);
+}
+
+function extractImageCandidateSnapshot(
+  node: DomNodeLike,
+): HtmlImageCandidateSnapshot {
+  if (typeof node.getAttribute !== "function") {
+    return {
+      pictureSourceUrls: [],
+      nativeSrcset: null,
+      lazySrcsetUrls: [],
+      fallbackAttrs: [],
+      imgSrc: null,
+    };
+  }
+  const pictureSourceUrls: string[] = [];
+  const parent = node.parentNode;
+  if (
+    parent !== null &&
+    parent !== undefined &&
+    typeof parent.tagName === "string" &&
+    toAsciiLowerCase(parent.tagName) === "picture" &&
+    parent.childNodes !== undefined
+  ) {
+    for (const sibling of parent.childNodes) {
+      if (
+        typeof sibling.tagName === "string" &&
+        toAsciiLowerCase(sibling.tagName) === "source" &&
+        typeof sibling.getAttribute === "function"
+      ) {
+        const typeAttr = (sibling.getAttribute("type") ?? "").toLowerCase();
+        if (typeAttr.includes("svg")) continue;
+        for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+          for (const u of parseRankedSrcsetUrls(sibling.getAttribute(attr))) {
+            const val = u.trim();
+            if (val.length > 0) {
+              pictureSourceUrls.push(val);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const nativeSrcset = node.getAttribute("srcset");
+  const lazySrcsetUrls: string[] = [];
+  for (const attr of ["data-srcset", "data-lazy-srcset"]) {
+    for (const u of parseRankedSrcsetUrls(node.getAttribute(attr))) {
+      const val = u.trim();
+      if (val.length > 0) {
+        lazySrcsetUrls.push(val);
+      }
+    }
+  }
+
+  const fallbackAttrs: string[] = [];
+  for (const attr of [
+    "data-src",
+    "data-original",
+    "data-lazy-src",
+    "src",
+  ] as const) {
+    const val = node.getAttribute(attr)?.trim();
+    if (val !== undefined && val.length > 0) {
+      fallbackAttrs.push(val);
+    }
+  }
+
+  return {
+    pictureSourceUrls,
+    nativeSrcset,
+    lazySrcsetUrls,
+    fallbackAttrs,
+    imgSrc: node.getAttribute("src"),
+  };
+}
+
+/** Evaluates ranked image candidates for a single img snapshot using the same rules as HTML conversion. */
+export function selectHtmlImageFromSnapshot(
+  snapshot: HtmlImageCandidateSnapshot,
+  baseUrl?: string,
+  options?: HtmlImageSelectionOptions,
+): HtmlImageSelectionResult {
+  const candidates: Array<{
+    readonly url: string;
+    readonly fromNativeImplicitSrc: boolean;
+  }> = [];
+  const seen = new Set<string>();
+  let hasCidCandidate = false;
+
+  const noteRawCandidate = (raw: string | null | undefined) => {
+    const val = raw?.trim();
+    if (val !== undefined && /^cid:/i.test(val)) {
+      hasCidCandidate = true;
+    }
+  };
+  const pushUnique = (
+    raw: string | null | undefined,
+    fromNativeImplicitSrc = false,
+  ) => {
+    const val = raw?.trim();
+    if (val !== undefined && val.length > 0 && !seen.has(val)) {
+      seen.add(val);
+      candidates.push({ url: val, fromNativeImplicitSrc });
+    }
+  };
+
+  for (const u of snapshot.pictureSourceUrls) {
+    noteRawCandidate(u);
+    pushUnique(u);
+  }
+
+  const isEligibleNativeSrcsetCandidate = (rawUrl: string): boolean =>
+    options?.canResolveImageSrc?.(rawUrl) === true ||
+    resolveSafeImageHttpUrl(rawUrl, baseUrl) !== null;
+
+  const nativeAllValid = parseValidSrcsetCandidates(snapshot.nativeSrcset);
+  for (const candidate of nativeAllValid) {
+    noteRawCandidate(candidate.url);
+  }
+  const nativeSrcsetEligibleUrls = parseRankedSrcsetUrls(
+    snapshot.nativeSrcset,
+    undefined,
+    isEligibleNativeSrcsetCandidate,
+  );
+  const nativeEligibleUrlSet = new Set<string>(nativeSrcsetEligibleUrls);
+  const trimmedImgSrc = snapshot.imgSrc?.trim() ?? "";
+  for (const u of parseRankedSrcsetUrls(
+    snapshot.nativeSrcset,
+    snapshot.imgSrc ?? undefined,
+    isEligibleNativeSrcsetCandidate,
+  )) {
+    noteRawCandidate(u);
+    const isImplicitSrc =
+      trimmedImgSrc.length > 0 &&
+      u === trimmedImgSrc &&
+      !nativeEligibleUrlSet.has(u);
+    pushUnique(u, isImplicitSrc);
+  }
+
+  for (const u of snapshot.lazySrcsetUrls) {
+    noteRawCandidate(u);
+    pushUnique(u);
+  }
+  for (const val of snapshot.fallbackAttrs) {
+    noteRawCandidate(val);
+    pushUnique(val);
+  }
+
+  for (const candidate of candidates) {
+    const customResolved = options?.resolveImageSrc?.(candidate.url) ?? null;
+    const resolved =
+      customResolved !== null
+        ? customResolved
+        : resolveSafeImageHttpUrl(candidate.url, baseUrl);
+    if (resolved !== null) {
+      return {
+        resolvedSrc: resolved,
+        fromNativeImplicitSrc: candidate.fromNativeImplicitSrc,
+        nativeSrcsetEligibleUrls,
+        hasCidCandidate,
+      };
+    }
+  }
+
+  return {
+    resolvedSrc: null,
+    fromNativeImplicitSrc: false,
+    nativeSrcsetEligibleUrls,
+    hasCidCandidate,
+  };
+}
+
+/** Returns true when HTML contains any rendered img candidate referencing a cid: URI after HTML entity decoding. */
+export function htmlHasCidImageReference(
+  rawHtml: string | null | undefined,
+): boolean {
+  if (rawHtml === null || rawHtml === undefined || !/<img\b/i.test(rawHtml)) {
+    return false;
+  }
+  let found = false;
+  htmlToCleanMarkdown(rawHtml, undefined, {
+    onImageSnapshot: (snapshot) => {
+      if (!found && selectHtmlImageFromSnapshot(snapshot).hasCidCandidate) {
+        found = true;
+      }
+    },
+  });
+  return found;
+}
+
+function escapeMarkdownImageAlt(rawAlt: string): string {
+  return rawAlt
+    .replace(/\\/g, "\\\\")
+    .replace(/([[\]`>])/g, "\\$1")
+    .replace(/<(?=!)/g, "<\\");
+}
+
+function formatMarkdownImage(
+  node: DomNodeLike,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): string {
   if (typeof node.getAttribute !== "function") return "";
-  const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
-  if (safeSrc === null) return "";
-  const alt = (node.getAttribute("alt") ?? "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/([[\]])/g, "\\$1");
-  return `![${alt}](${safeSrc})`;
+  if (options?.legacyImageRendering === true) {
+    const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
+    if (safeSrc === null) return "";
+    const alt = (node.getAttribute("alt") ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/([[\]])/g, "\\$1");
+    return `![${alt}](${safeSrc})`;
+  }
+  const snapshot = extractImageCandidateSnapshot(node);
+  options?.onImageSnapshot?.(snapshot);
+  const { resolvedSrc: safeSrc, hasCidCandidate } = selectHtmlImageFromSnapshot(
+    snapshot,
+    baseUrl,
+    options,
+  );
+  const rawAlt = (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim();
+  const alt = escapeMarkdownImageAlt(rawAlt);
+  if (safeSrc === null) {
+    if (rawAlt.length > 0 && hasCidCandidate) {
+      return escapeMarkdownLiteralText(rawAlt);
+    }
+    return "";
+  }
+  return `![${alt}](${escapeMarkdownImageDestination(safeSrc)})`;
 }
 
 function renderInlineMarkdown(
   node: DomNodeLike,
   baseUrl?: string,
   insideLink = false,
+  options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (node.nodeType === 3) {
     const text = node.nodeValue ?? "";
-    return insideLink ? text.replace(/([[\]])/g, "\\$1") : text;
+    if (options?.legacyImageRendering === true) {
+      return insideLink ? text.replace(/([[\]])/g, "\\$1") : text;
+    }
+    return escapeHtmlTextNodeForMarkdown(
+      text,
+      insideLink,
+      options?.escapeLiteralHtml === true,
+    );
   }
   const tag =
     typeof node.tagName === "string" ? toAsciiLowerCase(node.tagName) : "";
@@ -614,47 +1272,73 @@ function renderInlineMarkdown(
     return " ";
   }
   if (tag === "img") {
-    return formatMarkdownImage(node, baseUrl);
+    return formatMarkdownImage(node, baseUrl, options);
   }
   const children = node.childNodes ? Array.from(node.childNodes) : [];
   if (tag === "a" && typeof node.getAttribute === "function") {
-    const inner = children
-      .map((child) => renderInlineMarkdown(child, baseUrl, true))
-      .join("");
+    const inner = renderInlineChildrenMarkdown(
+      children,
+      baseUrl,
+      true,
+      options,
+    );
     const label = inner.replace(/\s+/g, " ").trim();
     if (label.length === 0) return "";
     const safeHref = resolveSafeInlineHref(node.getAttribute("href"), baseUrl);
     if (safeHref === null) {
-      return children
-        .map((child) => renderInlineMarkdown(child, baseUrl, false))
-        .join("")
+      return renderInlineChildrenMarkdown(children, baseUrl, false, options)
         .replace(/\s+/g, " ")
         .trim();
     }
     return `[${label}](${safeHref})`;
   }
-  return children
-    .map((child) => renderInlineMarkdown(child, baseUrl, insideLink))
-    .join("");
+  const rendered = renderInlineChildrenMarkdown(
+    children,
+    baseUrl,
+    insideLink,
+    options,
+  );
+  if (
+    options?.legacyImageRendering !== true &&
+    (BLOCK_CONTAINER_TAGS.has(tag) || STRUCTURED_BLOCK_TAGS.has(tag))
+  ) {
+    return ` ${rendered} `;
+  }
+  return rendered;
 }
 
-function renderInlineBlockText(node: DomNodeLike, baseUrl?: string): string {
-  return renderInlineMarkdown(node, baseUrl).replace(/\s+/g, " ").trim();
+function renderInlineBlockText(
+  node: DomNodeLike,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): string {
+  const rendered = renderInlineMarkdown(node, baseUrl, false, options)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (options?.legacyImageRendering === true) {
+    return rendered;
+  }
+  return escapeLeadingMarkdownBlockStart(
+    rendered,
+    options?.escapeLiteralHtml === true,
+  );
 }
 
 function formatMarkdownTable(
-  tableNode: {
-    querySelectorAll(selector: string): Iterable<{
-      querySelectorAll(selector: string): Iterable<DomNodeLike>;
-    }>;
-  },
+  tableNode: DomNodeLike,
   baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
 ): string {
+  if (typeof tableNode.querySelectorAll !== "function") return "";
   const rows: string[][] = [];
   for (const tr of tableNode.querySelectorAll("tr")) {
+    if (typeof tr.querySelectorAll !== "function") continue;
     const cells: string[] = [];
     for (const cell of tr.querySelectorAll("th, td")) {
-      const text = renderInlineBlockText(cell, baseUrl).replace(/\|/g, "\\|");
+      const text = renderInlineBlockText(cell, baseUrl, options).replace(
+        /\|/g,
+        "\\|",
+      );
       cells.push(text);
     }
     if (cells.length > 0) {
@@ -689,7 +1373,214 @@ const INLINE_IMAGE_ANCESTOR_TAGS = new Set([
   "figcaption",
 ]);
 
-export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
+const STRUCTURED_BLOCK_TAGS = new Set([
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "p",
+  "li",
+  "blockquote",
+  "pre",
+  "table",
+  "figcaption",
+]);
+
+const BLOCK_CONTAINER_TAGS = new Set([
+  "body",
+  "div",
+  "section",
+  "article",
+  "main",
+  "aside",
+  "header",
+  "footer",
+  "nav",
+  "figure",
+  "ul",
+  "ol",
+  "dl",
+  "dt",
+  "dd",
+  "details",
+  "summary",
+  "address",
+  "form",
+  "fieldset",
+  "hgroup",
+  "center",
+  "dialog",
+  "search",
+]);
+
+function hasBlockElementDescendant(node: DomNodeLike): boolean {
+  const children = node.childNodes ? Array.from(node.childNodes) : [];
+  for (const child of children) {
+    if (child.nodeType !== 1 || typeof child.tagName !== "string") continue;
+    const tag = toAsciiLowerCase(child.tagName);
+    if (
+      STRUCTURED_BLOCK_TAGS.has(tag) ||
+      BLOCK_CONTAINER_TAGS.has(tag) ||
+      tag === "hr"
+    ) {
+      return true;
+    }
+    if (hasBlockElementDescendant(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectHtmlMarkdownBlocks(
+  parent: DomNodeLike,
+  blocks: string[],
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): void {
+  const escapeLiteralHtml = options?.escapeLiteralHtml === true;
+  const inlineParts: string[] = [];
+  const flushInline = () => {
+    if (inlineParts.length === 0) return;
+    const text = escapeLeadingMarkdownBlockStart(
+      inlineParts
+        .reduce(
+          (acc, part) => appendInlineMarkdown(acc, part, escapeLiteralHtml),
+          "",
+        )
+        .replace(/\s+/g, " ")
+        .trim(),
+      escapeLiteralHtml,
+    );
+    inlineParts.length = 0;
+    if (text.length > 0) {
+      blocks.push(text);
+    }
+  };
+
+  const children = parent.childNodes ? Array.from(parent.childNodes) : [];
+  for (let childIdx = 0; childIdx < children.length; childIdx += 1) {
+    const child = children[childIdx];
+    if (child === undefined) continue;
+    if (child.nodeType === 3) {
+      let text = child.nodeValue ?? "";
+      while (
+        childIdx + 1 < children.length &&
+        children[childIdx + 1]?.nodeType === 3
+      ) {
+        childIdx += 1;
+        text += children[childIdx]?.nodeValue ?? "";
+      }
+      inlineParts.push(
+        escapeHtmlTextNodeForMarkdown(text, false, escapeLiteralHtml),
+      );
+      continue;
+    }
+    if (child.nodeType !== 1 || typeof child.tagName !== "string") {
+      continue;
+    }
+    const tag = toAsciiLowerCase(child.tagName);
+    if (tag === "hr") {
+      flushInline();
+      continue;
+    }
+    if (tag === "pre") {
+      flushInline();
+      const fenced = formatCodeFence(child.textContent ?? "");
+      if (fenced.length > 0) blocks.push(fenced);
+      if (typeof child.querySelectorAll === "function") {
+        for (const img of child.querySelectorAll("img")) {
+          const imageMd = formatMarkdownImage(img, baseUrl, options);
+          if (imageMd.length > 0) blocks.push(imageMd);
+        }
+      }
+      continue;
+    }
+    if (tag === "table") {
+      flushInline();
+      const tableMd = formatMarkdownTable(child, baseUrl, options);
+      if (tableMd.length > 0) blocks.push(tableMd);
+      continue;
+    }
+    if (
+      tag === "h1" ||
+      tag === "h2" ||
+      tag === "h3" ||
+      tag === "h4" ||
+      tag === "h5" ||
+      tag === "h6"
+    ) {
+      flushInline();
+      const raw = renderInlineBlockText(child, baseUrl, options);
+      if (raw.length === 0) continue;
+      if (tag === "h1") blocks.push(`# ${raw}`);
+      else if (tag === "h2") blocks.push(`## ${raw}`);
+      else blocks.push(`### ${raw}`);
+      continue;
+    }
+    if (tag === "p" || tag === "figcaption") {
+      flushInline();
+      const raw = renderInlineBlockText(child, baseUrl, options);
+      if (raw.length > 0) blocks.push(raw);
+      continue;
+    }
+    if (tag === "blockquote") {
+      flushInline();
+      if (hasBlockElementDescendant(child)) {
+        const innerBlocks: string[] = [];
+        collectHtmlMarkdownBlocks(child, innerBlocks, baseUrl, options);
+        for (const inner of innerBlocks) {
+          blocks.push(
+            inner
+              .split("\n")
+              .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+              .join("\n"),
+          );
+        }
+      } else {
+        const raw = renderInlineBlockText(child, baseUrl, options);
+        if (raw.length > 0) blocks.push(`> ${raw}`);
+      }
+      continue;
+    }
+    if (tag === "li") {
+      flushInline();
+      if (hasBlockElementDescendant(child)) {
+        const innerBlocks: string[] = [];
+        collectHtmlMarkdownBlocks(child, innerBlocks, baseUrl, options);
+        for (let idx = 0; idx < innerBlocks.length; idx += 1) {
+          const inner = innerBlocks[idx];
+          if (inner === undefined || inner.length === 0) continue;
+          blocks.push(
+            idx === 0 && !inner.startsWith("- ") ? `- ${inner}` : inner,
+          );
+        }
+      } else {
+        const raw = renderInlineBlockText(child, baseUrl, options);
+        if (raw.length > 0) blocks.push(`- ${raw}`);
+      }
+      continue;
+    }
+    if (
+      BLOCK_CONTAINER_TAGS.has(tag) ||
+      (tag !== "a" && hasBlockElementDescendant(child))
+    ) {
+      flushInline();
+      collectHtmlMarkdownBlocks(child, blocks, baseUrl, options);
+      continue;
+    }
+    inlineParts.push(renderInlineMarkdown(child, baseUrl, false, options));
+  }
+  flushInline();
+}
+
+export function htmlToCleanMarkdown(
+  html: string,
+  baseUrl?: string,
+  options?: HtmlToCleanMarkdownOptions,
+): string {
   const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${safeInput}</body></html>`,
@@ -719,46 +1610,52 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
   }
 
   const blocks: string[] = [];
-  const blockNodes = document.querySelectorAll(
-    "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table, figcaption, img",
-  );
-  if (blockNodes.length > 0) {
-    for (const node of blockNodes) {
-      if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
-      const tag = toAsciiLowerCase(node.tagName);
-      if (tag === "img") {
-        if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
-        const imageMd = formatMarkdownImage(node, baseUrl);
-        if (imageMd.length > 0) blocks.push(imageMd);
-        continue;
+  if (options?.legacyImageRendering === true) {
+    const blockNodes = document.querySelectorAll(
+      "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table, figcaption, img",
+    );
+    if (blockNodes.length > 0) {
+      for (const node of blockNodes) {
+        if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
+        const tag = toAsciiLowerCase(node.tagName);
+        if (tag === "img") {
+          if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
+          const imageMd = formatMarkdownImage(node, baseUrl, options);
+          if (imageMd.length > 0) blocks.push(imageMd);
+          continue;
+        }
+        if (tag === "pre") {
+          const fenced = formatCodeFence(node.textContent ?? "");
+          if (fenced.length > 0) blocks.push(fenced);
+          continue;
+        }
+        if (tag === "table") {
+          const tableMd = formatMarkdownTable(node, baseUrl, options);
+          if (tableMd.length > 0) blocks.push(tableMd);
+          continue;
+        }
+        const raw = renderInlineBlockText(node, baseUrl, options);
+        if (raw.length === 0) continue;
+        if (tag === "h1") blocks.push(`# ${raw}`);
+        else if (tag === "h2") blocks.push(`## ${raw}`);
+        else if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
+          blocks.push(`### ${raw}`);
+        } else if (tag === "blockquote") blocks.push(`> ${raw}`);
+        else if (tag === "li") blocks.push(`- ${raw}`);
+        else blocks.push(raw);
       }
-      if (tag === "pre") {
-        const fenced = formatCodeFence(node.textContent ?? "");
-        if (fenced.length > 0) blocks.push(fenced);
-        continue;
-      }
-      if (tag === "table") {
-        const tableMd = formatMarkdownTable(node, baseUrl);
-        if (tableMd.length > 0) blocks.push(tableMd);
-        continue;
-      }
-      const raw = renderInlineBlockText(node, baseUrl);
-      if (raw.length === 0) continue;
-      if (tag === "h1") blocks.push(`# ${raw}`);
-      else if (tag === "h2") blocks.push(`## ${raw}`);
-      else if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
-        blocks.push(`### ${raw}`);
-      } else if (tag === "blockquote") blocks.push(`> ${raw}`);
-      else if (tag === "li") blocks.push(`- ${raw}`);
-      else blocks.push(raw);
     }
+  } else if (document.body) {
+    collectHtmlMarkdownBlocks(document.body, blocks, baseUrl, options);
   }
 
   if (blocks.length > 0) {
     return blocks.join("\n\n");
   }
 
-  return document.body ? renderInlineBlockText(document.body, baseUrl) : "";
+  return document.body
+    ? renderInlineBlockText(document.body, baseUrl, options)
+    : "";
 }
 
 export function parseInboundNewsletter(
@@ -776,16 +1673,26 @@ export function parseInboundNewsletter(
   const projectAlias = recipient?.projectAlias ?? null;
   const author = parseSenderName(parsed.from);
 
-  const markdownBody =
-    parsed.html && parsed.html.trim().length > 0
-      ? htmlToCleanMarkdown(parsed.html)
-      : (parsed.text ?? "").trim();
+  const hasHtml = Boolean(parsed.html && parsed.html.trim().length > 0);
+  const markdownBody = hasHtml
+    ? htmlToCleanMarkdown(parsed.html ?? "", parsed.canonicalUrl ?? undefined)
+    : (parsed.text ?? "").trim();
+
+  const messageId = parsed.messageId?.trim();
+  const identityBody =
+    messageId && messageId.length > 0
+      ? ""
+      : hasHtml
+        ? htmlToCleanMarkdown(parsed.html ?? "", undefined, {
+            legacyImageRendering: true,
+          })
+        : markdownBody;
 
   const stableKey =
-    parsed.messageId?.trim() ||
+    messageId ||
     createHash("sha256")
       .update(
-        `${parsed.from}\0${parsed.subject}\0${markdownBody.slice(0, 500)}`,
+        `${parsed.from}\0${parsed.subject}\0${identityBody.slice(0, 500)}`,
         "utf8",
       )
       .digest("hex")
@@ -816,6 +1723,7 @@ export function parseInboundNewsletter(
     inboxSlug,
     projectAlias,
     markdownBody,
+    rawHtml: parsed.html && parsed.html.trim().length > 0 ? parsed.html : null,
     batch,
   };
 }

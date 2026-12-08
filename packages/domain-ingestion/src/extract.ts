@@ -7,6 +7,20 @@ import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import {
+  type CommonMarkBlockquoteLineMarker,
+  type CommonMarkImageOccurrence,
+  normalizeCommonMarkReferenceImages,
+  parseRankedSrcsetUrls,
+  scanCommonMarkBlockquoteLineMarkers,
+  scanCommonMarkCodeRanges,
+  scanCommonMarkCodeRangesWithoutHtmlFlow,
+  scanCommonMarkHtmlTokens,
+  scanCommonMarkImageOccurrences,
+  trimMarkdownEdges,
+} from "@almetia/connectors";
+import {
+  parseMediaRef,
+  RenderedFallbackJsonSchema,
   YOUTUBE_VIDEO_ID_RE,
   type YouTubeDocumentMetadata,
   YouTubeOEmbedResponseSchema,
@@ -900,6 +914,8 @@ interface PinnedRequestHeaders {
   readonly ifNoneMatch?: string | null;
   readonly ifModifiedSince?: string | null;
   readonly allowNotModified: boolean;
+  readonly decodeUtf8: boolean;
+  readonly onBytesReceived?: ((chunkBytes: number) => boolean) | undefined;
 }
 
 function firstHeaderString(
@@ -1176,6 +1192,21 @@ function sendPinnedRequestAttempt(
         if (settled) return;
         const buf =
           typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        if (
+          headerOptions.onBytesReceived !== undefined &&
+          !headerOptions.onBytesReceived(buf.byteLength)
+        ) {
+          finishFailure(
+            "request_failed",
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "body_too_large",
+              reason: "Shared byte budget exhausted",
+              retryable: true,
+            }),
+          );
+          return;
+        }
         chunks.push(buf);
       });
 
@@ -1187,7 +1218,7 @@ function sendPinnedRequestAttempt(
           contentType,
           etag,
           lastModified,
-          body: bodyBytes.toString("utf8"),
+          body: headerOptions.decodeUtf8 ? bodyBytes.toString("utf8") : "",
           bodyBytes,
         });
       });
@@ -1350,13 +1381,16 @@ async function sendPinnedRequest(
 export const FEED_ACCEPT_HEADER =
   "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.1";
 
+export type WebFetchHtmlResult =
+  string | { readonly html: string; readonly finalUrl?: string };
+
 export interface GuardedFetchOptions {
   readonly lookup?: DnsLookupFn;
   readonly createConnection?: PinnedSocketConnectFn;
   readonly timeoutMs?: number;
   readonly maxBytes?: number;
   readonly maxRedirects?: number;
-  readonly renderedFallback?: (url: string) => Promise<string>;
+  readonly renderedFallback?: (url: string) => Promise<WebFetchHtmlResult>;
 }
 
 export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
@@ -1365,6 +1399,8 @@ export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
   readonly ifModifiedSince?: string | null;
   readonly allowNotModified?: boolean;
   readonly requireHttps?: boolean;
+  readonly decodeUtf8?: boolean;
+  readonly onBytesReceived?: ((chunkBytes: number) => boolean) | undefined;
 }
 
 export interface GuardedBinaryResourceResult {
@@ -1391,6 +1427,57 @@ export type GuardedResourceResult =
       readonly lastModified: string | null;
       readonly body: string;
     };
+
+async function raceWithDeadline<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+  url: string,
+  timeoutMessage: string,
+): Promise<T> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new FetchFailed({
+      url,
+      code: "network_error",
+      reason: timeoutMessage,
+      retryable: true,
+    });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new FetchFailed({
+            url,
+            code: "network_error",
+            reason: timeoutMessage,
+            retryable: true,
+          }),
+        );
+      }, remainingMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
+}
+
+async function resolveAndValidateTargetWithDeadline(
+  rawUrl: string,
+  lookup: DnsLookupFn,
+  deadlineMs: number,
+  totalTimeoutMs: number,
+): Promise<TargetValidationResult> {
+  return raceWithDeadline(
+    resolveAndValidateTarget(rawUrl, lookup),
+    deadlineMs,
+    rawUrl,
+    `DNS lookup timed out after ${String(totalTimeoutMs)}ms`,
+  );
+}
 
 async function fetchGuardedResourceInternal(
   initialUrl: string,
@@ -1426,11 +1513,18 @@ async function fetchGuardedResourceInternal(
     ifNoneMatch: options.ifNoneMatch ?? null,
     ifModifiedSince: options.ifModifiedSince ?? null,
     allowNotModified: options.allowNotModified ?? false,
+    decodeUtf8: options.decodeUtf8 ?? true,
+    onBytesReceived: options.onBytesReceived,
   };
 
   let currentUrl = initialUrl;
   for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
-    const validated = await resolveAndValidateTarget(currentUrl, lookup);
+    const validated = await resolveAndValidateTargetWithDeadline(
+      currentUrl,
+      lookup,
+      deadlineMs,
+      timeoutMs,
+    );
     if (!validated.ok) {
       switch (validated.kind) {
         case "blocked_target":
@@ -1560,6 +1654,7 @@ export async function fetchGuardedBinaryResource(
     ...options,
     accept: options.accept ?? "*/*",
     allowNotModified: false,
+    decodeUtf8: false,
   });
   if (result.status !== "ok") {
     throw new FetchFailed({
@@ -1584,7 +1679,7 @@ export async function fetchGuardedBinaryResource(
 async function fetchGuardedHtml(
   initialUrl: string,
   options: GuardedFetchOptions = {},
-): Promise<string> {
+): Promise<{ readonly html: string; readonly finalUrl: string }> {
   const result = await fetchGuardedResource(initialUrl, options);
   if (result.status !== "ok") {
     throw new FetchFailed({
@@ -1594,7 +1689,7 @@ async function fetchGuardedHtml(
       retryable: false,
     });
   }
-  return result.body;
+  return { html: result.body, finalUrl: result.finalUrl };
 }
 
 export class IngestionError extends Data.TaggedError("IngestionError")<{
@@ -1619,9 +1714,9 @@ export interface ExtractedDocument {
 }
 
 export interface WebFetcher {
-  readonly fetchHtml: (url: string) => Promise<string>;
+  readonly fetchHtml: (url: string) => Promise<WebFetchHtmlResult>;
   readonly fetchOEmbedJson?: (oembedUrl: string) => Promise<string>;
-  readonly fetchRenderedHtml?: (url: string) => Promise<string>;
+  readonly fetchRenderedHtml?: (url: string) => Promise<WebFetchHtmlResult>;
   readonly lookup?: DnsLookupFn;
   readonly createConnection?: PinnedSocketConnectFn;
 }
@@ -1672,11 +1767,244 @@ export function makeGuardedWebFetchLayer(
 }
 
 export function makeDefaultWebFetchLayer(
-  renderedFallback?: (url: string) => Promise<string>,
+  renderedFallback?: (url: string) => Promise<WebFetchHtmlResult>,
 ): Layer.Layer<WebFetchService> {
   return makeGuardedWebFetchLayer(
     renderedFallback !== undefined ? { renderedFallback } : {},
   );
+}
+
+const guardedRenderedFallbackMeta = new WeakMap<
+  (url: string) => Promise<WebFetchHtmlResult>,
+  { readonly timeoutMs: number; readonly lookup: DnsLookupFn }
+>();
+
+/** Builds an SSRF-guarded renderedFallback callback for an optional configured renderer endpoint, validating both target and returned finalUrl. */
+export function createGuardedRenderedFallback(options: {
+  readonly endpointUrl: string;
+  readonly bearerToken?: string | undefined;
+  readonly lookup?: DnsLookupFn | undefined;
+  readonly fetchFn?:
+    | ((input: string | URL | Request, init?: RequestInit) => Promise<Response>)
+    | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxBytes?: number | undefined;
+}): (url: string) => Promise<WebFetchHtmlResult> {
+  const endpoint = options.endpointUrl.trim();
+  const parsedEndpoint = new URL(endpoint);
+  if (
+    parsedEndpoint.protocol !== "https:" &&
+    parsedEndpoint.protocol !== "http:"
+  ) {
+    throw new Error("Rendered fallback endpoint must use http or https");
+  }
+  const token = options.bearerToken?.trim();
+  const lookup = options.lookup ?? defaultDnsLookup;
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
+
+  const fallback = async (targetUrl: string): Promise<WebFetchHtmlResult> => {
+    const deadlineMs = Date.now() + timeoutMs;
+    const validatedTarget = await resolveAndValidateTargetWithDeadline(
+      targetUrl,
+      lookup,
+      deadlineMs,
+      timeoutMs,
+    );
+    if (!validatedTarget.ok) {
+      throw new BlockedTarget({
+        url: targetUrl,
+        code: "blocked_target",
+        reason: validatedTarget.reason,
+      });
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/html",
+    };
+    if (token !== undefined && token.length > 0) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const fetchRemainingMs = deadlineMs - Date.now();
+    if (fetchRemainingMs <= 0) {
+      throw new FetchFailed({
+        url: targetUrl,
+        code: "network_error",
+        reason: `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+        retryable: true,
+      });
+    }
+
+    const response = await raceWithDeadline(
+      fetchFn(parsedEndpoint.toString(), {
+        method: "POST",
+        headers,
+        redirect: "error",
+        body: JSON.stringify({
+          url: validatedTarget.target.url.toString(),
+          blockPrivateNetwork: true,
+        }),
+        signal: AbortSignal.timeout(fetchRemainingMs),
+      }),
+      deadlineMs,
+      targetUrl,
+      `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+    );
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new FetchFailed({
+        url: targetUrl,
+        code: "http_error",
+        reason: `Rendered fallback HTTP ${String(response.status)}`,
+        retryable: response.status >= 500 || response.status === 429,
+      });
+    }
+
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const declared = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        void response.body?.cancel().catch(() => {});
+        throw new FetchFailed({
+          url: targetUrl,
+          code: "body_too_large",
+          reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+          retryable: false,
+        });
+      }
+    }
+
+    const readBoundedResponseBytes = async (): Promise<Uint8Array> => {
+      if (response.body === null) {
+        const buf = new Uint8Array(
+          await raceWithDeadline(
+            response.arrayBuffer(),
+            deadlineMs,
+            targetUrl,
+            `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+          ),
+        );
+        if (buf.byteLength > maxBytes) {
+          throw new FetchFailed({
+            url: targetUrl,
+            code: "body_too_large",
+            reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+            retryable: false,
+          });
+        }
+        return buf;
+      }
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      let cancelRequested = false;
+      const cancelReaderOnce = (): void => {
+        if (cancelRequested) return;
+        cancelRequested = true;
+        void reader
+          .cancel()
+          .catch(() => {})
+          .finally(() => {
+            reader.releaseLock();
+          });
+      };
+      try {
+        while (true) {
+          const { done, value } = await raceWithDeadline(
+            reader.read(),
+            deadlineMs,
+            targetUrl,
+            `Rendered fallback timed out after ${String(timeoutMs)}ms`,
+          );
+          if (done) break;
+          if (value === undefined || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            cancelReaderOnce();
+            throw new FetchFailed({
+              url: targetUrl,
+              code: "body_too_large",
+              reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+              retryable: false,
+            });
+          }
+          chunks.push(value);
+        }
+        reader.releaseLock();
+      } catch (err) {
+        cancelReaderOnce();
+        throw err;
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out;
+    };
+
+    const rawBytes = await readBoundedResponseBytes();
+
+    const text = new TextDecoder("utf-8").decode(rawBytes);
+    const contentType =
+      response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/json")) {
+      const parsed = RenderedFallbackJsonSchema.safeParse(JSON.parse(text));
+      if (!parsed.success) {
+        throw new FetchFailed({
+          url: targetUrl,
+          code: "network_error",
+          reason: "Rendered fallback returned invalid JSON shape",
+          retryable: false,
+        });
+      }
+      if (parsed.data.finalUrl !== undefined) {
+        const validatedFinal = await resolveAndValidateTargetWithDeadline(
+          parsed.data.finalUrl,
+          lookup,
+          deadlineMs,
+          timeoutMs,
+        );
+        if (!validatedFinal.ok) {
+          throw new BlockedTarget({
+            url: parsed.data.finalUrl,
+            code: "blocked_target",
+            reason: validatedFinal.reason,
+          });
+        }
+        return {
+          html: parsed.data.html,
+          finalUrl: validatedFinal.target.url.toString(),
+        };
+      }
+      return { html: parsed.data.html };
+    }
+
+    return { html: text };
+  };
+  guardedRenderedFallbackMeta.set(fallback, { timeoutMs, lookup });
+  return fallback;
+}
+
+export function createGuardedRenderedFallbackFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ((url: string) => Promise<WebFetchHtmlResult>) | undefined {
+  const endpointUrl = env.ALMETIA_RENDERED_HTML_ENDPOINT?.trim();
+  if (endpointUrl === undefined || endpointUrl.length === 0) {
+    return undefined;
+  }
+  try {
+    return createGuardedRenderedFallback({
+      endpointUrl,
+      bearerToken: env.ALMETIA_RENDERED_HTML_TOKEN,
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 export function guardTarget(
@@ -1722,7 +2050,7 @@ export function fetchPage(
 ): Effect.Effect<string, FetchFailed, Web> {
   return Effect.gen(function* () {
     const web = yield* WebFetchService;
-    return yield* Effect.tryPromise({
+    const raw = yield* Effect.tryPromise({
       try: () => web.fetchHtml(rawUrl),
       catch: (err) => {
         if (err instanceof FetchFailed) return err;
@@ -1742,6 +2070,7 @@ export function fetchPage(
         });
       },
     });
+    return typeof raw === "string" ? raw : raw.html;
   });
 }
 
@@ -1751,26 +2080,166 @@ export function fetchGuarded(
   return Effect.flatMap(guardTarget(rawUrl), fetchPage);
 }
 
-const IMAGE_MD_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
+export type MarkdownImageOccurrence = CommonMarkImageOccurrence;
+
+export function scanMarkdownImageOccurrences(
+  markdown: string,
+  options?: { readonly includeSchemes?: readonly string[] },
+): readonly MarkdownImageOccurrence[] {
+  return scanCommonMarkImageOccurrences(
+    markdown,
+    options?.includeSchemes !== undefined
+      ? { includeSchemes: options.includeSchemes }
+      : undefined,
+  );
+}
 
 export function extractMarkdownImageUrls(markdown: string): string[] {
   const urls = new Set<string>();
-  let match: RegExpExecArray | null;
-  IMAGE_MD_RE.lastIndex = 0;
-  while ((match = IMAGE_MD_RE.exec(markdown)) !== null) {
-    if (match[1] !== undefined) urls.add(match[1]);
+  for (const occurrence of scanMarkdownImageOccurrences(markdown)) {
+    urls.add(occurrence.url);
   }
   return Array.from(urls);
+}
+
+export const EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES = [
+  "almetia-epub-asset:",
+  "almetia-cid:",
+] as const;
+
+export function isEmbeddedMediaPlaceholderUri(raw: string): boolean {
+  const trimmed = raw.trim();
+  const lower = toAsciiLowerCase(trimmed);
+  for (const prefix of EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES) {
+    if (lower.startsWith(prefix) && trimmed.length > prefix.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function stripUnresolvedEmbeddedImagePlaceholders(
+  markdown: string,
+): string {
+  const occurrences = [
+    ...scanMarkdownImageOccurrences(markdown, {
+      includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+    }),
+  ].sort((a, b) => a.fullStart - b.fullStart || b.fullEnd - a.fullEnd);
+  if (occurrences.length === 0) return markdown;
+  let out = "";
+  let cursor = 0;
+  for (const occ of occurrences) {
+    if (occ.fullStart < cursor) continue;
+    out += markdown.slice(cursor, occ.fullStart);
+    let replacement = "";
+    if (occ.labelEnd >= occ.fullStart + 2 && occ.labelEnd < occ.destStart) {
+      const rawAlt = markdown
+        .slice(occ.fullStart + 2, occ.labelEnd)
+        .replace(/\\([\\`*_{}[\]()#+\-.!<>~|])/g, "$1");
+      replacement = rawAlt.replace(/([\\`*_{}[\]()#+\-.!<>~|])/g, "\\$1");
+    }
+    out += replacement;
+    let end = occ.fullEnd;
+    if (
+      replacement.length === 0 &&
+      (out.length === 0 || out.endsWith("\n")) &&
+      (markdown[end] === "\n" ||
+        (markdown[end] === "\r" && markdown[end + 1] === "\n"))
+    ) {
+      end += markdown[end] === "\r" ? 2 : 1;
+      if (out.length === 0 || /(?:^|\r?\n)[ \t]*\r?\n$/.test(out)) {
+        while (end < markdown.length) {
+          const blank = /^[ \t]*\r?\n/.exec(markdown.slice(end));
+          if (blank === null) break;
+          end += blank[0].length;
+        }
+      }
+    }
+    cursor = end;
+  }
+  out += markdown.slice(cursor);
+  return trimMarkdownEdges(out);
+}
+
+export function rewriteMarkdownImageUrlsWithApplied(
+  markdown: string,
+  rewrites: ReadonlyMap<string, string>,
+  options?: { readonly includeSchemes?: readonly string[] },
+): {
+  readonly markdown: string;
+  readonly appliedUrls: ReadonlySet<string>;
+} {
+  if (rewrites.size === 0) {
+    return { markdown, appliedUrls: new Set() };
+  }
+  const occurrences = scanMarkdownImageOccurrences(markdown, options);
+  if (occurrences.length === 0) {
+    return { markdown, appliedUrls: new Set() };
+  }
+
+  const edits: {
+    readonly start: number;
+    readonly end: number;
+    readonly text: string;
+    readonly url: string;
+  }[] = [];
+  for (const occurrence of occurrences) {
+    const replacement = rewrites.get(occurrence.url);
+    if (replacement === undefined) continue;
+    if (occurrence.isReference) {
+      const label =
+        occurrence.labelEnd >= occurrence.fullStart + 1
+          ? markdown.slice(occurrence.fullStart, occurrence.labelEnd + 1)
+          : "![]";
+      const titlePart =
+        occurrence.title !== undefined ? ` ${occurrence.title}` : "";
+      edits.push({
+        start: occurrence.fullStart,
+        end: occurrence.fullEnd,
+        text: `${label}(${replacement}${titlePart})`,
+        url: occurrence.url,
+      });
+    } else {
+      edits.push({
+        start: occurrence.destStart,
+        end: occurrence.destEnd,
+        text: replacement,
+        url: occurrence.url,
+      });
+    }
+  }
+  if (edits.length === 0) {
+    return { markdown, appliedUrls: new Set() };
+  }
+  edits.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  let out = "";
+  let cursor = 0;
+  const appliedUrls = new Set<string>();
+  for (const edit of edits) {
+    if (edit.start < cursor) continue;
+    out += markdown.slice(cursor, edit.start);
+    out += edit.text;
+    if (edit.text !== markdown.slice(edit.start, edit.end)) {
+      appliedUrls.add(edit.url);
+    }
+    cursor = edit.end;
+  }
+  const rewritten = out + markdown.slice(cursor);
+  return {
+    markdown: appliedUrls.size === 0 ? markdown : rewritten,
+    appliedUrls,
+  };
 }
 
 export function rewriteMarkdownImageUrls(
   markdown: string,
   rewrites: ReadonlyMap<string, string>,
+  options?: { readonly includeSchemes?: readonly string[] },
 ): string {
-  return markdown.replace(IMAGE_MD_RE, (full, url: string) => {
-    const replacement = rewrites.get(url);
-    return replacement !== undefined ? full.replace(url, replacement) : full;
-  });
+  return rewriteMarkdownImageUrlsWithApplied(markdown, rewrites, options)
+    .markdown;
 }
 
 const ALLOWED_HTML_TAGS = new Set([
@@ -1911,7 +2380,11 @@ function normalizeSchemeProbe(value: string): string {
   return toAsciiLowerCase(out);
 }
 
-function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
+function isSafeHtmlUrl(
+  raw: string,
+  allowMailto: boolean,
+  allowEmbeddedPlaceholders = false,
+): boolean {
   const probe = normalizeSchemeProbe(raw);
   if (probe.length === 0) return false;
   if (
@@ -1940,6 +2413,14 @@ function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
   }
   const scheme = probe.slice(0, colonIdx + 1);
   if (scheme === "http:" || scheme === "https:") return true;
+  if (!allowMailto && parseMediaRef(raw.trim()) !== null) return true;
+  if (
+    !allowMailto &&
+    allowEmbeddedPlaceholders &&
+    isEmbeddedMediaPlaceholderUri(raw.trim())
+  ) {
+    return true;
+  }
   if (allowMailto && scheme === "mailto:") return true;
   return false;
 }
@@ -2001,16 +2482,59 @@ function sanitizeAttribute(
   return rawValue;
 }
 
-function serializeSanitizedChildren(node: SanitizeDomNode): string {
+function resolveHtmlImageSrc(
+  rawSrc: string,
+  baseUrl?: string | null,
+): string | null {
+  const trimmed = rawSrc.trim();
+  if (trimmed.length === 0 || !isSafeHtmlUrl(trimmed, false)) {
+    return null;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (
+    baseUrl !== undefined &&
+    baseUrl !== null &&
+    /^https?:\/\//i.test(baseUrl.trim())
+  ) {
+    try {
+      const resolved = new URL(trimmed, baseUrl.trim());
+      if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+        return resolved.href;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function serializeSanitizedChildren(
+  node: SanitizeDomNode,
+  scrubRemoteImages?: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
+  baseUrl?: string | null,
+): string {
   if (node.childNodes === undefined) return "";
   let out = "";
   for (const child of node.childNodes) {
-    out += serializeSanitizedNode(child);
+    out += serializeSanitizedNode(
+      child,
+      scrubRemoteImages,
+      preserveRemoteUrls,
+      baseUrl,
+    );
   }
   return out;
 }
 
-function serializeSanitizedNode(node: SanitizeDomNode): string {
+function serializeSanitizedNode(
+  node: SanitizeDomNode,
+  scrubRemoteImages?: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
+  baseUrl?: string | null,
+): string {
   if (node.nodeType === 3) {
     return escapeHtmlText(node.nodeValue ?? "");
   }
@@ -2023,7 +2547,12 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
     return "";
   }
 
-  const childrenHtml = serializeSanitizedChildren(node);
+  const childrenHtml = serializeSanitizedChildren(
+    node,
+    scrubRemoteImages,
+    preserveRemoteUrls,
+    baseUrl,
+  );
   if (!ALLOWED_HTML_TAGS.has(tag)) {
     return childrenHtml;
   }
@@ -2031,11 +2560,75 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
   const attrs: string[] = [];
   let hasTargetBlank = false;
   let hasRel = false;
+  let emittedMediaAttr = false;
+  let emittedRetrySrcAttr = false;
   if (node.attributes !== undefined) {
     for (const attr of node.attributes) {
+      const lowerName = toAsciiLowerCase(attr.name);
+      if (tag === "img" && scrubRemoteImages !== undefined) {
+        if (lowerName === "srcset") continue;
+        if (lowerName === "src" || lowerName === "data-almetia-retry-url") {
+          const trimmed = attr.value.trim();
+          const resolved = resolveHtmlImageSrc(trimmed, baseUrl);
+          const rewritten =
+            scrubRemoteImages.get(trimmed) ??
+            (resolved !== null ? scrubRemoteImages.get(resolved) : undefined);
+          if (rewritten !== undefined) {
+            const mediaId = parseMediaRef(rewritten);
+            if (mediaId !== null && !emittedMediaAttr) {
+              emittedMediaAttr = true;
+              attrs.push(` data-almetia-media="${escapeHtmlAttr(mediaId)}"`);
+            }
+            continue;
+          }
+          if (
+            resolved !== null &&
+            (preserveRemoteUrls?.has(trimmed) === true ||
+              preserveRemoteUrls?.has(resolved) === true)
+          ) {
+            if (!emittedRetrySrcAttr) {
+              emittedRetrySrcAttr = true;
+              attrs.push(
+                ` data-almetia-retry-url="${escapeHtmlAttr(trimmed)}"`,
+              );
+            }
+            continue;
+          }
+          if (
+            lowerName === "data-almetia-retry-url" ||
+            /^https?:\/\//i.test(trimmed) ||
+            resolved !== null
+          ) {
+            continue;
+          }
+        }
+        if (lowerName === "data-almetia-media") {
+          const trimmed = attr.value.trim();
+          if (
+            parseMediaRef(`almetia-media:${trimmed}`) !== null &&
+            !emittedMediaAttr
+          ) {
+            emittedMediaAttr = true;
+            attrs.push(` data-almetia-media="${escapeHtmlAttr(trimmed)}"`);
+          }
+          continue;
+        }
+      }
+      if (
+        tag === "img" &&
+        scrubRemoteImages === undefined &&
+        lowerName === "src" &&
+        baseUrl !== undefined &&
+        baseUrl !== null
+      ) {
+        const resolved = resolveHtmlImageSrc(attr.value, baseUrl);
+        if (resolved !== null) {
+          attrs.push(` src="${escapeHtmlAttr(resolved)}"`);
+          continue;
+        }
+      }
       const cleaned = sanitizeAttribute(tag, attr.name, attr.value);
       if (cleaned === null) continue;
-      const lowerName = toAsciiLowerCase(attr.name);
       if (lowerName === "target" && cleaned === "_blank") {
         hasTargetBlank = true;
       }
@@ -2056,18 +2649,65 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
   return `<${tag}${attrStr}>${childrenHtml}</${tag}>`;
 }
 
-function sanitizeHtmlFragment(html: string): string {
+function sanitizeHtmlFragment(
+  html: string,
+  scrubRemoteImages?: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
+  baseUrl?: string | null,
+): string {
   const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${withoutUnclosedRaw}</body></html>`,
   );
   const body: SanitizeDomNode | null = document.body;
   if (body === null) return "";
-  return serializeSanitizedChildren(body);
+  return serializeSanitizedChildren(
+    body,
+    scrubRemoteImages,
+    preserveRemoteUrls,
+    baseUrl,
+  );
 }
 
-export function sanitize(html: string): string {
-  return sanitizeHtmlFragment(html).trim();
+export function extractHtmlImageUrls(
+  html: string,
+  baseUrl?: string | null,
+): readonly string[] {
+  if (html.trim().length === 0) return [];
+  const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${withoutUnclosedRaw}</body></html>`,
+  );
+  const body: SanitizeDomNode | null = document.body;
+  if (body === null) return [];
+  const urls = new Set<string>();
+  const walk = (node: SanitizeDomNode) => {
+    if (node.nodeType !== 1 || node.tagName === undefined) return;
+    const tag = toAsciiLowerCase(node.tagName);
+    if (DROP_WITH_CONTENT_TAGS.has(tag)) return;
+    if (tag === "img" && node.attributes !== undefined) {
+      for (const attr of node.attributes) {
+        const attrName = toAsciiLowerCase(attr.name);
+        if (attrName === "src" || attrName === "data-almetia-retry-url") {
+          const resolved = resolveHtmlImageSrc(attr.value, baseUrl);
+          if (resolved !== null) {
+            urls.add(resolved);
+          }
+        }
+      }
+    }
+    if (node.childNodes !== undefined) {
+      for (const child of node.childNodes) {
+        walk(child);
+      }
+    }
+  };
+  walk(body);
+  return Array.from(urls);
+}
+
+export function sanitize(html: string, baseUrl?: string | null): string {
+  return sanitizeHtmlFragment(html, undefined, undefined, baseUrl).trim();
 }
 
 const RAW_HTML_BLOCK_TAGS = new Set([
@@ -2343,78 +2983,6 @@ function containsRawHtml(input: string): boolean {
   return false;
 }
 
-interface FenceOpen {
-  readonly char: "`" | "~";
-  readonly length: number;
-  readonly lineEnd: number;
-}
-
-function matchFenceOpen(input: string, lineStart: number): FenceOpen | null {
-  let i = lineStart;
-  let spaces = 0;
-  while (i < input.length && input[i] === " " && spaces < 3) {
-    i += 1;
-    spaces += 1;
-  }
-  const fenceChar = input[i];
-  if (fenceChar !== "`" && fenceChar !== "~") return null;
-  let length = 0;
-  while (i < input.length && input[i] === fenceChar) {
-    i += 1;
-    length += 1;
-  }
-  if (length < 3) return null;
-  let lineEnd = input.indexOf("\n", i);
-  if (lineEnd === -1) lineEnd = input.length;
-  const info = input.slice(i, lineEnd);
-  if (fenceChar === "`" && info.includes("`")) {
-    return null;
-  }
-  return { char: fenceChar, length, lineEnd };
-}
-
-function isFenceCloseLine(
-  input: string,
-  lineStart: number,
-  lineEnd: number,
-  char: "`" | "~",
-  minLength: number,
-): boolean {
-  let i = lineStart;
-  let spaces = 0;
-  while (i < lineEnd && input[i] === " " && spaces < 3) {
-    i += 1;
-    spaces += 1;
-  }
-  let count = 0;
-  while (i < lineEnd && input[i] === char) {
-    i += 1;
-    count += 1;
-  }
-  if (count < minLength) return false;
-  while (i < lineEnd) {
-    const ch = input[i];
-    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
-    i += 1;
-  }
-  return true;
-}
-
-function findFenceBlockEnd(input: string, open: FenceOpen): number {
-  let pos = open.lineEnd;
-  while (pos < input.length) {
-    const lineStart = pos + 1;
-    if (lineStart >= input.length) return input.length;
-    let lineEnd = input.indexOf("\n", lineStart);
-    if (lineEnd === -1) lineEnd = input.length;
-    if (isFenceCloseLine(input, lineStart, lineEnd, open.char, open.length)) {
-      return lineEnd;
-    }
-    pos = lineEnd;
-  }
-  return input.length;
-}
-
 function countPrecedingBackslashes(input: string, index: number): number {
   let count = 0;
   let i = index - 1;
@@ -2425,44 +2993,6 @@ function countPrecedingBackslashes(input: string, index: number): number {
   return count;
 }
 
-function findInlineCodeSpanEnd(
-  input: string,
-  start: number,
-  tickCount: number,
-): number | null {
-  let i = start + tickCount;
-  while (i < input.length) {
-    const ch = input[i];
-    if (ch === "\n") {
-      let j = i + 1;
-      while (
-        j < input.length &&
-        (input[j] === " " || input[j] === "\t" || input[j] === "\r")
-      ) {
-        j += 1;
-      }
-      if (j < input.length && input[j] === "\n") {
-        return null;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "`") {
-      let run = 0;
-      while (i + run < input.length && input[i + run] === "`") {
-        run += 1;
-      }
-      if (run === tickCount) {
-        return i + run;
-      }
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return null;
-}
-
 type MarkdownSegment = {
   readonly kind: "code" | "prose";
   readonly text: string;
@@ -2470,67 +3000,123 @@ type MarkdownSegment = {
 
 function splitMarkdownCodeSegments(
   content: string,
+  codeRanges: ReturnType<
+    typeof scanCommonMarkCodeRanges
+  > = scanCommonMarkCodeRanges(content),
 ): readonly MarkdownSegment[] {
+  if (codeRanges.length === 0) {
+    return content.length > 0 ? [{ kind: "prose", text: content }] : [];
+  }
   const segments: MarkdownSegment[] = [];
-  let proseStart = 0;
-  let i = 0;
-  let atLineStart = true;
-
-  const flushProse = (end: number) => {
-    if (end > proseStart) {
-      segments.push({ kind: "prose", text: content.slice(proseStart, end) });
+  let cursor = 0;
+  for (const range of codeRanges) {
+    if (range.start > cursor) {
+      segments.push({
+        kind: "prose",
+        text: content.slice(cursor, range.start),
+      });
     }
-  };
+    segments.push({
+      kind: "code",
+      text: content.slice(range.start, range.end),
+    });
+    cursor = range.end;
+  }
+  if (cursor < content.length) {
+    segments.push({ kind: "prose", text: content.slice(cursor) });
+  }
+  return segments;
+}
 
-  while (i < content.length) {
-    if (atLineStart) {
-      const fence = matchFenceOpen(content, i);
-      if (fence !== null) {
-        flushProse(i);
-        const fenceEnd = findFenceBlockEnd(content, fence);
-        segments.push({ kind: "code", text: content.slice(i, fenceEnd) });
-        i = fenceEnd;
-        proseStart = i;
-        atLineStart = false;
-        continue;
-      }
-    }
-
-    const ch = content[i];
-    if (ch === "<" && countPrecedingBackslashes(content, i) % 2 === 0) {
-      const htmlEnd = findRawHtmlEnd(content, i);
-      if (htmlEnd !== null) {
-        atLineStart = content[htmlEnd - 1] === "\n";
-        i = htmlEnd;
-        continue;
-      }
-    }
-
-    if (ch === "`" && countPrecedingBackslashes(content, i) % 2 === 0) {
-      let tickCount = 0;
-      while (i + tickCount < content.length && content[i + tickCount] === "`") {
-        tickCount += 1;
-      }
-      const spanEnd = findInlineCodeSpanEnd(content, i, tickCount);
-      if (spanEnd !== null) {
-        flushProse(i);
-        segments.push({ kind: "code", text: content.slice(i, spanEnd) });
-        i = spanEnd;
-        proseStart = i;
-        atLineStart = false;
-        continue;
-      }
-      i += tickCount;
-      atLineStart = false;
+function findMatchingProseCloseBracket(
+  source: string,
+  openBracketIdx: number,
+): number {
+  let depth = 1;
+  let i = openBracketIdx + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
       continue;
     }
-
-    atLineStart = ch === "\n";
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
     i += 1;
   }
+  return -1;
+}
 
-  flushProse(content.length);
-  return segments;
+function findMatchingProseCloseParen(
+  source: string,
+  openParenIdx: number,
+): number {
+  let i = openParenIdx + 1;
+  while (i < source.length && (source[i] === " " || source[i] === "\t")) {
+    i += 1;
+  }
+  if (source[i] === "<") {
+    let j = i + 1;
+    while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
+      if (
+        source[j] === "\\" &&
+        j + 1 < source.length &&
+        source[j + 1] !== "\n"
+      ) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === "<") return -1;
+      if (source[j] === ">") {
+        let after = j + 1;
+        while (after < source.length && /\s/.test(source[after] ?? "")) {
+          after += 1;
+        }
+        if (source[after] === ")") return after;
+        const quote = source[after];
+        if (quote === '"' || quote === "'") {
+          let q = after + 1;
+          while (q < source.length) {
+            if (source[q] === "\\" && q + 1 < source.length) {
+              q += 2;
+              continue;
+            }
+            if (source[q] === quote) {
+              after = q + 1;
+              while (after < source.length && /\s/.test(source[after] ?? "")) {
+                after += 1;
+              }
+              return source[after] === ")" ? after : -1;
+            }
+            q += 1;
+          }
+        }
+        return -1;
+      }
+      j += 1;
+    }
+    return -1;
+  }
+  let depth = 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
 }
 
 function extractMarkdownLinkTarget(rawDest: string): string {
@@ -2547,7 +3133,10 @@ function extractMarkdownLinkTarget(rawDest: string): string {
 
 const AUTOLINK_URI_RE = /^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*)>/;
 
-function stripUnsafeMarkdownLinks(prose: string): string {
+function stripUnsafeMarkdownLinks(
+  prose: string,
+  allowEmbeddedPlaceholders = false,
+): string {
   let out = "";
   let i = 0;
   while (i < prose.length) {
@@ -2563,44 +3152,49 @@ function stripUnsafeMarkdownLinks(prose: string): string {
         continue;
       }
     }
-    const isImage = prose[i] === "!" && prose[i + 1] === "[";
-    const bracketStart = isImage ? i + 1 : prose[i] === "[" ? i : -1;
+    const isImage =
+      prose[i] === "!" &&
+      prose[i + 1] === "[" &&
+      countPrecedingBackslashes(prose, i) % 2 === 0;
+    const bracketStart = isImage
+      ? i + 1
+      : prose[i] === "[" && countPrecedingBackslashes(prose, i) % 2 === 0
+        ? i
+        : -1;
     if (bracketStart === -1) {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
-    const closeBracket = prose.indexOf("]", bracketStart + 1);
-    if (
-      closeBracket === -1 ||
-      prose[closeBracket + 1] !== "(" ||
-      prose.slice(bracketStart + 1, closeBracket).includes("\n")
-    ) {
+    const closeBracket = findMatchingProseCloseBracket(prose, bracketStart);
+    if (closeBracket === -1 || prose[closeBracket + 1] !== "(") {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
-    let j = closeBracket + 2;
-    let depth = 1;
-    while (j < prose.length && depth > 0 && prose[j] !== "\n") {
-      if (prose[j] === "(") depth += 1;
-      else if (prose[j] === ")") depth -= 1;
-      j += 1;
-    }
-    if (depth !== 0) {
+    const closeParen = findMatchingProseCloseParen(prose, closeBracket + 1);
+    if (closeParen === -1) {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
     const label = prose.slice(bracketStart + 1, closeBracket);
-    const dest = prose.slice(closeBracket + 2, j - 1);
+    const dest = prose.slice(closeBracket + 2, closeParen);
     const target = extractMarkdownLinkTarget(dest);
-    if (target.length > 0 && !isSafeHtmlUrl(target, !isImage)) {
-      out += isImage ? "" : label;
+    const sanitizedLabel = isImage
+      ? label
+      : stripUnsafeMarkdownLinks(label, allowEmbeddedPlaceholders);
+    if (
+      target.length > 0 &&
+      !isSafeHtmlUrl(target, !isImage, isImage && allowEmbeddedPlaceholders)
+    ) {
+      out += isImage ? "" : sanitizedLabel;
+    } else if (isImage) {
+      out += `![${sanitizedLabel}](${dest})`;
     } else {
-      out += prose.slice(i, j);
+      out += `[${sanitizedLabel}](${dest})`;
     }
-    i = j;
+    i = closeParen + 1;
   }
   return out;
 }
@@ -2721,12 +3315,162 @@ function sanitizeProseBlock(block: string): string {
   return `${leading}${cleaned}${trailing}`;
 }
 
-function sanitizeProseSegment(prose: string): string {
-  const withoutUnsafeLinks = stripUnsafeMarkdownLinks(prose);
-  if (!containsRawHtml(withoutUnsafeLinks)) {
-    return withoutUnsafeLinks;
+interface RunBlockquoteLineMarker {
+  readonly lineStartInRun: number;
+  readonly markerOffsetInRun: number;
+}
+
+function stripAfterGt(rawAfterGt: string, colAfterGt: number): string {
+  if (rawAfterGt[0] === " ") {
+    return rawAfterGt.slice(1);
   }
-  const blocks = splitProseBlocks(withoutUnsafeLinks);
+  if (rawAfterGt[0] === "\t") {
+    const tabWidth = 4 - (colAfterGt % 4);
+    const remainingSpaces = Math.max(0, tabWidth - 1);
+    return `${" ".repeat(remainingSpaces)}${rawAfterGt.slice(1)}`;
+  }
+  return rawAfterGt;
+}
+
+function measureColumns(str: string): number {
+  let cols = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === "\t") {
+      cols += 4 - (cols % 4);
+    } else if (str[i] !== "\uFEFF") {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
+function stripIndentCols(
+  line: string,
+  requiredCols: number,
+): { readonly rest: string; readonly consumedCols: number } | null {
+  if (requiredCols <= 0) {
+    return { rest: line, consumedCols: 0 };
+  }
+  let cols = 0;
+  let idx = 0;
+  while (idx < line.length && cols < requiredCols) {
+    const ch = line[idx];
+    if (ch === " ") {
+      cols += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const width = 4 - (cols % 4);
+      cols += width;
+      idx += 1;
+      if (cols > requiredCols) {
+        return {
+          rest: `${" ".repeat(cols - requiredCols)}${line.slice(idx)}`,
+          consumedCols: requiredCols,
+        };
+      }
+    } else {
+      return null;
+    }
+  }
+  if (cols < requiredCols) return null;
+  return { rest: line.slice(idx), consumedCols: cols };
+}
+
+type ProseQuoteRun =
+  | { readonly kind: "plain"; readonly text: string }
+  | {
+      readonly kind: "blockquote";
+      readonly text: string;
+      readonly firstLinePrefix: string;
+      readonly continuationPrefix: string;
+      readonly lineMarkers: readonly RunBlockquoteLineMarker[];
+    };
+
+function splitProseQuoteRuns(
+  prose: string,
+  segStart: number,
+  startsAtLineStart: boolean,
+  blockquoteLineMarkers: ReadonlyMap<number, CommonMarkBlockquoteLineMarker>,
+): readonly ProseQuoteRun[] {
+  const runs: ProseQuoteRun[] = [];
+  let plainStart = 0;
+  let i = 0;
+  let atLineStart = startsAtLineStart;
+
+  while (i < prose.length) {
+    if (atLineStart) {
+      const absLineStart = segStart + i;
+      const startMarker = blockquoteLineMarkers.get(absLineStart);
+      if (startMarker !== undefined) {
+        if (i > plainStart) {
+          runs.push({ kind: "plain", text: prose.slice(plainStart, i) });
+        }
+        const quoteStart = i;
+        const firstMarkerInLine = startMarker.markerOffset - absLineStart;
+        const firstLinePrefix = prose.slice(i, i + firstMarkerInLine);
+        const hasListMarker = /[^ \t\uFEFF]/.test(firstLinePrefix);
+        const continuationPrefix = hasListMarker
+          ? " ".repeat(measureColumns(firstLinePrefix))
+          : firstLinePrefix;
+        const lineMarkers: RunBlockquoteLineMarker[] = [
+          { lineStartInRun: 0, markerOffsetInRun: firstMarkerInLine },
+        ];
+        const nl = prose.indexOf("\n", i);
+        i = nl === -1 ? prose.length : nl + 1;
+        while (i < prose.length) {
+          const nextAbsLineStart = segStart + i;
+          if (nextAbsLineStart >= startMarker.blockQuoteEnd) {
+            break;
+          }
+          const nextMarker = blockquoteLineMarkers.get(nextAbsLineStart);
+          if (nextMarker === undefined) {
+            break;
+          }
+          lineMarkers.push({
+            lineStartInRun: i - quoteStart,
+            markerOffsetInRun: nextMarker.markerOffset - segStart - quoteStart,
+          });
+          const nextNl = prose.indexOf("\n", i);
+          i = nextNl === -1 ? prose.length : nextNl + 1;
+        }
+        runs.push({
+          kind: "blockquote",
+          text: prose.slice(quoteStart, i),
+          firstLinePrefix,
+          continuationPrefix,
+          lineMarkers,
+        });
+        plainStart = i;
+        atLineStart = i === prose.length || prose[i - 1] === "\n";
+        continue;
+      }
+      atLineStart = false;
+    }
+
+    if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
+      const htmlEnd = findRawHtmlEnd(prose, i);
+      if (htmlEnd !== null) {
+        i = htmlEnd;
+        atLineStart = i > 0 && prose[i - 1] === "\n";
+        continue;
+      }
+    }
+
+    atLineStart = prose[i] === "\n";
+    i += 1;
+  }
+
+  if (plainStart < prose.length) {
+    runs.push({ kind: "plain", text: prose.slice(plainStart) });
+  }
+  return runs;
+}
+
+function sanitizePlainProse(prose: string): string {
+  if (!containsRawHtml(prose)) {
+    return prose;
+  }
+  const blocks = splitProseBlocks(prose);
   let out = "";
   for (const block of blocks) {
     const cleaned = sanitizeProseBlock(block.text);
@@ -2742,6 +3486,215 @@ function sanitizeProseSegment(prose: string): string {
   return out.replace(/\n{3,}/g, "\n\n");
 }
 
+function stripBlockquoteLineByMarker(
+  line: string,
+  marker: RunBlockquoteLineMarker | undefined,
+): string {
+  if (marker === undefined) return line;
+  const markerInLine = marker.markerOffsetInRun - marker.lineStartInRun;
+  if (line[markerInLine] !== ">") return line;
+  const colAfterGt = measureColumns(line.slice(0, markerInLine)) + 1;
+  return stripAfterGt(line.slice(markerInLine + 1), colAfterGt);
+}
+
+function sanitizeBlockquoteRun(
+  run: Extract<ProseQuoteRun, { readonly kind: "blockquote" }>,
+  allowEmbeddedPlaceholders: boolean,
+  hasFollowingCodeOnSameLine: boolean,
+): string {
+  let trailingQuotePrefix = "";
+  let activeRun = run.text;
+  let activeLineMarkers = run.lineMarkers;
+  if (hasFollowingCodeOnSameLine && !activeRun.endsWith("\n")) {
+    const lastNl = activeRun.lastIndexOf("\n");
+    const lastLine = lastNl === -1 ? activeRun : activeRun.slice(lastNl + 1);
+    const lastMarker = activeLineMarkers[activeLineMarkers.length - 1];
+    if (
+      lastMarker !== undefined &&
+      stripBlockquoteLineByMarker(lastLine, lastMarker).trim().length === 0
+    ) {
+      trailingQuotePrefix = lastLine;
+      activeRun = lastNl === -1 ? "" : activeRun.slice(0, lastNl + 1);
+      activeLineMarkers = activeLineMarkers.slice(0, -1);
+    }
+  }
+  if (activeRun.length === 0) {
+    return trailingQuotePrefix;
+  }
+
+  const hadTrailingNewline = activeRun.endsWith("\n");
+  const body = hadTrailingNewline ? activeRun.slice(0, -1) : activeRun;
+  const rawLines = body.split("\n");
+  const strippedLines = rawLines.map((line, index) =>
+    stripBlockquoteLineByMarker(line, activeLineMarkers[index]),
+  );
+  const originalInner = strippedLines.join("\n");
+  let cleanedInner = sanitizeProseSegment(
+    originalInner,
+    allowEmbeddedPlaceholders,
+    true,
+    hasFollowingCodeOnSameLine && trailingQuotePrefix.length === 0,
+  );
+  if (!originalInner.startsWith("\n")) {
+    cleanedInner = cleanedInner.replace(/^\n+/, "");
+  }
+  if (!originalInner.endsWith("\n")) {
+    cleanedInner = cleanedInner.replace(/\n+$/, "");
+  }
+  if (cleanedInner.length === 0) {
+    if (
+      trailingQuotePrefix.length > 0 &&
+      run.firstLinePrefix !== run.continuationPrefix
+    ) {
+      const strippedTrailing = stripIndentCols(
+        trailingQuotePrefix,
+        measureColumns(run.continuationPrefix),
+      );
+      if (strippedTrailing !== null) {
+        return `${run.firstLinePrefix}${strippedTrailing.rest}`;
+      }
+    }
+    return trailingQuotePrefix;
+  }
+  const reprefixed = cleanedInner
+    .split("\n")
+    .map((line, index) => {
+      const prefix = index === 0 ? run.firstLinePrefix : run.continuationPrefix;
+      return line.length === 0 ? `${prefix}>` : `${prefix}> ${line}`;
+    })
+    .join("\n");
+  return `${reprefixed}${hadTrailingNewline ? "\n" : ""}${trailingQuotePrefix}`;
+}
+
+interface PendingListPromotion {
+  readonly firstLinePrefix: string;
+  readonly continuationPrefix: string;
+}
+
+function tryPromoteListContinuation(
+  text: string,
+  promotion: PendingListPromotion,
+  hasFollowingCodeOnSameLine: boolean,
+): string | null {
+  const withoutLeadingBlankLines = text.replace(/^(?:[ \t]*\n)+/, "");
+  if (withoutLeadingBlankLines.length > 0) {
+    const stripped = stripIndentCols(
+      withoutLeadingBlankLines,
+      measureColumns(promotion.continuationPrefix),
+    );
+    if (stripped !== null) {
+      if (stripped.rest.trim().length > 0 || hasFollowingCodeOnSameLine) {
+        return `${promotion.firstLinePrefix}${stripped.rest}`;
+      }
+    }
+  }
+  return null;
+}
+
+function sanitizeProseSegment(
+  prose: string,
+  allowEmbeddedPlaceholders = false,
+  startsAtLineStart = true,
+  hasFollowingCodeOnSameLine = false,
+  segStart = 0,
+  blockquoteLineMarkers?: ReadonlyMap<number, CommonMarkBlockquoteLineMarker>,
+): string {
+  if (!containsRawHtml(prose)) {
+    return stripUnsafeMarkdownLinks(prose, allowEmbeddedPlaceholders);
+  }
+  const effectiveMarkers =
+    blockquoteLineMarkers ?? scanCommonMarkBlockquoteLineMarkers(prose);
+  const runs = splitProseQuoteRuns(
+    prose,
+    segStart,
+    startsAtLineStart,
+    effectiveMarkers,
+  );
+  if (runs.length === 1 && runs[0]?.kind === "plain") {
+    return sanitizePlainProse(
+      stripUnsafeMarkdownLinks(prose, allowEmbeddedPlaceholders),
+    );
+  }
+  let out = "";
+  let pendingPromotion: PendingListPromotion | null = null;
+  let deferredBlankText = "";
+  for (let idx = 0; idx < runs.length; idx += 1) {
+    const run = runs[idx];
+    if (run === undefined) continue;
+    const isLast = idx === runs.length - 1;
+    let cleanedRun = "";
+    switch (run.kind) {
+      case "plain": {
+        cleanedRun = sanitizePlainProse(
+          stripUnsafeMarkdownLinks(run.text, allowEmbeddedPlaceholders),
+        );
+        if (
+          cleanedRun.length === 0 &&
+          run.text.endsWith("\n") &&
+          idx + 1 < runs.length &&
+          (!startsAtLineStart || (out.length > 0 && !out.endsWith("\n")))
+        ) {
+          cleanedRun = "\n";
+        }
+        break;
+      }
+      case "blockquote":
+        cleanedRun = sanitizeBlockquoteRun(
+          run,
+          allowEmbeddedPlaceholders,
+          isLast && hasFollowingCodeOnSameLine,
+        );
+        break;
+      default: {
+        const unhandled: never = run;
+        return unhandled;
+      }
+    }
+
+    if (
+      pendingPromotion === null &&
+      run.kind === "blockquote" &&
+      cleanedRun.length === 0 &&
+      run.firstLinePrefix !== run.continuationPrefix
+    ) {
+      pendingPromotion = {
+        firstLinePrefix: run.firstLinePrefix,
+        continuationPrefix: run.continuationPrefix,
+      };
+      continue;
+    }
+
+    if (pendingPromotion !== null) {
+      const promoted = tryPromoteListContinuation(
+        cleanedRun,
+        pendingPromotion,
+        isLast && hasFollowingCodeOnSameLine,
+      );
+      if (promoted !== null) {
+        out += promoted;
+        pendingPromotion = null;
+        deferredBlankText = "";
+        continue;
+      }
+      if (cleanedRun.trim().length === 0) {
+        deferredBlankText += cleanedRun;
+        continue;
+      }
+      if (out.length > 0) {
+        out += deferredBlankText;
+      }
+      deferredBlankText = "";
+      pendingPromotion = null;
+    }
+
+    out += cleanedRun;
+  }
+  if (pendingPromotion !== null && out.length > 0) {
+    out += deferredBlankText;
+  }
+  return out.replace(/\n{3,}/g, "\n\n");
+}
+
 function escapePlainTextHtml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
@@ -2751,7 +3704,7 @@ function escapePlainTextHtml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function plainTextToSanitizedHtml(content: string): string {
+export function plainTextToSanitizedHtml(content: string): string {
   const normalized = content.replace(/\r\n?/g, "\n").trim();
   if (normalized.length === 0) return "";
   return normalized
@@ -2765,7 +3718,69 @@ function plainTextToSanitizedHtml(content: string): string {
     .join("\n");
 }
 
-function escapeMarkdownHtmlTagsInProse(prose: string): string {
+const BLOCK_START_HTML_PREFIX_RE =
+  /^(?: {0,3}>[ \t]?| {0,3}(?:[-*+]|\d+[.)])[ \t]+)* {0,3}$/;
+const BLOCK_START_HTML_TAG_RE =
+  /^<\/?[A-Za-z][A-Za-z0-9-]*(?:[ \t\r\n>]|\/(?=>)|$)/;
+const MAX_REMAINING_HTML_ESCAPE_PASSES = 64;
+
+function isBlockStartHtmlTagAt(
+  prose: string,
+  pos: number,
+  startsAtLineStart: boolean,
+): boolean {
+  const prevNl = prose.lastIndexOf("\n", pos - 1);
+  if (prevNl === -1 && !startsAtLineStart) {
+    return false;
+  }
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  return (
+    BLOCK_START_HTML_PREFIX_RE.test(prose.slice(lineStart, pos)) &&
+    BLOCK_START_HTML_TAG_RE.test(prose.slice(pos))
+  );
+}
+
+function escapeRemainingCommonMarkHtmlTokens(content: string): string {
+  let current = content;
+  for (let pass = 0; pass < MAX_REMAINING_HTML_ESCAPE_PASSES; pass += 1) {
+    const tokens = scanCommonMarkHtmlTokens(current);
+    if (tokens.length === 0) {
+      return current;
+    }
+    const escapeOffsets: number[] = [];
+    let lastOffset = -1;
+    for (const token of tokens) {
+      const firstLt = current.indexOf("<", token.start);
+      if (
+        firstLt !== -1 &&
+        firstLt < token.end &&
+        firstLt > lastOffset &&
+        countPrecedingBackslashes(current, firstLt) % 2 === 0
+      ) {
+        escapeOffsets.push(firstLt);
+        lastOffset = firstLt;
+      }
+    }
+    if (escapeOffsets.length === 0) {
+      return current;
+    }
+    let out = "";
+    let lastCopied = 0;
+    for (const pos of escapeOffsets) {
+      out += current.slice(lastCopied, pos);
+      out += "\\<";
+      lastCopied = pos + 1;
+    }
+    out += current.slice(lastCopied);
+    current = out;
+  }
+  return current;
+}
+
+function escapeMarkdownHtmlTagsInProse(
+  prose: string,
+  startsAtLineStart: boolean,
+): string {
   let out = "";
   let lastCopied = 0;
   let pos = prose.indexOf("<");
@@ -2773,7 +3788,10 @@ function escapeMarkdownHtmlTagsInProse(prose: string): string {
     const nextCh = prose[pos + 1];
     if (
       countPrecedingBackslashes(prose, pos) % 2 === 0 &&
-      (nextCh === "!" || nextCh === "?" || findRawHtmlEnd(prose, pos) !== null)
+      (nextCh === "!" ||
+        nextCh === "?" ||
+        findRawHtmlEnd(prose, pos) !== null ||
+        isBlockStartHtmlTagAt(prose, pos, startsAtLineStart))
     ) {
       out += prose.slice(lastCopied, pos);
       out += "\\<";
@@ -2785,24 +3803,33 @@ function escapeMarkdownHtmlTagsInProse(prose: string): string {
   return out + prose.slice(lastCopied);
 }
 
-function escapeMarkdownHtmlTags(content: string): string {
-  const segments = splitMarkdownCodeSegments(content);
+export function escapeMarkdownHtmlTags(content: string): string {
+  if (!content.includes("<")) return content;
+  const segments = splitMarkdownCodeSegments(
+    content,
+    scanCommonMarkCodeRangesWithoutHtmlFlow(content),
+  );
   let out = "";
+  let segStart = 0;
   for (const segment of segments) {
     switch (segment.kind) {
       case "code":
         out += segment.text;
         break;
-      case "prose":
-        out += escapeMarkdownHtmlTagsInProse(segment.text);
+      case "prose": {
+        const startsAtLineStart =
+          segStart === 0 || content[segStart - 1] === "\n";
+        out += escapeMarkdownHtmlTagsInProse(segment.text, startsAtLineStart);
         break;
+      }
       default: {
         const unhandled: never = segment.kind;
         return unhandled;
       }
     }
+    segStart += segment.text.length;
   }
-  return out;
+  return escapeRemainingCommonMarkHtmlTokens(out);
 }
 
 export interface SanitizedSnapshotContent {
@@ -2810,45 +3837,265 @@ export interface SanitizedSnapshotContent {
   readonly markdownContent: string;
 }
 
+export interface SanitizeMarkdownOptions {
+  readonly allowEmbeddedPlaceholders?: boolean | undefined;
+}
+
 export function sanitizePlainTextSnapshot(
   content: string,
+  options?: SanitizeMarkdownOptions,
 ): SanitizedSnapshotContent {
   return {
     sanitizedHtml: plainTextToSanitizedHtml(content),
-    markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content)),
+    markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content), options),
   };
 }
 
-export function sanitizeMarkdown(content: string): string {
-  const segments = splitMarkdownCodeSegments(content);
-  let out = "";
-  for (const segment of segments) {
-    switch (segment.kind) {
-      case "code":
-        out += segment.text;
+export function sanitizeMarkdown(
+  content: string,
+  options?: SanitizeMarkdownOptions,
+): string {
+  const allowEmbeddedPlaceholders = options?.allowEmbeddedPlaceholders ?? false;
+  let current = content;
+  for (let pass = 0; pass < 3; pass += 1) {
+    const normalizedContent = normalizeCommonMarkReferenceImages(
+      current,
+      (url) => isSafeHtmlUrl(url, false, allowEmbeddedPlaceholders),
+    );
+    const segments = splitMarkdownCodeSegments(normalizedContent);
+    const blockquoteLineMarkers = containsRawHtml(normalizedContent)
+      ? scanCommonMarkBlockquoteLineMarkers(normalizedContent)
+      : undefined;
+    let out = "";
+    let segStart = 0;
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const segment = segments[segIdx];
+      if (segment === undefined) continue;
+      switch (segment.kind) {
+        case "code":
+          out += segment.text;
+          break;
+        case "prose": {
+          const startsAtLineStart =
+            segStart === 0 || normalizedContent[segStart - 1] === "\n";
+          const hasFollowingCodeOnSameLine =
+            segIdx + 1 < segments.length && !segment.text.endsWith("\n");
+          out += sanitizeProseSegment(
+            segment.text,
+            allowEmbeddedPlaceholders,
+            startsAtLineStart,
+            hasFollowingCodeOnSameLine,
+            segStart,
+            blockquoteLineMarkers,
+          );
+          break;
+        }
+        default: {
+          const unhandled: never = segment.kind;
+          return unhandled;
+        }
+      }
+      segStart += segment.text.length;
+    }
+    const trimmed = trimMarkdownEdges(out);
+    if (trimmed === normalizedContent) {
+      return trimmed;
+    }
+    current = trimmed;
+  }
+  return current;
+}
+
+function resolveSafeHttpUrlForDefuddle(
+  rawUrl: string | null | undefined,
+  baseUrl: string,
+): string | null {
+  const trimmed = rawUrl?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return null;
+  try {
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function resolveDocumentBaseUrlForDefuddle(
+  document: ReturnType<typeof parseHTML>["document"],
+  fallbackBaseUrl: string,
+): string {
+  for (const base of document.querySelectorAll("base[href]")) {
+    let insideIgnored = false;
+    let parent = base.parentElement;
+    while (parent !== null) {
+      const tag = parent.tagName.toLowerCase();
+      if (
+        tag === "template" ||
+        tag === "noscript" ||
+        tag === "svg" ||
+        tag === "math"
+      ) {
+        insideIgnored = true;
         break;
-      case "prose":
-        out += sanitizeProseSegment(segment.text);
+      }
+      parent = parent.parentElement;
+    }
+    if (insideIgnored) continue;
+    const rawHref = base.getAttribute("href");
+    if (rawHref === null) continue;
+    if (rawHref.trim().length === 0) {
+      return fallbackBaseUrl;
+    }
+    return (
+      resolveSafeHttpUrlForDefuddle(rawHref, fallbackBaseUrl) ?? fallbackBaseUrl
+    );
+  }
+  return fallbackBaseUrl;
+}
+
+function normalizeHtmlImagesForDefuddle(
+  html: string,
+  baseUrl: string,
+): { readonly html: string; readonly effectiveBaseUrl: string } {
+  if (!/<img\b/i.test(html) && !/<base\b/i.test(html)) {
+    return { html, effectiveBaseUrl: baseUrl };
+  }
+  const { document } = parseHTML(html);
+  const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
+  let changed = false;
+  for (const img of document.querySelectorAll("img")) {
+    const existingSrc = resolveSafeHttpUrlForDefuddle(
+      img.getAttribute("src"),
+      effectiveBaseUrl,
+    );
+    const rawCandidates: string[] = [];
+    const pushUnique = (raw: string | null | undefined) => {
+      const val = raw?.trim();
+      if (val !== undefined && val.length > 0 && !rawCandidates.includes(val)) {
+        rawCandidates.push(val);
+      }
+    };
+    const parent = img.parentElement;
+    const pictureParent =
+      parent !== null && parent.tagName.toLowerCase() === "picture"
+        ? parent
+        : null;
+    if (pictureParent !== null) {
+      for (const source of pictureParent.querySelectorAll("source")) {
+        const typeAttr = (source.getAttribute("type") ?? "").toLowerCase();
+        if (typeAttr.includes("svg")) continue;
+        for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+          for (const u of parseRankedSrcsetUrls(source.getAttribute(attr))) {
+            pushUnique(u);
+          }
+        }
+      }
+    }
+    const imgSrcAttr = img.getAttribute("src");
+    const isEligibleNativeSrcsetCandidate = (rawUrl: string): boolean =>
+      resolveSafeHttpUrlForDefuddle(rawUrl, effectiveBaseUrl) !== null;
+    for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+      for (const u of parseRankedSrcsetUrls(
+        img.getAttribute(attr),
+        attr === "srcset" ? imgSrcAttr : undefined,
+        attr === "srcset" ? isEligibleNativeSrcsetCandidate : undefined,
+      )) {
+        pushUnique(u);
+      }
+    }
+    if (existingSrc === null) {
+      for (const attr of [
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+      ] as const) {
+        pushUnique(img.getAttribute(attr));
+      }
+    }
+    let chosen: string | null = null;
+    for (const candidate of rawCandidates) {
+      const resolved = resolveSafeHttpUrlForDefuddle(
+        candidate,
+        effectiveBaseUrl,
+      );
+      if (resolved !== null) {
+        chosen = resolved;
         break;
-      default: {
-        const unhandled: never = segment.kind;
-        return unhandled;
+      }
+    }
+    if (chosen !== null) {
+      if (chosen !== existingSrc) {
+        img.setAttribute("src", chosen);
+        changed = true;
+      }
+      for (const staleAttr of [
+        "srcset",
+        "data-srcset",
+        "data-lazy-srcset",
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+      ] as const) {
+        if (img.hasAttribute(staleAttr)) {
+          img.removeAttribute(staleAttr);
+          changed = true;
+        }
+      }
+    } else {
+      for (const staleAttr of [
+        "srcset",
+        "data-srcset",
+        "data-lazy-srcset",
+      ] as const) {
+        if (img.hasAttribute(staleAttr)) {
+          img.removeAttribute(staleAttr);
+          changed = true;
+        }
+      }
+    }
+    if (pictureParent !== null) {
+      const sources = [...pictureParent.querySelectorAll("source")];
+      for (const source of sources) {
+        source.remove();
+        changed = true;
       }
     }
   }
-  return out.trim();
+  return { html: changed ? document.toString() : html, effectiveBaseUrl };
 }
 
 async function runDefuddle(html: string, url: string) {
-  const mdResult = await Defuddle(html, url, { markdown: true });
-  const htmlResult = await Defuddle(html, url, { markdown: false });
+  const { html: normalizedHtml, effectiveBaseUrl } =
+    normalizeHtmlImagesForDefuddle(html, url);
+  const result = await Defuddle(normalizedHtml, url, {
+    separateMarkdown: true,
+  });
   return {
-    title: mdResult.title || htmlResult.title || url,
-    author: mdResult.author || htmlResult.author || null,
-    markdown: sanitizeMarkdown(mdResult.content),
-    sanitizedHtml: sanitize(htmlResult.content),
-    wordCount: mdResult.wordCount,
+    title: result.title || url,
+    author: result.author || null,
+    markdown: sanitizeMarkdown(result.contentMarkdown ?? ""),
+    sanitizedHtml: sanitize(result.content),
+    wordCount: result.wordCount,
+    effectiveBaseUrl,
   };
+}
+
+export function scrubSanitizedHtmlRemoteImages(
+  html: string,
+  rewrites: ReadonlyMap<string, string>,
+  preserveRemoteUrls?: ReadonlySet<string>,
+  baseUrl?: string | null,
+): string {
+  if (html.trim().length === 0) return html;
+  return sanitizeHtmlFragment(
+    html,
+    rewrites,
+    preserveRemoteUrls,
+    baseUrl,
+  ).trim();
 }
 
 const MIN_USABLE_WORDS = 25;
@@ -2898,7 +4145,7 @@ export function extractUrl(
         );
       }
 
-      const rawOEmbed = yield* Effect.tryPromise({
+      const rawOEmbedResult = yield* Effect.tryPromise({
         try: () =>
           fetcher.fetchOEmbedJson !== undefined
             ? fetcher.fetchOEmbedJson(oembedUrl)
@@ -2931,6 +4178,10 @@ export function extractUrl(
           });
         },
       });
+      const rawOEmbed =
+        typeof rawOEmbedResult === "string"
+          ? rawOEmbedResult
+          : rawOEmbedResult.html;
 
       const oembed = yield* Effect.try({
         try: () =>
@@ -2981,7 +4232,7 @@ export function extractUrl(
       );
     }
 
-    const rawHtml = yield* Effect.tryPromise({
+    const fetchedHtml = yield* Effect.tryPromise({
       try: () => fetcher.fetchHtml(canonicalUrl),
       catch: (err) => {
         if (err instanceof FetchFailed) {
@@ -3008,12 +4259,20 @@ export function extractUrl(
         });
       },
     });
+    const rawHtml =
+      typeof fetchedHtml === "string" ? fetchedHtml : fetchedHtml.html;
+    const resolvedBaseUrl =
+      typeof fetchedHtml === "string" ||
+      fetchedHtml.finalUrl === undefined ||
+      fetchedHtml.finalUrl.trim().length === 0
+        ? canonicalUrl
+        : fetchedHtml.finalUrl;
 
     let extracted = yield* Effect.tryPromise({
-      try: () => runDefuddle(rawHtml, canonicalUrl),
+      try: () => runDefuddle(rawHtml, resolvedBaseUrl),
       catch: (err) =>
         new IngestionError({
-          url: canonicalUrl,
+          url: resolvedBaseUrl,
           stage: "extract",
           message:
             err instanceof Error ? err.message : "Defuddle extraction failed",
@@ -3022,40 +4281,70 @@ export function extractUrl(
     });
 
     let extractedWith: "defuddle" | "defuddle_playwright" = "defuddle";
+    let effectiveBaseUrl = extracted.effectiveBaseUrl;
 
     if (
       extracted.wordCount < MIN_USABLE_WORDS &&
       fetcher.fetchRenderedHtml !== undefined
     ) {
-      const renderedHtml = yield* Effect.tryPromise({
-        try: () =>
-          fetcher.fetchRenderedHtml?.(canonicalUrl) ?? Promise.resolve(""),
-        catch: (err) =>
-          new IngestionError({
-            url: canonicalUrl,
-            stage: "fallback",
-            message:
-              err instanceof Error ? err.message : "Rendered fallback failed",
-            code: "network_error",
-          }),
+      const renderedOutcome = yield* Effect.promise(async () => {
+        try {
+          const fallbackFn = fetcher.fetchRenderedHtml;
+          if (fallbackFn === undefined) return null;
+          const meta = guardedRenderedFallbackMeta.get(fallbackFn);
+          const fallbackTimeoutMs = meta?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+          const fallbackDeadlineMs = Date.now() + fallbackTimeoutMs;
+          const result = await fallbackFn(resolvedBaseUrl);
+          if (result === undefined) return null;
+          const html = typeof result === "string" ? result : result.html;
+          const candidateFinalUrl =
+            typeof result === "string" ? undefined : result.finalUrl?.trim();
+          if (html.trim().length === 0) return null;
+
+          let validatedBaseUrl = resolvedBaseUrl;
+          if (candidateFinalUrl !== undefined && candidateFinalUrl.length > 0) {
+            const syncCheck = resolveTargetSyncCheck(candidateFinalUrl);
+            if (!syncCheck.ok) return null;
+            if (
+              fetcher.lookup !== undefined &&
+              meta?.lookup !== fetcher.lookup
+            ) {
+              const checked = await resolveAndValidateTargetWithDeadline(
+                candidateFinalUrl,
+                fetcher.lookup,
+                fallbackDeadlineMs,
+                fallbackTimeoutMs,
+              );
+              if (!checked.ok) return null;
+              validatedBaseUrl = checked.target.url.toString();
+            } else {
+              validatedBaseUrl = candidateFinalUrl;
+            }
+          }
+          return { html, baseUrl: validatedBaseUrl };
+        } catch {
+          return null;
+        }
       });
-      if (renderedHtml.trim().length > 0) {
-        const fallbackResult = yield* Effect.tryPromise({
-          try: () => runDefuddle(renderedHtml, canonicalUrl),
-          catch: (err) =>
-            new IngestionError({
-              url: canonicalUrl,
-              stage: "fallback",
-              message:
-                err instanceof Error
-                  ? err.message
-                  : "Fallback extraction failed",
-              code: "extract_error",
-            }),
+
+      if (renderedOutcome !== null) {
+        const fallbackResult = yield* Effect.promise(async () => {
+          try {
+            return await runDefuddle(
+              renderedOutcome.html,
+              renderedOutcome.baseUrl,
+            );
+          } catch {
+            return null;
+          }
         });
-        if (fallbackResult.wordCount > extracted.wordCount) {
+        if (
+          fallbackResult !== null &&
+          fallbackResult.wordCount > extracted.wordCount
+        ) {
           extracted = fallbackResult;
           extractedWith = "defuddle_playwright";
+          effectiveBaseUrl = fallbackResult.effectiveBaseUrl;
         }
       }
     }
@@ -3063,6 +4352,14 @@ export function extractUrl(
     const contentHash = createHash("sha256")
       .update(extracted.markdown, "utf8")
       .digest("hex");
+    const markdownImageUrls = extractMarkdownImageUrls(extracted.markdown);
+    const htmlImageUrls =
+      extracted.sanitizedHtml.length > 0
+        ? extractHtmlImageUrls(extracted.sanitizedHtml, effectiveBaseUrl)
+        : [];
+    const imageUrls = Array.from(
+      new Set([...markdownImageUrls, ...htmlImageUrls]),
+    );
 
     return {
       canonicalUrl,
@@ -3073,7 +4370,7 @@ export function extractUrl(
       wordCount: extracted.wordCount,
       contentHash,
       extractedWith,
-      imageUrls: extractMarkdownImageUrls(extracted.markdown),
+      imageUrls,
     };
   });
 }

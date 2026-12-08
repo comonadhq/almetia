@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import {
   bootSpaceDb,
   captureEvents,
@@ -18,7 +19,11 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
+import {
+  FetchFailed,
+  IngestionError,
+  WebFetchService,
+} from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
@@ -77,6 +82,9 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
 
   afterAll(async () => {
     await spaceDb.client`delete from auth.users where id = ${USER_ID}`;
+    if (spaceId.length > 0) {
+      await spaceDb.client`delete from private.document_media_purge_queue where space_id = ${spaceId}::uuid`;
+    }
     await spaceDb.close();
   });
 
@@ -3337,5 +3345,880 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         brainStatus: "none",
       },
     );
+  });
+
+  test("clears deleted destinationProjectId on email replay when falling back to Inbox with staged embedded media", async () => {
+    const uniq = Date.now();
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0x42));
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const inlinePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", idat),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `Deleted Email Dest ${uniq}`,
+          })
+          .returning({ id: projects.id });
+        if (proj === undefined) throw new Error("Expected Project");
+        const emailPayload = {
+          kind: "email",
+          emailId: `b07-deleted-dest-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Deleted Dest Email ${uniq}`,
+          html: '<p>See chart <img src="cid:chart@example" alt="Chart" /></p>',
+          messageId: `<b07-deleted-dest-${uniq}@example.com>`,
+          attachments: [
+            {
+              id: "att_cid_deleted_dest",
+              filename: "chart.png",
+              content_id: "<chart@example>",
+              content_disposition: "inline",
+              content_type: "image/png",
+              content: inlinePng.toString("base64"),
+            },
+          ],
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload,
+            destination_project_id, fallback_to_inbox
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-deleted-dest-${uniq}`}, 'ddest1',
+            ${JSON.stringify(emailPayload)}::jsonb, ${proj.id}::uuid, true
+          )
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx
+          .update(projects)
+          .set({ deletedAt: new Date() })
+          .where(eq(projects.id, proj.id));
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { eventId, deletedProjectId: proj.id };
+      },
+    );
+
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      {
+        spaceDb,
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+
+    const rows = await spaceDb.client<
+      {
+        readonly destination_project_id: string | null;
+        readonly resolved_to_inbox: boolean;
+      }[]
+    >`
+      select destination_project_id::text as destination_project_id, resolved_to_inbox
+      from public.capture_events
+      where id = ${seeded.eventId}::uuid
+    `;
+    expect(rows[0]?.resolved_to_inbox).toBe(true);
+    expect(rows[0]?.destination_project_id).toBeNull();
+  });
+
+  test("email Capture Event replay fetches attachment list for entity-encoded cid images when initial metadata omits content and download_url", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0x24);
+    for (let y = 0; y < 4; y += 1) {
+      rawScanlines[y * (1 + 4 * 3)] = 0;
+    }
+    const idat = deflateSync(rawScanlines);
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", idat),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const emailPayload = {
+      kind: "email",
+      emailId: `b07-entity-cid-replay-${uniq}`,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Entity CID Replay ${uniq}`,
+      html: '<p>Before <img src="cid&#58;chart@example.test" alt="Chart"> after.</p>',
+      messageId: `<b07-entity-cid-replay-${uniq}@example.com>`,
+      attachments: [
+        {
+          id: "att_entity_cid_replay",
+          filename: "chart.png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+        },
+      ],
+    };
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-entity-cid-replay-${uniq}`}, 'ecid1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    let attachmentListCalls = 0;
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Entity CID Replay ${uniq}`,
+          html: '<p>Before <img src="cid&#58;chart@example.test" alt="Chart"> after.</p>',
+          text: null,
+          message_id: `<b07-entity-cid-replay-${uniq}@example.com>`,
+          attachments: [
+            {
+              id: "att_entity_cid_replay",
+              filename: "chart.png",
+              content_id: "<chart@example.test>",
+              content_disposition: "inline",
+              content_type: "image/png",
+            },
+          ],
+        }),
+        fetchEmailAttachments: async () => {
+          attachmentListCalls += 1;
+          return [
+            {
+              id: "att_entity_cid_replay",
+              filename: "chart.png",
+              content_id: "<chart@example.test>",
+              content_disposition: "inline",
+              content_type: "image/png",
+              content: validPng.toString("base64"),
+            },
+          ];
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+    expect(attachmentListCalls).toBe(1);
+
+    const [capRow] = await spaceDb.db
+      .select({ resultDocumentId: captureEvents.resultDocumentId })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, eventId));
+    const [snap] = await spaceDb.db
+      .select({
+        id: documentSnapshots.id,
+        markdownContent: documentSnapshots.markdownContent,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""));
+    expect(snap?.markdownContent).toMatch(
+      /^Before !\[Chart\]\(almetia-media:[0-9a-f-]+\) after\.$/,
+    );
+  });
+
+  test("email Capture Event replay preserves inline CID bytes when fetching the attachment list for another missing CID", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const buildPng = (fill: number): Buffer => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(4, 0);
+      ihdr.writeUInt32BE(4, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let y = 0; y < 4; y += 1) {
+        rawScanlines[y * (1 + 4 * 3)] = 0;
+      }
+      const idat = deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const chartPng = buildPng(0x31);
+    const sidePng = buildPng(0x42);
+
+    const initialAttachments = [
+      {
+        id: "att_chart",
+        filename: "chart.png",
+        content_id: "<chart@example.test>",
+        content_disposition: "inline",
+        content_type: "image/png",
+        content: chartPng.toString("base64"),
+      },
+      {
+        id: "att_side",
+        filename: "side.png",
+        content_id: "<side@example.test>",
+        content_disposition: "inline",
+        content_type: "image/png",
+      },
+    ];
+    const emailPayload = {
+      kind: "email",
+      emailId: `b07-merge-cid-replay-${uniq}`,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Merge CID Replay ${uniq}`,
+      html: '<p>Before <img src="cid&#58;chart@example.test" alt="Chart"> and <img src="cid&#58;side@example.test" alt="Side"> after.</p>',
+      messageId: `<b07-merge-cid-replay-${uniq}@example.com>`,
+      attachments: initialAttachments,
+    };
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-merge-cid-replay-${uniq}`}, 'mcid1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const downloadedUrls: string[] = [];
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Merge CID Replay ${uniq}`,
+          html: emailPayload.html,
+          text: null,
+          message_id: emailPayload.messageId,
+          attachments: initialAttachments,
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_chart",
+            filename: "chart.png",
+            content_id: "<chart@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/chart-503.png",
+          },
+          {
+            id: "att_side",
+            filename: "side.png",
+            content_id: "<side@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/side.png",
+          },
+        ],
+        downloadAttachmentBytes: async (url) => {
+          downloadedUrls.push(url);
+          if (url.endsWith("side.png")) {
+            return sidePng;
+          }
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+    expect(downloadedUrls).toEqual(["https://files.example.test/side.png"]);
+
+    const [capRow] = await spaceDb.db
+      .select({ resultDocumentId: captureEvents.resultDocumentId })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, eventId));
+    const [snap] = await spaceDb.db
+      .select({
+        id: documentSnapshots.id,
+        markdownContent: documentSnapshots.markdownContent,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""));
+    expect(snap?.markdownContent).toMatch(
+      /^Before !\[Chart\]\(almetia-media:[0-9a-f-]+\) and !\[Side\]\(almetia-media:[0-9a-f-]+\) after\.$/,
+    );
+  });
+
+  test("email Capture Event replay keeps distinct inline and fetched CID bytes separate when repeated image.png filenames arrive out of order", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const buildPng = (fill: number): Buffer => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(4, 0);
+      ihdr.writeUInt32BE(4, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), fill);
+      for (let y = 0; y < 4; y += 1) {
+        rawScanlines[y * (1 + 4 * 3)] = 0;
+      }
+      const idat = deflateSync(rawScanlines);
+      const chunk = (type: string, data: Buffer): Buffer => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+        return Buffer.concat([len, typeAndData, crcBuf]);
+      };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", idat),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const chartPng = buildPng(0x55);
+    const sidePng = buildPng(0xaa);
+
+    const initialAttachments = [
+      {
+        id: "att_chart",
+        filename: "image.png",
+        content_id: "<chart@example.test>",
+        content_disposition: "inline",
+        content_type: "image/png",
+        content: chartPng.toString("base64"),
+      },
+      {
+        id: "att_note",
+        filename: "note.md",
+        content_type: "text/markdown",
+      },
+    ];
+    const emailPayload = {
+      kind: "email",
+      emailId: `b07-repeat-name-replay-${uniq}`,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Repeated Filename Replay ${uniq}`,
+      html: '<p>Before <img src="cid:chart@example.test" alt="Chart"> and <img src="cid:side@example.test" alt="Side"> after.</p>',
+      messageId: `<b07-repeat-name-replay-${uniq}@example.com>`,
+      attachments: initialAttachments,
+    };
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-repeat-name-replay-${uniq}`}, 'rn1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const downloadedUrls: string[] = [];
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Repeated Filename Replay ${uniq}`,
+          html: emailPayload.html,
+          text: null,
+          message_id: emailPayload.messageId,
+          attachments: initialAttachments,
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_side",
+            filename: "image.png",
+            content_id: "<side@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/side.png",
+          },
+          {
+            id: "att_chart",
+            filename: "image.png",
+            content_id: "<chart@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/chart.png",
+          },
+          {
+            id: "att_note",
+            filename: "note.md",
+            content_type: "text/markdown",
+            download_url: "https://files.example.test/note.md",
+          },
+        ],
+        downloadAttachmentBytes: async (url) => {
+          downloadedUrls.push(url);
+          if (url.endsWith("side.png")) {
+            return sidePng;
+          }
+          if (url.endsWith("note.md")) {
+            return Buffer.from("# Attached note\n\nBody text.", "utf8");
+          }
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+    expect(downloadedUrls).not.toContain(
+      "https://files.example.test/chart.png",
+    );
+    expect(downloadedUrls).toContain("https://files.example.test/side.png");
+
+    const [capRow] = await spaceDb.db
+      .select({ resultDocumentId: captureEvents.resultDocumentId })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, eventId));
+    const [snap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""));
+    const match =
+      /^Before !\[Chart\]\(almetia-media:([0-9a-f-]+)\) and !\[Side\]\(almetia-media:([0-9a-f-]+)\) after\.$/.exec(
+        snap?.markdownContent ?? "",
+      );
+    expect(match).not.toBeNull();
+    expect(match?.[1]).not.toBe(match?.[2]);
+  });
+
+  test("email Capture Event replay preserves initial MIME type for extensionless attachments when fetched metadata has blank content_type", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const reportName = `report-${uniq}`;
+    const noteStem = `note-${uniq}`;
+    const noteFile = `${noteStem}.md`;
+    const initialAttachments = [
+      {
+        id: "att_report",
+        filename: reportName,
+        content_type: "text/plain",
+        content: Buffer.from(
+          "Extensionless plain text replay report.",
+          "utf8",
+        ).toString("base64"),
+      },
+      {
+        id: "att_note",
+        filename: noteFile,
+        content_type: "text/markdown",
+      },
+    ];
+    const emailPayload = {
+      kind: "email",
+      emailId: `b07-blank-mime-replay-${uniq}`,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Blank MIME Replay ${uniq}`,
+      html: "<p>Attached report and note.</p>",
+      messageId: `<b07-blank-mime-replay-${uniq}@example.com>`,
+      attachments: initialAttachments,
+    };
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-blank-mime-replay-${uniq}`}, 'bm1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Blank MIME Replay ${uniq}`,
+          html: emailPayload.html,
+          text: null,
+          message_id: emailPayload.messageId,
+          attachments: initialAttachments,
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_report",
+            filename: reportName,
+            content_type: "   ",
+            download_url: "https://files.example.test/report",
+          },
+          {
+            id: "att_note",
+            filename: noteFile,
+            content_type: "text/markdown",
+            download_url: "https://files.example.test/note.md",
+          },
+        ],
+        downloadAttachmentBytes: async (url) => {
+          if (url.endsWith("note.md")) {
+            return Buffer.from("Companion note body.", "utf8");
+          }
+          throw new Error(`Unexpected download: ${url}`);
+        },
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+
+    const extractedDocs = await spaceDb.db
+      .select({ title: documents.title })
+      .from(documents)
+      .where(
+        sql`${documents.spaceId} = ${spaceId}::uuid and ${documents.title} in (${reportName}, ${noteStem})`,
+      );
+    expect(extractedDocs.map((row) => row.title).sort()).toEqual(
+      [reportName, noteStem].sort(),
+    );
+  });
+
+  test("email Capture Event replay requests html_format=cid from Resend Receiving API so live inline CID images are rehosted", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId));
+    if (spaceRow?.inboxSlug == null) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const rawScanlines = Buffer.alloc(4 * (1 + 4 * 3), 0x45);
+    for (let y = 0; y < 4; y += 1) {
+      rawScanlines[y * (1 + 4 * 3)] = 0;
+    }
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const heroPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", deflateSync(rawScanlines)),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const emailId = `b07-html-format-cid-replay-${uniq}`;
+    const emailPayload = {
+      kind: "email",
+      emailId,
+      from: "editor@example.com",
+      to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+      subject: `Live CID Replay ${uniq}`,
+    };
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${emailId}, 'cidfmt1',
+            ${JSON.stringify(emailPayload)}::jsonb
+          )
+          returning id::text as id
+        `);
+        const id = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const requestedUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request): Promise<Response> => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        requestedUrls.push(url);
+        const parsedUrl = new URL(url);
+        if (parsedUrl.pathname.endsWith("/attachments")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "att_hero",
+                  filename: "hero.png",
+                  content_id: "<hero@example.test>",
+                  content_disposition: "inline",
+                  content_type: "image/png",
+                  download_url: "https://files.example.test/hero.png",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const wantsCid = parsedUrl.searchParams.get("html_format") === "cid";
+        const html = wantsCid
+          ? '<p>See figure:</p><img src="cid:hero@example.test" alt="Hero Chart">'
+          : `<p>See figure:</p><img src="data:image/png;base64,${heroPng.toString("base64")}" alt="Hero Chart">`;
+        return new Response(
+          JSON.stringify({
+            id: emailId,
+            from: "editor@example.com",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `Live CID Replay ${uniq}`,
+            html,
+            text: null,
+            message_id: `<${emailId}@example.com>`,
+            attachments: [
+              {
+                id: "att_hero",
+                filename: "hero.png",
+                content_id: "<hero@example.test>",
+                content_disposition: "inline",
+                content_type: "image/png",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    try {
+      const out = await executeCaptureReplay(
+        { spaceId, captureEventId: eventId, claimToken },
+        {
+          spaceDb,
+          resendApiKey: "re_test_html_format_cid",
+          downloadAttachmentBytes: async () => heroPng,
+          mediaStorage: {
+            uploadObject: async () => ({ ok: true as const }),
+            deleteObject: async () => ({
+              ok: true as const,
+              alreadyAbsent: false,
+            }),
+          },
+        },
+      );
+      expect(out.outcome).toBe("completed");
+      expect(requestedUrls[0]).toBe(
+        `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}?html_format=cid`,
+      );
+
+      const [capRow] = await spaceDb.db
+        .select({ resultDocumentId: captureEvents.resultDocumentId })
+        .from(captureEvents)
+        .where(eq(captureEvents.id, eventId));
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(
+          eq(documentSnapshots.documentId, capRow?.resultDocumentId ?? ""),
+        );
+      expect(snap?.markdownContent).toMatch(
+        /!\[Hero Chart\]\(almetia-media:[0-9a-f-]+\)/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

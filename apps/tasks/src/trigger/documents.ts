@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { escapeMarkdownImageDestination } from "@almetia/connectors";
 import {
   type AlmetiaDb,
   bootSpaceDb,
@@ -17,11 +19,16 @@ import {
 } from "@almetia/domain-ai";
 import {
   chunkMarkdown,
+  claimSnapshotMediaRehost,
+  createGuardedRenderedFallbackFromEnv,
+  extractHtmlImageUrls,
+  extractMarkdownImageUrls,
   extractUrl,
   type FetchSettled,
   IngestionError,
   isPlaceholderDocumentTitle,
   makeDefaultWebFetchLayer,
+  markSnapshotMediaRehostDispatched,
   sanitize,
   TITLE_SOURCE_EXTRACTED,
   type WebFetchService,
@@ -29,9 +36,13 @@ import {
 import {
   DB_QUEUE_CONCURRENCY_LIMIT,
   DB_QUEUE_NAME,
+  dispatchJobResult,
   JOB_SCHEMAS,
+  type JobTransport,
+  selectTransport,
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
+import { SnapshotMediaRehostStateSchema } from "@almetia/schemas";
 import { queue, schedules, schemaTask } from "@trigger.dev/sdk/v3";
 import {
   and,
@@ -71,7 +82,8 @@ export async function runCacheAndEnrichPipeline(
   const extracted = await Effect.runPromise(
     Effect.provide(
       extractUrl(rawUrl),
-      options?.webFetchLayer ?? makeDefaultWebFetchLayer(),
+      options?.webFetchLayer ??
+        makeDefaultWebFetchLayer(createGuardedRenderedFallbackFromEnv()),
     ),
   );
   const chunks = chunkMarkdown(extracted.markdown);
@@ -102,6 +114,7 @@ export interface CacheDocumentDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
   readonly aiLayer?: Layer.Layer<AiService>;
+  readonly jobTransport?: JobTransport;
 }
 
 async function syncLinkedCaptureEvents(
@@ -244,7 +257,11 @@ async function resolveStaleOutcome(
 
 type ClaimResult =
   | { readonly kind: "missing" }
-  | { readonly kind: "already_ready"; readonly snapshotId: string }
+  | {
+      readonly kind: "already_ready";
+      readonly snapshotId: string;
+      readonly needsRehostDispatchRecovery: boolean;
+    }
   | { readonly kind: "already_fetching"; readonly attempts: number }
   | { readonly kind: "already_blocked"; readonly attempts: number }
   | {
@@ -273,6 +290,61 @@ function formatFetchError(err: IngestionError | undefined): string {
   }
   const detail = code !== undefined ? `${code}: ${err.message}` : err.message;
   return detail.slice(0, 500);
+}
+
+function hasPendingRehostDispatch(
+  metadata: unknown,
+  snapshotId: string,
+): boolean {
+  if (snapshotId.length === 0) return false;
+  const record = parseMetadataRecord(metadata);
+  const parsedState = SnapshotMediaRehostStateSchema.safeParse(
+    record.mediaRehost,
+  );
+  if (parsedState.success) {
+    return (
+      parsedState.data.status === "queued" &&
+      !parsedState.data.dispatchConfirmed
+    );
+  }
+  return (
+    record.rehostDispatchPending === true &&
+    (record.mediaRehost === undefined || record.mediaRehost === null)
+  );
+}
+
+async function dispatchSnapshotMediaRehostBestEffort(
+  deps: CacheDocumentDeps,
+  spaceId: string,
+  documentId: string,
+  snapshotId: string,
+): Promise<void> {
+  if (deps.jobTransport === undefined || snapshotId.length === 0) return;
+  const rehostClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
+    spaceId,
+    documentId,
+    snapshotId,
+  }).catch(() => null);
+  if (rehostClaim !== null && rehostClaim.claimed) {
+    const dispatchOutcome = await dispatchJobResult(
+      deps.jobTransport,
+      "document.rehost_media",
+      {
+        spaceId,
+        documentId,
+        snapshotId,
+        claimToken: rehostClaim.claimToken,
+      },
+      { retryNonce: rehostClaim.claimToken },
+    );
+    if (dispatchOutcome.ok) {
+      await markSnapshotMediaRehostDispatched(deps.spaceDb, {
+        spaceId,
+        documentId,
+        claimToken: rehostClaim.claimToken,
+      }).catch(() => undefined);
+    }
+  }
 }
 
 export async function executeCacheDocumentUrl(
@@ -360,7 +432,14 @@ export async function executeCacheDocumentUrl(
           payload.spaceId,
           payload.documentId,
         );
-        return { kind: "already_ready", snapshotId };
+        return {
+          kind: "already_ready",
+          snapshotId,
+          needsRehostDispatchRecovery: hasPendingRehostDispatch(
+            doc.metadata,
+            snapshotId,
+          ),
+        };
       }
 
       if (doc.fetchStatus === "fetching") {
@@ -409,7 +488,14 @@ export async function executeCacheDocumentUrl(
                 payload.documentId,
                 { kind: "completed" },
               );
-              return { kind: "already_ready", snapshotId };
+              return {
+                kind: "already_ready",
+                snapshotId,
+                needsRehostDispatchRecovery: hasPendingRehostDispatch(
+                  doc.metadata,
+                  snapshotId,
+                ),
+              };
             }
           }
         }
@@ -451,6 +537,14 @@ export async function executeCacheDocumentUrl(
         attempts: 0,
       };
     case "already_ready":
+      if (claim.needsRehostDispatchRecovery) {
+        await dispatchSnapshotMediaRehostBestEffort(
+          deps,
+          payload.spaceId,
+          payload.documentId,
+          claim.snapshotId,
+        );
+      }
       return {
         status: "ready",
         documentId: payload.documentId,
@@ -495,7 +589,8 @@ export async function executeCacheDocumentUrl(
   const exit = await Effect.runPromiseExit(
     Effect.provide(
       extractUrl(claim.canonicalUrl),
-      deps.webFetchLayer ?? makeDefaultWebFetchLayer(),
+      deps.webFetchLayer ??
+        makeDefaultWebFetchLayer(createGuardedRenderedFallbackFromEnv()),
     ),
   );
 
@@ -653,6 +748,7 @@ export async function executeCacheDocumentUrl(
   const settledReady = await withSpaceTransaction<{
     readonly outcome: FetchSettled;
     readonly committed: boolean;
+    readonly hasRehostableMedia: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
     const currentDocRows = await tx
       .select({
@@ -684,6 +780,7 @@ export async function executeCacheDocumentUrl(
           claim.attempts,
         ),
         committed: false,
+        hasRehostableMedia: false,
       };
     }
 
@@ -725,13 +822,73 @@ export async function executeCacheDocumentUrl(
               : {}),
           }
         : undefined;
-    const nextMetadata =
+    let snapshotMarkdown = extracted.markdown;
+    let snapshotContentHash = extracted.contentHash;
+    let prependedFeedMediaCount = 0;
+    if (!existingHasTranscript) {
+      const parsedFeedMedia = z
+        .array(z.string().url())
+        .max(10)
+        .safeParse(existingMetadata.feedMediaUrls);
+      if (parsedFeedMedia.success) {
+        const existingImageUrls = new Set<string>(
+          extractMarkdownImageUrls(snapshotMarkdown),
+        );
+        const missingFeedUrls: string[] = [];
+        for (const url of parsedFeedMedia.data) {
+          if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            continue;
+          }
+          if (existingImageUrls.has(url)) {
+            continue;
+          }
+          existingImageUrls.add(url);
+          missingFeedUrls.push(escapeMarkdownImageDestination(url));
+        }
+        if (missingFeedUrls.length > 0) {
+          const prefix = missingFeedUrls
+            .map((escapedUrl) => `![](${escapedUrl})`)
+            .join("\n\n");
+          snapshotMarkdown =
+            snapshotMarkdown.length > 0
+              ? `${prefix}\n\n${snapshotMarkdown}`
+              : prefix;
+          snapshotContentHash = createHash("sha256")
+            .update(snapshotMarkdown, "utf8")
+            .digest("hex");
+          prependedFeedMediaCount = missingFeedUrls.length;
+        }
+      }
+    }
+
+    const hasYouTubeThumbnail =
+      extracted.documentKind === "video" &&
+      typeof extracted.metadata?.thumbnailUrl === "string" &&
+      extracted.metadata.thumbnailUrl.trim().length > 0;
+    const hasRehostableMedia =
+      (!existingHasTranscript &&
+        (extracted.imageUrls.length > 0 ||
+          (extracted.sanitizedHtml.length > 0 &&
+            extractHtmlImageUrls(
+              extracted.sanitizedHtml,
+              extracted.canonicalUrl,
+            ).length > 0) ||
+          prependedFeedMediaCount > 0)) ||
+      hasYouTubeThumbnail;
+
+    const baseMetadata =
       titleDecision.kind === "replace"
         ? {
             ...(mergedMetadata ?? existingMetadata),
             titleSource: TITLE_SOURCE_EXTRACTED,
           }
         : mergedMetadata;
+    const nextMetadata = hasRehostableMedia
+      ? {
+          ...(baseMetadata ?? existingMetadata),
+          rehostDispatchPending: true,
+        }
+      : baseMetadata;
 
     const updatedRows = await tx
       .update(documents)
@@ -766,6 +923,7 @@ export async function executeCacheDocumentUrl(
           claim.attempts,
         ),
         committed: false,
+        hasRehostableMedia: false,
       };
     }
 
@@ -785,6 +943,7 @@ export async function executeCacheDocumentUrl(
           snapshotId: existingSnapId,
         },
         committed: true,
+        hasRehostableMedia: hasYouTubeThumbnail,
       };
     }
 
@@ -793,10 +952,10 @@ export async function executeCacheDocumentUrl(
       .values({
         spaceId: payload.spaceId,
         documentId: payload.documentId,
-        markdownContent: extracted.markdown,
+        markdownContent: snapshotMarkdown,
         sanitizedHtml,
         extractedWith: extracted.extractedWith,
-        contentHash: extracted.contentHash,
+        contentHash: snapshotContentHash,
       })
       .returning({ id: documentSnapshots.id });
 
@@ -853,6 +1012,7 @@ export async function executeCacheDocumentUrl(
         snapshotId: snap.id,
       },
       committed: true,
+      hasRehostableMedia,
     };
   });
 
@@ -863,6 +1023,18 @@ export async function executeCacheDocumentUrl(
       snapshotId: settledReady.outcome.snapshotId,
       attempts: claim.attempts,
     });
+
+    if (
+      settledReady.outcome.snapshotId !== null &&
+      settledReady.hasRehostableMedia
+    ) {
+      await dispatchSnapshotMediaRehostBestEffort(
+        deps,
+        payload.spaceId,
+        payload.documentId,
+        settledReady.outcome.snapshotId,
+      );
+    }
   }
 
   return settledReady.outcome;
@@ -882,8 +1054,15 @@ export const cacheDocumentUrlTask = schemaTask({
       throw new Error("DATABASE_URL is required for document.cache_url task");
     }
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    const transportResult = selectTransport(process.env);
+    const jobTransport = transportResult.ok
+      ? transportResult.transport
+      : undefined;
     try {
-      return await executeCacheDocumentUrl(payload, { spaceDb });
+      return await executeCacheDocumentUrl(payload, {
+        spaceDb,
+        ...(jobTransport !== undefined ? { jobTransport } : {}),
+      });
     } finally {
       await spaceDb.close();
     }

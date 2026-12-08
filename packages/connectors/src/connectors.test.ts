@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { micromark } from "micromark";
 import { normalizeBookKey, normalizeImportBatch } from "./canonical";
 import { parseInstapaperCsv, parseInstapaperHtml } from "./instapaper";
 import { parseKindleClippings } from "./kindle-clippings";
@@ -6,6 +7,7 @@ import {
   parseKindleNotebookBooksHtml,
   parseKindleNotebookHighlightsHtml,
 } from "./kindle-cloud";
+import { htmlToCleanMarkdown } from "./newsletter";
 import { parsePocketCsv, parsePocketHtml } from "./pocket";
 import {
   parseReadwiseCsv,
@@ -236,5 +238,15 @@ describe("@almetia/connectors", () => {
 
     const normalized = normalizeImportBatch(pocketHtml);
     expect(normalized.documents[0]?.titleSource).toBe("url_fallback");
+  });
+
+  test("escapes angle brackets in unresolved cid image alt text so CommonMark never parses unsafe autolinks", () => {
+    const html =
+      '<p>Hello</p><p><img src="cid:missing@x" alt="&lt;javascript:alert%281%29//&gt;"></p><p><img src="cid:missing2@x" alt="&lt;data:text/html,hi&gt;"></p>';
+    const md = htmlToCleanMarkdown(html);
+    expect(md).toContain("\\<javascript:alert%281%29//\\>");
+    expect(md).toContain("\\<data:text/html,hi\\>");
+    const rendered = micromark(md, { allowDangerousProtocol: true });
+    expect(rendered).not.toContain("href=");
   });
 });

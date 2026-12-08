@@ -235,6 +235,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/documents/attach-transcript",
       "/documents/detail",
       "/documents/progress",
+      "/documents/rehost-media",
       "/documents/retry-cache",
       "/documents/save-url",
       "/documents/triage",
@@ -2651,5 +2652,250 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(trpcProjectQuery.highlights.map((row) => row.id).sort()).toEqual(
       docBHighlights.map((row) => row.id).sort(),
     );
+  });
+
+  test("documents.rehostMedia ships across all 3 doors and gates both explicit and documents.get backfill identically [criterion:B07-ONDEMAND-1] [prop:b07-sources-rehost]", async () => {
+    const USER_REHOST = "f6666666-6666-4666-8666-666666666666";
+    await spaceDb.client`delete from auth.users where id = ${USER_REHOST}`;
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_REHOST}, 'doors-rehost-b07@almetia.test')
+    `;
+    try {
+      const [rehostSpace] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, USER_REHOST));
+      if (rehostSpace === undefined) {
+        throw new Error("Expected Space for USER_REHOST");
+      }
+      const rehostSpaceId = rehostSpace.id;
+      const jwtOwner = await signUserJwt(USER_REHOST);
+      let currentNowMs = Date.now();
+      const transport = createInMemoryJobTransport();
+      const app = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: transport,
+        billing: { nowMs: () => currentNowMs },
+      });
+
+      const [projectRow] = await spaceDb.client<{ readonly id: string }[]>`
+        insert into public.projects (space_id, name)
+        values (${rehostSpaceId}, 'B07 Backfill Project')
+        returning id
+      `;
+      if (projectRow === undefined) throw new Error("Expected Project row");
+
+      const seedDocWithExternalImage = async (title: string) => {
+        const [docRow] = await spaceDb.client<{ readonly id: string }[]>`
+          insert into public.documents (
+            space_id, kind, title, reading_status, brain_status, fetch_status
+          ) values (
+            ${rehostSpaceId}, 'web', ${title}, 'inbox', 'none', 'ready'
+          )
+          returning id
+        `;
+        if (docRow === undefined) throw new Error("Expected Document row");
+        const md = `Intro text.\n\n![Mitochondria](https://substackcdn.com/image/fetch/hero-${docRow.id}.png)`;
+        const [snapRow] = await spaceDb.client<{ readonly id: string }[]>`
+          insert into public.document_snapshots (
+            space_id, document_id, markdown_content, sanitized_html, content_hash, extracted_with
+          ) values (
+            ${rehostSpaceId}, ${docRow.id}, ${md}, '<p>Intro</p>', ${`hash-${docRow.id}`}, 'defuddle'
+          )
+          returning id
+        `;
+        if (snapRow === undefined) throw new Error("Expected Snapshot row");
+        await spaceDb.client`
+          insert into public.project_items (space_id, project_id, document_id)
+          values (${rehostSpaceId}, ${projectRow.id}, ${docRow.id})
+        `;
+        return { documentId: docRow.id, snapshotId: snapRow.id };
+      };
+
+      const readOnlyPat = "alm_pat_b07_readonly_docs_123456";
+      const agentPat = "alm_pat_b07_agent_docs_123456";
+      await spaceDb.client`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${rehostSpaceId}, 'b07-readonly-pat', ${sha256Hex(readOnlyPat)}, ${["documents:read"]})
+      `;
+      const [agentToken] = await spaceDb.client<{ readonly id: string }[]>`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${rehostSpaceId}, 'b07-agent-pat', ${sha256Hex(agentPat)}, ${["documents:read", "documents:write", "source:read"]})
+        returning id
+      `;
+      const grantResp = await app.request("/v1/grants", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          projectIds: [projectRow.id],
+          operations: ["documents:read", "source:read"],
+          label: "B07 Read Agent",
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          credential: { kind: "pat", apiTokenId: agentToken?.id },
+        }),
+      });
+      expect(grantResp.status).toBe(200);
+
+      const docGated = await seedDocWithExternalImage("Gated Backfill Doc");
+      const roGet = await app.request(
+        `/v1/documents/detail?documentId=${docGated.documentId}`,
+        { headers: { authorization: `Bearer ${readOnlyPat}` } },
+      );
+      expect(roGet.status).toBe(200);
+      const agentGet = await app.request(
+        `/v1/documents/detail?documentId=${docGated.documentId}`,
+        { headers: { authorization: `Bearer ${agentPat}` } },
+      );
+      expect(agentGet.status).toBe(200);
+      expect(
+        transport.runs.filter((j) => j.taskId === "document.rehost_media"),
+      ).toHaveLength(0);
+
+      const roRehost = await app.request("/v1/documents/rehost-media", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${readOnlyPat}`,
+        },
+        body: JSON.stringify({ documentId: docGated.documentId }),
+      });
+      expect(roRehost.status).toBe(403);
+
+      const agentRehost = await app.request("/v1/documents/rehost-media", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${agentPat}`,
+        },
+        body: JSON.stringify({ documentId: docGated.documentId }),
+      });
+      expect(agentRehost.status).toBe(403);
+
+      currentNowMs = Date.now() + 365 * 86_400_000;
+      const lapsedGet = await app.request(
+        `/v1/documents/detail?documentId=${docGated.documentId}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(lapsedGet.status).toBe(200);
+      expect(
+        transport.runs.filter((j) => j.taskId === "document.rehost_media"),
+      ).toHaveLength(0);
+      const lapsedRehost = await app.request("/v1/documents/rehost-media", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ documentId: docGated.documentId }),
+      });
+      expect(lapsedRehost.status).toBe(402);
+
+      currentNowMs = Date.now();
+      const ownerGet1 = await app.request(
+        `/v1/documents/detail?documentId=${docGated.documentId}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(ownerGet1.status).toBe(200);
+      expect(
+        transport.runs.filter((j) => j.taskId === "document.rehost_media"),
+      ).toHaveLength(1);
+      const ownerGet2 = await app.request(
+        `/v1/documents/detail?documentId=${docGated.documentId}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(ownerGet2.status).toBe(200);
+      expect(
+        transport.runs.filter((j) => j.taskId === "document.rehost_media"),
+      ).toHaveLength(1);
+
+      const RehostResultSchema = z.object({
+        queued: z.boolean(),
+        reason: z.string(),
+        documentId: z.uuid(),
+        snapshotId: z.uuid().nullable(),
+        externalImageCount: z.number(),
+      });
+
+      const docExplicit = await seedDocWithExternalImage("Explicit 3-Door Doc");
+      const restRehost = await app.request("/v1/documents/rehost-media", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ documentId: docExplicit.documentId }),
+      });
+      expect(restRehost.status).toBe(200);
+      const restData = RehostResultSchema.parse(await restRehost.json());
+      expect(restData).toEqual({
+        queued: true,
+        reason: "queued",
+        documentId: docExplicit.documentId,
+        snapshotId: docExplicit.snapshotId,
+        externalImageCount: 1,
+      });
+
+      const trpcRehost = await app.request("/trpc/documents.rehostMedia", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          json: { documentId: docExplicit.documentId },
+        }),
+      });
+      expect(trpcRehost.status).toBe(200);
+      const trpcData = RehostResultSchema.parse(
+        z
+          .object({
+            result: z.object({ data: z.object({ json: z.unknown() }) }),
+          })
+          .parse(await trpcRehost.json()).result.data.json,
+      );
+      expect(trpcData.queued).toBe(false);
+      expect(trpcData.reason).toBe("in_flight");
+
+      const mcpRehostForce = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: {
+            name: "documents_rehost_media",
+            arguments: { documentId: docExplicit.documentId, force: true },
+          },
+        }),
+      });
+      expect(mcpRehostForce.status).toBe(200);
+      const mcpData = RehostResultSchema.parse(
+        z
+          .object({ result: z.object({ structuredContent: z.unknown() }) })
+          .parse(await mcpRehostForce.json()).result.structuredContent,
+      );
+      expect(mcpData.queued).toBe(true);
+      expect(mcpData.reason).toBe("queued");
+
+      const explicitJobs = transport.runs.filter(
+        (j) =>
+          j.taskId === "document.rehost_media" &&
+          j.payload.documentId === docExplicit.documentId,
+      );
+      expect(explicitJobs).toHaveLength(2);
+      expect(explicitJobs[0]?.payload.claimToken).toBeDefined();
+      expect(explicitJobs[1]?.payload.claimToken).toBeDefined();
+      expect(explicitJobs[0]?.payload.claimToken).not.toBe(
+        explicitJobs[1]?.payload.claimToken,
+      );
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${USER_REHOST}`;
+    }
   });
 });

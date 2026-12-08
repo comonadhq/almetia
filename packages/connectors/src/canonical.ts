@@ -23,6 +23,12 @@ export interface CanonicalHighlight {
 
 export type CanonicalContentFormat = "html" | "text";
 
+export interface CanonicalEmbeddedMedia {
+  readonly placeholderUri: string;
+  readonly bytes: Uint8Array;
+  readonly sourceUrl?: string | null;
+}
+
 export interface CanonicalDocument {
   readonly externalId: string | null;
   readonly kind: DocumentKind;
@@ -35,6 +41,7 @@ export interface CanonicalDocument {
   readonly brainStatus: BrainState;
   readonly htmlContent: string | null;
   readonly contentFormat?: CanonicalContentFormat;
+  readonly embeddedMedia?: readonly CanonicalEmbeddedMedia[];
   readonly tags: readonly string[];
   readonly highlights: readonly CanonicalHighlight[];
 }

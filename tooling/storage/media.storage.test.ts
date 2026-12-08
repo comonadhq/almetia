@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { crc32 } from "node:zlib";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
@@ -53,6 +54,15 @@ function ascii(text: string): number[] {
   return Array.from(text, (ch) => ch.charCodeAt(0));
 }
 
+function pngChunk(type: string, data: readonly number[]): number[] {
+  const typeAndData = [...ascii(type), ...data];
+  return [
+    ...u32BE(data.length),
+    ...typeAndData,
+    ...u32BE(crc32(Uint8Array.from(typeAndData)) >>> 0),
+  ];
+}
+
 function makePng(width: number, height: number, tag: number): Uint8Array {
   const ihdrData = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
   const textPayload = [...ascii("Comment"), 0, tag & 0xff];
@@ -66,33 +76,10 @@ function makePng(width: number, height: number, tag: number): Uint8Array {
     0x0a,
     0x1a,
     0x0a,
-    ...u32BE(13),
-    ...ascii("IHDR"),
-    ...ihdrData,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(textPayload.length),
-    ...ascii("tEXt"),
-    ...textPayload,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(idatPayload.length),
-    ...ascii("IDAT"),
-    ...idatPayload,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(0),
-    ...ascii("IEND"),
-    0,
-    0,
-    0,
-    0,
+    ...pngChunk("IHDR", ihdrData),
+    ...pngChunk("tEXt", textPayload),
+    ...pngChunk("IDAT", idatPayload),
+    ...pngChunk("IEND", []),
   ]);
 }
 

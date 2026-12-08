@@ -1,0 +1,474 @@
+{
+  "version": 1,
+  "change": "b07-s1",
+  "base": "7397a2aaf5fe858f90c26aa4eaad0352615bf3a4",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "formal/B07MediaRehost.tla",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "formal/B07MediaRehost.cfg",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "formal/b07-media-rehost-contract.md",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "formal/b07-media-rehost-links.json",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "packages/schemas/src/media.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "packages/schemas/src/media.test.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "obligation": "B07-EXTRACT-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.test.ts",
+      "obligation": "B07-EXTRACT-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/media-rehost.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/media-rehost.test.ts",
+      "obligation": "B07-PARITY-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/index.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/email.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/email.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/feeds.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/persist.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/persist.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/package.json",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/canonical.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/newsletter.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/connectors.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/m3-connectors.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/feeds.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/feeds.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/attachments.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/attachments.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "packages/connectors/src/image-verify.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "packages/connectors/src/index.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "packages/jobs/src/dispatch.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "packages/jobs/src/dispatch.test.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/media.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/media.test.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.test.ts",
+      "obligation": "B07-REHOST-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/feeds.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/feeds.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/api/src/services/feeds.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/api/src/services/media.test.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "apps/api/src/webhooks/resend-inbound.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/api/src/webhooks/resend-inbound.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/api/src/app.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B07-ONDEMAND-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B07-ONDEMAND-1"
+    },
+    {
+      "path": "tooling/storage/media.storage.test.ts",
+      "obligation": "B07-VALIDATE-1"
+    },
+    {
+      "path": "tooling/storage/rehost.storage.test.ts",
+      "obligation": "B07-SOURCES-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-ingestion/src/media-rehost.ts",
+      "symbol": "rehostSnapshotMedia"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Document Media",
+      "Agent Grant",
+      "Project",
+      "Capture Event"
+    ],
+    "invariants": [
+      {
+        "name": "Every Snapshot almetia-media reference points to a ready, linked Document Media row inside an alive Space",
+        "modelRef": "SnapshotRefMatchesReadyLinkedSlot"
+      },
+      {
+        "name": "Concurrent Space-wide deduplication produces at most one live ready Document Media slot per content hash",
+        "modelRef": "UniqueReadySlot"
+      },
+      {
+        "name": "Every retired Document Media row whose Storage bytes exist on disk has an active pending purge queue entry",
+        "modelRef": "NoOrphanedStorageObject"
+      },
+      {
+        "name": "Space deletion clears Snapshot references and links, retires all media slots, and queues every remaining Storage blob for purge",
+        "modelRef": "SpaceDeleteLeavesNoReadyOrOrphan"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0011-space-deletion-and-paid-trial-lifecycle.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b07-media-rehost-links.json",
+      "criteria": [
+        "B07-EXTRACT-1",
+        "B07-VALIDATE-1",
+        "B07-REHOST-1",
+        "B07-PARITY-1",
+        "B07-SOURCES-1",
+        "B07-ONDEMAND-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "RehostSnapshotMediaOutcome",
+      "observation": "Resolves to tagged done, partial, noop, stale_claim, cas_conflict, space_not_found, space_not_entitled, or snapshot_not_found outcomes with durable Postgres and private Storage side effects",
+      "rejection": "Expected network, SSRF, image validation, parity, entitlement, fence, and CAS outcomes resolve into tagged RehostSnapshotMediaOutcome variants; only unexpected internal faults reject"
+    },
+    "objects": [
+      {
+        "name": "ClaimSnapshotRehostResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "ClaimSnapshotRehostResult"
+        }
+      },
+      {
+        "name": "RehostSnapshotMediaInput",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "RehostSnapshotMediaInput"
+        }
+      },
+      {
+        "name": "RehostSnapshotMediaOutcome",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "RehostSnapshotMediaOutcome"
+        }
+      },
+      {
+        "name": "RehostEmbeddedAssetsResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "RehostEmbeddedAssetsResult"
+        }
+      },
+      {
+        "name": "DocumentRehostMediaInput",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "DocumentRehostMediaInput"
+        }
+      },
+      {
+        "name": "DocumentRehostMediaResult",
+        "link": {
+          "path": "packages/schemas/src/media.ts",
+          "symbol": "DocumentRehostMediaResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "claimSnapshotMediaRehost",
+        "from": "DocumentRehostMediaInput",
+        "to": "ClaimSnapshotRehostResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "claimSnapshotMediaRehost"
+        },
+        "effects": ["network", "clock", "random"]
+      },
+      {
+        "name": "rehostSnapshotMedia",
+        "from": "RehostSnapshotMediaInput",
+        "to": "RehostSnapshotMediaOutcome",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "rehostSnapshotMedia"
+        },
+        "effects": ["network", "clock", "random"]
+      },
+      {
+        "name": "rehostEmbeddedAssets",
+        "from": "RehostSnapshotMediaInput",
+        "to": "RehostEmbeddedAssetsResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "rehostEmbeddedAssets"
+        },
+        "effects": ["network", "clock", "random"]
+      }
+    ],
+    "composites": [],
+    "equality": "Byte-identical Reader plainText and block projection before and after Snapshot Markdown rewrite, idempotent canonical Document Media UUID convergence across concurrent dedup and fenced retries, and zero leaked remote image URLs in sanitizedHtml",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "model:SnapshotRefMatchesReadyLinkedSlot"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "model:UniqueReadySlot"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b07-live-storage-rehost"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "model:NoOrphanedStorageObject"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:parity-doors"
+      }
+    ],
+    "typedWitness": "packages/domain-ingestion/src/media-rehost.ts"
+  },
+  "abstraction": {
+    "hides": "Pinned-socket SSRF-guarded binary image fetches without UTF-8 decode overhead, post-redirect finalUrl propagation across static Defuddle and SSRF-validated renderedFallback, PNG zlib inflate plus 40 MP pixel guards, reserve-before-upload storage keys with B06 advisory-lock dedup, fenced claimToken retry leases, per-candidate Highlight offset parity checks, and atomic single-transaction link publication with Snapshot CAS rewrite and sanitizedHtml hotlink scrubbing.",
+    "callersKnow": [
+      "Web, Newsletter (external and message-bound CID), RSS/Atom media elements, EPUB chapter-relative images, Readwise Reader v3 HTML, and YouTube thumbnails converge onto private Space-scoped document-media storage without leaking internal placeholder URIs.",
+      "documents.rehostMedia across tRPC, REST /v1, and MCP plus documents.get opportunistic backfill enforce identical owner, documents:write scope, and entitlement gates so Agent Grants, read-only PATs, and lapsed Spaces emit zero writes.",
+      "Every Snapshot Markdown rewrite preserves exact Reader plainText and Highlight UTF-16 offsets and scrubs remote image hotlinks from sanitizedHtml."
+    ],
+    "deletionTest": "Removing reserve-before-upload purge enqueueing on CAS or fence loss, per-candidate plainText parity guards, post-redirect finalUrl propagation, PNG zlib verification, or identical owner/write/entitlement gates on documents.get reintroduces orphaned Storage objects, shifted Highlight offsets on parenthesized URLs, broken relative article images, invalid PNG uploads, or unauthorized read-triggered writes.",
+    "alternatives": [
+      {
+        "name": "Upload images before inserting pending rows or rewrite Snapshot in a separate transaction from document_media_links",
+        "rejectedBecause": "Decision D2 rejects split writes because worker crashes mid-upload or between transactions leave orphaned Storage objects or dangling Snapshot media references."
+      },
+      {
+        "name": "Enqueue on-demand backfill for every documents.get reader without checking write scope or Space entitlement",
+        "rejectedBecause": "Decision D4 rejects unguarded read-triggered writes because Agent Grants, read-only PATs, and lapsed Spaces must never trigger background mutations or Storage costs."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "claimSnapshotMediaRehost"
+        },
+        "modelAction": "ClaimRehost"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "markSnapshotMediaRehostDispatched"
+        },
+        "modelAction": "ConfirmDispatch"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/media-rehost.ts",
+          "symbol": "rehostSnapshotMedia"
+        },
+        "modelAction": "PublishAtomic"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/media.ts",
+          "symbol": "executeMediaPurgeSweep"
+        },
+        "modelAction": "PurgeObject"
+      }
+    ],
+    "omitted": [
+      "HTTP redirect mechanics, DNS pinning, Defuddle extraction, PNG zlib inflation, 40 MP pixel bounds, HTML sanitization, Markdown code-span/paren scanning, Highlight UTF-16 parity checks, and 3-door HTTP/MCP auth gates are proved by committed unit, API, and live Storage tests rather than the discrete TLA+ concurrency model."
+    ]
+  },
+  "model": {
+    "module": "formal/B07MediaRehost.tla",
+    "config": "formal/B07MediaRehost.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B07 server media rehost protocol over 1 Space (entitlement lapse and deletion), 2 concurrent Workers, 2 fenced claimToken epochs, 2 Snapshot CAS versions, 2 Document Media reservation slots, upload window closure, concurrent dedup, atomic Snapshot publish, and Storage purge."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "SnapshotRefMatchesReadyLinkedSlot",
+      "UniqueReadySlot",
+      "NoOrphanedStorageObject",
+      "SpaceDeleteLeavesNoReadyOrOrphan"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B07MediaRehost.tla",
+    "action": "PublishAtomic",
+    "original": "          ELSE IF (~spaceEntitled \\/ workerToken[w] /= activeToken \\/ workerExpectedVer[w] /= snapVersion)\n          THEN\n            /\\ slotStatus' = [slotStatus EXCEPT ![s] = \"retired\"]\n            /\\ purgeQueue' = [purgeQueue EXCEPT ![s] = \"pending\"]",
+    "replacement": "          ELSE IF (~spaceEntitled \\/ workerToken[w] /= activeToken \\/ workerExpectedVer[w] /= snapVersion)\n          THEN\n            /\\ slotStatus' = [slotStatus EXCEPT ![s] = \"retired\"]\n            /\\ purgeQueue' = purgeQueue",
+    "defect": "Failing to enqueue a Storage purge entry when a stale claimToken, Space lapse, or Snapshot CAS conflict aborts publish leaves uploaded Storage bytes orphaned after retirement.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoOrphanedStorageObject"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks fenced claimToken retries, ambiguous dispatch recovery, reserve-before-upload, concurrent Snapshot CAS conflicts, mid-flight Space lapse, Space-wide dedup, single-transaction Snapshot link publication, and Storage orphan purge safety.",
+    "SSRF pinning, redirect finalUrl propagation, PNG zlib inflate verification, Highlight UTF-16 parity, all-Sources connectors, 3-door auth/entitlement gating, and real Supabase Storage HTTP operations are proved by committed schema, connector, ingestion, task, API, and live Storage tests."
+  ]
+}

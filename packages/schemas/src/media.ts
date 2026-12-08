@@ -9,6 +9,7 @@ export const PENDING_MEDIA_TTL_MINUTES = 15;
 export const UNATTACHED_MEDIA_TTL_HOURS = 24;
 export const ALMETIA_MEDIA_URI_PREFIX = "almetia-media:" as const;
 const MAX_IMAGE_DIMENSION = 65_535;
+export const MAX_DECODED_IMAGE_PIXELS = 40_000_000;
 
 export const MEDIA_MIME_TYPES = [
   "image/jpeg",
@@ -157,6 +158,69 @@ export const MediaResolveResultSchema = z.strictObject({
 });
 export type MediaResolveResult = z.infer<typeof MediaResolveResultSchema>;
 
+export const MAX_REHOST_FAILED_URLS_STORED = 50;
+export const MAX_REHOST_FAILED_URL_HASHES_STORED = 800;
+
+export const SnapshotMediaRehostStateSchema = z.object({
+  snapshotId: z.uuid(),
+  contentHash: z.string().min(1),
+  claimToken: z.uuid(),
+  status: z.enum(["queued", "running", "done", "partial"]),
+  claimedAt: z.string(),
+  leaseExpiresAt: z.string(),
+  dispatchConfirmed: z.boolean().default(false),
+  completedAt: z.string().nullable().default(null),
+  rehostedCount: z.number().int().nonnegative().default(0),
+  skippedCount: z.number().int().nonnegative().default(0),
+  failedUrls: z
+    .array(z.string())
+    .max(MAX_REHOST_FAILED_URLS_STORED)
+    .default([]),
+  failedUrlHashes: z
+    .array(z.string().min(16).max(64))
+    .max(MAX_REHOST_FAILED_URL_HASHES_STORED)
+    .default([]),
+  transientScanCursor: z.number().int().nonnegative().default(0),
+  retryCount: z.number().int().nonnegative().default(0),
+  followUpFromClaimToken: z.uuid().nullable().optional(),
+});
+export type SnapshotMediaRehostState = z.infer<
+  typeof SnapshotMediaRehostStateSchema
+>;
+
+export const RenderedFallbackJsonSchema = z.object({
+  html: z.string(),
+  finalUrl: z.string().optional(),
+});
+export type RenderedFallbackJson = z.infer<typeof RenderedFallbackJsonSchema>;
+
+export const DocumentRehostMediaInputSchema = z.strictObject({
+  documentId: z.uuid(),
+  force: z.boolean().optional(),
+});
+export type DocumentRehostMediaInput = z.infer<
+  typeof DocumentRehostMediaInputSchema
+>;
+
+export const DocumentRehostMediaResultSchema = z.strictObject({
+  queued: z.boolean(),
+  reason: z.enum([
+    "queued",
+    "reused_pending_dispatch",
+    "in_flight",
+    "already_done",
+    "no_external_media",
+    "retries_exhausted",
+    "dispatch_unavailable",
+  ]),
+  documentId: z.uuid(),
+  snapshotId: z.uuid().nullable(),
+  externalImageCount: z.number().int().nonnegative(),
+});
+export type DocumentRehostMediaResult = z.infer<
+  typeof DocumentRehostMediaResultSchema
+>;
+
 export type ImageInspectionFailureReason =
   | "empty"
   | "too_large"
@@ -286,6 +350,13 @@ function validateDimensions(
       message: "Image dimensions are invalid",
     };
   }
+  if (width * height > MAX_DECODED_IMAGE_PIXELS) {
+    return {
+      ok: false,
+      reason: "too_large",
+      message: "Image pixel area exceeds limit",
+    };
+  }
   if (width <= 1 && height <= 1) {
     return {
       ok: false,
@@ -294,6 +365,121 @@ function validateDimensions(
     };
   }
   return { ok: true, mimeType, width, height, byteSize };
+}
+
+function isValidPngBitDepthForColorType(
+  bitDepth: number,
+  colorType: number,
+): boolean {
+  switch (colorType) {
+    case 0:
+      return (
+        bitDepth === 1 ||
+        bitDepth === 2 ||
+        bitDepth === 4 ||
+        bitDepth === 8 ||
+        bitDepth === 16
+      );
+    case 2:
+    case 4:
+    case 6:
+      return bitDepth === 8 || bitDepth === 16;
+    case 3:
+      return (
+        bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8
+      );
+    default:
+      return false;
+  }
+}
+
+function validatePngZlibStreamHeader(
+  idatChunks: readonly Uint8Array[],
+  totalBytes: number,
+): boolean {
+  if (totalBytes < 6) {
+    return false;
+  }
+  const head = new Uint8Array(Math.min(11, totalBytes));
+  let copied = 0;
+  for (const chunk of idatChunks) {
+    if (copied >= head.byteLength) break;
+    const take = Math.min(chunk.byteLength, head.byteLength - copied);
+    head.set(chunk.subarray(0, take), copied);
+    copied += take;
+  }
+  const cmf = head[0];
+  const flg = head[1];
+  const blockHead = head[2];
+  if (cmf === undefined || flg === undefined || blockHead === undefined) {
+    return false;
+  }
+  if ((cmf & 0x0f) !== 8 || cmf >> 4 > 7) {
+    return false;
+  }
+  if (((cmf << 8) | flg) % 31 !== 0) {
+    return false;
+  }
+  if ((flg & 0x20) !== 0) {
+    return false;
+  }
+  const btype = (blockHead >> 1) & 0x03;
+  if (btype === 3) {
+    return false;
+  }
+  if (btype === 0) {
+    if (totalBytes < 11) {
+      return false;
+    }
+    const len = readU16LE(head, 3);
+    const nlen = readU16LE(head, 5);
+    if (len === null || nlen === null || (len ^ nlen) !== 0xffff) {
+      return false;
+    }
+    if (totalBytes < 11 + len) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function computePngChunkCrc32(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i += 1) {
+    const byte = bytes[i];
+    if (byte === undefined) break;
+    crc = (PNG_CRC32_TABLE[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function isValidPngChunkType(bytes: Uint8Array, offset: number): boolean {
+  for (let i = 0; i < 4; i += 1) {
+    const code = bytes[offset + i];
+    if (
+      code === undefined ||
+      !((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a))
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function inspectPng(bytes: Uint8Array): ImageInspectionResult {
@@ -315,17 +501,47 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
   }
   const width = readU32BE(bytes, 16);
   const height = readU32BE(bytes, 20);
-  if (width === null || height === null) {
+  const bitDepth = bytes[24];
+  const colorType = bytes[25];
+  const compressionMethod = bytes[26];
+  const filterMethod = bytes[27];
+  const interlaceMethod = bytes[28];
+  if (
+    width === null ||
+    height === null ||
+    bitDepth === undefined ||
+    colorType === undefined ||
+    compressionMethod === undefined ||
+    filterMethod === undefined ||
+    interlaceMethod === undefined
+  ) {
     return {
       ok: false,
       reason: "corrupt_header",
       message: "PNG missing IHDR dimensions",
     };
   }
+  if (
+    !isValidPngBitDepthForColorType(bitDepth, colorType) ||
+    compressionMethod !== 0 ||
+    filterMethod !== 0 ||
+    (interlaceMethod !== 0 && interlaceMethod !== 1)
+  ) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "PNG IHDR metadata is invalid",
+    };
+  }
 
   let offset = 8;
-  let sawIend = false;
+  let sawIhdr = false;
+  let sawPlte = false;
   let sawIdat = false;
+  let endedIdatRun = false;
+  let sawIend = false;
+  const idatChunks: Uint8Array[] = [];
+  let totalIdatBytes = 0;
   while (offset + 12 <= bytes.byteLength) {
     const chunkLen = readU32BE(bytes, offset);
     const chunkType = readAscii(bytes, offset + 4, 4);
@@ -344,16 +560,100 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
         message: "PNG chunk payload is truncated",
       };
     }
-    if (chunkType === "IDAT" && chunkLen > 0) {
+    if (!isValidPngChunkType(bytes, offset + 4)) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: "PNG chunk type contains non-ASCII-letter bytes",
+      };
+    }
+    const storedCrc = readU32BE(bytes, offset + 8 + chunkLen);
+    const computedCrc = computePngChunkCrc32(
+      bytes,
+      offset + 4,
+      offset + 8 + chunkLen,
+    );
+    if (storedCrc === null || storedCrc !== computedCrc) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: `PNG ${chunkType} chunk failed CRC-32 verification`,
+      };
+    }
+    if (chunkType === "IHDR") {
+      if (sawIhdr) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "PNG contains duplicate IHDR chunk",
+        };
+      }
+      sawIhdr = true;
+    } else if (chunkType === "PLTE") {
+      const maxPlteBytes = colorType === 3 ? 3 * (1 << bitDepth) : 3 * 256;
+      if (
+        colorType === 0 ||
+        colorType === 4 ||
+        sawPlte ||
+        sawIdat ||
+        chunkLen === 0 ||
+        chunkLen % 3 !== 0 ||
+        chunkLen > maxPlteBytes
+      ) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "PNG PLTE palette chunk is invalid",
+        };
+      }
+      sawPlte = true;
+    } else if (chunkType === "IDAT") {
+      if (endedIdatRun) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "PNG IDAT chunks must be consecutive",
+        };
+      }
       sawIdat = true;
+      if (chunkLen > 0) {
+        idatChunks.push(bytes.subarray(offset + 8, offset + 8 + chunkLen));
+        totalIdatBytes += chunkLen;
+      }
+    } else {
+      if (sawIdat) {
+        endedIdatRun = true;
+      }
+      if (chunkType === "IEND") {
+        if (chunkLen !== 0) {
+          return {
+            ok: false,
+            reason: "corrupt_header",
+            message: "PNG IEND chunk must be empty",
+          };
+        }
+        sawIend = true;
+        break;
+      }
+      const firstTypeByte = bytes[offset + 4] ?? 0;
+      if ((firstTypeByte & 0x20) === 0) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: `PNG contains unrecognized critical chunk ${chunkType}`,
+        };
+      }
     }
     offset = nextOffset;
-    if (chunkType === "IEND") {
-      sawIend = true;
-      break;
-    }
   }
-  if (!sawIdat) {
+  if (colorType === 3 && !sawPlte) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "Indexed-color PNG missing required PLTE palette chunk",
+    };
+  }
+  if (totalIdatBytes === 0) {
     return {
       ok: false,
       reason: "corrupt_header",
@@ -365,6 +665,13 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
       ok: false,
       reason: "corrupt_header",
       message: "PNG missing IEND terminator",
+    };
+  }
+  if (!validatePngZlibStreamHeader(idatChunks, totalIdatBytes)) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "PNG IDAT zlib stream is invalid",
     };
   }
   return validateDimensions("image/png", width, height, bytes.byteLength);

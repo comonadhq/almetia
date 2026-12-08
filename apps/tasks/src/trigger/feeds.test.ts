@@ -3,6 +3,7 @@ import {
   bootSpaceDb,
   captureUploads,
   documents,
+  documentSnapshots,
   projects,
   type SpaceDb,
   sources,
@@ -16,6 +17,7 @@ import {
   materializeFeedEntryDocumentInTx,
 } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { executeCaptureReplay } from "./captures";
 import { executePollFeedSource, executePollScheduledFeeds } from "./feeds";
@@ -1163,5 +1165,342 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     if (bigReplay.outcome === "failed") {
       expect(bigReplay.errorCode).toBe("opml_payload_too_large");
     }
+  });
+
+  test("recovers unconfirmed document.rehost_media dispatches on subsequent 304 and 200 feed polls after a queue outage", async () => {
+    const [rehostSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Rehost Recovery Feed",
+        externalId: "https://rehost-recover.example.com/rss.xml",
+      })
+      .returning({ id: sources.id });
+    if (rehostSource === undefined) throw new Error("Expected rehostSource");
+
+    const longWords = Array.from({ length: 90 }, (_, i) => `word${i}`).join(
+      " ",
+    );
+    const feedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Rehost Recovery Feed</title>
+    <link>https://rehost-recover.example.com/</link>
+    <item>
+      <title>Visual Essay</title>
+      <link>https://rehost-recover.example.com/posts/visual-1</link>
+      <guid>rehost-recover-post-1</guid>
+      <content:encoded><![CDATA[<p><img src="https://cdn.example/rehost-recover.png" alt="Hero" /></p><p>${longWords}</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>`;
+
+    let failRehostDispatch = true;
+    let rehostAttempts = 0;
+    let rehostSuccesses = 0;
+    const flakyTransport: JobTransport = {
+      async trigger({ taskId }) {
+        if (taskId === "document.rehost_media") {
+          rehostAttempts += 1;
+          if (failRehostDispatch) {
+            throw new Error("HTTP 503 queue outage");
+          }
+          rehostSuccesses += 1;
+        }
+        return { runId: `rh_${rehostAttempts}` };
+      },
+    };
+
+    const okFetcher = async (url: string): Promise<GuardedResourceResult> => ({
+      status: "ok",
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "application/rss+xml",
+      etag: '"rh-v1"',
+      lastModified: null,
+      body: feedXml,
+    });
+    const notModifiedFetcher = async (
+      url: string,
+    ): Promise<GuardedResourceResult> => ({
+      status: "not_modified",
+      statusCode: 304,
+      finalUrl: url,
+      etag: '"rh-v1"',
+      lastModified: null,
+    });
+
+    const poll1 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: okFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll1.status).toBe("ok");
+    expect(poll1.entriesIngested).toBe(1);
+    expect(rehostAttempts).toBe(1);
+    expect(rehostSuccesses).toBe(0);
+
+    const poll2 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: notModifiedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll2.status).toBe("not_modified");
+    expect(rehostAttempts).toBe(2);
+    expect(rehostSuccesses).toBe(0);
+
+    failRehostDispatch = false;
+    const poll3 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: okFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll3.status).toBe("ok");
+    expect(poll3.entriesIngested).toBe(0);
+    expect(rehostAttempts).toBe(3);
+    expect(rehostSuccesses).toBe(1);
+
+    const [docRow] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, rehostSource.id),
+          isNull(documents.deletedAt),
+        ),
+      );
+    const meta = docRow?.metadata;
+    const mediaRehost =
+      typeof meta === "object" && meta !== null && "mediaRehost" in meta
+        ? meta.mediaRehost
+        : null;
+    expect(
+      typeof mediaRehost === "object" &&
+        mediaRehost !== null &&
+        "dispatchConfirmed" in mediaRehost &&
+        mediaRehost.dispatchConfirmed === true,
+    ).toBe(true);
+
+    const poll4 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rehostSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher: notModifiedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(poll4.status).toBe("not_modified");
+    expect(rehostAttempts).toBe(3);
+  });
+
+  test("dispatches media rehosting for mixed Markdown RSS content:encoded and Atom untyped content containing raw img tags without article links", async () => {
+    const mixedBody =
+      '# Heading\n\n<img src="https://example.com/a.png" alt="Figure">';
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>No-Link Mixed RSS</title>
+          <item>
+            <guid>urn:rss:no-link-img:1</guid>
+            <title>RSS Mixed Image Post</title>
+            <content:encoded><![CDATA[${mixedBody}]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>No-Link Mixed Atom</title>
+        <entry>
+          <id>urn:atom:no-link-img:1</id>
+          <title>Atom Mixed Image Post</title>
+          <content><![CDATA[${mixedBody}]]></content>
+        </entry>
+      </feed>`;
+
+    const [rssSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "No-Link Mixed RSS",
+        externalId: "https://mixed-rss.example.com/feed.xml",
+      })
+      .returning({ id: sources.id });
+    const [atomSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "No-Link Mixed Atom",
+        externalId: "https://mixed-atom.example.com/atom.xml",
+      })
+      .returning({ id: sources.id });
+    if (rssSource === undefined || atomSource === undefined) {
+      throw new Error("Expected feed sources");
+    }
+
+    const transport = createInMemoryJobTransport();
+    const rssPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rssSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          body: rssXml,
+          finalUrl: url,
+          contentType: "application/rss+xml",
+          etag: null,
+          lastModified: null,
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+    const atomPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: atomSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          body: atomXml,
+          finalUrl: url,
+          contentType: "application/atom+xml",
+          etag: null,
+          lastModified: null,
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+
+    expect(rssPoll.status).toBe("ok");
+    expect(atomPoll.status).toBe("ok");
+    const rehostRuns = transport.runs.filter(
+      (run) => run.taskId === "document.rehost_media",
+    );
+    expect(rehostRuns).toHaveLength(2);
+  });
+
+  test("preserves explicit Atom text entries literally without dispatching image rehosting or stripping script tags", async () => {
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Explicit Plain-Text Atom</title>
+        <entry>
+          <id>urn:atom:text-literal:1</id>
+          <title>Literal Markdown Image Syntax</title>
+          <content type="text"><![CDATA[![Literal](http://fixture.almetia.test/assets/feed.png)]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:text-literal:2</id>
+          <title>Literal Script Tag</title>
+          <content type="text">Use &lt;script&gt;x&lt;/script&gt; literally.</content>
+        </entry>
+        <entry>
+          <id>urn:atom:text-enclosure:3</id>
+          <title>Literal Text With Image Enclosure</title>
+          <link rel="enclosure" type="image/png" href="http://fixture.almetia.test/assets/enclosure.png" />
+          <content type="text"><![CDATA[![Literal](http://fixture.almetia.test/assets/enclosure.png)]]></content>
+        </entry>
+      </feed>`;
+
+    const [atomSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Explicit Plain-Text Atom",
+        externalId: "http://fixture.almetia.test/assets/r23-text.atom.xml",
+      })
+      .returning({ id: sources.id });
+    if (atomSource === undefined) {
+      throw new Error("Expected Atom feed source");
+    }
+
+    const transport = createInMemoryJobTransport();
+    const pollResult = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: atomSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          body: atomXml,
+          finalUrl: url,
+          contentType: "application/atom+xml",
+          etag: null,
+          lastModified: null,
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(pollResult.status).toBe("ok");
+    expect(pollResult.entriesIngested).toBe(3);
+
+    const rehostRuns = transport.runs.filter(
+      (run) => run.taskId === "document.rehost_media",
+    );
+    expect(rehostRuns).toHaveLength(1);
+
+    const rows = await spaceDb.db
+      .select({
+        title: documents.title,
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documents)
+      .innerJoin(
+        documentSnapshots,
+        eq(documentSnapshots.documentId, documents.id),
+      )
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, atomSource.id),
+        ),
+      );
+
+    const byTitle = new Map(rows.map((row) => [row.title, row]));
+    const imageSyntaxDoc = byTitle.get("Literal Markdown Image Syntax");
+    const scriptDoc = byTitle.get("Literal Script Tag");
+    const enclosureDoc = byTitle.get("Literal Text With Image Enclosure");
+    expect(imageSyntaxDoc).toBeDefined();
+    expect(scriptDoc).toBeDefined();
+    expect(enclosureDoc).toBeDefined();
+
+    expect(
+      projectMarkdownToReaderText(imageSyntaxDoc?.markdownContent ?? "")
+        .plainText,
+    ).toBe("![Literal](http://fixture.almetia.test/assets/feed.png)");
+    expect(
+      projectMarkdownToReaderText(scriptDoc?.markdownContent ?? "").plainText,
+    ).toBe("Use <script>x</script> literally.");
+    expect(scriptDoc?.sanitizedHtml).toContain(
+      "Use &lt;script&gt;x&lt;/script&gt; literally.",
+    );
+    expect(enclosureDoc?.markdownContent).toContain(
+      "![](http://fixture.almetia.test/assets/enclosure.png)",
+    );
+    expect(
+      projectMarkdownToReaderText(enclosureDoc?.markdownContent ?? "")
+        .plainText,
+    ).toBe("![Literal](http://fixture.almetia.test/assets/enclosure.png)");
   });
 });

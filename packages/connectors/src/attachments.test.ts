@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { deflateRawSync, deflateSync } from "node:zlib";
+import { crc32, deflateRawSync, deflateSync } from "node:zlib";
 import {
   extractEmailAttachment,
   extractInboxRecipientFromRecipients,
@@ -1411,5 +1411,318 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
     if (!bombRes.ok) {
       expect(bombRes.code).toBe("bomb_detected");
     }
+  });
+
+  const makeTestPng = (width = 4, height = 4): Buffer => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(width, 0);
+    ihdrData.writeUInt32BE(height, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(height * (1 + width * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+
+  test("extracts EPUB chapter-relative images into embeddedMedia with encoded placeholders and blocks path traversal [criterion:B07-SOURCES-1]", () => {
+    const pngBytes = makeTestPng();
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Illustrated Monograph</dc:title></metadata><manifest><item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const xhtml = `<html><body><h1>Chapter 1</h1><p>Diagram below:</p><img src="../images/fig (1).png" alt="Figure 1" /><img src="../../../etc/passwd" alt="Escape" /></body></html>`;
+    const epubBytes = buildZipBuffer([
+      {
+        name: "META-INF/container.xml",
+        content: containerXml,
+      },
+      { name: "OEBPS/content.opf", content: opf },
+      { name: "OEBPS/text/ch1.xhtml", content: xhtml },
+      { name: "OEBPS/images/fig (1).png", content: pngBytes },
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "illustrated.epub",
+      contentType: "application/epub+zip",
+      bytes: epubBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.embeddedMedia).toHaveLength(1);
+    const placeholder = res.embeddedMedia?.[0]?.placeholderUri ?? "";
+    expect(placeholder.startsWith("almetia-epub-asset:")).toBe(true);
+    expect(placeholder).not.toContain(" ");
+    expect(placeholder).not.toContain("(");
+    expect(res.markdownBody).toContain(`![Figure 1](${placeholder})`);
+    expect(res.markdownBody).not.toContain("etc/passwd");
+  });
+
+  test("extracts EPUB chapter-relative images nested inside pre blocks into embeddedMedia", () => {
+    const pngBytes = makeTestPng();
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Pre Image Monograph</dc:title></metadata><manifest><item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const xhtml = `<html><body><h1>Chapter 1</h1><pre>Output\n<img src="../images/fig (1).png" alt="Figure 1" /></pre></body></html>`;
+    const epubBytes = buildZipBuffer([
+      { name: "META-INF/container.xml", content: containerXml },
+      { name: "OEBPS/content.opf", content: opf },
+      { name: "OEBPS/text/ch1.xhtml", content: xhtml },
+      { name: "OEBPS/images/fig (1).png", content: pngBytes },
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "pre-illustrated.epub",
+      contentType: "application/epub+zip",
+      bytes: epubBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.embeddedMedia).toHaveLength(1);
+    const placeholder = res.embeddedMedia?.[0]?.placeholderUri ?? "";
+    expect(res.markdownBody).toContain("Output");
+    expect(res.markdownBody).toContain(`![Figure 1](${placeholder})`);
+  });
+
+  test("ignores unsupported SVG, corrupt PNG, indexed PNG without PLTE, and 1x1 GIF EPUB srcset placeholders in favor of a valid lazy raster", () => {
+    const chartPng = makeTestPng(4, 4);
+    const corruptPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const indexedIhdr = Buffer.alloc(13);
+    indexedIhdr.writeUInt32BE(4, 0);
+    indexedIhdr.writeUInt32BE(4, 4);
+    indexedIhdr[8] = 8;
+    indexedIhdr[9] = 3;
+    const indexedIdat = deflateSync(Buffer.alloc(4 * (1 + 4), 0));
+    const makePngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(typeAndData) >>> 0, 0);
+      return Buffer.concat([len, typeAndData, crcBuf]);
+    };
+    const missingPltePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makePngChunk("IHDR", indexedIhdr),
+      makePngChunk("IDAT", indexedIdat),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    const pixelGif = Buffer.from(
+      "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+      "base64",
+    );
+    const placeholderSvg = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>',
+      "utf8",
+    );
+
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Lazy Raster Book</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const xhtml = `<html><body><p><img src="pixel.gif" srcset="placeholder.svg .5x" data-srcset="chart.png 2x" alt="Chart" /></p><p><img src="pixel.gif" srcset="corrupt.png .5x" data-lazy-srcset="chart.png 2x" alt="Chart 2" /></p><p><img src="pixel.gif" srcset="chart.png .5x" alt="Chart 3" /></p><p><img srcset="broken-indexed.png 2x" data-srcset="chart.png 2x" alt="Chart 4" /></p></body></html>`;
+    const epubBytes = buildZipBuffer([
+      { name: "META-INF/container.xml", content: containerXml },
+      { name: "OEBPS/content.opf", content: opf },
+      { name: "OEBPS/ch1.xhtml", content: xhtml },
+      { name: "OEBPS/pixel.gif", content: pixelGif },
+      { name: "OEBPS/placeholder.svg", content: placeholderSvg },
+      { name: "OEBPS/corrupt.png", content: corruptPng },
+      { name: "OEBPS/broken-indexed.png", content: missingPltePng },
+      { name: "OEBPS/chart.png", content: chartPng },
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "lazy-raster.epub",
+      contentType: "application/epub+zip",
+      bytes: epubBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toBe(
+      [
+        "![Chart](almetia-epub-asset:OEBPS%2Fchart.png)",
+        "![Chart 2](almetia-epub-asset:OEBPS%2Fchart.png)",
+        "![Chart 3](almetia-epub-asset:OEBPS%2Fchart.png)",
+        "![Chart 4](almetia-epub-asset:OEBPS%2Fchart.png)",
+      ].join("\n\n"),
+    );
+    expect(res.embeddedMedia).toHaveLength(1);
+    expect(res.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:OEBPS%2Fchart.png",
+    );
+  });
+
+  test("extracts namespace-prefixed XHTML images in EPUB chapters while ignoring non-XHTML shadowed prefixes", () => {
+    const chartPng = makeTestPng(4, 4);
+    const otherPng = makeTestPng(6, 6);
+    const pixelGif = Buffer.from(
+      "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+      "base64",
+    );
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Prefixed XHTML Book</dc:title></metadata><manifest><item id="ch1" href="chapters/chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter1 = `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="http://www.w3.org/1999/xhtml"><head><title>Chart</title></head><body><p>Before <x:img src="../images/chart.png" alt="Chart"/> after.</p><div xmlns=""><img src="../images/other.png" alt="Unbound"/></div></body></html>`;
+
+    const res1 = extractEmailAttachment({
+      filename: "prefixed-img.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "OEBPS/content.opf", content: opf },
+        { name: "OEBPS/chapters/chapter.xhtml", content: chapter1 },
+        { name: "OEBPS/images/chart.png", content: chartPng },
+        { name: "OEBPS/images/other.png", content: otherPng },
+      ]),
+    });
+    expect(res1.ok).toBe(true);
+    if (!res1.ok) return;
+    expect(res1.markdownBody).toBe(
+      "Before ![Chart](almetia-epub-asset:OEBPS%2Fimages%2Fchart.png) after.",
+    );
+    expect(res1.embeddedMedia).toHaveLength(1);
+    expect(res1.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:OEBPS%2Fimages%2Fchart.png",
+    );
+
+    const chapter2 = `<x:html xmlns:x="http://www.w3.org/1999/xhtml"><x:body><x:p>A &amp; B <x:picture><x:source srcset="../images/chart.png 2x"/><x:img src="../images/pixel.gif" alt="Picture"/></x:picture></x:p><x:div xmlns:x="http://example.com/other"><x:img src="../images/other.png" alt="Shadowed"/></x:div><x:p>Restored <x:img src="../images/chart.png" alt="Restored"/></x:p></x:body></x:html>`;
+    const res2 = extractEmailAttachment({
+      filename: "prefixed-picture-shadow.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "OEBPS/content.opf", content: opf },
+        { name: "OEBPS/chapters/chapter.xhtml", content: chapter2 },
+        { name: "OEBPS/images/chart.png", content: chartPng },
+        { name: "OEBPS/images/other.png", content: otherPng },
+        { name: "OEBPS/images/pixel.gif", content: pixelGif },
+      ]),
+    });
+    expect(res2.ok).toBe(true);
+    if (!res2.ok) return;
+    expect(res2.markdownBody).toBe(
+      [
+        "A & B ![Picture](almetia-epub-asset:OEBPS%2Fimages%2Fchart.png)",
+        "Restored ![Restored](almetia-epub-asset:OEBPS%2Fimages%2Fchart.png)",
+      ].join("\n\n"),
+    );
+    expect(res2.embeddedMedia).toHaveLength(1);
+    expect(res2.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:OEBPS%2Fimages%2Fchart.png",
+    );
+  });
+
+  test("extracts images from EPUB XHTML chapters with non-ASCII namespace prefixes", () => {
+    const figurePng = makeTestPng(4, 4);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Unicode Prefix Book</dc:title></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter = `<é:html xmlns:é="http://www.w3.org/1999/xhtml"><é:head><é:title>É</é:title></é:head><é:body><é:p>Before <é:img src="figure.png" alt="Chart"/> after.</é:p></é:body></é:html>`;
+
+    const res = extractEmailAttachment({
+      filename: "unicode-prefix.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "content.opf", content: opf },
+        { name: "chapter.xhtml", content: chapter },
+        { name: "figure.png", content: figurePng },
+      ]),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toBe(
+      "Before ![Chart](almetia-epub-asset:figure.png) after.",
+    );
+    expect(res.embeddedMedia).toHaveLength(1);
+    expect(res.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:figure.png",
+    );
+  });
+
+  test("decodes EPUB 2 XHTML named entities in image attributes while keeping escaped entities and CDATA literal", () => {
+    const cafePng = makeTestPng(4, 4);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB 2 Entities Book</dc:title></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter = `<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Caf&eacute;</title></head><body><p>Before <img src="caf&eacute;.png" alt="Caf&eacute;"/> after.</p><p><img src="caf&#233;.png" alt="Chart&nbsp;2"/></p><p>Literal &amp;nbsp; and <![CDATA[&eacute;]]></p></body></html>`;
+
+    const res = extractEmailAttachment({
+      filename: "epub2-entities.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "content.opf", content: opf },
+        { name: "chapter.xhtml", content: chapter },
+        { name: "café.png", content: cafePng },
+      ]),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toBe(
+      [
+        "Before ![Café](almetia-epub-asset:caf%C3%A9.png) after.",
+        "![Chart 2](almetia-epub-asset:caf%C3%A9.png)",
+        "Literal &nbsp; and &eacute;",
+      ].join("\n\n"),
+    );
+    expect(res.embeddedMedia).toHaveLength(1);
+    expect(res.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:caf%C3%A9.png",
+    );
+  });
+
+  test("preserves EPUB 3 epub:switch epub:default fallback prose and archive images while skipping epub:case", () => {
+    const formulaPng = makeTestPng(4, 4);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Chemistry</dc:title></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Chemistry</title></head>
+<body>
+<h1>Caffeine</h1>
+<p>The structure of caffeine is shown below.</p>
+<epub:switch id="caffeine">
+  <epub:case required-namespace="http://www.xml-cml.org/schema">
+    <cml:molecule xmlns:cml="http://www.xml-cml.org/schema"/>
+    <p>Unsupported CML branch</p>
+  </epub:case>
+  <epub:default>
+    <p>Caffeine is C8H10N4O2, a purine alkaloid.</p>
+    <p><img src="formula.png" alt="Formula"/></p>
+  </epub:default>
+</epub:switch>
+<p>It is a stimulant.</p>
+</body></html>`;
+
+    const res = extractEmailAttachment({
+      filename: "chemistry.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "content.opf", content: opf },
+        { name: "chapter.xhtml", content: chapter },
+        { name: "formula.png", content: formulaPng },
+      ]),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toContain(
+      "Caffeine is C8H10N4O2, a purine alkaloid.",
+    );
+    expect(res.markdownBody).toContain(
+      "![Formula](almetia-epub-asset:formula.png)",
+    );
+    expect(res.markdownBody).not.toContain("Unsupported CML branch");
+    expect(res.embeddedMedia).toHaveLength(1);
   });
 });

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   convertAppleCoreDataTimestamp,
@@ -9,6 +10,7 @@ import {
   parseAppleBooksAnnotations,
   parseInboundNewsletter,
   parseKoboBookmarks,
+  parseRankedSrcsetUrls,
   type SqliteReadableDatabase,
 } from "./index";
 
@@ -339,5 +341,229 @@ describe("Inbound newsletter connector", () => {
       "İstanbul\n\nSecond paragraph.",
     );
     expect(parsedInsideStyle.markdownBody).not.toContain("<script");
+  });
+
+  test("extracts largest raster candidate from picture, srcset, and lazy data-src attributes while preserving rawHtml [criterion:B07-SOURCES-1]", () => {
+    const html = [
+      "<article>",
+      '<picture><source type="image/svg+xml" srcset="https://cdn.example/icon.svg" /><source type="image/webp" srcset="https://cdn.example/hero-400.webp 400w, https://cdn.example/hero-1200.webp 1200w" /><img src="https://cdn.example/fallback.jpg" alt="Hero" /></picture>',
+      '<p><img data-src="https://cdn.example/lazy.png" alt="Lazy Chart" /></p>',
+      '<p><img srcset="https://cdn.example/sm.png 1x, https://cdn.example/hi.png 2x" src="https://cdn.example/sm.png" alt="Retina" /></p>',
+      "</article>",
+    ].join("\n");
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Picture and Srcset Support",
+      html,
+      messageId: "<msg-picture-srcset@example.com>",
+    });
+    expect(parsed.rawHtml).toBe(html);
+    expect(parsed.markdownBody).toContain(
+      "![Hero](https://cdn.example/hero-1200.webp)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Lazy Chart](https://cdn.example/lazy.png)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Retina](https://cdn.example/hi.png)",
+    );
+    expect(parsed.markdownBody).not.toContain("icon.svg");
+  });
+
+  test("falls back from unresolvable or unsafe picture source srcset to valid img src", () => {
+    const html = [
+      '<picture><source srcset="javascript:alert(1) 2x" /><img src="https://cdn.example/safe-fallback.png" alt="Safe Hero" /></picture>',
+      '<picture><source srcset="/relative-only.webp 2x" /><img src="https://cdn.example/abs-fallback.jpg" alt="Abs Hero" /></picture>',
+      '<p><img srcset="/relative-only.png 2x" data-src="https://cdn.example/lazy-fallback.png" alt="Lazy Hero" /></p>',
+    ].join("\n");
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Picture Fallback Order",
+      html,
+      messageId: "<msg-picture-fallback@example.com>",
+    });
+    expect(parsed.markdownBody).toContain(
+      "![Safe Hero](https://cdn.example/safe-fallback.png)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Abs Hero](https://cdn.example/abs-fallback.jpg)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Lazy Hero](https://cdn.example/lazy-fallback.png)",
+    );
+  });
+
+  test("preserves commas inside srcset URLs and parses scientific-notation density descriptors", () => {
+    const html = [
+      '<p><img src="https://cdn.example/fallback.jpg" srcset="https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg 2x, https://res.cloudinary.com/demo/image/upload/w_200,h_200/sample.jpg 1x" alt="Cloudinary" /></p>',
+      '<p><img srcset="https://cdn.example/one.png 1x, https://cdn.example/two.png 2e0x" alt="Sci Density" /></p>',
+    ].join("\n");
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Comma and Sci Srcset",
+      html,
+      messageId: "<msg-comma-sci-srcset@example.com>",
+    });
+    expect(parsed.markdownBody).toContain(
+      "![Cloudinary](https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Sci Density](https://cdn.example/two.png)",
+    );
+  });
+
+  test("discards invalid WHATWG srcset candidates, accepts valid .5x/0x/w+h densities, and falls back to working img src", () => {
+    expect(
+      parseRankedSrcsetUrls("https://images.example.test/missing.png 4x 640w"),
+    ).toEqual([]);
+    expect(
+      parseRankedSrcsetUrls("https://images.example.test/figure.png .5x"),
+    ).toEqual(["https://images.example.test/figure.png"]);
+    expect(
+      parseRankedSrcsetUrls("https://images.example.test/sci-dot.png .5e+1x"),
+    ).toEqual(["https://images.example.test/sci-dot.png"]);
+    expect(
+      parseRankedSrcsetUrls(
+        "https://images.example.test/zero.png 0x, https://images.example.test/negzero.png -0x",
+      ),
+    ).toEqual([
+      "https://images.example.test/zero.png",
+      "https://images.example.test/negzero.png",
+    ]);
+    expect(
+      parseRankedSrcsetUrls(
+        [
+          "https://images.example.test/a.png 0w",
+          "https://images.example.test/b.png -2x",
+          "https://images.example.test/c.png -.5x",
+          "https://images.example.test/d.png 2X",
+          "https://images.example.test/e.png 640W",
+          "https://images.example.test/f.png 480h",
+          "https://images.example.test/g.png 2.x",
+          "https://images.example.test/g2.png .x",
+          "https://images.example.test/g3.png +2x",
+          "https://images.example.test/h.png 640w 640w",
+          "https://images.example.test/i.png 2x 1x",
+          "https://images.example.test/j.png ((foo,bar) 2x",
+          "https://images.example.test/valid-wh.png 640w 480h",
+        ].join(", "),
+      ),
+    ).toEqual(["https://images.example.test/valid-wh.png"]);
+
+    expect(
+      parseRankedSrcsetUrls(
+        "https://images.example.test/missing.png .5x",
+        "https://images.example.test/real.png",
+      ),
+    ).toEqual([
+      "https://images.example.test/real.png",
+      "https://images.example.test/missing.png",
+    ]);
+    expect(
+      parseRankedSrcsetUrls(
+        "https://images.example.test/missing.png 0x",
+        "https://images.example.test/real.png",
+      ),
+    ).toEqual([
+      "https://images.example.test/real.png",
+      "https://images.example.test/missing.png",
+    ]);
+
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Invalid Srcset Fallback",
+      html: [
+        '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+        '<p><img srcset="https://images.example.test/half.png .5x" alt="Half"></p>',
+        '<p><img src="https://images.example.test/real-half.png" srcset="https://images.example.test/missing.png .5x" alt="Default Over Half"></p>',
+        '<p><img src="https://images.example.test/real-zero.png" srcset="https://images.example.test/missing.png 0x" alt="Default Over Zero"></p>',
+        '<p><img src="https://images.example.test/placeholder.png" data-srcset="https://images.example.test/lazy-half.png .5x" alt="Lazy Data Srcset"></p>',
+        '<p><img src="https://images.example.test/placeholder.png" data-lazy-srcset="https://images.example.test/lazy-half-2.png .5x" alt="Lazy Srcset"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-srcset="https://images.example.test/lazy-after-data-1.png .5x" alt="Data Placeholder 1"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 .5x" data-lazy-srcset="https://images.example.test/lazy-after-data-2.png .5x" alt="Data Placeholder 2"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 1x, https://images.example.test/real-over-data-1x.png .5x" alt="Explicit Data 1x"></p>',
+        '<p><img src="https://images.example.test/pixel.gif" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7 640w, https://images.example.test/real-over-data-w.png .5x" alt="Explicit Data Width"></p>',
+        '<p>Before <img srcset="cid:missing@example.test 2x" alt="Visible chart"> after</p>',
+      ].join("\n"),
+      messageId: "<msg-invalid-srcset-fallback@example.com>",
+    });
+    expect(parsed.markdownBody).toBe(
+      [
+        "![Figure](https://images.example.test/real.png)",
+        "![Half](https://images.example.test/half.png)",
+        "![Default Over Half](https://images.example.test/real-half.png)",
+        "![Default Over Zero](https://images.example.test/real-zero.png)",
+        "![Lazy Data Srcset](https://images.example.test/lazy-half.png)",
+        "![Lazy Srcset](https://images.example.test/lazy-half-2.png)",
+        "![Data Placeholder 1](https://images.example.test/lazy-after-data-1.png)",
+        "![Data Placeholder 2](https://images.example.test/lazy-after-data-2.png)",
+        "![Explicit Data 1x](https://images.example.test/real-over-data-1x.png)",
+        "![Explicit Data Width](https://images.example.test/real-over-data-w.png)",
+        "Before Visible chart after",
+      ].join("\n\n"),
+    );
+  });
+
+  test("preserves img elements nested inside pre blocks during newsletter HTML conversion", () => {
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Pre Image Test",
+      html: '<pre>Output\n<img src="https://example.com/a.png" alt="Figure"></pre>',
+      messageId: "<msg-pre-img@example.com>",
+    });
+    expect(parsed.markdownBody).toContain("Output");
+    expect(parsed.markdownBody).toContain(
+      "![Figure](https://example.com/a.png)",
+    );
+  });
+
+  test("resolves relative newsletter images against canonicalUrl when no attachments are present", () => {
+    const parsed = parseInboundNewsletter({
+      from: "Weekly Digest <weekly@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Relative Image Issue",
+      canonicalUrl: "https://example.com/issues/weekly",
+      html: '<p>Intro <img src="fig.png" alt="Figure"></p>',
+      messageId: "<msg-relative-img@example.com>",
+    });
+    expect(parsed.markdownBody).toBe(
+      "Intro ![Figure](https://example.com/issues/fig.png)",
+    );
+  });
+
+  test("preserves legacy fallback externalId hash for Message-ID-less HTML newsletters with tildes, brackets, backticks, and angle brackets", () => {
+    const approx = parseInboundNewsletter({
+      from: "sender@example.test",
+      to: "0123456789@inbox.almetia.com",
+      subject: "Issue",
+      html: "<p>Approx. ~5 min</p>",
+    });
+    expect(approx.batch.documents[0]?.externalId).toBe(
+      "newsletter:5505074170f535fe26de239a",
+    );
+
+    const punctuation = parseInboundNewsletter({
+      from: "sender@example.test",
+      to: "0123456789@inbox.almetia.com",
+      subject: "Punctuation",
+      html: '<p>&gt; [Tag] &#96;code&#96; !<a href="https://example.test/p.png">A</a> <img src="https://example.test/i.png" alt="C:&#92;"></p>',
+    });
+    const expectedLegacyIdentity =
+      "> [Tag] `code` ![A](https://example.test/p.png) ![C:\\](https://example.test/i.png)";
+    const expectedHash = createHash("sha256")
+      .update(
+        `sender@example.test\0Punctuation\0${expectedLegacyIdentity.slice(0, 500)}`,
+        "utf8",
+      )
+      .digest("hex")
+      .slice(0, 24);
+    expect(punctuation.batch.documents[0]?.externalId).toBe(
+      `newsletter:${expectedHash}`,
+    );
   });
 });

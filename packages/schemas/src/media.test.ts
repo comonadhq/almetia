@@ -32,6 +32,26 @@ function ascii(text: string): number[] {
   return Array.from(text, (ch) => ch.charCodeAt(0));
 }
 
+function pngChunkCrc32(bytes: readonly number[]): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte & 0xff;
+    for (let k = 0; k < 8; k += 1) {
+      crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: readonly number[]): number[] {
+  const typeAndData = [...ascii(type), ...data];
+  return [
+    ...u32BE(data.length),
+    ...typeAndData,
+    ...u32BE(pngChunkCrc32(typeAndData)),
+  ];
+}
+
 function makePng(width: number, height: number): Uint8Array {
   const ihdrData = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
   const idatData = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
@@ -44,26 +64,9 @@ function makePng(width: number, height: number): Uint8Array {
     0x0a,
     0x1a,
     0x0a,
-    ...u32BE(13),
-    ...ascii("IHDR"),
-    ...ihdrData,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(idatData.length),
-    ...ascii("IDAT"),
-    ...idatData,
-    0,
-    0,
-    0,
-    0,
-    ...u32BE(0),
-    ...ascii("IEND"),
-    0,
-    0,
-    0,
-    0,
+    ...pngChunk("IHDR", ihdrData),
+    ...pngChunk("IDAT", idatData),
+    ...pngChunk("IEND", []),
   ]);
 }
 
@@ -520,6 +523,177 @@ describe("Document Media schemas and binary inspection", () => {
     ).toMatchObject({
       ok: false,
       reason: "unsupported_format",
+    });
+  });
+
+  test("rejects PNG payloads with invalid zlib IDAT data, invalid IHDR fields, or pixel area exceeding 40 MP [criterion:B07-VALIDATE-1] [control:b07-validate-png]", () => {
+    const buildPngWithIdat = (
+      width: number,
+      height: number,
+      idatBytes: readonly number[],
+      ihdrTail: readonly [number, number, number, number, number] = [
+        8, 2, 0, 0, 0,
+      ],
+    ): Uint8Array =>
+      new Uint8Array([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...pngChunk("IHDR", [...u32BE(width), ...u32BE(height), ...ihdrTail]),
+        ...pngChunk("IDAT", idatBytes),
+        ...pngChunk("IEND", []),
+      ]);
+
+    const badZlibHeader = buildPngWithIdat(
+      2,
+      2,
+      [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02],
+    );
+    expect(inspectImageBytes(badZlibHeader)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badDeflateBtype = buildPngWithIdat(
+      2,
+      2,
+      [0x78, 0x9c, 0x06, 0x00, 0x00, 0x00, 0x01],
+    );
+    expect(inspectImageBytes(badDeflateBtype)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badStoredNlen = buildPngWithIdat(
+      2,
+      2,
+      [
+        0x78, 0x9c, 0x01, 0x04, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x00,
+        0x00, 0x00, 0x01,
+      ],
+    );
+    expect(inspectImageBytes(badStoredNlen)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badIhdrCompression = buildPngWithIdat(
+      8,
+      8,
+      [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
+      [8, 2, 1, 0, 0],
+    );
+    expect(inspectImageBytes(badIhdrCompression)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const pixelBomb = makePng(10_000, 10_000);
+    expect(inspectImageBytes(pixelBomb)).toMatchObject({
+      ok: false,
+      reason: "too_large",
+    });
+
+    const validZlib = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
+    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+    const indexedMissingPlte = buildPngWithIdat(
+      4,
+      4,
+      validZlib,
+      [8, 3, 0, 0, 0],
+    );
+    expect(inspectImageBytes(indexedMissingPlte)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const indexedWithValidPlte = new Uint8Array([
+      ...pngSig,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 3, 0, 0, 0]),
+      ...pngChunk("PLTE", [0, 0, 0, 255, 255, 255]),
+      ...pngChunk("IDAT", validZlib),
+      ...pngChunk("IEND", []),
+    ]);
+    expect(inspectImageBytes(indexedWithValidPlte)).toMatchObject({
+      ok: true,
+      mimeType: "image/png",
+      width: 4,
+      height: 4,
+    });
+
+    const indexedPlteAfterIdat = new Uint8Array([
+      ...pngSig,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 3, 0, 0, 0]),
+      ...pngChunk("IDAT", validZlib),
+      ...pngChunk("PLTE", [0, 0, 0]),
+      ...pngChunk("IEND", []),
+    ]);
+    expect(inspectImageBytes(indexedPlteAfterIdat)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badPlteLen = new Uint8Array([
+      ...pngSig,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 3, 0, 0, 0]),
+      ...pngChunk("PLTE", [0, 0]),
+      ...pngChunk("IDAT", validZlib),
+      ...pngChunk("IEND", []),
+    ]);
+    expect(inspectImageBytes(badPlteLen)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const plteInGrayscale = new Uint8Array([
+      ...pngSig,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 0, 0, 0, 0]),
+      ...pngChunk("PLTE", [0, 0, 0]),
+      ...pngChunk("IDAT", validZlib),
+      ...pngChunk("IEND", []),
+    ]);
+    expect(inspectImageBytes(plteInGrayscale)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const nonConsecutiveIdat = new Uint8Array([
+      ...pngSig,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 2, 0, 0, 0]),
+      ...pngChunk("IDAT", validZlib.slice(0, 4)),
+      ...pngChunk("tEXt", [0x61, 0x00, 0x62]),
+      ...pngChunk("IDAT", validZlib.slice(4)),
+      ...pngChunk("IEND", []),
+    ]);
+    expect(inspectImageBytes(nonConsecutiveIdat)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badIdatCrc = makePng(4, 4);
+    const idatCrcOffset = 8 + (12 + 13) + (8 + validZlib.length);
+    badIdatCrc[idatCrcOffset] = (badIdatCrc[idatCrcOffset] ?? 0) ^ 0xff;
+    expect(inspectImageBytes(badIdatCrc)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const unknownCriticalChunk = new Uint8Array([
+      ...pngSig,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 2, 0, 0, 0]),
+      ...pngChunk("ABCD", [1, 2, 3, 4]),
+      ...pngChunk("IDAT", validZlib),
+      ...pngChunk("IEND", []),
+    ]);
+    expect(inspectImageBytes(unknownCriticalChunk)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
     });
   });
 });

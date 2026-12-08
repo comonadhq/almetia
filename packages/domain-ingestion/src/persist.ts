@@ -2,27 +2,55 @@ import { createHash } from "node:crypto";
 import { domainToUnicode } from "node:url";
 import {
   type CanonicalContentFormat,
+  type CanonicalEmbeddedMedia,
   type CanonicalImportBatch,
   computeHighlightHash,
+  htmlToCleanMarkdown,
+  looksLikeHtmlFragment,
   normalizeBookKey,
   normalizeBookTitle,
   normalizeImportBatch,
+  normalizeMixedMarkdownImages,
 } from "@almetia/connectors";
 import {
   type AlmetiaDb,
   chunks,
+  documentMedia,
+  documentMediaLinks,
   documentSnapshots,
   documents,
   highlights,
   sources,
 } from "@almetia/db";
-import { and, asc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { formatMediaRef } from "@almetia/schemas";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
+import { parseHTML } from "linkedom";
 import {
   canonicalizeUrl,
+  EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  escapeMarkdownHtmlTags,
+  extractHtmlImageUrls,
+  extractMarkdownImageUrls,
+  plainTextToSanitizedHtml,
+  rewriteMarkdownImageUrls,
   sanitize,
   sanitizeMarkdown,
   sanitizePlainTextSnapshot,
+  scanMarkdownImageOccurrences,
+  stripUnresolvedEmbeddedImagePlaceholders,
 } from "./extract";
+import type { StagedEmbeddedMediaBatch } from "./media-rehost";
 
 export interface CanonicalUrlDocumentRow {
   readonly id: string;
@@ -179,10 +207,20 @@ export type EmbedTextsFn = (
   texts: readonly string[],
 ) => Promise<readonly (readonly number[])[]>;
 
+export interface PersistedSnapshotMediaTarget {
+  readonly documentId: string;
+  readonly snapshotId: string;
+  readonly hasExternalMedia: boolean;
+  readonly embeddedMedia: readonly CanonicalEmbeddedMedia[];
+  readonly stagedMediaIds?: readonly string[] | undefined;
+}
+
 export interface PersistImportBatchOptions {
   readonly bodyFormat?: CanonicalContentFormat;
   readonly onFirstDocumentId?: (documentId: string) => void;
   readonly onDocumentId?: (documentId: string, isDeleted: boolean) => void;
+  readonly onSnapshotCreated?: (target: PersistedSnapshotMediaTarget) => void;
+  readonly stagedEmbeddedMedia?: StagedEmbeddedMediaBatch | undefined;
   readonly embedTexts?: EmbedTextsFn;
 }
 
@@ -536,6 +574,216 @@ async function findExistingImportHighlight(
   return byLiveHash[0];
 }
 
+const MEDIA_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MEDIA_REF_URI_RE =
+  /^almetia-media:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function extractHtmlMediaAttrIds(sanitizedHtml: string): readonly string[] {
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${sanitizedHtml}</body></html>`,
+  );
+  const ids: string[] = [];
+  for (const img of document.querySelectorAll("img")) {
+    const dataId = img.getAttribute("data-almetia-media")?.trim();
+    if (dataId !== undefined && MEDIA_UUID_RE.test(dataId)) {
+      ids.push(dataId.toLowerCase());
+    }
+    const src = img.getAttribute("src")?.trim();
+    if (src !== undefined) {
+      const match = MEDIA_REF_URI_RE.exec(src);
+      const id = match?.[1]?.toLowerCase();
+      if (id !== undefined) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function repairHtmlImgMediaAttributes(
+  sanitizedHtml: string,
+  replacementByOldId: ReadonlyMap<string, string>,
+): string {
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${sanitizedHtml}</body></html>`,
+  );
+  let changed = false;
+  for (const img of document.querySelectorAll("img")) {
+    const dataId = img.getAttribute("data-almetia-media")?.trim();
+    if (dataId !== undefined && MEDIA_UUID_RE.test(dataId)) {
+      const replacement = replacementByOldId.get(dataId.toLowerCase());
+      if (replacement !== undefined) {
+        img.setAttribute("data-almetia-media", replacement);
+        changed = true;
+      }
+    }
+    const src = img.getAttribute("src")?.trim();
+    if (src !== undefined) {
+      const match = MEDIA_REF_URI_RE.exec(src);
+      const oldId = match?.[1]?.toLowerCase();
+      if (oldId !== undefined) {
+        const replacement = replacementByOldId.get(oldId);
+        if (replacement !== undefined) {
+          img.setAttribute("src", formatMediaRef(replacement));
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed ? document.body.innerHTML : sanitizedHtml;
+}
+
+function extractMediaRefIds(
+  markdown: string,
+  sanitizedHtml?: string | null,
+): readonly string[] {
+  const ids: string[] = [];
+  for (const occ of scanMarkdownImageOccurrences(markdown, {
+    includeSchemes: ["almetia-media:"],
+  })) {
+    const match = MEDIA_REF_URI_RE.exec(occ.url);
+    const id = match?.[1]?.toLowerCase();
+    if (id !== undefined) ids.push(id);
+  }
+  if (sanitizedHtml !== undefined && sanitizedHtml !== null) {
+    for (const id of extractHtmlMediaAttrIds(sanitizedHtml)) {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+interface StagedMediaEntry {
+  readonly mediaId: string;
+  readonly contentHash: string;
+}
+
+function sortStagedMediaEntries(
+  entries: readonly StagedMediaEntry[],
+): readonly StagedMediaEntry[] {
+  return [...entries].sort(
+    (a, b) =>
+      a.contentHash.localeCompare(b.contentHash) ||
+      a.mediaId.localeCompare(b.mediaId),
+  );
+}
+
+function buildSnapshotContentWithStagedMedia(input: {
+  readonly rawHtmlContent: string;
+  readonly bodyFormat: CanonicalContentFormat;
+  readonly sourceKind: CanonicalImportBatch["sourceKind"];
+  readonly hasExplicitBodyFormat: boolean;
+  readonly sourceBaseUrl: string | null;
+  readonly embeddedMedia: readonly CanonicalEmbeddedMedia[];
+  readonly stagedBatch: StagedEmbeddedMediaBatch | undefined;
+  readonly hasSnapshotCallback: boolean;
+}): {
+  readonly sanitizedHtml: string;
+  readonly markdownContent: string;
+  readonly stagedMediaEntries: readonly StagedMediaEntry[] | undefined;
+  readonly remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[];
+} {
+  const allowEmbeddedPlaceholders =
+    input.embeddedMedia.length > 0 &&
+    (input.stagedBatch !== undefined || input.hasSnapshotCallback);
+  let snapshotContent: {
+    readonly sanitizedHtml: string;
+    readonly markdownContent: string;
+  };
+  if (input.bodyFormat === "text") {
+    snapshotContent = sanitizePlainTextSnapshot(input.rawHtmlContent, {
+      allowEmbeddedPlaceholders,
+    });
+  } else if (
+    input.sourceKind === "readwise_import" &&
+    !input.hasExplicitBodyFormat &&
+    looksLikeHtmlFragment(input.rawHtmlContent)
+  ) {
+    const converted = htmlToCleanMarkdown(
+      input.rawHtmlContent,
+      input.sourceBaseUrl ?? undefined,
+    );
+    snapshotContent = {
+      sanitizedHtml: sanitize(input.rawHtmlContent, input.sourceBaseUrl),
+      markdownContent: sanitizeMarkdown(
+        converted.length > 0
+          ? escapeMarkdownHtmlTags(converted)
+          : input.rawHtmlContent,
+        { allowEmbeddedPlaceholders },
+      ),
+    };
+  } else if (
+    input.sourceKind === "readwise_import" &&
+    !input.hasExplicitBodyFormat
+  ) {
+    const normalizedMixed = normalizeMixedMarkdownImages(
+      input.rawHtmlContent,
+      input.sourceBaseUrl ?? undefined,
+    );
+    const cleanedMarkdown = sanitizeMarkdown(normalizedMixed, {
+      allowEmbeddedPlaceholders,
+    });
+    snapshotContent = {
+      sanitizedHtml: plainTextToSanitizedHtml(cleanedMarkdown),
+      markdownContent: cleanedMarkdown,
+    };
+  } else {
+    snapshotContent = {
+      sanitizedHtml: sanitize(input.rawHtmlContent, input.sourceBaseUrl),
+      markdownContent: sanitizeMarkdown(input.rawHtmlContent, {
+        allowEmbeddedPlaceholders,
+      }),
+    };
+  }
+
+  let { sanitizedHtml, markdownContent } = snapshotContent;
+  let stagedMediaEntries: readonly StagedMediaEntry[] | undefined;
+  let remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[] =
+    input.embeddedMedia;
+
+  if (input.stagedBatch !== undefined && input.embeddedMedia.length > 0) {
+    const docRewrites = new Map<string, string>();
+    const hashByMediaId = new Map<string, string>();
+    for (const asset of input.embeddedMedia) {
+      const hash = createHash("sha256").update(asset.bytes).digest("hex");
+      const mediaId = input.stagedBatch.mediaIdByContentHash.get(hash);
+      if (mediaId !== undefined) {
+        docRewrites.set(asset.placeholderUri, formatMediaRef(mediaId));
+        hashByMediaId.set(mediaId, hash);
+      }
+    }
+    const rewrittenMd =
+      docRewrites.size > 0
+        ? rewriteMarkdownImageUrls(markdownContent, docRewrites, {
+            includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+          })
+        : markdownContent;
+    markdownContent = stripUnresolvedEmbeddedImagePlaceholders(rewrittenMd);
+    const activeEntries: StagedMediaEntry[] = [];
+    for (const [mediaId, contentHash] of hashByMediaId.entries()) {
+      if (markdownContent.includes(formatMediaRef(mediaId))) {
+        activeEntries.push({ mediaId, contentHash });
+      }
+    }
+    stagedMediaEntries = sortStagedMediaEntries(activeEntries);
+    remainingEmbeddedMedia = [];
+    const htmlHasPlaceholder =
+      input.bodyFormat === "text" ||
+      EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES.some((scheme) =>
+        sanitizedHtml.toLowerCase().includes(scheme),
+      );
+    if (htmlHasPlaceholder) {
+      sanitizedHtml = sanitizePlainTextSnapshot(markdownContent).sanitizedHtml;
+    }
+  }
+
+  return {
+    sanitizedHtml,
+    markdownContent,
+    stagedMediaEntries,
+    remainingEmbeddedMedia,
+  };
+}
+
 async function defaultEmbedTexts(
   texts: readonly string[],
 ): Promise<readonly (readonly number[])[]> {
@@ -563,6 +811,55 @@ export async function persistImportBatch(
   let highlightsSkipped = 0;
   const recallCardsCreated = 0;
   let notifiedFirstDocument = false;
+  const pendingStagedMediaLinks: {
+    readonly documentId: string;
+    readonly snapshotId: string;
+    readonly mediaId: string;
+    readonly contentHash: string;
+  }[] = [];
+
+  const lockedMatchedDocIds = new Set<string>();
+  if (options?.stagedEmbeddedMedia !== undefined) {
+    const preMatchedIds = new Set<string>();
+    for (const doc of normalizedBatch.documents) {
+      if (doc.embeddedMedia === undefined || doc.embeddedMedia.length === 0) {
+        continue;
+      }
+      const normalizedUrl =
+        doc.canonicalUrl !== null
+          ? (tryCanonicalizeUrl(doc.canonicalUrl) ?? doc.canonicalUrl)
+          : null;
+      const preMatched = await findExistingImportDocument(
+        tx,
+        spaceId,
+        sourceId,
+        doc,
+        normalizedUrl,
+      );
+      if (preMatched !== undefined && preMatched.deletedAt === null) {
+        preMatchedIds.add(preMatched.id);
+      }
+    }
+    const sortedMatchedDocIds = Array.from(preMatchedIds).sort((a, b) =>
+      a.localeCompare(b),
+    );
+    for (const matchedId of sortedMatchedDocIds) {
+      const lockedRows = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, matchedId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .for("update");
+      if (lockedRows[0] !== undefined) {
+        lockedMatchedDocIds.add(matchedId);
+      }
+    }
+  }
 
   for (const doc of normalizedBatch.documents) {
     const normalizedUrl =
@@ -596,6 +893,201 @@ export async function persistImportBatch(
           sourceId,
           doc.externalId,
         );
+        const stagedBatch = options?.stagedEmbeddedMedia;
+        if (
+          stagedBatch !== undefined &&
+          doc.embeddedMedia !== undefined &&
+          doc.embeddedMedia.length > 0
+        ) {
+          const candidateHashByMediaId = new Map<string, string>();
+          const candidateMediaIdByHash = new Map<string, string>();
+          for (const asset of doc.embeddedMedia) {
+            const hash = createHash("sha256").update(asset.bytes).digest("hex");
+            const mediaId = stagedBatch.mediaIdByContentHash.get(hash);
+            if (mediaId !== undefined) {
+              candidateHashByMediaId.set(mediaId, hash);
+              candidateMediaIdByHash.set(hash, mediaId);
+            }
+          }
+          if (candidateHashByMediaId.size > 0) {
+            if (!lockedMatchedDocIds.has(matched.id)) {
+              const lockedDoc = await tx
+                .select({ id: documents.id })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, spaceId),
+                    eq(documents.id, matched.id),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .for("update");
+              if (lockedDoc[0] === undefined) {
+                isDeletedDocument = true;
+              } else {
+                lockedMatchedDocIds.add(matched.id);
+              }
+            }
+          }
+          if (!isDeletedDocument && candidateHashByMediaId.size > 0) {
+            const latestSnaps = await tx
+              .select({
+                id: documentSnapshots.id,
+                markdownContent: documentSnapshots.markdownContent,
+                sanitizedHtml: documentSnapshots.sanitizedHtml,
+              })
+              .from(documentSnapshots)
+              .where(
+                and(
+                  eq(documentSnapshots.spaceId, spaceId),
+                  eq(documentSnapshots.documentId, matched.id),
+                  isNull(documentSnapshots.deletedAt),
+                ),
+              )
+              .orderBy(desc(documentSnapshots.capturedAt))
+              .limit(1)
+              .for("update");
+            const latestSnap = latestSnaps[0];
+            if (latestSnap !== undefined) {
+              let effectiveMarkdown = latestSnap.markdownContent;
+              let effectiveSanitizedHtml = latestSnap.sanitizedHtml;
+              const existingRefIds = extractMediaRefIds(
+                effectiveMarkdown,
+                effectiveSanitizedHtml,
+              );
+              if (existingRefIds.length > 0) {
+                const uniqueExistingRefIds = Array.from(
+                  new Set(existingRefIds),
+                );
+                const refRows = await tx
+                  .select({
+                    id: documentMedia.id,
+                    contentHash: documentMedia.contentHash,
+                    status: documentMedia.status,
+                    deletedAt: documentMedia.deletedAt,
+                    isExpired: sql<boolean>`(${documentMedia.expiresAt} is not null and ${documentMedia.expiresAt} <= now())`,
+                  })
+                  .from(documentMedia)
+                  .where(
+                    and(
+                      eq(documentMedia.spaceId, spaceId),
+                      inArray(documentMedia.id, uniqueExistingRefIds),
+                    ),
+                  );
+                const replacementByOldId = new Map<string, string>();
+                for (const row of refRows) {
+                  const isDead =
+                    row.deletedAt !== null ||
+                    row.status !== "ready" ||
+                    row.isExpired;
+                  if (!isDead || row.contentHash === null) continue;
+                  const replacementId = candidateMediaIdByHash.get(
+                    row.contentHash,
+                  );
+                  if (
+                    replacementId !== undefined &&
+                    replacementId.toLowerCase() !== row.id.toLowerCase()
+                  ) {
+                    replacementByOldId.set(row.id.toLowerCase(), replacementId);
+                  }
+                }
+                if (replacementByOldId.size > 0) {
+                  const mdRewrites = new Map<string, string>();
+                  for (const occ of scanMarkdownImageOccurrences(
+                    effectiveMarkdown,
+                    { includeSchemes: ["almetia-media:"] },
+                  )) {
+                    const match = MEDIA_REF_URI_RE.exec(occ.url);
+                    const oldId = match?.[1]?.toLowerCase();
+                    if (oldId === undefined) continue;
+                    const replacement = replacementByOldId.get(oldId);
+                    if (replacement !== undefined) {
+                      mdRewrites.set(occ.url, formatMediaRef(replacement));
+                    }
+                  }
+                  const repairedMarkdown =
+                    mdRewrites.size > 0
+                      ? rewriteMarkdownImageUrls(
+                          effectiveMarkdown,
+                          mdRewrites,
+                          { includeSchemes: ["almetia-media:"] },
+                        )
+                      : effectiveMarkdown;
+                  const repairedSanitizedHtml =
+                    effectiveSanitizedHtml === null
+                      ? null
+                      : effectiveSanitizedHtml ===
+                          sanitizePlainTextSnapshot(effectiveMarkdown)
+                            .sanitizedHtml
+                        ? sanitizePlainTextSnapshot(repairedMarkdown)
+                            .sanitizedHtml
+                        : repairHtmlImgMediaAttributes(
+                            effectiveSanitizedHtml,
+                            replacementByOldId,
+                          );
+                  if (
+                    repairedMarkdown !== effectiveMarkdown ||
+                    repairedSanitizedHtml !== effectiveSanitizedHtml
+                  ) {
+                    const repairedHash = createHash("sha256")
+                      .update(
+                        `${repairedMarkdown}\0${repairedSanitizedHtml ?? ""}`,
+                        "utf8",
+                      )
+                      .digest("hex");
+                    await tx
+                      .update(documentSnapshots)
+                      .set({
+                        markdownContent: repairedMarkdown,
+                        sanitizedHtml: repairedSanitizedHtml,
+                        contentHash: repairedHash,
+                      })
+                      .where(
+                        and(
+                          eq(documentSnapshots.spaceId, spaceId),
+                          eq(documentSnapshots.id, latestSnap.id),
+                          isNull(documentSnapshots.deletedAt),
+                        ),
+                      );
+                    effectiveMarkdown = repairedMarkdown;
+                    effectiveSanitizedHtml = repairedSanitizedHtml;
+                  }
+                }
+              }
+
+              const liveRefIdSet = new Set(
+                extractMediaRefIds(effectiveMarkdown, effectiveSanitizedHtml),
+              );
+              const referencedEntries: StagedMediaEntry[] = [];
+              for (const [
+                mediaId,
+                contentHash,
+              ] of candidateHashByMediaId.entries()) {
+                if (liveRefIdSet.has(mediaId.toLowerCase())) {
+                  referencedEntries.push({ mediaId, contentHash });
+                }
+              }
+              const sortedEntries = sortStagedMediaEntries(referencedEntries);
+              if (sortedEntries.length > 0) {
+                for (const entry of sortedEntries) {
+                  pendingStagedMediaLinks.push({
+                    documentId: matched.id,
+                    snapshotId: latestSnap.id,
+                    mediaId: entry.mediaId,
+                    contentHash: entry.contentHash,
+                  });
+                }
+                options?.onSnapshotCreated?.({
+                  documentId: matched.id,
+                  snapshotId: latestSnap.id,
+                  hasExternalMedia: false,
+                  embeddedMedia: [],
+                  stagedMediaIds: sortedEntries.map((e) => e.mediaId),
+                });
+              }
+            }
+          }
+        }
       }
     } else {
       const insertedDocs = await tx
@@ -654,25 +1146,64 @@ export async function persistImportBatch(
             options?.bodyFormat ??
             doc.contentFormat ??
             (normalizedBatch.sourceKind === "newsletter" ? "text" : "html");
-          const snapshotContent =
-            bodyFormat === "text"
-              ? sanitizePlainTextSnapshot(doc.htmlContent)
-              : {
-                  sanitizedHtml: sanitize(doc.htmlContent),
-                  markdownContent: sanitizeMarkdown(doc.htmlContent),
-                };
-          const { sanitizedHtml, markdownContent } = snapshotContent;
+          const {
+            sanitizedHtml,
+            markdownContent,
+            stagedMediaEntries,
+            remainingEmbeddedMedia,
+          } = buildSnapshotContentWithStagedMedia({
+            rawHtmlContent: doc.htmlContent,
+            bodyFormat,
+            sourceKind: normalizedBatch.sourceKind,
+            hasExplicitBodyFormat: options?.bodyFormat !== undefined,
+            sourceBaseUrl: doc.canonicalUrl ?? normalizedUrl,
+            embeddedMedia: doc.embeddedMedia ?? [],
+            stagedBatch: options?.stagedEmbeddedMedia,
+            hasSnapshotCallback: options?.onSnapshotCreated !== undefined,
+          });
+
           const snapshotHash = createHash("sha256")
             .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
             .digest("hex");
-          await tx.insert(documentSnapshots).values({
-            spaceId,
-            documentId,
-            markdownContent,
-            sanitizedHtml,
-            contentHash: snapshotHash,
-            extractedWith: normalizedBatch.sourceKind,
-          });
+          const insertedSnap = await tx
+            .insert(documentSnapshots)
+            .values({
+              spaceId,
+              documentId,
+              markdownContent,
+              sanitizedHtml,
+              contentHash: snapshotHash,
+              extractedWith: normalizedBatch.sourceKind,
+            })
+            .returning({ id: documentSnapshots.id });
+          const createdSnapshotId = insertedSnap[0]?.id;
+          if (createdSnapshotId !== undefined) {
+            if (stagedMediaEntries !== undefined) {
+              for (const entry of stagedMediaEntries) {
+                pendingStagedMediaLinks.push({
+                  documentId,
+                  snapshotId: createdSnapshotId,
+                  mediaId: entry.mediaId,
+                  contentHash: entry.contentHash,
+                });
+              }
+            }
+            options?.onSnapshotCreated?.({
+              documentId,
+              snapshotId: createdSnapshotId,
+              hasExternalMedia:
+                extractMarkdownImageUrls(markdownContent).length > 0 ||
+                (sanitizedHtml.length > 0 &&
+                  extractHtmlImageUrls(
+                    sanitizedHtml,
+                    doc.canonicalUrl ?? normalizedUrl,
+                  ).length > 0),
+              embeddedMedia: remainingEmbeddedMedia,
+              ...(stagedMediaEntries !== undefined
+                ? { stagedMediaIds: stagedMediaEntries.map((e) => e.mediaId) }
+                : {}),
+            });
+          }
           const docVectors = await embedTexts([
             `${doc.title}\n\n${markdownContent.slice(0, 6_000)}`,
           ]);
@@ -963,6 +1494,27 @@ export async function persistImportBatch(
           });
         }
       }
+    }
+  }
+
+  if (pendingStagedMediaLinks.length > 0) {
+    pendingStagedMediaLinks.sort(
+      (a, b) =>
+        a.contentHash.localeCompare(b.contentHash) ||
+        a.mediaId.localeCompare(b.mediaId) ||
+        a.documentId.localeCompare(b.documentId) ||
+        a.snapshotId.localeCompare(b.snapshotId),
+    );
+    for (const link of pendingStagedMediaLinks) {
+      await tx
+        .insert(documentMediaLinks)
+        .values({
+          spaceId,
+          mediaId: link.mediaId,
+          documentId: link.documentId,
+          snapshotId: link.snapshotId,
+        })
+        .onConflictDoNothing();
     }
   }
 
