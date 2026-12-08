@@ -832,7 +832,10 @@ function renderInlineMarkdown(
   const rendered = children
     .map((child) => renderInlineMarkdown(child, baseUrl, insideLink, options))
     .join("");
-  if (BLOCK_CONTAINER_TAGS.has(tag) || STRUCTURED_BLOCK_TAGS.has(tag)) {
+  if (
+    options?.legacyImageRendering !== true &&
+    (BLOCK_CONTAINER_TAGS.has(tag) || STRUCTURED_BLOCK_TAGS.has(tag))
+  ) {
     return ` ${rendered} `;
   }
   return rendered;

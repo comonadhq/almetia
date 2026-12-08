@@ -537,4 +537,26 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(parent?.embeddedMedia).toHaveLength(1);
     expect(parent?.htmlContent).toContain("![Figure One](almetia-cid:");
   });
+
+  test("preserves legacy fallback Document identity for no-Message-ID div newsletters without adding block spaces", () => {
+    const from = '"Research Desk" <editor@trusted.example>';
+    const subject = "Div Newsletter No Message ID";
+    const html = "<div>First</div><div>Second</div>";
+
+    const parsed = parseInboundNewsletter({
+      from,
+      to: ["abc2345678@inbox.almetia.com"],
+      subject,
+      html,
+    });
+
+    const expectedLegacyKey = createHash("sha256")
+      .update(`${from}\0${subject}\0FirstSecond`, "utf8")
+      .digest("hex")
+      .slice(0, 24);
+    expect(parsed.batch.documents[0]?.externalId).toBe(
+      `newsletter:${expectedLegacyKey}`,
+    );
+    expect(parsed.batch.documents[0]?.htmlContent).toBe("First\n\nSecond");
+  });
 });
