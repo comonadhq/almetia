@@ -4378,4 +4378,130 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       expect(forcedBatch1.rehostedCount).toBe(1);
     }
   });
+
+  test("resumes at a recoverable YouTube thumbnail on first force retry when inline image shares the same URL and succeeds in the cap-ending batch", async () => {
+    const validPng = makeRealPng(16, 16, 0xbe);
+    const thumbPng = makeRealPng(16, 16, 0xbf);
+    const sharedThumbUrl = "https://cdn.example/shared-yt-thumb.png";
+    const storage = createInMemoryStorage();
+    const parts: string[] = [];
+    for (let i = 0; i < 799; i += 1) {
+      parts.push(`![Dead ${i}](https://cdn.example/ytcap404-${i}.png)`);
+    }
+    parts.push("![Good Mid](https://cdn.example/ytcap-good-mid.png)");
+    parts.push("![Dead 799](https://cdn.example/ytcap404-799.png)");
+    parts.push(`![Inline Thumb](${sharedThumbUrl})`);
+
+    const doc = await seedSpaceDocSnap({
+      kind: "video",
+      markdown: parts.join("\n\n"),
+      sanitizedHtml: null,
+      metadata: {
+        provider: "youtube",
+        thumbnailUrl: sharedThumbUrl,
+      },
+    });
+
+    let sharedThumbAttempts = 0;
+    const fetchBinary = async (url: string) => {
+      if (url.includes("ytcap404-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 404",
+          retryable: false,
+        });
+      }
+      if (url === sharedThumbUrl) {
+        sharedThumbAttempts += 1;
+        if (sharedThumbAttempts === 2) {
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        }
+        return {
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: thumbPng,
+        };
+      }
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: validPng,
+      };
+    };
+
+    for (let batch = 0; batch < 17; batch += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        { spaceDb, storage: storage.client, concurrency: 1, fetchBinary },
+      );
+      expect(out.status).toBe(batch < 16 ? "partial" : "done");
+    }
+    expect(sharedThumbAttempts).toBe(2);
+
+    const [docAfterCap] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(
+      parseMediaRehostState(docAfterCap?.metadata)?.transientScanCursor,
+    ).toBe(800);
+
+    const forcedClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      force: true,
+    });
+    expect(forcedClaim.claimed).toBe(true);
+    if (!forcedClaim.claimed) return;
+
+    const forcedBatch1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: forcedClaim.claimToken,
+      },
+      { spaceDb, storage: storage.client, concurrency: 1, fetchBinary },
+    );
+    expect(sharedThumbAttempts).toBe(3);
+    expect(
+      forcedBatch1.status === "done" || forcedBatch1.status === "partial",
+    ).toBe(true);
+    if (forcedBatch1.status === "done" || forcedBatch1.status === "partial") {
+      expect(forcedBatch1.rehostedCount).toBe(1);
+    }
+
+    const [docAfterForce] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    const meta = docAfterForce?.metadata;
+    expect(
+      typeof meta === "object" &&
+        meta !== null &&
+        "thumbnailMediaId" in meta &&
+        typeof meta.thumbnailMediaId === "string",
+    ).toBe(true);
+  });
 });
