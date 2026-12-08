@@ -1680,4 +1680,55 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       expect(snap?.sanitizedHtml).not.toContain("<img");
     }
   });
+
+  test("preserves blockquotes, headings, and normalized images when Readwise imports blockquoted mixed HTML and Markdown", async () => {
+    const quotedMixed = [
+      "> <div>",
+      '> <img src="p.png" alt="Figure">',
+      ">",
+      "> # Keep Heading",
+      ">",
+      "> </div>",
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-quoted-mixed-1",
+          title: "Quoted Mixed HTML Readwise",
+          source_url: "https://example.test/posts/quoted/",
+          category: "article",
+          location: "new",
+          html_content: quotedMixed,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    expect(target.hasExternalMedia).toBe(true);
+    const [snap] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId)),
+    );
+    expect(snap?.markdownContent).not.toContain("&gt;");
+    expect(snap?.markdownContent).toContain(
+      "> ![Figure](https://example.test/posts/quoted/p.png)",
+    );
+    expect(snap?.markdownContent).toContain("> # Keep Heading");
+  });
 });

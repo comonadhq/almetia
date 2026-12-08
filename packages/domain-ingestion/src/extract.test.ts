@@ -2987,4 +2987,155 @@ describe("@almetia/domain-ingestion", () => {
       expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([]);
     }
   });
+
+  test("preserves blockquotes, headings, and rehostable images around raw HTML during sanitizeMarkdown while still stripping quoted scripts", () => {
+    const quotedMixed = [
+      "> <div>",
+      '> <img src="p.png" alt="Figure">',
+      ">",
+      "> # Keep Heading",
+      ">",
+      "> </div>",
+    ].join("\n");
+    const nestedQuotedMixed = [
+      "> > <div>",
+      '> > <img src="p.png" alt="Figure">',
+      "> >",
+      "> > # Keep Heading",
+      "> >",
+      "> > </div>",
+    ].join("\n");
+    const quotedWithFence = [
+      "> <div>",
+      ">",
+      "> ```html",
+      "> <script>literal()</script>",
+      "> ```",
+      ">",
+      "> # Keep Heading",
+      ">",
+      "> </div>",
+    ].join("\n");
+    const listQuotedMixed = [
+      "- > <div>",
+      '  > <img src="p.png" alt="Figure">',
+      "  >",
+      "  > # Keep Heading",
+      "  >",
+      "  > </div>",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Quoted Mixed HTML RSS</title>
+          <item>
+            <guid>urn:rss:quoted-mixed:1</guid>
+            <title>Quoted Mixed</title>
+            <description><![CDATA[${quotedMixed}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:quoted-mixed:2</guid>
+            <title>Nested Quoted Mixed</title>
+            <description><![CDATA[${nestedQuotedMixed}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:quoted-mixed:3</guid>
+            <title>Quoted With Fence</title>
+            <description><![CDATA[${quotedWithFence}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:quoted-mixed:4</guid>
+            <title>List Quoted Mixed</title>
+            <description><![CDATA[${listQuotedMixed}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/base/feed.xml");
+
+    const expectedCases: readonly (readonly [number, string])[] = [
+      [
+        0,
+        [
+          "> <div></div>",
+          ">",
+          "> ![Figure](https://example.test/base/p.png)",
+          ">",
+          "> # Keep Heading",
+        ].join("\n"),
+      ],
+      [
+        1,
+        [
+          "> > <div></div>",
+          "> >",
+          "> > ![Figure](https://example.test/base/p.png)",
+          "> >",
+          "> > # Keep Heading",
+        ].join("\n"),
+      ],
+      [
+        3,
+        [
+          "- > <div></div>",
+          "  >",
+          "  > ![Figure](https://example.test/base/p.png)",
+          "  >",
+          "  > # Keep Heading",
+        ].join("\n"),
+      ],
+    ];
+    for (const [entryIdx, expectedMarkdown] of expectedCases) {
+      const entry = parsed.entries[entryIdx];
+      expect(entry).toBeDefined();
+      if (entry === undefined) continue;
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(cleanedMarkdown).toBe(expectedMarkdown);
+      expect(sanitizeMarkdown(cleanedMarkdown)).toBe(cleanedMarkdown);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/base/p.png",
+      ]);
+      const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
+      const rewritten = rewriteMarkdownPreservingParity(
+        cleanedMarkdown,
+        new Map([["https://example.test/base/p.png", ref]]),
+      );
+      expect(rewritten.paritySkipped).toEqual([]);
+      expect(rewritten.applied.size).toBe(1);
+    }
+
+    const fenceEntry = parsed.entries[2];
+    expect(fenceEntry).toBeDefined();
+    if (fenceEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(fenceEntry);
+      expect(cleanedMarkdown).not.toContain("&gt;");
+      expect(cleanedMarkdown).toContain(
+        "> ```html\n> <script>literal()</script>\n> ```",
+      );
+      expect(cleanedMarkdown).toContain("> # Keep Heading");
+      expect(sanitizeMarkdown(cleanedMarkdown)).toBe(cleanedMarkdown);
+    }
+
+    const quotedScript = [
+      "> <script>",
+      ">",
+      "> alert(1)",
+      ">",
+      "> </script>",
+      ">",
+      "> Safe quoted text",
+    ].join("\n");
+    expect(sanitizeMarkdown(quotedScript)).toBe("> Safe quoted text");
+
+    const scriptWithGtLine = [
+      "<script>",
+      "> alert(1)",
+      "</script>",
+      "",
+      "After script",
+    ].join("\n");
+    expect(sanitizeMarkdown(scriptWithGtLine)).toBe("After script");
+
+    const inlineCodeBeforeGt = "`code`> <em>hi</em>";
+    expect(sanitizeMarkdown(inlineCodeBeforeGt)).toBe("`code`&gt; <em>hi</em>");
+  });
 });
