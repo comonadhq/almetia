@@ -1031,6 +1031,12 @@ function collectHtmlMarkdownBlocks(
       flushInline();
       const fenced = formatCodeFence(child.textContent ?? "");
       if (fenced.length > 0) blocks.push(fenced);
+      if (typeof child.querySelectorAll === "function") {
+        for (const img of child.querySelectorAll("img")) {
+          const imageMd = formatMarkdownImage(img, baseUrl, options);
+          if (imageMd.length > 0) blocks.push(imageMd);
+        }
+      }
       continue;
     }
     if (tag === "table") {

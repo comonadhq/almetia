@@ -1445,4 +1445,31 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
     expect(res.markdownBody).toContain(`![Figure 1](${placeholder})`);
     expect(res.markdownBody).not.toContain("etc/passwd");
   });
+
+  test("extracts EPUB chapter-relative images nested inside pre blocks into embeddedMedia", () => {
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Pre Image Monograph</dc:title></metadata><manifest><item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const xhtml = `<html><body><h1>Chapter 1</h1><pre>Output\n<img src="../images/fig (1).png" alt="Figure 1" /></pre></body></html>`;
+    const epubBytes = buildZipBuffer([
+      { name: "META-INF/container.xml", content: containerXml },
+      { name: "OEBPS/content.opf", content: opf },
+      { name: "OEBPS/text/ch1.xhtml", content: xhtml },
+      { name: "OEBPS/images/fig (1).png", content: pngBytes },
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "pre-illustrated.epub",
+      contentType: "application/epub+zip",
+      bytes: epubBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.embeddedMedia).toHaveLength(1);
+    const placeholder = res.embeddedMedia?.[0]?.placeholderUri ?? "";
+    expect(res.markdownBody).toContain("Output");
+    expect(res.markdownBody).toContain(`![Figure 1](${placeholder})`);
+  });
 });

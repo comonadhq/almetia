@@ -412,4 +412,18 @@ describe("Inbound newsletter connector", () => {
       "![Sci Density](https://cdn.example/two.png)",
     );
   });
+
+  test("preserves img elements nested inside pre blocks during newsletter HTML conversion", () => {
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Pre Image Test",
+      html: '<pre>Output\n<img src="https://example.com/a.png" alt="Figure"></pre>',
+      messageId: "<msg-pre-img@example.com>",
+    });
+    expect(parsed.markdownBody).toContain("Output");
+    expect(parsed.markdownBody).toContain(
+      "![Figure](https://example.com/a.png)",
+    );
+  });
 });
