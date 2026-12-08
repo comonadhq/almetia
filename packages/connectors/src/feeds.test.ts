@@ -1269,7 +1269,20 @@ After.]]></description>
       "",
       'After <img src="https://cdn.example/feed.png" alt="Chart">',
     ].join("\n");
-    const htmlWithBlankLineInsideFigure = [
+    const pureHtmlWithBlankLines = [
+      "<div>",
+      "",
+      "#1 Product Launch",
+      "",
+      "<p>Intro</p>",
+      "",
+      "<figure>",
+      "",
+      '<img src="https://cdn.example/hero.png" alt="Chart">',
+      "</figure>",
+      "</div>",
+    ].join("\n");
+    const htmlWithBlankLineAndMarkdownHeading = [
       "<div>",
       "",
       "#1 Product Launch",
@@ -1287,7 +1300,10 @@ After.]]></description>
     const standaloneImg = '<img src="https://cdn.example/solo.png" alt="Solo">';
 
     expect(looksLikeHtmlFragment(markdownWithCodeAndImg)).toBe(false);
-    expect(looksLikeHtmlFragment(htmlWithBlankLineInsideFigure)).toBe(true);
+    expect(looksLikeHtmlFragment(pureHtmlWithBlankLines)).toBe(true);
+    expect(looksLikeHtmlFragment(htmlWithBlankLineAndMarkdownHeading)).toBe(
+      false,
+    );
     expect(looksLikeHtmlFragment(standaloneImg)).toBe(true);
 
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
@@ -1303,7 +1319,7 @@ After.]]></description>
           <item>
             <guid>urn:rss:html-figure-hash:2</guid>
             <title>HTML Figure With Blank Line</title>
-            <description><![CDATA[${htmlWithBlankLineInsideFigure}]]></description>
+            <description><![CDATA[${htmlWithBlankLineAndMarkdownHeading}]]></description>
           </item>
         </channel>
       </rss>`;
@@ -1317,6 +1333,7 @@ After.]]></description>
         "After ![Chart](https://cdn.example/feed.png)",
       ].join("\n"),
     );
+    expect(parsed.entries[1]?.markdownBody).toContain("# Overview");
     expect(parsed.entries[1]?.markdownBody).toContain(
       "![Chart](https://cdn.example/hero.png)",
     );
@@ -1387,7 +1404,9 @@ After.]]></description>
     const htmlWithQuotedClosingDiv = [
       '<div data-example="</div>">',
       "",
-      "# Overview",
+      "First paragraph.",
+      "",
+      "Second paragraph.",
       "",
       '<img src="https://cdn.example/hero.png" alt="Hero">',
       "</div>",
@@ -2816,5 +2835,69 @@ After.]]></description>
     expect(micromark(md, { allowDangerousHtml: true })).toBe(
       micromark(tightListFence, { allowDangerousHtml: true }),
     );
+  });
+
+  test("preserves Markdown headings inside picture and leading div HTML wrappers while keeping images rehostable", () => {
+    const pictureWithHeading = [
+      "# Top",
+      "",
+      '<picture><img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</picture>",
+    ].join("\n");
+    const leadingDivWithHeading = [
+      '<div><img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</div>",
+    ].join("\n");
+    const nestedFigurePictureWithHeading = [
+      "# Top",
+      "",
+      '<figure><picture><img src="p.png" alt="Figure">',
+      "",
+      "# Keep Heading",
+      "",
+      "</picture></figure>",
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(leadingDivWithHeading)).toBe(false);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Mixed HTML Heading RSS</title>
+          <link>https://example.test/base/</link>
+          <item>
+            <guid>urn:rss:mixed-html-heading:1</guid>
+            <title>Picture With Heading</title>
+            <description><![CDATA[${pictureWithHeading}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:mixed-html-heading:2</guid>
+            <title>Leading Div With Heading</title>
+            <description><![CDATA[${leadingDivWithHeading}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:mixed-html-heading:3</guid>
+            <title>Nested Figure Picture With Heading</title>
+            <description><![CDATA[${nestedFigurePictureWithHeading}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/base/feed.xml");
+    for (const entry of parsed.entries) {
+      const html = micromark(entry.markdownBody, { allowDangerousHtml: true });
+      expect(html).toContain("<h1>Keep Heading</h1>");
+      expect(html).toContain(
+        '<img src="https://example.test/base/p.png" alt="Figure"',
+      );
+      expect(
+        scanCommonMarkImageOccurrences(entry.markdownBody).map((o) => o.url),
+      ).toEqual(["https://example.test/base/p.png"]);
+    }
   });
 });

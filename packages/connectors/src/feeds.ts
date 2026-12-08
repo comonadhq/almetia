@@ -2654,6 +2654,10 @@ export function looksLikeHtmlFragment(input: string): boolean {
       }
       continue;
     }
+    if (MARKDOWN_SYNTAX_TOKEN_TYPES.has(token.type)) {
+      hasMarkdownSyntax = true;
+      continue;
+    }
     if (openHtmlContainerDepth > 0) continue;
     if (token.type === "paragraph") {
       if (lastTopBlock === "paragraph") {
@@ -2670,9 +2674,6 @@ export function looksLikeHtmlFragment(input: string): boolean {
         hasNonHtmlIndentedCode = true;
       }
       continue;
-    }
-    if (MARKDOWN_SYNTAX_TOKEN_TYPES.has(token.type)) {
-      hasMarkdownSyntax = true;
     }
   }
 
@@ -2959,12 +2960,23 @@ const SPAN_MARKDOWN_SYNTAX_TOKENS: ReadonlySet<string> = new Set([
   "hardBreakEscape",
 ]);
 
-function hasMarkdownSyntaxInHtmlSpan(cleanSpan: string): boolean {
+function hasMarkdownSyntaxInHtmlSpan(
+  cleanSpan: string,
+  allowHtmlIndentedCode = false,
+): boolean {
   const { events } = tokenizeCommonMark(
     maskClosedRawTextHtmlOutsideCode(cleanSpan, false),
   );
-  for (const [kind, token] of events) {
-    if (kind === "enter" && SPAN_MARKDOWN_SYNTAX_TOKENS.has(token.type)) {
+  for (const [kind, token, ctx] of events) {
+    if (kind !== "enter") continue;
+    if (token.type === "codeIndented" && allowHtmlIndentedCode) {
+      const codeHtml = scanHtmlTagsInToken(ctx.sliceSerialize(token), 0);
+      if (codeHtml.hasBlockTag || codeHtml.hasInlineTag) {
+        continue;
+      }
+      return true;
+    }
+    if (SPAN_MARKDOWN_SYNTAX_TOKENS.has(token.type)) {
       return true;
     }
   }
@@ -3100,12 +3112,19 @@ function findBalancedHtmlElementEnd(
           nonIndentedCodeSkipRanges,
         );
         if (nestedPicture !== null) {
-          if (nestedPicture.hasLiveImg) {
-            hasLiveImg = true;
+          const nestedClean = stripBlockquoteContinuations(
+            markdown.slice(pos, nestedPicture.end),
+            bqDepth,
+            allowListIndent,
+          );
+          if (!hasMarkdownSyntaxInHtmlSpan(nestedClean, true)) {
+            if (nestedPicture.hasLiveImg) {
+              hasLiveImg = true;
+            }
+            blankAllowedRanges.push({ start: tag.end, end: nestedPicture.end });
+            pos = nestedPicture.end;
+            continue;
           }
-          blankAllowedRanges.push({ start: tag.end, end: nestedPicture.end });
-          pos = nestedPicture.end;
-          continue;
         }
       }
       if (tag.name === "img" && tag.kind !== "close") {
@@ -3156,7 +3175,7 @@ function findBalancedWrapperElementEnd(
   allowListIndent: boolean,
 ): { readonly end: number; readonly hasLiveImg: boolean } | null {
   if (tagName === "picture") {
-    return findBalancedHtmlElementEnd(
+    const pictureMatch = findBalancedHtmlElementEnd(
       markdown,
       openTagEnd,
       tagName,
@@ -3166,6 +3185,14 @@ function findBalancedWrapperElementEnd(
       true,
       nonIndentedCodeSkipRanges,
     );
+    if (pictureMatch === null) return null;
+    const cleanPicture = stripBlockquoteContinuations(
+      markdown.slice(openTagStart, pictureMatch.end),
+      bqDepth,
+      allowListIndent,
+    );
+    if (hasMarkdownSyntaxInHtmlSpan(cleanPicture, true)) return null;
+    return pictureMatch;
   }
   const contiguous = findBalancedHtmlElementEnd(
     markdown,
