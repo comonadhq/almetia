@@ -1234,4 +1234,28 @@ After.]]></description>
       "https://cdn.example/figure%20(2026)%20one.png?signature=exact&expires=2000",
     ]);
   });
+
+  test("preserves multi-blank-line spacing inside unrelated fenced and indented code blocks when pruning reference image definitions", () => {
+    const fencedBlock = "```txt\nline 1\n\n\nline 2\n```";
+    const indentedBlock = "    code 1\n\n\n    code 2";
+    const markdown = [
+      fencedBlock,
+      "",
+      indentedBlock,
+      "",
+      "![Figure][fig]",
+      "",
+      "[fig]: https://cdn.example/figure.png",
+      "",
+      "After.",
+    ].join("\n");
+
+    const normalized = normalizeCommonMarkReferenceImages(markdown, () => true);
+    expect(normalized).toContain(fencedBlock);
+    expect(normalized).toContain(indentedBlock);
+    expect(normalized).toContain(
+      "![Figure](https://cdn.example/figure.png)\n\nAfter.",
+    );
+    expect(normalized).not.toContain("[fig]:");
+  });
 });

@@ -2393,4 +2393,39 @@ describe("@almetia/domain-ingestion", () => {
     expect(result.markdown).toContain(`![Figure](${ref1})`);
     expect(result.markdown).toContain(`![Signed](${ref2})`);
   });
+
+  test("preserves multiple blank lines inside unrelated fenced and indented code blocks during reference cleanup and placeholder stripping", () => {
+    const fencedBlock = "```txt\nfirst line\n\n\nsecond line\n```";
+    const indentedBlock = "    code line 1\n\n\n    code line 2";
+    const withRef = [
+      fencedBlock,
+      "",
+      indentedBlock,
+      "",
+      "![Figure][fig]",
+      "",
+      "[fig]: https://cdn.example/figure.png",
+      "",
+      "After.",
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(withRef);
+    expect(cleaned).toContain(fencedBlock);
+    expect(cleaned).toContain(indentedBlock);
+    expect(cleaned).toContain(
+      "![Figure](https://cdn.example/figure.png)\n\nAfter.",
+    );
+    expect(cleaned).not.toContain("[fig]:");
+
+    const withPlaceholder = [
+      fencedBlock,
+      "",
+      "![](almetia-cid:missing-1)",
+      "",
+      "Trailing paragraph.",
+    ].join("\n");
+    const stripped = stripUnresolvedEmbeddedImagePlaceholders(withPlaceholder);
+    expect(stripped).toContain(fencedBlock);
+    expect(stripped).toBe(`${fencedBlock}\n\nTrailing paragraph.`);
+  });
 });

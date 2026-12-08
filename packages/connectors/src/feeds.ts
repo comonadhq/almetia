@@ -1079,10 +1079,20 @@ export function normalizeCommonMarkReferenceImages(
     } else if (working[end] === "\n") {
       end += 1;
     }
+    if (pruned.length === 0 || /(?:^|\r?\n)[ \t]*\r?\n$/.test(pruned)) {
+      while (end < working.length) {
+        const blank = /^[ \t]*\r?\n/.exec(working.slice(end));
+        if (blank === null) break;
+        end += blank[0].length;
+      }
+    }
     cursor = end;
   }
-  pruned += working.slice(cursor);
-  return pruned.replace(/\n{3,}/g, "\n\n");
+  const tail = working.slice(cursor);
+  if (tail.length === 0) {
+    return pruned.replace(/(?:\r?\n[ \t]*)+$/, "");
+  }
+  return pruned + tail;
 }
 
 const KNOWN_HTML_TAG_NAMES: ReadonlySet<string> = new Set([

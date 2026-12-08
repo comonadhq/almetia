@@ -2128,16 +2128,34 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
   for (const occ of occurrences) {
     if (occ.fullStart < cursor) continue;
     out += markdown.slice(cursor, occ.fullStart);
+    let replacement = "";
     if (occ.labelEnd >= occ.fullStart + 2 && occ.labelEnd < occ.destStart) {
       const rawAlt = markdown
         .slice(occ.fullStart + 2, occ.labelEnd)
         .replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
-      out += rawAlt.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
+      replacement = rawAlt.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
     }
-    cursor = occ.fullEnd;
+    out += replacement;
+    let end = occ.fullEnd;
+    if (
+      replacement.length === 0 &&
+      (out.length === 0 || out.endsWith("\n")) &&
+      (markdown[end] === "\n" ||
+        (markdown[end] === "\r" && markdown[end + 1] === "\n"))
+    ) {
+      end += markdown[end] === "\r" ? 2 : 1;
+      if (out.length === 0 || /(?:^|\r?\n)[ \t]*\r?\n$/.test(out)) {
+        while (end < markdown.length) {
+          const blank = /^[ \t]*\r?\n/.exec(markdown.slice(end));
+          if (blank === null) break;
+          end += blank[0].length;
+        }
+      }
+    }
+    cursor = end;
   }
   out += markdown.slice(cursor);
-  return trimMarkdownEdges(out.replace(/\n{3,}/g, "\n\n"));
+  return trimMarkdownEdges(out);
 }
 
 export function rewriteMarkdownImageUrls(
