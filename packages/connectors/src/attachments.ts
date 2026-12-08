@@ -3556,14 +3556,43 @@ type EpubXhtmlFrame =
       readonly previous: readonly (readonly [string, string | undefined])[];
     };
 
-function escapeEpubXhtmlTextToHtml(text: string, isCdata: boolean): string {
-  const decoded = isCdata
-    ? text
-    : text.replace(/&([A-Za-z][A-Za-z0-9]*);/g, (full, name: string) => {
-        const ref = decodeNamedCharacterReference(name);
-        return ref !== false ? ref : full;
-      });
-  return decoded
+const EPUB_XML_PREDEFINED_ENTITIES = new Set([
+  "amp",
+  "lt",
+  "gt",
+  "quot",
+  "apos",
+]);
+
+function decodeEpubXhtmlNamedEntitiesForXml(rawXml: string): string {
+  if (!rawXml.includes("&")) return rawXml;
+  return rawXml.replace(
+    /(<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<!(?:DOCTYPE|doctype)\b[^[>]*(?:\[[\s\S]*?\])?[^>]*>|<\?[\s\S]*?\?>)|&([A-Za-z][A-Za-z0-9]*);/g,
+    (
+      full,
+      protectedSeg: string | undefined,
+      entityName: string | undefined,
+    ) => {
+      if (
+        protectedSeg !== undefined ||
+        entityName === undefined ||
+        EPUB_XML_PREDEFINED_ENTITIES.has(entityName)
+      ) {
+        return full;
+      }
+      const decoded = decodeNamedCharacterReference(entityName);
+      if (decoded === false) {
+        return full;
+      }
+      return Array.from(decoded)
+        .map((ch) => `&#x${(ch.codePointAt(0) ?? 0).toString(16)};`)
+        .join("");
+    },
+  );
+}
+
+function escapeEpubXhtmlTextToHtml(text: string): string {
+  return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
@@ -3584,7 +3613,8 @@ function normalizeEpubXhtmlChapter(
   if (!/\bxmlns(?::[^\s=/>"']+)?\s*=/i.test(rawXml)) {
     return { ok: true, html: rawXml };
   }
-  const doc = parser.parseFromString(rawXml, "text/xml");
+  const xmlWithDecodedEntities = decodeEpubXhtmlNamedEntitiesForXml(rawXml);
+  const doc = parser.parseFromString(xmlWithDecodedEntities, "text/xml");
   const root: XmlNodeLike | null = doc.documentElement ?? doc;
   if (root === null) {
     return { ok: true, html: rawXml };
@@ -3642,9 +3672,7 @@ function normalizeEpubXhtmlChapter(
     }
 
     if (node.nodeType === 3 || node.nodeType === 4) {
-      out.push(
-        escapeEpubXhtmlTextToHtml(node.nodeValue ?? "", node.nodeType === 4),
-      );
+      out.push(escapeEpubXhtmlTextToHtml(node.nodeValue ?? ""));
       continue;
     }
 

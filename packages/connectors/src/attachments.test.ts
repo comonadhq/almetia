@@ -1646,4 +1646,37 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       "almetia-epub-asset:figure.png",
     );
   });
+
+  test("decodes EPUB 2 XHTML named entities in image attributes while keeping escaped entities and CDATA literal", () => {
+    const cafePng = makeTestPng(4, 4);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB 2 Entities Book</dc:title></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter = `<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Caf&eacute;</title></head><body><p>Before <img src="caf&eacute;.png" alt="Caf&eacute;"/> after.</p><p><img src="caf&#233;.png" alt="Chart&nbsp;2"/></p><p>Literal &amp;nbsp; and <![CDATA[&eacute;]]></p></body></html>`;
+
+    const res = extractEmailAttachment({
+      filename: "epub2-entities.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "content.opf", content: opf },
+        { name: "chapter.xhtml", content: chapter },
+        { name: "café.png", content: cafePng },
+      ]),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toBe(
+      [
+        "Before ![Café](almetia-epub-asset:caf%C3%A9.png) after.",
+        "![Chart 2](almetia-epub-asset:caf%C3%A9.png)",
+        "Literal &nbsp; and &eacute;",
+      ].join("\n\n"),
+    );
+    expect(res.embeddedMedia).toHaveLength(1);
+    expect(res.embeddedMedia?.[0]?.placeholderUri).toBe(
+      "almetia-epub-asset:caf%C3%A9.png",
+    );
+  });
 });
