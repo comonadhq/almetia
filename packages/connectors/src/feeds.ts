@@ -5,8 +5,10 @@ import { DOMParser, parseHTML } from "linkedom";
 import { parse, postprocess, preprocess } from "micromark";
 import {
   escapeMarkdownImageDestination,
+  type HtmlImageCandidateSnapshot,
   htmlToCleanMarkdown,
   parseValidSrcsetCandidates,
+  selectHtmlImageFromSnapshot,
 } from "./newsletter";
 
 export interface ParsedFeedEntry {
@@ -322,28 +324,74 @@ function countWords(text: string): number {
 
 type EntryBodyFormat = "auto" | "text" | "html";
 
+function recordEmittedSnapshotCandidateUrls(
+  snapshot: HtmlImageCandidateSnapshot,
+  baseUrl: string | undefined,
+  target: Set<string>,
+): void {
+  if (selectHtmlImageFromSnapshot(snapshot, baseUrl).resolvedSrc === null) {
+    return;
+  }
+  const add = (raw: string | null | undefined) => {
+    const normalized = normalizeHttpUrl(raw, baseUrl);
+    if (normalized !== null) {
+      target.add(normalized);
+    }
+  };
+  add(snapshot.imgSrc);
+  for (const url of snapshot.pictureSourceUrls) add(url);
+  for (const url of snapshot.lazySrcsetUrls) add(url);
+  for (const url of snapshot.fallbackAttrs) add(url);
+  if (snapshot.nativeSrcset !== null) {
+    for (const candidate of parseValidSrcsetCandidates(snapshot.nativeSrcset)) {
+      add(candidate.url);
+    }
+  }
+}
+
 function normalizeEntryBody(
   rawHtmlOrText: string | null,
   format: EntryBodyFormat = "auto",
   baseUrl?: string,
-): string {
-  if (rawHtmlOrText === null) return "";
+): {
+  readonly markdown: string;
+  readonly coveredImageUrls: ReadonlySet<string>;
+} {
+  const coveredImageUrls = new Set<string>();
+  if (rawHtmlOrText === null) return { markdown: "", coveredImageUrls };
   const normalized = trimMarkdownEdges(rawHtmlOrText);
-  if (normalized.length === 0) return "";
+  if (normalized.length === 0) return { markdown: "", coveredImageUrls };
+  const onImageSnapshot = (snapshot: HtmlImageCandidateSnapshot) => {
+    recordEmittedSnapshotCandidateUrls(snapshot, baseUrl, coveredImageUrls);
+  };
   if (format === "html") {
-    return htmlToCleanMarkdown(normalized.trim(), baseUrl, {
-      escapeLiteralHtml: true,
-    });
+    return {
+      markdown: htmlToCleanMarkdown(normalized.trim(), baseUrl, {
+        escapeLiteralHtml: true,
+        onImageSnapshot,
+      }),
+      coveredImageUrls,
+    };
   }
   if (format === "auto") {
     if (looksLikeHtmlFragment(normalized)) {
-      return htmlToCleanMarkdown(normalized.trim(), baseUrl, {
-        escapeLiteralHtml: true,
-      });
+      return {
+        markdown: htmlToCleanMarkdown(normalized.trim(), baseUrl, {
+          escapeLiteralHtml: true,
+          onImageSnapshot,
+        }),
+        coveredImageUrls,
+      };
     }
-    return normalizeMixedMarkdownImages(normalized, baseUrl);
+    return {
+      markdown: resolveRelativeMarkdownImageUrls(
+        convertInlineHtmlImagesToMarkdown(normalized, baseUrl, onImageSnapshot),
+        baseUrl,
+      ),
+      coveredImageUrls,
+    };
   }
-  return normalized;
+  return { markdown: normalized, coveredImageUrls };
 }
 
 const MAX_INLINE_ENTRY_KEY_LENGTH = 512;
@@ -3968,6 +4016,7 @@ function findContiguousHtmlBlockRunWithImg(
 function convertInlineHtmlImagesToMarkdown(
   markdown: string,
   baseUrl?: string,
+  onImageSnapshot?: (snapshot: HtmlImageCandidateSnapshot) => void,
 ): string {
   if (!/<img\b/i.test(markdown)) return markdown;
   const { events, offsetShift } = tokenizeCommonMark(
@@ -4132,6 +4181,7 @@ function convertInlineHtmlImagesToMarkdown(
             );
             const converted = htmlToCleanMarkdown(cleanSpan, baseUrl, {
               escapeLiteralHtml: true,
+              ...(onImageSnapshot !== undefined ? { onImageSnapshot } : {}),
             });
             const flowBreak = buildPrecedingHtmlFlowBreak(
               markdown,
@@ -4161,6 +4211,7 @@ function convertInlineHtmlImagesToMarkdown(
           );
           const converted = htmlToCleanMarkdown(cleanTag, baseUrl, {
             escapeLiteralHtml: true,
+            ...(onImageSnapshot !== undefined ? { onImageSnapshot } : {}),
           });
           const flowBreak = buildPrecedingHtmlFlowBreak(
             markdown,
@@ -4291,10 +4342,16 @@ function prependFeedMediaImages(
   markdownBody: string,
   mediaUrls: readonly string[],
   skipBodyScan = false,
+  extraExistingUrls?: ReadonlySet<string>,
 ): string {
   const existingImageUrls = skipBodyScan
     ? new Set<string>()
-    : extractMarkdownImageDestinations(markdownBody);
+    : new Set(extractMarkdownImageDestinations(markdownBody));
+  if (!skipBodyScan && extraExistingUrls !== undefined) {
+    for (const url of extraExistingUrls) {
+      existingImageUrls.add(url);
+    }
+  }
   const toAdd = mediaUrls.filter((url) => !existingImageUrls.has(url));
   if (toAdd.length === 0) return markdownBody;
   const imgLines = toAdd
@@ -4349,11 +4406,12 @@ export function parseFeedDocument(
       const summaryRaw = firstChildRawText(item, ["description"]);
       const hasFullTag = fullContentRaw !== null && fullContentRaw.length > 0;
       const baseForEntry = itemUrl ?? siteUrl ?? feedUrl;
-      const baseMarkdownBody = normalizeEntryBody(
+      const normalizedBody = normalizeEntryBody(
         hasFullTag ? fullContentRaw : summaryRaw,
         "auto",
         baseForEntry,
       );
+      const baseMarkdownBody = normalizedBody.markdown;
       const mediaImageUrls = extractFeedEntryMediaImageUrls(item, feedUrl, {
         format: "rss",
         allowUnqualifiedAtomDefault: false,
@@ -4362,6 +4420,8 @@ export function parseFeedDocument(
       const markdownBody = prependFeedMediaImages(
         baseMarkdownBody,
         mediaImageUrls,
+        false,
+        normalizedBody.coveredImageUrls,
       );
       const wordCount = countWords(baseMarkdownBody);
       const entryKey = deriveEntryKey(guid, itemUrl, itemTitle, publishedAt);
@@ -4470,10 +4530,11 @@ export function parseFeedDocument(
             : defaultBodyBaseUrl;
       const isExplicitPlainText =
         chosenBody !== null && chosenBody.format === "text";
-      const baseMarkdownBody =
+      const normalizedBody =
         chosenBody !== null
           ? normalizeEntryBody(chosenBody.value, chosenBody.format, bodyBaseUrl)
-          : "";
+          : { markdown: "", coveredImageUrls: new Set<string>() };
+      const baseMarkdownBody = normalizedBody.markdown;
       const mediaImageUrls = extractFeedEntryMediaImageUrls(entry, feedUrl, {
         format: "atom",
         allowUnqualifiedAtomDefault: allowUnqualifiedDefault,
@@ -4482,6 +4543,7 @@ export function parseFeedDocument(
         baseMarkdownBody,
         mediaImageUrls,
         isExplicitPlainText,
+        normalizedBody.coveredImageUrls,
       );
       const wordCount = countWords(baseMarkdownBody);
       const entryKey = deriveEntryKey(

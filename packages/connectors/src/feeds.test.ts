@@ -3440,4 +3440,49 @@ After.]]></description>
       "![Figure](https://images.example.test/real.png)\n\n![Half](https://images.example.test/half.png)\n\n![Default](https://images.example.test/real-default.png)\n\n![Lazy](https://images.example.test/lazy-figure.png)\n\n![LazyData](https://images.example.test/lazy-after-data.png)",
     );
   });
+
+  test("does not duplicate media:content images that match an alternate src or srcset candidate of an emitted body image", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Travel Notes</title>
+          <link>https://travelnotes.example.test</link>
+          <item>
+            <title>Lisbon</title>
+            <link>https://travelnotes.example.test/lisbon</link>
+            <guid>urn:rss:srcset-dedup:1</guid>
+            <content:encoded><![CDATA[<p>Intro paragraph.</p><figure><img src="https://files.example.test/tram.jpg?w=1024" alt="Tram 28" srcset="https://files.example.test/tram.jpg?w=1024 1024w, https://files.example.test/tram.jpg?w=2048 2048w, https://files.example.test/tram.jpg?w=300 300w" /></figure><p>Closing.</p>]]></content:encoded>
+            <media:content url="https://files.example.test/tram.jpg?w=1024" medium="image" />
+            <media:content url="https://files.example.test/separate-banner.jpg" medium="image" />
+          </item>
+          <item>
+            <title>Mixed Markdown Srcset</title>
+            <link>https://travelnotes.example.test/mixed</link>
+            <guid>urn:rss:srcset-dedup:2</guid>
+            <description><![CDATA[# Heading
+
+<img src="https://files.example.test/tram.jpg?w=1024" srcset="https://files.example.test/tram.jpg?w=1024 1024w, https://files.example.test/tram.jpg?w=2048 2048w" alt="Tram 28" />]]></description>
+            <media:content url="https://files.example.test/tram.jpg?w=1024" medium="image" />
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsedRss = parseFeedDocument(
+      rss,
+      "https://travelnotes.example.test/feed.xml",
+    );
+    expect(
+      scanCommonMarkImageOccurrences(
+        parsedRss.entries[0]?.markdownBody ?? "",
+      ).map((occ) => occ.url),
+    ).toEqual([
+      "https://files.example.test/separate-banner.jpg",
+      "https://files.example.test/tram.jpg?w=2048",
+    ]);
+    expect(
+      scanCommonMarkImageOccurrences(
+        parsedRss.entries[1]?.markdownBody ?? "",
+      ).map((occ) => occ.url),
+    ).toEqual(["https://files.example.test/tram.jpg?w=2048"]);
+  });
 });
