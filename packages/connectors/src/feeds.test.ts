@@ -635,4 +635,35 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       false,
     );
   });
+
+  test("extracts custom-prefixed MRSS media elements and thumbnails nested inside media:content", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:m="http://search.yahoo.com/mrss/" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>MRSS Namespace Feed</title>
+          <link>https://example.com/</link>
+          <item>
+            <title>Custom Prefix And Nested Thumbnail</title>
+            <link>https://example.com/posts/mrss-ns</link>
+            <guid>urn:mrss:ns:1</guid>
+            <m:content medium="image" url="https://cdn.example/prefixed-hero.png" />
+            <media:content medium="video" type="video/mp4" url="https://cdn.example/video.mp4">
+              <media:thumbnail url="https://cdn.example/video-poster.jpg" />
+            </media:content>
+            <m:group xml:base="gallery/">
+              <m:thumbnail url="group-poster.webp" />
+            </m:group>
+            <description>Watch the video.</description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/feed.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain("![](https://cdn.example/prefixed-hero.png)");
+    expect(body).toContain("![](https://cdn.example/video-poster.jpg)");
+    expect(body).toContain(
+      "![](https://example.com/gallery/group-poster.webp)",
+    );
+    expect(body).not.toContain("video.mp4");
+  });
 });

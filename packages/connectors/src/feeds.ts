@@ -47,6 +47,25 @@ interface XmlElementLike {
 }
 
 const ATOM_NAMESPACE = "http://www.w3.org/2005/atom";
+const MRSS_NAMESPACES = new Set([
+  "http://search.yahoo.com/mrss/",
+  "http://search.yahoo.com/mrss",
+  "https://search.yahoo.com/mrss/",
+  "https://search.yahoo.com/mrss",
+]);
+
+function isMediaRssElement(
+  el: XmlElementLike,
+  localNames: readonly string[],
+): boolean {
+  const { prefix, localName } = splitQualifiedName(el.tagName);
+  if (!localNames.includes(localName)) return false;
+  const ns = resolveElementNamespace(el, prefix);
+  if (ns !== null) {
+    return MRSS_NAMESPACES.has(ns);
+  }
+  return prefix.toLowerCase() === "media";
+}
 
 function splitQualifiedName(tagName: string): {
   readonly prefix: string;
@@ -389,36 +408,38 @@ function extractFeedEntryMediaImageUrls(
         documentBaseUrl,
         fallbackBaseUrl,
       );
-      const tagLower = child.tagName.toLowerCase();
-      const localName = tagLower.includes(":")
-        ? (tagLower.split(":")[1] ?? tagLower)
-        : tagLower;
-      if (tagLower === "media:group" || localName === "group") {
+      if (isMediaRssElement(child, ["group"])) {
         visit(child, depth + 1);
-      } else if (tagLower === "media:thumbnail" || localName === "thumbnail") {
+      } else if (isMediaRssElement(child, ["thumbnail"])) {
         addSafe(child.getAttribute("url"), childBase);
-      } else if (tagLower === "media:content") {
-        const medium = (child.getAttribute("medium") ?? "").toLowerCase();
-        const type = (child.getAttribute("type") ?? "").toLowerCase();
+      } else if (isMediaRssElement(child, ["content"])) {
+        const medium = (child.getAttribute("medium") ?? "")
+          .trim()
+          .toLowerCase();
+        const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
         if (medium === "image" || type.startsWith("image/")) {
           addSafe(child.getAttribute("url"), childBase);
         }
-      } else if (localName === "enclosure") {
-        const type = (child.getAttribute("type") ?? "").toLowerCase();
-        if (type.startsWith("image/")) {
-          addSafe(
-            child.getAttribute("url") ?? child.getAttribute("href"),
-            childBase,
-          );
-        }
-      } else if (localName === "link") {
-        const rel = (child.getAttribute("rel") ?? "").trim().toLowerCase();
-        const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
-        if (rel === "enclosure" && type.startsWith("image/")) {
-          addSafe(
-            child.getAttribute("href") ?? child.getAttribute("url"),
-            childBase,
-          );
+        visit(child, depth + 1);
+      } else {
+        const { localName } = splitQualifiedName(child.tagName);
+        if (localName === "enclosure") {
+          const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
+          if (type.startsWith("image/")) {
+            addSafe(
+              child.getAttribute("url") ?? child.getAttribute("href"),
+              childBase,
+            );
+          }
+        } else if (localName === "link") {
+          const rel = (child.getAttribute("rel") ?? "").trim().toLowerCase();
+          const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
+          if (rel === "enclosure" && type.startsWith("image/")) {
+            addSafe(
+              child.getAttribute("href") ?? child.getAttribute("url"),
+              childBase,
+            );
+          }
         }
       }
     }
