@@ -703,6 +703,11 @@ function renderInlineChildrenMarkdown(
   insideLink: boolean,
   options: HtmlToCleanMarkdownOptions | undefined,
 ): string {
+  if (options?.legacyImageRendering === true) {
+    return children
+      .map((child) => renderInlineMarkdown(child, baseUrl, insideLink, options))
+      .join("");
+  }
   const escapeLiteralHtml = options?.escapeLiteralHtml === true;
   let out = "";
   let i = 0;
@@ -907,9 +912,10 @@ function formatMarkdownImage(
   if (options?.legacyImageRendering === true) {
     const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
     if (safeSrc === null) return "";
-    const alt = escapeMarkdownImageAlt(
-      (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim(),
-    );
+    const alt = (node.getAttribute("alt") ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/([[\]])/g, "\\$1");
     return `![${alt}](${safeSrc})`;
   }
   const candidates = collectImageRawSrcCandidates(node);
@@ -943,8 +949,12 @@ function renderInlineMarkdown(
   options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (node.nodeType === 3) {
+    const text = node.nodeValue ?? "";
+    if (options?.legacyImageRendering === true) {
+      return insideLink ? text.replace(/([[\]])/g, "\\$1") : text;
+    }
     return escapeHtmlTextNodeForMarkdown(
-      node.nodeValue ?? "",
+      text,
       insideLink,
       options?.escapeLiteralHtml === true,
     );
@@ -995,11 +1005,13 @@ function renderInlineBlockText(
   baseUrl?: string,
   options?: HtmlToCleanMarkdownOptions,
 ): string {
-  return escapeLeadingMarkdownBlockStart(
-    renderInlineMarkdown(node, baseUrl, false, options)
-      .replace(/\s+/g, " ")
-      .trim(),
-  );
+  const rendered = renderInlineMarkdown(node, baseUrl, false, options)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (options?.legacyImageRendering === true) {
+    return rendered;
+  }
+  return escapeLeadingMarkdownBlockStart(rendered);
 }
 
 function formatMarkdownTable(

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   convertAppleCoreDataTimestamp,
@@ -438,6 +439,37 @@ describe("Inbound newsletter connector", () => {
     });
     expect(parsed.markdownBody).toBe(
       "Intro ![Figure](https://example.com/issues/fig.png)",
+    );
+  });
+
+  test("preserves legacy fallback externalId hash for Message-ID-less HTML newsletters with tildes, brackets, backticks, and angle brackets", () => {
+    const approx = parseInboundNewsletter({
+      from: "sender@example.test",
+      to: "0123456789@inbox.almetia.com",
+      subject: "Issue",
+      html: "<p>Approx. ~5 min</p>",
+    });
+    expect(approx.batch.documents[0]?.externalId).toBe(
+      "newsletter:5505074170f535fe26de239a",
+    );
+
+    const punctuation = parseInboundNewsletter({
+      from: "sender@example.test",
+      to: "0123456789@inbox.almetia.com",
+      subject: "Punctuation",
+      html: '<p>&gt; [Tag] &#96;code&#96; !<a href="https://example.test/p.png">A</a> <img src="https://example.test/i.png" alt="C:&#92;"></p>',
+    });
+    const expectedLegacyIdentity =
+      "> [Tag] `code` ![A](https://example.test/p.png) ![C:\\](https://example.test/i.png)";
+    const expectedHash = createHash("sha256")
+      .update(
+        `sender@example.test\0Punctuation\0${expectedLegacyIdentity.slice(0, 500)}`,
+        "utf8",
+      )
+      .digest("hex")
+      .slice(0, 24);
+    expect(punctuation.batch.documents[0]?.externalId).toBe(
+      `newsletter:${expectedHash}`,
     );
   });
 });
