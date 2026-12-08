@@ -944,8 +944,55 @@ export function findMatchingMarkdownCloseParen(
   return -1;
 }
 
+const COMMONMARK_URL_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00A0",
+  equals: "=",
+  plus: "+",
+  quest: "?",
+  sol: "/",
+  colon: ":",
+  num: "#",
+  percnt: "%",
+  comma: ",",
+  semi: ";",
+  lpar: "(",
+  rpar: ")",
+};
+
+function decodeCommonMarkEntity(entity: string): string | null {
+  if (entity.startsWith("#x") || entity.startsWith("#X")) {
+    const codePoint = Number.parseInt(entity.slice(2), 16);
+    if (!Number.isFinite(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+      return "\uFFFD";
+    }
+    return String.fromCodePoint(codePoint);
+  }
+  if (entity.startsWith("#")) {
+    const codePoint = Number.parseInt(entity.slice(1), 10);
+    if (!Number.isFinite(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+      return "\uFFFD";
+    }
+    return String.fromCodePoint(codePoint);
+  }
+  return COMMONMARK_URL_ENTITIES[entity.toLowerCase()] ?? null;
+}
+
 function unescapeCommonMarkUrl(raw: string): string {
-  return raw.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
+  return raw.replace(
+    /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])|&(#x[0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});/g,
+    (match, escaped: string | undefined, entity: string | undefined) => {
+      if (escaped !== undefined) return escaped;
+      if (entity !== undefined) {
+        return decodeCommonMarkEntity(entity) ?? match;
+      }
+      return match;
+    },
+  );
 }
 
 function parseMarkdownDestinationSpan(

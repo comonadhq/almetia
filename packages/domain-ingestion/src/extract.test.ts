@@ -2139,4 +2139,31 @@ describe("@almetia/domain-ingestion", () => {
       "> ![Sample](https://cdn.example/bq-sample.png)",
     );
   });
+
+  test("decodes CommonMark HTML entities and numeric character references in Markdown image destinations", () => {
+    const md = [
+      "![Signed](https://cdn.example/img.png?token=abc&amp;signature=good)",
+      "![Numeric](https://cdn.example/img.png?a=1&#38;b=2&#x26;c=3)",
+      "![EscapedAmp](https://cdn.example/img.png?a=1\\&amp;b=2)",
+    ].join("\n\n");
+
+    expect(extractMarkdownImageUrls(md)).toEqual([
+      "https://cdn.example/img.png?token=abc&signature=good",
+      "https://cdn.example/img.png?a=1&b=2&c=3",
+      "https://cdn.example/img.png?a=1&amp;b=2",
+    ]);
+
+    const rewritten = rewriteMarkdownImageUrls(
+      md,
+      new Map([
+        [
+          "https://cdn.example/img.png?token=abc&signature=good",
+          "almetia-media:11111111-1111-4111-8111-111111111111",
+        ],
+      ]),
+    );
+    expect(rewritten).toContain(
+      "![Signed](almetia-media:11111111-1111-4111-8111-111111111111)",
+    );
+  });
 });
