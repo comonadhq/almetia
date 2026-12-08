@@ -3331,4 +3331,39 @@ After.]]></description>
       "![Thumb](https://example.test/thumbs/t.png)",
     );
   });
+
+  test("drops foreign-namespace elements inside Atom XHTML including unprefixed default-namespace foreign img elements", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Foreign Namespace Atom</title>
+        <entry>
+          <id>urn:atom:foreign-ns:1</id>
+          <title>Foreign Default NS Img</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><img xmlns="urn:foreign" src="p.png" alt="A"/></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:foreign-ns:2</id>
+          <title>Foreign Subtree And Visible Sibling</title>
+          <content type="xhtml"><h:div xmlns:h="http://www.w3.org/1999/xhtml"><widget xmlns="urn:foreign"><img src="nested.png" alt="B"/></widget><h:p>Visible</h:p></h:div></content>
+        </entry>
+        <entry>
+          <id>urn:atom:foreign-ns:3</id>
+          <title>Only Foreign Child</title>
+          <content type="xhtml"><widget xmlns="urn:foreign"><img src="only.png" alt="C"/></widget></content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.test/feed.atom");
+    expect(parsed.entries[0]?.markdownBody).toBe("");
+    expect(
+      scanCommonMarkImageOccurrences(parsed.entries[0]?.markdownBody ?? ""),
+    ).toEqual([]);
+    expect(parsed.entries[1]?.markdownBody).toBe("Visible");
+    expect(
+      scanCommonMarkImageOccurrences(parsed.entries[1]?.markdownBody ?? ""),
+    ).toEqual([]);
+    expect(parsed.entries[2]?.markdownBody).toBe("");
+    expect(
+      scanCommonMarkImageOccurrences(parsed.entries[2]?.markdownBody ?? ""),
+    ).toEqual([]);
+  });
 });

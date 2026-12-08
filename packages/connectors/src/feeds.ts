@@ -618,6 +618,9 @@ function serializeAtomXhtmlToHtml(
     const isXhtml =
       ns === XHTML_NAMESPACE ||
       (prefix.length === 0 && (ns === null || ns === ATOM_NAMESPACE));
+    if (!isXhtml) {
+      return "";
+    }
     const ownXmlBase = getAttrInsensitive(node, ["xml:base"]);
     const hasOwnXmlBase = ownXmlBase !== null;
     const nextSawXmlBase = inheritedSawXmlBase || hasOwnXmlBase;
@@ -640,7 +643,7 @@ function serializeAtomXhtmlToHtml(
         continue;
       }
       let attrValue = attr.value;
-      if (isXhtml && effectiveBase !== undefined) {
+      if (effectiveBase !== undefined) {
         if (XHTML_URL_ATTR_SET.has(attrLower)) {
           const resolved = resolveRelativeXhtmlUrl(attrValue, effectiveBase);
           if (resolved !== null) {
@@ -650,33 +653,35 @@ function serializeAtomXhtmlToHtml(
           attrValue = resolveXhtmlSrcset(attrValue, effectiveBase);
         }
       }
-      const emitAttrName = isXhtml ? attrLower : attr.name;
-      attrParts.push(` ${emitAttrName}="${escapeXhtmlAttr(attrValue)}"`);
+      attrParts.push(` ${attrLower}="${escapeXhtmlAttr(attrValue)}"`);
     }
 
-    const emitTagName = isXhtml ? localName : node.tagName;
     const attrStr = attrParts.join("");
-    if (isXhtml && HTML_VOID_ELEMENTS.has(localName)) {
-      return `<${emitTagName}${attrStr}>`;
+    if (HTML_VOID_ELEMENTS.has(localName)) {
+      return `<${localName}${attrStr}>`;
     }
     const childNodes = node.childNodes ? Array.from(node.childNodes) : [];
     let childrenHtml = "";
     for (const child of childNodes) {
       childrenHtml += serializeNode(child, nextXmlBase, nextSawXmlBase);
     }
-    return `<${emitTagName}${attrStr}>${childrenHtml}</${emitTagName}>`;
+    return `<${localName}${attrStr}>${childrenHtml}</${localName}>`;
   };
 
-  const rootChildren = contentNode.childNodes
-    ? Array.from(contentNode.childNodes)
-    : [];
+  if (contentNode.childNodes === undefined) {
+    return {
+      html: (contentNode.innerHTML ?? "").trim(),
+      hasBaseOverride: wrapperOverride,
+      baseUrl: wrapperBaseUrl,
+    };
+  }
+  const rootChildren = Array.from(contentNode.childNodes);
   let html = "";
   for (const child of rootChildren) {
     html += serializeNode(child, ancestor.base, ancestor.sawXmlBase);
   }
-  const trimmed = html.trim();
   return {
-    html: trimmed.length > 0 ? trimmed : (contentNode.innerHTML ?? "").trim(),
+    html: html.trim(),
     hasBaseOverride: wrapperOverride,
     baseUrl: wrapperBaseUrl,
   };
@@ -723,15 +728,15 @@ function extractAtomContent(
       documentBaseUrl,
       fallbackBaseUrl,
     );
-    if (serialized.html.length > 0) {
-      return {
-        format: "html",
-        value: serialized.html,
-        ...(serialized.hasBaseOverride
-          ? { hasBaseOverride: true, baseUrl: serialized.baseUrl }
-          : {}),
-      };
-    }
+    return serialized.html.length > 0
+      ? {
+          format: "html",
+          value: serialized.html,
+          ...(serialized.hasBaseOverride
+            ? { hasBaseOverride: true, baseUrl: serialized.baseUrl }
+            : {}),
+        }
+      : null;
   }
   const text = trimMarkdownEdges(node.textContent ?? "");
   return text.length > 0 ? { format, value: text } : null;
