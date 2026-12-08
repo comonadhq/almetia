@@ -3904,7 +3904,6 @@ select throws_ok(
   'document_media_links enforces max 200 distinct media rows per Document with SQLSTATE 54000'
 );
 
--- B09: private.extension_auth_codes constraints, composite minted_token_id FK, purge, and web_clip capture_uploads
 do $b09_seed$
 declare
   s_a uuid;

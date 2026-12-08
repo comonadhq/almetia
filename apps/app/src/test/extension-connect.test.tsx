@@ -4,11 +4,9 @@ import ExtensionConnectLayout, {
   metadata as connectMetadata,
 } from "../app/(portal)/extension/connect/layout";
 import ExtensionConnectPage from "../app/(portal)/extension/connect/page";
-import {
-  ExtensionConnectConsent,
-  parseExtensionConnectParams,
-} from "../components/settings/extension-connect-consent";
+import { ExtensionConnectConsent } from "../components/settings/extension-connect-consent";
 import { TokensManager } from "../components/settings/tokens-manager";
+import { parseExtensionConnectParams } from "../lib/extension-connect";
 import { cleanup, render, screen, trpcOk, userEvent, waitFor } from "./setup";
 
 const fetchBefore = globalThis.fetch;

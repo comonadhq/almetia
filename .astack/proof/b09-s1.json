@@ -144,6 +144,10 @@
       "obligation": "B09-AUTH-1"
     },
     {
+      "path": "apps/app/src/lib/extension-connect.ts",
+      "obligation": "B09-AUTH-5"
+    },
+    {
       "path": "apps/app/src/components/settings/tokens-manager.tsx",
       "obligation": "B09-AUTH-1"
     },

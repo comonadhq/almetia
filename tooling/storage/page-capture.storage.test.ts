@@ -234,11 +234,10 @@ describe("B09 live extension PKCE S256 handoff and page_as_seen Storage E2E [con
       }
       throw new Error(`Unexpected DNS lookup in B09 storage test: ${hostname}`);
     };
-    pinnedConnect = (options) =>
+    pinnedConnect = () =>
       net.connect({
         host: "127.0.0.1",
         port: fixturePort,
-        servername: options.servername,
       });
   });
 

@@ -7,10 +7,8 @@ import {
   CardTitle,
 } from "@almetia/ui";
 import Link from "next/link";
-import {
-  ExtensionConnectConsent,
-  parseExtensionConnectParams,
-} from "@/components/settings/extension-connect-consent";
+import { ExtensionConnectConsent } from "@/components/settings/extension-connect-consent";
+import { parseExtensionConnectParams } from "@/lib/extension-connect";
 
 export default async function ExtensionConnectPage({
   searchParams,
