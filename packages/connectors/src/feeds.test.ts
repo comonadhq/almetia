@@ -1471,4 +1471,46 @@ After.]]></description>
       "![Revenue see `[USD]`](http://fixture.almetia.test/assets/paren\\(3\\).png)",
     );
   });
+
+  test("tracks multiline raw-text HTML tags like title across blank-line tokens so inner div does not flatten later Markdown", () => {
+    const markdownWithMultilineTitle = [
+      "<title>",
+      "",
+      "<div>",
+      "</title>",
+      "",
+      "# Heading",
+      "",
+      "```txt",
+      "fenced line",
+      "```",
+    ].join("\n");
+    const markdownWithSplitTitleClose = [
+      "<title>",
+      "",
+      "<div>",
+      "",
+      "</title>",
+      "",
+      "# Heading",
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(markdownWithMultilineTitle)).toBe(false);
+    expect(looksLikeHtmlFragment(markdownWithSplitTitleClose)).toBe(false);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Multiline Title RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:multiline-title:1</guid>
+            <title>Multiline Title</title>
+            <description><![CDATA[${markdownWithMultilineTitle}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(markdownWithMultilineTitle);
+  });
 });

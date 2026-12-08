@@ -1400,4 +1400,55 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(snap?.markdownContent).toContain("# Heading");
     expect(snap?.markdownContent).toContain("```txt\nfenced line\n```");
   });
+
+  test("preserves Markdown headings and code fences after multiline raw-text title blocks in Readwise imports", async () => {
+    const markdownWithMultilineTitle = [
+      "<title>",
+      "",
+      "<div>",
+      "</title>",
+      "",
+      "# Heading",
+      "",
+      "```txt",
+      "fenced line",
+      "```",
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-multiline-title-1",
+          title: "Multiline Title Markdown",
+          source_url: "https://example.com/posts/multiline-title",
+          category: "article",
+          location: "new",
+          html_content: markdownWithMultilineTitle,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    const target = createdSnapshots[0];
+    if (target === undefined) throw new Error("Expected snapshot target");
+    const [snap] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId)),
+    );
+    expect(snap?.markdownContent).toContain("# Heading");
+    expect(snap?.markdownContent).toContain("```txt\nfenced line\n```");
+  });
 });

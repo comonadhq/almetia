@@ -1796,15 +1796,30 @@ function dedentCommonIndent(input: string): string {
 function scanHtmlTagsInToken(
   raw: string,
   initialContainerDepth: number,
+  initialRawTextTag: string | null = null,
 ): {
   readonly hasBlockTag: boolean;
   readonly hasInlineTag: boolean;
   readonly containerDepth: number;
+  readonly activeRawTextTag: string | null;
 } {
   let hasBlockTag = false;
   let hasInlineTag = false;
   let containerDepth = initialContainerDepth;
-  let pos = raw.indexOf("<");
+  let activeRawTextTag = initialRawTextTag;
+  let startPos = 0;
+
+  if (activeRawTextTag !== null) {
+    const closeRe = new RegExp(`</${activeRawTextTag}\\s*>`, "i");
+    const closeMatch = closeRe.exec(raw);
+    if (closeMatch === null) {
+      return { hasBlockTag, hasInlineTag, containerDepth, activeRawTextTag };
+    }
+    startPos = closeMatch.index + closeMatch[0].length;
+    activeRawTextTag = null;
+  }
+
+  let pos = raw.indexOf("<", startPos);
   while (pos !== -1) {
     if (raw.startsWith("<!--", pos)) {
       const closeComment = raw.indexOf("-->", pos + 4);
@@ -1842,7 +1857,10 @@ function scanHtmlTagsInToken(
       if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
         const closeRe = new RegExp(`</${tag.name}\\s*>`, "i");
         const closeMatch = closeRe.exec(raw.slice(tag.end));
-        if (closeMatch === null) break;
+        if (closeMatch === null) {
+          activeRawTextTag = tag.name;
+          break;
+        }
         nextSearchFrom = tag.end + closeMatch.index + closeMatch[0].length;
       }
       pos = raw.indexOf("<", nextSearchFrom);
@@ -1850,7 +1868,7 @@ function scanHtmlTagsInToken(
     }
     pos = raw.indexOf("<", pos + 1);
   }
-  return { hasBlockTag, hasInlineTag, containerDepth };
+  return { hasBlockTag, hasInlineTag, containerDepth, activeRawTextTag };
 }
 
 export function looksLikeHtmlFragment(input: string): boolean {
@@ -1864,6 +1882,7 @@ export function looksLikeHtmlFragment(input: string): boolean {
   let hasNonHtmlIndentedCode = false;
   let hasConsecutiveParagraphs = false;
   let openHtmlContainerDepth = 0;
+  let activeRawTextTag: string | null = null;
   let lastTopBlock: "paragraph" | "other" | null = null;
 
   for (const [kind, token, ctx] of events) {
@@ -1872,7 +1891,9 @@ export function looksLikeHtmlFragment(input: string): boolean {
       const found = scanHtmlTagsInToken(
         ctx.sliceSerialize(token),
         openHtmlContainerDepth,
+        activeRawTextTag,
       );
+      activeRawTextTag = found.activeRawTextTag;
       if (token.type === "htmlFlow") {
         openHtmlContainerDepth = found.containerDepth;
       }
@@ -1884,6 +1905,15 @@ export function looksLikeHtmlFragment(input: string): boolean {
       }
       if (found.hasInlineTag) {
         hasInlineHtmlTag = true;
+      }
+      continue;
+    }
+    if (activeRawTextTag !== null) {
+      if (token.type === "codeIndented" || token.type === "codeFenced") {
+        const closeRe = new RegExp(`</${activeRawTextTag}\\s*>`, "i");
+        if (closeRe.test(ctx.sliceSerialize(token))) {
+          activeRawTextTag = null;
+        }
       }
       continue;
     }
