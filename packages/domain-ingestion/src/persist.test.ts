@@ -1451,4 +1451,36 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(snap?.markdownContent).toContain("# Heading");
     expect(snap?.markdownContent).toContain("```txt\nfenced line\n```");
   });
+
+  test("reports hasExternalMedia true when Readwise Markdown-classified content preserves an img only in sanitizedHtml", async () => {
+    const markdownWithRawHtmlImg = [
+      "# Heading",
+      "",
+      '<img src="https://example.com/a.png" alt="caption">',
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-html-only-img-1",
+          title: "Markdown Heading With Raw Img",
+          source_url: "https://example.com/posts/html-only-img",
+          category: "article",
+          location: "new",
+          html_content: markdownWithRawHtmlImg,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(1);
+    expect(createdSnapshots[0]?.hasExternalMedia).toBe(true);
+  });
 });

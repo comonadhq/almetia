@@ -2655,4 +2655,20 @@ describe("@almetia/domain-ingestion", () => {
     expect(cleanedRef).toBe("![Caption](https://example.com/b\\(1\\).png)");
     expect(sanitizeMarkdown(cleanedRef)).toBe(cleanedRef);
   });
+
+  test("extractUrl reports external image URLs that survive only in sanitizedHtml such as images inside code elements", async () => {
+    const html = `<!doctype html><html><head><title>Code Image Article</title></head><body><article><h1>Code Image Article</h1><p>This article includes enough prose words so Defuddle preserves the main content reliably alongside an inline code image element.</p><p><code><img src="https://example.com/a.png" alt="caption"></code></p></article></body></html>`;
+    const layer = Layer.succeed(WebFetchService, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 as const }],
+      fetchHtml: async () => html,
+    });
+
+    const extracted = await Effect.runPromise(
+      extractUrl("https://article.example/code-img").pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(extracted.sanitizedHtml).toContain("https://example.com/a.png");
+    expect(extracted.imageUrls).toContain("https://example.com/a.png");
+  });
 });

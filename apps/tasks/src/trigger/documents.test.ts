@@ -1424,5 +1424,24 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
         signedMediaUrl,
       ]);
     });
+
+    test("dispatches media rehosting when a cached Web article has an image only inside sanitizedHtml code tags", async () => {
+      const pageUrl = "https://fixtures.almetia.test/b07/code-only-html-img";
+      const documentId = await seedPending("Code HTML Image Page", pageUrl);
+      const htmlWithCodeImg = `<!doctype html><html><head><title>Code HTML Image Page</title></head><body><article><h1>Code HTML Image Page</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><code><img src="https://example.com/a.png" alt="caption"></code></p></article></body></html>`;
+      const transport = createInMemoryJobTransport();
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithCodeImg),
+          jobTransport: transport,
+        },
+      );
+      expect(settled.status).toBe("ready");
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+    });
   });
 });

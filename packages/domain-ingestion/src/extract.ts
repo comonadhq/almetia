@@ -3754,6 +3754,7 @@ export function extractUrl(
     });
 
     let extractedWith: "defuddle" | "defuddle_playwright" = "defuddle";
+    let effectiveBaseUrl = resolvedBaseUrl;
 
     if (
       extracted.wordCount < MIN_USABLE_WORDS &&
@@ -3816,6 +3817,7 @@ export function extractUrl(
         ) {
           extracted = fallbackResult;
           extractedWith = "defuddle_playwright";
+          effectiveBaseUrl = renderedOutcome.baseUrl;
         }
       }
     }
@@ -3823,6 +3825,14 @@ export function extractUrl(
     const contentHash = createHash("sha256")
       .update(extracted.markdown, "utf8")
       .digest("hex");
+    const markdownImageUrls = extractMarkdownImageUrls(extracted.markdown);
+    const htmlImageUrls =
+      extracted.sanitizedHtml.length > 0
+        ? extractHtmlImageUrls(extracted.sanitizedHtml, effectiveBaseUrl)
+        : [];
+    const imageUrls = Array.from(
+      new Set([...markdownImageUrls, ...htmlImageUrls]),
+    );
 
     return {
       canonicalUrl,
@@ -3833,7 +3843,7 @@ export function extractUrl(
       wordCount: extracted.wordCount,
       contentHash,
       extractedWith,
-      imageUrls: extractMarkdownImageUrls(extracted.markdown),
+      imageUrls,
     };
   });
 }

@@ -39,6 +39,7 @@ import {
   canonicalizeUrl,
   EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
   escapeMarkdownHtmlTags,
+  extractHtmlImageUrls,
   extractMarkdownImageUrls,
   rewriteMarkdownImageUrls,
   sanitize,
@@ -1174,7 +1175,10 @@ export async function persistImportBatch(
               documentId,
               snapshotId: createdSnapshotId,
               hasExternalMedia:
-                extractMarkdownImageUrls(markdownContent).length > 0,
+                extractMarkdownImageUrls(markdownContent).length > 0 ||
+                (sanitizedHtml.length > 0 &&
+                  extractHtmlImageUrls(sanitizedHtml, normalizedUrl).length >
+                    0),
               embeddedMedia: remainingEmbeddedMedia,
               ...(stagedMediaEntries !== undefined
                 ? { stagedMediaIds: stagedMediaEntries.map((e) => e.mediaId) }

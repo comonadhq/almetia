@@ -21,6 +21,8 @@ import {
   chunkMarkdown,
   claimSnapshotMediaRehost,
   createGuardedRenderedFallbackFromEnv,
+  extractHtmlImageUrls,
+  extractMarkdownImageUrls,
   extractUrl,
   type FetchSettled,
   IngestionError,
@@ -829,7 +831,9 @@ export async function executeCacheDocumentUrl(
         .max(10)
         .safeParse(existingMetadata.feedMediaUrls);
       if (parsedFeedMedia.success) {
-        const existingImageUrls = new Set<string>(extracted.imageUrls);
+        const existingImageUrls = new Set<string>(
+          extractMarkdownImageUrls(snapshotMarkdown),
+        );
         const missingFeedUrls: string[] = [];
         for (const url of parsedFeedMedia.data) {
           if (!url.startsWith("https://") && !url.startsWith("http://")) {
@@ -863,7 +867,13 @@ export async function executeCacheDocumentUrl(
       extracted.metadata.thumbnailUrl.trim().length > 0;
     const hasRehostableMedia =
       (!existingHasTranscript &&
-        (extracted.imageUrls.length > 0 || prependedFeedMediaCount > 0)) ||
+        (extracted.imageUrls.length > 0 ||
+          (extracted.sanitizedHtml.length > 0 &&
+            extractHtmlImageUrls(
+              extracted.sanitizedHtml,
+              extracted.canonicalUrl,
+            ).length > 0) ||
+          prependedFeedMediaCount > 0)) ||
       hasYouTubeThumbnail;
 
     const baseMetadata =
