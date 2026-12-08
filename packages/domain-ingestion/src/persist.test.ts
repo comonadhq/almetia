@@ -1731,4 +1731,60 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     );
     expect(snap?.markdownContent).toContain("> # Keep Heading");
   });
+
+  test("preserves standalone 4-space and tab indented inline HTML as literal code with no external media in Readwise imports", async () => {
+    const fourSpaceImg = '    <img src="p.png" alt="Figure">';
+    const tabImg = '\t<img src="p.png" alt="Figure">';
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-standalone-indented-img-1",
+          title: "Standalone Four-Space Indented Img",
+          source_url: "https://example.test/docs/page/",
+          category: "article",
+          location: "new",
+          html_content: fourSpaceImg,
+        },
+        {
+          id: "rw-v3-standalone-tab-img-1",
+          title: "Standalone Tab Indented Img",
+          source_url: "https://example.test/docs/page-tab/",
+          category: "article",
+          location: "new",
+          html_content: tabImg,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(2);
+    for (const [idx, expectedMd] of [fourSpaceImg, tabImg].entries()) {
+      const target = createdSnapshots[idx];
+      if (target === undefined) throw new Error("Expected snapshot target");
+      expect(target.hasExternalMedia).toBe(false);
+      const [snap] = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({
+              markdownContent: documentSnapshots.markdownContent,
+              sanitizedHtml: documentSnapshots.sanitizedHtml,
+            })
+            .from(documentSnapshots)
+            .where(eq(documentSnapshots.id, target.snapshotId)),
+      );
+      expect(snap?.markdownContent).toBe(expectedMd);
+      expect(snap?.sanitizedHtml).not.toContain("<img");
+      expect(snap?.sanitizedHtml).toContain("&lt;img");
+    }
+  });
 });

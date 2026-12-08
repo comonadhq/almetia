@@ -2809,7 +2809,10 @@ function stripHtmlInternalsForClassification(input: string): string {
 }
 
 export function looksLikeHtmlFragment(input: string): boolean {
-  const candidate = dedentCommonIndent(input).replace(/^(?:[ \t]*\n)+/, "");
+  const normalized = input.replace(/\r\n?/g, "\n").replace(/^\uFEFF+/, "");
+  const dedented = dedentCommonIndent(normalized);
+  const wasDedented = dedented !== normalized;
+  const candidate = dedented.replace(/^(?:[ \t]*\n)+/, "");
   if (!candidate.includes("<")) return false;
   const { events } = tokenizeCommonMark(
     stripHtmlInternalsForClassification(candidate),
@@ -2871,7 +2874,7 @@ export function looksLikeHtmlFragment(input: string): boolean {
     return false;
   }
   if (hasBlockHtmlTag) return true;
-  return hasInlineHtmlTag && !hasIndentedCode;
+  return hasInlineHtmlTag && !hasIndentedCode && !wasDedented;
 }
 
 const SKIP_HTML_IMG_CONVERSION_TOKENS: ReadonlySet<string> = new Set([
