@@ -458,11 +458,31 @@ function extractFeedEntryMediaImageUrls(
   return Array.from(urls);
 }
 
-export interface CommonMarkFenceOpen {
-  readonly char: "`" | "~";
-  readonly length: number;
-  readonly lineEnd: number;
-  readonly blockquoteDepth: number;
+export type CommonMarkContainerFrame =
+  | { readonly kind: "blockquote" }
+  | { readonly kind: "list"; readonly minIndent: number };
+
+export type CommonMarkFenceOpen =
+  | {
+      readonly kind: "fenced";
+      readonly char: "`" | "~";
+      readonly length: number;
+      readonly lineEnd: number;
+      readonly containers: readonly CommonMarkContainerFrame[];
+    }
+  | {
+      readonly kind: "indented";
+      readonly lineEnd: number;
+      readonly containers: readonly CommonMarkContainerFrame[];
+    };
+
+export interface CommonMarkContainerState {
+  readonly frames: CommonMarkContainerFrame[];
+  inParagraph: boolean;
+}
+
+export function createMarkdownContainerState(): CommonMarkContainerState {
+  return { frames: [], inParagraph: false };
 }
 
 export interface CommonMarkImageOccurrence {
@@ -472,6 +492,12 @@ export interface CommonMarkImageOccurrence {
   readonly destStart: number;
   readonly destEnd: number;
   readonly angleBracketed: boolean;
+}
+
+interface MarkdownLineCursor {
+  readonly pos: number;
+  readonly col: number;
+  readonly carryCols: number;
 }
 
 function countPrecedingBackslashes(input: string, index: number): number {
@@ -484,51 +510,307 @@ function countPrecedingBackslashes(input: string, index: number): number {
   return count;
 }
 
-function stripMarkdownBlockquotePrefix(
+function isLineBlankFrom(
+  input: string,
+  start: number,
+  lineEnd: number,
+): boolean {
+  let pos = start;
+  while (pos < lineEnd) {
+    const ch = input[pos];
+    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
+    pos += 1;
+  }
+  return true;
+}
+
+function measureRelativeIndent(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+): {
+  readonly indentCols: number;
+  readonly firstNonSpace: number;
+  readonly isBlank: boolean;
+} {
+  let pos = cursor.pos;
+  let col = cursor.col + cursor.carryCols;
+  let indentCols = cursor.carryCols;
+  while (pos < lineEnd) {
+    const ch = input[pos];
+    if (ch === " ") {
+      col += 1;
+      indentCols += 1;
+      pos += 1;
+    } else if (ch === "\t") {
+      const width = 4 - (col % 4);
+      col += width;
+      indentCols += width;
+      pos += 1;
+    } else if (ch === "\r") {
+      pos += 1;
+    } else {
+      return { indentCols, firstNonSpace: pos, isBlank: false };
+    }
+  }
+  return { indentCols, firstNonSpace: lineEnd, isBlank: true };
+}
+
+function consumeIndentColumns(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+  targetColumns: number,
+): MarkdownLineCursor | null {
+  let pos = cursor.pos;
+  let col = cursor.col;
+  let carryCols = cursor.carryCols;
+  let remaining = targetColumns;
+  if (carryCols > 0) {
+    const used = Math.min(carryCols, remaining);
+    col += used;
+    carryCols -= used;
+    remaining -= used;
+  }
+  while (remaining > 0 && pos < lineEnd) {
+    const ch = input[pos];
+    if (ch === " ") {
+      pos += 1;
+      col += 1;
+      remaining -= 1;
+    } else if (ch === "\t") {
+      const width = 4 - (col % 4);
+      pos += 1;
+      const used = Math.min(width, remaining);
+      col += used;
+      carryCols = width - used;
+      remaining -= used;
+    } else {
+      return null;
+    }
+  }
+  if (remaining > 0) return null;
+  return { pos, col, carryCols };
+}
+
+function matchSingleBlockquotePrefix(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+): MarkdownLineCursor | null {
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return null;
+  if (input[lead.firstNonSpace] !== ">") return null;
+  let pos = lead.firstNonSpace + 1;
+  let col = cursor.col + lead.indentCols + 1;
+  let carryCols = 0;
+  if (pos < lineEnd && input[pos] === " ") {
+    pos += 1;
+    col += 1;
+  } else if (pos < lineEnd && input[pos] === "\t") {
+    const width = 4 - (col % 4);
+    pos += 1;
+    col += 1;
+    carryCols = width - 1;
+  }
+  return { pos, col, carryCols };
+}
+
+function matchListMarkerPrefix(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+): {
+  readonly cursor: MarkdownLineCursor;
+  readonly addedIndent: number;
+} | null {
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return null;
+  const start = lead.firstNonSpace;
+  const first = input[start];
+  let markerEnd = -1;
+  if (first === "-" || first === "+" || first === "*") {
+    markerEnd = start + 1;
+  } else if (first !== undefined && first >= "0" && first <= "9") {
+    let d = start;
+    while (
+      d < lineEnd &&
+      d - start < 9 &&
+      (input[d] ?? "") >= "0" &&
+      (input[d] ?? "") <= "9"
+    ) {
+      d += 1;
+    }
+    if (d > start && d < lineEnd && (input[d] === "." || input[d] === ")")) {
+      markerEnd = d + 1;
+    }
+  }
+  if (markerEnd === -1) return null;
+  const markerWidth = markerEnd - start;
+  const afterMarkerCol = cursor.col + lead.indentCols + markerWidth;
+  if (markerEnd === lineEnd || input[markerEnd] === "\r") {
+    return {
+      cursor: { pos: markerEnd, col: afterMarkerCol + 1, carryCols: 0 },
+      addedIndent: lead.indentCols + markerWidth + 1,
+    };
+  }
+  if (input[markerEnd] !== " " && input[markerEnd] !== "\t") {
+    return null;
+  }
+  const after = measureRelativeIndent(
+    input,
+    { pos: markerEnd, col: afterMarkerCol, carryCols: 0 },
+    lineEnd,
+  );
+  if (after.isBlank || after.indentCols > 4) {
+    if (input[markerEnd] === "\t") {
+      const width = 4 - (afterMarkerCol % 4);
+      return {
+        cursor: {
+          pos: markerEnd + 1,
+          col: afterMarkerCol + 1,
+          carryCols: width - 1,
+        },
+        addedIndent: lead.indentCols + markerWidth + 1,
+      };
+    }
+    return {
+      cursor: { pos: markerEnd + 1, col: afterMarkerCol + 1, carryCols: 0 },
+      addedIndent: lead.indentCols + markerWidth + 1,
+    };
+  }
+  return {
+    cursor: {
+      pos: after.firstNonSpace,
+      col: afterMarkerCol + after.indentCols,
+      carryCols: 0,
+    },
+    addedIndent: lead.indentCols + markerWidth + after.indentCols,
+  };
+}
+
+function stepContainerFrames(
   input: string,
   lineStart: number,
   lineEnd: number,
-): { readonly depth: number; readonly contentStart: number } {
-  let pos = lineStart;
-  let depth = 0;
-  while (pos < lineEnd) {
-    let lead = pos;
-    while (lead < lineEnd && lead - pos < 3 && input[lead] === " ") {
-      lead += 1;
-    }
-    if (lead < lineEnd && input[lead] === ">") {
-      depth += 1;
-      pos = lead + 1;
-      if (pos < lineEnd && input[pos] === " ") {
-        pos += 1;
+  frames: readonly CommonMarkContainerFrame[],
+): {
+  readonly matchedCount: number;
+  readonly cursor: MarkdownLineCursor;
+  readonly isBlank: boolean;
+} {
+  let cursor: MarkdownLineCursor = { pos: lineStart, col: 0, carryCols: 0 };
+  let matchedCount = 0;
+  for (const frame of frames) {
+    switch (frame.kind) {
+      case "blockquote": {
+        const next = matchSingleBlockquotePrefix(input, cursor, lineEnd);
+        if (next === null) {
+          return {
+            matchedCount,
+            cursor,
+            isBlank: isLineBlankFrom(input, cursor.pos, lineEnd),
+          };
+        }
+        cursor = next;
+        matchedCount += 1;
+        break;
       }
-    } else {
-      break;
+      case "list": {
+        if (isLineBlankFrom(input, cursor.pos, lineEnd)) {
+          matchedCount += 1;
+          cursor = { pos: lineEnd, col: cursor.col, carryCols: 0 };
+          break;
+        }
+        const next = consumeIndentColumns(
+          input,
+          cursor,
+          lineEnd,
+          frame.minIndent,
+        );
+        if (next === null) {
+          return {
+            matchedCount,
+            cursor,
+            isBlank: false,
+          };
+        }
+        cursor = next;
+        matchedCount += 1;
+        break;
+      }
+      default: {
+        const exhaustive: never = frame;
+        throw new Error(`Unexpected container frame: ${String(exhaustive)}`);
+      }
     }
   }
-  return { depth, contentStart: pos };
+  return {
+    matchedCount,
+    cursor,
+    isBlank: isLineBlankFrom(input, cursor.pos, lineEnd),
+  };
 }
 
-function getMarkdownLineBlockquoteDepth(input: string, index: number): number {
-  const lineStart = index === 0 ? 0 : input.lastIndexOf("\n", index - 1) + 1;
-  let lineEnd = input.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = input.length;
-  return stripMarkdownBlockquotePrefix(input, lineStart, lineEnd).depth;
-}
-
-export function matchMarkdownFenceOpen(
+function isAtxHeadingLine(
   input: string,
-  lineStart: number,
-): CommonMarkFenceOpen | null {
-  let lineEnd = input.indexOf("\n", lineStart);
-  if (lineEnd === -1) lineEnd = input.length;
-  const bq = stripMarkdownBlockquotePrefix(input, lineStart, lineEnd);
-  let i = bq.contentStart;
-  let spaces = 0;
-  while (i < lineEnd && input[i] === " " && spaces < 3) {
-    i += 1;
-    spaces += 1;
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+): boolean {
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return false;
+  const start = lead.firstNonSpace;
+  if (input[start] !== "#") return false;
+  let h = start;
+  while (h < lineEnd && h - start < 6 && input[h] === "#") h += 1;
+  const after = input[h];
+  return h === lineEnd || after === " " || after === "\t" || after === "\r";
+}
+
+function isThematicBreakLine(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+): boolean {
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return false;
+  const first = input[lead.firstNonSpace];
+  if (first !== "*" && first !== "-" && first !== "_") return false;
+  let count = 0;
+  for (let k = lead.firstNonSpace; k < lineEnd; k += 1) {
+    const ch = input[k];
+    if (ch === first) {
+      count += 1;
+    } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
+      return false;
+    }
   }
+  return count >= 3;
+}
+
+function isSetextHeadingUnderline(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+): boolean {
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return false;
+  const first = input[lead.firstNonSpace];
+  if (first !== "=" && first !== "-") return false;
+  let k = lead.firstNonSpace;
+  while (k < lineEnd && input[k] === first) k += 1;
+  return isLineBlankFrom(input, k, lineEnd);
+}
+
+function matchFenceAtCursor(
+  input: string,
+  cursor: MarkdownLineCursor,
+  lineEnd: number,
+  containers: readonly CommonMarkContainerFrame[],
+): Extract<CommonMarkFenceOpen, { readonly kind: "fenced" }> | null {
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return null;
+  let i = lead.firstNonSpace;
   const fenceChar = input[i];
   if (fenceChar !== "`" && fenceChar !== "~") return null;
   let length = 0;
@@ -541,34 +823,143 @@ export function matchMarkdownFenceOpen(
   if (fenceChar === "`" && info.includes("`")) {
     return null;
   }
-  return { char: fenceChar, length, lineEnd, blockquoteDepth: bq.depth };
+  return {
+    kind: "fenced",
+    char: fenceChar,
+    length,
+    lineEnd,
+    containers: [...containers],
+  };
+}
+
+function getMarkdownLineContainers(
+  input: string,
+  index: number,
+): readonly CommonMarkContainerFrame[] {
+  const lineStart = index === 0 ? 0 : input.lastIndexOf("\n", index - 1) + 1;
+  let lineEnd = input.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = input.length;
+  const frames: CommonMarkContainerFrame[] = [];
+  let cursor: MarkdownLineCursor = { pos: lineStart, col: 0, carryCols: 0 };
+  while (true) {
+    const bq = matchSingleBlockquotePrefix(input, cursor, lineEnd);
+    if (bq !== null) {
+      frames.push({ kind: "blockquote" });
+      cursor = bq;
+      continue;
+    }
+    const list = matchListMarkerPrefix(input, cursor, lineEnd);
+    if (list !== null) {
+      frames.push({ kind: "list", minIndent: list.addedIndent });
+      cursor = list.cursor;
+      continue;
+    }
+    break;
+  }
+  return frames;
+}
+
+export function matchMarkdownFenceOpen(
+  input: string,
+  lineStart: number,
+  containerState?: CommonMarkContainerState,
+  options?: { readonly allowIndented?: boolean },
+): CommonMarkFenceOpen | null {
+  let lineEnd = input.indexOf("\n", lineStart);
+  if (lineEnd === -1) lineEnd = input.length;
+  const existingFrames = containerState?.frames ?? [];
+  const step = stepContainerFrames(input, lineStart, lineEnd, existingFrames);
+  const frames: CommonMarkContainerFrame[] = existingFrames.slice(
+    0,
+    step.matchedCount,
+  );
+  if (step.isBlank) {
+    if (containerState !== undefined) {
+      containerState.frames.length = step.matchedCount;
+      containerState.inParagraph = false;
+    }
+    return null;
+  }
+  let cursor = step.cursor;
+  let openedNewContainer = false;
+  while (true) {
+    const bq = matchSingleBlockquotePrefix(input, cursor, lineEnd);
+    if (bq !== null) {
+      frames.push({ kind: "blockquote" });
+      cursor = bq;
+      openedNewContainer = true;
+      continue;
+    }
+    const list = matchListMarkerPrefix(input, cursor, lineEnd);
+    if (list !== null) {
+      frames.push({ kind: "list", minIndent: list.addedIndent });
+      cursor = list.cursor;
+      openedNewContainer = true;
+      continue;
+    }
+    break;
+  }
+  if (containerState !== undefined) {
+    containerState.frames.length = 0;
+    containerState.frames.push(...frames);
+  }
+  if (isLineBlankFrom(input, cursor.pos, lineEnd)) {
+    if (containerState !== undefined) {
+      containerState.inParagraph = false;
+    }
+    return null;
+  }
+  const fence = matchFenceAtCursor(input, cursor, lineEnd, frames);
+  if (fence !== null) {
+    if (containerState !== undefined) {
+      containerState.inParagraph = false;
+    }
+    return fence;
+  }
+  if (
+    options?.allowIndented === true &&
+    containerState !== undefined &&
+    (!containerState.inParagraph || openedNewContainer)
+  ) {
+    const lead = measureRelativeIndent(input, cursor, lineEnd);
+    if (!lead.isBlank && lead.indentCols >= 4) {
+      containerState.inParagraph = false;
+      return {
+        kind: "indented",
+        lineEnd,
+        containers: [...frames],
+      };
+    }
+  }
+  if (containerState !== undefined) {
+    const endsParagraph =
+      isAtxHeadingLine(input, cursor, lineEnd) ||
+      isThematicBreakLine(input, cursor, lineEnd) ||
+      (containerState.inParagraph &&
+        !openedNewContainer &&
+        isSetextHeadingUnderline(input, cursor, lineEnd));
+    containerState.inParagraph = !endsParagraph;
+  }
+  return null;
 }
 
 function isMarkdownFenceCloseLine(
   input: string,
-  lineStart: number,
+  cursor: MarkdownLineCursor,
   lineEnd: number,
   char: "`" | "~",
   minLength: number,
 ): boolean {
-  let i = lineStart;
-  let spaces = 0;
-  while (i < lineEnd && input[i] === " " && spaces < 3) {
-    i += 1;
-    spaces += 1;
-  }
+  const lead = measureRelativeIndent(input, cursor, lineEnd);
+  if (lead.isBlank || lead.indentCols > 3) return false;
+  let i = lead.firstNonSpace;
   let count = 0;
   while (i < lineEnd && input[i] === char) {
     i += 1;
     count += 1;
   }
   if (count < minLength) return false;
-  while (i < lineEnd) {
-    const ch = input[i];
-    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
-    i += 1;
-  }
-  return true;
+  return isLineBlankFrom(input, i, lineEnd);
 }
 
 export function findMarkdownFenceBlockEnd(
@@ -581,20 +972,44 @@ export function findMarkdownFenceBlockEnd(
     if (lineStart >= input.length) return input.length;
     let lineEnd = input.indexOf("\n", lineStart);
     if (lineEnd === -1) lineEnd = input.length;
-    const bq = stripMarkdownBlockquotePrefix(input, lineStart, lineEnd);
-    if (open.blockquoteDepth > 0 && bq.depth < open.blockquoteDepth) {
+    const step = stepContainerFrames(
+      input,
+      lineStart,
+      lineEnd,
+      open.containers,
+    );
+    if (step.matchedCount < open.containers.length) {
       return pos;
     }
-    if (
-      isMarkdownFenceCloseLine(
-        input,
-        bq.contentStart,
-        lineEnd,
-        open.char,
-        open.length,
-      )
-    ) {
-      return lineEnd;
+    switch (open.kind) {
+      case "fenced": {
+        if (
+          !step.isBlank &&
+          isMarkdownFenceCloseLine(
+            input,
+            step.cursor,
+            lineEnd,
+            open.char,
+            open.length,
+          )
+        ) {
+          return lineEnd;
+        }
+        break;
+      }
+      case "indented": {
+        if (!step.isBlank) {
+          const lead = measureRelativeIndent(input, step.cursor, lineEnd);
+          if (lead.indentCols < 4) {
+            return pos;
+          }
+        }
+        break;
+      }
+      default: {
+        const exhaustive: never = open;
+        throw new Error(`Unexpected code block kind: ${String(exhaustive)}`);
+      }
     }
     pos = lineEnd;
   }
@@ -604,91 +1019,34 @@ export function findMarkdownFenceBlockEnd(
 function lineInterruptsMarkdownParagraph(
   input: string,
   lineStart: number,
-  currentBqDepth: number,
+  activeContainers: readonly CommonMarkContainerFrame[],
 ): boolean {
   let lineEnd = input.indexOf("\n", lineStart);
   if (lineEnd === -1) lineEnd = input.length;
-  const bq = stripMarkdownBlockquotePrefix(input, lineStart, lineEnd);
-  if (bq.depth !== currentBqDepth) return true;
-  let j = bq.contentStart;
-  while (
-    j < lineEnd &&
-    (input[j] === " " || input[j] === "\t" || input[j] === "\r")
-  ) {
-    j += 1;
+  const step = stepContainerFrames(input, lineStart, lineEnd, activeContainers);
+  const expectedBqCount = activeContainers.filter(
+    (frame) => frame.kind === "blockquote",
+  ).length;
+  const matchedBqCount = activeContainers
+    .slice(0, step.matchedCount)
+    .filter((frame) => frame.kind === "blockquote").length;
+  if (matchedBqCount !== expectedBqCount) return true;
+  if (step.isBlank) return true;
+  if (matchSingleBlockquotePrefix(input, step.cursor, lineEnd) !== null) {
+    return true;
   }
-  if (j >= lineEnd) return true;
-  if (matchMarkdownFenceOpen(input, lineStart) !== null) return true;
-  let lead = bq.contentStart;
-  while (lead < lineEnd && lead - bq.contentStart < 3 && input[lead] === " ") {
-    lead += 1;
+  const matchedFrames = activeContainers.slice(0, step.matchedCount);
+  if (matchFenceAtCursor(input, step.cursor, lineEnd, matchedFrames) !== null) {
+    return true;
   }
-  const first = input[lead];
-  if (first === "#") {
-    let h = lead;
-    while (h < lineEnd && h - lead < 6 && input[h] === "#") h += 1;
-    const after = input[h];
-    if (h === lineEnd || after === " " || after === "\t" || after === "\r") {
-      return true;
-    }
-  }
-  if (first === "*" || first === "-" || first === "_") {
-    let count = 0;
-    let valid = true;
-    for (let k = lead; k < lineEnd; k += 1) {
-      const ch = input[k];
-      if (ch === first) {
-        count += 1;
-      } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
-        valid = false;
-        break;
-      }
-    }
-    if (valid && count >= 3) return true;
-  }
+  if (isAtxHeadingLine(input, step.cursor, lineEnd)) return true;
+  if (isThematicBreakLine(input, step.cursor, lineEnd)) return true;
+  const listMarker = matchListMarkerPrefix(input, step.cursor, lineEnd);
   if (
-    (first === "-" || first === "+" || first === "*") &&
-    lead + 1 < lineEnd &&
-    (input[lead + 1] === " " || input[lead + 1] === "\t")
+    listMarker !== null &&
+    !isLineBlankFrom(input, listMarker.cursor.pos, lineEnd)
   ) {
-    let content = lead + 2;
-    while (
-      content < lineEnd &&
-      (input[content] === " " ||
-        input[content] === "\t" ||
-        input[content] === "\r")
-    ) {
-      content += 1;
-    }
-    if (content < lineEnd) return true;
-  }
-  if (first !== undefined && first >= "0" && first <= "9") {
-    let d = lead;
-    while (
-      d < lineEnd &&
-      d - lead < 9 &&
-      (input[d] ?? "") >= "0" &&
-      (input[d] ?? "") <= "9"
-    ) {
-      d += 1;
-    }
-    if (
-      d > lead &&
-      d + 1 < lineEnd &&
-      (input[d] === "." || input[d] === ")") &&
-      (input[d + 1] === " " || input[d + 1] === "\t")
-    ) {
-      let content = d + 2;
-      while (
-        content < lineEnd &&
-        (input[content] === " " ||
-          input[content] === "\t" ||
-          input[content] === "\r")
-      ) {
-        content += 1;
-      }
-      if (content < lineEnd) return true;
-    }
+    return true;
   }
   return false;
 }
@@ -697,15 +1055,17 @@ export function findMarkdownInlineCodeSpanEnd(
   input: string,
   start: number,
   tickCount: number,
+  activeContainers?: readonly CommonMarkContainerFrame[],
 ): number | null {
-  const startBqDepth = getMarkdownLineBlockquoteDepth(input, start);
+  const containers =
+    activeContainers ?? getMarkdownLineContainers(input, start);
   let i = start + tickCount;
   while (i < input.length) {
     const ch = input[i];
     if (ch === "\n") {
       if (
         i + 1 >= input.length ||
-        lineInterruptsMarkdownParagraph(input, i + 1, startBqDepth)
+        lineInterruptsMarkdownParagraph(input, i + 1, containers)
       ) {
         return null;
       }
@@ -731,7 +1091,7 @@ export function findMarkdownInlineCodeSpanEnd(
 function skipMarkdownSpacesAndSingleLineBreak(
   source: string,
   start: number,
-  currentBqDepth: number,
+  activeContainers: readonly CommonMarkContainerFrame[],
 ): number {
   let i = start;
   while (
@@ -743,15 +1103,16 @@ function skipMarkdownSpacesAndSingleLineBreak(
   if (i < source.length && source[i] === "\n") {
     if (
       i + 1 >= source.length ||
-      lineInterruptsMarkdownParagraph(source, i + 1, currentBqDepth)
+      lineInterruptsMarkdownParagraph(source, i + 1, activeContainers)
     ) {
       return i;
     }
     i += 1;
-    if (currentBqDepth > 0) {
+    if (activeContainers.length > 0) {
       let lineEnd = source.indexOf("\n", i);
       if (lineEnd === -1) lineEnd = source.length;
-      i = stripMarkdownBlockquotePrefix(source, i, lineEnd).contentStart;
+      const step = stepContainerFrames(source, i, lineEnd, activeContainers);
+      i = step.cursor.pos;
     }
     while (
       i < source.length &&
@@ -766,7 +1127,7 @@ function skipMarkdownSpacesAndSingleLineBreak(
 function scanMarkdownLinkTitleEnd(
   source: string,
   openIdx: number,
-  currentBqDepth: number,
+  activeContainers: readonly CommonMarkContainerFrame[],
 ): number {
   const opener = source[openIdx];
   const closer = opener === "(" ? ")" : opener;
@@ -781,7 +1142,7 @@ function scanMarkdownLinkTitleEnd(
     if (ch === "\n") {
       if (
         i + 1 >= source.length ||
-        lineInterruptsMarkdownParagraph(source, i + 1, currentBqDepth)
+        lineInterruptsMarkdownParagraph(source, i + 1, activeContainers)
       ) {
         return -1;
       }
@@ -798,8 +1159,10 @@ function scanMarkdownLinkTitleEnd(
 export function findMatchingMarkdownCloseBracket(
   source: string,
   openBracketIdx: number,
+  activeContainers?: readonly CommonMarkContainerFrame[],
 ): number {
-  const startBqDepth = getMarkdownLineBlockquoteDepth(source, openBracketIdx);
+  const containers =
+    activeContainers ?? getMarkdownLineContainers(source, openBracketIdx);
   let depth = 1;
   let i = openBracketIdx + 1;
   while (i < source.length) {
@@ -807,7 +1170,7 @@ export function findMatchingMarkdownCloseBracket(
     if (ch === "\n") {
       if (
         i + 1 >= source.length ||
-        lineInterruptsMarkdownParagraph(source, i + 1, startBqDepth)
+        lineInterruptsMarkdownParagraph(source, i + 1, containers)
       ) {
         return -1;
       }
@@ -823,7 +1186,12 @@ export function findMatchingMarkdownCloseBracket(
       while (i + tickCount < source.length && source[i + tickCount] === "`") {
         tickCount += 1;
       }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(source, i, tickCount);
+      const spanEnd = findMarkdownInlineCodeSpanEnd(
+        source,
+        i,
+        tickCount,
+        containers,
+      );
       i = spanEnd ?? i + tickCount;
       continue;
     }
@@ -841,12 +1209,14 @@ export function findMatchingMarkdownCloseBracket(
 export function findMatchingMarkdownCloseParen(
   source: string,
   openParenIdx: number,
+  activeContainers?: readonly CommonMarkContainerFrame[],
 ): number {
-  const startBqDepth = getMarkdownLineBlockquoteDepth(source, openParenIdx);
+  const containers =
+    activeContainers ?? getMarkdownLineContainers(source, openParenIdx);
   let i = skipMarkdownSpacesAndSingleLineBreak(
     source,
     openParenIdx + 1,
-    startBqDepth,
+    containers,
   );
   if (i >= source.length) return -1;
 
@@ -866,7 +1236,7 @@ export function findMatchingMarkdownCloseParen(
         let after = skipMarkdownSpacesAndSingleLineBreak(
           source,
           j + 1,
-          startBqDepth,
+          containers,
         );
         if (after < source.length && source[after] === ")") {
           return after;
@@ -879,16 +1249,12 @@ export function findMatchingMarkdownCloseParen(
             source[after] === "'" ||
             source[after] === "(")
         ) {
-          const titleEnd = scanMarkdownLinkTitleEnd(
-            source,
-            after,
-            startBqDepth,
-          );
+          const titleEnd = scanMarkdownLinkTitleEnd(source, after, containers);
           if (titleEnd === -1) return -1;
           after = skipMarkdownSpacesAndSingleLineBreak(
             source,
             titleEnd,
-            startBqDepth,
+            containers,
           );
           if (after < source.length && source[after] === ")") {
             return after;
@@ -910,7 +1276,7 @@ export function findMatchingMarkdownCloseParen(
     }
     if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
       if (depth !== 1) return -1;
-      let after = skipMarkdownSpacesAndSingleLineBreak(source, i, startBqDepth);
+      let after = skipMarkdownSpacesAndSingleLineBreak(source, i, containers);
       if (after < source.length && source[after] === ")") {
         return after;
       }
@@ -920,12 +1286,12 @@ export function findMatchingMarkdownCloseParen(
           source[after] === "'" ||
           source[after] === "(")
       ) {
-        const titleEnd = scanMarkdownLinkTitleEnd(source, after, startBqDepth);
+        const titleEnd = scanMarkdownLinkTitleEnd(source, after, containers);
         if (titleEnd === -1) return -1;
         after = skipMarkdownSpacesAndSingleLineBreak(
           source,
           titleEnd,
-          startBqDepth,
+          containers,
         );
         if (after < source.length && source[after] === ")") {
           return after;
@@ -999,22 +1365,18 @@ function parseMarkdownDestinationSpan(
   source: string,
   destContentStart: number,
   destContentEnd: number,
+  activeContainers: readonly CommonMarkContainerFrame[],
 ): {
   readonly url: string;
   readonly spanStart: number;
   readonly spanEnd: number;
   readonly angleBracketed: boolean;
 } | null {
-  let start = destContentStart;
-  while (
-    start < destContentEnd &&
-    (source[start] === " " ||
-      source[start] === "\t" ||
-      source[start] === "\r" ||
-      source[start] === "\n")
-  ) {
-    start += 1;
-  }
+  const start = skipMarkdownSpacesAndSingleLineBreak(
+    source,
+    destContentStart,
+    activeContainers,
+  );
   if (start >= destContentEnd) return null;
 
   if (source[start] === "<") {
@@ -1069,12 +1431,15 @@ export function scanCommonMarkImageOccurrences(
   const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
   const skipRawHtmlAt = options?.skipRawHtmlAt;
   const occurrences: CommonMarkImageOccurrence[] = [];
+  const containerState = createMarkdownContainerState();
   let i = 0;
   let atLineStart = true;
 
   while (i < markdown.length) {
     if (atLineStart) {
-      const fence = matchMarkdownFenceOpen(markdown, i);
+      const fence = matchMarkdownFenceOpen(markdown, i, containerState, {
+        allowIndented: true,
+      });
       if (fence !== null) {
         i = findMarkdownFenceBlockEnd(markdown, fence);
         atLineStart = false;
@@ -1104,7 +1469,12 @@ export function scanCommonMarkImageOccurrences(
       ) {
         tickCount += 1;
       }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(markdown, i, tickCount);
+      const spanEnd = findMarkdownInlineCodeSpanEnd(
+        markdown,
+        i,
+        tickCount,
+        containerState.frames,
+      );
       i = spanEnd ?? i + tickCount;
       atLineStart = false;
       continue;
@@ -1115,17 +1485,23 @@ export function scanCommonMarkImageOccurrences(
       markdown[i + 1] === "[" &&
       countPrecedingBackslashes(markdown, i) % 2 === 0
     ) {
-      const closeBracket = findMatchingMarkdownCloseBracket(markdown, i + 1);
+      const closeBracket = findMatchingMarkdownCloseBracket(
+        markdown,
+        i + 1,
+        containerState.frames,
+      );
       if (closeBracket !== -1 && markdown[closeBracket + 1] === "(") {
         const closeParen = findMatchingMarkdownCloseParen(
           markdown,
           closeBracket + 1,
+          containerState.frames,
         );
         if (closeParen !== -1) {
           const parsed = parseMarkdownDestinationSpan(
             markdown,
             closeBracket + 2,
             closeParen,
+            containerState.frames,
           );
           if (parsed !== null) {
             const lower = parsed.url.toLowerCase();

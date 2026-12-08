@@ -2166,4 +2166,60 @@ describe("@almetia/domain-ingestion", () => {
       "![Signed](almetia-media:11111111-1111-4111-8111-111111111111)",
     );
   });
+
+  test("ignores fenced code inside list items and does not let inner quoted fence markers close an outer blockquoted fence", () => {
+    const md = [
+      "- ```",
+      "  ![Sample 1](https://cdn.example/list-sample-1.png)",
+      "  ```",
+      "",
+      "![Real 1](https://cdn.example/list-real-1.png)",
+      "",
+      "10. Ordered item",
+      "    ```",
+      "    ![Sample 2](https://cdn.example/list-sample-2.png)",
+      "    ```",
+      "",
+      "![Real 2](https://cdn.example/list-real-2.png)",
+      "",
+      "> ```",
+      "> > ```",
+      "> ![Sample 3](https://cdn.example/bq-inner-sample.png)",
+      "> ```",
+      "",
+      "![Real 3](https://cdn.example/bq-inner-real.png)",
+      "",
+      "- > ```",
+      "  > ![Sample 4](https://cdn.example/bq-in-list.png)",
+      "  > ```",
+      "",
+      "> - ```",
+      ">   ![Sample 5](https://cdn.example/list-in-bq.png)",
+      ">   ```",
+      "",
+      "10. Multi-line item",
+      "    Line with `unclosed backtick",
+      "    ```",
+      "    ![Sample 6](https://cdn.example/unclosed-in-list.png)",
+      "    ```",
+      "",
+      "Example:",
+      "",
+      "    ![Indented](https://cdn.example/indented-code.png)",
+      "",
+      "Paragraph start",
+      "    ![LazyReal](https://cdn.example/lazy-real.png)",
+      "",
+      "> ![QuotedNextLine](",
+      "> https://cdn.example/quoted-next-line.png)",
+    ].join("\n");
+
+    expect(extractMarkdownImageUrls(md)).toEqual([
+      "https://cdn.example/list-real-1.png",
+      "https://cdn.example/list-real-2.png",
+      "https://cdn.example/bq-inner-real.png",
+      "https://cdn.example/lazy-real.png",
+      "https://cdn.example/quoted-next-line.png",
+    ]);
+  });
 });

@@ -8,6 +8,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import {
   type CommonMarkImageOccurrence,
+  createMarkdownContainerState,
   findMarkdownFenceBlockEnd,
   findMarkdownInlineCodeSpanEnd,
   findMatchingMarkdownCloseBracket,
@@ -2912,6 +2913,7 @@ function splitMarkdownCodeSegments(
   content: string,
 ): readonly MarkdownSegment[] {
   const segments: MarkdownSegment[] = [];
+  const containerState = createMarkdownContainerState();
   let proseStart = 0;
   let i = 0;
   let atLineStart = true;
@@ -2924,7 +2926,7 @@ function splitMarkdownCodeSegments(
 
   while (i < content.length) {
     if (atLineStart) {
-      const fence = matchMarkdownFenceOpen(content, i);
+      const fence = matchMarkdownFenceOpen(content, i, containerState);
       if (fence !== null) {
         flushProse(i);
         const fenceEnd = findMarkdownFenceBlockEnd(content, fence);
@@ -2951,7 +2953,12 @@ function splitMarkdownCodeSegments(
       while (i + tickCount < content.length && content[i + tickCount] === "`") {
         tickCount += 1;
       }
-      const spanEnd = findMarkdownInlineCodeSpanEnd(content, i, tickCount);
+      const spanEnd = findMarkdownInlineCodeSpanEnd(
+        content,
+        i,
+        tickCount,
+        containerState.frames,
+      );
       if (spanEnd !== null) {
         flushProse(i);
         segments.push({ kind: "code", text: content.slice(i, spanEnd) });

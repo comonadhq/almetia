@@ -803,4 +803,34 @@ Intro with unmatched \`
       "![](https://cdn.example/sunset.png)",
     );
   });
+
+  test("ignores fenced examples inside list items and inner quoted fences when deduplicating Atom feed media", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <title>List And Nested Fence Feed</title>
+        <entry>
+          <id>urn:atom:listfence:1</id>
+          <title>List Fence</title>
+          <link rel="alternate" href="https://example.com/posts/listfence" />
+          <media:thumbnail url="https://cdn.example/list-sample.png" />
+          <media:thumbnail url="https://cdn.example/bq-inner-sample.png" />
+          <content type="text">- \`\`\`
+  ![Sample](https://cdn.example/list-sample.png)
+  \`\`\`
+
+> \`\`\`
+> > \`\`\`
+> ![Quoted Sample](https://cdn.example/bq-inner-sample.png)
+> \`\`\`
+
+![Real After](https://cdn.example/real-after.png)</content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(atom, "https://example.com/atom.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body.startsWith("![](https://cdn.example/list-sample.png)")).toBe(
+      true,
+    );
+    expect(body).toContain("![](https://cdn.example/bq-inner-sample.png)");
+  });
 });
