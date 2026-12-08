@@ -752,90 +752,210 @@ function renderInlineChildrenMarkdown(
   return out;
 }
 
-/** Parses a srcset attribute per WHATWG §4.8.4.2.1 without splitting commas inside candidate URLs. */
-export function parseRankedSrcsetUrls(
+function isAsciiWhitespace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
+}
+
+const SRCSET_NON_NEGATIVE_INT_RE = /^[0-9]+$/;
+const SRCSET_POSITIVE_FLOAT_RE = /^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+
+export interface ParsedSrcsetCandidate {
+  readonly url: string;
+  readonly unit: "w" | "x" | "none";
+  readonly value: number;
+  readonly descriptors: readonly string[];
+  readonly index: number;
+}
+
+/** Parses valid srcset candidates per WHATWG §4.8.4.2.1, discarding candidates with invalid or conflicting descriptors. */
+export function parseValidSrcsetCandidates(
   rawSrcset: string | null,
-): readonly string[] {
+): readonly ParsedSrcsetCandidate[] {
   if (rawSrcset === null) return [];
-  const input = rawSrcset.trim();
+  const input = rawSrcset;
   if (input.length === 0) return [];
-  const parsed: {
-    readonly url: string;
-    readonly unit: "w" | "x" | "none" | "invalid";
-    readonly value: number;
-    readonly index: number;
-  }[] = [];
+  const parsed: ParsedSrcsetCandidate[] = [];
   let i = 0;
   let idx = 0;
   while (i < input.length) {
     while (
       i < input.length &&
-      (input[i] === "," || /\s/.test(input[i] ?? ""))
+      (input[i] === "," || isAsciiWhitespace(input[i]))
     ) {
       i += 1;
     }
     if (i >= input.length) break;
     const urlStart = i;
-    while (i < input.length && !/\s/.test(input[i] ?? "")) {
+    while (i < input.length && !isAsciiWhitespace(input[i])) {
       i += 1;
     }
     let url = input.slice(urlStart, i);
-    let unit: "w" | "x" | "none" | "invalid" = "none";
-    let value = 1;
+    const descriptors: string[] = [];
     if (url.endsWith(",")) {
       url = url.replace(/,+$/, "");
+      if (url.length === 0) continue;
     } else {
-      let parenDepth = 0;
-      const descStart = i;
-      while (i < input.length) {
-        const ch = input[i];
-        if (ch === "(") {
-          parenDepth += 1;
-        } else if (ch === ")" && parenDepth > 0) {
-          parenDepth -= 1;
-        } else if (ch === "," && parenDepth === 0) {
-          break;
-        }
+      while (i < input.length && isAsciiWhitespace(input[i])) {
         i += 1;
       }
-      const desc = input.slice(descStart, i).trim();
-      if (desc.length > 0) {
-        const widthMatch = /^([1-9]\d*)w$/i.exec(desc);
-        const densityMatch =
-          widthMatch === null
-            ? /^((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)x$/i.exec(desc)
-            : null;
-        if (widthMatch !== null) {
-          const num = Number.parseFloat(widthMatch[1] ?? "0");
-          if (Number.isFinite(num) && num > 0) {
-            unit = "w";
-            value = num;
-          } else {
-            unit = "invalid";
-            value = 0;
+      let currentDescriptor = "";
+      let state: "in_descriptor" | "in_parens" | "after_descriptor" =
+        "in_descriptor";
+      while (true) {
+        const ch = i < input.length ? input[i] : undefined;
+        switch (state) {
+          case "in_descriptor":
+            if (isAsciiWhitespace(ch)) {
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+                currentDescriptor = "";
+                state = "after_descriptor";
+              }
+              i += 1;
+            } else if (ch === ",") {
+              i += 1;
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+              }
+              state = "after_descriptor";
+              currentDescriptor = "";
+              break;
+            } else if (ch === "(") {
+              currentDescriptor += ch;
+              state = "in_parens";
+              i += 1;
+            } else if (ch === undefined) {
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+              }
+              break;
+            } else {
+              currentDescriptor += ch;
+              i += 1;
+            }
+            if (ch === "," || ch === undefined) {
+              break;
+            }
+            continue;
+          case "in_parens":
+            if (ch === ")") {
+              currentDescriptor += ch;
+              state = "in_descriptor";
+              i += 1;
+              continue;
+            }
+            if (ch === undefined) {
+              if (currentDescriptor.length > 0) {
+                descriptors.push(currentDescriptor);
+              }
+              break;
+            }
+            currentDescriptor += ch;
+            i += 1;
+            continue;
+          case "after_descriptor":
+            if (isAsciiWhitespace(ch)) {
+              i += 1;
+              continue;
+            }
+            if (ch === undefined) {
+              break;
+            }
+            state = "in_descriptor";
+            continue;
+          default: {
+            const unhandled: never = state;
+            return unhandled;
           }
-        } else if (densityMatch !== null) {
-          const num = Number.parseFloat(densityMatch[1] ?? "0");
-          if (Number.isFinite(num) && num > 0) {
-            unit = "x";
-            value = num;
-          } else {
-            unit = "invalid";
-            value = 0;
-          }
-        } else {
-          unit = "invalid";
-          value = 0;
         }
+        break;
       }
     }
-    if (url.length > 0) {
-      parsed.push({ url, unit, value, index: idx });
-      idx += 1;
+
+    let error = false;
+    let width: number | null = null;
+    let density: number | null = null;
+    let futureCompatH: number | null = null;
+
+    for (const token of descriptors) {
+      const last = token[token.length - 1];
+      const body = token.slice(0, -1);
+      if (last === "w") {
+        if (
+          width !== null ||
+          density !== null ||
+          !SRCSET_NON_NEGATIVE_INT_RE.test(body)
+        ) {
+          error = true;
+          break;
+        }
+        const num = Number.parseInt(body, 10);
+        if (!Number.isFinite(num) || num <= 0) {
+          error = true;
+          break;
+        }
+        width = num;
+      } else if (last === "x") {
+        if (
+          width !== null ||
+          density !== null ||
+          futureCompatH !== null ||
+          !SRCSET_POSITIVE_FLOAT_RE.test(body)
+        ) {
+          error = true;
+          break;
+        }
+        const num = Number.parseFloat(body);
+        if (!Number.isFinite(num) || num <= 0) {
+          error = true;
+          break;
+        }
+        density = num;
+      } else if (last === "h") {
+        if (
+          futureCompatH !== null ||
+          density !== null ||
+          !SRCSET_NON_NEGATIVE_INT_RE.test(body)
+        ) {
+          error = true;
+          break;
+        }
+        const num = Number.parseInt(body, 10);
+        if (!Number.isFinite(num) || num <= 0) {
+          error = true;
+          break;
+        }
+        futureCompatH = num;
+      } else {
+        error = true;
+        break;
+      }
     }
+
+    if (futureCompatH !== null && width === null) {
+      error = true;
+    }
+    if (error || url.length === 0) {
+      continue;
+    }
+
+    const unit: "w" | "x" | "none" =
+      width !== null ? "w" : density !== null ? "x" : "none";
+    const value = width ?? density ?? 1;
+    parsed.push({ url, unit, value, descriptors, index: idx });
+    idx += 1;
   }
+  return parsed;
+}
+
+/** Parses a srcset attribute per WHATWG §4.8.4.2.1 without splitting commas inside candidate URLs. */
+export function parseRankedSrcsetUrls(
+  rawSrcset: string | null,
+): readonly string[] {
+  const parsed = [...parseValidSrcsetCandidates(rawSrcset)];
+  if (parsed.length === 0) return [];
   const hasWidth = parsed.some((c) => c.unit === "w");
-  const scoreOf = (c: (typeof parsed)[number]): number => {
+  const scoreOf = (c: ParsedSrcsetCandidate): number => {
     switch (c.unit) {
       case "w":
         return c.value;
@@ -843,8 +963,6 @@ export function parseRankedSrcsetUrls(
         return c.value * 1000;
       case "none":
         return hasWidth ? 1 : 1000;
-      case "invalid":
-        return 0;
       default: {
         const exhaustive: never = c.unit;
         return exhaustive;

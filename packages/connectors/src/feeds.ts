@@ -6,6 +6,7 @@ import { parse, postprocess, preprocess } from "micromark";
 import {
   escapeMarkdownImageDestination,
   htmlToCleanMarkdown,
+  parseValidSrcsetCandidates,
 } from "./newsletter";
 
 export interface ParsedFeedEntry {
@@ -518,56 +519,17 @@ function resolveRelativeXhtmlUrl(raw: string, baseUrl: string): string | null {
 }
 
 function resolveXhtmlSrcset(rawSrcset: string, baseUrl: string): string {
-  const input = rawSrcset.trim();
-  if (input.length === 0) return rawSrcset;
-  const parts: string[] = [];
-  let changed = false;
-  let i = 0;
-  while (i < input.length) {
-    while (
-      i < input.length &&
-      (input[i] === "," || /\s/.test(input[i] ?? ""))
-    ) {
-      i += 1;
-    }
-    if (i >= input.length) break;
-    const urlStart = i;
-    while (i < input.length && !/\s/.test(input[i] ?? "")) {
-      i += 1;
-    }
-    let url = input.slice(urlStart, i);
-    let desc = "";
-    if (url.endsWith(",")) {
-      url = url.replace(/,+$/, "");
-    } else {
-      let parenDepth = 0;
-      const descStart = i;
-      while (i < input.length) {
-        const ch = input[i];
-        if (ch === "(") {
-          parenDepth += 1;
-        } else if (ch === ")" && parenDepth > 0) {
-          parenDepth -= 1;
-        } else if (ch === "," && parenDepth === 0) {
-          break;
-        }
-        i += 1;
-      }
-      desc = input.slice(descStart, i).trim();
-    }
-    if (url.length > 0) {
-      const resolved = resolveRelativeXhtmlUrl(url, baseUrl);
-      if (resolved !== null && resolved !== url) {
-        url = resolved;
-        changed = true;
-      }
-      parts.push(desc.length > 0 ? `${url} ${desc}` : url);
-    }
-    if (i < input.length && input[i] === ",") {
-      i += 1;
-    }
-  }
-  return changed ? parts.join(", ") : rawSrcset;
+  const candidates = parseValidSrcsetCandidates(rawSrcset);
+  if (candidates.length === 0) return "";
+  return candidates
+    .map((candidate) => {
+      const resolved =
+        resolveRelativeXhtmlUrl(candidate.url, baseUrl) ?? candidate.url;
+      return candidate.descriptors.length > 0
+        ? `${resolved} ${candidate.descriptors.join(" ")}`
+        : resolved;
+    })
+    .join(", ");
 }
 
 function serializeAtomXhtmlToHtml(

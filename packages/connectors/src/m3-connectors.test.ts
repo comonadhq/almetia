@@ -10,6 +10,7 @@ import {
   parseAppleBooksAnnotations,
   parseInboundNewsletter,
   parseKoboBookmarks,
+  parseRankedSrcsetUrls,
   type SqliteReadableDatabase,
 } from "./index";
 
@@ -411,6 +412,40 @@ describe("Inbound newsletter connector", () => {
     );
     expect(parsed.markdownBody).toContain(
       "![Sci Density](https://cdn.example/two.png)",
+    );
+  });
+
+  test("discards invalid WHATWG srcset candidates and falls back to working img src", () => {
+    expect(
+      parseRankedSrcsetUrls("https://images.example.test/missing.png 4x 640w"),
+    ).toEqual([]);
+    expect(
+      parseRankedSrcsetUrls(
+        [
+          "https://images.example.test/a.png 0w",
+          "https://images.example.test/b.png -2x",
+          "https://images.example.test/c.png 0x",
+          "https://images.example.test/d.png 2X",
+          "https://images.example.test/e.png 640W",
+          "https://images.example.test/f.png 480h",
+          "https://images.example.test/g.png .5x",
+          "https://images.example.test/h.png 640w 640w",
+          "https://images.example.test/i.png 2x 1x",
+          "https://images.example.test/j.png ((foo,bar) 2x",
+          "https://images.example.test/valid-wh.png 640w 480h",
+        ].join(", "),
+      ),
+    ).toEqual(["https://images.example.test/valid-wh.png"]);
+
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Invalid Srcset Fallback",
+      html: '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+      messageId: "<msg-invalid-srcset-fallback@example.com>",
+    });
+    expect(parsed.markdownBody).toBe(
+      "![Figure](https://images.example.test/real.png)",
     );
   });
 

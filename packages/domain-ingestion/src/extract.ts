@@ -3995,12 +3995,23 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
           changed = true;
         }
       }
-      if (pictureParent !== null) {
-        const sources = [...pictureParent.querySelectorAll("source")];
-        for (const source of sources) {
-          source.remove();
+    } else {
+      for (const staleAttr of [
+        "srcset",
+        "data-srcset",
+        "data-lazy-srcset",
+      ] as const) {
+        if (img.hasAttribute(staleAttr)) {
+          img.removeAttribute(staleAttr);
           changed = true;
         }
+      }
+    }
+    if (pictureParent !== null) {
+      const sources = [...pictureParent.querySelectorAll("source")];
+      for (const source of sources) {
+        source.remove();
+        changed = true;
       }
     }
   }

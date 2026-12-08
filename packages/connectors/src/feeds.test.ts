@@ -3405,4 +3405,39 @@ After.]]></description>
       ),
     ).toEqual(["https://example.test/real.png"]);
   });
+
+  test("discards invalid srcset candidates in RSS HTML and Atom XHTML and falls back to img src", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Invalid Srcset RSS</title>
+          <item>
+            <title>Fallback</title>
+            <guid>urn:rss:invalid-srcset:1</guid>
+            <content:encoded><![CDATA[<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Invalid Srcset Atom</title>
+        <entry>
+          <id>urn:atom:invalid-srcset:1</id>
+          <title>Atom XHTML Fallback</title>
+          <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p><img src="real.png" srcset="missing.png 4x 640w" alt="Figure"/></p></div></content>
+        </entry>
+      </feed>`;
+
+    const parsedRss = parseFeedDocument(rss, "https://images.example.test/rss");
+    const parsedAtom = parseFeedDocument(
+      atom,
+      "https://images.example.test/atom",
+    );
+    expect(parsedRss.entries[0]?.markdownBody).toBe(
+      "![Figure](https://images.example.test/real.png)",
+    );
+    expect(parsedAtom.entries[0]?.markdownBody).toBe(
+      "![Figure](https://images.example.test/real.png)",
+    );
+  });
 });

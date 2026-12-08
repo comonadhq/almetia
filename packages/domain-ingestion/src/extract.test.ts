@@ -4242,4 +4242,26 @@ describe("@almetia/domain-ingestion", () => {
     const indentedCodePre = "    <pre\n    code";
     expect(escapeMarkdownHtmlTags(indentedCodePre)).toBe(indentedCodePre);
   });
+
+  test("extractUrl discards invalid srcset and picture source candidates and keeps working img src", async () => {
+    const html = `<!doctype html><html><head><title>Invalid Srcset Web Essay</title></head><body><article><h1>Invalid Srcset Web Essay</h1><p>This article holds enough body prose words so Defuddle retains every paragraph and every responsive image cleanly without triggering a fallback path.</p><p><img src="https://images.example.test/real-img.png" srcset="https://images.example.test/missing-img.png 4x 640w" alt="Figure Img" /></p><picture><source srcset="https://images.example.test/missing-pic.png 4x 640w" /><img src="https://images.example.test/real-pic.png" alt="Figure Picture" /></picture></article></body></html>`;
+    const res = await Effect.runPromise(
+      extractUrl("https://images.example.test/essay").pipe(
+        Effect.provideService(WebFetchService, {
+          fetchHtml: async () => ({
+            html,
+            finalUrl: "https://images.example.test/essay",
+          }),
+        }),
+      ),
+    );
+    expect(extractMarkdownImageUrls(res.markdown)).toEqual([
+      "https://images.example.test/real-img.png",
+      "https://images.example.test/real-pic.png",
+    ]);
+    expect(res.markdown).not.toContain("missing-img.png");
+    expect(res.markdown).not.toContain("missing-pic.png");
+    expect(res.sanitizedHtml).not.toContain("missing-img.png");
+    expect(res.sanitizedHtml).not.toContain("missing-pic.png");
+  });
 });

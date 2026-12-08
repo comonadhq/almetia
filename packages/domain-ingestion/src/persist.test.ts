@@ -2074,4 +2074,107 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       expect(links).toHaveLength(1);
     }
   });
+
+  test("rehosts working img src fallback when newsletter srcset candidate has conflicting descriptors", async () => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const pngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = new Uint8Array(
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", idat),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]),
+    );
+    const uploadedObjects = new Map<string, Uint8Array>();
+    const storage: RehostStorageClient = {
+      uploadObject: async (key, bytes) => {
+        uploadedObjects.set(key, new Uint8Array(bytes));
+        return { ok: true };
+      },
+      deleteObject: async (key) => {
+        const existed = uploadedObjects.delete(key);
+        return { ok: true, alreadyAbsent: !existed };
+      },
+    };
+
+    const parsed = parseInboundNewsletter({
+      from: "sender@example.test",
+      to: "0123456789@inbox.almetia.com",
+      subject: "Invalid Srcset Rehost",
+      html: '<p><img src="https://images.example.test/real.png" srcset="https://images.example.test/missing.png 4x 640w" alt="Figure"></p>',
+      messageId: "<invalid-srcset-rehost@example.test>",
+    });
+
+    const targets: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await persistImportBatch(tx, spaceId, parsed.batch, {
+          onSnapshotCreated: (target) => targets.push(target),
+        });
+      },
+    );
+    expect(targets).toHaveLength(1);
+    const target = targets[0];
+    if (target === undefined) return;
+
+    const requestedUrls: string[] = [];
+    const outcome = await rehostSnapshotMedia(
+      {
+        spaceId,
+        documentId: target.documentId,
+        snapshotId: target.snapshotId,
+      },
+      {
+        spaceDb,
+        storage,
+        fetchBinary: async (url) => {
+          requestedUrls.push(url);
+          if (url === "https://images.example.test/real.png") {
+            return {
+              bytes: validPng,
+              finalUrl: url,
+              contentType: "image/png",
+              statusCode: 200,
+            };
+          }
+          throw new Error(`Unexpected HTTP 404 for ${url}`);
+        },
+      },
+    );
+
+    expect(requestedUrls).toEqual(["https://images.example.test/real.png"]);
+    expect(outcome.status).toBe("done");
+    if (outcome.status !== "done") return;
+    expect(outcome.rehostedCount).toBe(1);
+
+    const [snap] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, target.snapshotId)),
+    );
+    expect(snap?.markdownContent).toMatch(
+      /^!\[Figure\]\(almetia-media:[0-9a-f-]+\)$/,
+    );
+  });
 });
