@@ -300,4 +300,110 @@ describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHL
     await controller.handleCommand("open-sidepanel", { id: 7, windowId: 3 });
     expect(env.getSidepanelOpened()).toBe(true);
   });
+
+  test("derives portalUrl from resolved capture detail documentId and preserves captureEventId on post-submit highlight failure", async () => {
+    const captureId = "11111111-1111-4111-8111-111111111111";
+    const docId = "22222222-2222-4222-8222-222222222222";
+    const env = createFakeBackgroundEnv({
+      apiBaseUrl: "https://api.almetia.com",
+      portalBaseUrl: "https://app.almetia.com",
+      token: "alm_pat_bg_f13",
+    });
+    const payloadStore = createMemoryPayloadStore();
+
+    let failHighlight = false;
+    const fakeFetch: FetchLike = async (url) => {
+      if (url.endsWith("/v1/captures/page")) {
+        return new Response(
+          JSON.stringify({
+            captureEventId: captureId,
+            documentId: null,
+            uploadId: "33333333-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/captures/detail")) {
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: captureId,
+              provider: "web_clip",
+              state: "completed",
+              resultDocumentId: docId,
+              errorCode: null,
+              errorMessage: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        if (failHighlight) {
+          throw new TypeError("Failed to fetch");
+        }
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "hl-resolved",
+              documentId: docId,
+              text: "Quote",
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Body</p></article>",
+          htmlByteSize: 33,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    const okRes = await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://example.invalid/resolved/",
+      mode: "page_as_seen",
+      selectionText: "Quote",
+    });
+    expect(okRes).toMatchObject({
+      ok: true,
+      documentId: docId,
+      portalUrl: `https://app.almetia.com/documents/${docId}`,
+    });
+
+    failHighlight = true;
+    await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://example.invalid/resolved/",
+      mode: "page_as_seen",
+      selectionText: "Quote 2",
+    });
+    const queue = await readOfflineQueue(env.api.storage.local);
+    expect(queue.length).toBe(1);
+    expect(queue[0]?.captureEventId).toBe(captureId);
+    expect(queue[0]?.status).toBe("polling");
+    expect(queue[0]?.payloadBlobKey).toBeNull();
+  });
 });

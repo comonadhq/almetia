@@ -9,9 +9,11 @@ import {
 } from "./lib/auth";
 import {
   attachDocumentTranscript,
+  buildPortalDocumentUrl,
   captureActivePage,
   createDocumentHighlight,
   createStandaloneHighlight,
+  derivePortalBaseUrl,
   ExtensionApiError,
   type ExtensionConfig,
   type FetchLike,
@@ -452,6 +454,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
       msg.selectionText !== undefined && msg.selectionText.trim().length > 0;
     const hasTranscript =
       msg.transcriptText !== undefined && msg.transcriptText.trim().length > 0;
+    let submittedCaptureEventId: string | null = null;
 
     try {
       if (
@@ -486,6 +489,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         },
         fetchImpl,
       );
+      submittedCaptureEventId = submitted.captureEventId;
 
       let documentId = submitted.documentId;
       let highlightId: string | null = null;
@@ -557,6 +561,11 @@ export function createBackgroundController(deps: BackgroundDeps) {
 
       await recoverLapsedAuthIfNeeded(config);
       await flashBadge(msg.tabId, "OK", GEIST_TOKENS.badgeColors.ok);
+      const resolvedPortalUrl =
+        submitted.portalUrl ??
+        (documentId !== null
+          ? buildPortalDocumentUrl(documentId, derivePortalBaseUrl(config))
+          : null);
       return {
         ok: true,
         queuedOffline: false,
@@ -564,7 +573,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         truncatedToUrlOnly,
         captureEventId: submitted.captureEventId,
         documentId,
-        portalUrl: submitted.portalUrl,
+        portalUrl: resolvedPortalUrl,
         highlightId,
         mode: submitted.mode,
         uploadedImageCount: uploadedMedia.length,
@@ -584,7 +593,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             url: validUrl.url,
             title: msg.title,
             mode,
-            html,
+            html: submittedCaptureEventId !== null ? null : html,
             uploadedMedia,
             remoteMediaUrls,
             projectId: msg.projectId ?? null,
@@ -594,6 +603,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
             highlightNote: msg.note,
             transcriptText: msg.transcriptText,
             idempotencyKey,
+            captureEventId: submittedCaptureEventId,
+            initialStatus:
+              submittedCaptureEventId !== null ? "polling" : "pending",
             lastError: error.message,
           },
         );
@@ -633,7 +645,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
             url: validUrl.url,
             title: msg.title,
             mode,
-            html,
+            html: submittedCaptureEventId !== null ? null : html,
             uploadedMedia,
             remoteMediaUrls,
             projectId: msg.projectId ?? null,
@@ -643,6 +655,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
             highlightNote: msg.note,
             transcriptText: msg.transcriptText,
             idempotencyKey,
+            captureEventId: submittedCaptureEventId,
+            initialStatus:
+              submittedCaptureEventId !== null ? "polling" : "pending",
             lastError:
               error instanceof Error ? error.message : "Queued for retry",
           },
