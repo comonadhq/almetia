@@ -2217,4 +2217,52 @@ After.]]></description>
       "See ![B](http://fixture.almetia.test/assets/feed.png).",
     );
   });
+
+  test("does not pair a tilde line inside title with a real fenced code block later in the entry", () => {
+    const withInfoFence = [
+      "# Heading",
+      "",
+      "<title>Metadata",
+      "",
+      "~~~",
+      "",
+      "</title>",
+      "",
+      'See <img src="feed.png" alt="A">.',
+      "",
+      "~~~js",
+      "const sample = 1;",
+      "~~~",
+    ].join("\n");
+    const withPlainFence = withInfoFence.replace("~~~js", "~~~");
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Later Fence Atom</title>
+        <entry>
+          <id>urn:atom:title-later-fence:1</id>
+          <title>With Info Fence</title>
+          <content><![CDATA[${withInfoFence}]]></content>
+        </entry>
+        <entry>
+          <id>urn:atom:title-later-fence:2</id>
+          <title>With Plain Fence</title>
+          <content><![CDATA[${withPlainFence}]]></content>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(
+      atom,
+      "http://fixture.almetia.test/assets/r25.atom.xml",
+    );
+    for (const entry of parsed.entries) {
+      expect(entry.markdownBody).toContain(
+        "See ![A](http://fixture.almetia.test/assets/feed.png).",
+      );
+      expect(entry.markdownBody).toContain("const sample = 1;\n~~~");
+      expect(
+        scanCommonMarkImageOccurrences(entry.markdownBody).map(
+          (occ) => occ.url,
+        ),
+      ).toEqual(["http://fixture.almetia.test/assets/feed.png"]);
+    }
+  });
 });

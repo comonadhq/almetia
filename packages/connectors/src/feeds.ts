@@ -2183,7 +2183,9 @@ function findRawTextCloseTagEnd(
         canStartIndentedCode = true;
         continue;
       }
-      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      const fenceLineRe =
+        /^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d+[.)])[ \t]+))* {0,3}(`{3,}|~{3,})(.*)$/;
+      const fenceMatch = fenceLineRe.exec(line);
       if (
         fenceMatch !== null &&
         fenceMatch[1] !== undefined &&
@@ -2191,26 +2193,50 @@ function findRawTextCloseTagEnd(
       ) {
         const fenceChar = fenceMatch[1][0] ?? "`";
         const fenceLen = fenceMatch[1].length;
-        let scan = nlIdx === -1 ? len : nlIdx + 1;
-        let foundClose = false;
-        while (scan < len) {
-          const nextNl = input.indexOf("\n", scan);
-          const nextLineEnd = nextNl === -1 ? len : nextNl;
-          const nextLine = input.slice(scan, nextLineEnd);
-          scan = nextNl === -1 ? len : nextNl + 1;
-          const trimmedClose = nextLine
-            .replace(/^ {0,3}/, "")
-            .replace(/[ \t]+$/, "");
-          if (
-            trimmedClose.length >= fenceLen &&
-            trimmedClose.replaceAll(fenceChar, "").length === 0
-          ) {
-            foundClose = true;
-            break;
+        const closeEndCandidate = findMatchingFenceCloseEnd(input, i, true);
+        let shouldSkipFence = closeEndCandidate !== null;
+        if (shouldSkipFence && closeEndCandidate !== null) {
+          const fenceBodyStart = nlIdx === -1 ? len : nlIdx + 1;
+          const fenceSlice = input.slice(fenceBodyStart, closeEndCandidate);
+          const closeAnyRe = new RegExp(`</${tagName}\\s*>`, "i");
+          const closeMatch = closeAnyRe.exec(fenceSlice);
+          if (closeMatch !== null) {
+            const closeTagEnd =
+              fenceBodyStart + closeMatch.index + closeMatch[0].length;
+            let sawOpenerAfterCloseTag = false;
+            let remainingFenceLines = 0;
+            let tailScan = input.indexOf("\n", closeTagEnd);
+            tailScan = tailScan === -1 ? len : tailScan + 1;
+            while (tailScan < len) {
+              const tailNl = input.indexOf("\n", tailScan);
+              const tailEnd = tailNl === -1 ? len : tailNl;
+              const tailLine = input.slice(tailScan, tailEnd);
+              const tailLineStart = tailScan;
+              tailScan = tailNl === -1 ? len : tailNl + 1;
+              const tailFence = fenceLineRe.exec(tailLine);
+              if (
+                tailFence !== null &&
+                tailFence[1] !== undefined &&
+                tailFence[1][0] === fenceChar &&
+                tailFence[1].length >= fenceLen &&
+                (fenceChar !== "`" || !(tailFence[2] ?? "").includes("`"))
+              ) {
+                remainingFenceLines += 1;
+                if (
+                  tailLineStart < closeEndCandidate &&
+                  (tailFence[2] ?? "").trim().length > 0
+                ) {
+                  sawOpenerAfterCloseTag = true;
+                }
+              }
+            }
+            if (sawOpenerAfterCloseTag || remainingFenceLines % 2 === 0) {
+              shouldSkipFence = false;
+            }
           }
         }
-        if (foundClose) {
-          i = scan;
+        if (shouldSkipFence && closeEndCandidate !== null) {
+          i = closeEndCandidate;
           canStartIndentedCode = true;
           continue;
         }
