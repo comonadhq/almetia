@@ -11,6 +11,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
+import { rewriteMarkdownPreservingParity } from "./media-rehost";
 import {
   buildPinnedTlsConnectOptions,
   buildYouTubeOEmbedUrl,
@@ -2355,5 +2356,41 @@ describe("@almetia/domain-ingestion", () => {
       "- More narrative.",
     ].join("\n");
     expect(sanitizeMarkdown(indentedIframeInList)).toBe(indentedIframeInList);
+  });
+
+  test("normalizes angle-bracketed reference image destinations containing spaces so extraction and parity rewrite succeed", () => {
+    const markdown = [
+      "Intro paragraph.",
+      "",
+      "![Figure][fig]",
+      "",
+      "![Signed][signed]",
+      "",
+      "[fig]: <https://cdn.example/figure one.png>",
+      "[signed]: <https://cdn.example/figure (2026) one.png?signature=exact&expires=2000>",
+    ].join("\n");
+    const cleaned = sanitizeMarkdown(markdown);
+    const urls = extractMarkdownImageUrls(cleaned);
+    expect(urls).toEqual([
+      "https://cdn.example/figure%20one.png",
+      "https://cdn.example/figure%20(2026)%20one.png?signature=exact&expires=2000",
+    ]);
+
+    const ref1 = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const ref2 = "almetia-media:22222222-2222-4222-8222-222222222222";
+    const result = rewriteMarkdownPreservingParity(
+      cleaned,
+      new Map([
+        ["https://cdn.example/figure%20one.png", ref1],
+        [
+          "https://cdn.example/figure%20(2026)%20one.png?signature=exact&expires=2000",
+          ref2,
+        ],
+      ]),
+    );
+    expect(result.paritySkipped).toEqual([]);
+    expect(result.applied.size).toBe(2);
+    expect(result.markdown).toContain(`![Figure](${ref1})`);
+    expect(result.markdown).toContain(`![Signed](${ref2})`);
   });
 });

@@ -563,8 +563,22 @@ function formatCodeFence(rawCode: string): string {
   return `${fence}\n${normalized}\n${fence}`;
 }
 
+function encodeUnsafeDestinationChars(url: string): string {
+  let out = "";
+  let lastCopied = 0;
+  for (let i = 0; i < url.length; i += 1) {
+    const code = url.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || code === 0x3c || code === 0x3e) {
+      out += url.slice(lastCopied, i);
+      out += `%${code.toString(16).toUpperCase().padStart(2, "0")}`;
+      lastCopied = i + 1;
+    }
+  }
+  return lastCopied === 0 ? url : out + url.slice(lastCopied);
+}
+
 export function escapeMarkdownImageDestination(url: string): string {
-  return url.replace(
+  return encodeUnsafeDestinationChars(url).replace(
     /[\\()]|&(?:#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};|[a-zA-Z][a-zA-Z0-9]{1,31};)/g,
     (match) => `\\${match}`,
   );

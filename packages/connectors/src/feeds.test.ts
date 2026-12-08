@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   discoverFeedUrlsFromHtml,
   looksLikeHtmlFragment,
+  normalizeCommonMarkReferenceImages,
   parseFeedDocument,
   parseOpmlDocument,
   scanCommonMarkImageOccurrences,
@@ -1195,5 +1196,42 @@ After.]]></description>
     expect(parsed.entries[2]?.markdownBody).toBe(
       "Check out [this post](https://example.com/post)",
     );
+  });
+
+  test("preserves valid inline syntax when normalizing reference image destinations containing spaces and angle brackets", () => {
+    const markdown = [
+      "Intro",
+      "",
+      "![Figure][fig]",
+      "",
+      "![Signed][signed]",
+      "",
+      "[fig]: <https://cdn.example/figure one.png>",
+      "[signed]: <https://cdn.example/figure (2026) one.png?signature=exact&expires=2000>",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Spaced Ref RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:spaced-ref:1</guid>
+            <title>Spaced Ref</title>
+            <description><![CDATA[${markdown}]]></description>
+            <enclosure url="https://cdn.example/figure%20one.png" type="image/png" length="123" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).not.toContain("![](https://cdn.example/figure%20one.png)");
+
+    const normalized = normalizeCommonMarkReferenceImages(body, () => true);
+    expect(
+      scanCommonMarkImageOccurrences(normalized).map((occ) => occ.url),
+    ).toEqual([
+      "https://cdn.example/figure%20one.png",
+      "https://cdn.example/figure%20(2026)%20one.png?signature=exact&expires=2000",
+    ]);
   });
 });

@@ -1560,6 +1560,10 @@ function extractMarkdownImageDestinations(
   const urls = new Set<string>();
   for (const occurrence of scanCommonMarkImageOccurrences(markdown)) {
     urls.add(occurrence.url);
+    const normalized = normalizeHttpUrl(occurrence.url);
+    if (normalized !== null) {
+      urls.add(normalized);
+    }
   }
   return urls;
 }
