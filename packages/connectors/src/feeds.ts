@@ -4123,7 +4123,9 @@ function convertInlineHtmlImagesToMarkdown(
               bqDepth,
               allowListIndent,
             );
-            const converted = htmlToCleanMarkdown(cleanSpan, baseUrl);
+            const converted = htmlToCleanMarkdown(cleanSpan, baseUrl, {
+              escapeLiteralHtml: true,
+            });
             const flowBreak = buildPrecedingHtmlFlowBreak(
               markdown,
               i,
@@ -4150,7 +4152,9 @@ function convertInlineHtmlImagesToMarkdown(
             bqDepth,
             allowListIndent,
           );
-          const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
+          const converted = htmlToCleanMarkdown(cleanTag, baseUrl, {
+            escapeLiteralHtml: true,
+          });
           const flowBreak = buildPrecedingHtmlFlowBreak(
             markdown,
             i,

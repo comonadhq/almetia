@@ -4075,4 +4075,87 @@ describe("@almetia/domain-ingestion", () => {
       ]);
     }
   });
+
+  test("escapes literal HTML entities when normalizing HTML image blocks inside mixed Markdown across RSS, Atom, and Readwise", () => {
+    const mixedCommentHtml = [
+      "# Header",
+      "",
+      '<p>&lt;!-- Tail <img src="https://example.test/p.png" alt="A"></p>',
+    ].join("\n");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Mixed Comment Feed</title>
+          <item>
+            <guid>urn:rss:mixed-comment:1</guid>
+            <title>Mixed Comment Paragraph</title>
+            <content:encoded><![CDATA[${mixedCommentHtml}]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:mixed-comment:2</guid>
+            <title>Mixed Script Block Wrapper</title>
+            <content:encoded><![CDATA[# Header
+
+<div><p>&lt;script type="text/plain"&gt;</p><p>Tail <img src="https://example.test/p.png" alt="A"></p><p>&lt;/script&gt;</p></div>]]></content:encoded>
+          </item>
+          <item>
+            <guid>urn:rss:mixed-comment:3</guid>
+            <title>Mixed Contiguous Comment Then Image</title>
+            <content:encoded><![CDATA[# Header
+
+<p>&lt;!-- Tail</p>
+<p><img src="https://example.test/p.png" alt="A"></p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.test/feed.xml");
+
+    const rssFirst = parsedRss.entries[0];
+    expect(rssFirst).toBeDefined();
+    if (rssFirst !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(rssFirst);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "Header\n\n<!-- Tail A",
+      );
+    }
+
+    for (const entry of parsedRss.entries.slice(1)) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toContain(
+        "Tail",
+      );
+    }
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Mixed Comment Atom</title>
+        <entry>
+          <id>urn:atom:mixed-comment:1</id>
+          <title>Atom Markdown Mixed Comment</title>
+          <content type="text/markdown"><![CDATA[${mixedCommentHtml}]]></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(
+      atom,
+      "https://example.test/feed.atom",
+    );
+    const atomEntry = parsedAtom.entries[0];
+    expect(atomEntry).toBeDefined();
+    if (atomEntry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(atomEntry);
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      expect(projectMarkdownToReaderText(cleanedMarkdown).plainText).toBe(
+        "Header\n\n<!-- Tail A",
+      );
+    }
+  });
 });
