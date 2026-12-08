@@ -296,4 +296,109 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     const decompressedRandom = await gzipDecompressText(compressedRandom);
     expect(decompressedRandom).toBe(highEntropy);
   }, 2000);
+
+  test("preserves concurrent enqueues during slow flush and prevents duplicate concurrent flushes", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    const first = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/slow-article",
+        mode: "page_as_seen",
+        html: "<article><p>First clip</p></article>",
+      },
+    );
+
+    const postedUrls: string[] = [];
+    const gates: {
+      releaseFirstPost: () => void;
+      allowFirstPostFinish: () => void;
+    } = {
+      releaseFirstPost: () => {},
+      allowFirstPostFinish: () => {},
+    };
+    const firstPostStarted = new Promise<void>((resolve) => {
+      gates.releaseFirstPost = resolve;
+    });
+    const firstPostGate = new Promise<void>((resolve) => {
+      gates.allowFirstPostFinish = resolve;
+    });
+
+    const slowFetch: FetchLike = async (url, init) => {
+      if (url.endsWith("/v1/captures/page")) {
+        const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+        const mode =
+          typeof parsed === "object" && parsed !== null
+            ? Reflect.get(parsed, "mode")
+            : undefined;
+        const pageUrl =
+          typeof parsed === "object" && parsed !== null
+            ? Reflect.get(parsed, "url")
+            : undefined;
+        if (typeof pageUrl === "string") {
+          postedUrls.push(pageUrl);
+        }
+        if (mode !== "page_as_seen") {
+          return new Response(
+            JSON.stringify({ message: "Idempotency payload conflict" }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        gates.releaseFirstPost();
+        await firstPostGate;
+        return new Response(
+          JSON.stringify({
+            captureEventId: "aaaaaaaa-1111-4111-8111-111111111111",
+            documentId: "bbbbbbbb-2222-4222-8222-222222222222",
+            uploadId: "cccccccc-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const flush1 = flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: slowFetch,
+      nowMs: () => 1_700_000_000_000,
+    });
+    await firstPostStarted;
+
+    const flush2 = flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: slowFetch,
+      nowMs: () => 1_700_000_000_000,
+    });
+    const second = await enqueuePageCapture(
+      { storage, payloadStore, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/second-article",
+        mode: "page_as_seen",
+        html: "<article><p>Second clip</p></article>",
+      },
+    );
+
+    gates.allowFirstPostFinish();
+    const [res1, res2] = await Promise.all([flush1, flush2]);
+
+    expect(first.id).not.toBe(second.id);
+    expect(postedUrls).toEqual([
+      "https://example.invalid/slow-article",
+      "https://example.invalid/second-article",
+    ]);
+    expect(res1.failed + res2.failed).toBe(0);
+    expect(res1.completed + res2.completed).toBe(2);
+    expect(await readOfflineQueue(storage)).toEqual([]);
+  });
 });

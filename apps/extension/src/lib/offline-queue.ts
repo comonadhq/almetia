@@ -205,6 +205,82 @@ export function generateQueueIdempotencyKey(): string {
   return `ext:${crypto.randomUUID()}`;
 }
 
+const storageMutationChains = new WeakMap<WebExtStorageArea, Promise<void>>();
+const flushLockChains = new WeakMap<WebExtStorageArea, Promise<void>>();
+
+async function runWithQueueLock<T>(
+  chains: WeakMap<WebExtStorageArea, Promise<void>>,
+  storage: WebExtStorageArea,
+  lockName: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const runSerialized = (): Promise<T> => {
+    const prev = chains.get(storage) ?? Promise.resolve();
+    const resultPromise = prev.then(fn, fn);
+    chains.set(
+      storage,
+      resultPromise.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return resultPromise;
+  };
+
+  const maybeNavigator = globalThis.navigator;
+  const maybeLocks: unknown =
+    typeof maybeNavigator === "object" && maybeNavigator !== null
+      ? Reflect.get(maybeNavigator, "locks")
+      : undefined;
+  const requestFn: unknown =
+    typeof maybeLocks === "object" && maybeLocks !== null
+      ? Reflect.get(maybeLocks, "request")
+      : undefined;
+
+  if (typeof requestFn === "function") {
+    const box: {
+      result: { readonly ok: true; readonly value: T } | { readonly ok: false };
+    } = { result: { ok: false } };
+    await Promise.resolve(
+      Reflect.apply(requestFn, maybeLocks, [
+        lockName,
+        async () => {
+          const value = await runSerialized();
+          box.result = { ok: true, value };
+        },
+      ]),
+    );
+    if (box.result.ok) {
+      return box.result.value;
+    }
+  }
+
+  return runSerialized();
+}
+
+async function mutateOfflineQueue<T>(
+  storage: WebExtStorageArea,
+  updater: (entries: readonly OfflineQueueEntry[]) => {
+    readonly next: readonly OfflineQueueEntry[];
+    readonly result: T;
+    readonly changed?: boolean;
+  },
+): Promise<T> {
+  return runWithQueueLock(
+    storageMutationChains,
+    storage,
+    "almetia-offline-queue-storage",
+    async () => {
+      const current = await readOfflineQueue(storage);
+      const { next, result, changed } = updater(current);
+      if (changed !== false) {
+        await writeOfflineQueue(storage, next);
+      }
+      return result;
+    },
+  );
+}
+
 export async function readOfflineQueue(
   storage: WebExtStorageArea,
 ): Promise<readonly OfflineQueueEntry[]> {
@@ -313,8 +389,10 @@ export async function enqueuePageCapture(
     updatedAt: now,
   });
 
-  const existing = await readOfflineQueue(deps.storage);
-  await writeOfflineQueue(deps.storage, [...existing, entry]);
+  await mutateOfflineQueue(deps.storage, (existing) => ({
+    next: [...existing, entry],
+    result: undefined,
+  }));
   return entry;
 }
 
@@ -359,8 +437,10 @@ export async function enqueueStandaloneHighlight(
     createdAt: now,
     updatedAt: now,
   });
-  const existing = await readOfflineQueue(deps.storage);
-  await writeOfflineQueue(deps.storage, [...existing, entry]);
+  await mutateOfflineQueue(deps.storage, (existing) => ({
+    next: [...existing, entry],
+    result: undefined,
+  }));
   return entry;
 }
 
@@ -405,8 +485,10 @@ export async function enqueueDocumentHighlight(
     createdAt: now,
     updatedAt: now,
   });
-  const existing = await readOfflineQueue(deps.storage);
-  await writeOfflineQueue(deps.storage, [...existing, entry]);
+  await mutateOfflineQueue(deps.storage, (existing) => ({
+    next: [...existing, entry],
+    result: undefined,
+  }));
   return entry;
 }
 
@@ -416,26 +498,24 @@ export async function retryOfflineQueueEntry(
   nowMs: () => number = Date.now,
 ): Promise<boolean> {
   const now = nowMs();
-  const entries = await readOfflineQueue(storage);
-  let found = false;
-  const updated = entries.map((entry) => {
-    if (entry.id !== entryId) return entry;
-    found = true;
-    const nextStatus: QueueEntryStatus =
-      entry.captureEventId !== null ? "polling" : "pending";
-    return {
-      ...entry,
-      status: nextStatus,
-      attempts: 0,
-      nextAttemptAt: now,
-      lastError: null,
-      updatedAt: now,
-    };
+  return mutateOfflineQueue(storage, (entries) => {
+    let found = false;
+    const updated = entries.map((entry) => {
+      if (entry.id !== entryId) return entry;
+      found = true;
+      const nextStatus: QueueEntryStatus =
+        entry.captureEventId !== null ? "polling" : "pending";
+      return {
+        ...entry,
+        status: nextStatus,
+        attempts: 0,
+        nextAttemptAt: now,
+        lastError: null,
+        updatedAt: now,
+      };
+    });
+    return { next: updated, result: found, changed: found };
   });
-  if (found) {
-    await writeOfflineQueue(storage, updated);
-  }
-  return found;
 }
 
 export async function discardOfflineQueueEntry(
@@ -445,16 +525,21 @@ export async function discardOfflineQueueEntry(
   },
   entryId: string,
 ): Promise<boolean> {
-  const entries = await readOfflineQueue(deps.storage);
-  const target = entries.find((e) => e.id === entryId);
-  if (target === undefined) return false;
-  if (target.payloadBlobKey !== null) {
-    await deps.payloadStore.delete(target.payloadBlobKey).catch(() => {});
+  const removed = await mutateOfflineQueue(deps.storage, (entries) => {
+    const target = entries.find((e) => e.id === entryId);
+    if (target === undefined) {
+      return { next: entries, result: null, changed: false };
+    }
+    return {
+      next: entries.filter((e) => e.id !== entryId),
+      result: target,
+      changed: true,
+    };
+  });
+  if (removed === null) return false;
+  if (removed.payloadBlobKey !== null) {
+    await deps.payloadStore.delete(removed.payloadBlobKey).catch(() => {});
   }
-  await writeOfflineQueue(
-    deps.storage,
-    entries.filter((e) => e.id !== entryId),
-  );
   return true;
 }
 
@@ -463,25 +548,23 @@ export async function resumeAuthPausedQueueEntries(
   nowMs: () => number = Date.now,
 ): Promise<number> {
   const now = nowMs();
-  const entries = await readOfflineQueue(storage);
-  let resumed = 0;
-  const updated = entries.map((entry) => {
-    if (entry.status !== "paused_auth") return entry;
-    resumed += 1;
-    const nextStatus: QueueEntryStatus =
-      entry.captureEventId !== null ? "polling" : "pending";
-    return {
-      ...entry,
-      status: nextStatus,
-      nextAttemptAt: now,
-      lastError: null,
-      updatedAt: now,
-    };
+  return mutateOfflineQueue(storage, (entries) => {
+    let resumed = 0;
+    const updated = entries.map((entry) => {
+      if (entry.status !== "paused_auth") return entry;
+      resumed += 1;
+      const nextStatus: QueueEntryStatus =
+        entry.captureEventId !== null ? "polling" : "pending";
+      return {
+        ...entry,
+        status: nextStatus,
+        nextAttemptAt: now,
+        lastError: null,
+        updatedAt: now,
+      };
+    });
+    return { next: updated, result: resumed, changed: resumed > 0 };
   });
-  if (resumed > 0) {
-    await writeOfflineQueue(storage, updated);
-  }
-  return resumed;
 }
 
 export interface QueueFlushSummary {
@@ -551,339 +634,377 @@ export async function flushOfflineQueue(deps: {
   readonly nowMs?: () => number;
   readonly force?: boolean;
 }): Promise<QueueFlushSummary> {
-  const now = (deps.nowMs ?? Date.now)();
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const entries = [...(await readOfflineQueue(deps.storage))];
+  return runWithQueueLock(
+    flushLockChains,
+    deps.storage,
+    "almetia-offline-queue-flush",
+    async () => {
+      const now = (deps.nowMs ?? Date.now)();
+      const fetchImpl = deps.fetchImpl ?? fetch;
+      const entries = [...(await readOfflineQueue(deps.storage))];
 
-  if (entries.length === 0) {
-    return {
-      completed: 0,
-      polling: 0,
-      retried: 0,
-      failed: 0,
-      pausedAuth: false,
-      pausedLapsed: false,
-      remaining: 0,
-      completedDocuments: [],
-    };
-  }
+      if (entries.length === 0) {
+        return {
+          completed: 0,
+          polling: 0,
+          retried: 0,
+          failed: 0,
+          pausedAuth: false,
+          pausedLapsed: false,
+          remaining: 0,
+          completedDocuments: [],
+        };
+      }
 
-  if (deps.config === null || isExtensionTokenExpired(deps.config, now)) {
-    const paused = entries.map((entry) =>
-      entry.status === "pending" || entry.status === "polling"
-        ? {
-            ...entry,
-            status: "paused_auth" as const,
-            lastError: "Sign in again to resume queued saves.",
-            updatedAt: now,
-          }
-        : entry,
-    );
-    await writeOfflineQueue(deps.storage, paused);
-    if (deps.config !== null) {
-      await updateExtensionAuthStatus("expired", deps.storage);
-    }
-    return {
-      completed: 0,
-      polling: 0,
-      retried: 0,
-      failed: 0,
-      pausedAuth: true,
-      pausedLapsed: false,
-      remaining: paused.length,
-      completedDocuments: [],
-    };
-  }
+      if (deps.config === null || isExtensionTokenExpired(deps.config, now)) {
+        const remainingCount = await mutateOfflineQueue(
+          deps.storage,
+          (current) => {
+            const paused = current.map((entry) =>
+              entry.status === "pending" || entry.status === "polling"
+                ? {
+                    ...entry,
+                    status: "paused_auth" as const,
+                    lastError: "Sign in again to resume queued saves.",
+                    updatedAt: now,
+                  }
+                : entry,
+            );
+            return { next: paused, result: paused.length };
+          },
+        );
+        if (deps.config !== null) {
+          await updateExtensionAuthStatus("expired", deps.storage);
+        }
+        return {
+          completed: 0,
+          polling: 0,
+          retried: 0,
+          failed: 0,
+          pausedAuth: true,
+          pausedLapsed: false,
+          remaining: remainingCount,
+          completedDocuments: [],
+        };
+      }
 
-  let completed = 0;
-  let polling = 0;
-  let retried = 0;
-  let failed = 0;
-  let pausedAuth = false;
-  let pausedLapsed = false;
-  const completedDocuments: {
-    readonly url: string;
-    readonly documentId: string;
-    readonly title?: string | undefined;
-  }[] = [];
-  const nextEntries: OfflineQueueEntry[] = [];
+      let completed = 0;
+      let polling = 0;
+      let retried = 0;
+      let failed = 0;
+      let pausedAuth = false;
+      let pausedLapsed = false;
+      const completedDocuments: {
+        readonly url: string;
+        readonly documentId: string;
+        readonly title?: string | undefined;
+      }[] = [];
+      const entryUpdates = new Map<string, OfflineQueueEntry | null>();
 
-  for (let idx = 0; idx < entries.length; idx += 1) {
-    const entry = entries[idx];
-    if (entry === undefined) continue;
+      for (let idx = 0; idx < entries.length; idx += 1) {
+        const entry = entries[idx];
+        if (entry === undefined) continue;
 
-    if (pausedAuth) {
-      nextEntries.push(
-        entry.status === "pending" || entry.status === "polling"
-          ? {
+        if (pausedAuth) {
+          if (entry.status === "pending" || entry.status === "polling") {
+            entryUpdates.set(entry.id, {
               ...entry,
               status: "paused_auth",
               lastError: "Session expired. Reconnect to resume queued saves.",
               updatedAt: now,
-            }
-          : entry,
-      );
-      continue;
-    }
+            });
+          }
+          continue;
+        }
 
-    if (pausedLapsed) {
-      nextEntries.push(
-        entry.status === "pending" || entry.status === "polling"
-          ? {
+        if (pausedLapsed) {
+          if (entry.status === "pending" || entry.status === "polling") {
+            entryUpdates.set(entry.id, {
               ...entry,
               status: "paused_lapsed",
               lastError:
                 "Space subscription lapsed. Update billing in Settings to resume.",
               updatedAt: now,
-            }
-          : entry,
-      );
-      continue;
-    }
-
-    const isDue = deps.force === true || entry.nextAttemptAt <= now;
-    if ((entry.status !== "pending" && entry.status !== "polling") || !isDue) {
-      nextEntries.push(entry);
-      continue;
-    }
-
-    let persistedCaptureEventId = entry.captureEventId;
-    let persistedDocumentId = entry.documentId;
-    let persistedBlobKey = entry.payloadBlobKey;
-
-    try {
-      if (entry.kind === "standalone_highlight") {
-        await createStandaloneHighlight(
-          deps.config,
-          {
-            text: entry.highlightText ?? "",
-            note: entry.highlightNote,
-            color: entry.highlightColor,
-            attributedUrl: entry.url,
-            attributedWork: entry.title,
-            projectId: entry.projectId,
-            idempotencyKey: entry.idempotencyKey,
-          },
-          fetchImpl,
-        );
-        completed += 1;
-        continue;
-      }
-
-      if (entry.kind === "document_highlight") {
-        if (entry.documentId === null) {
-          failed += 1;
-          nextEntries.push({
-            ...entry,
-            status: "failed",
-            lastError: "Missing Document ID for queued Highlight.",
-            updatedAt: now,
-          });
+            });
+          }
           continue;
         }
-        await createDocumentHighlight(
-          deps.config,
-          {
-            documentId: entry.documentId,
-            text: entry.highlightText ?? "",
-            note: entry.highlightNote,
-            color: entry.highlightColor,
-            idempotencyKey: entry.idempotencyKey,
-          },
-          fetchImpl,
-        );
-        completed += 1;
-        continue;
-      }
 
-      if (persistedCaptureEventId === null) {
-        let html: string | undefined;
-        let effectiveMode: "page_as_seen" | "url_only" =
-          entry.mode ?? "page_as_seen";
-        if (effectiveMode === "page_as_seen" && persistedBlobKey !== null) {
-          const blob = await deps.payloadStore.get(persistedBlobKey);
-          if (blob !== null) {
-            html = await gzipDecompressText(blob);
-          } else {
-            effectiveMode = "url_only";
+        const isDue = deps.force === true || entry.nextAttemptAt <= now;
+        if (
+          (entry.status !== "pending" && entry.status !== "polling") ||
+          !isDue
+        ) {
+          continue;
+        }
+
+        let persistedCaptureEventId = entry.captureEventId;
+        let persistedDocumentId = entry.documentId;
+        let persistedBlobKey = entry.payloadBlobKey;
+
+        try {
+          if (entry.kind === "standalone_highlight") {
+            await createStandaloneHighlight(
+              deps.config,
+              {
+                text: entry.highlightText ?? "",
+                note: entry.highlightNote,
+                color: entry.highlightColor,
+                attributedUrl: entry.url,
+                attributedWork: entry.title,
+                projectId: entry.projectId,
+                idempotencyKey: entry.idempotencyKey,
+              },
+              fetchImpl,
+            );
+            completed += 1;
+            entryUpdates.set(entry.id, null);
+            continue;
           }
-        } else if (effectiveMode === "page_as_seen") {
-          effectiveMode = "url_only";
-        }
 
-        const submitted = await captureActivePage(
-          deps.config,
-          {
-            url: entry.url,
-            title: entry.title,
-            mode: effectiveMode,
-            html,
-            uploadedMedia: entry.uploadedMedia,
-            remoteMediaUrls: entry.remoteMediaUrls,
-            projectId: entry.projectId,
-            fallbackToInbox: entry.fallbackToInbox,
-            readingStatus: entry.readingStatus,
-            idempotencyKey: entry.idempotencyKey,
-          },
-          fetchImpl,
-        );
+          if (entry.kind === "document_highlight") {
+            if (entry.documentId === null) {
+              failed += 1;
+              entryUpdates.set(entry.id, {
+                ...entry,
+                status: "failed",
+                lastError: "Missing Document ID for queued Highlight.",
+                updatedAt: now,
+              });
+              continue;
+            }
+            await createDocumentHighlight(
+              deps.config,
+              {
+                documentId: entry.documentId,
+                text: entry.highlightText ?? "",
+                note: entry.highlightNote,
+                color: entry.highlightColor,
+                idempotencyKey: entry.idempotencyKey,
+              },
+              fetchImpl,
+            );
+            completed += 1;
+            entryUpdates.set(entry.id, null);
+            continue;
+          }
 
-        persistedCaptureEventId = submitted.captureEventId;
-        persistedDocumentId = submitted.documentId;
+          if (persistedCaptureEventId === null) {
+            let html: string | undefined;
+            let effectiveMode: "page_as_seen" | "url_only" =
+              entry.mode ?? "page_as_seen";
+            if (effectiveMode === "page_as_seen" && persistedBlobKey !== null) {
+              const blob = await deps.payloadStore.get(persistedBlobKey);
+              if (blob !== null) {
+                html = await gzipDecompressText(blob);
+              } else {
+                effectiveMode = "url_only";
+              }
+            } else if (effectiveMode === "page_as_seen") {
+              effectiveMode = "url_only";
+            }
 
-        if (persistedBlobKey !== null) {
-          await deps.payloadStore.delete(persistedBlobKey).catch(() => {});
-          persistedBlobKey = null;
-        }
-      }
+            const submitted = await captureActivePage(
+              deps.config,
+              {
+                url: entry.url,
+                title: entry.title,
+                mode: effectiveMode,
+                html,
+                uploadedMedia: entry.uploadedMedia,
+                remoteMediaUrls: entry.remoteMediaUrls,
+                projectId: entry.projectId,
+                fallbackToInbox: entry.fallbackToInbox,
+                readingStatus: entry.readingStatus,
+                idempotencyKey: entry.idempotencyKey,
+              },
+              fetchImpl,
+            );
 
-      if (!hasChainedWork(entry)) {
-        if (persistedDocumentId !== null) {
+            persistedCaptureEventId = submitted.captureEventId;
+            persistedDocumentId = submitted.documentId;
+
+            if (persistedBlobKey !== null) {
+              await deps.payloadStore.delete(persistedBlobKey).catch(() => {});
+              persistedBlobKey = null;
+            }
+          }
+
+          if (!hasChainedWork(entry)) {
+            if (persistedDocumentId !== null) {
+              completedDocuments.push({
+                url: entry.url,
+                documentId: persistedDocumentId,
+                title: entry.title,
+              });
+            }
+            completed += 1;
+            entryUpdates.set(entry.id, null);
+            continue;
+          }
+
+          if (
+            persistedDocumentId === null &&
+            persistedCaptureEventId !== null
+          ) {
+            const detail = await getCaptureDetail(
+              deps.config,
+              persistedCaptureEventId,
+              fetchImpl,
+            );
+            if (
+              detail.capture.state === "failed" ||
+              detail.capture.state === "discarded"
+            ) {
+              failed += 1;
+              entryUpdates.set(entry.id, {
+                ...entry,
+                status: "failed",
+                captureEventId: persistedCaptureEventId,
+                documentId: persistedDocumentId,
+                payloadBlobKey: persistedBlobKey,
+                lastError:
+                  detail.capture.errorMessage ??
+                  `Capture ended with state ${detail.capture.state}.`,
+                updatedAt: now,
+              });
+              continue;
+            }
+            persistedDocumentId = detail.capture.resultDocumentId;
+          }
+
+          if (persistedDocumentId === null) {
+            const nextAttempts = entry.attempts + 1;
+            if (nextAttempts >= entry.maxAttempts) {
+              failed += 1;
+              entryUpdates.set(entry.id, {
+                ...entry,
+                status: "failed",
+                captureEventId: persistedCaptureEventId,
+                documentId: persistedDocumentId,
+                payloadBlobKey: persistedBlobKey,
+                attempts: nextAttempts,
+                lastError:
+                  "Timed out waiting for Document extraction before attaching Highlight.",
+                updatedAt: now,
+              });
+            } else {
+              polling += 1;
+              entryUpdates.set(entry.id, {
+                ...entry,
+                status: "polling",
+                captureEventId: persistedCaptureEventId,
+                documentId: persistedDocumentId,
+                payloadBlobKey: persistedBlobKey,
+                attempts: nextAttempts,
+                nextAttemptAt: now + Math.min(60_000, 5_000 * nextAttempts),
+                lastError: null,
+                updatedAt: now,
+              });
+            }
+            continue;
+          }
+
+          await runChainedAttachments(
+            deps.config,
+            entry,
+            persistedDocumentId,
+            fetchImpl,
+          );
           completedDocuments.push({
             url: entry.url,
             documentId: persistedDocumentId,
             title: entry.title,
           });
-        }
-        completed += 1;
-        continue;
-      }
-
-      if (persistedDocumentId === null && persistedCaptureEventId !== null) {
-        const detail = await getCaptureDetail(
-          deps.config,
-          persistedCaptureEventId,
-          fetchImpl,
-        );
-        if (
-          detail.capture.state === "failed" ||
-          detail.capture.state === "discarded"
-        ) {
-          failed += 1;
-          nextEntries.push({
+          completed += 1;
+          entryUpdates.set(entry.id, null);
+        } catch (error) {
+          const updatedBase = {
             ...entry,
-            status: "failed",
             captureEventId: persistedCaptureEventId,
             documentId: persistedDocumentId,
             payloadBlobKey: persistedBlobKey,
-            lastError:
-              detail.capture.errorMessage ??
-              `Capture ended with state ${detail.capture.state}.`,
             updatedAt: now,
-          });
-          continue;
+          };
+          if (error instanceof ExtensionApiError && error.isAuthError) {
+            pausedAuth = true;
+            await updateExtensionAuthStatus("expired", deps.storage);
+            entryUpdates.set(entry.id, {
+              ...updatedBase,
+              status: "paused_auth",
+              lastError: error.message,
+            });
+            continue;
+          }
+          if (error instanceof ExtensionApiError && error.isLapsedError) {
+            pausedLapsed = true;
+            await updateExtensionAuthStatus("lapsed", deps.storage);
+            entryUpdates.set(entry.id, {
+              ...updatedBase,
+              status: "paused_lapsed",
+              lastError: error.message,
+            });
+            continue;
+          }
+
+          const nextAttempts = entry.attempts + 1;
+          const retryable =
+            isRetryableCaptureError(error) && nextAttempts < entry.maxAttempts;
+          const errMessage =
+            error instanceof Error ? error.message : "Queue delivery failed.";
+          if (retryable) {
+            retried += 1;
+            entryUpdates.set(entry.id, {
+              ...updatedBase,
+              status: persistedCaptureEventId !== null ? "polling" : "pending",
+              attempts: nextAttempts,
+              nextAttemptAt: now + computeQueueBackoffMs(nextAttempts),
+              lastError: errMessage,
+            });
+          } else {
+            failed += 1;
+            entryUpdates.set(entry.id, {
+              ...updatedBase,
+              status: "failed",
+              attempts: nextAttempts,
+              lastError: errMessage,
+            });
+          }
         }
-        persistedDocumentId = detail.capture.resultDocumentId;
       }
 
-      if (persistedDocumentId === null) {
-        const nextAttempts = entry.attempts + 1;
-        if (nextAttempts >= entry.maxAttempts) {
-          failed += 1;
-          nextEntries.push({
-            ...entry,
-            status: "failed",
-            captureEventId: persistedCaptureEventId,
-            documentId: persistedDocumentId,
-            payloadBlobKey: persistedBlobKey,
-            attempts: nextAttempts,
-            lastError:
-              "Timed out waiting for Document extraction before attaching Highlight.",
-            updatedAt: now,
-          });
-        } else {
-          polling += 1;
-          nextEntries.push({
-            ...entry,
-            status: "polling",
-            captureEventId: persistedCaptureEventId,
-            documentId: persistedDocumentId,
-            payloadBlobKey: persistedBlobKey,
-            attempts: nextAttempts,
-            nextAttemptAt: now + Math.min(60_000, 5_000 * nextAttempts),
-            lastError: null,
-            updatedAt: now,
-          });
-        }
-        continue;
-      }
-
-      await runChainedAttachments(
-        deps.config,
-        entry,
-        persistedDocumentId,
-        fetchImpl,
+      const remainingCount = await mutateOfflineQueue(
+        deps.storage,
+        (currentEntries) => {
+          const merged: OfflineQueueEntry[] = [];
+          for (const current of currentEntries) {
+            if (!entryUpdates.has(current.id)) {
+              merged.push(current);
+              continue;
+            }
+            const decision = entryUpdates.get(current.id);
+            if (decision !== null && decision !== undefined) {
+              merged.push(decision);
+            }
+          }
+          return {
+            next: merged,
+            result: merged.length,
+            changed: entryUpdates.size > 0,
+          };
+        },
       );
-      completedDocuments.push({
-        url: entry.url,
-        documentId: persistedDocumentId,
-        title: entry.title,
-      });
-      completed += 1;
-    } catch (error) {
-      const updatedBase = {
-        ...entry,
-        captureEventId: persistedCaptureEventId,
-        documentId: persistedDocumentId,
-        payloadBlobKey: persistedBlobKey,
-        updatedAt: now,
+
+      return {
+        completed,
+        polling,
+        retried,
+        failed,
+        pausedAuth,
+        pausedLapsed,
+        remaining: remainingCount,
+        completedDocuments,
       };
-      if (error instanceof ExtensionApiError && error.isAuthError) {
-        pausedAuth = true;
-        await updateExtensionAuthStatus("expired", deps.storage);
-        nextEntries.push({
-          ...updatedBase,
-          status: "paused_auth",
-          lastError: error.message,
-        });
-        continue;
-      }
-      if (error instanceof ExtensionApiError && error.isLapsedError) {
-        pausedLapsed = true;
-        await updateExtensionAuthStatus("lapsed", deps.storage);
-        nextEntries.push({
-          ...updatedBase,
-          status: "paused_lapsed",
-          lastError: error.message,
-        });
-        continue;
-      }
-
-      const nextAttempts = entry.attempts + 1;
-      const retryable =
-        isRetryableCaptureError(error) && nextAttempts < entry.maxAttempts;
-      const errMessage =
-        error instanceof Error ? error.message : "Queue delivery failed.";
-      if (retryable) {
-        retried += 1;
-        nextEntries.push({
-          ...updatedBase,
-          status: persistedCaptureEventId !== null ? "polling" : "pending",
-          attempts: nextAttempts,
-          nextAttemptAt: now + computeQueueBackoffMs(nextAttempts),
-          lastError: errMessage,
-        });
-      } else {
-        failed += 1;
-        nextEntries.push({
-          ...updatedBase,
-          status: "failed",
-          attempts: nextAttempts,
-          lastError: errMessage,
-        });
-      }
-    }
-  }
-
-  await writeOfflineQueue(deps.storage, nextEntries);
-  return {
-    completed,
-    polling,
-    retried,
-    failed,
-    pausedAuth,
-    pausedLapsed,
-    remaining: nextEntries.length,
-    completedDocuments,
-  };
+    },
+  );
 }

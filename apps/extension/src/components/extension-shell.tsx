@@ -1003,8 +1003,22 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   async function handleRetryEntry(entryId: string) {
     const webext = tryGetWebExtApi();
     if (webext === null) return;
-    await retryOfflineQueueEntry(webext.storage.local, entryId);
-    await handleSyncQueueNow();
+    setSyncingQueue(true);
+    try {
+      if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
+        await webext.runtime.sendMessage({
+          type: "almetia:retry_queue_entry",
+          entryId,
+        });
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
+        toast.info("Queue sync finished.");
+      } else {
+        await retryOfflineQueueEntry(webext.storage.local, entryId);
+        await handleSyncQueueNow();
+      }
+    } finally {
+      setSyncingQueue(false);
+    }
   }
 
   async function handleDiscardEntry(entryId: string) {
