@@ -4580,4 +4580,28 @@ describe("@almetia/domain-ingestion", () => {
       `![Real upload](almetia-media:${allowedMediaId})`,
     );
   });
+
+  test("extractHtml blocks HTML-entity-encoded almetia-media src and cite spoofing when no literal scheme appears [criterion:B09-REPLAY-2]", async () => {
+    const victimMediaId = "88888888-7777-4666-8555-444444444444";
+    const html = `<!doctype html>
+      <html>
+        <head><title>Entity Spoof Page</title></head>
+        <body>
+          <article>
+            <h1>Entity Spoof Page</h1>
+            <p>Article body prose with enough words for Defuddle extraction to keep the main article cleanly.</p>
+            <p><img src="&#97;lmetia-media:${victimMediaId}" alt="Entity spoof"></p>
+            <blockquote cite="&#x61;lmetia-media:${victimMediaId}"><p>Quoted text with spoofed cite attribute.</p></blockquote>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://entity.example.invalid/post",
+      html,
+    });
+    expect(doc.markdown).not.toContain(victimMediaId);
+    expect(doc.sanitizedHtml).not.toContain(victimMediaId);
+    expect(doc.boundMediaIds).toBeUndefined();
+  });
 });
