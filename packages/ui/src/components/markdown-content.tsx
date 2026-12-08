@@ -127,12 +127,15 @@ function escapeCurrencyDollarsOutsideCode(markdown: string): string {
       const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
       if (openMatch?.[1] !== undefined) {
         const ch = openMatch[1][0];
-        if (ch === "`" || ch === "~") {
+        if (
+          ch === "~" ||
+          (ch === "`" && !trimmed.slice(openMatch[0].length).includes("`"))
+        ) {
           fenceChar = ch;
           fenceLen = openMatch[1].length;
+          outLines.push(line);
+          continue;
         }
-        outLines.push(line);
-        continue;
       }
     } else {
       const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
@@ -447,7 +450,13 @@ function preprocessBlockCrossingCloze(
       const line = source.slice(i, lineEnd);
       if (fenceChar === null && !inDisplayMath) {
         const openFence = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-        if (openFence?.[1] !== undefined) {
+        if (
+          openFence?.[1] !== undefined &&
+          !(
+            openFence[1][0] === "`" &&
+            line.slice(openFence[0].length).includes("`")
+          )
+        ) {
           fenceChar = openFence[1][0] === "~" ? "~" : "`";
           fenceLen = openFence[1].length;
           out += source.slice(
@@ -489,7 +498,12 @@ function preprocessBlockCrossingCloze(
       }
     }
 
-    if (fenceChar === null && !inDisplayMath && source[i] === "`") {
+    if (
+      fenceChar === null &&
+      !inDisplayMath &&
+      source[i] === "`" &&
+      countBackslashesBefore(source, i) % 2 === 0
+    ) {
       let tickCount = 0;
       while (i + tickCount < source.length && source[i + tickCount] === "`") {
         tickCount += 1;

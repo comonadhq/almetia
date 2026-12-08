@@ -1458,6 +1458,37 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       revealedMulti.querySelectorAll('[data-slot="cloze-reveal"]').length,
     ).toBe(2);
 
+    const fenceLikeAndEscapedTickCloze = [
+      "```inline```",
+      "",
+      "Escaped \\` before {{c1::first secret",
+      "with `code`",
+      "",
+      "second secret}}",
+    ].join("\n");
+    const { container: maskedEdgeCloze } = render(
+      <MarkdownContent
+        content={fenceLikeAndEscapedTickCloze}
+        clozeMode="masked"
+      />,
+    );
+    expect(maskedEdgeCloze.textContent).not.toContain("first secret");
+    expect(maskedEdgeCloze.textContent).not.toContain("second secret");
+    expect(
+      maskedEdgeCloze.querySelector('[data-slot="cloze-blank"]')?.textContent,
+    ).toBe("[...]");
+
+    const { container: revealedEdgeCloze } = render(
+      <MarkdownContent
+        content={fenceLikeAndEscapedTickCloze}
+        clozeMode="revealed"
+      />,
+    );
+    expect(revealedEdgeCloze.textContent).toContain("first secret");
+    expect(revealedEdgeCloze.textContent).toContain("second secret");
+    expect(revealedEdgeCloze.textContent).not.toContain("{{c1::");
+    expect(revealedEdgeCloze.textContent).not.toContain("}}");
+
     const mediaId = "22222222-2222-4222-8222-222222222222";
     const { container: imgView, rerender: rerenderImg } = render(
       <MarkdownContent
