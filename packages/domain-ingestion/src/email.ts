@@ -98,6 +98,31 @@ function normalizeContentId(raw: string | null | undefined): string | null {
   return normalized.length > 0 ? normalized : null;
 }
 
+function safeDecodeUriComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseCidUriCandidates(rawSrc: string): readonly string[] {
+  const trimmed = rawSrc.trim();
+  if (!/^cid:/i.test(trimmed)) return [];
+  const rawPart = trimmed.slice(4);
+  const candidates: string[] = [];
+  const decodedRaw = safeDecodeUriComponent(rawPart);
+  if (decodedRaw !== null) {
+    const decoded = normalizeContentId(decodedRaw);
+    if (decoded !== null) candidates.push(decoded);
+  }
+  const literal = normalizeContentId(rawPart);
+  if (literal !== null && !candidates.includes(literal)) {
+    candidates.push(literal);
+  }
+  return candidates;
+}
+
 function encodeCidPlaceholder(normalizedCid: string): string {
   return `almetia-cid:${encodeURIComponent(normalizedCid).replace(
     /[()]/g,
@@ -261,12 +286,8 @@ export async function buildEmailImportBatchWithAttachments(input: {
   if (rawHtml !== null && /cid:/i.test(rawHtml)) {
     htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
       resolveImageSrc: (rawSrc) => {
-        const trimmed = rawSrc.trim();
-        if (/^cid:/i.test(trimmed)) {
-          const norm = normalizeContentId(trimmed.slice(4));
-          if (norm !== null) {
-            referencedCids.add(norm);
-          }
+        for (const candidate of parseCidUriCandidates(rawSrc)) {
+          referencedCids.add(candidate);
         }
         return null;
       },
@@ -360,11 +381,10 @@ export async function buildEmailImportBatchWithAttachments(input: {
       parentDoc.canonicalUrl ?? undefined,
       {
         resolveImageSrc: (rawSrc) => {
-          const trimmed = rawSrc.trim();
-          if (/^cid:/i.test(trimmed)) {
-            const norm = normalizeContentId(trimmed.slice(4));
-            if (norm !== null) {
-              return cidEmbeddedByNormId.get(norm)?.placeholderUri ?? null;
+          for (const candidate of parseCidUriCandidates(rawSrc)) {
+            const matched = cidEmbeddedByNormId.get(candidate);
+            if (matched !== undefined) {
+              return matched.placeholderUri;
             }
           }
           return null;

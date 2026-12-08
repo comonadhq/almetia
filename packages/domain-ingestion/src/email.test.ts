@@ -485,4 +485,56 @@ describe("@almetia/domain-ingestion email attachments", () => {
     );
     expect(parsed.markdownBody).toContain("https://cdn.example/large.png");
   });
+
+  test("resolves percent-encoded RFC 2392 cid: image references against attachment Content-ID headers", async () => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const inlinePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const parsed = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Percent Encoded CID",
+      html: '<p><img src="cid:figure%25one@example.com" alt="Figure One" /></p>',
+      messageId: "<cid-pct-encoded@trusted.example>",
+    });
+
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_cid_pct_encoded",
+      attachments: [
+        {
+          id: "att_pct_cid",
+          filename: "figure.png",
+          content_id: "<figure%one@example.com>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: inlinePng.toString("base64"),
+        },
+      ],
+    });
+
+    const parent = built.batch.documents[0];
+    expect(parent?.embeddedMedia).toHaveLength(1);
+    expect(parent?.htmlContent).toContain("![Figure One](almetia-cid:");
+  });
 });
