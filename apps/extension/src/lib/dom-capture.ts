@@ -98,9 +98,22 @@ function removeDomComments(root: Node): void {
 
 function serializeDocumentClone(clone: Element, stripStyles: boolean): string {
   for (const el of Array.from(
-    clone.querySelectorAll("script, template, iframe, object, embed"),
+    clone.querySelectorAll(
+      "script, template, iframe, object, embed, [data-almetia-highlight-host]",
+    ),
   )) {
     el.remove();
+  }
+  for (const mark of Array.from(
+    clone.querySelectorAll("mark[data-almetia-highlight-id]"),
+  )) {
+    const parent = mark.parentNode;
+    if (parent !== null) {
+      while (mark.firstChild !== null) {
+        parent.insertBefore(mark.firstChild, mark);
+      }
+      parent.removeChild(mark);
+    }
   }
   if (stripStyles) {
     for (const el of Array.from(

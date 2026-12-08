@@ -255,6 +255,20 @@ describe("DOM capture and cookie-gated image upload [control:b10-dom-and-highlig
       "https://cdn.example.invalid/ok.png",
     ]);
 
+    const injectedDom = new JSDOM(
+      `<!doctype html><html><body>
+        <article><p>Alpha <mark data-almetia-highlight-id="hl-1" style="background:yellow">highlighted</mark> text</p></article>
+        <div data-almetia-highlight-host="true">Shadow toolbar</div>
+      </body></html>`,
+    );
+    const cleaned = captureDocumentHtmlSnapshot(
+      injectedDom.window.document,
+      "https://example.invalid/article",
+    );
+    expect(cleaned.html).not.toContain("data-almetia-highlight-host");
+    expect(cleaned.html).not.toContain("data-almetia-highlight-id");
+    expect(cleaned.html).toContain("Alpha highlighted text");
+
     let blobUploadAttempts = 0;
     const blobRes = await uploadCapturedImages(
       TEST_CONFIG,

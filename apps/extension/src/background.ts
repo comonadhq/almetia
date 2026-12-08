@@ -188,9 +188,34 @@ async function captureTabDomAndMediaViaScripting(
           }
         }
         for (const el of Array.from(
-          cloneEl.querySelectorAll("script, template, iframe, object, embed"),
+          cloneEl.querySelectorAll(
+            "script, template, iframe, object, embed, [data-almetia-highlight-host]",
+          ),
         )) {
           el.remove();
+        }
+        for (const mark of Array.from(
+          cloneEl.querySelectorAll("mark[data-almetia-highlight-id]"),
+        )) {
+          const parent = mark.parentNode;
+          if (parent !== null) {
+            while (mark.firstChild !== null) {
+              parent.insertBefore(mark.firstChild, mark);
+            }
+            parent.removeChild(mark);
+          }
+        }
+        const commentStack: Node[] = [cloneEl];
+        while (commentStack.length > 0) {
+          const current = commentStack.pop();
+          if (current === undefined) continue;
+          for (const child of Array.from(current.childNodes)) {
+            if (child.nodeType === 8) {
+              current.removeChild(child);
+            } else if (child.childNodes.length > 0) {
+              commentStack.push(child);
+            }
+          }
         }
         const encoder = new TextEncoder();
         let html = `<!doctype html>${cloneEl.outerHTML}`;
