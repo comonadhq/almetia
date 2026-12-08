@@ -1361,6 +1361,25 @@ export function scanCommonMarkImageOccurrences(
   return occurrences;
 }
 
+function extractBlockquoteLinePrefix(markdown: string, offset: number): string {
+  const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
+  const before = markdown.slice(lineStart, offset);
+  const direct = /^((?:[ \t]*>[ \t]?)+)/.exec(before);
+  if (direct !== null && direct[1] !== undefined) {
+    return direct[1];
+  }
+  const listQuoted =
+    /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)((?:[ \t]*>[ \t]?)+)/.exec(before);
+  if (
+    listQuoted !== null &&
+    listQuoted[1] !== undefined &&
+    listQuoted[2] !== undefined
+  ) {
+    return `${" ".repeat(listQuoted[1].length)}${listQuoted[2]}`;
+  }
+  return "";
+}
+
 export function normalizeCommonMarkReferenceImages(
   markdown: string,
   isAllowedUrl: (url: string) => boolean,
@@ -1375,7 +1394,7 @@ export function normalizeCommonMarkReferenceImages(
 
   for (const img of images) {
     if (img.isNested) continue;
-    const alt = img.hasInnerMedia
+    const rawAlt = img.hasInnerMedia
       ? escapeMarkdownPlainAltText(img.plainAlt)
       : escapeAltBracketsOutsideCodeRanges(
           markdown,
@@ -1383,6 +1402,15 @@ export function normalizeCommonMarkReferenceImages(
           img.labelEnd,
           img.codeRanges,
         );
+    const bqPrefix = rawAlt.includes("\n")
+      ? extractBlockquoteLinePrefix(markdown, img.fullStart)
+      : "";
+    const alt =
+      bqPrefix.length > 0
+        ? img.hasInnerMedia
+          ? rawAlt.replace(/\n/g, `\n${bqPrefix}`)
+          : rawAlt.replace(/\n(?![ \t]*>)/g, `\n${bqPrefix}`)
+        : rawAlt;
     if (img.kind === "reference") {
       const def = definitions.get(img.refId);
       if (def === undefined) continue;

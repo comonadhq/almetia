@@ -2671,4 +2671,24 @@ describe("@almetia/domain-ingestion", () => {
     expect(extracted.sanitizedHtml).toContain("https://example.com/a.png");
     expect(extracted.imageUrls).toContain("https://example.com/a.png");
   });
+
+  test("keeps blockquoted multiline flattened images inside one Reader blockquote with zero rehost parity skips", () => {
+    const markdown =
+      "> ![A [B](https://example.com)\n> C](https://example.com/a.png)";
+    const cleaned = sanitizeMarkdown(markdown);
+    expect(cleaned).toBe("> ![A B\n> C](https://example.com/a.png)");
+
+    const proj = projectMarkdownToReaderText(cleaned);
+    expect(proj.blocks.map((b) => b.kind)).toEqual(["blockquote"]);
+    expect(proj.plainText).toBe("A B C");
+
+    const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const rewritten = rewriteMarkdownPreservingParity(
+      cleaned,
+      new Map([["https://example.com/a.png", ref]]),
+    );
+    expect(rewritten.paritySkipped).toEqual([]);
+    expect(rewritten.applied.size).toBe(1);
+    expect(rewritten.markdown).toBe(`> ![A B\n> C](${ref})`);
+  });
 });

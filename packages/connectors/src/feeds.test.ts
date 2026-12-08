@@ -1686,4 +1686,42 @@ After.]]></description>
       markdownWithCodeWrappedTitleClose,
     );
   });
+
+  test("preserves blockquote continuation markers on multiline flattened and reference image captions", () => {
+    const quotedInnerLink =
+      "> ![A [B](https://example.com)\n> C](https://example.com/a.png)";
+    const nestedQuotedInnerLink =
+      "> > ![A [B](https://example.com)\n> > \\# C](https://example.com/a.png)";
+    const quotedRefLazy = [
+      "> ![A",
+      "B][pic]",
+      "",
+      "[pic]: https://example.com/b.png",
+    ].join("\n");
+
+    const normalizedSingle = normalizeCommonMarkReferenceImages(
+      quotedInnerLink,
+      () => true,
+    );
+    expect(normalizedSingle).toBe("> ![A B\n> C](https://example.com/a.png)");
+    expect(micromark(normalizedSingle)).toBe(micromark(quotedInnerLink));
+    expect(
+      normalizeCommonMarkReferenceImages(normalizedSingle, () => true),
+    ).toBe(normalizedSingle);
+
+    const normalizedNested = normalizeCommonMarkReferenceImages(
+      nestedQuotedInnerLink,
+      () => true,
+    );
+    expect(normalizedNested).toBe(
+      "> > ![A B\n> > \\# C](https://example.com/a.png)",
+    );
+    expect(micromark(normalizedNested)).toBe(micromark(nestedQuotedInnerLink));
+
+    const normalizedLazy = normalizeCommonMarkReferenceImages(
+      quotedRefLazy,
+      () => true,
+    );
+    expect(normalizedLazy).toBe("> ![A\n> B](https://example.com/b.png)");
+  });
 });
