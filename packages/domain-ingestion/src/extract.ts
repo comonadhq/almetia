@@ -2158,19 +2158,27 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
   return trimMarkdownEdges(out);
 }
 
-export function rewriteMarkdownImageUrls(
+export function rewriteMarkdownImageUrlsWithApplied(
   markdown: string,
   rewrites: ReadonlyMap<string, string>,
   options?: { readonly includeSchemes?: readonly string[] },
-): string {
-  if (rewrites.size === 0) return markdown;
+): {
+  readonly markdown: string;
+  readonly appliedUrls: ReadonlySet<string>;
+} {
+  if (rewrites.size === 0) {
+    return { markdown, appliedUrls: new Set() };
+  }
   const occurrences = scanMarkdownImageOccurrences(markdown, options);
-  if (occurrences.length === 0) return markdown;
+  if (occurrences.length === 0) {
+    return { markdown, appliedUrls: new Set() };
+  }
 
   const edits: {
     readonly start: number;
     readonly end: number;
     readonly text: string;
+    readonly url: string;
   }[] = [];
   for (const occurrence of occurrences) {
     const replacement = rewrites.get(occurrence.url);
@@ -2186,27 +2194,48 @@ export function rewriteMarkdownImageUrls(
         start: occurrence.fullStart,
         end: occurrence.fullEnd,
         text: `${label}(${replacement}${titlePart})`,
+        url: occurrence.url,
       });
     } else {
       edits.push({
         start: occurrence.destStart,
         end: occurrence.destEnd,
         text: replacement,
+        url: occurrence.url,
       });
     }
   }
-  if (edits.length === 0) return markdown;
+  if (edits.length === 0) {
+    return { markdown, appliedUrls: new Set() };
+  }
   edits.sort((a, b) => a.start - b.start || b.end - a.end);
 
   let out = "";
   let cursor = 0;
+  const appliedUrls = new Set<string>();
   for (const edit of edits) {
     if (edit.start < cursor) continue;
     out += markdown.slice(cursor, edit.start);
     out += edit.text;
+    if (edit.text !== markdown.slice(edit.start, edit.end)) {
+      appliedUrls.add(edit.url);
+    }
     cursor = edit.end;
   }
-  return out + markdown.slice(cursor);
+  const rewritten = out + markdown.slice(cursor);
+  return {
+    markdown: appliedUrls.size === 0 ? markdown : rewritten,
+    appliedUrls,
+  };
+}
+
+export function rewriteMarkdownImageUrls(
+  markdown: string,
+  rewrites: ReadonlyMap<string, string>,
+  options?: { readonly includeSchemes?: readonly string[] },
+): string {
+  return rewriteMarkdownImageUrlsWithApplied(markdown, rewrites, options)
+    .markdown;
 }
 
 const ALLOWED_HTML_TAGS = new Set([

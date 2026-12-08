@@ -860,11 +860,25 @@ interface PendingCommonMarkDefinition {
 
 type CommonMarkInlineFrame = PendingCommonMarkImage | PendingCommonMarkLink;
 
-function parseCommonMarkImageGraph(markdown: string): {
+interface CommonMarkImageGraph {
   readonly definitions: ReadonlyMap<string, ParsedCommonMarkDefinition>;
   readonly images: readonly ParsedCommonMarkImage[];
   readonly referencedByLinkIds: ReadonlySet<string>;
-} {
+}
+
+const IMAGE_GRAPH_CACHE_MAX_ENTRIES = 8;
+const IMAGE_GRAPH_CACHE_MAX_CHARS = 512_000;
+const commonMarkImageGraphCache = new Map<string, CommonMarkImageGraph>();
+
+function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
+  if (markdown.length <= IMAGE_GRAPH_CACHE_MAX_CHARS) {
+    const cached = commonMarkImageGraphCache.get(markdown);
+    if (cached !== undefined) {
+      commonMarkImageGraphCache.delete(markdown);
+      commonMarkImageGraphCache.set(markdown, cached);
+      return cached;
+    }
+  }
   const { events, offsetShift } = tokenizeCommonMark(markdown);
   const definitions = new Map<string, ParsedCommonMarkDefinition>();
   const images: ParsedCommonMarkImage[] = [];
@@ -1253,7 +1267,21 @@ function parseCommonMarkImageGraph(markdown: string): {
     }
   }
 
-  return { definitions, images, referencedByLinkIds };
+  const graph: CommonMarkImageGraph = {
+    definitions,
+    images,
+    referencedByLinkIds,
+  };
+  if (markdown.length <= IMAGE_GRAPH_CACHE_MAX_CHARS) {
+    if (commonMarkImageGraphCache.size >= IMAGE_GRAPH_CACHE_MAX_ENTRIES) {
+      const oldestKey = commonMarkImageGraphCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        commonMarkImageGraphCache.delete(oldestKey);
+      }
+    }
+    commonMarkImageGraphCache.set(markdown, graph);
+  }
+  return graph;
 }
 
 export function scanCommonMarkImageOccurrences(

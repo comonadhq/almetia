@@ -37,6 +37,7 @@ import {
   fetchGuardedBinaryResource,
   type PinnedSocketConnectFn,
   rewriteMarkdownImageUrls,
+  rewriteMarkdownImageUrlsWithApplied,
   sanitizePlainTextSnapshot,
   scrubSanitizedHtmlRemoteImages,
   stripUnresolvedEmbeddedImagePlaceholders,
@@ -448,7 +449,38 @@ export function rewriteMarkdownPreservingParity(
   readonly applied: ReadonlyMap<string, string>;
   readonly paritySkipped: readonly string[];
 } {
+  if (candidates.size === 0) {
+    return {
+      markdown: originalMarkdown,
+      applied: new Map(),
+      paritySkipped: [],
+    };
+  }
   const baseProjection = projectMarkdownToReaderText(originalMarkdown);
+  if (candidates.size > 1) {
+    const batch = rewriteMarkdownImageUrlsWithApplied(
+      originalMarkdown,
+      candidates,
+    );
+    if (batch.appliedUrls.size === 0) {
+      return {
+        markdown: originalMarkdown,
+        applied: new Map(),
+        paritySkipped: [],
+      };
+    }
+    const batchProjection = projectMarkdownToReaderText(batch.markdown);
+    if (projectionsAreIdentical(baseProjection, batchProjection)) {
+      const applied = new Map<string, string>();
+      for (const [url, mediaRef] of candidates.entries()) {
+        if (batch.appliedUrls.has(url)) {
+          applied.set(url, mediaRef);
+        }
+      }
+      return { markdown: batch.markdown, applied, paritySkipped: [] };
+    }
+  }
+
   let working = originalMarkdown;
   const applied = new Map<string, string>();
   const paritySkipped: string[] = [];

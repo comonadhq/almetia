@@ -295,6 +295,35 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(nextProj.blocks).toEqual(baseProj.blocks);
   });
 
+  test("rewriteMarkdownPreservingParity batch fast-path records only rewritten URLs and preserves identical projection", () => {
+    const md = [
+      "![First](https://cdn.example.com/1.png)",
+      "![Second](https://cdn.example.com/2.png)",
+    ].join("\n\n");
+    const media1 = formatMediaRef("11111111-1111-4111-8111-111111111111");
+    const media2 = formatMediaRef("22222222-2222-4222-8222-222222222222");
+    const mediaAbsent = formatMediaRef("33333333-3333-4333-8333-333333333333");
+
+    const res = rewriteMarkdownPreservingParity(
+      md,
+      new Map([
+        ["https://cdn.example.com/absent.png", mediaAbsent],
+        ["https://cdn.example.com/1.png", media1],
+        ["https://cdn.example.com/2.png", media2],
+      ]),
+    );
+
+    expect(res.paritySkipped).toEqual([]);
+    expect(Array.from(res.applied.entries())).toEqual([
+      ["https://cdn.example.com/1.png", media1],
+      ["https://cdn.example.com/2.png", media2],
+    ]);
+    expect(res.markdown).toBe(`![First](${media1})\n\n![Second](${media2})`);
+    expect(projectMarkdownToReaderText(res.markdown)).toEqual(
+      projectMarkdownToReaderText(md),
+    );
+  });
+
   test("rehosts images atomically, deduplicates Space-wide, scrubs sanitizedHtml hotlinks, rejects SVG/1px/404, and links YouTube thumbnails Document-wide [prop:b07-extract-rehost-safety] [control:b07-rehost-engine]", async () => {
     const pngHero = makeRealPng(40, 30, 0x11);
     const png1x1 = makeRealPng(1, 1, 0x22);
