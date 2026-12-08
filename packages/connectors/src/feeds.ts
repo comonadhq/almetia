@@ -723,13 +723,45 @@ function formatNormalizedImageTitle(rawTitle: string): string {
 }
 
 function escapeMarkdownPlainAltText(plainAlt: string): string {
-  return plainAlt
-    .replace(/([\\`*_[\]~])/g, "\\$1")
-    .replace(/<(?=[a-zA-Z/!?])/g, "\\<")
+  const escaped = plainAlt
     .replace(
-      /&(?:#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};|[a-zA-Z][a-zA-Z0-9]{1,31};)/g,
-      (match) => `\\${match}`,
-    );
+      /&(?:#([0-9]{1,7});|#[xX]([0-9a-fA-F]{1,6});|([a-zA-Z][a-zA-Z0-9]{1,31});)/g,
+      (
+        match,
+        dec: string | undefined,
+        hex: string | undefined,
+        named: string | undefined,
+      ) => {
+        if (
+          dec !== undefined ||
+          hex !== undefined ||
+          (named !== undefined &&
+            decodeNamedCharacterReference(named) !== false)
+        ) {
+          return `&amp;${match.slice(1)}`;
+        }
+        return match;
+      },
+    )
+    .replace(/([\\`*_[\]~])/g, "\\$1")
+    .replace(/<(?=[^\s<>])/g, "&lt;")
+    .replace(/\r/g, "&#13;")
+    .replace(/([ \t]+)\n/g, "$1&#10;")
+    .replace(/\n(?=[ \t\n])/g, "&#10;");
+
+  if (!escaped.includes("\n")) return escaped;
+  const lines = escaped.split("\n");
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (/^[#>+-]/.test(line)) {
+      lines[i] = `\\${line}`;
+    } else if (/^\d+[.)](?:$|\s)/.test(line)) {
+      lines[i] = line.replace(/^(\d+)([.)])/, "$1\\$2");
+    } else if (/^=+$/.test(line)) {
+      lines[i] = `&#61;${line.slice(1)}`;
+    }
+  }
+  return lines.join("\n");
 }
 
 function escapeAltBracketsOutsideCodeRanges(

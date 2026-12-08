@@ -1560,4 +1560,35 @@ After.]]></description>
       );
     }
   });
+
+  test("keeps flattened alt text literal across line-start block markers, email autolinks, and character references", () => {
+    const hashLine =
+      "![A [B](https://example.com)\n\\# C](https://example.com/a.png)";
+    const quoteAndListLines =
+      "![A [B](https://example.com)\n\\> Q\n\\- item\n\\+ plus\n1\\. ord\n2\\) paren](https://example.com/a.png)";
+    const setextAndBlankLines =
+      "![A [B](https://example.com)\n\\===\nC&#10;&#10;D](https://example.com/a.png)";
+    const autolinkAndEntity =
+      "![A [B](https://example.com) &lt;42@example.com&gt; &amp;copy;](https://example.com/a.png)";
+
+    for (const sample of [
+      hashLine,
+      quoteAndListLines,
+      setextAndBlankLines,
+      autolinkAndEntity,
+    ]) {
+      const normalized = normalizeCommonMarkReferenceImages(sample, () => true);
+      expect(micromark(normalized)).toBe(micromark(sample));
+      expect(
+        scanCommonMarkImageOccurrences(normalized).map((occ) => occ.url),
+      ).toEqual(["https://example.com/a.png"]);
+      expect(normalizeCommonMarkReferenceImages(normalized, () => true)).toBe(
+        normalized,
+      );
+    }
+
+    expect(
+      normalizeCommonMarkReferenceImages(autolinkAndEntity, () => true),
+    ).toBe("![A B &lt;42@example.com> &amp;copy;](https://example.com/a.png)");
+  });
 });

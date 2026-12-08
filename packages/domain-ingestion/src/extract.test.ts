@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { Duplex } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import { rewriteMarkdownPreservingParity } from "./media-rehost";
@@ -2596,5 +2597,34 @@ describe("@almetia/domain-ingestion", () => {
     expect(result.applied.size).toBe(2);
     expect(result.markdown).toContain(`![xUSDy](${ref1})`);
     expect(result.markdown).toContain(`![Outer Inner Middle Deep](${ref2})`);
+  });
+
+  test("preserves Reader paragraph blocks and avoids stray backslashes when flattening alt text with line-start hashes, email autolinks, and entities", () => {
+    const hashMarkdown =
+      "![A [B](https://example.com)\n\\# C](https://example.com/a.png)";
+    const cleanedHash = sanitizeMarkdown(hashMarkdown);
+    const hashProjection = projectMarkdownToReaderText(cleanedHash);
+    expect(hashProjection.blocks.map((b) => b.kind)).toEqual(["paragraph"]);
+    expect(hashProjection.plainText).toBe("A B # C");
+    expect(extractMarkdownImageUrls(cleanedHash)).toEqual([
+      "https://example.com/a.png",
+    ]);
+
+    const entityMarkdown =
+      "![A [B](https://example.com) &lt;42@example.com&gt; &amp;copy;](https://example.com/a.png)";
+    const cleanedEntity = sanitizeMarkdown(entityMarkdown);
+    const entityProjection = projectMarkdownToReaderText(cleanedEntity);
+    expect(entityProjection.plainText).not.toContain("\\");
+    expect(extractMarkdownImageUrls(cleanedEntity)).toEqual([
+      "https://example.com/a.png",
+    ]);
+
+    const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const rewritten = rewriteMarkdownPreservingParity(
+      cleanedHash,
+      new Map([["https://example.com/a.png", ref]]),
+    );
+    expect(rewritten.paritySkipped).toEqual([]);
+    expect(rewritten.applied.size).toBe(1);
   });
 });
