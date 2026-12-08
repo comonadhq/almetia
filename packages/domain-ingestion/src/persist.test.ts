@@ -1271,4 +1271,85 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     const combinedChunks = docChunks.map((c) => c.content).join("\n");
     expect(combinedChunks).toContain("Literal tutorial example");
   });
+
+  test("preserves Markdown with indented code and inline img while still converting blank-line HTML figure containers in Readwise imports", async () => {
+    const markdownWithCodeAndImg = [
+      "Before <em>text</em>.",
+      "",
+      '    echo "hello"',
+      "",
+      'After <img src="https://cdn.example/feed.png" alt="Chart">',
+    ].join("\n");
+    const htmlWithBlankLineInsideFigure = [
+      "<div>",
+      "",
+      "#1 Product Launch",
+      "",
+      "<p>Intro</p>",
+      "",
+      "<figure>",
+      "",
+      "# Overview",
+      "",
+      '<img src="https://cdn.example/hero.png" alt="Chart">',
+      "</figure>",
+      "</div>",
+    ].join("\n");
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rw-v3-md-code-img-1",
+          title: "Markdown Code And Img",
+          source_url: "https://example.com/posts/md-code-img",
+          category: "article",
+          location: "new",
+          html_content: markdownWithCodeAndImg,
+        },
+        {
+          id: "rw-v3-html-figure-hash-1",
+          title: "HTML Figure Container",
+          source_url: "https://example.com/posts/html-figure-hash",
+          category: "article",
+          location: "new",
+          html_content: htmlWithBlankLineInsideFigure,
+        },
+      ],
+    });
+    const createdSnapshots: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, batch, {
+          onSnapshotCreated: (target) => createdSnapshots.push(target),
+        }),
+    );
+
+    expect(createdSnapshots).toHaveLength(2);
+    const mdTarget = createdSnapshots[0];
+    const htmlTarget = createdSnapshots[1];
+    if (mdTarget === undefined || htmlTarget === undefined) {
+      throw new Error("Expected two snapshot targets");
+    }
+    expect(htmlTarget.hasExternalMedia).toBe(true);
+    const { mdSnap, htmlSnap } = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [mdRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, mdTarget.snapshotId));
+        const [htmlRow] = await tx
+          .select({ markdownContent: documentSnapshots.markdownContent })
+          .from(documentSnapshots)
+          .where(eq(documentSnapshots.id, htmlTarget.snapshotId));
+        return { mdSnap: mdRow, htmlSnap: htmlRow };
+      },
+    );
+    expect(mdSnap?.markdownContent).toBe(markdownWithCodeAndImg);
+    expect(htmlSnap?.markdownContent).toContain(
+      "![Chart](https://cdn.example/hero.png)",
+    );
+  });
 });

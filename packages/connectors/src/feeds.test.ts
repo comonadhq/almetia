@@ -1258,4 +1258,57 @@ After.]]></description>
     );
     expect(normalized).not.toContain("[fig]:");
   });
+
+  test("preserves indented shell code alongside inline HTML img while still converting HTML containers with blank lines before hash headings", () => {
+    const markdownWithCodeAndImg = [
+      "Before <em>text</em>.",
+      "",
+      '    echo "hello"',
+      "",
+      'After <img src="https://cdn.example/feed.png" alt="Chart">',
+    ].join("\n");
+    const htmlWithBlankLineInsideFigure = [
+      "<div>",
+      "",
+      "#1 Product Launch",
+      "",
+      "<p>Intro</p>",
+      "",
+      "<figure>",
+      "",
+      "# Overview",
+      "",
+      '<img src="https://cdn.example/hero.png" alt="Chart">',
+      "</figure>",
+      "</div>",
+    ].join("\n");
+    const standaloneImg = '<img src="https://cdn.example/solo.png" alt="Solo">';
+
+    expect(looksLikeHtmlFragment(markdownWithCodeAndImg)).toBe(false);
+    expect(looksLikeHtmlFragment(htmlWithBlankLineInsideFigure)).toBe(true);
+    expect(looksLikeHtmlFragment(standaloneImg)).toBe(true);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Container vs Code RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:md-code-img:1</guid>
+            <title>Markdown Code And Inline Img</title>
+            <description><![CDATA[${markdownWithCodeAndImg}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:html-figure-hash:2</guid>
+            <title>HTML Figure With Blank Line</title>
+            <description><![CDATA[${htmlWithBlankLineInsideFigure}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(markdownWithCodeAndImg);
+    expect(parsed.entries[1]?.markdownBody).toContain(
+      "![Chart](https://cdn.example/hero.png)",
+    );
+  });
 });

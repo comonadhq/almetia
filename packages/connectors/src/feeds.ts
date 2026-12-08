@@ -1281,7 +1281,6 @@ const BLOCK_HTML_TAG_NAMES: ReadonlySet<string> = new Set([
   "hr",
   "html",
   "iframe",
-  "img",
   "legend",
   "li",
   "link",
@@ -1318,6 +1317,37 @@ const BLOCK_HTML_TAG_NAMES: ReadonlySet<string> = new Set([
   "video",
 ]);
 
+const HTML_CONTAINER_BLOCK_TAGS: ReadonlySet<string> = new Set([
+  "article",
+  "aside",
+  "blockquote",
+  "body",
+  "details",
+  "dialog",
+  "div",
+  "dl",
+  "fieldset",
+  "figure",
+  "footer",
+  "form",
+  "head",
+  "header",
+  "hgroup",
+  "html",
+  "main",
+  "menu",
+  "nav",
+  "ol",
+  "search",
+  "section",
+  "table",
+  "tbody",
+  "tfoot",
+  "thead",
+  "tr",
+  "ul",
+]);
+
 const MARKDOWN_SYNTAX_TOKEN_TYPES: ReadonlySet<string> = new Set([
   "atxHeading",
   "setextHeading",
@@ -1333,7 +1363,15 @@ const MARKDOWN_SYNTAX_TOKEN_TYPES: ReadonlySet<string> = new Set([
   "definition",
 ]);
 
-function extractHtmlTagNameAt(input: string, ltIndex: number): string | null {
+interface ExtractedHtmlTag {
+  readonly name: string;
+  readonly kind: "open" | "close" | "selfClosing";
+}
+
+function extractHtmlTagAt(
+  input: string,
+  ltIndex: number,
+): ExtractedHtmlTag | null {
   const len = input.length;
   let pos = ltIndex + 1;
   if (pos >= len) return null;
@@ -1342,7 +1380,7 @@ function extractHtmlTagNameAt(input: string, ltIndex: number): string | null {
     const rest = input.slice(pos + 1, pos + 16);
     if (/^doctype\s+[a-z]/i.test(rest)) {
       const closeIdx = input.indexOf(">", pos + 1);
-      return closeIdx !== -1 ? "!doctype" : null;
+      return closeIdx !== -1 ? { name: "!doctype", kind: "selfClosing" } : null;
     }
     return null;
   }
@@ -1360,7 +1398,7 @@ function extractHtmlTagNameAt(input: string, ltIndex: number): string | null {
     const tagName = input.slice(nameStart, pos).toLowerCase();
     if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
     while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
-    return input[pos] === ">" ? tagName : null;
+    return input[pos] === ">" ? { name: tagName, kind: "close" } : null;
   }
 
   if (!isAsciiLetter(input[pos])) return null;
@@ -1371,15 +1409,19 @@ function extractHtmlTagNameAt(input: string, ltIndex: number): string | null {
   const tagName = input.slice(nameStart, pos).toLowerCase();
   if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
 
-  if (input[pos] === ">") return tagName;
-  if (input[pos] === "/" && input[pos + 1] === ">") return tagName;
+  if (input[pos] === ">") return { name: tagName, kind: "open" };
+  if (input[pos] === "/" && input[pos + 1] === ">") {
+    return { name: tagName, kind: "selfClosing" };
+  }
   if (!isHtmlWhitespace(input[pos])) return null;
 
   while (pos < len) {
     while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
     if (pos >= len) return null;
-    if (input[pos] === ">") return tagName;
-    if (input[pos] === "/" && input[pos + 1] === ">") return tagName;
+    if (input[pos] === ">") return { name: tagName, kind: "open" };
+    if (input[pos] === "/" && input[pos + 1] === ">") {
+      return { name: tagName, kind: "selfClosing" };
+    }
     if (!isHtmlAttrNameStart(input[pos])) return null;
     while (pos < len && isHtmlAttrNameChar(input[pos])) pos += 1;
 
@@ -1477,12 +1519,17 @@ function dedentCommonIndent(input: string): string {
     .join("\n");
 }
 
-function scanHtmlTagsInToken(raw: string): {
+function scanHtmlTagsInToken(
+  raw: string,
+  initialContainerDepth: number,
+): {
   readonly hasBlockTag: boolean;
   readonly hasInlineTag: boolean;
+  readonly containerDepth: number;
 } {
   let hasBlockTag = false;
   let hasInlineTag = false;
+  let containerDepth = initialContainerDepth;
   let pos = raw.indexOf("<");
   while (pos !== -1) {
     if (raw.startsWith("<!--", pos)) {
@@ -1503,17 +1550,24 @@ function scanHtmlTagsInToken(raw: string): {
       pos = raw.indexOf("<", closePi + 2);
       continue;
     }
-    const tagName = extractHtmlTagNameAt(raw, pos);
-    if (tagName !== null) {
-      if (BLOCK_HTML_TAG_NAMES.has(tagName)) {
+    const tag = extractHtmlTagAt(raw, pos);
+    if (tag !== null) {
+      if (BLOCK_HTML_TAG_NAMES.has(tag.name)) {
         hasBlockTag = true;
       } else {
         hasInlineTag = true;
       }
+      if (HTML_CONTAINER_BLOCK_TAGS.has(tag.name)) {
+        if (tag.kind === "open") {
+          containerDepth += 1;
+        } else if (tag.kind === "close") {
+          containerDepth = Math.max(0, containerDepth - 1);
+        }
+      }
     }
     pos = raw.indexOf("<", pos + 1);
   }
-  return { hasBlockTag, hasInlineTag };
+  return { hasBlockTag, hasInlineTag, containerDepth };
 }
 
 export function looksLikeHtmlFragment(input: string): boolean {
@@ -1524,11 +1578,33 @@ export function looksLikeHtmlFragment(input: string): boolean {
   let hasInlineHtmlTag = false;
   let hasMarkdownSyntax = false;
   let hasIndentedCode = false;
+  let hasNonHtmlIndentedCode = false;
   let hasConsecutiveParagraphs = false;
+  let openHtmlContainerDepth = 0;
   let lastTopBlock: "paragraph" | "other" | null = null;
 
   for (const [kind, token, ctx] of events) {
     if (kind !== "enter") continue;
+    if (token.type === "htmlFlow" || token.type === "htmlText") {
+      const found = scanHtmlTagsInToken(
+        ctx.sliceSerialize(token),
+        openHtmlContainerDepth,
+      );
+      if (token.type === "htmlFlow") {
+        openHtmlContainerDepth = found.containerDepth;
+      }
+      if (found.hasBlockTag) {
+        hasBlockHtmlTag = true;
+        if (token.type === "htmlFlow") {
+          lastTopBlock = "other";
+        }
+      }
+      if (found.hasInlineTag) {
+        hasInlineHtmlTag = true;
+      }
+      continue;
+    }
+    if (openHtmlContainerDepth > 0) continue;
     if (token.type === "paragraph") {
       if (lastTopBlock === "paragraph") {
         hasConsecutiveParagraphs = true;
@@ -1539,27 +1615,20 @@ export function looksLikeHtmlFragment(input: string): boolean {
     if (token.type === "codeIndented") {
       hasIndentedCode = true;
       lastTopBlock = "other";
+      const codeHtml = scanHtmlTagsInToken(ctx.sliceSerialize(token), 0);
+      if (!codeHtml.hasBlockTag) {
+        hasNonHtmlIndentedCode = true;
+      }
       continue;
     }
     if (MARKDOWN_SYNTAX_TOKEN_TYPES.has(token.type)) {
       hasMarkdownSyntax = true;
-      continue;
-    }
-    if (token.type === "htmlFlow" || token.type === "htmlText") {
-      const found = scanHtmlTagsInToken(ctx.sliceSerialize(token));
-      if (found.hasBlockTag) {
-        hasBlockHtmlTag = true;
-        if (token.type === "htmlFlow") {
-          lastTopBlock = "other";
-        }
-      }
-      if (found.hasInlineTag) {
-        hasInlineHtmlTag = true;
-      }
     }
   }
 
-  if (hasMarkdownSyntax || hasConsecutiveParagraphs) return false;
+  if (hasMarkdownSyntax || hasConsecutiveParagraphs || hasNonHtmlIndentedCode) {
+    return false;
+  }
   if (hasBlockHtmlTag) return true;
   return hasInlineHtmlTag && !hasIndentedCode;
 }
