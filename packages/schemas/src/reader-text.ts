@@ -408,14 +408,10 @@ function projectInlineMarkdown(raw: string): {
       fillMeta(body.length, { ...EMPTY_INLINE_META, code: true }),
     );
   });
-  state = applyRegexWithMeta(
-    state,
-    /\\([\\`*_{}[\]()#+\-.!>~|<&=])/g,
-    (match) => {
-      const escaped = match[1] ?? "";
-      return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
-    },
-  );
+  state = applyRegexWithMeta(state, /\\([\\`*_{}[\]()#+\-.!>~|])/g, (match) => {
+    const escaped = match[1] ?? "";
+    return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
+  });
   state = applyRegexWithMeta(
     state,
     /!\[([^\]]*)\]\([^)]*\)/g,
@@ -671,7 +667,7 @@ export function projectMarkdownToReaderText(
         if (!current.startsWith(">")) {
           break;
         }
-        const stripped = current.replace(/^(?:>\s*)+/, "").trim();
+        const stripped = current.replace(/^>+\s?/, "").trim();
         if (stripped.length > 0) {
           quoteLines.push(stripped);
         }
@@ -692,8 +688,7 @@ export function projectMarkdownToReaderText(
 
     const unorderedMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
-      const itemText = (unorderedMatch[1] ?? "").replace(/^(?:>\s*)+/, "");
-      const item = projectInlineMarkdown(itemText);
+      const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
       if (item.text.length > 0) {
         rawBlocks.push({
           kind: "list_item",
@@ -711,8 +706,7 @@ export function projectMarkdownToReaderText(
     const orderedMatch = /^(\d+)[.)]\s+(.+)$/.exec(trimmed);
     if (orderedMatch !== null) {
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
-      const itemText = (orderedMatch[2] ?? "").replace(/^(?:>\s*)+/, "");
-      const item = projectInlineMarkdown(itemText);
+      const item = projectInlineMarkdown(orderedMatch[2] ?? "");
       if (item.text.length > 0) {
         rawBlocks.push({
           kind: "list_item",
@@ -911,10 +905,6 @@ function findAllOccurrences(
   return starts;
 }
 
-function normalizeLegacyAnchorContext(value: string): string {
-  return value.replace(/(^|\s)(?:>\s*)+/g, "$1").replace(/\\([<&=])/g, "$1");
-}
-
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
@@ -926,26 +916,11 @@ export function resolveHighlightAnchor(
     currentSnapshotId === null ||
     currentSnapshotId === anchor.snapshotId;
 
-  const prefixMatches =
-    anchor.startOffset >= anchor.prefix.length &&
-    plainText.slice(
-      anchor.startOffset - anchor.prefix.length,
-      anchor.startOffset,
-    ) === anchor.prefix;
-  const suffixMatches =
-    anchor.endOffset + anchor.suffix.length <= plainText.length &&
-    plainText.slice(
-      anchor.endOffset,
-      anchor.endOffset + anchor.suffix.length,
-    ) === anchor.suffix;
-
   if (
     snapshotMatches &&
     anchor.startOffset >= 0 &&
     anchor.endOffset <= plainText.length &&
-    plainText.slice(anchor.startOffset, anchor.endOffset) === anchor.exact &&
-    prefixMatches &&
-    suffixMatches
+    plainText.slice(anchor.startOffset, anchor.endOffset) === anchor.exact
   ) {
     return {
       status: "exact",
@@ -974,11 +949,6 @@ export function resolveHighlightAnchor(
     return { status: "unanchored", exact: anchor.exact };
   }
 
-  const normalizedPrefix = normalizeLegacyAnchorContext(anchor.prefix);
-  const normalizedSuffix = normalizeLegacyAnchorContext(anchor.suffix);
-  const hasNormalizedContext =
-    normalizedPrefix !== anchor.prefix || normalizedSuffix !== anchor.suffix;
-
   let bestStart = candidateStarts[0] ?? 0;
   let bestScore = -1;
   let bestDistance = Number.POSITIVE_INFINITY;
@@ -993,27 +963,9 @@ export function resolveHighlightAnchor(
       end,
       Math.min(plainText.length, end + anchor.suffix.length),
     );
-    const rawContextScore =
-      commonSuffixLength(anchor.prefix, beforeSlice) +
-      commonPrefixLength(anchor.suffix, afterSlice);
-    let contextScore = rawContextScore;
-    if (hasNormalizedContext) {
-      const beforeNormSlice = plainText.slice(
-        Math.max(0, start - normalizedPrefix.length),
-        start,
-      );
-      const afterNormSlice = plainText.slice(
-        end,
-        Math.min(plainText.length, end + normalizedSuffix.length),
-      );
-      const normContextScore =
-        commonSuffixLength(normalizedPrefix, beforeNormSlice) +
-        commonPrefixLength(normalizedSuffix, afterNormSlice);
-      if (normContextScore > contextScore) {
-        contextScore = normContextScore;
-      }
-    }
-    const score = contextScore + (caseExact ? 1 : 0);
+    const prefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
+    const suffixScore = commonPrefixLength(anchor.suffix, afterSlice);
+    const score = prefixScore + suffixScore + (caseExact ? 1 : 0);
     const distance = Math.abs(start - anchor.startOffset);
 
     if (

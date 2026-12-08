@@ -740,45 +740,89 @@ function formatNormalizedImageTitle(rawTitle: string): string {
   return escapeUnescapedChars(singleLine, TITLE_PAREN_ESCAPE_SET);
 }
 
-function escapeMarkdownPlainAltText(plainAlt: string): string {
-  const escaped = plainAlt
-    .replace(/\r\n?/g, "\n")
-    .replace(/[ \t]*\n[ \t]*(?:\n[ \t]*)*/g, "\n")
-    .replace(/([\\`*_[\]~])/g, "\\$1")
-    .replace(/<(?=[^\s<>])/g, "\\<")
-    .replace(
-      /&(?:#([0-9]{1,7});|#[xX]([0-9a-fA-F]{1,6});|([a-zA-Z][a-zA-Z0-9]{1,31});)/g,
-      (
-        match,
-        dec: string | undefined,
-        hex: string | undefined,
-        named: string | undefined,
-      ) => {
-        if (
-          dec !== undefined ||
-          hex !== undefined ||
-          (named !== undefined &&
-            decodeNamedCharacterReference(named) !== false)
-        ) {
-          return `\\${match}`;
-        }
-        return match;
-      },
-    );
+const CHAR_REF_AT_START_RE =
+  /^&(?:#([0-9]{1,7});|#[xX]([0-9a-fA-F]{1,6});|([a-zA-Z][a-zA-Z0-9]{1,31});)/;
 
-  if (!escaped.includes("\n")) return escaped;
-  const lines = escaped.split("\n");
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (/^[#>+-]/.test(line)) {
-      lines[i] = `\\${line}`;
-    } else if (/^\d+[.)](?:$|\s)/.test(line)) {
-      lines[i] = line.replace(/^(\d+)([.)])/, "$1\\$2");
-    } else if (/^=+$/.test(line)) {
-      lines[i] = `\\${line}`;
+function isValidCharRefAt(input: string, index: number): boolean {
+  const match = CHAR_REF_AT_START_RE.exec(input.slice(index));
+  if (match === null) return false;
+  if (match[1] !== undefined || match[2] !== undefined) return true;
+  return (
+    match[3] !== undefined && decodeNamedCharacterReference(match[3]) !== false
+  );
+}
+
+function escapeMarkdownPlainAltLine(
+  line: string,
+  isContinuation: boolean,
+): string {
+  const len = line.length;
+  let out = "";
+  let pendingBs = "";
+  const flushBs = () => {
+    if (pendingBs.length > 0) {
+      out += pendingBs.replaceAll("\\", "\\\\");
+      pendingBs = "";
+    }
+  };
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = line[i] ?? "";
+    if (ch === "\\") {
+      pendingBs += "\\";
+      continue;
+    }
+    if (ch === "<" && i + 1 < len && !/[\s<>]/.test(line[i + 1] ?? "")) {
+      out += `\`${pendingBs}<\``;
+      pendingBs = "";
+      continue;
+    }
+    if (ch === "&" && isValidCharRefAt(line, i)) {
+      out += `\`${pendingBs}&\``;
+      pendingBs = "";
+      continue;
+    }
+    if (isContinuation && i === 0 && /^=+$/.test(line)) {
+      out += `\`=\`${line.slice(1)}`;
+      return out;
+    }
+    flushBs();
+    if (
+      ch === "`" ||
+      ch === "*" ||
+      ch === "_" ||
+      ch === "[" ||
+      ch === "]" ||
+      ch === "~"
+    ) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
     }
   }
-  return lines.join("\n");
+  flushBs();
+
+  if (!isContinuation) return out;
+  if (/^[#>+-]/.test(out)) {
+    return `\\${out}`;
+  }
+  if (/^\d+[.)](?:$|\s)/.test(out)) {
+    return out.replace(/^(\d+)([.)])/, "$1\\$2");
+  }
+  return out;
+}
+
+function escapeMarkdownPlainAltText(plainAlt: string): string {
+  const normalized = plainAlt
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]*\n[ \t]*(?:\n[ \t]*)*/g, "\n");
+  if (!normalized.includes("\n")) {
+    return escapeMarkdownPlainAltLine(normalized, false);
+  }
+  return normalized
+    .split("\n")
+    .map((line, idx) => escapeMarkdownPlainAltLine(line, idx > 0))
+    .join("\n");
 }
 
 function escapeAltBracketsOutsideCodeRanges(
@@ -1393,6 +1437,14 @@ function extractBlockquoteLinePrefix(markdown: string, offset: number): string {
   return direct?.[1] ?? "";
 }
 
+function countBlockquoteChars(prefix: string): number {
+  let count = 0;
+  for (let k = 0; k < prefix.length; k += 1) {
+    if (prefix[k] === ">") count += 1;
+  }
+  return count;
+}
+
 export function normalizeCommonMarkReferenceImages(
   markdown: string,
   isAllowedUrl: (url: string) => boolean,
@@ -1415,18 +1467,35 @@ export function normalizeCommonMarkReferenceImages(
           img.labelEnd,
           img.codeRanges,
         );
+    const onListLine = isOnListItemLine(markdown, img.fullStart);
+    const lineStart = markdown.lastIndexOf("\n", img.fullStart - 1) + 1;
+    const rawBqPrefix = onListLine
+      ? ""
+      : extractBlockquoteLinePrefix(markdown, img.fullStart);
+    const bqCount = countBlockquoteChars(rawBqPrefix);
+    const hasSpacedNestedQuotes = bqCount > 1 && />[ \t]+>/.test(rawBqPrefix);
+    const effectiveBqPrefix = hasSpacedNestedQuotes
+      ? `${">".repeat(bqCount)} `
+      : rawBqPrefix;
+
     let alt = rawAlt;
     if (rawAlt.includes("\n")) {
-      if (isOnListItemLine(markdown, img.fullStart)) {
+      if (onListLine) {
         alt = rawAlt.replace(/[ \t]*\r?\n(?:[ \t]*>[ \t]?)*[ \t]*/g, " ");
-      } else {
-        const bqPrefix = extractBlockquoteLinePrefix(markdown, img.fullStart);
-        if (bqPrefix.length > 0) {
-          alt = img.hasInnerMedia
-            ? rawAlt.replace(/\n/g, `\n${bqPrefix}`)
-            : rawAlt.replace(/\n(?![ \t]*>)/g, `\n${bqPrefix}`);
-        }
+      } else if (effectiveBqPrefix.length > 0) {
+        alt = img.hasInnerMedia
+          ? rawAlt.replace(/\n/g, `\n${effectiveBqPrefix}`)
+          : rawAlt
+              .replace(/\n(?:[ \t]*>[ \t]?)+/g, `\n${effectiveBqPrefix}`)
+              .replace(/\n(?![ \t]*>)/g, `\n${effectiveBqPrefix}`);
       }
+    }
+    if (hasSpacedNestedQuotes) {
+      edits.push({
+        fullStart: lineStart,
+        fullEnd: lineStart + rawBqPrefix.length,
+        replacement: effectiveBqPrefix,
+      });
     }
     if (img.kind === "reference") {
       const def = definitions.get(img.refId);

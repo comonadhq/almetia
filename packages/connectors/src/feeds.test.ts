@@ -1597,7 +1597,7 @@ After.]]></description>
 
     expect(
       normalizeCommonMarkReferenceImages(autolinkAndEntity, () => true),
-    ).toBe("![A B \\<42@example.com> \\&copy;](https://example.com/a.png)");
+    ).toBe("![A B `<`42@example.com> `&`copy;](https://example.com/a.png)");
   });
 
   test("classifies HTML with multiline quoted attributes and multiline comments as HTML without leaking attribute text as Markdown", () => {
@@ -1722,7 +1722,7 @@ After.]]></description>
       () => true,
     );
     expect(normalizedNested).toBe(
-      "> > ![A B\n> > \\# C](https://example.com/a.png)",
+      ">> ![A B\n>> \\# C](https://example.com/a.png)",
     );
     expect(micromark(normalizedNested)).toBe(micromark(nestedQuotedInnerLink));
 

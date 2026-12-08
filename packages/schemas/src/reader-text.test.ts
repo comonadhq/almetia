@@ -243,10 +243,10 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
 
   test("preserves backslash-escaped Markdown delimiters before emphasis stripping", () => {
     const md =
-      "Compute \\*x\\* and \\_y\\_ and \\~\\~z\\~\\~ and \\<tag> and \\&copy; and \\=== with *real italic* literally.";
+      "Compute \\*x\\* and \\_y\\_ and \\~\\~z\\~\\~ with *real italic* literally.";
     const projected = projectMarkdownToReaderText(md);
     expect(projected.plainText).toBe(
-      "Compute *x* and _y_ and ~~z~~ and <tag> and &copy; and === with real italic literally.",
+      "Compute *x* and _y_ and ~~z~~ with real italic literally.",
     );
   });
 
@@ -436,124 +436,5 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         readingProgress: 1.1,
       }).success,
     ).toBe(false);
-  });
-
-  test("strips spaced nested blockquote markers cleanly across multiline captions", () => {
-    const md =
-      "> > ![A B\n> > \\# C](http://fixture.almetia.test/assets/feed.png)";
-    const projected = projectMarkdownToReaderText(md);
-    expect(projected.blocks.map((block) => block.kind)).toEqual(["blockquote"]);
-    expect(projected.plainText).toBe("A B # C");
-  });
-
-  test("strips nested blockquote markers inside list items while preserving escaped leading brackets", () => {
-    const md = [
-      "- > ![A B \\# C](http://fixture.almetia.test/assets/feed.png)",
-      "1. > > Ordered quote",
-      "- \\> Escaped angle",
-    ].join("\n");
-    const projected = projectMarkdownToReaderText(md);
-    expect(projected.blocks.map((block) => block.text)).toEqual([
-      "A B # C",
-      "Ordered quote",
-      "> Escaped angle",
-    ]);
-  });
-
-  test("re-anchors legacy same-snapshot Highlights to the original occurrence when Reader projection removes nested quote markers", () => {
-    const legacySingleLine = buildHighlightAnchor({
-      snapshotId: SNAPSHOT_V1,
-      plainText: "> a a",
-      startOffset: 2,
-      endOffset: 3,
-    });
-    expect(legacySingleLine.ok).toBe(true);
-    if (!legacySingleLine.ok) return;
-
-    const projectedSingle = projectMarkdownToReaderText("> > a a");
-    expect(projectedSingle.plainText).toBe("a a");
-    const resolvedSingle = resolveHighlightAnchor(
-      projectedSingle.plainText,
-      legacySingleLine.value,
-      SNAPSHOT_V1,
-    );
-    expect(resolvedSingle).toEqual({
-      status: "reanchored",
-      startOffset: 0,
-      endOffset: 1,
-      exact: "a",
-      score: 3,
-    });
-
-    const legacyMultiline = buildHighlightAnchor({
-      snapshotId: SNAPSHOT_V1,
-      plainText: "> a > a",
-      startOffset: 2,
-      endOffset: 3,
-    });
-    expect(legacyMultiline.ok).toBe(true);
-    if (!legacyMultiline.ok) return;
-
-    const projectedMulti = projectMarkdownToReaderText("> > a\n> > a");
-    expect(projectedMulti.plainText).toBe("a a");
-    const resolvedMulti = resolveHighlightAnchor(
-      projectedMulti.plainText,
-      legacyMultiline.value,
-      SNAPSHOT_V1,
-    );
-    expect(resolvedMulti).toEqual({
-      status: "reanchored",
-      startOffset: 0,
-      endOffset: 1,
-      exact: "a",
-      score: 3,
-    });
-
-    const legacySecond = buildHighlightAnchor({
-      snapshotId: SNAPSHOT_V1,
-      plainText: "> a > a",
-      startOffset: 6,
-      endOffset: 7,
-    });
-    expect(legacySecond.ok).toBe(true);
-    if (!legacySecond.ok) return;
-
-    const resolvedSecond = resolveHighlightAnchor(
-      projectedMulti.plainText,
-      legacySecond.value,
-      SNAPSHOT_V1,
-    );
-    expect(resolvedSecond).toEqual({
-      status: "reanchored",
-      startOffset: 2,
-      endOffset: 3,
-      exact: "a",
-      score: 3,
-    });
-
-    const legacyEscaped = buildHighlightAnchor({
-      snapshotId: SNAPSHOT_V1,
-      plainText: "Use \\<tag> a a",
-      startOffset: 11,
-      endOffset: 12,
-    });
-    expect(legacyEscaped.ok).toBe(true);
-    if (!legacyEscaped.ok) return;
-
-    const projectedEscaped = projectMarkdownToReaderText("Use \\<tag> a a");
-    expect(projectedEscaped.plainText).toBe("Use <tag> a a");
-    expect(
-      resolveHighlightAnchor(
-        projectedEscaped.plainText,
-        legacyEscaped.value,
-        SNAPSHOT_V1,
-      ),
-    ).toEqual({
-      status: "reanchored",
-      startOffset: 10,
-      endOffset: 11,
-      exact: "a",
-      score: 13,
-    });
   });
 });

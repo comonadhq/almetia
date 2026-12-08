@@ -174,18 +174,70 @@ export function renderFeedMarkdownToSafeHtml(markdown: string): string {
   return sanitize(paragraphs.join("\n"));
 }
 
+function escapePlainTextLineAsLiteralMarkdown(line: string): string {
+  const trimmed = line.replace(/^[ \t]+/, "");
+  if (trimmed.length === 0) return "";
+  const len = trimmed.length;
+  let out = "";
+  let pendingBs = "";
+  const flushBs = () => {
+    if (pendingBs.length > 0) {
+      out += pendingBs.replaceAll("\\", "\\\\");
+      pendingBs = "";
+    }
+  };
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = trimmed[i] ?? "";
+    if (ch === "\\") {
+      pendingBs += "\\";
+      continue;
+    }
+    if (ch === "<") {
+      out += `\`${pendingBs}<\``;
+      pendingBs = "";
+      continue;
+    }
+    if (ch === "&") {
+      out += `\`${pendingBs}&\``;
+      pendingBs = "";
+      continue;
+    }
+    if (i === 0 && ch === "=") {
+      out += "`=`";
+      continue;
+    }
+    flushBs();
+    if (
+      ch === "`" ||
+      ch === "*" ||
+      ch === "_" ||
+      ch === "[" ||
+      ch === "]" ||
+      ch === "!" ||
+      ch === "~"
+    ) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  flushBs();
+
+  if (/^[#>+-]/.test(out)) {
+    return `\\${out}`;
+  }
+  if (/^\d+[.)](?=[ \t]|$)/.test(out)) {
+    return out.replace(/^(\d+)([.)])/, "$1\\$2");
+  }
+  return out;
+}
+
 function escapePlainTextAsLiteralMarkdown(raw: string): string {
   return raw
     .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((line) => {
-      const trimmed = line.replace(/^[ \t]+/, "");
-      if (trimmed.length === 0) return "";
-      let escaped = trimmed.replace(/[\\`*_[\]!~<&]/g, "\\$&");
-      escaped = escaped.replace(/^([#>+=-])/, "\\$1");
-      escaped = escaped.replace(/^(\d+)([.)])(?=[ \t]|$)/, "$1\\$2");
-      return escaped;
-    })
+    .map(escapePlainTextLineAsLiteralMarkdown)
     .join("\n")
     .replace(/^(?:[ \t]*\n)+/, "")
     .replace(/(?:\n[ \t]*)+$/, "");

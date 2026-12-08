@@ -9,7 +9,11 @@ import { join } from "node:path";
 import { Duplex } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
-import { projectMarkdownToReaderText } from "@almetia/schemas";
+import {
+  buildHighlightAnchor,
+  projectMarkdownToReaderText,
+  resolveHighlightAnchor,
+} from "@almetia/schemas";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import { rewriteMarkdownPreservingParity } from "./media-rehost";
@@ -2705,7 +2709,7 @@ describe("@almetia/domain-ingestion", () => {
 
     const cleanedEmail = sanitizeMarkdown(emailAngleCaption);
     expect(cleanedEmail).toBe(
-      "![x \\<42@example.com>](https://example.com/a.png)",
+      "![x `<`42@example.com>](https://example.com/a.png)",
     );
     expect(projectMarkdownToReaderText(cleanedEmail).plainText).toBe(
       "x <42@example.com>",
@@ -2728,6 +2732,70 @@ describe("@almetia/domain-ingestion", () => {
       "x <https://example.com>",
     );
     expect(sanitizeMarkdown(cleanedUriInLink)).toBe(cleanedUriInLink);
+
+    const nestedQuotedCaption =
+      "> > ![A [B](https://example.com)\n> > \\# C](http://fixture.almetia.test/assets/feed.png)";
+    const cleanedNested = sanitizeMarkdown(nestedQuotedCaption);
+    expect(cleanedNested).toBe(
+      ">> ![A B\n>> \\# C](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(projectMarkdownToReaderText(cleanedNested).plainText).toBe(
+      "A B # C",
+    );
+    expect(sanitizeMarkdown(cleanedNested)).toBe(cleanedNested);
+
+    const legacySnapshotId = "00000000-0000-4000-8000-000000000001";
+    const legacyDuplicateProj = projectMarkdownToReaderText(
+      "> > a\n> > a > a > a",
+    );
+    const legacyDupAnchor = buildHighlightAnchor({
+      snapshotId: legacySnapshotId,
+      plainText: legacyDuplicateProj.plainText,
+      startOffset: 2,
+      endOffset: 3,
+    });
+    expect(legacyDupAnchor.ok).toBe(true);
+    if (legacyDupAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          legacyDuplicateProj.plainText,
+          legacyDupAnchor.value,
+          legacySnapshotId,
+        ),
+      ).toEqual({
+        status: "exact",
+        startOffset: 2,
+        endOffset: 3,
+        exact: "a",
+      });
+    }
+
+    const legacySpanProj = projectMarkdownToReaderText(
+      "> > Keep this\n> > passage intact.",
+    );
+    const spanStart = legacySpanProj.plainText.indexOf("Keep this > passage");
+    expect(spanStart).toBeGreaterThanOrEqual(0);
+    const legacySpanAnchor = buildHighlightAnchor({
+      snapshotId: legacySnapshotId,
+      plainText: legacySpanProj.plainText,
+      startOffset: spanStart,
+      endOffset: spanStart + "Keep this > passage".length,
+    });
+    expect(legacySpanAnchor.ok).toBe(true);
+    if (legacySpanAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          legacySpanProj.plainText,
+          legacySpanAnchor.value,
+          legacySnapshotId,
+        ),
+      ).toEqual({
+        status: "exact",
+        startOffset: spanStart,
+        endOffset: spanStart + "Keep this > passage".length,
+        exact: "Keep this > passage",
+      });
+    }
   });
 
   test("keeps list-quoted multiline captions on one list-item line so Reader never splits the image and rehosting has zero parity skips", () => {
