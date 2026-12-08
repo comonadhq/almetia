@@ -1311,4 +1311,33 @@ After.]]></description>
       "![Chart](https://cdn.example/hero.png)",
     );
   });
+
+  test("normalizes backslash and C0 control character entities identically to CommonMark URI encoding", () => {
+    const markdown = [
+      "![Backslash][bs]",
+      "",
+      "![Control][ctrl]",
+      "",
+      "![Tab][tab]",
+      "",
+      "[bs]: http://fixture.almetia.test/assets/chart&#92;(1).png?sig=x+y&expires=20",
+      "[ctrl]: http://fixture.almetia.test/assets/control.png?sig=x&#1;y(1)&expires=20",
+      "[tab]: http://fixture.almetia.test/assets/chart.png?sig=abc&#9;(1)&expires=20",
+    ].join("\n");
+
+    const normalized = normalizeCommonMarkReferenceImages(markdown, () => true);
+    const urls = scanCommonMarkImageOccurrences(normalized).map(
+      (occ) => occ.url,
+    );
+    expect(urls).toEqual([
+      "http://fixture.almetia.test/assets/chart%5C(1).png?sig=x+y&expires=20",
+      "http://fixture.almetia.test/assets/control.png?sig=x%EF%BF%BDy(1)&expires=20",
+      "http://fixture.almetia.test/assets/chart.png?sig=abc%09(1)&expires=20",
+    ]);
+    expect(urls.map((u) => new URL(u).pathname + new URL(u).search)).toEqual([
+      "/assets/chart%5C(1).png?sig=x+y&expires=20",
+      "/assets/control.png?sig=x%EF%BF%BDy(1)&expires=20",
+      "/assets/chart.png?sig=abc%09(1)&expires=20",
+    ]);
+  });
 });

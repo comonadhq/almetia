@@ -585,13 +585,67 @@ function decodeNumericCharacterReference(
   const codePoint = Number.parseInt(value, radix);
   if (
     !Number.isFinite(codePoint) ||
-    codePoint <= 0 ||
-    codePoint > 0x10ffff ||
-    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+    codePoint < 9 ||
+    codePoint === 11 ||
+    (codePoint > 13 && codePoint < 32) ||
+    (codePoint > 126 && codePoint < 160) ||
+    (codePoint > 55_295 && codePoint < 57_344) ||
+    (codePoint > 64_975 && codePoint < 65_008) ||
+    (codePoint & 65_535) === 65_535 ||
+    (codePoint & 65_535) === 65_534 ||
+    codePoint > 1_114_111
   ) {
     return "\uFFFD";
   }
   return String.fromCodePoint(codePoint);
+}
+
+function isAsciiAlnumCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function normalizeCommonMarkUri(value: string): string {
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code === 37 &&
+      i + 2 < value.length &&
+      isAsciiAlnumCode(value.charCodeAt(i + 1)) &&
+      isAsciiAlnumCode(value.charCodeAt(i + 2))
+    ) {
+      i += 2;
+      continue;
+    }
+    let replace = "";
+    let skip = 0;
+    if (code < 128) {
+      if (!/[!#$&-;=?-Z_a-z~]/.test(String.fromCharCode(code))) {
+        replace = String.fromCharCode(code);
+      }
+    } else if (code > 55_295 && code < 57_344) {
+      const next = value.charCodeAt(i + 1);
+      if (code < 56_320 && next > 56_319 && next < 57_344) {
+        replace = String.fromCharCode(code, next);
+        skip = 1;
+      } else {
+        replace = "\uFFFD";
+      }
+    } else {
+      replace = String.fromCharCode(code);
+    }
+    if (replace.length > 0) {
+      parts.push(value.slice(start, i), encodeURIComponent(replace));
+      start = i + skip + 1;
+    }
+    i += skip;
+  }
+  return start === 0 ? value : parts.join("") + value.slice(start);
 }
 
 interface PendingCharacterReference {
@@ -895,7 +949,7 @@ function parseCommonMarkImageGraph(markdown: string): {
         ) {
           definitions.set(activeDef.labelId, {
             id: activeDef.labelId,
-            url: activeDef.urlParts.join(""),
+            url: normalizeCommonMarkUri(activeDef.urlParts.join("")),
             title: activeDef.title,
             rawStart: activeDef.rawStart,
             rawEnd: token.end.offset + offsetShift,
@@ -923,7 +977,7 @@ function parseCommonMarkImageGraph(markdown: string): {
           stack.pop();
           if (top.hasResource) {
             if (top.hasDest) {
-              const url = top.urlParts.join("");
+              const url = normalizeCommonMarkUri(top.urlParts.join(""));
               if (url.length > 0) {
                 images.push({
                   kind: "inline",

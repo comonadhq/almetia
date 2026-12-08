@@ -2251,8 +2251,8 @@ describe("@almetia/domain-ingestion", () => {
     expect(extractMarkdownImageUrls(md)).toEqual([
       "https://cdn.example/figure-1_v2.png?token=abc&signature=x",
       "https://cdn.example/keep&lowbar;literal.png",
-      "https://cdn.example/Áá.png",
-      "https://cdn.example/bad\uFFFD\uFFFD\uFFFD.png",
+      "https://cdn.example/%C3%81%C3%A1.png",
+      "https://cdn.example/bad%EF%BF%BD%EF%BF%BD%EF%BF%BD.png",
     ]);
   });
 
@@ -2427,5 +2427,35 @@ describe("@almetia/domain-ingestion", () => {
     const stripped = stripUnresolvedEmbeddedImagePlaceholders(withPlaceholder);
     expect(stripped).toContain(fencedBlock);
     expect(stripped).toBe(`${fencedBlock}\n\nTrailing paragraph.`);
+  });
+
+  test("preserves CommonMark wire URLs for backslash and C0 control entities across sanitizeMarkdown and parity rewrites", () => {
+    const markdown = [
+      "![Backslash][bs]",
+      "",
+      "![Control][ctrl]",
+      "",
+      "[bs]: http://fixture.almetia.test/assets/chart&#92;(1).png?sig=x+y&expires=20",
+      "[ctrl]: http://fixture.almetia.test/assets/control.png?sig=x&#1;y(1)&expires=20",
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(markdown);
+    const urls = extractMarkdownImageUrls(cleaned);
+    expect(urls).toEqual([
+      "http://fixture.almetia.test/assets/chart%5C(1).png?sig=x+y&expires=20",
+      "http://fixture.almetia.test/assets/control.png?sig=x%EF%BF%BDy(1)&expires=20",
+    ]);
+
+    const ref1 = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const ref2 = "almetia-media:22222222-2222-4222-8222-222222222222";
+    const result = rewriteMarkdownPreservingParity(
+      cleaned,
+      new Map([
+        [urls[0] ?? "", ref1],
+        [urls[1] ?? "", ref2],
+      ]),
+    );
+    expect(result.paritySkipped).toEqual([]);
+    expect(result.applied.size).toBe(2);
   });
 });
