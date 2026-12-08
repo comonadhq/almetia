@@ -17,8 +17,11 @@ import {
   scanCommonMarkHtmlTokens,
   scanCommonMarkImageOccurrences,
   trimMarkdownEdges,
+  verifyRehostImageBytes,
 } from "@almetia/connectors";
 import {
+  MAX_MEDIA_BYTES,
+  type MediaMime,
   parseMediaRef,
   RenderedFallbackJsonSchema,
   YOUTUBE_VIDEO_ID_RE,
@@ -28,6 +31,7 @@ import {
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
 import { parseHTML } from "linkedom";
+import { humanizeSvgAltText, rasterizeInlineSvgToPng } from "./svg-raster";
 
 export const MAX_FETCH_BODY_BYTES = 5 * 1024 * 1024;
 export const MAX_FETCH_REDIRECTS = 5;
@@ -1699,6 +1703,13 @@ export class IngestionError extends Data.TaggedError("IngestionError")<{
   readonly code?: FetchErrorCode;
 }> {}
 
+export interface ExtractedEmbeddedMedia {
+  readonly placeholderUri: string;
+  readonly bytes: Uint8Array;
+  readonly mimeType: MediaMime;
+  readonly sourceUrl: null;
+}
+
 export interface ExtractedDocument {
   readonly canonicalUrl: string;
   readonly title: string;
@@ -1709,6 +1720,7 @@ export interface ExtractedDocument {
   readonly contentHash: string;
   readonly extractedWith: "defuddle" | "defuddle_playwright" | "youtube_oembed";
   readonly imageUrls: readonly string[];
+  readonly embeddedMedia?: readonly ExtractedEmbeddedMedia[] | undefined;
   readonly documentKind?: "web" | "video";
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
@@ -2105,6 +2117,7 @@ export function extractMarkdownImageUrls(markdown: string): string[] {
 export const EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES = [
   "almetia-epub-asset:",
   "almetia-cid:",
+  "almetia-inline-media:",
 ] as const;
 
 export function isEmbeddedMediaPlaceholderUri(raw: string): boolean {
@@ -3956,12 +3969,87 @@ function resolveDocumentBaseUrlForDefuddle(
   return fallbackBaseUrl;
 }
 
-function normalizeHtmlImagesForDefuddle(
+const MAX_INLINE_EMBEDDED_MEDIA = 60;
+const INLINE_DATA_IMAGE_RE =
+  /^data:(image\/(?:png|jpeg|jpg|webp|gif|avif))(?:;[^,;]*)?;base64,([A-Za-z0-9+/=\s]+)$/i;
+const MAX_INLINE_DATA_BASE64_CHARS = Math.ceil(MAX_MEDIA_BYTES * 1.4);
+const NON_CONTENT_SVG_ANCESTORS = new Set([
+  "svg",
+  "button",
+  "nav",
+  "header",
+  "footer",
+  "aside",
+  "template",
+  "noscript",
+]);
+
+function decodeInlineDataImageUri(rawSrc: string | null | undefined): {
+  readonly bytes: Uint8Array;
+  readonly mimeType: MediaMime;
+} | null {
+  const trimmed = rawSrc?.trim();
+  if (
+    trimmed === undefined ||
+    trimmed.length === 0 ||
+    trimmed.length > MAX_INLINE_DATA_BASE64_CHARS ||
+    !trimmed.toLowerCase().startsWith("data:image/")
+  ) {
+    return null;
+  }
+  const match = INLINE_DATA_IMAGE_RE.exec(trimmed);
+  const rawBase64 = match?.[2];
+  if (rawBase64 === undefined) {
+    return null;
+  }
+  const bytes = new Uint8Array(
+    Buffer.from(rawBase64.replace(/\s+/g, ""), "base64"),
+  );
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_BYTES) {
+    return null;
+  }
+  const verified = verifyRehostImageBytes(bytes);
+  if (!verified.ok) {
+    return null;
+  }
+  return {
+    bytes,
+    mimeType: verified.mimeType,
+  };
+}
+
+interface SvgDomElement {
+  readonly tagName: string;
+  readonly parentElement: SvgDomElement | null;
+}
+
+function hasNonContentSvgAncestor(element: SvgDomElement): boolean {
+  let parent: SvgDomElement | null = element.parentElement;
+  while (parent !== null) {
+    if (NON_CONTENT_SVG_ANCESTORS.has(parent.tagName.toLowerCase())) {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+async function normalizeHtmlImagesForDefuddle(
   html: string,
   baseUrl: string,
-): { readonly html: string; readonly effectiveBaseUrl: string } {
-  if (!/<img\b/i.test(html) && !/<base\b/i.test(html)) {
-    return { html, effectiveBaseUrl: baseUrl };
+): Promise<{
+  readonly html: string;
+  readonly effectiveBaseUrl: string;
+  readonly embeddedByPlaceholder: ReadonlyMap<string, ExtractedEmbeddedMedia>;
+}> {
+  const embeddedByPlaceholder = new Map<string, ExtractedEmbeddedMedia>();
+  if (
+    !/<img\b/i.test(html) &&
+    !/<base\b/i.test(html) &&
+    !/<svg\b/i.test(html) &&
+    !/<pre\b/i.test(html)
+  ) {
+    return { html, effectiveBaseUrl: baseUrl, embeddedByPlaceholder };
   }
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
@@ -4055,6 +4143,29 @@ function normalizeHtmlImagesForDefuddle(
           changed = true;
         }
       }
+      if (
+        existingSrc === null &&
+        embeddedByPlaceholder.size < MAX_INLINE_EMBEDDED_MEDIA
+      ) {
+        const decoded = decodeInlineDataImageUri(imgSrcAttr);
+        if (decoded !== null) {
+          const hashPrefix = createHash("sha256")
+            .update(decoded.bytes)
+            .digest("hex")
+            .slice(0, 16);
+          const placeholderUri = `almetia-inline-media:img-${hashPrefix}`;
+          if (!embeddedByPlaceholder.has(placeholderUri)) {
+            embeddedByPlaceholder.set(placeholderUri, {
+              placeholderUri,
+              bytes: decoded.bytes,
+              mimeType: decoded.mimeType,
+              sourceUrl: null,
+            });
+          }
+          img.setAttribute("src", placeholderUri);
+          changed = true;
+        }
+      }
     }
     if (pictureParent !== null) {
       const sources = [...pictureParent.querySelectorAll("source")];
@@ -4064,22 +4175,116 @@ function normalizeHtmlImagesForDefuddle(
       }
     }
   }
-  return { html: changed ? document.toString() : html, effectiveBaseUrl };
+
+  for (const pre of document.querySelectorAll("pre")) {
+    if (pre.hasAttribute("data-lang")) continue;
+    const preClass = pre.getAttribute("class") ?? "";
+    const codeClass = pre.querySelector("code")?.getAttribute("class") ?? "";
+    const combined = `${codeClass} ${preClass}`;
+    const langMatch =
+      /\b(?:language|lang)-([a-z0-9_+-]+)\b/i.exec(combined) ??
+      (/\bmermaid\b/i.test(combined) ? ["mermaid", "mermaid"] : null);
+    const lang = langMatch?.[1]?.toLowerCase();
+    if (lang !== undefined && lang.length > 0) {
+      pre.setAttribute("data-lang", lang);
+      changed = true;
+    }
+  }
+
+  for (const svg of document.querySelectorAll("svg")) {
+    if (embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA) {
+      break;
+    }
+    if (hasNonContentSvgAncestor(svg)) {
+      continue;
+    }
+    const titleEl = svg.querySelector("title");
+    if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
+      continue;
+    }
+    const rasterized = await rasterizeInlineSvgToPng(svg.outerHTML);
+    if (rasterized === null) {
+      continue;
+    }
+    const hashPrefix = createHash("sha256")
+      .update(rasterized.bytes)
+      .digest("hex")
+      .slice(0, 16);
+    const placeholderUri = `almetia-inline-media:svg-${hashPrefix}`;
+    if (!embeddedByPlaceholder.has(placeholderUri)) {
+      embeddedByPlaceholder.set(placeholderUri, {
+        placeholderUri,
+        bytes: rasterized.bytes,
+        mimeType: rasterized.mimeType,
+        sourceUrl: null,
+      });
+    }
+    const replacement = document.createElement("img");
+    replacement.setAttribute("src", placeholderUri);
+    replacement.setAttribute("alt", humanizeSvgAltText(titleEl?.textContent));
+    const figureParent = svg.parentElement;
+    const isCaptionlessSoleSvgFigure =
+      figureParent !== null &&
+      figureParent.tagName.toLowerCase() === "figure" &&
+      figureParent.querySelector("figcaption") === null &&
+      figureParent.children.length === 1 &&
+      (figureParent.textContent ?? "").trim() ===
+        (svg.textContent ?? "").trim();
+    if (isCaptionlessSoleSvgFigure) {
+      const paragraph = document.createElement("p");
+      paragraph.appendChild(replacement);
+      figureParent.replaceWith(paragraph);
+    } else {
+      svg.replaceWith(replacement);
+    }
+    changed = true;
+  }
+
+  return {
+    html: changed ? document.toString() : html,
+    effectiveBaseUrl,
+    embeddedByPlaceholder,
+  };
 }
 
 async function runDefuddle(html: string, url: string) {
-  const { html: normalizedHtml, effectiveBaseUrl } =
-    normalizeHtmlImagesForDefuddle(html, url);
+  const {
+    html: normalizedHtml,
+    effectiveBaseUrl,
+    embeddedByPlaceholder,
+  } = await normalizeHtmlImagesForDefuddle(html, url);
   const result = await Defuddle(normalizedHtml, url, {
     separateMarkdown: true,
   });
+  const allowEmbeddedPlaceholders = embeddedByPlaceholder.size > 0;
+  let markdown = sanitizeMarkdown(result.contentMarkdown ?? "", {
+    allowEmbeddedPlaceholders,
+  });
+  const usedEmbedded: ExtractedEmbeddedMedia[] = [];
+  if (allowEmbeddedPlaceholders) {
+    const seen = new Set<string>();
+    for (const occ of scanMarkdownImageOccurrences(markdown, {
+      includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+    })) {
+      if (seen.has(occ.url)) continue;
+      const asset = embeddedByPlaceholder.get(occ.url);
+      if (asset !== undefined) {
+        seen.add(occ.url);
+        usedEmbedded.push(asset);
+      }
+    }
+    if (usedEmbedded.length === 0) {
+      markdown = stripUnresolvedEmbeddedImagePlaceholders(markdown);
+    }
+  }
   return {
     title: result.title || url,
     author: result.author || null,
-    markdown: sanitizeMarkdown(result.contentMarkdown ?? ""),
+    markdown,
     sanitizedHtml: sanitize(result.content),
     wordCount: result.wordCount,
     effectiveBaseUrl,
+    embeddedMedia: usedEmbedded,
   };
 }
 
@@ -4371,6 +4576,9 @@ export function extractUrl(
       contentHash,
       extractedWith,
       imageUrls,
+      ...(extracted.embeddedMedia.length > 0
+        ? { embeddedMedia: extracted.embeddedMedia }
+        : {}),
     };
   });
 }

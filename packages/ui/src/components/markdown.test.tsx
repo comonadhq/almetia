@@ -18,6 +18,9 @@ import {
   MarkdownContent,
   MarkdownEditor,
   type MarkdownEditorMentionConfig,
+  MathFormula,
+  MermaidDiagram,
+  PassageContent,
   roundTripWysiwyg,
   transformMarkdownUrl,
 } from "../index";
@@ -1241,5 +1244,275 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       });
     }
     expect(submitted).toBe(1);
+  });
+
+  test("renders inline and display KaTeX math, Mermaid diagrams, safe sup/sub, and resolved almetia-media images while keeping currency plain and blocking unsafe HTML [criterion:B08-UI-1] [prop:b08-web-reader-render]", async () => {
+    const user = userEvent.setup();
+    const mediaId = "11111111-1111-4111-8111-111111111111";
+    const md = [
+      "Runtime is $O(n \\log n)$ and price is $5 and $10 today.",
+      "",
+      "Matrix O(n<sup>9/4</sup>) and D<sub>1</sub> with <script>alert(1)</script>.",
+      "",
+      "$$",
+      "\\begin{aligned}",
+      "= \\frac{1}{2} * 2 * 123 \\\\ = 123",
+      "\\end{aligned}",
+      "$$",
+      "",
+      "```mermaid",
+      "graph TD",
+      "  A[Input] --> B[FFT]",
+      "```",
+      "",
+      `![Cached FFT](almetia-media:${mediaId})`,
+      "",
+      `[Blocked media link](almetia-media:${mediaId})`,
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownContent
+        content={md}
+        resolveMediaUrl={(id) =>
+          id === mediaId
+            ? "https://storage.almetia.test/object/sign/document-media/fft.png"
+            : null
+        }
+      />,
+    );
+
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(
+      2,
+    );
+    expect(container.textContent).toContain("price is $5 and $10 today.");
+    expect(container.querySelector("sup")?.textContent).toBe("9/4");
+    expect(container.querySelector("sub")?.textContent).toBe("1");
+    expect(container.querySelector("script")).toBeNull();
+
+    const diagram = container.querySelector('[data-slot="mermaid-diagram"]');
+    expect(diagram).not.toBeNull();
+    const diagramSvg = diagram?.querySelector(
+      '[data-slot="mermaid-diagram-canvas"] svg',
+    );
+    expect(diagramSvg).not.toBeNull();
+    const styleText = diagramSvg?.querySelector("style")?.textContent ?? "";
+    expect(styleText).not.toContain("@import");
+    expect(styleText).not.toContain("fonts.googleapis.com");
+    expect(styleText).not.toContain("display=swap");
+    expect(styleText).toContain("--_text:");
+    expect(styleText).toContain("--_node-fill:");
+
+    await user.click(
+      screen.getByRole("button", { name: "Show Mermaid source" }),
+    );
+    expect(
+      diagram?.querySelector("code.language-mermaid")?.textContent,
+    ).toContain("A[Input] --> B[FFT]");
+
+    const img = container.querySelector("img");
+    expect(img?.getAttribute("src")).toBe(
+      "https://storage.almetia.test/object/sign/document-media/fft.png",
+    );
+    expect(container.querySelector(`a[href^="almetia-media:"]`)).toBeNull();
+  });
+
+  test("renders standalone MathFormula and falls back cleanly on invalid Mermaid syntax [criterion:B08-UI-1]", () => {
+    const { container: mathContainer } = render(
+      <MathFormula latex="E = mc^2" displayMode />,
+    );
+    expect(
+      mathContainer.querySelector('[data-slot="math-block"] .katex'),
+    ).not.toBeNull();
+
+    const { container: badMermaid } = render(
+      <MermaidDiagram code="not valid mermaid syntax %%%" />,
+    );
+    expect(
+      badMermaid.querySelector('[data-slot="mermaid-diagram-fallback"]'),
+    ).not.toBeNull();
+  });
+
+  test("renders Cloze deletions in masked and revealed modes with nested KaTeX braces and keeps PassageContent math rich while preserving literal Markdown syntax [criterion:B08-UI-1]", () => {
+    const clozeMarkdown =
+      "Bound is {{c1::$O(n \\cdot \\log(n)^{1+\\epsilon})$}} vs O(n<sup>9/4</sup>).";
+    const { container: masked } = render(
+      <MarkdownContent content={clozeMarkdown} clozeMode="masked" />,
+    );
+    expect(masked.querySelector('[data-slot="cloze-blank"]')?.textContent).toBe(
+      "[...]",
+    );
+    expect(masked.querySelector("sup")?.textContent).toBe("9/4");
+    expect(masked.querySelector(".katex")).toBeNull();
+
+    const { container: revealed } = render(
+      <MarkdownContent content={clozeMarkdown} clozeMode="revealed" />,
+    );
+    const revealPill = revealed.querySelector('[data-slot="cloze-reveal"]');
+    expect(revealPill).not.toBeNull();
+    expect(revealPill?.querySelector(".katex")).not.toBeNull();
+
+    const { container: passage } = render(
+      <blockquote>
+        <PassageContent text="Literal **stars** with $O(n \\log n)$, O(n<sup>9/4</sup>), and $5 and $10." />
+      </blockquote>,
+    );
+    expect(passage.querySelector("strong")).toBeNull();
+    expect(passage.textContent).toContain("Literal **stars**");
+    expect(passage.textContent).toContain("$5 and $10.");
+    expect(passage.querySelector(".katex")).not.toBeNull();
+    expect(passage.querySelector("sup")?.textContent).toBe("9/4");
+  });
+
+  test("strips external url(...) paint servers in MermaidDiagram, parses math after currency or escaped $, and guards LaTeX in detectLossyMarkdown", () => {
+    const { container: mermaidContainer } = render(
+      <MermaidDiagram
+        code={[
+          "graph TD",
+          "  A[Node] --> B[Target]",
+          '  style A fill:url("https://attacker.example/a\'b"),stroke:url("https://attacker.example/a)b")',
+          "  classDef evil fill:\\\\75 rl(https://attacker.example/double) url(https://attacker.example/trigger)",
+          "  class B evil",
+        ].join("\n")}
+      />,
+    );
+    expect(mermaidContainer.innerHTML).not.toContain("attacker.example");
+    expect(mermaidContainer.innerHTML).not.toContain("\\75");
+
+    const { container: currencyMd } = render(
+      <MarkdownContent content="Price is $5 and $O(n)$ end. Escaped \$5 and $O(n^2)$ end." />,
+    );
+    expect(currencyMd.querySelectorAll(".katex")).toHaveLength(2);
+    expect(currencyMd.textContent).toContain("Price is $5 and");
+
+    const { container: currencyPassage } = render(
+      <PassageContent text="Price is $5 and $O(n)$ end. Escaped \$5 and $O(n^2)$ end." />,
+    );
+    expect(currencyPassage.querySelectorAll(".katex")).toHaveLength(2);
+    expect(currencyPassage.textContent).toContain("Price is $5 and");
+
+    expect(detectLossyMarkdown("Formula $a_1 + b_2$ here.")).toBe("math");
+    expect(detectLossyMarkdown("$$\n\\frac{1}{2}\n$$")).toBe("math");
+    expect(detectLossyMarkdown("Costs $5 and $10.")).toBeNull();
+
+    const codeCloze =
+      "Run `{{c1::git status}}` or:\n\n```bash\n{{c2::git diff --staged}}\n```";
+    const { container: maskedCode } = render(
+      <MarkdownContent content={codeCloze} clozeMode="masked" />,
+    );
+    expect(maskedCode.textContent).not.toContain("git status");
+    expect(maskedCode.textContent).not.toContain("git diff --staged");
+    expect(maskedCode.querySelectorAll("code").length).toBe(2);
+    expect(
+      maskedCode.querySelectorAll('[data-slot="cloze-blank"]').length,
+    ).toBe(2);
+
+    const { container: revealedCode } = render(
+      <MarkdownContent content={codeCloze} clozeMode="revealed" />,
+    );
+    expect(revealedCode.textContent).toContain("git status");
+    expect(revealedCode.textContent).toContain("git diff --staged");
+    expect(
+      revealedCode.querySelectorAll('code [data-slot="cloze-reveal"]').length,
+    ).toBe(2);
+
+    const mathCloze =
+      "Energy $E={{c1::mc^2}}$ and:\n\n$$\n\\frac{{{c2::a + b}}}{2}\n$$";
+    const { container: maskedMath } = render(
+      <MarkdownContent content={mathCloze} clozeMode="masked" />,
+    );
+    expect(maskedMath.textContent).not.toContain("mc");
+    expect(maskedMath.textContent).not.toContain("a + b");
+    expect(maskedMath.textContent).toContain("[...]");
+    expect(maskedMath.querySelectorAll(".katex").length).toBe(2);
+
+    const { container: revealedMath } = render(
+      <MarkdownContent content={mathCloze} clozeMode="revealed" />,
+    );
+    expect(revealedMath.textContent).toContain("mc");
+    expect(revealedMath.textContent).toContain("a + b");
+    expect(revealedMath.textContent).not.toContain("{{c1::");
+    expect(revealedMath.querySelectorAll(".katex").length).toBe(2);
+
+    const multilineCloze =
+      "Example `{{c1::literal` and:\r\n\r\n{{c1::first secret\r\n\r\nsecond secret\r\n\r\n- hidden item}}";
+    const { container: maskedMulti } = render(
+      <MarkdownContent content={multilineCloze} clozeMode="masked" />,
+    );
+    expect(maskedMulti.textContent).toContain("{{c1::literal");
+    expect(maskedMulti.textContent).not.toContain("first secret");
+    expect(maskedMulti.textContent).not.toContain("second secret");
+    expect(maskedMulti.textContent).not.toContain("hidden item");
+    expect(
+      maskedMulti.querySelector('[data-slot="cloze-blank"]')?.textContent,
+    ).toBe("[...]");
+
+    const { container: revealedMulti } = render(
+      <MarkdownContent content={multilineCloze} clozeMode="revealed" />,
+    );
+    expect(revealedMulti.textContent).toContain("{{c1::literal");
+    expect(revealedMulti.textContent).toContain("first secret");
+    expect(revealedMulti.textContent).toContain("second secret");
+    expect(revealedMulti.textContent).toContain("hidden item");
+    expect(revealedMulti.querySelector("li")?.textContent).toBe("hidden item");
+    expect(
+      revealedMulti.querySelectorAll('[data-slot="cloze-reveal"]').length,
+    ).toBe(2);
+
+    const fenceLikeAndEscapedTickCloze = [
+      "```inline```",
+      "",
+      "Escaped \\` before {{c1::first secret",
+      "with `code`",
+      "",
+      "second secret}}",
+    ].join("\n");
+    const { container: maskedEdgeCloze } = render(
+      <MarkdownContent
+        content={fenceLikeAndEscapedTickCloze}
+        clozeMode="masked"
+      />,
+    );
+    expect(maskedEdgeCloze.textContent).not.toContain("first secret");
+    expect(maskedEdgeCloze.textContent).not.toContain("second secret");
+    expect(
+      maskedEdgeCloze.querySelector('[data-slot="cloze-blank"]')?.textContent,
+    ).toBe("[...]");
+
+    const { container: revealedEdgeCloze } = render(
+      <MarkdownContent
+        content={fenceLikeAndEscapedTickCloze}
+        clozeMode="revealed"
+      />,
+    );
+    expect(revealedEdgeCloze.textContent).toContain("first secret");
+    expect(revealedEdgeCloze.textContent).toContain("second secret");
+    expect(revealedEdgeCloze.textContent).not.toContain("{{c1::");
+    expect(revealedEdgeCloze.textContent).not.toContain("}}");
+
+    const mediaId = "22222222-2222-4222-8222-222222222222";
+    const { container: imgView, rerender: rerenderImg } = render(
+      <MarkdownContent
+        content={`![Chart](almetia-media:${mediaId})`}
+        resolveMediaUrl={() => "https://storage.almetia.test/sign/v1.png"}
+      />,
+    );
+    const imgEl = imgView.querySelector("img");
+    expect(imgEl).not.toBeNull();
+    if (imgEl !== null) {
+      fireEvent.error(imgEl);
+    }
+    expect(imgView.querySelector("img")).toBeNull();
+    expect(
+      imgView.querySelector('[data-slot="markdown-media-placeholder"]'),
+    ).not.toBeNull();
+    rerenderImg(
+      <MarkdownContent
+        content={`![Chart](almetia-media:${mediaId})`}
+        resolveMediaUrl={() => "https://storage.almetia.test/sign/v2.png"}
+      />,
+    );
+    expect(imgView.querySelector("img")?.getAttribute("src")).toBe(
+      "https://storage.almetia.test/sign/v2.png",
+    );
   });
 });

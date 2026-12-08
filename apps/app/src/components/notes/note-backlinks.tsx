@@ -14,6 +14,7 @@ import {
 } from "@almetia/ui";
 import { ArrowUpLeft } from "lucide-react";
 import type { NoteBacklinkDto } from "@/lib/api";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 
 export function relationBadgeVariant(
   relation: NoteBacklinkDto["relation"],
@@ -60,6 +61,9 @@ export function NoteBacklinks({
   readonly backlinks: readonly NoteBacklinkDto[];
   readonly loading?: boolean;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    backlinks.map((item) => item.excerpt),
+  );
   return (
     <Card>
       <CardHeader>
@@ -117,6 +121,7 @@ export function NoteBacklinks({
                           <MarkdownContent
                             content={item.excerpt}
                             variant="compact"
+                            resolveMediaUrl={resolveMediaUrl}
                             className="text-xs leading-relaxed text-muted-foreground"
                           />
                         ) : null}
@@ -131,6 +136,7 @@ export function NoteBacklinks({
                   <MarkdownContent
                     content={item.excerpt}
                     variant="compact"
+                    resolveMediaUrl={resolveMediaUrl}
                     className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground"
                   />
                 ) : null}

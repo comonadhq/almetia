@@ -8,6 +8,7 @@ import {
   type SpaceDb,
 } from "@almetia/db";
 import {
+  areProjectionsParityEqual,
   encodeStorageKey,
   formatMediaRef,
   isStorageObjectNotFound,
@@ -190,63 +191,6 @@ function sha256HexText(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function inlineSpansAreIdentical(
-  a: ReturnType<
-    typeof projectMarkdownToReaderText
-  >["blocks"][number]["inlineSpans"],
-  b: ReturnType<
-    typeof projectMarkdownToReaderText
-  >["blocks"][number]["inlineSpans"],
-): boolean {
-  const listA = a ?? [];
-  const listB = b ?? [];
-  if (listA.length !== listB.length) return false;
-  for (let i = 0; i < listA.length; i += 1) {
-    const sa = listA[i];
-    const sb = listB[i];
-    if (sa === undefined || sb === undefined) return false;
-    if (
-      sa.startOffset !== sb.startOffset ||
-      sa.endOffset !== sb.endOffset ||
-      sa.bold !== sb.bold ||
-      sa.italic !== sb.italic ||
-      sa.strike !== sb.strike ||
-      sa.code !== sb.code ||
-      sa.href !== sb.href
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function projectionsAreIdentical(
-  a: ReturnType<typeof projectMarkdownToReaderText>,
-  b: ReturnType<typeof projectMarkdownToReaderText>,
-): boolean {
-  if (a.plainText !== b.plainText) return false;
-  if (a.blocks.length !== b.blocks.length) return false;
-  for (let i = 0; i < a.blocks.length; i += 1) {
-    const ba = a.blocks[i];
-    const bb = b.blocks[i];
-    if (ba === undefined || bb === undefined) return false;
-    if (
-      ba.id !== bb.id ||
-      ba.kind !== bb.kind ||
-      ba.level !== bb.level ||
-      ba.ordered !== bb.ordered ||
-      ba.orderIndex !== bb.orderIndex ||
-      ba.startOffset !== bb.startOffset ||
-      ba.endOffset !== bb.endOffset ||
-      ba.text !== bb.text ||
-      !inlineSpansAreIdentical(ba.inlineSpans, bb.inlineSpans)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** Rewrites only candidate Markdown image URLs that preserve byte-identical Reader plainText and block offsets. */
 export function rewriteMarkdownPreservingParity(
   originalMarkdown: string,
@@ -277,7 +221,7 @@ export function rewriteMarkdownPreservingParity(
       };
     }
     const batchProjection = projectMarkdownToReaderText(batch.markdown);
-    if (projectionsAreIdentical(baseProjection, batchProjection)) {
+    if (areProjectionsParityEqual(baseProjection, batchProjection)) {
       const applied = new Map<string, string>();
       for (const [url, mediaRef] of candidates.entries()) {
         if (batch.appliedUrls.has(url)) {
@@ -296,7 +240,7 @@ export function rewriteMarkdownPreservingParity(
     const trial = rewriteMarkdownImageUrls(working, new Map([[url, mediaRef]]));
     if (trial === working) continue;
     const trialProjection = projectMarkdownToReaderText(trial);
-    if (projectionsAreIdentical(baseProjection, trialProjection)) {
+    if (areProjectionsParityEqual(baseProjection, trialProjection)) {
       working = trial;
       applied.set(url, mediaRef);
     } else {

@@ -42,6 +42,9 @@ export interface ReaderBlockSegment {
   readonly italic: boolean;
   readonly strike: boolean;
   readonly code: boolean;
+  readonly sup: boolean;
+  readonly sub: boolean;
+  readonly math: string | null;
   readonly href: string | null;
 }
 
@@ -184,6 +187,10 @@ export function buildBlockSegments(
   }
 
   const blockInlineSpans: ReaderInlineStyleSpan[] = [];
+  const atomicMathRanges: {
+    readonly startOffset: number;
+    readonly endOffset: number;
+  }[] = [];
   if (block.inlineSpans !== undefined) {
     for (const span of block.inlineSpans) {
       const start = Math.max(block.startOffset, span.startOffset);
@@ -192,10 +199,25 @@ export function buildBlockSegments(
         blockInlineSpans.push(span);
         points.add(start);
         points.add(end);
+        if (span.math !== undefined) {
+          atomicMathRanges.push({ startOffset: start, endOffset: end });
+        }
       }
     }
     if (blockInlineSpans.length > 1) {
       blockInlineSpans.sort((a, b) => a.startOffset - b.startOffset);
+    }
+  }
+
+  if (atomicMathRanges.length > 0) {
+    for (const pt of Array.from(points)) {
+      if (
+        atomicMathRanges.some(
+          (range) => pt > range.startOffset && pt < range.endOffset,
+        )
+      ) {
+        points.delete(pt);
+      }
     }
   }
 
@@ -218,19 +240,30 @@ export function buildBlockSegments(
       }
       matchCursor += 1;
     }
-    const candidateMatch = blockMatches[matchCursor];
-    const coveringMatch =
-      candidateMatch !== undefined &&
-      candidateMatch.startOffset <= segStart &&
-      candidateMatch.endOffset >= segEnd
-        ? candidateMatch
-        : undefined;
+    let coveringMatch: (typeof blockMatches)[number] | undefined;
+    for (let m = matchCursor; m < blockMatches.length; m += 1) {
+      const candidate = blockMatches[m];
+      if (candidate === undefined || candidate.startOffset >= segEnd) {
+        break;
+      }
+      if (candidate.endOffset > segStart) {
+        if (
+          coveringMatch === undefined ||
+          candidate.index === activeMatchIndex
+        ) {
+          coveringMatch = candidate;
+        }
+        if (candidate.index === activeMatchIndex) {
+          break;
+        }
+      }
+    }
 
     const coveringHighlights =
       blockHighlights.length === 0
         ? []
         : blockHighlights.filter(
-            (span) => span.startOffset <= segStart && span.endOffset >= segEnd,
+            (span) => span.startOffset < segEnd && span.endOffset > segStart,
           );
     const coveringHighlight = coveringHighlights[0];
 
@@ -246,6 +279,9 @@ export function buildBlockSegments(
     let italic = false;
     let strike = false;
     let code = false;
+    let sup = false;
+    let sub = false;
+    let math: string | null = null;
     let href: string | null = null;
     for (let j = inlineCursor; j < blockInlineSpans.length; j += 1) {
       const span = blockInlineSpans[j];
@@ -257,6 +293,11 @@ export function buildBlockSegments(
         if (span.italic === true) italic = true;
         if (span.strike === true) strike = true;
         if (span.code === true) code = true;
+        if (span.sup === true) sup = true;
+        if (span.sub === true) sub = true;
+        if (math === null && span.math !== undefined) {
+          math = span.math;
+        }
         if (href === null && span.href !== undefined) {
           href = span.href;
         }
@@ -280,6 +321,9 @@ export function buildBlockSegments(
       italic,
       strike,
       code,
+      sup,
+      sub,
+      math,
       href,
     });
   }
@@ -304,62 +348,80 @@ function findEnclosingBlockElement(
   return null;
 }
 
+function readAtomicLength(node: Element): number | null {
+  const raw = node.getAttribute("data-reader-atomic-length");
+  if (raw === null) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 function measureLocalOffsetInsideBlock(
   blockEl: HTMLElement,
   container: Node,
   offset: number,
+  edge: "start" | "end",
 ): number | null {
   if (!blockEl.contains(container)) {
     return null;
   }
 
-  const doc = blockEl.ownerDocument;
-  const walker = doc.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
+  let total = 0;
 
-  if (container.nodeType === Node.TEXT_NODE) {
-    let total = 0;
-    let current = walker.nextNode();
-    while (current !== null) {
-      if (current === container) {
-        const clamped = Math.max(
-          0,
-          Math.min(offset, current.textContent?.length ?? 0),
-        );
+  const walk = (node: Node): number | null => {
+    if (node instanceof Element) {
+      if (node.getAttribute("data-reader-non-text") === "true") {
+        if (node === container || node.contains(container)) {
+          return total;
+        }
+        return null;
+      }
+      const atomicLen = readAtomicLength(node);
+      if (atomicLen !== null) {
+        if (node === container) {
+          const atStart = offset <= 0;
+          return atStart ? total : total + atomicLen;
+        }
+        if (node.contains(container)) {
+          return edge === "start" ? total : total + atomicLen;
+        }
+        total += atomicLen;
+        return null;
+      }
+      const children = node.childNodes;
+      if (node === container) {
+        const clamped = Math.max(0, Math.min(offset, children.length));
+        for (let i = 0; i < clamped; i += 1) {
+          const child = children[i];
+          if (child === undefined) continue;
+          walk(child);
+        }
+        return total;
+      }
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child === undefined) continue;
+        const found = walk(child);
+        if (found !== null) {
+          return found;
+        }
+      }
+      return null;
+    }
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = node.textContent?.length ?? 0;
+      if (node === container) {
+        const clamped = Math.max(0, Math.min(offset, len));
         return total + clamped;
       }
-      total += current.textContent?.length ?? 0;
-      current = walker.nextNode();
+      total += len;
+      return null;
     }
+
     return null;
-  }
+  };
 
-  if (container instanceof Element) {
-    const childCount = container.childNodes.length;
-    const clampedIndex = Math.max(0, Math.min(offset, childCount));
-    const boundaryRange = doc.createRange();
-    boundaryRange.selectNodeContents(blockEl);
-    boundaryRange.setEnd(container, clampedIndex);
-
-    let total = 0;
-    let current = walker.nextNode();
-    while (current !== null) {
-      const nodeRange = doc.createRange();
-      nodeRange.selectNodeContents(current);
-      const cmp = boundaryRange.compareBoundaryPoints(
-        Range.END_TO_END,
-        nodeRange,
-      );
-      if (cmp >= 0) {
-        total += current.textContent?.length ?? 0;
-      } else {
-        break;
-      }
-      current = walker.nextNode();
-    }
-    return total;
-  }
-
-  return null;
+  return walk(blockEl);
 }
 
 function resolveDomPointToProjectionOffset(
@@ -367,6 +429,7 @@ function resolveDomPointToProjectionOffset(
   node: Node,
   offset: number,
   blocksById: ReadonlyMap<string, ReaderBlock>,
+  edge: "start" | "end",
 ): number | null {
   if (!proseRoot.contains(node)) {
     return null;
@@ -383,14 +446,14 @@ function resolveDomPointToProjectionOffset(
   if (block === undefined) {
     return null;
   }
-  const local = measureLocalOffsetInsideBlock(blockEl, node, offset);
+  const local = measureLocalOffsetInsideBlock(blockEl, node, offset, edge);
   if (local === null) {
     return null;
   }
   return block.startOffset + Math.min(local, block.text.length);
 }
 
-/** Maps a DOM Range inside proseRoot (including across split <mark> nodes) to exact UTF-16 projection offsets. */
+/** Maps a DOM Range inside proseRoot (including across split <mark> and atomic math nodes) to exact UTF-16 projection offsets. */
 export function resolveRangeOffsetsInProse(
   proseRoot: HTMLElement,
   range: Range,
@@ -405,12 +468,14 @@ export function resolveRangeOffsetsInProse(
     range.startContainer,
     range.startOffset,
     blocksById,
+    "start",
   );
   const end = resolveDomPointToProjectionOffset(
     proseRoot,
     range.endContainer,
     range.endOffset,
     blocksById,
+    "end",
   );
   if (start === null || end === null || end <= start) {
     return null;

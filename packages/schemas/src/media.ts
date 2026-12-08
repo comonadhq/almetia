@@ -1311,6 +1311,25 @@ export function encodeStorageKey(storageKey: string): string {
     .join("/");
 }
 
+export const DocumentRefreshInputSchema = z.strictObject({
+  documentId: z.uuid(),
+});
+export type DocumentRefreshInput = z.infer<typeof DocumentRefreshInputSchema>;
+
+export const DocumentRefreshResultSchema = z.strictObject({
+  queued: z.boolean(),
+  reason: z.enum([
+    "queued",
+    "already_fetching",
+    "missing_url",
+    "not_web",
+    "blocked_target",
+    "dispatch_unavailable",
+  ]),
+  documentId: z.uuid(),
+});
+export type DocumentRefreshResult = z.infer<typeof DocumentRefreshResultSchema>;
+
 export function isStorageObjectNotFound(
   status: number,
   bodyText: string,

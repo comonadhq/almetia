@@ -86,8 +86,8 @@ Proof. `bun run test:e2e:experience-m2`
 Depends on. M1.
 Blocks.
 - B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. done. Ticket. 134.
-- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. B07.md. Ticket. 135.
-- B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. stub. Ticket. 136.
+- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. done. Ticket. 135.
+- B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. B08.md. Ticket. 136.
 
 ### M3 Chrome, Edge, and Firefox extensions sign in cleanly and clip pages with images and Highlights
 

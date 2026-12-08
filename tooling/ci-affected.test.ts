@@ -130,6 +130,7 @@ describe("tooling/ci-affected", () => {
     ]);
     expect(readerRes.uiFiles).toEqual([
       "tooling/e2e/ui-smoke-experience-m1.spec.ts",
+      "tooling/e2e/ui-smoke-experience-m2.spec.ts",
       "tooling/e2e/ui-smoke-imports.spec.ts",
       "tooling/e2e/ui-smoke-interactions.spec.ts",
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",

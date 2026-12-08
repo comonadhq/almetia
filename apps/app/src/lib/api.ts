@@ -30,6 +30,8 @@ import {
   DismissSuggestionOutputSchema,
   type DocumentKind,
   DocumentKindSchema,
+  type DocumentRefreshResult,
+  DocumentRefreshResultSchema,
   type ExportBundleV1,
   ExportBundleV1Schema,
   type ExportManifestV1,
@@ -2440,6 +2442,16 @@ export function resolveMediaUrls(
   return runTrpc(
     () => client.trpc.media.resolve.query({ mediaIds: [...mediaIds] }),
     MediaResolveResultSchema,
+  );
+}
+
+export function refreshDocument(
+  client: AlmetiaApiClient,
+  documentId: string,
+): Promise<DocumentRefreshResult> {
+  return runTrpc(
+    () => client.trpc.documents.refresh.mutate({ documentId }),
+    DocumentRefreshResultSchema,
   );
 }
 

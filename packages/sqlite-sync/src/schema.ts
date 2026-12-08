@@ -49,6 +49,52 @@ export const localEvictedSnapshots = sqliteTable("evicted_snapshots", {
   evictedAt: text("evicted_at").notNull(),
 });
 
+export const localDocumentMedia = sqliteTable("document_media_cache", {
+  documentId: text("document_id").notNull(),
+  mediaId: text("media_id").notNull(),
+  spaceId: text("space_id").notNull().default(""),
+  localPath: text("local_path"),
+  mimeType: text("mime_type").notNull(),
+  byteSize: integer("byte_size").notNull().default(0),
+  width: integer("width"),
+  height: integer("height"),
+  evictedAt: text("evicted_at"),
+  lastAccessedAt: text("last_accessed_at").notNull().default(""),
+});
+
+export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
+  localPath: text("local_path").primaryKey(),
+  queuedAt: text("queued_at").notNull(),
+});
+
+export const UpsertDocumentMediaCacheInputSchema = z.object({
+  documentId: z.string().min(1),
+  mediaId: z.string().min(1),
+  spaceId: z.string().min(1),
+  localPath: z.string().min(1),
+  mimeType: z.string().min(1),
+  byteSize: z.number().int().nonnegative(),
+  width: z.number().int().positive().nullable().optional(),
+  height: z.number().int().positive().nullable().optional(),
+});
+export type UpsertDocumentMediaCacheInput = z.infer<
+  typeof UpsertDocumentMediaCacheInputSchema
+>;
+
+export const LocalDocumentMediaRowSchema = z.object({
+  document_id: z.string(),
+  media_id: z.string(),
+  space_id: z.string(),
+  local_path: z.string().nullable(),
+  mime_type: z.string(),
+  byte_size: z.number().int().nonnegative(),
+  width: z.number().int().nullable(),
+  height: z.number().int().nullable(),
+  evicted_at: z.string().nullable(),
+  last_accessed_at: z.string(),
+});
+export type LocalDocumentMediaRow = z.infer<typeof LocalDocumentMediaRowSchema>;
+
 export const localHighlights = sqliteTable("highlights", {
   id: text("id").primaryKey(),
   spaceId: text("space_id").notNull(),
@@ -484,6 +530,28 @@ create table if not exists evicted_snapshots (
   space_id text not null default '',
   snapshot_id text,
   evicted_at text not null
+);
+
+create table if not exists document_media_cache (
+  document_id text not null,
+  media_id text not null,
+  space_id text not null default '',
+  local_path text,
+  mime_type text not null,
+  byte_size integer not null default 0,
+  width integer,
+  height integer,
+  evicted_at text,
+  last_accessed_at text not null default '',
+  primary key (document_id, media_id)
+);
+
+create index if not exists idx_document_media_cache_media_id
+  on document_media_cache (media_id);
+
+create table if not exists pending_media_deletes (
+  local_path text primary key,
+  queued_at text not null
 );
 
 create table if not exists highlights (

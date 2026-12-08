@@ -235,6 +235,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/documents/attach-transcript",
       "/documents/detail",
       "/documents/progress",
+      "/documents/refresh",
       "/documents/rehost-media",
       "/documents/retry-cache",
       "/documents/save-url",
@@ -2894,6 +2895,94 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(explicitJobs[0]?.payload.claimToken).not.toBe(
         explicitJobs[1]?.payload.claimToken,
       );
+
+      const restRefreshMissing = await app.request("/v1/documents/refresh", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ documentId: docExplicit.documentId }),
+      });
+      expect(restRefreshMissing.status).toBe(200);
+      expect(await restRefreshMissing.json()).toEqual({
+        queued: false,
+        reason: "missing_url",
+        documentId: docExplicit.documentId,
+      });
+
+      await spaceDb.client`
+        update public.documents
+        set canonical_url = 'https://articles.example.invalid/refreshable',
+            fetch_status = 'ready'
+        where id = ${docExplicit.documentId}::uuid
+      `;
+
+      const restRefresh = await app.request("/v1/documents/refresh", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ documentId: docExplicit.documentId }),
+      });
+      expect(restRefresh.status).toBe(200);
+      expect(await restRefresh.json()).toEqual({
+        queued: true,
+        reason: "queued",
+        documentId: docExplicit.documentId,
+      });
+
+      const refreshJobs = transport.runs.filter(
+        (j) =>
+          j.taskId === "document.cache_url" &&
+          j.payload.documentId === docExplicit.documentId,
+      );
+      expect(refreshJobs.length).toBeGreaterThanOrEqual(1);
+
+      const mcpRefresh = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 101,
+          method: "tools/call",
+          params: {
+            name: "documents_refresh",
+            arguments: { documentId: docExplicit.documentId },
+          },
+        }),
+      });
+      expect(mcpRefresh.status).toBe(200);
+      const mcpRefreshBody = z
+        .object({ result: z.object({ structuredContent: z.unknown() }) })
+        .parse(await mcpRefresh.json()).result.structuredContent;
+      expect(mcpRefreshBody).toEqual({
+        queued: true,
+        reason: "queued",
+        documentId: docExplicit.documentId,
+      });
+
+      await spaceDb.client`
+        update public.documents
+        set kind = 'book',
+            fetch_status = 'ready'
+        where id = ${docExplicit.documentId}::uuid
+      `;
+      const restRefreshNonWeb = await app.request("/v1/documents/refresh", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ documentId: docExplicit.documentId }),
+      });
+      expect(restRefreshNonWeb.status).toBe(200);
+      expect(await restRefreshNonWeb.json()).toEqual({
+        queued: false,
+        reason: "not_web",
+        documentId: docExplicit.documentId,
+      });
     } finally {
       await spaceDb.client`delete from auth.users where id = ${USER_REHOST}`;
     }

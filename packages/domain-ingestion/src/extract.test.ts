@@ -4389,4 +4389,60 @@ describe("@almetia/domain-ingestion", () => {
     );
     expect(alreadyEscaped).toBe("\\<javascript:alert\\(1\\)\\>");
   });
+
+  test("extracts inline base64 PNG images and rasterizes content SVG diagrams while skipping tiny icons and lazy spacers [criterion:B08-MEDIA-1] [prop:b08-inline-svg-media]", async () => {
+    const pngSample = await import("./svg-raster").then((m) =>
+      m.rasterizeInlineSvgToPng(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#2563eb"/></svg>`,
+      ),
+    );
+    expect(pngSample).not.toBeNull();
+    if (pngSample === null) return;
+    const inlinePngDataUri = `data:image/png;base64,${Buffer.from(pngSample.bytes).toString("base64")}`;
+    const spacerGif =
+      "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+    const html = `<!doctype html>
+      <html>
+        <head><title>Math and Diagrams</title></head>
+        <body>
+          <header><button><svg width="24" height="24" viewBox="0 0 24 24"><path d="M2 2 L22 22"/></svg></button></header>
+          <article>
+            <h1>Math and Diagrams</h1>
+            <p>This article examines fast multiplication algorithms and includes a raster diagram, an inline SVG chart, and a lazy loaded image with a spacer placeholder.</p>
+            <p><img src="${inlinePngDataUri}" alt="Inline raster chart"></p>
+            <figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 160" width="320" height="160"><title>walsh_one.svg</title><rect width="320" height="160" fill="#ffffff"/><text x="160" y="88" text-anchor="middle">2⁶ = 64</text></svg></figure>
+            <figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 160" width="320" height="160"><title>walsh_two.svg</title><rect width="320" height="160" fill="#ffffff"/><text x="160" y="88" text-anchor="middle">64</text></svg><figcaption>Explicit Walsh caption</figcaption></figure>
+            <p><img src="${spacerGif}" data-src="https://cdn.example.invalid/lazy.png" alt="Lazy figure"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const layer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => ({
+        html,
+        finalUrl: "https://articles.example.invalid/math-diagrams",
+      }),
+    });
+    const doc = await Effect.runPromise(
+      Effect.provide(
+        extractUrl("https://articles.example.invalid/math-diagrams"),
+        layer,
+      ),
+    );
+
+    expect(doc.embeddedMedia).toHaveLength(3);
+    expect(doc.imageUrls).toEqual(["https://cdn.example.invalid/lazy.png"]);
+    expect(doc.markdown).toContain(
+      "![Inline raster chart](almetia-inline-media:img-",
+    );
+    expect(doc.markdown).toContain(
+      "![Walsh one diagram](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown.match(/Walsh one diagram/g)).toHaveLength(1);
+    expect(doc.markdown).toContain("Explicit Walsh caption");
+    expect(doc.markdown).toContain(
+      "![Lazy figure](https://cdn.example.invalid/lazy.png)",
+    );
+  });
 });

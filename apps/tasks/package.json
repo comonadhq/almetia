@@ -26,9 +26,12 @@
     "@almetia/jobs": "workspace:*",
     "@almetia/logger": "workspace:*",
     "@almetia/schemas": "workspace:*",
+    "@resvg/resvg-wasm": "catalog:",
     "@trigger.dev/sdk": "catalog:",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
+    "geist": "catalog:",
+    "katex": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {

@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "specs": ["formal/b08-reader-media-math-contract.md"],
+  "tests": [
+    "packages/domain-ingestion/src/media-rehost.test.ts",
+    "packages/domain-ingestion/src/svg-raster.test.ts",
+    "packages/sqlite-sync/src/store.test.ts",
+    "apps/app/src/test/web-reader.test.tsx",
+    "tooling/e2e/ui-smoke-experience-m2.spec.ts",
+    "tooling/parity/doors.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B08-PROJ-1",
+      "controls": ["b07-parity-guard", "b08-web-reader-render"]
+    },
+    {
+      "criterion": "B08-MEDIA-1",
+      "controls": ["b08-svg-raster", "b08-e2e-m2", "parity-doors"]
+    },
+    {
+      "criterion": "B08-UI-1",
+      "controls": ["b08-web-reader-render", "b08-e2e-m2"]
+    },
+    {
+      "criterion": "B08-SQLITE-1",
+      "controls": ["b08-sqlite-media-lru"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b07-rehost-engine",
+      "kind": "regression",
+      "reason": "Preserves existing B07 rehost engine assertions in packages/domain-ingestion/src/media-rehost.test.ts."
+    },
+    {
+      "control": "b07-rehost-safety",
+      "kind": "regression",
+      "reason": "Preserves existing B07 rehost safety assertions in packages/domain-ingestion/src/media-rehost.test.ts."
+    },
+    {
+      "control": "b04-reader-offset-parity",
+      "kind": "regression",
+      "reason": "Preserves existing B04 inline style offset parity assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite sync delta idempotency assertions in packages/sqlite-sync/src/store.test.ts."
+    },
+    {
+      "control": "wipe-empty",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite store wipe assertions in packages/sqlite-sync/src/store.test.ts."
+    },
+    {
+      "control": "local-graded",
+      "kind": "regression",
+      "reason": "Preserves existing offline review grading outbox assertions in packages/sqlite-sync/src/store.test.ts."
+    },
+    {
+      "control": "b09-reader-selection-marks",
+      "kind": "regression",
+      "reason": "Preserves existing Web Reader selection mark assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b09-trpc-reader",
+      "kind": "regression",
+      "reason": "Preserves existing Web Reader progress restore assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b03-reader-polish",
+      "kind": "regression",
+      "reason": "Preserves existing B03 Web Reader polish assertions in apps/app/src/test/web-reader.test.tsx."
+    }
+  ]
+}

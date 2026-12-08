@@ -1,10 +1,12 @@
 "use client";
 
-import type {
-  HighlightAnchor,
-  ReaderBlock,
-  ReaderProjection,
-  ReaderTextMatch,
+import {
+  type HighlightAnchor,
+  type ReaderBlock,
+  type ReaderMediaSlot,
+  type ReaderProjection,
+  type ReaderTextMatch,
+  segmentReaderBlock,
 } from "@almetia/schemas";
 import {
   Button,
@@ -14,13 +16,22 @@ import {
   Field,
   FieldLabel,
   Input,
+  MathFormula,
+  MermaidDiagram,
   Preferences,
   parseAlmetiaMarkdownUri,
   transformMarkdownUrl,
   usePreference,
 } from "@almetia/ui";
 import { Highlighter, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   type AnchoredHighlightSpan,
   buildBlockSegments,
@@ -29,6 +40,10 @@ import {
   type ReaderBlockSegment,
   resolveRangeOffsetsInProse,
 } from "./reader-anchors";
+import {
+  ReaderMediaFigure,
+  type ResolvedReaderMediaItem,
+} from "./reader-media-figure";
 import {
   type ReaderPreferenceSet,
   readerFontClass,
@@ -77,6 +92,28 @@ function resolveReaderSegmentHref(rawHref: string | null): {
 }
 
 function renderStyledSegmentText(segment: ReaderBlockSegment): React.ReactNode {
+  if (segment.math !== null) {
+    const mathContent = (
+      <span data-reader-atomic-length={segment.text.length}>
+        <MathFormula latex={segment.math} />
+      </span>
+    );
+    const resolvedMathHref = resolveReaderSegmentHref(segment.href);
+    if (resolvedMathHref !== null) {
+      return (
+        <a
+          href={resolvedMathHref.href}
+          target={resolvedMathHref.external ? "_blank" : undefined}
+          rel={resolvedMathHref.external ? "noopener noreferrer" : undefined}
+          className="font-medium text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
+        >
+          {mathContent}
+        </a>
+      );
+    }
+    return mathContent;
+  }
+
   let content: React.ReactNode = segment.text;
   if (segment.code) {
     content = (
@@ -84,6 +121,12 @@ function renderStyledSegmentText(segment: ReaderBlockSegment): React.ReactNode {
         {content}
       </code>
     );
+  }
+  if (segment.sup) {
+    content = <sup>{content}</sup>;
+  }
+  if (segment.sub) {
+    content = <sub>{content}</sub>;
   }
   if (segment.strike) {
     content = <del className="line-through">{content}</del>;
@@ -111,58 +154,176 @@ function renderStyledSegmentText(segment: ReaderBlockSegment): React.ReactNode {
 }
 
 function ReaderBlockContent({
+  block,
   segments,
+  blockMedia,
+  mediaById,
+  mediaLoading,
+  onRefreshMediaUrl,
   focusedHighlightId,
 }: {
+  readonly block: ReaderBlock;
   readonly segments: readonly ReaderBlockSegment[];
+  readonly blockMedia: readonly ReaderMediaSlot[];
+  readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
+  readonly mediaLoading: boolean;
+  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
   readonly focusedHighlightId: string | null;
 }) {
+  const inlineMedia = blockMedia.filter((slot) => slot.placement === "inline");
+
+  const renderSegmentsSlice = (slice: readonly ReaderBlockSegment[]) =>
+    slice.map((segment) => {
+      const key = `${segment.startOffset}-${segment.endOffset}`;
+      const highlightIdsAttr =
+        segment.highlightIds.length > 0
+          ? segment.highlightIds.join(" ")
+          : undefined;
+      const isFocusedHighlight =
+        focusedHighlightId !== null &&
+        segment.highlightIds.includes(focusedHighlightId);
+      const styledContent = renderStyledSegmentText(segment);
+      if (segment.findMatchIndex !== null) {
+        return (
+          <mark
+            key={key}
+            data-find-match-index={segment.findMatchIndex}
+            data-highlight-id={segment.highlightId ?? undefined}
+            data-highlight-ids={highlightIdsAttr}
+            data-anchor-status={segment.highlightStatus ?? undefined}
+            className={cn(
+              "rounded-xs bg-amber-300/60 px-0.5 text-foreground dark:bg-amber-400/35",
+              segment.isActiveMatch && "bg-amber-400 ring-1 ring-foreground",
+            )}
+          >
+            {styledContent}
+          </mark>
+        );
+      }
+      if (segment.highlightId !== null) {
+        return (
+          <mark
+            key={key}
+            data-highlight-id={segment.highlightId}
+            data-highlight-ids={highlightIdsAttr}
+            data-anchor-status={segment.highlightStatus ?? undefined}
+            className={cn(
+              "rounded-xs bg-highlight px-0.5 text-highlight-foreground",
+              isFocusedHighlight && "ring-1 ring-foreground",
+            )}
+          >
+            {styledContent}
+          </mark>
+        );
+      }
+      return <span key={key}>{styledContent}</span>;
+    });
+
+  if (inlineMedia.length === 0) {
+    return <>{renderSegmentsSlice(segments)}</>;
+  }
+
+  const parts = segmentReaderBlock(block, inlineMedia);
   return (
     <>
-      {segments.map((segment) => {
-        const key = `${segment.startOffset}-${segment.endOffset}`;
-        const highlightIdsAttr =
-          segment.highlightIds.length > 0
-            ? segment.highlightIds.join(" ")
-            : undefined;
-        const isFocusedHighlight =
-          focusedHighlightId !== null &&
-          segment.highlightIds.includes(focusedHighlightId);
-        const styledContent = renderStyledSegmentText(segment);
-        if (segment.findMatchIndex !== null) {
+      {parts.map((part) => {
+        if (part.kind === "media") {
+          const mediaOverlaps = segments.filter(
+            (seg) =>
+              seg.startOffset < part.endOffset &&
+              seg.endOffset > part.startOffset,
+          );
+          const activeMatchSeg = mediaOverlaps.find((seg) => seg.isActiveMatch);
+          const matchSeg =
+            activeMatchSeg ??
+            mediaOverlaps.find((seg) => seg.findMatchIndex !== null);
+          const mediaHlIds = new Set<string>();
+          let mediaPrimaryHlId: string | undefined;
+          let mediaPrimaryHlStatus: string | undefined;
+          for (const seg of mediaOverlaps) {
+            if (mediaPrimaryHlId === undefined && seg.highlightId !== null) {
+              mediaPrimaryHlId = seg.highlightId;
+              mediaPrimaryHlStatus = seg.highlightStatus ?? undefined;
+            }
+            for (const id of seg.highlightIds) {
+              mediaHlIds.add(id);
+            }
+          }
+          const mediaHlList = Array.from(mediaHlIds);
+          const isFocusedMediaHl =
+            focusedHighlightId !== null && mediaHlIds.has(focusedHighlightId);
+          const mediaHref =
+            mediaOverlaps.find((seg) => seg.href !== null)?.href ?? null;
+          const resolvedMediaHref = resolveReaderSegmentHref(mediaHref);
+          const inlineFigure = (
+            <ReaderMediaFigure
+              slot={part.slot}
+              resolved={mediaById?.get(part.slot.mediaId)}
+              loading={mediaLoading}
+              onRequestRefreshUrl={onRefreshMediaUrl}
+              inline
+            />
+          );
           return (
-            <mark
-              key={key}
-              data-find-match-index={segment.findMatchIndex}
-              data-highlight-id={segment.highlightId ?? undefined}
-              data-highlight-ids={highlightIdsAttr}
-              data-anchor-status={segment.highlightStatus ?? undefined}
+            <span
+              key={part.slot.id}
+              data-reader-atomic-length={part.endOffset - part.startOffset}
+              data-find-match-index={matchSeg?.findMatchIndex ?? undefined}
+              data-highlight-id={mediaPrimaryHlId}
+              data-highlight-ids={
+                mediaHlList.length > 0 ? mediaHlList.join(" ") : undefined
+              }
+              data-anchor-status={mediaPrimaryHlStatus}
               className={cn(
-                "rounded-xs bg-amber-300/60 px-0.5 text-foreground dark:bg-amber-400/35",
-                segment.isActiveMatch && "bg-amber-400 ring-1 ring-foreground",
+                matchSeg !== undefined &&
+                  "inline-block rounded-material-small ring-2 ring-amber-400/80",
+                activeMatchSeg !== undefined && "ring-foreground",
+                matchSeg === undefined &&
+                  mediaHlList.length > 0 &&
+                  "inline-block rounded-material-small bg-highlight/25 ring-1 ring-highlight",
+                isFocusedMediaHl && "ring-2 ring-foreground",
               )}
             >
-              {styledContent}
-            </mark>
-          );
-        }
-        if (segment.highlightId !== null) {
-          return (
-            <mark
-              key={key}
-              data-highlight-id={segment.highlightId}
-              data-highlight-ids={highlightIdsAttr}
-              data-anchor-status={segment.highlightStatus ?? undefined}
-              className={cn(
-                "rounded-xs bg-highlight px-0.5 text-highlight-foreground",
-                isFocusedHighlight && "ring-1 ring-foreground",
+              {resolvedMediaHref !== null ? (
+                <a
+                  href={resolvedMediaHref.href}
+                  target={resolvedMediaHref.external ? "_blank" : undefined}
+                  rel={
+                    resolvedMediaHref.external
+                      ? "noopener noreferrer"
+                      : undefined
+                  }
+                  className="inline-flex align-middle"
+                >
+                  {inlineFigure}
+                </a>
+              ) : (
+                inlineFigure
               )}
-            >
-              {styledContent}
-            </mark>
+            </span>
           );
         }
-        return <span key={key}>{styledContent}</span>;
+        const overlapping: ReaderBlockSegment[] = [];
+        for (const seg of segments) {
+          const s = Math.max(seg.startOffset, part.startOffset);
+          const e = Math.min(seg.endOffset, part.endOffset);
+          if (s < e) {
+            overlapping.push({
+              ...seg,
+              startOffset: s,
+              endOffset: e,
+              text: block.text.slice(
+                s - block.startOffset,
+                e - block.startOffset,
+              ),
+            });
+          }
+        }
+        return (
+          <Fragment key={`text-${part.startOffset}-${part.endOffset}`}>
+            {renderSegmentsSlice(overlapping)}
+          </Fragment>
+        );
       })}
     </>
   );
@@ -203,14 +364,84 @@ function computeReaderHeadingLevels(
   return result;
 }
 
+function renderAtomicRenderedBlock({
+  commonProps,
+  block,
+  segments,
+  focusedHighlightId,
+  children,
+}: {
+  readonly commonProps: {
+    readonly "data-reader-block-id": string;
+    readonly "data-block-start": number;
+    readonly "data-block-end": number;
+  };
+  readonly block: ReaderBlock;
+  readonly segments: readonly ReaderBlockSegment[];
+  readonly focusedHighlightId: string | null;
+  readonly children: React.ReactNode;
+}) {
+  const activeMatchSegment = segments.find((segment) => segment.isActiveMatch);
+  const matchSegment =
+    activeMatchSegment ??
+    segments.find((segment) => segment.findMatchIndex !== null);
+  const highlightIdSet = new Set<string>();
+  let primaryHighlightId: string | undefined;
+  let primaryHighlightStatus: string | undefined;
+  for (const segment of segments) {
+    if (primaryHighlightId === undefined && segment.highlightId !== null) {
+      primaryHighlightId = segment.highlightId;
+      primaryHighlightStatus = segment.highlightStatus ?? undefined;
+    }
+    for (const id of segment.highlightIds) {
+      highlightIdSet.add(id);
+    }
+  }
+  const highlightIds = Array.from(highlightIdSet);
+  const isFocusedHighlight =
+    focusedHighlightId !== null && highlightIdSet.has(focusedHighlightId);
+
+  return (
+    <div
+      {...commonProps}
+      data-reader-atomic-length={block.text.length}
+      data-find-match-index={matchSegment?.findMatchIndex ?? undefined}
+      data-highlight-id={primaryHighlightId}
+      data-highlight-ids={
+        highlightIds.length > 0 ? highlightIds.join(" ") : undefined
+      }
+      data-anchor-status={primaryHighlightStatus}
+      className={cn(
+        matchSegment !== undefined &&
+          "rounded-material-base ring-2 ring-amber-400/80 ring-offset-2 ring-offset-background",
+        activeMatchSegment !== undefined && "ring-foreground",
+        matchSegment === undefined &&
+          highlightIds.length > 0 &&
+          "rounded-material-base bg-highlight/20 ring-1 ring-highlight",
+        isFocusedHighlight && "ring-2 ring-foreground",
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
 function ReaderBlockElement({
   block,
   segments,
+  blockMedia,
+  mediaById,
+  mediaLoading,
+  onRefreshMediaUrl,
   focusedHighlightId,
   headingLevel,
 }: {
   readonly block: ReaderBlock;
   readonly segments: readonly ReaderBlockSegment[];
+  readonly blockMedia: readonly ReaderMediaSlot[];
+  readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
+  readonly mediaLoading: boolean;
+  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
   readonly focusedHighlightId: string | null;
   readonly headingLevel: ReaderHeadingLevel;
 }) {
@@ -221,10 +452,51 @@ function ReaderBlockElement({
   };
   const content = (
     <ReaderBlockContent
+      block={block}
       segments={segments}
+      blockMedia={blockMedia}
+      mediaById={mediaById}
+      mediaLoading={mediaLoading}
+      onRefreshMediaUrl={onRefreshMediaUrl}
       focusedHighlightId={focusedHighlightId}
     />
   );
+
+  const standaloneSlots = blockMedia.filter(
+    (slot) => slot.placement === "block",
+  );
+  if (block.kind === "paragraph" && standaloneSlots.length > 0) {
+    if (standaloneSlots.length === 1 && standaloneSlots[0] !== undefined) {
+      return (
+        <ReaderMediaFigure
+          slot={standaloneSlots[0]}
+          resolved={mediaById?.get(standaloneSlots[0].mediaId)}
+          loading={mediaLoading}
+          onRequestRefreshUrl={onRefreshMediaUrl}
+          caption={<figcaption {...commonProps}>{content}</figcaption>}
+        />
+      );
+    }
+    return (
+      <div className="space-y-4">
+        {standaloneSlots.map((slot) => (
+          <ReaderMediaFigure
+            key={slot.id}
+            slot={slot}
+            resolved={mediaById?.get(slot.mediaId)}
+            loading={mediaLoading}
+            onRequestRefreshUrl={onRefreshMediaUrl}
+          />
+        ))}
+        <p
+          {...commonProps}
+          className="text-center text-xs text-muted-foreground"
+        >
+          {content}
+        </p>
+      </div>
+    );
+  }
 
   switch (block.kind) {
     case "heading":
@@ -288,7 +560,33 @@ function ReaderBlockElement({
           {content}
         </blockquote>
       );
+    case "math":
+      return renderAtomicRenderedBlock({
+        commonProps,
+        block,
+        segments,
+        focusedHighlightId,
+        children: <MathFormula latex={block.text} displayMode />,
+      });
     case "code":
+      if (block.language === "mermaid") {
+        return renderAtomicRenderedBlock({
+          commonProps,
+          block,
+          segments,
+          focusedHighlightId,
+          children: <MermaidDiagram code={block.text} />,
+        });
+      }
+      if (block.language === "math" || block.language === "latex") {
+        return renderAtomicRenderedBlock({
+          commonProps,
+          block,
+          segments,
+          focusedHighlightId,
+          children: <MathFormula latex={block.text} displayMode />,
+        });
+      }
       return (
         <pre className="overflow-x-auto rounded-material-base bg-gray-alpha-100 p-4 font-mono text-sm leading-relaxed text-foreground">
           <code {...commonProps}>{content}</code>
@@ -331,6 +629,9 @@ export function ReaderSurface({
   focusedHighlightId,
   locateRequestSeq = 0,
   proseContainerRef,
+  mediaById,
+  mediaLoading = false,
+  onRefreshMediaUrl,
   savingSelection,
   onSaveSelectionHighlight,
 }: {
@@ -343,6 +644,9 @@ export function ReaderSurface({
   readonly focusedHighlightId: string | null;
   readonly locateRequestSeq?: number;
   readonly proseContainerRef?: React.RefObject<HTMLDivElement | null>;
+  readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
+  readonly mediaLoading?: boolean;
+  readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
   readonly savingSelection: boolean;
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;
@@ -380,6 +684,26 @@ export function ReaderSurface({
     () => computeReaderHeadingLevels(projection.blocks),
     [projection.blocks],
   );
+
+  const { standaloneMediaByAfterBlock, blockMediaByBlockId } = useMemo(() => {
+    const standalone = new Map<number, ReaderMediaSlot[]>();
+    const byBlock = new Map<string, ReaderMediaSlot[]>();
+    for (const slot of projection.media) {
+      if (slot.blockId === null) {
+        const list = standalone.get(slot.afterBlockIndex) ?? [];
+        list.push(slot);
+        standalone.set(slot.afterBlockIndex, list);
+      } else {
+        const list = byBlock.get(slot.blockId) ?? [];
+        list.push(slot);
+        byBlock.set(slot.blockId, list);
+      }
+    }
+    return {
+      standaloneMediaByAfterBlock: standalone,
+      blockMediaByBlockId: byBlock,
+    };
+  }, [projection.media]);
 
   const segmentsByBlockId = useMemo(() => {
     const map = new Map<string, readonly ReaderBlockSegment[]>();
@@ -591,14 +915,37 @@ export function ReaderSurface({
             readerMeasureClass(measure),
           )}
         >
-          {projection.blocks.map((block) => (
-            <ReaderBlockElement
-              key={block.id}
-              block={block}
-              segments={segmentsByBlockId.get(block.id) ?? []}
-              focusedHighlightId={focusedHighlightId}
-              headingLevel={headingLevelByBlockId.get(block.id) ?? 2}
+          {(standaloneMediaByAfterBlock.get(-1) ?? []).map((slot) => (
+            <ReaderMediaFigure
+              key={slot.id}
+              slot={slot}
+              resolved={mediaById?.get(slot.mediaId)}
+              loading={mediaLoading}
+              onRequestRefreshUrl={onRefreshMediaUrl}
             />
+          ))}
+          {projection.blocks.map((block, blockIdx) => (
+            <Fragment key={block.id}>
+              <ReaderBlockElement
+                block={block}
+                segments={segmentsByBlockId.get(block.id) ?? []}
+                blockMedia={blockMediaByBlockId.get(block.id) ?? []}
+                mediaById={mediaById}
+                mediaLoading={mediaLoading}
+                onRefreshMediaUrl={onRefreshMediaUrl}
+                focusedHighlightId={focusedHighlightId}
+                headingLevel={headingLevelByBlockId.get(block.id) ?? 2}
+              />
+              {(standaloneMediaByAfterBlock.get(blockIdx) ?? []).map((slot) => (
+                <ReaderMediaFigure
+                  key={slot.id}
+                  slot={slot}
+                  resolved={mediaById?.get(slot.mediaId)}
+                  loading={mediaLoading}
+                  onRequestRefreshUrl={onRefreshMediaUrl}
+                />
+              ))}
+            </Fragment>
           ))}
         </div>
       </div>

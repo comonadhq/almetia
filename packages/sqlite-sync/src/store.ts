@@ -14,12 +14,15 @@ import {
   DocumentDownloadStateSchema,
   LOCAL_SQLITE_INDEXES_DDL,
   LOCAL_SQLITE_TABLES_DDL,
+  type LocalDocumentMediaRow,
+  LocalDocumentMediaRowSchema,
   type OutboxStatus,
   OutboxStatusSchema,
   type SyncCursor,
   type SyncDeltaPayload,
   SyncDeltaPayloadSchema,
   SyncSnapshotSchema,
+  UpsertDocumentMediaCacheInputSchema,
 } from "./schema";
 
 export type { DocumentDownloadState, SyncCursor };
@@ -38,6 +41,7 @@ export interface LocalSpaceStoreOptions {
 
 export interface SnapshotCacheStats {
   readonly totalBytes: number;
+  readonly mediaBytes: number;
   readonly maxBytes: number;
   readonly snapshotCount: number;
   readonly evictedCount: number;
@@ -47,6 +51,7 @@ export interface SnapshotCacheStats {
 
 export interface SnapshotEvictionReport {
   readonly evictedDocumentIds: readonly string[];
+  readonly evictedMediaPaths: readonly string[];
   readonly freedBytes: number;
   readonly remainingBytes: number;
   readonly autoCachePaused: boolean;
@@ -714,6 +719,18 @@ export interface LocalSpaceStore {
       readonly pinDocument?: boolean | undefined;
     },
   ) => SnapshotEvictionReport;
+  readonly upsertDocumentMediaCache: (
+    media: z.input<typeof UpsertDocumentMediaCacheInputSchema>,
+    options?: {
+      readonly nowIso?: string | undefined;
+      readonly pinDocument?: boolean | undefined;
+    },
+  ) => SnapshotEvictionReport;
+  readonly listDocumentMedia: (
+    documentId: string,
+  ) => readonly LocalDocumentMediaRow[];
+  readonly listPendingMediaDeletes: () => readonly string[];
+  readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
@@ -2076,14 +2093,150 @@ export function createLocalSpaceStore(
     return rows.map((row) => parseAcknowledgedEntityRevisionRow(row));
   }
 
-  function readTotalSnapshotBytes(): number {
+  function readTotalMediaBytes(): number {
     const rows = driver.all(
-      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+      `select coalesce(sum(media_bytes), 0) as total_bytes
+       from (
+         select m.local_path, max(m.byte_size) as media_bytes
+         from document_media_cache m
+         inner join documents d on d.id = m.document_id
+         where m.evicted_at is null
+           and m.local_path is not null
+           and d.deleted_at is null
+           and exists (
+             select 1 from document_snapshots ds
+             where ds.document_id = m.document_id and ds.deleted_at is null
+           )
+         group by m.local_path
+       )`,
     );
     const first = rows[0];
     return first === undefined
       ? 0
       : TotalBytesRowSchema.parse(first).total_bytes;
+  }
+
+  const PendingMediaDeleteRowSchema = z.object({
+    local_path: z.string(),
+  });
+
+  function enqueuePendingMediaDeleteInTx(
+    localPath: string,
+    queuedAt: string,
+  ): void {
+    driver.run(
+      `insert into pending_media_deletes (local_path, queued_at)
+       values (?, ?)
+       on conflict(local_path) do update set queued_at = excluded.queued_at`,
+      [localPath, queuedAt],
+    );
+  }
+
+  function listPendingMediaDeletes(): readonly string[] {
+    return driver
+      .all(
+        `select p.local_path
+         from pending_media_deletes p
+         where not exists (
+           select 1
+           from document_media_cache m
+           inner join documents d on d.id = m.document_id
+           where m.local_path = p.local_path
+             and m.evicted_at is null
+             and d.deleted_at is null
+             and exists (
+               select 1 from document_snapshots ds
+               where ds.document_id = m.document_id and ds.deleted_at is null
+             )
+         )
+         order by p.queued_at asc, p.local_path asc`,
+      )
+      .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
+  }
+
+  function acknowledgeMediaDeletes(paths: readonly string[]): void {
+    const unique = [...new Set(paths)];
+    if (unique.length === 0) return;
+    driver.transaction(() => {
+      for (const localPath of unique) {
+        driver.run("delete from pending_media_deletes where local_path = ?", [
+          localPath,
+        ]);
+      }
+    });
+  }
+
+  function reclaimOrphanedDeletedMediaInTx(
+    nowIso: string,
+    seenEvictedPaths: Set<string>,
+    evictedMediaPaths: string[],
+  ): void {
+    const orphanRows = driver
+      .all(
+        `select m.document_id, m.media_id, m.space_id, m.local_path, m.mime_type, m.byte_size, m.width, m.height, m.evicted_at, m.last_accessed_at
+         from document_media_cache m
+         left join documents d on d.id = m.document_id
+         where m.evicted_at is null
+           and (
+             d.id is null
+             or d.deleted_at is not null
+             or not exists (
+               select 1 from document_snapshots ds
+               where ds.document_id = m.document_id and ds.deleted_at is null
+             )
+           )`,
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
+    if (orphanRows.length === 0) {
+      return;
+    }
+    for (const row of orphanRows) {
+      driver.run(
+        `update document_media_cache
+         set local_path = null,
+             byte_size = 0,
+             evicted_at = ?
+         where document_id = ? and media_id = ? and evicted_at is null`,
+        [nowIso, row.document_id, row.media_id],
+      );
+    }
+    for (const row of orphanRows) {
+      if (row.local_path === null || seenEvictedPaths.has(row.local_path)) {
+        continue;
+      }
+      const remainingRefs = driver.all(
+        `select count(*) as count
+         from document_media_cache m
+         inner join documents d on d.id = m.document_id
+         where m.local_path = ?
+           and m.evicted_at is null
+           and d.deleted_at is null
+           and exists (
+             select 1 from document_snapshots ds
+             where ds.document_id = m.document_id and ds.deleted_at is null
+           )`,
+        [row.local_path],
+      )[0];
+      const refCount =
+        remainingRefs === undefined
+          ? 0
+          : CountRowSchema.parse(remainingRefs).count;
+      if (refCount === 0) {
+        enqueuePendingMediaDeleteInTx(row.local_path, nowIso);
+        seenEvictedPaths.add(row.local_path);
+        evictedMediaPaths.push(row.local_path);
+      }
+    }
+  }
+
+  function readTotalSnapshotBytes(): number {
+    const rows = driver.all(
+      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+    );
+    const first = rows[0];
+    const snapshotBytes =
+      first === undefined ? 0 : TotalBytesRowSchema.parse(first).total_bytes;
+    return snapshotBytes + readTotalMediaBytes();
   }
 
   function isSnapshotAutoCachePaused(): boolean {
@@ -2147,12 +2300,21 @@ export function createLocalSpaceStore(
     readonly nowIso: string;
   }): {
     readonly evictedDocumentIds: readonly string[];
+    readonly evictedMediaPaths: readonly string[];
     readonly freedBytes: number;
     readonly remainingBytes: number;
   } {
-    let remainingBytes = readTotalSnapshotBytes();
     const evictedDocumentIds: string[] = [];
+    const evictedMediaPaths: string[] = [];
+    const seenEvictedPaths = new Set<string>();
     let freedBytes = 0;
+
+    reclaimOrphanedDeletedMediaInTx(
+      options.nowIso,
+      seenEvictedPaths,
+      evictedMediaPaths,
+    );
+    let remainingBytes = readTotalSnapshotBytes();
 
     if (remainingBytes > options.targetBytes) {
       const uniqueProtected = [...new Set(options.protectedDocumentIds)];
@@ -2190,10 +2352,52 @@ export function createLocalSpaceStore(
         if (remainingBytes <= options.targetBytes) {
           break;
         }
+        const beforeBytes = remainingBytes;
+        const docMediaRows = driver
+          .all(
+            `select document_id, media_id, space_id, local_path, mime_type, byte_size, width, height, evicted_at, last_accessed_at
+             from document_media_cache
+             where document_id = ? and evicted_at is null and local_path is not null`,
+            [candidate.document_id],
+          )
+          .map((row) => LocalDocumentMediaRowSchema.parse(row));
         driver.run(
           "delete from document_snapshots where document_id = ? and deleted_at is null",
           [candidate.document_id],
         );
+        driver.run(
+          `update document_media_cache
+           set local_path = null,
+               byte_size = 0,
+               evicted_at = ?
+           where document_id = ? and evicted_at is null`,
+          [options.nowIso, candidate.document_id],
+        );
+        for (const mediaRow of docMediaRows) {
+          if (mediaRow.local_path === null) continue;
+          const remainingRefs = driver.all(
+            `select count(*) as count
+             from document_media_cache m
+             inner join documents d on d.id = m.document_id
+             where m.local_path = ?
+               and m.evicted_at is null
+               and d.deleted_at is null
+               and exists (
+                 select 1 from document_snapshots ds
+                 where ds.document_id = m.document_id and ds.deleted_at is null
+               )`,
+            [mediaRow.local_path],
+          )[0];
+          const refCount =
+            remainingRefs === undefined
+              ? 0
+              : CountRowSchema.parse(remainingRefs).count;
+          if (refCount === 0 && !seenEvictedPaths.has(mediaRow.local_path)) {
+            enqueuePendingMediaDeleteInTx(mediaRow.local_path, options.nowIso);
+            seenEvictedPaths.add(mediaRow.local_path);
+            evictedMediaPaths.push(mediaRow.local_path);
+          }
+        }
         driver.run(
           `insert into evicted_snapshots (
              document_id, space_id, snapshot_id, evicted_at
@@ -2209,14 +2413,15 @@ export function createLocalSpaceStore(
             options.nowIso,
           ],
         );
-        remainingBytes = Math.max(0, remainingBytes - candidate.doc_bytes);
-        freedBytes += candidate.doc_bytes;
+        remainingBytes = readTotalSnapshotBytes();
+        freedBytes += Math.max(0, beforeBytes - remainingBytes);
         evictedDocumentIds.push(candidate.document_id);
       }
     }
 
     return {
       evictedDocumentIds,
+      evictedMediaPaths,
       freedBytes,
       remainingBytes,
     };
@@ -2250,8 +2455,19 @@ export function createLocalSpaceStore(
     const autoCachePaused = evicted.remainingBytes > effectiveCap;
     setSnapshotAutoCachePaused(autoCachePaused);
 
+    const pendingPaths = listPendingMediaDeletes();
+    const mergedEvictedMediaPaths = [...evicted.evictedMediaPaths];
+    const seenMerged = new Set(mergedEvictedMediaPaths);
+    for (const pendingPath of pendingPaths) {
+      if (!seenMerged.has(pendingPath)) {
+        seenMerged.add(pendingPath);
+        mergedEvictedMediaPaths.push(pendingPath);
+      }
+    }
+
     return {
       evictedDocumentIds: evicted.evictedDocumentIds,
+      evictedMediaPaths: mergedEvictedMediaPaths,
       freedBytes: evicted.freedBytes,
       remainingBytes: evicted.remainingBytes,
       autoCachePaused,
@@ -2274,6 +2490,108 @@ export function createLocalSpaceStore(
        where document_id = ? and deleted_at is null`,
       [accessedAt, documentId],
     );
+    driver.run(
+      `update document_media_cache
+       set last_accessed_at = ?
+       where document_id = ? and evicted_at is null`,
+      [accessedAt, documentId],
+    );
+  }
+
+  function upsertDocumentMediaCache(
+    rawMedia: z.input<typeof UpsertDocumentMediaCacheInputSchema>,
+    options?: {
+      readonly nowIso?: string | undefined;
+      readonly pinDocument?: boolean | undefined;
+    },
+  ): SnapshotEvictionReport {
+    const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
+    const accessedAt = options?.nowIso ?? new Date().toISOString();
+    return driver.transaction(() => {
+      const prevRows = driver.all(
+        `select local_path
+         from document_media_cache
+         where document_id = ? and media_id = ? and evicted_at is null and local_path is not null
+         limit 1`,
+        [media.documentId, media.mediaId],
+      );
+      const previousPath =
+        prevRows[0] !== undefined
+          ? PendingMediaDeleteRowSchema.parse(prevRows[0]).local_path
+          : null;
+      driver.run(
+        `insert into document_media_cache (
+          document_id, media_id, space_id, local_path, mime_type,
+          byte_size, width, height, evicted_at, last_accessed_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, null, ?)
+        on conflict(document_id, media_id) do update set
+          space_id = excluded.space_id,
+          local_path = excluded.local_path,
+          mime_type = excluded.mime_type,
+          byte_size = excluded.byte_size,
+          width = coalesce(excluded.width, document_media_cache.width),
+          height = coalesce(excluded.height, document_media_cache.height),
+          evicted_at = null,
+          last_accessed_at = excluded.last_accessed_at`,
+        [
+          media.documentId,
+          media.mediaId,
+          media.spaceId,
+          media.localPath,
+          media.mimeType,
+          media.byteSize,
+          media.width ?? null,
+          media.height ?? null,
+          accessedAt,
+        ],
+      );
+      driver.run("delete from pending_media_deletes where local_path = ?", [
+        media.localPath,
+      ]);
+      if (previousPath !== null && previousPath !== media.localPath) {
+        const remainingPrev = driver.all(
+          `select count(*) as count
+           from document_media_cache m
+           inner join documents d on d.id = m.document_id
+           where m.local_path = ?
+             and m.evicted_at is null
+             and d.deleted_at is null
+             and exists (
+               select 1 from document_snapshots ds
+               where ds.document_id = m.document_id and ds.deleted_at is null
+             )`,
+          [previousPath],
+        )[0];
+        const prevRefCount =
+          remainingPrev === undefined
+            ? 0
+            : CountRowSchema.parse(remainingPrev).count;
+        if (prevRefCount === 0) {
+          enqueuePendingMediaDeleteInTx(previousPath, accessedAt);
+        }
+      }
+      const extraProtectedDocumentIds =
+        options?.pinDocument !== false ? [media.documentId] : [];
+      return evictSnapshotsToCapInTx({
+        extraProtectedDocumentIds,
+        nowIso: accessedAt,
+      });
+    });
+  }
+
+  function listDocumentMedia(
+    documentId: string,
+  ): readonly LocalDocumentMediaRow[] {
+    return driver
+      .all(
+        `select document_id, media_id, space_id, local_path, mime_type,
+                byte_size, width, height, evicted_at, last_accessed_at
+         from document_media_cache
+         where document_id = ?
+         order by media_id asc`,
+        [documentId],
+      )
+      .map((row) => LocalDocumentMediaRowSchema.parse(row));
   }
 
   function upsertDocumentSnapshot(
@@ -2361,6 +2679,7 @@ export function createLocalSpaceStore(
   }
 
   function getSnapshotCacheStats(): SnapshotCacheStats {
+    const mediaBytes = readTotalMediaBytes();
     const totalBytes = readTotalSnapshotBytes();
     const snapCountRow = driver.all(
       "select count(*) as count from document_snapshots where deleted_at is null",
@@ -2370,6 +2689,7 @@ export function createLocalSpaceStore(
     )[0];
     return {
       totalBytes,
+      mediaBytes,
       maxBytes: snapshotCacheCapBytes,
       snapshotCount:
         snapCountRow === undefined
@@ -2552,6 +2872,14 @@ export function createLocalSpaceStore(
             pausedDuringPage = true;
           }
         }
+      }
+
+      if (deletedDocumentInDelta || tombstoneSnapshots.length > 0) {
+        reclaimOrphanedDeletedMediaInTx(
+          new Date().toISOString(),
+          new Set<string>(),
+          [],
+        );
       }
 
       if (
@@ -3253,6 +3581,10 @@ export function createLocalSpaceStore(
     touchDocumentSnapshot,
     evictSnapshotsToCap,
     upsertDocumentSnapshot,
+    upsertDocumentMediaCache,
+    listDocumentMedia,
+    listPendingMediaDeletes,
+    acknowledgeMediaDeletes,
     listHighlights(documentId) {
       const rows =
         documentId !== undefined
@@ -4300,6 +4632,8 @@ export function createLocalSpaceStore(
         driver.run("delete from documents");
         driver.run("delete from document_snapshots");
         driver.run("delete from evicted_snapshots");
+        driver.run("delete from document_media_cache");
+        driver.run("delete from pending_media_deletes");
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");

@@ -477,4 +477,334 @@ describe("B04 web Markdown edit and display surfaces [criterion:B04-EDIT-1] [cri
     ).toBe("commentary");
     expect(screen.getByText("Verbatim **quote** stays literal.")).toBeTruthy();
   });
+
+  test("uses the same math, Mermaid, sup/sub, and cached almetia-media renderer across Cloze Recall, Rediscover, Reflect, and PendingAgentGrades [criterion:B08-UI-1]", async () => {
+    const mediaId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    installFetchMock((url) => {
+      if (url.includes("/trpc/media.resolve")) {
+        return trpcOk({
+          items: [
+            {
+              mediaId,
+              url: "https://storage.almetia.test/object/sign/document-media/fft.png",
+              mimeType: "image/png",
+              byteSize: 2048,
+              width: 640,
+              height: 360,
+              contentHash: "a".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/review.listPendingAgentReviews")) {
+        const pendingId = "88888888-8888-4888-8888-888888888889";
+        return trpcOk({
+          pendingReviews: [
+            {
+              id: pendingId,
+              spaceId: SPACE_ID,
+              grantId: "99999999-9999-4999-8999-999999999999",
+              grantLabel: "Math Coach",
+              clientEventId: ClientEventIdSchema.parse(pendingId),
+              cardId: CARD_ID,
+              subject: { kind: "highlight", highlightId: HL_ID },
+              cardFront:
+                "State the FFT bound {{c1::$O(n \\cdot \\log(n)^{1+\\epsilon})$}}",
+              cardBack: "Beats $O(n^2)$.",
+              passageText: "FFT runs in $O(n \\log n)$ and O(n<sup>9/4</sup>).",
+              proposedRating: 3,
+              reviewedAt: "2026-12-08T10:00:00.000Z",
+              durationMs: 2500,
+              evidence: {
+                prompt: "Evaluate $w \\cdot (b - 1)^2 < m$.",
+                userResponse: "It holds when $m = 337$.",
+                rationale: "Matches the modulus condition.",
+                confidence: "unclear",
+              },
+              status: "pending",
+              resolvedRating: null,
+              resolvedEventId: null,
+              resolvedAt: null,
+              expiresAt: "2026-12-15T10:00:00.000Z",
+              createdAt: "2026-12-08T10:00:00.000Z",
+            },
+          ],
+        });
+      }
+      return trpcOk({});
+    });
+
+    const clozeFront = [
+      "Algorithm runs in {{c1::$O(n \\cdot \\log(n)^{1+\\epsilon})$}} vs O(n<sup>9/4</sup>).",
+      "",
+      `![FFT Diagram](almetia-media:${mediaId})`,
+      "",
+      "```mermaid",
+      "graph LR",
+      "  A[Digits] --> B[FFT]",
+      "```",
+    ].join("\n");
+
+    const { container: maskedRecall, unmount: unmountMasked } = render(
+      <RecallCard
+        card={{
+          cardId: CARD_ID,
+          subject: { kind: "highlight", highlightId: HL_ID },
+          mode: "cloze",
+          front: clozeFront,
+          back: "Modulus satisfies $w \\cdot (b - 1)^2 < m$.",
+          dueAt: "2026-12-08T10:00:00.000Z",
+          stability: 2,
+          difficulty: 5,
+          elapsedDays: 0,
+          scheduledDays: 1,
+          reps: 1,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: null,
+          documentId: DOC_ID,
+          documentTitle: "Sub-n-log-n Multiplication",
+          documentAuthor: "Vitalik",
+          noteTitle: null,
+        }}
+        remaining={1}
+        revealed={false}
+        submitting={false}
+        onReveal={() => {}}
+        onRate={() => {}}
+        onSkip={() => {}}
+      />,
+    );
+    expect(
+      maskedRecall.querySelector('[data-slot="cloze-blank"]')?.textContent,
+    ).toBe("[...]");
+    expect(maskedRecall.querySelector("sup")?.textContent).toBe("9/4");
+    expect(
+      maskedRecall.querySelector('[data-slot="mermaid-diagram-canvas"] svg'),
+    ).not.toBeNull();
+    await waitFor(() => {
+      expect(maskedRecall.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/fft.png",
+      );
+    });
+    unmountMasked();
+
+    const { container: revealedRecall, unmount: unmountRevealed } = render(
+      <RecallCard
+        card={{
+          cardId: CARD_ID,
+          subject: { kind: "highlight", highlightId: HL_ID },
+          mode: "cloze",
+          front: clozeFront,
+          back: "Modulus satisfies $w \\cdot (b - 1)^2 < m$.",
+          dueAt: "2026-12-08T10:00:00.000Z",
+          stability: 2,
+          difficulty: 5,
+          elapsedDays: 0,
+          scheduledDays: 1,
+          reps: 1,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: null,
+          documentId: DOC_ID,
+          documentTitle: "Sub-n-log-n Multiplication",
+          documentAuthor: "Vitalik",
+          noteTitle: null,
+        }}
+        remaining={1}
+        revealed={true}
+        submitting={false}
+        onReveal={() => {}}
+        onRate={() => {}}
+        onSkip={() => {}}
+      />,
+    );
+    expect(
+      revealedRecall.querySelector('[data-slot="cloze-reveal"] .katex'),
+    ).not.toBeNull();
+    expect(
+      revealedRecall.querySelectorAll(".katex").length,
+    ).toBeGreaterThanOrEqual(2);
+    unmountRevealed();
+
+    const { container: rediscover, unmount: unmountRediscover } = render(
+      <RediscoverCard
+        item={{
+          subject: { kind: "highlight", highlightId: HL_ID },
+          text: "Classic **FFT** runs in $O(n \\log n)$ and O(n<sup>9/4</sup>).",
+          note: `See ![FFT](almetia-media:${mediaId}) and $m = 337$.`,
+          title: "Sub-n-log-n",
+          author: "Vitalik",
+          documentId: DOC_ID,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-08T10:00:00.000Z",
+        }}
+        remaining={1}
+        submitting={false}
+        onContinue={() => {}}
+        onSkip={() => {}}
+      />,
+    );
+    expect(rediscover.querySelector("blockquote strong")).toBeNull();
+    expect(rediscover.querySelector("blockquote .katex")).not.toBeNull();
+    expect(rediscover.querySelector("blockquote sup")?.textContent).toBe("9/4");
+    await waitFor(() => {
+      expect(rediscover.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/fft.png",
+      );
+    });
+    unmountRediscover();
+
+    const { container: reflect, unmount: unmountReflect } = render(
+      <ReflectCard
+        spaceId={SPACE_ID}
+        ownerId={null}
+        item={{
+          subject: { kind: "highlight", highlightId: HL_ID },
+          text: "Passage **literal** with $O(n \\log n)$ and D<sub>1</sub>.",
+          note: null,
+          title: "Sub-n-log-n",
+          author: "Vitalik",
+          documentId: DOC_ID,
+          lastReflectedAt: null,
+          createdAt: "2026-12-08T10:00:00.000Z",
+        }}
+        remaining={1}
+        startedAtMs={Date.now()}
+        linkTargets={[]}
+        existingSlugs={new Set()}
+        onSaved={() => {}}
+        onSkip={() => {}}
+      />,
+    );
+    expect(reflect.querySelector("blockquote strong")).toBeNull();
+    expect(reflect.querySelector("blockquote .katex")).not.toBeNull();
+    expect(reflect.querySelector("blockquote sub")?.textContent).toBe("1");
+    unmountReflect();
+
+    const { container: agentGrades, unmount: unmountAgentGrades } = render(
+      <PendingAgentGrades />,
+    );
+    await screen.findByText("Math Coach");
+    expect(
+      agentGrades.querySelector('[data-slot="cloze-reveal"] .katex'),
+    ).not.toBeNull();
+    expect(agentGrades.querySelector("sup")?.textContent).toBe("9/4");
+    unmountAgentGrades();
+
+    const { container: backlinks, unmount: unmountBacklinks } = render(
+      <NoteBacklinks
+        backlinks={[
+          {
+            linkId: HL_ID,
+            fromNoteId: NOTE_ID,
+            fromNoteTitle: "FFT Note",
+            fromNoteSlug: "fft-note",
+            relation: "supports",
+            excerpt: `See ![FFT](almetia-media:${mediaId}) and $O(n \\log n)$.`,
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+    await waitFor(() => {
+      expect(backlinks.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/fft.png",
+      );
+    });
+    expect(backlinks.querySelector(".katex")).not.toBeNull();
+    unmountBacklinks();
+
+    const { container: ghost } = render(
+      <GhostreaderRenderer
+        spec={{
+          root: "stack",
+          elements: {
+            stack: {
+              type: "GhostreaderStack",
+              props: { title: "Synthesis" },
+              children: ["cite"],
+            },
+            cite: {
+              type: "CitationCard",
+              props: {
+                sourceTitle: "Sub-n-log-n",
+                excerpt: "FFT runs in $O(n \\log n)$.",
+                note: `Figure ![FFT](almetia-media:${mediaId})`,
+              },
+              children: [],
+            },
+          },
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(ghost.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/fft.png",
+      );
+    });
+    expect(ghost.querySelector(".katex")).not.toBeNull();
+  });
+
+  test("renews signed Markdown media URLs before expiresAt so long-lived views never keep stale URLs", async () => {
+    const mediaId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let resolveVersion = 0;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/media.resolve")) {
+        resolveVersion += 1;
+        const expiresAt =
+          resolveVersion === 1
+            ? new Date(Date.now() + 120).toISOString()
+            : new Date(Date.now() + 600_000).toISOString();
+        return trpcOk({
+          items: [
+            {
+              mediaId,
+              url: `https://storage.almetia.test/object/sign/document-media/renew-v${resolveVersion}.png`,
+              mimeType: "image/png",
+              byteSize: 5000,
+              width: 600,
+              height: 400,
+              contentHash: "b".repeat(64),
+              expiresAt,
+            },
+          ],
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { container } = render(
+      <NoteBacklinks
+        backlinks={[
+          {
+            linkId: HL_ID,
+            fromNoteId: NOTE_ID,
+            fromNoteTitle: "Renew Test",
+            fromNoteSlug: "renew-test",
+            relation: "supports",
+            excerpt: `![Renewed](almetia-media:${mediaId})`,
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/object/sign/document-media/renew-v1.png",
+      );
+    });
+    await waitFor(
+      () => {
+        expect(container.querySelector("img")?.getAttribute("src")).toBe(
+          "https://storage.almetia.test/object/sign/document-media/renew-v2.png",
+        );
+      },
+      { timeout: 1500 },
+    );
+    expect(resolveVersion).toBe(2);
+  });
 });

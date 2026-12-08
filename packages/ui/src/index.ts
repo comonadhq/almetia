@@ -83,9 +83,11 @@ export {
   type MarkdownAlmetiaLink,
   type MarkdownAlmetiaLinkPreview,
   type MarkdownAlmetiaRelation,
+  type MarkdownClozeMode,
   MarkdownContent,
   type MarkdownContentProps,
   parseAlmetiaMarkdownUri,
+  PassageContent,
   renderMarkdownAst,
   transformMarkdownUrl,
 } from "./components/markdown-content";
@@ -99,6 +101,11 @@ export {
   type MarkdownMentionItem,
   roundTripWysiwyg,
 } from "./components/markdown-editor";
+export { MathFormula, type MathFormulaProps } from "./components/math-formula";
+export {
+  MermaidDiagram,
+  type MermaidDiagramProps,
+} from "./components/mermaid-diagram";
 export {
   Menu,
   MenuContent,

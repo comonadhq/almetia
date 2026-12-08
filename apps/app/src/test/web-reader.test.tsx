@@ -1985,4 +1985,436 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       projection.plainText.indexOf(saved.anchor.exact),
     );
   });
+
+  test("renders signed almetia-media figures with 403 refresh, KaTeX math with exact post-math Highlight offsets, sup/sub, Mermaid diagrams, and Refresh copy action [criterion:B08-UI-1] [prop:b08-web-reader-render] [control:b08-web-reader-render]", async () => {
+    const user = userEvent.setup();
+    const mediaDiagramId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const mediaEmptyAltId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const richMarkdown = [
+      "Runtime is $O(n * log(n)^{1+\\epsilon})$ with O(n<sup>9/4</sup>) and exact anchor target after math.",
+      "",
+      `![FFT Butterfly Diagram](almetia-media:${mediaDiagramId})`,
+      "",
+      `![](almetia-media:${mediaEmptyAltId})`,
+      "",
+      "$$",
+      "\\begin{aligned}",
+      "= \\frac{1}{2} * 2 * 123 \\\\ = 123",
+      "\\end{aligned}",
+      "$$",
+      "",
+      "```mermaid",
+      "graph TD",
+      "  A[Input] --> B[FFT]",
+      "```",
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(richMarkdown);
+    const createdHighlights: unknown[] = [];
+    let resolveCount = 0;
+    let refreshCalled = 0;
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Sub-n-log-n Multiplication",
+            author: "Vitalik Buterin",
+            canonicalUrl: "https://vitalik.eth.limo/math.html",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-12-08T10:00:00.000Z",
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: richMarkdown,
+            sanitizedHtml: null,
+            contentHash: "math-hash",
+            extractedWith: "defuddle",
+            syncSeq: 20,
+            syncXid: 410,
+            capturedAt: "2026-12-08T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/media.resolve")) {
+        resolveCount += 1;
+        const version = resolveCount;
+        return trpcOk({
+          items: [
+            {
+              mediaId: mediaDiagramId,
+              url: `https://storage.almetia.test/sign/diagram-v${version}.png`,
+              mimeType: "image/png",
+              byteSize: 24500,
+              width: 1272,
+              height: 736,
+              contentHash: "a".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+            {
+              mediaId: mediaEmptyAltId,
+              url: `https://storage.almetia.test/sign/empty-v${version}.png`,
+              mimeType: "image/png",
+              byteSize: 18400,
+              width: 800,
+              height: 600,
+              contentHash: "b".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/documents.refresh")) {
+        refreshCalled += 1;
+        return trpcOk({
+          queued: true,
+          reason: "queued",
+          documentId: DOC_A_ID,
+        });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        const parsedBody = z
+          .object({ json: z.unknown() })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        createdHighlights.push(parsedBody.json);
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555599",
+            documentId: DOC_A_ID,
+            text: "exact anchor target",
+            note: null,
+            color: "amber",
+            locationStart: "offset:0",
+            anchor: null,
+            createdAt: "2026-12-08T10:01:00.000Z",
+          },
+          recallCardCreated: false,
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({ suggestions: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolmentsForSubjects")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { container } = render(<DocumentReaderPage />);
+
+    await waitFor(() => {
+      const imgs = container.querySelectorAll(
+        '[data-slot="reader-media-figure"] img',
+      );
+      expect(imgs).toHaveLength(2);
+      expect(imgs[0]?.getAttribute("src")).toBe(
+        "https://storage.almetia.test/sign/diagram-v1.png",
+      );
+    });
+
+    const firstImg = container.querySelector(
+      '[data-slot="reader-media-figure"] img',
+    );
+    expect(firstImg).not.toBeNull();
+    if (firstImg !== null) {
+      fireEvent.error(firstImg);
+    }
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-slot="reader-media-figure"] img')
+          ?.getAttribute("src"),
+      ).toBe("https://storage.almetia.test/sign/diagram-v2.png");
+    });
+
+    expect(
+      container.querySelectorAll('[data-slot="math-inline"] .katex').length,
+    ).toBe(1);
+    expect(
+      container.querySelectorAll('[data-slot="math-block"] .katex').length,
+    ).toBe(1);
+    expect(container.querySelector("sup")?.textContent).toBe("9/4");
+    expect(
+      container.querySelector('[data-slot="mermaid-diagram"] svg'),
+    ).not.toBeNull();
+
+    const proseEl = container.querySelector('[data-slot="reader-prose"]');
+    expect(proseEl).not.toBeNull();
+    const block0 = container.querySelector('[data-reader-block-id="block-0"]');
+    expect(block0).not.toBeNull();
+    if (proseEl !== null && block0 !== null) {
+      const walker = document.createTreeWalker(block0, NodeFilter.SHOW_TEXT);
+      let targetTextNode: Text | null = null;
+      let node = walker.nextNode();
+      while (node !== null) {
+        if (
+          node instanceof Text &&
+          (node.textContent ?? "").includes("exact anchor target")
+        ) {
+          targetTextNode = node;
+          break;
+        }
+        node = walker.nextNode();
+      }
+      expect(targetTextNode).not.toBeNull();
+      if (targetTextNode !== null) {
+        const idx =
+          targetTextNode.textContent?.indexOf("exact anchor target") ?? 0;
+        const range = document.createRange();
+        range.setStart(targetTextNode, idx);
+        range.setEnd(targetTextNode, idx + "exact anchor target".length);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        fireEvent.mouseUp(proseEl);
+
+        await waitFor(() => {
+          expect(
+            document.querySelector('[data-slot="selection-highlight-popover"]'),
+          ).toBeTruthy();
+        });
+        await user.click(
+          screen.getByRole("button", { name: "Highlight selection" }),
+        );
+        await waitFor(() => {
+          expect(createdHighlights).toHaveLength(1);
+        });
+        const SavedSchema = z.object({
+          anchor: z.object({
+            exact: z.string(),
+            startOffset: z.number(),
+            endOffset: z.number(),
+          }),
+        });
+        const saved = SavedSchema.parse(createdHighlights[0]);
+        expect(saved.anchor.exact).toBe("exact anchor target");
+        expect(saved.anchor.startOffset).toBe(
+          projection.plainText.indexOf("exact anchor target"),
+        );
+      }
+    }
+
+    await user.click(screen.getByRole("button", { name: "Refresh copy" }));
+    await waitFor(() => {
+      expect(refreshCalled).toBe(1);
+    });
+  });
+
+  test("keeps Find inside inline math atomic, bounds ReaderMediaFigure retry to 1 attempt, and hides Refresh copy on non-web Documents", async () => {
+    const user = userEvent.setup();
+    const mediaFailId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const mediaSameId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let resolveCalls = 0;
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "book",
+            title: "Imported Book With URL",
+            author: null,
+            canonicalUrl: "https://books.example.com/book-1",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-12-08T10:00:00.000Z",
+            updatedAt: "2026-12-08T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: [
+              "Let $x + x$ run with [![chart](almetia-media:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee)](https://example.com/full) inline.",
+              "",
+              "```math",
+              "\\alpha + \\beta",
+              "```",
+              "",
+              `![Changing Failing](almetia-media:${mediaFailId})`,
+              "",
+              `![Same URL Failing](almetia-media:${mediaSameId})`,
+            ].join("\n"),
+            sanitizedHtml: null,
+            contentHash: "book-math-hash",
+            extractedWith: "epub",
+            syncSeq: 21,
+            syncXid: 411,
+            capturedAt: "2026-12-08T10:00:00.000Z",
+          },
+          highlights: [
+            {
+              id: "55555555-5555-4555-8555-555555555588",
+              text: "\\alpha + \\beta",
+              note: null,
+              color: "amber",
+              locationStart: "offset:18",
+              anchor: {
+                snapshotId: SNAP_A_V2,
+                exact: "\\alpha + \\beta",
+                prefix: "Let x + x run with chart inline.\n\n",
+                suffix: "",
+                startOffset: 34,
+                endOffset: 48,
+              },
+              createdAt: "2026-12-08T10:00:00.000Z",
+            },
+          ],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/media.resolve")) {
+        resolveCalls += 1;
+        return trpcOk({
+          items: [
+            {
+              mediaId: mediaFailId,
+              url: `https://storage.almetia.test/sign/fail-v${resolveCalls}.png`,
+              mimeType: "image/png",
+              byteSize: 1000,
+              width: 400,
+              height: 200,
+              contentHash: "c".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+            {
+              mediaId: mediaSameId,
+              url: "https://storage.almetia.test/sign/same-static.png",
+              mimeType: "image/png",
+              byteSize: 1000,
+              width: 400,
+              height: 200,
+              contentHash: "d".repeat(64),
+              expiresAt: "2026-12-08T10:10:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({ suggestions: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolmentsForSubjects")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { container } = render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+      ).toHaveLength(2);
+    });
+
+    expect(screen.queryByRole("button", { name: "Refresh copy" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Find in Document" }));
+    const findInput = screen.getByRole("textbox", {
+      name: "Search passage text",
+    });
+    await user.type(findInput, "x");
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="math-inline"] .katex'),
+      ).toHaveLength(1);
+      expect(
+        container.querySelector('[data-find-match-index="0"]'),
+      ).not.toBeNull();
+    });
+    await user.click(screen.getByRole("button", { name: "Next match" }));
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-find-match-index="1"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelectorAll('[data-slot="math-inline"] .katex'),
+      ).toHaveLength(1);
+    });
+
+    await user.clear(findInput);
+    await user.type(findInput, "chart");
+    await waitFor(() => {
+      const inlineMediaMatch = container.querySelector(
+        '[data-find-match-index="0"] a[href="https://example.com/full"] [data-media-id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"]',
+      );
+      expect(inlineMediaMatch).not.toBeNull();
+    });
+
+    await user.clear(findInput);
+    await user.type(findInput, "alpha");
+    await waitFor(() => {
+      const mathBlockMatch = container.querySelector(
+        '[data-reader-block-id="block-1"][data-find-match-index="0"]',
+      );
+      expect(mathBlockMatch).not.toBeNull();
+      expect(mathBlockMatch?.getAttribute("data-highlight-ids")).toContain(
+        "55555555-5555-4555-8555-555555555588",
+      );
+    });
+
+    const imgs = container.querySelectorAll(
+      '[data-slot="reader-media-figure"] img',
+    );
+    const changingImg = imgs[0];
+    const sameImg = imgs[1];
+    expect(changingImg).toBeDefined();
+    expect(sameImg).toBeDefined();
+
+    if (changingImg !== undefined) {
+      fireEvent.error(changingImg);
+    }
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-slot="reader-media-figure"] img')
+          ?.getAttribute("src"),
+      ).toBe("https://storage.almetia.test/sign/fail-v2.png");
+    });
+
+    const retriedImg = container.querySelector(
+      '[data-slot="reader-media-figure"] img',
+    );
+    if (retriedImg !== null) {
+      fireEvent.error(retriedImg);
+    }
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+      ).toHaveLength(1);
+    });
+    const callsAfterFirstFallback = resolveCalls;
+
+    if (sameImg !== undefined) {
+      fireEvent.error(sameImg);
+    }
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll('[data-slot="reader-media-figure"] img'),
+      ).toHaveLength(0);
+    });
+    expect(resolveCalls).toBe(callsAfterFirstFallback + 1);
+  });
 });

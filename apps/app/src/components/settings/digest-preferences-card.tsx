@@ -23,6 +23,7 @@ import {
   FieldLabel,
   Input,
   MarkdownContent,
+  PassageContent,
   Select,
   SelectContent,
   SelectItem,
@@ -45,6 +46,7 @@ import {
   sendTestDigest,
   updateSpaceSettings,
 } from "@/lib/api";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { subscribeTelegramLinkChange } from "./telegram-link-sync";
 
 const ALL_PROJECTS_SENTINEL = "__all__";
@@ -303,6 +305,9 @@ function DigestPreviewPanel({
 }: {
   readonly preview: DigestPreviewResult;
 }) {
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    preview.items.flatMap((item) => [item.text, item.note]),
+  );
   return (
     <div className="flex flex-col gap-3 rounded-material-small border border-border bg-muted/30 p-3 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -333,15 +338,19 @@ function DigestPreviewPanel({
                 <MarkdownContent
                   content={item.text}
                   variant="compact"
+                  resolveMediaUrl={resolveMediaUrl}
                   className="mt-1 text-sm text-foreground"
                 />
               ) : (
                 <>
-                  <p className="mt-1 text-sm text-foreground">{item.text}</p>
+                  <p className="mt-1 text-sm text-foreground">
+                    <PassageContent text={item.text} />
+                  </p>
                   {item.note !== null && item.note.trim().length > 0 ? (
                     <MarkdownContent
                       content={item.note}
                       variant="compact"
+                      resolveMediaUrl={resolveMediaUrl}
                       className="mt-1 text-xs text-muted-foreground"
                     />
                   ) : null}

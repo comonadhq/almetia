@@ -25,6 +25,7 @@ import {
   FieldLabel,
   MarkdownContent,
   MarkdownEditor,
+  PassageContent,
   Switch,
   SwitchThumb,
   Textarea,
@@ -48,6 +49,7 @@ import {
   upgradeRecallCard,
 } from "@/lib/api";
 import { normalizeOptionalText, parseTargetConflict } from "@/lib/portal-m2";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 
 function HighlightStatusBadge({
   resolved,
@@ -98,6 +100,9 @@ export function DocumentHighlightsSidebar({
   );
   const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(
     null,
+  );
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    highlights.map((hl) => hl.note),
   );
 
   async function handleAddHighlight(event: React.FormEvent<HTMLFormElement>) {
@@ -273,12 +278,13 @@ export function DocumentHighlightsSidebar({
                   ) : null}
                 </div>
                 <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
-                  {hl.text}
+                  <PassageContent text={hl.text} />
                 </blockquote>
                 {hl.note ? (
                   <MarkdownContent
                     content={hl.note}
                     variant="compact"
+                    resolveMediaUrl={resolveMediaUrl}
                     className="text-xs text-muted-foreground"
                   />
                 ) : null}

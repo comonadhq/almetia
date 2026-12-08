@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type HighlightAnchor, HighlightAnchorSchema } from "./highlights";
+import { parseMediaRef } from "./media";
 import type { Result } from "./result";
 
 export const ReaderBlockKindSchema = z.enum([
@@ -8,6 +9,7 @@ export const ReaderBlockKindSchema = z.enum([
   "blockquote",
   "list_item",
   "code",
+  "math",
 ]);
 export type ReaderBlockKind = z.infer<typeof ReaderBlockKindSchema>;
 
@@ -18,6 +20,9 @@ export interface ReaderInlineStyleSpan {
   readonly italic?: boolean | undefined;
   readonly strike?: boolean | undefined;
   readonly code?: boolean | undefined;
+  readonly sup?: boolean | undefined;
+  readonly sub?: boolean | undefined;
+  readonly math?: string | undefined;
   readonly href?: string | undefined;
 }
 
@@ -27,15 +32,52 @@ export interface ReaderBlock {
   readonly level?: number;
   readonly ordered?: boolean;
   readonly orderIndex?: number;
+  readonly language?: string;
   readonly text: string;
   readonly startOffset: number;
   readonly endOffset: number;
   readonly inlineSpans?: readonly ReaderInlineStyleSpan[] | undefined;
 }
 
+export interface ReaderMediaSlot {
+  readonly id: string;
+  readonly mediaId: string;
+  readonly alt: string;
+  readonly anchorOffset: number;
+  readonly blockId: string | null;
+  readonly afterBlockIndex: number;
+  readonly placement: "block" | "inline";
+}
+
+export type ReaderBlockMediaSegment =
+  | {
+      readonly kind: "text";
+      readonly startOffset: number;
+      readonly endOffset: number;
+      readonly text: string;
+    }
+  | {
+      readonly kind: "media";
+      readonly slot: ReaderMediaSlot;
+      readonly startOffset: number;
+      readonly endOffset: number;
+    };
+
+export interface AttachmentOffsetMap {
+  readonly plainTextLength: number;
+  readonly nativeTextLength: number;
+  readonly plainOffsetToNative: (plainOffset: number) => number;
+  readonly nativeOffsetToPlain: (nativeOffset: number) => number;
+  readonly nativeRangeToPlainRange: (
+    nativeStart: number,
+    nativeEnd: number,
+  ) => { readonly startOffset: number; readonly endOffset: number };
+}
+
 export interface ReaderProjection {
   readonly plainText: string;
   readonly blocks: readonly ReaderBlock[];
+  readonly media: readonly ReaderMediaSlot[];
 }
 
 export interface ReaderTextMatch {
@@ -74,13 +116,28 @@ export type DocumentProgressUpdateInput = z.infer<
 
 export const DEFAULT_ANCHOR_CONTEXT_LENGTH = 48;
 
+interface RawLocalMediaAnchor {
+  readonly mediaId: string;
+  readonly alt: string;
+  readonly localOffset: number;
+}
+
+interface RawStandaloneMediaEntry {
+  readonly mediaId: string;
+  readonly alt: string;
+  readonly afterRawBlockIndex: number;
+}
+
 interface RawBlock {
   readonly kind: ReaderBlockKind;
   readonly level?: number;
   readonly ordered?: boolean;
   readonly orderIndex?: number;
+  readonly language?: string;
   readonly text: string;
   readonly inlineSpans?: readonly ReaderInlineStyleSpan[] | undefined;
+  readonly mediaAnchors?: readonly RawLocalMediaAnchor[] | undefined;
+  readonly mediaPlacement?: "block" | "inline" | undefined;
 }
 
 interface InlineCharMeta {
@@ -88,7 +145,28 @@ interface InlineCharMeta {
   readonly italic: boolean;
   readonly strike: boolean;
   readonly code: boolean;
+  readonly sup: boolean;
+  readonly sub: boolean;
+  readonly math: string | null;
+  readonly mathId: number | null;
   readonly href: string | null;
+}
+
+type PendingMediaRef =
+  | {
+      readonly kind: "start";
+      readonly tokenId: number;
+      readonly mediaId: string;
+    }
+  | {
+      readonly kind: "end";
+      readonly tokenId: number;
+    };
+
+interface InlineProjectionState {
+  readonly text: string;
+  readonly meta: readonly InlineCharMeta[];
+  readonly gaps: readonly (readonly PendingMediaRef[])[];
 }
 
 const EMPTY_INLINE_META: InlineCharMeta = {
@@ -96,8 +174,14 @@ const EMPTY_INLINE_META: InlineCharMeta = {
   italic: false,
   strike: false,
   code: false,
+  sup: false,
+  sub: false,
+  math: null,
+  mathId: null,
   href: null,
 };
+
+const EMPTY_MEDIA_GAP: readonly PendingMediaRef[] = [];
 
 const READER_ALMETIA_URI_RE =
   /^almetia:\/\/(document|highlight|note)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})(?:\?rel=(backlink|supports|contradicts))?$/;
@@ -219,6 +303,10 @@ function mergeMeta(
     italic: base.italic || (patch.italic ?? false),
     strike: base.strike || (patch.strike ?? false),
     code: base.code || (patch.code ?? false),
+    sup: base.sup || (patch.sup ?? false),
+    sub: base.sub || (patch.sub ?? false),
+    math: base.math ?? patch.math ?? null,
+    mathId: base.mathId ?? patch.mathId ?? null,
     href: base.href ?? patch.href ?? null,
   };
 }
@@ -236,6 +324,9 @@ function hasAnyInlineStyle(entry: InlineCharMeta): boolean {
     entry.italic ||
     entry.strike ||
     entry.code ||
+    entry.sup ||
+    entry.sub ||
+    entry.math !== null ||
     entry.href !== null
   );
 }
@@ -246,18 +337,41 @@ function inlineMetaEqual(a: InlineCharMeta, b: InlineCharMeta): boolean {
     a.italic === b.italic &&
     a.strike === b.strike &&
     a.code === b.code &&
+    a.sup === b.sup &&
+    a.sub === b.sub &&
+    a.math === b.math &&
+    a.mathId === b.mathId &&
     a.href === b.href
   );
 }
 
+function emptyGaps(textLength: number): (readonly PendingMediaRef[])[] {
+  return Array.from({ length: textLength + 1 }, () => EMPTY_MEDIA_GAP);
+}
+
+function appendGapItems(
+  target: PendingMediaRef[],
+  items: readonly PendingMediaRef[] | undefined,
+): void {
+  if (items === undefined || items.length === 0) return;
+  for (const item of items) {
+    target.push(item);
+  }
+}
+
 function applyRegexWithMeta(
-  state: { readonly text: string; readonly meta: readonly InlineCharMeta[] },
+  state: InlineProjectionState,
   regex: RegExp,
   replacer: (
     match: RegExpExecArray,
     matchMeta: readonly InlineCharMeta[],
-  ) => { readonly text: string; readonly meta: readonly InlineCharMeta[] },
-): { readonly text: string; readonly meta: readonly InlineCharMeta[] } {
+    matchGaps: readonly (readonly PendingMediaRef[])[],
+  ) => {
+    readonly text: string;
+    readonly meta: readonly InlineCharMeta[];
+    readonly gaps?: readonly (readonly PendingMediaRef[])[];
+  },
+): InlineProjectionState {
   const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
   const re = new RegExp(regex.source, flags);
   let match = re.exec(state.text);
@@ -266,7 +380,17 @@ function applyRegexWithMeta(
   }
   const textParts: string[] = [];
   const outMeta: InlineCharMeta[] = [];
+  const outGaps: PendingMediaRef[][] = [
+    [...(state.gaps[0] ?? EMPTY_MEDIA_GAP)],
+  ];
   let cursor = 0;
+
+  const ensureGapAt = (index: number): PendingMediaRef[] => {
+    while (outGaps.length <= index) {
+      outGaps.push([]);
+    }
+    return outGaps[index] ?? [];
+  };
 
   while (match !== null) {
     const start = match.index;
@@ -275,12 +399,38 @@ function applyRegexWithMeta(
       textParts.push(state.text.slice(cursor, start));
       for (let i = cursor; i < start; i += 1) {
         outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+        outGaps.push([...(state.gaps[i + 1] ?? EMPTY_MEDIA_GAP)]);
       }
     }
-    const replaced = replacer(match, state.meta.slice(start, end));
-    textParts.push(replaced.text);
-    for (const entry of replaced.meta) {
-      outMeta.push(entry);
+    const matchStartOut = outMeta.length;
+    const matchGaps: (readonly PendingMediaRef[])[] = state.gaps.slice(
+      start,
+      end + 1,
+    );
+    matchGaps[0] = EMPTY_MEDIA_GAP;
+    if (end > start) {
+      matchGaps[end - start] = EMPTY_MEDIA_GAP;
+    }
+    const replaced = replacer(match, state.meta.slice(start, end), matchGaps);
+    if (replaced.gaps !== undefined) {
+      appendGapItems(ensureGapAt(matchStartOut), replaced.gaps[0]);
+      textParts.push(replaced.text);
+      for (let k = 0; k < replaced.meta.length; k += 1) {
+        outMeta.push(replaced.meta[k] ?? EMPTY_INLINE_META);
+        outGaps.push([...(replaced.gaps[k + 1] ?? EMPTY_MEDIA_GAP)]);
+      }
+    } else {
+      for (let g = start + 1; g < end; g += 1) {
+        appendGapItems(ensureGapAt(matchStartOut), state.gaps[g]);
+      }
+      textParts.push(replaced.text);
+      for (const entry of replaced.meta) {
+        outMeta.push(entry);
+        outGaps.push([]);
+      }
+    }
+    if (end > start) {
+      appendGapItems(ensureGapAt(outMeta.length), state.gaps[end]);
     }
     cursor = end;
     if (match[0].length === 0) {
@@ -293,10 +443,11 @@ function applyRegexWithMeta(
     textParts.push(state.text.slice(cursor));
     for (let i = cursor; i < state.text.length; i += 1) {
       outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+      outGaps.push([...(state.gaps[i + 1] ?? EMPTY_MEDIA_GAP)]);
     }
   }
 
-  return { text: textParts.join(""), meta: outMeta };
+  return { text: textParts.join(""), meta: outMeta, gaps: outGaps };
 }
 
 function buildLocalInlineSpans(
@@ -324,6 +475,9 @@ function buildLocalInlineSpans(
       ...(entry.italic ? { italic: true } : {}),
       ...(entry.strike ? { strike: true } : {}),
       ...(entry.code ? { code: true } : {}),
+      ...(entry.sup ? { sup: true } : {}),
+      ...(entry.sub ? { sub: true } : {}),
+      ...(entry.math !== null ? { math: entry.math } : {}),
       ...(entry.href !== null ? { href: entry.href } : {}),
     });
     i = j;
@@ -371,9 +525,252 @@ function restoreLiteralsInString(
   return parts.join("");
 }
 
+function countPrecedingBackslashes(text: string, index: number): number {
+  let count = 0;
+  let i = index - 1;
+  while (i >= 0 && text[i] === "\\") {
+    count += 1;
+    i -= 1;
+  }
+  return count;
+}
+
+function protectInlineMathSpans(
+  state: InlineProjectionState,
+  marker: string,
+  protect: (
+    value: string,
+    literalMeta: readonly InlineCharMeta[],
+  ) => { readonly text: string; readonly meta: readonly InlineCharMeta[] },
+): InlineProjectionState {
+  if (!state.text.includes("$")) {
+    return state;
+  }
+  const textParts: string[] = [];
+  const outMeta: InlineCharMeta[] = [];
+  const outGaps: PendingMediaRef[][] = [
+    [...(state.gaps[0] ?? EMPTY_MEDIA_GAP)],
+  ];
+  let cursor = 0;
+  let mathCounter = 1;
+  let changed = false;
+
+  const ensureGapAt = (index: number): PendingMediaRef[] => {
+    while (outGaps.length <= index) {
+      outGaps.push([]);
+    }
+    return outGaps[index] ?? [];
+  };
+
+  const destinationRanges: {
+    readonly linkOpen: number;
+    readonly start: number;
+    readonly end: number;
+  }[] = [];
+  for (let scan = 0; scan < state.text.length - 1; scan += 1) {
+    if (
+      state.text[scan] !== "]" ||
+      state.text[scan + 1] !== "(" ||
+      countPrecedingBackslashes(state.text, scan) % 2 === 1
+    ) {
+      continue;
+    }
+    let linkOpen = -1;
+    let bracketDepth = 1;
+    for (let back = scan - 1; back >= 0; back -= 1) {
+      const ch = state.text[back];
+      if (ch === "\n") break;
+      if (ch === "]" && countPrecedingBackslashes(state.text, back) % 2 === 0) {
+        bracketDepth += 1;
+      } else if (
+        ch === "[" &&
+        countPrecedingBackslashes(state.text, back) % 2 === 0
+      ) {
+        bracketDepth -= 1;
+        if (bracketDepth === 0) {
+          linkOpen = back;
+          break;
+        }
+      }
+    }
+    if (linkOpen === -1) continue;
+    let p = scan + 2;
+    let parenDepth = 0;
+    let inAngle = false;
+    let quote: string | null = null;
+    let closeParen = -1;
+    while (p < state.text.length) {
+      const ch = state.text[p];
+      if (ch === "\n") break;
+      if (ch === "\\" && p + 1 < state.text.length) {
+        p += 2;
+        continue;
+      }
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+        p += 1;
+        continue;
+      }
+      if (inAngle) {
+        if (ch === ">") inAngle = false;
+        p += 1;
+        continue;
+      }
+      if (ch === "<" && p === scan + 2) {
+        inAngle = true;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "(") {
+        parenDepth += 1;
+      } else if (ch === ")") {
+        if (parenDepth === 0) {
+          closeParen = p;
+          break;
+        }
+        parenDepth -= 1;
+      }
+      p += 1;
+    }
+    if (closeParen !== -1) {
+      destinationRanges.push({
+        linkOpen,
+        start: scan + 1,
+        end: closeParen + 1,
+      });
+      scan = closeParen;
+    }
+  }
+
+  const findDestinationContaining = (
+    idx: number,
+  ):
+    | {
+        readonly linkOpen: number;
+        readonly start: number;
+        readonly end: number;
+      }
+    | undefined =>
+    destinationRanges.find((range) => idx >= range.start && idx < range.end);
+
+  let i = 0;
+  while (i < state.text.length) {
+    const destAtI = findDestinationContaining(i);
+    if (destAtI !== undefined) {
+      i = destAtI.end;
+      continue;
+    }
+    if (state.text[i] !== "$") {
+      i += 1;
+      continue;
+    }
+    if (countPrecedingBackslashes(state.text, i) % 2 === 1) {
+      i += 1;
+      continue;
+    }
+    if (state.text[i + 1] === "$") {
+      while (i < state.text.length && state.text[i] === "$") {
+        i += 1;
+      }
+      continue;
+    }
+    const firstInner = state.text[i + 1];
+    if (
+      firstInner === undefined ||
+      firstInner === " " ||
+      firstInner === "\t" ||
+      firstInner === "\n"
+    ) {
+      i += 1;
+      continue;
+    }
+
+    let closeIdx = -1;
+    for (let j = i + 2; j < state.text.length; j += 1) {
+      const ch = state.text[j];
+      if (ch === "\n") break;
+      const destAtJ = findDestinationContaining(j);
+      if (destAtJ !== undefined) {
+        if (destAtJ.linkOpen < i) {
+          break;
+        }
+        j = destAtJ.end - 1;
+        continue;
+      }
+      if (ch !== "$") continue;
+      if (countPrecedingBackslashes(state.text, j) % 2 === 1) continue;
+      if (state.text[j + 1] === "$") continue;
+      const prevCh = state.text[j - 1];
+      if (prevCh === " " || prevCh === "\t") continue;
+      const afterCh = state.text[j + 1];
+      if (afterCh !== undefined && afterCh >= "0" && afterCh <= "9") continue;
+      closeIdx = j;
+      break;
+    }
+
+    if (closeIdx === -1) {
+      i += 1;
+      continue;
+    }
+
+    const inner = state.text.slice(i + 1, closeIdx);
+    if (
+      inner.length === 0 ||
+      inner.includes(marker) ||
+      /^\d[\d,.]*\s+[A-Za-z]{2,}/.test(inner)
+    ) {
+      i += 1;
+      continue;
+    }
+
+    changed = true;
+    if (i > cursor) {
+      textParts.push(state.text.slice(cursor, i));
+      for (let k = cursor; k < i; k += 1) {
+        outMeta.push(state.meta[k] ?? EMPTY_INLINE_META);
+        outGaps.push([...(state.gaps[k + 1] ?? EMPTY_MEDIA_GAP)]);
+      }
+    }
+    const tokenStartOut = outMeta.length;
+    for (let g = i + 1; g <= closeIdx; g += 1) {
+      appendGapItems(ensureGapAt(tokenStartOut), state.gaps[g]);
+    }
+    const mathId = mathCounter;
+    mathCounter += 1;
+    const token = protect(
+      inner,
+      fillMeta(inner.length, {
+        ...EMPTY_INLINE_META,
+        math: inner,
+        mathId,
+      }),
+    );
+    textParts.push(token.text);
+    for (const entry of token.meta) {
+      outMeta.push(entry);
+      outGaps.push([]);
+    }
+    appendGapItems(ensureGapAt(outMeta.length), state.gaps[closeIdx + 1]);
+    cursor = closeIdx + 1;
+    i = closeIdx + 1;
+  }
+
+  if (!changed) {
+    return state;
+  }
+  if (cursor < state.text.length) {
+    textParts.push(state.text.slice(cursor));
+    for (let k = cursor; k < state.text.length; k += 1) {
+      outMeta.push(state.meta[k] ?? EMPTY_INLINE_META);
+      outGaps.push([...(state.gaps[k + 1] ?? EMPTY_MEDIA_GAP)]);
+    }
+  }
+  return { text: textParts.join(""), meta: outMeta, gaps: outGaps };
+}
+
 function projectInlineMarkdown(raw: string): {
   readonly text: string;
   readonly inlineSpans: readonly ReaderInlineStyleSpan[];
+  readonly mediaAnchors: readonly RawLocalMediaAnchor[];
 } {
   const literals: {
     readonly text: string;
@@ -393,12 +790,10 @@ function projectInlineMarkdown(raw: string): {
     return { text: token, meta: fillMeta(token.length, EMPTY_INLINE_META) };
   };
 
-  let state: {
-    readonly text: string;
-    readonly meta: readonly InlineCharMeta[];
-  } = {
+  let state: InlineProjectionState = {
     text: raw,
     meta: fillMeta(raw.length, EMPTY_INLINE_META),
+    gaps: emptyGaps(raw.length),
   };
 
   state = applyRegexWithMeta(state, /(?<!\\)(`+)([^\n]+?)\1/g, (match) => {
@@ -408,25 +803,47 @@ function projectInlineMarkdown(raw: string): {
       fillMeta(body.length, { ...EMPTY_INLINE_META, code: true }),
     );
   });
+  state = protectInlineMathSpans(state, marker, protect);
   state = applyRegexWithMeta(state, /\\([\\`*_{}[\]()#+\-.!>~|])/g, (match) => {
     const escaped = match[1] ?? "";
     return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
   });
+  let nextMediaTokenId = 1;
   state = applyRegexWithMeta(
     state,
     /!\[([^\]]*)\]\([^)]*\)/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const alt = match[1] ?? "";
+      const openParenIdx = match.index + 2 + alt.length + 1;
+      const rawDestination = restoreLiteralsInString(
+        extractMarkdownLinkDestination(state.text, openParenIdx),
+        marker,
+        literals,
+      );
+      const mediaId = parseMediaRef(rawDestination);
+      const altGaps: PendingMediaRef[][] = matchGaps
+        .slice(2, 2 + alt.length + 1)
+        .map((g) => [...g]);
+      while (altGaps.length <= alt.length) {
+        altGaps.push([]);
+      }
+      if (mediaId !== null) {
+        const tokenId = nextMediaTokenId;
+        nextMediaTokenId += 1;
+        altGaps[0]?.push({ kind: "start", tokenId, mediaId });
+        altGaps[alt.length]?.push({ kind: "end", tokenId });
+      }
       return {
         text: alt,
         meta: matchMeta.slice(2, 2 + alt.length),
+        gaps: altGaps,
       };
     },
   );
   state = applyRegexWithMeta(
     state,
     /\[([^\]]+)\]\(([^)]*)\)/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const label = match[1] ?? "";
       const openParenIdx = match.index + 1 + label.length + 1;
       const rawDestination = restoreLiteralsInString(
@@ -436,31 +853,86 @@ function projectInlineMarkdown(raw: string): {
       );
       const safeHref = sanitizeReaderLinkHref(rawDestination);
       const slice = matchMeta.slice(1, 1 + label.length);
+      const labelGaps: (readonly PendingMediaRef[])[] = matchGaps
+        .slice(1, 1 + label.length + 1)
+        .map((g) => [...g]);
+      const headGap = [
+        ...(matchGaps[0] ?? EMPTY_MEDIA_GAP),
+        ...(labelGaps[0] ?? EMPTY_MEDIA_GAP),
+      ];
+      labelGaps[0] = headGap;
+      const tailGap = [...(labelGaps[label.length] ?? EMPTY_MEDIA_GAP)];
+      for (let g = 1 + label.length + 1; g < matchGaps.length; g += 1) {
+        appendGapItems(tailGap, matchGaps[g]);
+      }
+      labelGaps[label.length] = tailGap;
       return {
         text: label,
         meta:
           safeHref !== null ? overlayMeta(slice, { href: safeHref }) : slice,
+        gaps: labelGaps,
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /<sup>([^<\n]+?)<\/sup>/gi,
+    (match, matchMeta, matchGaps) => {
+      const inner = match[1] ?? "";
+      const innerStart = 5;
+      return {
+        text: inner,
+        meta: overlayMeta(
+          matchMeta.slice(innerStart, innerStart + inner.length),
+          { sup: true },
+        ),
+        gaps: matchGaps.slice(innerStart, innerStart + inner.length + 1),
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /<sub>([^<\n]+?)<\/sub>/gi,
+    (match, matchMeta, matchGaps) => {
+      const inner = match[1] ?? "";
+      const innerStart = 5;
+      return {
+        text: inner,
+        meta: overlayMeta(
+          matchMeta.slice(innerStart, innerStart + inner.length),
+          { sub: true },
+        ),
+        gaps: matchGaps.slice(innerStart, innerStart + inner.length + 1),
       };
     },
   );
   state = applyRegexWithMeta(
     state,
     /\*\*(?!\s)([^\n]*?\S)\*\*/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const inner = match[1] ?? "";
       return {
         text: inner,
         meta: overlayMeta(matchMeta.slice(2, 2 + inner.length), { bold: true }),
+        gaps: matchGaps.slice(2, 2 + inner.length + 1),
       };
     },
   );
   state = applyRegexWithMeta(
     state,
     /(^|[^\w])__(?!\s)([^\n]*?\S)__(?=[^\w]|$)/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const lead = match[1] ?? "";
       const inner = match[2] ?? "";
       const innerStart = lead.length + 2;
+      const mergedGaps: PendingMediaRef[][] = [];
+      for (let g = 0; g <= lead.length; g += 1) {
+        mergedGaps.push([...(matchGaps[g] ?? EMPTY_MEDIA_GAP)]);
+      }
+      appendGapItems(mergedGaps[lead.length] ?? [], matchGaps[innerStart]);
+      for (let g = 1; g <= inner.length; g += 1) {
+        mergedGaps.push([...(matchGaps[innerStart + g] ?? EMPTY_MEDIA_GAP)]);
+      }
       return {
         text: `${lead}${inner}`,
         meta: [
@@ -472,29 +944,39 @@ function projectInlineMarkdown(raw: string): {
             },
           ),
         ],
+        gaps: mergedGaps,
       };
     },
   );
   state = applyRegexWithMeta(
     state,
     /~~(?!\s)([^\n]*?\S)~~/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const inner = match[1] ?? "";
       return {
         text: inner,
         meta: overlayMeta(matchMeta.slice(2, 2 + inner.length), {
           strike: true,
         }),
+        gaps: matchGaps.slice(2, 2 + inner.length + 1),
       };
     },
   );
   state = applyRegexWithMeta(
     state,
     /(^|[^\w])\*(?!\s)([^*\n]*?[^*\s\n])\*(?=[^\w]|$)/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const lead = match[1] ?? "";
       const inner = match[2] ?? "";
       const innerStart = lead.length + 1;
+      const mergedGaps: PendingMediaRef[][] = [];
+      for (let g = 0; g <= lead.length; g += 1) {
+        mergedGaps.push([...(matchGaps[g] ?? EMPTY_MEDIA_GAP)]);
+      }
+      appendGapItems(mergedGaps[lead.length] ?? [], matchGaps[innerStart]);
+      for (let g = 1; g <= inner.length; g += 1) {
+        mergedGaps.push([...(matchGaps[innerStart + g] ?? EMPTY_MEDIA_GAP)]);
+      }
       return {
         text: `${lead}${inner}`,
         meta: [
@@ -506,16 +988,25 @@ function projectInlineMarkdown(raw: string): {
             },
           ),
         ],
+        gaps: mergedGaps,
       };
     },
   );
   state = applyRegexWithMeta(
     state,
     /(^|[^\w])_(?!\s)([^_\n]*?[^_\s\n])_(?=[^\w]|$)/g,
-    (match, matchMeta) => {
+    (match, matchMeta, matchGaps) => {
       const lead = match[1] ?? "";
       const inner = match[2] ?? "";
       const innerStart = lead.length + 1;
+      const mergedGaps: PendingMediaRef[][] = [];
+      for (let g = 0; g <= lead.length; g += 1) {
+        mergedGaps.push([...(matchGaps[g] ?? EMPTY_MEDIA_GAP)]);
+      }
+      appendGapItems(mergedGaps[lead.length] ?? [], matchGaps[innerStart]);
+      for (let g = 1; g <= inner.length; g += 1) {
+        mergedGaps.push([...(matchGaps[innerStart + g] ?? EMPTY_MEDIA_GAP)]);
+      }
       return {
         text: `${lead}${inner}`,
         meta: [
@@ -527,6 +1018,7 @@ function projectInlineMarkdown(raw: string): {
             },
           ),
         ],
+        gaps: mergedGaps,
       };
     },
   );
@@ -538,6 +1030,16 @@ function projectInlineMarkdown(raw: string): {
   if (literals.length > 0) {
     const textParts: string[] = [];
     const outMeta: InlineCharMeta[] = [];
+    const outGaps: PendingMediaRef[][] = [
+      [...(state.gaps[0] ?? EMPTY_MEDIA_GAP)],
+    ];
+    const ensureGapAt = (index: number): PendingMediaRef[] => {
+      while (outGaps.length <= index) {
+        outGaps.push([]);
+      }
+      return outGaps[index] ?? [];
+    };
+
     let searchFrom = 0;
     let found = state.text.indexOf(marker, searchFrom);
     while (found !== -1) {
@@ -554,6 +1056,7 @@ function projectInlineMarkdown(raw: string): {
         textParts.push(state.text.slice(searchFrom, endMarker + 1));
         for (let i = searchFrom; i <= endMarker; i += 1) {
           outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+          outGaps.push([...(state.gaps[i + 1] ?? EMPTY_MEDIA_GAP)]);
         }
         searchFrom = endMarker + 1;
         found = state.text.indexOf(marker, searchFrom);
@@ -563,13 +1066,19 @@ function projectInlineMarkdown(raw: string): {
         textParts.push(state.text.slice(searchFrom, found));
         for (let i = searchFrom; i < found; i += 1) {
           outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+          outGaps.push([...(state.gaps[i + 1] ?? EMPTY_MEDIA_GAP)]);
         }
+      }
+      for (let g = found + 1; g <= endMarker; g += 1) {
+        appendGapItems(ensureGapAt(outMeta.length), state.gaps[g]);
       }
       const outer = state.meta[found] ?? EMPTY_INLINE_META;
       textParts.push(literal.text);
       for (const item of literal.meta) {
         outMeta.push(mergeMeta(item, outer));
+        outGaps.push([]);
       }
+      appendGapItems(ensureGapAt(outMeta.length), state.gaps[endMarker + 1]);
       searchFrom = endMarker + 1;
       found = state.text.indexOf(marker, searchFrom);
     }
@@ -577,32 +1086,106 @@ function projectInlineMarkdown(raw: string): {
       textParts.push(state.text.slice(searchFrom));
       for (let i = searchFrom; i < state.text.length; i += 1) {
         outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+        outGaps.push([...(state.gaps[i + 1] ?? EMPTY_MEDIA_GAP)]);
       }
     }
-    state = { text: textParts.join(""), meta: outMeta };
+    state = { text: textParts.join(""), meta: outMeta, gaps: outGaps };
   }
 
   const trimmedStart = state.text.length - state.text.trimStart().length;
   const trimmedEnd = Math.max(trimmedStart, state.text.trimEnd().length);
   const finalText = state.text.slice(trimmedStart, trimmedEnd);
   const finalMeta = state.meta.slice(trimmedStart, trimmedEnd);
+
+  const startEntries: {
+    readonly tokenId: number;
+    readonly mediaId: string;
+    readonly localStart: number;
+  }[] = [];
+  const endByToken = new Map<number, number>();
+  for (let g = 0; g < state.gaps.length; g += 1) {
+    const bucket = state.gaps[g];
+    if (bucket === undefined || bucket.length === 0) continue;
+    const localOffset = Math.max(
+      0,
+      Math.min(finalText.length, g - trimmedStart),
+    );
+    for (const ref of bucket) {
+      if (ref.kind === "start") {
+        startEntries.push({
+          tokenId: ref.tokenId,
+          mediaId: ref.mediaId,
+          localStart: localOffset,
+        });
+      } else {
+        endByToken.set(ref.tokenId, localOffset);
+      }
+    }
+  }
+
+  const mediaAnchors: RawLocalMediaAnchor[] = startEntries.map((entry) => {
+    const localEnd = Math.max(
+      entry.localStart,
+      endByToken.get(entry.tokenId) ?? entry.localStart,
+    );
+    return {
+      mediaId: entry.mediaId,
+      alt: finalText.slice(entry.localStart, localEnd),
+      localOffset: entry.localStart,
+    };
+  });
+
   return {
     text: finalText,
     inlineSpans: buildLocalInlineSpans(finalMeta),
+    mediaAnchors,
   };
+}
+
+function isStandaloneMediaMarkdown(raw: string): boolean {
+  const stripped = raw
+    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .trim();
+  return stripped.length === 0;
 }
 
 function isHorizontalRule(trimmed: string): boolean {
   return /^(?:[-*_]\s*){3,}$/.test(trimmed);
 }
 
-/** Projects Markdown into deterministic UTF-16 blocks and plain text shared across web and Expo. */
+function findClosingDisplayMathIndex(
+  lines: readonly string[],
+  startIndex: number,
+): number {
+  for (let scan = startIndex + 1; scan < lines.length; scan += 1) {
+    if ((lines[scan] ?? "").trim() === "$$") {
+      return scan;
+    }
+  }
+  return -1;
+}
+
+/** Projects Markdown into deterministic UTF-16 blocks, plain text, and zero-drift side-channel media shared across web and Expo. */
 export function projectMarkdownToReaderText(
   markdown: string,
 ): ReaderProjection {
   const normalized = markdown.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   const rawBlocks: RawBlock[] = [];
+  const standaloneMedia: RawStandaloneMediaEntry[] = [];
+
+  const pushStandaloneMedia = (
+    anchors: readonly RawLocalMediaAnchor[],
+  ): void => {
+    for (const anchor of anchors) {
+      standaloneMedia.push({
+        mediaId: anchor.mediaId,
+        alt: anchor.alt,
+        afterRawBlockIndex: rawBlocks.length - 1,
+      });
+    }
+  };
 
   let index = 0;
   while (index < lines.length) {
@@ -614,11 +1197,13 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
     if (fenceMatch !== null) {
       const fence = fenceMatch[1] ?? "```";
       const fenceChar = fence[0] ?? "`";
       const fenceLen = fence.length;
+      const rawLang =
+        (fenceMatch[2] ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
       const codeLines: string[] = [];
       index += 1;
       while (index < lines.length) {
@@ -636,7 +1221,36 @@ export function projectMarkdownToReaderText(
       }
       const codeText = codeLines.join("\n").trimEnd();
       if (codeText.length > 0) {
-        rawBlocks.push({ kind: "code", text: codeText });
+        rawBlocks.push({
+          kind: "code",
+          ...(rawLang.length > 0 ? { language: rawLang } : {}),
+          text: codeText,
+        });
+      }
+      continue;
+    }
+
+    if (trimmed === "$$") {
+      const closingIdx = findClosingDisplayMathIndex(lines, index);
+      if (closingIdx !== -1) {
+        const mathBody = lines
+          .slice(index + 1, closingIdx)
+          .join("\n")
+          .trim();
+        index = closingIdx + 1;
+        if (mathBody.length > 0) {
+          rawBlocks.push({ kind: "math", text: mathBody });
+        }
+        continue;
+      }
+    }
+
+    const singleLineMathMatch = /^\$\$([^\n$]+?)\$\$$/.exec(trimmed);
+    if (singleLineMathMatch !== null) {
+      const mathBody = (singleLineMathMatch[1] ?? "").trim();
+      index += 1;
+      if (mathBody.length > 0) {
+        rawBlocks.push({ kind: "math", text: mathBody });
       }
       continue;
     }
@@ -654,7 +1268,12 @@ export function projectMarkdownToReaderText(
           ...(content.inlineSpans.length > 0
             ? { inlineSpans: content.inlineSpans }
             : {}),
+          ...(content.mediaAnchors.length > 0
+            ? { mediaAnchors: content.mediaAnchors, mediaPlacement: "inline" }
+            : {}),
         });
+      } else if (content.mediaAnchors.length > 0) {
+        pushStandaloneMedia(content.mediaAnchors);
       }
       index += 1;
       continue;
@@ -681,7 +1300,12 @@ export function projectMarkdownToReaderText(
           ...(quote.inlineSpans.length > 0
             ? { inlineSpans: quote.inlineSpans }
             : {}),
+          ...(quote.mediaAnchors.length > 0
+            ? { mediaAnchors: quote.mediaAnchors, mediaPlacement: "inline" }
+            : {}),
         });
+      } else if (quote.mediaAnchors.length > 0) {
+        pushStandaloneMedia(quote.mediaAnchors);
       }
       continue;
     }
@@ -697,7 +1321,12 @@ export function projectMarkdownToReaderText(
           ...(item.inlineSpans.length > 0
             ? { inlineSpans: item.inlineSpans }
             : {}),
+          ...(item.mediaAnchors.length > 0
+            ? { mediaAnchors: item.mediaAnchors, mediaPlacement: "inline" }
+            : {}),
         });
+      } else if (item.mediaAnchors.length > 0) {
+        pushStandaloneMedia(item.mediaAnchors);
       }
       index += 1;
       continue;
@@ -716,7 +1345,12 @@ export function projectMarkdownToReaderText(
           ...(item.inlineSpans.length > 0
             ? { inlineSpans: item.inlineSpans }
             : {}),
+          ...(item.mediaAnchors.length > 0
+            ? { mediaAnchors: item.mediaAnchors, mediaPlacement: "inline" }
+            : {}),
         });
+      } else if (item.mediaAnchors.length > 0) {
+        pushStandaloneMedia(item.mediaAnchors);
       }
       index += 1;
       continue;
@@ -725,10 +1359,14 @@ export function projectMarkdownToReaderText(
     const paragraphLines: string[] = [];
     while (index < lines.length) {
       const current = (lines[index] ?? "").trim();
+      const startsClosedDisplayMath =
+        current === "$$" && findClosingDisplayMathIndex(lines, index) !== -1;
       if (
         current.length === 0 ||
         isHorizontalRule(current) ||
         /^(`{3,}|~{3,})/.test(current) ||
+        startsClosedDisplayMath ||
+        /^\$\$[^\n$]+?\$\$$/.test(current) ||
         /^#{1,6}\s+/.test(current) ||
         current.startsWith(">") ||
         /^[-*+]\s+/.test(current) ||
@@ -739,21 +1377,62 @@ export function projectMarkdownToReaderText(
       paragraphLines.push(current);
       index += 1;
     }
-    const paragraph = projectInlineMarkdown(paragraphLines.join(" "));
+    if (paragraphLines.length === 0) {
+      paragraphLines.push(trimmed);
+      index += 1;
+    }
+    const rawParagraph = paragraphLines.join(" ");
+    const paragraph = projectInlineMarkdown(rawParagraph);
     if (paragraph.text.length > 0) {
+      const placement: "block" | "inline" =
+        paragraph.mediaAnchors.length > 0 &&
+        isStandaloneMediaMarkdown(rawParagraph)
+          ? "block"
+          : "inline";
       rawBlocks.push({
         kind: "paragraph",
         text: paragraph.text,
         ...(paragraph.inlineSpans.length > 0
           ? { inlineSpans: paragraph.inlineSpans }
           : {}),
+        ...(paragraph.mediaAnchors.length > 0
+          ? { mediaAnchors: paragraph.mediaAnchors, mediaPlacement: placement }
+          : {}),
       });
+    } else if (paragraph.mediaAnchors.length > 0) {
+      pushStandaloneMedia(paragraph.mediaAnchors);
     }
   }
 
+  const standaloneByAfterBlock = new Map<number, RawStandaloneMediaEntry[]>();
+  for (const entry of standaloneMedia) {
+    const list = standaloneByAfterBlock.get(entry.afterRawBlockIndex) ?? [];
+    list.push(entry);
+    standaloneByAfterBlock.set(entry.afterRawBlockIndex, list);
+  }
+
   const blocks: ReaderBlock[] = [];
+  const media: ReaderMediaSlot[] = [];
   const parts: string[] = [];
   let cursor = 0;
+
+  const flushStandaloneAfter = (afterIndex: number, anchorOffset: number) => {
+    const entries = standaloneByAfterBlock.get(afterIndex);
+    if (entries === undefined) return;
+    for (const entry of entries) {
+      media.push({
+        id: `media-${media.length}`,
+        mediaId: entry.mediaId,
+        alt: entry.alt,
+        anchorOffset,
+        blockId: null,
+        afterBlockIndex: afterIndex,
+        placement: "block",
+      });
+    }
+  };
+
+  flushStandaloneAfter(-1, 0);
 
   for (let blockIdx = 0; blockIdx < rawBlocks.length; blockIdx += 1) {
     const raw = rawBlocks[blockIdx];
@@ -774,12 +1453,14 @@ export function projectMarkdownToReaderText(
             endOffset: startOffset + span.endOffset,
           }))
         : undefined;
+    const blockId = `block-${blockIdx}`;
     blocks.push({
-      id: `block-${blockIdx}`,
+      id: blockId,
       kind: raw.kind,
       ...(raw.level !== undefined ? { level: raw.level } : {}),
       ...(raw.ordered !== undefined ? { ordered: raw.ordered } : {}),
       ...(raw.orderIndex !== undefined ? { orderIndex: raw.orderIndex } : {}),
+      ...(raw.language !== undefined ? { language: raw.language } : {}),
       text: raw.text,
       startOffset,
       endOffset,
@@ -787,11 +1468,247 @@ export function projectMarkdownToReaderText(
         ? { inlineSpans: globalInlineSpans }
         : {}),
     });
+    if (raw.mediaAnchors !== undefined && raw.mediaAnchors.length > 0) {
+      const placement = raw.mediaPlacement ?? "inline";
+      for (const anchor of raw.mediaAnchors) {
+        media.push({
+          id: `media-${media.length}`,
+          mediaId: anchor.mediaId,
+          alt: anchor.alt,
+          anchorOffset: startOffset + anchor.localOffset,
+          blockId,
+          afterBlockIndex: blockIdx,
+          placement,
+        });
+      }
+    }
+    flushStandaloneAfter(blockIdx, endOffset);
   }
 
   return {
     plainText: parts.join(""),
     blocks,
+    media,
+  };
+}
+
+function inlineSpansParityEqual(
+  a: readonly ReaderInlineStyleSpan[] | undefined,
+  b: readonly ReaderInlineStyleSpan[] | undefined,
+): boolean {
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    const sa = listA[i];
+    const sb = listB[i];
+    if (sa === undefined || sb === undefined) return false;
+    if (
+      sa.startOffset !== sb.startOffset ||
+      sa.endOffset !== sb.endOffset ||
+      sa.bold !== sb.bold ||
+      sa.italic !== sb.italic ||
+      sa.strike !== sb.strike ||
+      sa.code !== sb.code ||
+      sa.sup !== sb.sup ||
+      sa.sub !== sb.sub ||
+      sa.math !== sb.math ||
+      sa.href !== sb.href
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Returns true when two ReaderProjections have byte-identical plainText, block boundaries, and inline spans. */
+export function areProjectionsParityEqual(
+  before: ReaderProjection,
+  after: ReaderProjection,
+): boolean {
+  if (before.plainText !== after.plainText) return false;
+  if (before.blocks.length !== after.blocks.length) return false;
+  for (let i = 0; i < before.blocks.length; i += 1) {
+    const ba = before.blocks[i];
+    const bb = after.blocks[i];
+    if (ba === undefined || bb === undefined) return false;
+    if (
+      ba.id !== bb.id ||
+      ba.kind !== bb.kind ||
+      ba.level !== bb.level ||
+      ba.ordered !== bb.ordered ||
+      ba.orderIndex !== bb.orderIndex ||
+      ba.language !== bb.language ||
+      ba.startOffset !== bb.startOffset ||
+      ba.endOffset !== bb.endOffset ||
+      ba.text !== bb.text ||
+      !inlineSpansParityEqual(ba.inlineSpans, bb.inlineSpans)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Throws when two ReaderProjections diverge in plainText, block offsets, or inline spans. */
+export function assertProjectionParity(
+  before: ReaderProjection,
+  after: ReaderProjection,
+): void {
+  if (before.plainText !== after.plainText) {
+    throw new Error(
+      `ReaderProjection parity mismatch: plainText length ${before.plainText.length} vs ${after.plainText.length}`,
+    );
+  }
+  if (before.blocks.length !== after.blocks.length) {
+    throw new Error(
+      `ReaderProjection parity mismatch: block count ${before.blocks.length} vs ${after.blocks.length}`,
+    );
+  }
+  for (let i = 0; i < before.blocks.length; i += 1) {
+    const ba = before.blocks[i];
+    const bb = after.blocks[i];
+    if (ba === undefined || bb === undefined) {
+      throw new Error(`ReaderProjection parity mismatch at block ${i}`);
+    }
+    if (
+      ba.id !== bb.id ||
+      ba.kind !== bb.kind ||
+      ba.level !== bb.level ||
+      ba.ordered !== bb.ordered ||
+      ba.orderIndex !== bb.orderIndex ||
+      ba.language !== bb.language ||
+      ba.startOffset !== bb.startOffset ||
+      ba.endOffset !== bb.endOffset ||
+      ba.text !== bb.text ||
+      !inlineSpansParityEqual(ba.inlineSpans, bb.inlineSpans)
+    ) {
+      throw new Error(
+        `ReaderProjection parity mismatch at block ${ba.id} (${ba.startOffset}..${ba.endOffset})`,
+      );
+    }
+  }
+}
+
+/** Splits a ReaderBlock around anchored media slots for shared Web and iOS rendering. */
+export function segmentReaderBlock(
+  block: ReaderBlock,
+  mediaSlots: readonly ReaderMediaSlot[],
+): readonly ReaderBlockMediaSegment[] {
+  const attached = mediaSlots
+    .filter((slot) => slot.blockId === block.id)
+    .toSorted((a, b) => a.anchorOffset - b.anchorOffset);
+
+  if (attached.length === 0) {
+    return [
+      {
+        kind: "text",
+        startOffset: block.startOffset,
+        endOffset: block.endOffset,
+        text: block.text,
+      },
+    ];
+  }
+
+  const segments: ReaderBlockMediaSegment[] = [];
+  let cursor = block.startOffset;
+
+  for (const slot of attached) {
+    const slotStart = Math.max(
+      cursor,
+      Math.min(block.endOffset, slot.anchorOffset),
+    );
+    if (slotStart > cursor) {
+      segments.push({
+        kind: "text",
+        startOffset: cursor,
+        endOffset: slotStart,
+        text: block.text.slice(
+          cursor - block.startOffset,
+          slotStart - block.startOffset,
+        ),
+      });
+    }
+    const slotEnd = Math.min(block.endOffset, slotStart + slot.alt.length);
+    segments.push({
+      kind: "media",
+      slot,
+      startOffset: slotStart,
+      endOffset: slotEnd,
+    });
+    cursor = Math.max(cursor, slotEnd);
+  }
+
+  if (cursor < block.endOffset) {
+    segments.push({
+      kind: "text",
+      startOffset: cursor,
+      endOffset: block.endOffset,
+      text: block.text.slice(
+        cursor - block.startOffset,
+        block.endOffset - block.startOffset,
+      ),
+    });
+  }
+
+  return segments;
+}
+
+/** Builds a bidirectional offset map between Reader plainText and native UITextView text containing U+FFFC attachments. */
+export function buildAttachmentOffsetMap(
+  plainTextLength: number,
+  attachmentPlainOffsets: readonly number[],
+): AttachmentOffsetMap {
+  const safeLen = Math.max(0, plainTextLength);
+  const sorted = attachmentPlainOffsets
+    .map((offset) => Math.max(0, Math.min(safeLen, offset)))
+    .toSorted((a, b) => a - b);
+  const nativeTextLength = safeLen + sorted.length;
+
+  const plainOffsetToNative = (plainOffset: number): number => {
+    const clamped = Math.max(0, Math.min(safeLen, plainOffset));
+    let inserted = 0;
+    for (const offset of sorted) {
+      if (offset <= clamped) {
+        inserted += 1;
+      } else {
+        break;
+      }
+    }
+    return clamped + inserted;
+  };
+
+  const nativeOffsetToPlain = (nativeOffset: number): number => {
+    const clamped = Math.max(0, Math.min(nativeTextLength, nativeOffset));
+    let attachmentsBefore = 0;
+    for (let idx = 0; idx < sorted.length; idx += 1) {
+      const plainPos = sorted[idx];
+      if (plainPos === undefined) break;
+      const nativePos = plainPos + idx;
+      if (nativePos < clamped) {
+        attachmentsBefore += 1;
+      } else {
+        break;
+      }
+    }
+    return Math.max(0, Math.min(safeLen, clamped - attachmentsBefore));
+  };
+
+  const nativeRangeToPlainRange = (
+    nativeStart: number,
+    nativeEnd: number,
+  ): { readonly startOffset: number; readonly endOffset: number } => {
+    const startOffset = nativeOffsetToPlain(Math.min(nativeStart, nativeEnd));
+    const endOffset = nativeOffsetToPlain(Math.max(nativeStart, nativeEnd));
+    return { startOffset, endOffset: Math.max(startOffset, endOffset) };
+  };
+
+  return {
+    plainTextLength: safeLen,
+    nativeTextLength,
+    plainOffsetToNative,
+    nativeOffsetToPlain,
+    nativeRangeToPlainRange,
   };
 }
 

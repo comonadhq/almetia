@@ -23,6 +23,7 @@ export type LossyMarkdownReason =
   | "tilde_fence"
   | "image"
   | "html"
+  | "math"
   | "footnote"
   | "reference_link"
   | "task_list";
@@ -47,6 +48,9 @@ interface ScannedMarkdownLine {
 
 const IMAGE_RE = /!\[[\s\S]*?\]\([^)\n]+\)|!\[[\s\S]*?\]\[[^\]]*\]/;
 const RAW_HTML_TAG_RE = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/;
+const DISPLAY_MATH_RE = /\$\$[\s\S]+?\$\$/;
+const INLINE_MATH_CANDIDATE_RE = /\$([^\s$\n](?:[^$\n]*?[^\s$\n])?)\$/g;
+const CURRENCY_MATH_RE = /^\d[\d,.]*\s+[A-Za-z]{2,}/;
 const FOOTNOTE_REF_RE = /\[\^[^\]\s]+\]/;
 const REF_LINK_DEF_RE = /^(?: {0,3}> ?)*[ ]{0,3}\[[^\]^][^\]]*\]:[ \t]+\S+/;
 const TASK_LIST_RE =
@@ -417,6 +421,15 @@ export function detectLossyMarkdown(
   if (RAW_HTML_TAG_RE.test(sanitized) || hasRawHtmlComment(sanitized)) {
     return "html";
   }
+  if (DISPLAY_MATH_RE.test(sanitized)) {
+    return "math";
+  }
+  for (const match of sanitized.matchAll(INLINE_MATH_CANDIDATE_RE)) {
+    const body = match[1];
+    if (body !== undefined && !CURRENCY_MATH_RE.test(body)) {
+      return "math";
+    }
+  }
 
   return null;
 }
@@ -431,6 +444,8 @@ export function formatLossyMarkdownNotice(reason: LossyMarkdownReason): string {
       return "Opened in raw Markdown to keep image syntax intact. Switching to rich mode flattens image syntax on edit.";
     case "html":
       return "Opened in raw Markdown to keep raw HTML intact. Switching to rich mode drops or converts raw HTML on edit.";
+    case "math":
+      return "Opened in raw Markdown to keep LaTeX math syntax intact. Switching to rich mode alters LaTeX underscores and backslashes on edit.";
     case "footnote":
       return "Opened in raw Markdown to keep footnotes intact. Switching to rich mode removes footnote syntax on edit.";
     case "reference_link":
@@ -454,6 +469,8 @@ export function formatLossySwitchWarning(reason: LossyMarkdownReason): string {
       return "Rich mode cannot preserve Markdown image syntax and will flatten images to alt text when you edit. Stay in raw Markdown to keep image syntax intact.";
     case "html":
       return "Rich mode strips or converts raw HTML tags when you edit. Stay in raw Markdown to keep raw HTML intact.";
+    case "math":
+      return "Rich mode alters LaTeX math underscores and backslashes when you edit. Stay in raw Markdown to keep math formulas intact.";
     case "footnote":
       return "Rich mode removes footnote syntax when you edit. Stay in raw Markdown to keep footnotes intact.";
     case "reference_link":

@@ -5,6 +5,9 @@ export default defineConfig({
   runtime: "node-22",
   dirs: ["./src/trigger"],
   maxDuration: 300,
+  build: {
+    external: ["@resvg/resvg-wasm", "geist", "katex"],
+  },
   retries: {
     enabledInDev: true,
     default: {

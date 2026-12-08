@@ -53,6 +53,7 @@ import {
   type ViewItems,
 } from "@/lib/latest-request";
 import { formatCount } from "@/lib/portal-m2";
+import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 
 const PROJECT_TABS: readonly {
   readonly value: ProjectStatus;
@@ -65,10 +66,12 @@ const PROJECT_TABS: readonly {
 function ProjectSummaryCard({
   project,
   updating,
+  resolveMediaUrl,
   onToggleArchive,
 }: {
   readonly project: ProjectSummary;
   readonly updating: boolean;
+  readonly resolveMediaUrl: (mediaId: string) => string | null;
   readonly onToggleArchive: (project: ProjectSummary) => void;
 }) {
   return (
@@ -99,6 +102,7 @@ function ProjectSummaryCard({
           <MarkdownContent
             content={project.descriptionMarkdown}
             variant="compact"
+            resolveMediaUrl={resolveMediaUrl}
             className="line-clamp-2 text-sm text-muted-foreground"
           />
         ) : null}
@@ -295,6 +299,9 @@ export default function ProjectsPage() {
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<ProjectStatus>("active"),
   );
+  const resolveMediaUrl = useResolvedMarkdownMedia(
+    loadedProjects.items.map((project) => project.descriptionMarkdown),
+  );
 
   const loadProjectsForTab = useCallback(
     async (status: ProjectStatus) => {
@@ -454,6 +461,7 @@ export default function ProjectsPage() {
                       <ProjectSummaryCard
                         project={project}
                         updating={updatingId === project.id}
+                        resolveMediaUrl={resolveMediaUrl}
                         onToggleArchive={(target) =>
                           void handleToggleArchive(target)
                         }
