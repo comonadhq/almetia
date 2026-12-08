@@ -1294,6 +1294,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           url: urlCheck.url,
           title: activeTab.title,
           documentId: existingDoc?.id ?? null,
+          mode: pageAsSeen ? "page_as_seen" : "url_only",
           text: trimmedText,
           note: trimmedNote,
           projectId: chosenProjectId,

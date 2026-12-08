@@ -16,6 +16,7 @@ import {
   derivePortalBaseUrl,
   ExtensionApiError,
   type ExtensionConfig,
+  ExtensionPreferencesSchema,
   type FetchLike,
   findDocumentByUrl,
   getCaptureDetail,
@@ -23,6 +24,7 @@ import {
   isRetryableCaptureError,
   listProjects,
   normalizeBaseUrl,
+  STORAGE_KEY_PREFERENCES,
   STORAGE_KEY_PROJECTS_CACHE,
   validateClippableUrl,
 } from "./lib/clipper";
@@ -347,6 +349,18 @@ export function createBackgroundController(deps: BackgroundDeps) {
     deps.captureTabDomAndMedia ??
     ((tabId: number, pageUrl: string) =>
       captureTabDomAndMediaViaScripting(deps.api, tabId, pageUrl));
+
+  async function resolveDefaultCaptureMode(): Promise<
+    "page_as_seen" | "url_only"
+  > {
+    const raw = await deps.api.storage.local.get(STORAGE_KEY_PREFERENCES);
+    const parsed = ExtensionPreferencesSchema.safeParse(
+      raw[STORAGE_KEY_PREFERENCES],
+    );
+    return parsed.success && !parsed.data.pageAsSeenDefault
+      ? "url_only"
+      : "page_as_seen";
+  }
 
   async function recoverLapsedAuthIfNeeded(
     config: ExtensionConfig,
@@ -948,7 +962,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
       tabId: msg.tabId,
       url: msg.url,
       title: msg.title,
-      mode: msg.mode ?? "page_as_seen",
+      mode: msg.mode ?? (await resolveDefaultCaptureMode()),
       projectId: msg.projectId ?? null,
       selectionText: msg.text,
       note: msg.note,
@@ -1207,7 +1221,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
         tabId: tab?.id,
         url: targetUrl,
         title: tab?.title,
-        mode: "page_as_seen",
+        mode: await resolveDefaultCaptureMode(),
       });
       return;
     }
@@ -1271,7 +1285,7 @@ export function createBackgroundController(deps: BackgroundDeps) {
       tabId: activeTab.id,
       url: activeTab.url,
       title: activeTab.title,
-      mode: "page_as_seen",
+      mode: await resolveDefaultCaptureMode(),
     });
   }
 

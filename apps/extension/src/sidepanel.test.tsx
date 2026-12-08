@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { type FetchLike, STORAGE_KEY_CONFIG } from "./lib/clipper";
+import {
+  type FetchLike,
+  STORAGE_KEY_CONFIG,
+  STORAGE_KEY_PREFERENCES,
+} from "./lib/clipper";
 import { STORAGE_KEY_OFFLINE_QUEUE } from "./lib/offline-queue";
 import { cleanup, render, screen, userEvent, waitFor } from "./test/setup";
 
@@ -531,5 +535,62 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
     expect(
       readFieldValue(screen.getByPlaceholderText("Optional note...")),
     ).toBe("Note for Page B");
+  });
+
+  test("forwards url_only capture mode in background Highlight save message when page_as_seen is disabled", async () => {
+    const prevFetch = globalThis.fetch;
+    Reflect.set(globalThis, "fetch", async (input: unknown) => {
+      const url = typeof input === "string" ? input : String(input);
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ documents: [], nextCursor: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      const mock = installSidepanelMock({
+        [STORAGE_KEY_CONFIG]: {
+          apiBaseUrl: "https://api.almetia.com",
+          token: "alm_pat_bg_mode_check",
+        },
+        [STORAGE_KEY_PREFERENCES]: {
+          pageAsSeenDefault: false,
+          lastProjectId: null,
+          defaultReadingStatus: "inbox",
+        },
+      });
+
+      render(<ClipperSidepanel />);
+      await waitFor(() => {
+        expect(screen.getByText("Deep Work Essay")).toBeTruthy();
+      });
+
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("tab", { name: /Highlights/i }));
+      await user.type(
+        screen.getByPlaceholderText("Paste or select a passage..."),
+        "Highlight under URL-only mode",
+      );
+      await user.click(screen.getByRole("button", { name: "Save highlight" }));
+
+      await waitFor(() => {
+        expect(mock.messagesSent).toContainEqual(
+          expect.objectContaining({
+            type: "almetia:create_highlight",
+            mode: "url_only",
+            text: "Highlight under URL-only mode",
+            standalone: false,
+          }),
+        );
+      });
+    } finally {
+      Reflect.set(globalThis, "fetch", prevFetch);
+    }
   });
 });
