@@ -2275,4 +2275,61 @@ describe("@almetia/domain-ingestion", () => {
       ),
     ).toBe("Cover");
   });
+
+  test("resolves and sanitizes CommonMark reference-style images while preserving shared link definitions", () => {
+    const signedUrl =
+      "https://cdn.example/figure(2026).png?signature=exact-request-target";
+    const sharedUrl = "https://cdn.example/shared.png";
+    const collapsedUrl = "https://cdn.example/collapsed.png";
+    const shortcutUrl = "https://cdn.example/shortcut.png";
+    const md = [
+      "🐝 Intro",
+      "",
+      "![Figure][FIG  1]",
+      "",
+      "![Collapsed][]",
+      "",
+      "![Shortcut]",
+      "",
+      "See [the link][shared] and ![Shared][shared].",
+      "",
+      "![Bad][xss]",
+      "",
+      `[fig 1]: <${signedUrl}>`,
+      `[collapsed]: ${collapsedUrl}`,
+      `[shortcut]: ${shortcutUrl}`,
+      `[shared]: ${sharedUrl}`,
+      "[xss]: javascript:alert(1)",
+      "",
+      "After.",
+    ].join("\n");
+
+    expect(extractMarkdownImageUrls(md)).toEqual([
+      signedUrl,
+      collapsedUrl,
+      shortcutUrl,
+      sharedUrl,
+    ]);
+
+    const cleaned = sanitizeMarkdown(md);
+    expect(cleaned).not.toContain("javascript:");
+    expect(cleaned).not.toContain("[fig 1]:");
+    expect(cleaned).not.toContain("[collapsed]:");
+    expect(cleaned).not.toContain("[shortcut]:");
+    expect(cleaned).toContain(`[shared]: ${sharedUrl}`);
+    expect(cleaned).toContain("See [the link][shared]");
+    expect(extractMarkdownImageUrls(cleaned)).toEqual([
+      signedUrl,
+      collapsedUrl,
+      shortcutUrl,
+      sharedUrl,
+    ]);
+
+    const mediaRef = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const rewritten = rewriteMarkdownImageUrls(
+      cleaned,
+      new Map([[signedUrl, mediaRef]]),
+    );
+    expect(rewritten).toContain(`![Figure](${mediaRef})`);
+  });
 });

@@ -489,6 +489,8 @@ export interface CommonMarkImageOccurrence {
   readonly destStart: number;
   readonly destEnd: number;
   readonly angleBracketed: boolean;
+  readonly isReference?: boolean;
+  readonly title?: string;
 }
 
 export interface CommonMarkCodeRange {
@@ -566,10 +568,67 @@ function decodeCharacterReferenceToken(ref: PendingCharacterReference): string {
   }
 }
 
+function normalizeCommonMarkIdentifier(raw: string): string {
+  return raw
+    .replace(/[\t\n\r ]+/g, " ")
+    .trim()
+    .toLowerCase()
+    .toUpperCase();
+}
+
+function formatNormalizedImageTitle(rawTitle: string): string {
+  const singleLine = rawTitle.replace(/\r?\n/g, " ");
+  if (singleLine.startsWith("(") && singleLine.endsWith(")")) {
+    const inner = singleLine
+      .slice(1, -1)
+      .replace(/(^|[^\\])"/g, '$1\\"')
+      .replace(/(^|[^\\])\)/g, "$1\\)");
+    return `"${inner}"`;
+  }
+  return singleLine.replace(/(^|[^\\])\)/g, "$1\\)");
+}
+
+interface ParsedCommonMarkDefinition {
+  readonly id: string;
+  readonly url: string;
+  readonly title: string | null;
+  readonly rawStart: number;
+  readonly rawEnd: number;
+  readonly destStart: number;
+  readonly destEnd: number;
+  readonly angleBracketed: boolean;
+  readonly topLevel: boolean;
+}
+
+interface ParsedCommonMarkInlineImage {
+  readonly kind: "inline";
+  readonly url: string;
+  readonly fullStart: number;
+  readonly fullEnd: number;
+  readonly labelEnd: number;
+  readonly destStart: number;
+  readonly destEnd: number;
+  readonly angleBracketed: boolean;
+}
+
+interface ParsedCommonMarkReferenceImage {
+  readonly kind: "reference";
+  readonly refId: string;
+  readonly fullStart: number;
+  readonly fullEnd: number;
+  readonly labelEnd: number;
+}
+
+type ParsedCommonMarkImage =
+  ParsedCommonMarkInlineImage | ParsedCommonMarkReferenceImage;
+
 interface PendingCommonMarkImage {
   readonly kind: "image";
   readonly fullStart: number;
   labelEnd: number;
+  labelText: string | null;
+  refString: string | null;
+  hasResource: boolean;
   destStart: number;
   destEnd: number;
   angleBracketed: boolean;
@@ -577,29 +636,101 @@ interface PendingCommonMarkImage {
   readonly urlParts: string[];
 }
 
-type CommonMarkInlineFrame = PendingCommonMarkImage | { readonly kind: "link" };
+interface PendingCommonMarkLink {
+  readonly kind: "link";
+  labelText: string | null;
+  refString: string | null;
+  hasResource: boolean;
+}
 
-export function scanCommonMarkImageOccurrences(
-  markdown: string,
-  options?: {
-    readonly includeSchemes?: readonly string[];
-  },
-): readonly CommonMarkImageOccurrence[] {
-  const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
-  const occurrences: CommonMarkImageOccurrence[] = [];
+interface PendingCommonMarkDefinition {
+  readonly rawStart: number;
+  readonly topLevel: boolean;
+  labelId: string;
+  destStart: number;
+  destEnd: number;
+  angleBracketed: boolean;
+  hasDest: boolean;
+  title: string | null;
+  readonly urlParts: string[];
+}
+
+type CommonMarkInlineFrame = PendingCommonMarkImage | PendingCommonMarkLink;
+
+function parseCommonMarkImageGraph(markdown: string): {
+  readonly definitions: ReadonlyMap<string, ParsedCommonMarkDefinition>;
+  readonly images: readonly ParsedCommonMarkImage[];
+  readonly referencedByLinkIds: ReadonlySet<string>;
+} {
   const { events, offsetShift } = tokenizeCommonMark(markdown);
+  const definitions = new Map<string, ParsedCommonMarkDefinition>();
+  const images: ParsedCommonMarkImage[] = [];
+  const referencedByLinkIds = new Set<string>();
   const stack: CommonMarkInlineFrame[] = [];
+  let containerDepth = 0;
   let activeImageDest: PendingCommonMarkImage | null = null;
+  let activeDef: PendingCommonMarkDefinition | null = null;
   let inDestString = false;
   let pendingRef: PendingCharacterReference | null = null;
 
+  const pushDestPart = (part: string) => {
+    if (activeImageDest !== null) {
+      activeImageDest.urlParts.push(part);
+    } else if (activeDef !== null) {
+      activeDef.urlParts.push(part);
+    }
+  };
+
   for (const [kind, token, ctx] of events) {
     if (kind === "enter") {
-      if (token.type === "image") {
+      if (
+        token.type === "blockQuote" ||
+        token.type === "listOrdered" ||
+        token.type === "listUnordered"
+      ) {
+        containerDepth += 1;
+      } else if (token.type === "definition") {
+        activeDef = {
+          rawStart: token.start.offset + offsetShift,
+          topLevel: containerDepth === 0,
+          labelId: "",
+          destStart: -1,
+          destEnd: -1,
+          angleBracketed: false,
+          hasDest: false,
+          title: null,
+          urlParts: [],
+        };
+      } else if (token.type === "definitionLabelString" && activeDef !== null) {
+        activeDef.labelId = normalizeCommonMarkIdentifier(
+          ctx.sliceSerialize(token),
+        );
+      } else if (token.type === "definitionDestination" && activeDef !== null) {
+        activeDef.destStart = token.start.offset + offsetShift;
+        activeDef.destEnd = token.end.offset + offsetShift;
+        activeDef.angleBracketed = false;
+        activeDef.hasDest = true;
+        activeDef.urlParts.length = 0;
+      } else if (
+        token.type === "definitionDestinationLiteral" &&
+        activeDef !== null
+      ) {
+        activeDef.angleBracketed = true;
+      } else if (
+        token.type === "definitionDestinationString" &&
+        activeDef !== null
+      ) {
+        inDestString = true;
+      } else if (token.type === "definitionTitle" && activeDef !== null) {
+        activeDef.title = formatNormalizedImageTitle(ctx.sliceSerialize(token));
+      } else if (token.type === "image") {
         stack.push({
           kind: "image",
           fullStart: token.start.offset + offsetShift,
           labelEnd: -1,
+          labelText: null,
+          refString: null,
+          hasResource: false,
           destStart: -1,
           destEnd: -1,
           angleBracketed: false,
@@ -607,11 +738,31 @@ export function scanCommonMarkImageOccurrences(
           urlParts: [],
         });
       } else if (token.type === "link") {
-        stack.push({ kind: "link" });
+        stack.push({
+          kind: "link",
+          labelText: null,
+          refString: null,
+          hasResource: false,
+        });
       } else if (token.type === "label") {
         const top = stack[stack.length - 1];
         if (top?.kind === "image" && top.labelEnd === -1) {
           top.labelEnd = token.end.offset - 1 + offsetShift;
+        }
+      } else if (token.type === "labelText") {
+        const top = stack[stack.length - 1];
+        if (top !== undefined && top.labelText === null) {
+          top.labelText = ctx.sliceSerialize(token);
+        }
+      } else if (token.type === "referenceString") {
+        const top = stack[stack.length - 1];
+        if (top !== undefined) {
+          top.refString = ctx.sliceSerialize(token);
+        }
+      } else if (token.type === "resource") {
+        const top = stack[stack.length - 1];
+        if (top !== undefined) {
+          top.hasResource = true;
         }
       } else if (token.type === "resourceDestination") {
         const top = stack[stack.length - 1];
@@ -633,11 +784,14 @@ export function scanCommonMarkImageOccurrences(
         activeImageDest !== null
       ) {
         inDestString = true;
-      } else if (inDestString && activeImageDest !== null) {
+      } else if (
+        inDestString &&
+        (activeImageDest !== null || activeDef !== null)
+      ) {
         if (token.type === "data" && pendingRef === null) {
-          activeImageDest.urlParts.push(ctx.sliceSerialize(token));
+          pushDestPart(ctx.sliceSerialize(token));
         } else if (token.type === "characterEscapeValue") {
-          activeImageDest.urlParts.push(ctx.sliceSerialize(token));
+          pushDestPart(ctx.sliceSerialize(token));
         } else if (token.type === "characterReference") {
           pendingRef = {
             kind: "named",
@@ -663,36 +817,67 @@ export function scanCommonMarkImageOccurrences(
       }
     } else if (kind === "exit") {
       if (
+        token.type === "blockQuote" ||
+        token.type === "listOrdered" ||
+        token.type === "listUnordered"
+      ) {
+        containerDepth = Math.max(0, containerDepth - 1);
+      } else if (
         token.type === "characterReference" &&
         inDestString &&
-        activeImageDest !== null &&
-        pendingRef !== null
+        pendingRef !== null &&
+        (activeImageDest !== null || activeDef !== null)
       ) {
-        activeImageDest.urlParts.push(
-          decodeCharacterReferenceToken(pendingRef),
-        );
+        pushDestPart(decodeCharacterReferenceToken(pendingRef));
         pendingRef = null;
-      } else if (token.type === "resourceDestinationString") {
+      } else if (
+        token.type === "resourceDestinationString" ||
+        token.type === "definitionDestinationString"
+      ) {
         inDestString = false;
         pendingRef = null;
       } else if (token.type === "resourceDestination") {
         activeImageDest = null;
+      } else if (token.type === "definition" && activeDef !== null) {
+        if (
+          activeDef.labelId.length > 0 &&
+          activeDef.hasDest &&
+          !definitions.has(activeDef.labelId)
+        ) {
+          definitions.set(activeDef.labelId, {
+            id: activeDef.labelId,
+            url: activeDef.urlParts.join(""),
+            title: activeDef.title,
+            rawStart: activeDef.rawStart,
+            rawEnd: token.end.offset + offsetShift,
+            destStart: activeDef.destStart,
+            destEnd: activeDef.destEnd,
+            angleBracketed: activeDef.angleBracketed,
+            topLevel: activeDef.topLevel,
+          });
+        }
+        activeDef = null;
       } else if (token.type === "link") {
         const top = stack[stack.length - 1];
-        if (top?.kind === "link") stack.pop();
+        if (top?.kind === "link") {
+          stack.pop();
+          if (!top.hasResource) {
+            const rawId = top.refString ?? top.labelText;
+            if (rawId !== null && rawId.length > 0) {
+              referencedByLinkIds.add(normalizeCommonMarkIdentifier(rawId));
+            }
+          }
+        }
       } else if (token.type === "image") {
         const top = stack[stack.length - 1];
         if (top?.kind === "image") {
           stack.pop();
-          if (top.hasDest) {
-            const url = top.urlParts.join("");
-            if (url.length > 0) {
-              const lower = url.toLowerCase();
-              const matchesScheme = allowedSchemes.some((scheme) =>
-                lower.startsWith(scheme),
-              );
-              if (matchesScheme) {
-                occurrences.push({
+          if (top.hasResource) {
+            if (top.hasDest) {
+              const url = top.urlParts.join("");
+              if (url.length > 0) {
+                images.push({
+                  kind: "inline",
                   url,
                   fullStart: top.fullStart,
                   fullEnd: token.end.offset + offsetShift,
@@ -703,13 +888,152 @@ export function scanCommonMarkImageOccurrences(
                 });
               }
             }
+          } else {
+            const rawId = top.refString ?? top.labelText;
+            if (rawId !== null && rawId.length > 0) {
+              images.push({
+                kind: "reference",
+                refId: normalizeCommonMarkIdentifier(rawId),
+                fullStart: top.fullStart,
+                fullEnd: token.end.offset + offsetShift,
+                labelEnd: top.labelEnd,
+              });
+            }
           }
         }
       }
     }
   }
 
+  return { definitions, images, referencedByLinkIds };
+}
+
+export function scanCommonMarkImageOccurrences(
+  markdown: string,
+  options?: {
+    readonly includeSchemes?: readonly string[];
+  },
+): readonly CommonMarkImageOccurrence[] {
+  const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
+  const { definitions, images } = parseCommonMarkImageGraph(markdown);
+  const occurrences: CommonMarkImageOccurrence[] = [];
+
+  for (const image of images) {
+    if (image.kind === "inline") {
+      const lower = image.url.toLowerCase();
+      if (allowedSchemes.some((scheme) => lower.startsWith(scheme))) {
+        occurrences.push({
+          url: image.url,
+          fullStart: image.fullStart,
+          fullEnd: image.fullEnd,
+          labelEnd: image.labelEnd,
+          destStart: image.destStart,
+          destEnd: image.destEnd,
+          angleBracketed: image.angleBracketed,
+          isReference: false,
+        });
+      }
+    } else {
+      const def = definitions.get(image.refId);
+      if (def === undefined || def.url.length === 0) continue;
+      const lower = def.url.toLowerCase();
+      if (allowedSchemes.some((scheme) => lower.startsWith(scheme))) {
+        occurrences.push({
+          url: def.url,
+          fullStart: image.fullStart,
+          fullEnd: image.fullEnd,
+          labelEnd: image.labelEnd,
+          destStart: def.destStart,
+          destEnd: def.destEnd,
+          angleBracketed: def.angleBracketed,
+          isReference: true,
+          ...(def.title !== null ? { title: def.title } : {}),
+        });
+      }
+    }
+  }
+
   return occurrences;
+}
+
+export function normalizeCommonMarkReferenceImages(
+  markdown: string,
+  isAllowedUrl: (url: string) => boolean,
+): string {
+  let working = markdown;
+  const inlinedDefIds = new Set<string>();
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    const { definitions, images } = parseCommonMarkImageGraph(working);
+    const refImages = images.filter(
+      (img): img is ParsedCommonMarkReferenceImage =>
+        img.kind === "reference" && definitions.has(img.refId),
+    );
+    if (refImages.length === 0) break;
+
+    const leafImages = refImages
+      .filter(
+        (candidate) =>
+          !refImages.some(
+            (other) =>
+              other !== candidate &&
+              other.fullStart >= candidate.fullStart &&
+              other.fullEnd <= candidate.fullEnd,
+          ),
+      )
+      .sort((a, b) => a.fullStart - b.fullStart);
+
+    let next = "";
+    let cursor = 0;
+    for (const img of leafImages) {
+      if (img.fullStart < cursor) continue;
+      const def = definitions.get(img.refId);
+      if (def === undefined) continue;
+      inlinedDefIds.add(img.refId);
+      next += working.slice(cursor, img.fullStart);
+      if (def.url.length > 0 && isAllowedUrl(def.url)) {
+        const alt =
+          img.labelEnd >= img.fullStart + 2
+            ? working.slice(img.fullStart + 2, img.labelEnd)
+            : "";
+        const titlePart = def.title !== null ? ` ${def.title}` : "";
+        next += `![${alt}](${escapeMarkdownImageDestination(def.url)}${titlePart})`;
+      }
+      cursor = img.fullEnd;
+    }
+    next += working.slice(cursor);
+    working = next;
+  }
+
+  if (inlinedDefIds.size === 0) return working;
+
+  const { definitions, referencedByLinkIds } =
+    parseCommonMarkImageGraph(working);
+  const defsToRemove = Array.from(definitions.values())
+    .filter(
+      (def) =>
+        def.topLevel &&
+        inlinedDefIds.has(def.id) &&
+        !referencedByLinkIds.has(def.id),
+    )
+    .sort((a, b) => a.rawStart - b.rawStart);
+  if (defsToRemove.length === 0) return working;
+
+  let pruned = "";
+  let cursor = 0;
+  for (const def of defsToRemove) {
+    if (def.rawStart < cursor) continue;
+    pruned += working.slice(cursor, def.rawStart);
+    let end = def.rawEnd;
+    if (working[end] === "\r" && working[end + 1] === "\n") {
+      end += 2;
+    } else if (working[end] === "\n") {
+      end += 1;
+    }
+    cursor = end;
+  }
+  pruned += working.slice(cursor);
+  return pruned.replace(/\n{3,}/g, "\n\n");
 }
 
 const KNOWN_HTML_TAG_NAMES: ReadonlySet<string> = new Set([

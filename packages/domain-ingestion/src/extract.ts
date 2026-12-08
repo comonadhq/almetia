@@ -8,6 +8,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import {
   type CommonMarkImageOccurrence,
+  normalizeCommonMarkReferenceImages,
   parseRankedSrcsetUrls,
   scanCommonMarkCodeRanges,
   scanCommonMarkImageOccurrences,
@@ -2147,16 +2148,45 @@ export function rewriteMarkdownImageUrls(
   const occurrences = scanMarkdownImageOccurrences(markdown, options);
   if (occurrences.length === 0) return markdown;
 
-  let out = "";
-  let cursor = 0;
+  const edits: {
+    readonly start: number;
+    readonly end: number;
+    readonly text: string;
+  }[] = [];
   for (const occurrence of occurrences) {
     const replacement = rewrites.get(occurrence.url);
     if (replacement === undefined) continue;
-    out += markdown.slice(cursor, occurrence.destStart);
-    out += replacement;
-    cursor = occurrence.destEnd;
+    if (occurrence.isReference) {
+      const label =
+        occurrence.labelEnd >= occurrence.fullStart + 1
+          ? markdown.slice(occurrence.fullStart, occurrence.labelEnd + 1)
+          : "![]";
+      const titlePart =
+        occurrence.title !== undefined ? ` ${occurrence.title}` : "";
+      edits.push({
+        start: occurrence.fullStart,
+        end: occurrence.fullEnd,
+        text: `${label}(${replacement}${titlePart})`,
+      });
+    } else {
+      edits.push({
+        start: occurrence.destStart,
+        end: occurrence.destEnd,
+        text: replacement,
+      });
+    }
   }
-  if (cursor === 0) return markdown;
+  if (edits.length === 0) return markdown;
+  edits.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  let out = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start < cursor) continue;
+    out += markdown.slice(cursor, edit.start);
+    out += edit.text;
+    cursor = edit.end;
+  }
   return out + markdown.slice(cursor);
 }
 
@@ -3332,7 +3362,10 @@ export function sanitizeMarkdown(
   options?: SanitizeMarkdownOptions,
 ): string {
   const allowEmbeddedPlaceholders = options?.allowEmbeddedPlaceholders ?? false;
-  const segments = splitMarkdownCodeSegments(content);
+  const normalizedContent = normalizeCommonMarkReferenceImages(content, (url) =>
+    isSafeHtmlUrl(url, false, allowEmbeddedPlaceholders),
+  );
+  const segments = splitMarkdownCodeSegments(normalizedContent);
   let out = "";
   for (const segment of segments) {
     switch (segment.kind) {

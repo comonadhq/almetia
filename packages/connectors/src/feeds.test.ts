@@ -1001,4 +1001,34 @@ Next paragraph.]]></description>
       ).map((occ) => occ.url),
     ).toEqual([expectedUrl]);
   });
+
+  test("extracts and deduplicates CommonMark reference-style images in RSS entries", () => {
+    const signedUrl =
+      "https://cdn.example/figure(2026).png?signature=exact-request-target";
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Ref Image RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:ref-img:1</guid>
+            <title>Reference Image Entry</title>
+            <media:thumbnail url="${signedUrl}" />
+            <description><![CDATA[🐝 Intro
+
+![Figure][fig]
+
+[fig]: <${signedUrl}>
+
+After.]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).not.toContain("![](");
+    expect(scanCommonMarkImageOccurrences(body).map((occ) => occ.url)).toEqual([
+      signedUrl,
+    ]);
+  });
 });
