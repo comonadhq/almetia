@@ -560,4 +560,43 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       "![](https://example.com/image.png)",
     );
   });
+
+  test("resolves relative xml:base once for Atom feed media links and nested RSS media:group elements", () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:base="assets/">
+        <title>Relative Base Atom</title>
+        <entry>
+          <id>urn:atom:relbase:1</id>
+          <title>Relative Enclosure</title>
+          <link rel="enclosure" type="image/png" href="cover.png" />
+          <content type="html" xml:base="posts/">&lt;p&gt;Body text.&lt;/p&gt;</content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atom, "https://example.com/feed.xml");
+    const atomBody = parsedAtom.entries[0]?.markdownBody ?? "";
+    expect(atomBody).toContain("![](https://example.com/assets/cover.png)");
+    expect(atomBody).not.toContain("assets/assets/");
+    expect(atomBody).not.toContain("/posts/cover.png");
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Nested Base RSS</title>
+          <link>https://example.com/</link>
+          <item>
+            <title>Nested Media Group</title>
+            <link>https://example.com/posts/nested</link>
+            <guid>urn:rss:relbase:1</guid>
+            <media:group xml:base="figures/">
+              <media:content medium="image" url="cover.png" />
+            </media:group>
+            <description>Summary text.</description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(rss, "https://example.com/feed.xml");
+    const rssBody = parsedRss.entries[0]?.markdownBody ?? "";
+    expect(rssBody).toContain("![](https://example.com/figures/cover.png)");
+    expect(rssBody).not.toContain("figures/figures/");
+  });
 });

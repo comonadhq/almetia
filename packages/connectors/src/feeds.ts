@@ -265,6 +265,7 @@ function defaultFeedTitle(feedUrl: string): string {
 function resolveElementBaseUrl(
   el: XmlElementLike,
   documentBaseUrl: string,
+  fallbackBaseUrl?: string,
 ): string | undefined {
   const chain: XmlElementLike[] = [];
   let current: XmlElementLike | null | undefined = el;
@@ -273,12 +274,17 @@ function resolveElementBaseUrl(
     current = current.parentElement;
   }
   chain.reverse();
+  let sawXmlBase = false;
   let base: string | undefined = documentBaseUrl;
   for (const node of chain) {
     const xmlBase = getAttrInsensitive(node, ["xml:base"]);
     if (xmlBase === null) continue;
+    sawXmlBase = true;
     const next = normalizeHttpUrl(xmlBase, base);
     base = next ?? undefined;
+  }
+  if (!sawXmlBase && fallbackBaseUrl !== undefined) {
+    return fallbackBaseUrl;
   }
   return base;
 }
@@ -364,31 +370,31 @@ function parseXmlRoot(xml: string): XmlElementLike | null {
 
 function extractFeedEntryMediaImageUrls(
   element: XmlElementLike,
-  baseUrl: string,
+  documentBaseUrl: string,
+  fallbackBaseUrl?: string,
 ): readonly string[] {
   const urls = new Set<string>();
-  const addSafe = (raw: string | null, effectiveBase: string) => {
+  const addSafe = (raw: string | null, effectiveBase: string | undefined) => {
     const normalized = normalizeHttpUrl(raw, effectiveBase);
     if (normalized !== null) {
       urls.add(normalized.replace(/\(/g, "%28").replace(/\)/g, "%29"));
     }
   };
-  const visit = (
-    parent: XmlElementLike,
-    currentBase: string,
-    depth: number,
-  ) => {
+  const visit = (parent: XmlElementLike, depth: number) => {
     if (depth > 3) return;
     const children = parent.children ? Array.from(parent.children) : [];
     for (const child of children) {
-      const childBase =
-        resolveElementBaseUrl(child, currentBase) ?? currentBase;
+      const childBase = resolveElementBaseUrl(
+        child,
+        documentBaseUrl,
+        fallbackBaseUrl,
+      );
       const tagLower = child.tagName.toLowerCase();
       const localName = tagLower.includes(":")
         ? (tagLower.split(":")[1] ?? tagLower)
         : tagLower;
       if (tagLower === "media:group" || localName === "group") {
-        visit(child, childBase, depth + 1);
+        visit(child, depth + 1);
       } else if (tagLower === "media:thumbnail" || localName === "thumbnail") {
         addSafe(child.getAttribute("url"), childBase);
       } else if (tagLower === "media:content") {
@@ -417,7 +423,7 @@ function extractFeedEntryMediaImageUrls(
       }
     }
   };
-  visit(element, baseUrl, 0);
+  visit(element, 0);
   return Array.from(urls);
 }
 
@@ -600,7 +606,11 @@ export function parseFeedDocument(
         "auto",
         baseForEntry,
       );
-      const mediaImageUrls = extractFeedEntryMediaImageUrls(item, baseForEntry);
+      const mediaImageUrls = extractFeedEntryMediaImageUrls(
+        item,
+        feedUrl,
+        baseForEntry,
+      );
       const markdownBody = prependFeedMediaImages(
         baseMarkdownBody,
         mediaImageUrls,
@@ -705,7 +715,7 @@ export function parseFeedDocument(
         chosenBody !== null
           ? normalizeEntryBody(chosenBody.value, chosenBody.format, bodyBaseUrl)
           : "";
-      const mediaImageUrls = extractFeedEntryMediaImageUrls(entry, bodyBaseUrl);
+      const mediaImageUrls = extractFeedEntryMediaImageUrls(entry, feedUrl);
       const markdownBody = prependFeedMediaImages(
         baseMarkdownBody,
         mediaImageUrls,
