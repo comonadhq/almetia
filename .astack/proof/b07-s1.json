@@ -96,6 +96,10 @@
       "obligation": "B07-SOURCES-1"
     },
     {
+      "path": "packages/connectors/src/connectors.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
       "path": "packages/connectors/src/m3-connectors.test.ts",
       "obligation": "B07-SOURCES-1"
     },
