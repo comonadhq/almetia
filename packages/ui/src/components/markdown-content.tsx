@@ -362,6 +362,190 @@ function splitClozeValueNodes(
   return out;
 }
 
+function findClozeClosingIndex(source: string, contentStart: number): number {
+  let braceDepth = 0;
+  for (let k = contentStart; k < source.length; k += 1) {
+    const ch = source[k];
+    if (ch === "\\" && k + 1 < source.length) {
+      k += 1;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth > 0) {
+        braceDepth -= 1;
+      } else if (source[k + 1] === "}") {
+        return k;
+      }
+    }
+  }
+  return -1;
+}
+
+const MARKDOWN_BLOCK_LINE_RE =
+  /^(?:\s{0,3}(?:#{1,6}\s|>|[-*+]\s|\d+[.)]\s|```|~~~|\$\$)|(?:\s{0,3}(?:=+|-+|\*(?:\s*\*){2,}|_(?:\s*_){2,})\s*$)|\s*\||(?: {4}|\t))/;
+const BLANK_LINE_SPLIT_RE = /(\r?\n(?:[ \t]*\r?\n)+)/;
+const BLANK_LINE_ONLY_RE = /^\r?\n(?:[ \t]*\r?\n)+$/;
+
+function findClosingInlineCodeSpan(
+  source: string,
+  startIdx: number,
+  tickCount: number,
+): number {
+  let k = startIdx + tickCount;
+  while (k < source.length) {
+    if (source[k] === "\n") {
+      let next = k + 1;
+      while (
+        next < source.length &&
+        (source[next] === " " || source[next] === "\t")
+      ) {
+        next += 1;
+      }
+      if (source[next] === "\r") {
+        next += 1;
+      }
+      if (source[next] === "\n") {
+        return -1;
+      }
+    }
+    if (source[k] === "`") {
+      let run = 0;
+      while (k + run < source.length && source[k + run] === "`") {
+        run += 1;
+      }
+      if (run === tickCount) {
+        return k + run;
+      }
+      k += run;
+      continue;
+    }
+    k += 1;
+  }
+  return -1;
+}
+
+function preprocessBlockCrossingCloze(
+  source: string,
+  mode: MarkdownClozeMode,
+): string {
+  if (!source.includes("{{c") || !source.includes("\n")) {
+    return source;
+  }
+  let out = "";
+  let i = 0;
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  let inDisplayMath = false;
+
+  while (i < source.length) {
+    const atLineStart = i === 0 || source[i - 1] === "\n";
+    if (atLineStart) {
+      const lineEndIdx = source.indexOf("\n", i);
+      const lineEnd = lineEndIdx === -1 ? source.length : lineEndIdx;
+      const line = source.slice(i, lineEnd);
+      if (fenceChar === null && !inDisplayMath) {
+        const openFence = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+        if (openFence?.[1] !== undefined) {
+          fenceChar = openFence[1][0] === "~" ? "~" : "`";
+          fenceLen = openFence[1].length;
+          out += source.slice(
+            i,
+            lineEndIdx === -1 ? source.length : lineEnd + 1,
+          );
+          i = lineEndIdx === -1 ? source.length : lineEnd + 1;
+          continue;
+        }
+        if (/^\s{0,3}\$\$\s*$/.test(line)) {
+          inDisplayMath = true;
+          out += source.slice(
+            i,
+            lineEndIdx === -1 ? source.length : lineEnd + 1,
+          );
+          i = lineEndIdx === -1 ? source.length : lineEnd + 1;
+          continue;
+        }
+      } else if (fenceChar !== null) {
+        const closeMatch = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+        if (
+          closeMatch?.[1] !== undefined &&
+          closeMatch[1][0] === fenceChar &&
+          closeMatch[1].length >= fenceLen
+        ) {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+        out += source.slice(i, lineEndIdx === -1 ? source.length : lineEnd + 1);
+        i = lineEndIdx === -1 ? source.length : lineEnd + 1;
+        continue;
+      } else if (inDisplayMath) {
+        if (/^\s{0,3}\$\$\s*$/.test(line)) {
+          inDisplayMath = false;
+        }
+        out += source.slice(i, lineEndIdx === -1 ? source.length : lineEnd + 1);
+        i = lineEndIdx === -1 ? source.length : lineEnd + 1;
+        continue;
+      }
+    }
+
+    if (fenceChar === null && !inDisplayMath && source[i] === "`") {
+      let tickCount = 0;
+      while (i + tickCount < source.length && source[i + tickCount] === "`") {
+        tickCount += 1;
+      }
+      const spanEnd = findClosingInlineCodeSpan(source, i, tickCount);
+      const nextIdx = spanEnd !== -1 ? spanEnd : i + tickCount;
+      out += source.slice(i, nextIdx);
+      i = nextIdx;
+      continue;
+    }
+
+    if (
+      fenceChar === null &&
+      !inDisplayMath &&
+      source[i] === "{" &&
+      source[i + 1] === "{"
+    ) {
+      CLOZE_OPEN_RE.lastIndex = i;
+      const match = CLOZE_OPEN_RE.exec(source);
+      if (match !== null && match.index === i) {
+        const contentStart = i + match[0].length;
+        const closeIdx = findClozeClosingIndex(source, contentStart);
+        if (closeIdx !== -1) {
+          const body = source.slice(contentStart, closeIdx);
+          if (body.includes("\n")) {
+            if (mode === "masked") {
+              out += `${match[0]}}}`;
+            } else {
+              const parts = body.split(BLANK_LINE_SPLIT_RE);
+              for (const part of parts) {
+                if (part.length === 0 || BLANK_LINE_ONLY_RE.test(part)) {
+                  out += part;
+                } else if (
+                  part
+                    .split(/\r?\n/)
+                    .some((seg) => MARKDOWN_BLOCK_LINE_RE.test(seg))
+                ) {
+                  out += part;
+                } else {
+                  out += `${match[0]}${part}}}`;
+                }
+              }
+            }
+            i = closeIdx + 2;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += source[i];
+    i += 1;
+  }
+  return out;
+}
+
 function replaceClozeInLatex(
   latex: string,
   mode: MarkdownClozeMode,
@@ -380,25 +564,7 @@ function replaceClozeInLatex(
       break;
     }
     const contentStart = match.index + match[0].length;
-    let braceDepth = 0;
-    let closeIdx = -1;
-    for (let k = contentStart; k < latex.length; k += 1) {
-      const ch = latex[k];
-      if (ch === "\\" && k + 1 < latex.length) {
-        k += 1;
-        continue;
-      }
-      if (ch === "{") {
-        braceDepth += 1;
-      } else if (ch === "}") {
-        if (braceDepth > 0) {
-          braceDepth -= 1;
-        } else if (latex[k + 1] === "}") {
-          closeIdx = k;
-          break;
-        }
-      }
-    }
+    const closeIdx = findClozeClosingIndex(latex, contentStart);
     if (closeIdx === -1) {
       out += latex.slice(pos);
       break;
@@ -1196,7 +1362,11 @@ export function renderMarkdownAst(props: MarkdownContentProps): ReactElement {
         }}
         components={components}
       >
-        {escapeCurrencyDollarsOutsideCode(content)}
+        {escapeCurrencyDollarsOutsideCode(
+          clozeMode !== undefined
+            ? preprocessBlockCrossingCloze(content, clozeMode)
+            : content,
+        )}
       </Markdown>
     </div>
   );

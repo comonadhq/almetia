@@ -1433,6 +1433,31 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(revealedMath.textContent).not.toContain("{{c1::");
     expect(revealedMath.querySelectorAll(".katex").length).toBe(2);
 
+    const multilineCloze =
+      "Example `{{c1::literal` and:\r\n\r\n{{c1::first secret\r\n\r\nsecond secret\r\n\r\n- hidden item}}";
+    const { container: maskedMulti } = render(
+      <MarkdownContent content={multilineCloze} clozeMode="masked" />,
+    );
+    expect(maskedMulti.textContent).toContain("{{c1::literal");
+    expect(maskedMulti.textContent).not.toContain("first secret");
+    expect(maskedMulti.textContent).not.toContain("second secret");
+    expect(maskedMulti.textContent).not.toContain("hidden item");
+    expect(
+      maskedMulti.querySelector('[data-slot="cloze-blank"]')?.textContent,
+    ).toBe("[...]");
+
+    const { container: revealedMulti } = render(
+      <MarkdownContent content={multilineCloze} clozeMode="revealed" />,
+    );
+    expect(revealedMulti.textContent).toContain("{{c1::literal");
+    expect(revealedMulti.textContent).toContain("first secret");
+    expect(revealedMulti.textContent).toContain("second secret");
+    expect(revealedMulti.textContent).toContain("hidden item");
+    expect(revealedMulti.querySelector("li")?.textContent).toBe("hidden item");
+    expect(
+      revealedMulti.querySelectorAll('[data-slot="cloze-reveal"]').length,
+    ).toBe(2);
+
     const mediaId = "22222222-2222-4222-8222-222222222222";
     const { container: imgView, rerender: rerenderImg } = render(
       <MarkdownContent
