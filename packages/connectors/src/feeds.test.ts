@@ -1307,7 +1307,15 @@ After.]]></description>
         </channel>
       </rss>`;
     const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
-    expect(parsed.entries[0]?.markdownBody).toBe(markdownWithCodeAndImg);
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      [
+        "Before <em>text</em>.",
+        "",
+        '    echo "hello"',
+        "",
+        "After ![Chart](https://cdn.example/feed.png)",
+      ].join("\n"),
+    );
     expect(parsed.entries[1]?.markdownBody).toContain(
       "![Chart](https://cdn.example/hero.png)",
     );
@@ -1768,5 +1776,42 @@ After.]]></description>
       </rss>`;
     const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
     expect(parsed.entries[0]?.markdownBody).toBe(rssBody);
+  });
+
+  test("converts raw HTML img elements inside mixed Markdown RSS content:encoded and Atom untyped content into Markdown images", () => {
+    const mixedBody =
+      '# Heading\n\n<img src="https://example.com/a.png" alt="Figure">\n\nKeep `<img src="https://example.com/code.png">` in code.';
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Mixed Markdown RSS</title>
+          <item>
+            <guid>urn:rss:mixed-md-img:1</guid>
+            <title>Mixed Markdown Image</title>
+            <content:encoded><![CDATA[${mixedBody}]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Mixed Markdown Atom</title>
+        <entry>
+          <id>urn:atom:mixed-md-img:1</id>
+          <title>Mixed Markdown Atom Entry</title>
+          <content><![CDATA[${mixedBody}]]></content>
+        </entry>
+      </feed>`;
+
+    const parsedRss = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const parsedAtom = parseFeedDocument(atom, "https://example.com/atom.xml");
+    for (const parsed of [parsedRss, parsedAtom]) {
+      const body = parsed.entries[0]?.markdownBody ?? "";
+      expect(body).toContain("# Heading");
+      expect(body).toContain("![Figure](https://example.com/a.png)");
+      expect(body).toContain('`<img src="https://example.com/code.png">`');
+      expect(
+        scanCommonMarkImageOccurrences(body).map((occ) => occ.url),
+      ).toEqual(["https://example.com/a.png"]);
+    }
   });
 });

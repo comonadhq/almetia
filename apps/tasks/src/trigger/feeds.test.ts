@@ -1305,4 +1305,94 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(poll4.status).toBe("not_modified");
     expect(rehostAttempts).toBe(3);
   });
+
+  test("dispatches media rehosting for mixed Markdown RSS content:encoded and Atom untyped content containing raw img tags without article links", async () => {
+    const mixedBody =
+      '# Heading\n\n<img src="https://example.com/a.png" alt="Figure">';
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>No-Link Mixed RSS</title>
+          <item>
+            <guid>urn:rss:no-link-img:1</guid>
+            <title>RSS Mixed Image Post</title>
+            <content:encoded><![CDATA[${mixedBody}]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>No-Link Mixed Atom</title>
+        <entry>
+          <id>urn:atom:no-link-img:1</id>
+          <title>Atom Mixed Image Post</title>
+          <content><![CDATA[${mixedBody}]]></content>
+        </entry>
+      </feed>`;
+
+    const [rssSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "No-Link Mixed RSS",
+        externalId: "https://mixed-rss.example.com/feed.xml",
+      })
+      .returning({ id: sources.id });
+    const [atomSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "No-Link Mixed Atom",
+        externalId: "https://mixed-atom.example.com/atom.xml",
+      })
+      .returning({ id: sources.id });
+    if (rssSource === undefined || atomSource === undefined) {
+      throw new Error("Expected feed sources");
+    }
+
+    const transport = createInMemoryJobTransport();
+    const rssPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: rssSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          body: rssXml,
+          finalUrl: url,
+          contentType: "application/rss+xml",
+          etag: null,
+          lastModified: null,
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+    const atomPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: atomSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          body: atomXml,
+          finalUrl: url,
+          contentType: "application/atom+xml",
+          etag: null,
+          lastModified: null,
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+
+    expect(rssPoll.status).toBe("ok");
+    expect(atomPoll.status).toBe("ok");
+    const rehostRuns = transport.runs.filter(
+      (run) => run.taskId === "document.rehost_media",
+    );
+    expect(rehostRuns).toHaveLength(2);
+  });
 });

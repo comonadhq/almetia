@@ -309,8 +309,11 @@ function normalizeEntryBody(
   if (format === "html") {
     return htmlToCleanMarkdown(normalized.trim(), baseUrl);
   }
-  if (format === "auto" && looksLikeHtmlFragment(normalized)) {
-    return htmlToCleanMarkdown(normalized.trim(), baseUrl);
+  if (format === "auto") {
+    if (looksLikeHtmlFragment(normalized)) {
+      return htmlToCleanMarkdown(normalized.trim(), baseUrl);
+    }
+    return convertInlineHtmlImagesToMarkdown(normalized, baseUrl);
   }
   return normalized;
 }
@@ -407,7 +410,7 @@ function pickAtomLink(
 }
 
 interface ExtractedAtomContent {
-  readonly format: "text" | "html";
+  readonly format: EntryBodyFormat;
   readonly value: string;
 }
 
@@ -425,8 +428,13 @@ function extractAtomContent(
   node: XmlElementLike | undefined,
 ): ExtractedAtomContent | null {
   if (node === undefined) return null;
-  const rawType = getAttrInsensitive(node, ["type"]) ?? "text";
-  const format = isAtomHtmlType(rawType) ? "html" : "text";
+  const rawTypeAttr = getAttrInsensitive(node, ["type"]);
+  const rawType = rawTypeAttr ?? "text";
+  const format: EntryBodyFormat = isAtomHtmlType(rawType)
+    ? "html"
+    : rawTypeAttr === null
+      ? "auto"
+      : "text";
   if (
     rawType.split(";")[0]?.trim().toLowerCase() === "xhtml" &&
     typeof node.innerHTML === "string"
@@ -2355,6 +2363,109 @@ export function looksLikeHtmlFragment(input: string): boolean {
   }
   if (hasBlockHtmlTag) return true;
   return hasInlineHtmlTag && !hasIndentedCode;
+}
+
+function findLiveHtmlImgSpans(
+  raw: string,
+): readonly { readonly start: number; readonly end: number }[] {
+  const spans: { readonly start: number; readonly end: number }[] = [];
+  let pos = raw.indexOf("<");
+  while (pos !== -1) {
+    if (raw.startsWith("<!--", pos)) {
+      const closeComment = raw.indexOf("-->", pos + 4);
+      if (closeComment === -1) break;
+      pos = raw.indexOf("<", closeComment + 3);
+      continue;
+    }
+    if (raw.startsWith("<![CDATA[", pos)) {
+      const closeCdata = raw.indexOf("]]>", pos + 9);
+      if (closeCdata === -1) break;
+      pos = raw.indexOf("<", closeCdata + 3);
+      continue;
+    }
+    if (raw.startsWith("<?", pos)) {
+      const closePi = raw.indexOf("?>", pos + 2);
+      if (closePi === -1) break;
+      pos = raw.indexOf("<", closePi + 2);
+      continue;
+    }
+    const tag = extractHtmlTagAt(raw, pos);
+    if (tag !== null) {
+      if (tag.name === "img" && tag.kind !== "close") {
+        spans.push({ start: pos, end: tag.end });
+      }
+      let nextSearchFrom = tag.end;
+      if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
+        const closeRe = new RegExp(`</${tag.name}\\s*>`, "i");
+        const closeMatch = closeRe.exec(raw.slice(tag.end));
+        if (closeMatch !== null) {
+          nextSearchFrom = tag.end + closeMatch.index + closeMatch[0].length;
+        }
+      }
+      pos = raw.indexOf("<", nextSearchFrom);
+      continue;
+    }
+    pos = raw.indexOf("<", pos + 1);
+  }
+  return spans;
+}
+
+function convertInlineHtmlImagesToMarkdown(
+  markdown: string,
+  baseUrl?: string,
+): string {
+  if (!/<img\b/i.test(markdown)) return markdown;
+  const { events, offsetShift } = tokenizeCommonMark(markdown);
+  const edits: {
+    readonly start: number;
+    readonly end: number;
+    readonly text: string;
+  }[] = [];
+
+  for (const [kind, token, ctx] of events) {
+    if (kind !== "enter") continue;
+    if (token.type !== "htmlFlow" && token.type !== "htmlText") continue;
+    const raw = ctx.sliceSerialize(token);
+    if (!/<img\b/i.test(raw)) continue;
+    const spans = findLiveHtmlImgSpans(raw);
+    if (spans.length === 0) continue;
+    const tokenStart = token.start.offset + offsetShift;
+    const tokenEnd = token.end.offset + offsetShift;
+
+    const firstSpan = spans[0];
+    if (
+      token.type === "htmlFlow" &&
+      firstSpan !== undefined &&
+      !/^[ \t]*<img\b/i.test(raw)
+    ) {
+      const converted = htmlToCleanMarkdown(raw, baseUrl);
+      edits.push({ start: tokenStart, end: tokenEnd, text: converted });
+      continue;
+    }
+    for (const span of spans) {
+      const converted = htmlToCleanMarkdown(
+        raw.slice(span.start, span.end),
+        baseUrl,
+      );
+      edits.push({
+        start: tokenStart + span.start,
+        end: tokenStart + span.end,
+        text: converted,
+      });
+    }
+  }
+
+  if (edits.length === 0) return markdown;
+  edits.sort((a, b) => a.start - b.start || b.end - a.end);
+  let out = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start < cursor) continue;
+    out += markdown.slice(cursor, edit.start);
+    out += edit.text;
+    cursor = edit.end;
+  }
+  return out + markdown.slice(cursor);
 }
 
 function extractMarkdownImageDestinations(
