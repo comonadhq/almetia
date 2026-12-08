@@ -7,6 +7,7 @@ import {
   createMemoryPayloadStore,
   discardOfflineQueueEntry,
   enqueuePageCapture,
+  enqueueStandaloneHighlight,
   flushOfflineQueue,
   gzipCompressText,
   gzipDecompressText,
@@ -819,5 +820,65 @@ describe("offline capture queue with gzip IndexedDB payloads and chained highlig
     });
     expect(result.completed).toBe(1);
     expect(captureEventIdAtBlobDelete).toBe(captureId);
+  });
+
+  test("skips delivering a later queued entry if it was discarded while an earlier entry was flushing", async () => {
+    const storage = createMemoryStorage();
+    const payloadStore = createMemoryPayloadStore();
+    await storage.set({ almetia_clipper_config_v1: VALID_CONFIG });
+
+    await enqueueStandaloneHighlight(
+      { storage, nowMs: () => 1_700_000_000_000 },
+      {
+        url: "https://example.invalid/one",
+        text: "First standalone quote",
+      },
+    );
+    const second = await enqueueStandaloneHighlight(
+      { storage, nowMs: () => 1_700_000_000_001 },
+      {
+        url: "https://example.invalid/two",
+        text: "Second discarded quote",
+      },
+    );
+
+    const postedTexts: string[] = [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      if (url.endsWith("/v1/highlights/standalone")) {
+        const parsed = z
+          .object({ text: z.string() })
+          .parse(
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+          );
+        postedTexts.push(parsed.text);
+        if (postedTexts.length === 1) {
+          await discardOfflineQueueEntry({ storage, payloadStore }, second.id);
+        }
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: `hl-${postedTexts.length}`,
+              text: parsed.text,
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const result = await flushOfflineQueue({
+      config: VALID_CONFIG,
+      storage,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => 1_700_000_000_100,
+    });
+    expect(postedTexts).toEqual(["First standalone quote"]);
+    expect(result.completed).toBe(1);
+    expect(result.remaining).toBe(0);
   });
 });

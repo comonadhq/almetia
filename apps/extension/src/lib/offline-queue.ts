@@ -935,7 +935,13 @@ export async function flushOfflineQueue(deps: {
       const entryUpdates = new Map<string, OfflineQueueEntry | null>();
 
       for (let idx = 0; idx < entries.length; idx += 1) {
-        const entry = entries[idx];
+        const snapshotEntry = entries[idx];
+        if (snapshotEntry === undefined) continue;
+
+        const liveEntries = await readOfflineQueue(deps.storage);
+        const entry = liveEntries.find(
+          (candidate) => candidate.id === snapshotEntry.id,
+        );
         if (entry === undefined) continue;
 
         if (pausedAuth) {
