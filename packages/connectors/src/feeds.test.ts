@@ -1639,4 +1639,51 @@ After.]]></description>
       "https://example.com/a.png",
     ]);
   });
+
+  test("closes raw-text HTML tags inside code-like text and ignores unclosed raw-text tags in Markdown prose", () => {
+    const markdownWithCodeWrappedTitleClose = [
+      "<title>",
+      "",
+      "`</title>`",
+      "",
+      "# Heading",
+      "",
+      "![Caption](https://example.com/a.png)",
+    ].join("\n");
+    const markdownWithUnclosedTitleInProse = [
+      "The <title> element sets the document title.",
+      "",
+      "# Heading",
+      "",
+      "![Caption](https://example.com/b.png)",
+    ].join("\n");
+    const markdownWithBacktickTitle = [
+      "Use `<title>` in HTML head.",
+      "",
+      "# Heading",
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(markdownWithCodeWrappedTitleClose)).toBe(
+      false,
+    );
+    expect(looksLikeHtmlFragment(markdownWithUnclosedTitleInProse)).toBe(false);
+    expect(looksLikeHtmlFragment(markdownWithBacktickTitle)).toBe(false);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Raw Text Close RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:raw-text-close:1</guid>
+            <title>Raw Text Close</title>
+            <description><![CDATA[${markdownWithCodeWrappedTitleClose}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      markdownWithCodeWrappedTitleClose,
+    );
+  });
 });
