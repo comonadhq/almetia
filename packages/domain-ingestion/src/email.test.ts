@@ -645,4 +645,81 @@ describe("@almetia/domain-ingestion email attachments", () => {
     );
     expect(builtCorrupt.batch.documents[0]?.embeddedMedia).toHaveLength(1);
   });
+
+  test("resolves HTML-entity-encoded cid URLs in srcset against inline attachments", async () => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const parsedNumeric = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Entity Encoded CID Numeric",
+      html: '<p>Before <img srcset="cid&#58;chart@example.test 2x" alt="Chart"> after.</p>',
+      messageId: "<cid-entity-numeric@trusted.example>",
+    });
+    const builtNumeric = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedNumeric,
+      emailKey: "email_cid_entity_numeric",
+      attachments: [
+        {
+          id: "att_chart",
+          filename: "chart.png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+    });
+    expect(builtNumeric.batch.documents[0]?.htmlContent).toBe(
+      "Before ![Chart](almetia-cid:chart%40example.test) after.",
+    );
+    expect(builtNumeric.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+
+    const parsedNamed = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Entity Encoded CID Named",
+      html: '<p>Before <img src="cid&colon;chart@example.test" alt="Chart"> after.</p>',
+      messageId: "<cid-entity-named@trusted.example>",
+    });
+    const builtNamed = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedNamed,
+      emailKey: "email_cid_entity_named",
+      attachments: [
+        {
+          id: "att_chart",
+          filename: "chart.png",
+          content_id: "<chart@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+    });
+    expect(builtNamed.batch.documents[0]?.htmlContent).toBe(
+      "Before ![Chart](almetia-cid:chart%40example.test) after.",
+    );
+    expect(builtNamed.batch.documents[0]?.embeddedMedia).toHaveLength(1);
+  });
 });

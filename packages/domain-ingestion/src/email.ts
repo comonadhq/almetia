@@ -282,8 +282,15 @@ export async function buildEmailImportBatchWithAttachments(input: {
 
   const downloadFn = input.downloadBytes ?? downloadAttachmentBytesGuarded;
   const rawHtml = input.parsedNewsletter.rawHtml ?? null;
+  const hasCidAttachmentCandidate = input.attachments.some(
+    (meta) => normalizeContentId(meta.content_id) !== null,
+  );
   const referencedCids = new Set<string>();
-  if (rawHtml !== null && /cid:/i.test(rawHtml)) {
+  if (
+    hasCidAttachmentCandidate &&
+    rawHtml !== null &&
+    /<img\b/i.test(rawHtml)
+  ) {
     htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
       onRawImageCandidate: (rawSrc) => {
         for (const candidate of parseCidUriCandidates(rawSrc)) {
