@@ -3923,14 +3923,53 @@ function resolveSafeHttpUrlForDefuddle(
   }
 }
 
-function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
-  if (!/<img\b/i.test(html)) return html;
+function resolveDocumentBaseUrlForDefuddle(
+  document: ReturnType<typeof parseHTML>["document"],
+  fallbackBaseUrl: string,
+): string {
+  for (const base of document.querySelectorAll("base[href]")) {
+    let insideIgnored = false;
+    let parent = base.parentElement;
+    while (parent !== null) {
+      const tag = parent.tagName.toLowerCase();
+      if (
+        tag === "template" ||
+        tag === "noscript" ||
+        tag === "svg" ||
+        tag === "math"
+      ) {
+        insideIgnored = true;
+        break;
+      }
+      parent = parent.parentElement;
+    }
+    if (insideIgnored) continue;
+    const rawHref = base.getAttribute("href");
+    if (rawHref === null) continue;
+    if (rawHref.trim().length === 0) {
+      return fallbackBaseUrl;
+    }
+    return (
+      resolveSafeHttpUrlForDefuddle(rawHref, fallbackBaseUrl) ?? fallbackBaseUrl
+    );
+  }
+  return fallbackBaseUrl;
+}
+
+function normalizeHtmlImagesForDefuddle(
+  html: string,
+  baseUrl: string,
+): { readonly html: string; readonly effectiveBaseUrl: string } {
+  if (!/<img\b/i.test(html) && !/<base\b/i.test(html)) {
+    return { html, effectiveBaseUrl: baseUrl };
+  }
   const { document } = parseHTML(html);
+  const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
   let changed = false;
   for (const img of document.querySelectorAll("img")) {
     const existingSrc = resolveSafeHttpUrlForDefuddle(
       img.getAttribute("src"),
-      baseUrl,
+      effectiveBaseUrl,
     );
     const rawCandidates: string[] = [];
     const pushUnique = (raw: string | null | undefined) => {
@@ -3957,7 +3996,7 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
     }
     const imgSrcAttr = img.getAttribute("src");
     const isEligibleNativeSrcsetCandidate = (rawUrl: string): boolean =>
-      resolveSafeHttpUrlForDefuddle(rawUrl, baseUrl) !== null;
+      resolveSafeHttpUrlForDefuddle(rawUrl, effectiveBaseUrl) !== null;
     for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
       for (const u of parseRankedSrcsetUrls(
         img.getAttribute(attr),
@@ -3978,7 +4017,10 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
     }
     let chosen: string | null = null;
     for (const candidate of rawCandidates) {
-      const resolved = resolveSafeHttpUrlForDefuddle(candidate, baseUrl);
+      const resolved = resolveSafeHttpUrlForDefuddle(
+        candidate,
+        effectiveBaseUrl,
+      );
       if (resolved !== null) {
         chosen = resolved;
         break;
@@ -4022,11 +4064,12 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
       }
     }
   }
-  return changed ? document.toString() : html;
+  return { html: changed ? document.toString() : html, effectiveBaseUrl };
 }
 
 async function runDefuddle(html: string, url: string) {
-  const normalizedHtml = normalizeHtmlImagesForDefuddle(html, url);
+  const { html: normalizedHtml, effectiveBaseUrl } =
+    normalizeHtmlImagesForDefuddle(html, url);
   const result = await Defuddle(normalizedHtml, url, {
     separateMarkdown: true,
   });
@@ -4036,6 +4079,7 @@ async function runDefuddle(html: string, url: string) {
     markdown: sanitizeMarkdown(result.contentMarkdown ?? ""),
     sanitizedHtml: sanitize(result.content),
     wordCount: result.wordCount,
+    effectiveBaseUrl,
   };
 }
 
@@ -4237,7 +4281,7 @@ export function extractUrl(
     });
 
     let extractedWith: "defuddle" | "defuddle_playwright" = "defuddle";
-    let effectiveBaseUrl = resolvedBaseUrl;
+    let effectiveBaseUrl = extracted.effectiveBaseUrl;
 
     if (
       extracted.wordCount < MIN_USABLE_WORDS &&
@@ -4300,7 +4344,7 @@ export function extractUrl(
         ) {
           extracted = fallbackResult;
           extractedWith = "defuddle_playwright";
-          effectiveBaseUrl = renderedOutcome.baseUrl;
+          effectiveBaseUrl = fallbackResult.effectiveBaseUrl;
         }
       }
     }

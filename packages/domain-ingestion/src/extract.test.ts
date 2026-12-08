@@ -4281,4 +4281,79 @@ describe("@almetia/domain-ingestion", () => {
     expect(res.sanitizedHtml).not.toContain("placeholder-2.png");
     expect(res.sanitizedHtml).not.toContain("pixel.gif");
   });
+
+  test("resolves relative srcset, picture source, and lazy image URLs against the first valid HTML base href", async () => {
+    const words = Array.from({ length: 80 }, (_, idx) => `word${idx}`).join(
+      " ",
+    );
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Base Href Article</title>
+          <base target="_blank">
+          <template><base href="https://wrong-template.example.org/"></template>
+          <base href="https://cdn.example.org/assets/">
+          <base href="https://second-base.example.org/">
+        </head>
+        <body>
+          <article>
+            <h1>Base Href Article</h1>
+            <p>${words}</p>
+            <img src="pic.png" srcset="pic.png 1x, pic@2x.png 2x" alt="Srcset">
+            <img data-src="lazy.png" alt="Lazy">
+            <picture>
+              <source srcset="hero.webp 2x" type="image/webp">
+              <img src="hero.png" alt="Picture">
+            </picture>
+            <p>${words}</p>
+          </article>
+        </body>
+      </html>`;
+
+    const res = await Effect.runPromise(
+      extractUrl("https://example.com/blog/post").pipe(
+        Effect.provideService(WebFetchService, {
+          fetchHtml: async () => ({
+            html,
+            finalUrl: "https://example.com/blog/post",
+          }),
+        }),
+      ),
+    );
+    expect(res.imageUrls).toEqual([
+      "https://cdn.example.org/assets/pic@2x.png",
+      "https://cdn.example.org/assets/lazy.png",
+      "https://cdn.example.org/assets/hero.webp",
+    ]);
+
+    const unsafeBaseHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Unsafe Base Article</title>
+          <base href="javascript:alert(1)">
+        </head>
+        <body>
+          <article>
+            <h1>Unsafe Base Article</h1>
+            <p>${words}</p>
+            <img src="pic.png" srcset="pic@2x.png 2x" alt="Srcset">
+            <p>${words}</p>
+          </article>
+        </body>
+      </html>`;
+
+    const unsafeRes = await Effect.runPromise(
+      extractUrl("https://example.com/blog/post").pipe(
+        Effect.provideService(WebFetchService, {
+          fetchHtml: async () => ({
+            html: unsafeBaseHtml,
+            finalUrl: "https://example.com/blog/post",
+          }),
+        }),
+      ),
+    );
+    expect(unsafeRes.imageUrls).toEqual([
+      "https://example.com/blog/pic@2x.png",
+    ]);
+  });
 });
