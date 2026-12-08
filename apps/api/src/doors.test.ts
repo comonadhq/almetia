@@ -3139,18 +3139,18 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
 
       const clipPayload = {
         mode: "page_as_seen",
-        url: "https://example.invalid/page-one",
+        url: "https://example.invalid/page-one/#section",
         title: "Page One",
         projectId,
         idempotencyKey: "b09-page-idem-1",
-        html: '<article><h1>Page One</h1><p>Content</p><img src="https://example.invalid/a.png"></article>',
+        html: '<article><h1>Page One</h1><p>Content</p><img src="a.png"></article>',
         uploadedMedia: [
           {
-            sourceUrl: "https://example.invalid/a.png",
+            sourceUrl: "https://example.invalid/page-one/a.png",
             mediaId: readyMediaId,
           },
         ],
-        remoteMediaUrls: ["https://example.invalid/b.png"],
+        remoteMediaUrls: ["https://example.invalid/page-one/b.png"],
       };
       const firstClipResp = await app.request("/v1/captures/page", {
         method: "POST",
@@ -3173,6 +3173,21 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(firstClip.duplicate).toBe(false);
       expect(firstClip.jobQueued).toBe(true);
       expect(firstClip.resolvedToInbox).toBe(false);
+
+      const [storedCaptureRow] = await spaceDb.client<
+        { readonly payload: Record<string, unknown> }[]
+      >`
+        select payload
+        from public.capture_events
+        where space_id = ${clipSpace.id}::uuid
+          and id = ${firstClip.captureEventId}::uuid
+      `;
+      expect(storedCaptureRow?.payload.url).toBe(
+        "https://example.invalid/page-one",
+      );
+      expect(storedCaptureRow?.payload.pageUrl).toBe(
+        "https://example.invalid/page-one/",
+      );
 
       const replayRuns = transport.runs.filter(
         (r) =>

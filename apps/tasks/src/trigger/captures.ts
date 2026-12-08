@@ -202,6 +202,7 @@ const PageAsSeenCapturePayloadSchema = z.object({
   kind: z.literal("web_clip").optional(),
   mode: z.literal("page_as_seen"),
   url: z.url(),
+  pageUrl: z.url().optional(),
   title: z.string().min(1).max(500).nullable().optional(),
   readingStatus: TriageStateSchema.default("inbox"),
   requestedProjectId: z.uuid().nullable().optional(),
@@ -930,7 +931,7 @@ async function executePageAsSeenCaptureReplay(
   let extracted: Awaited<ReturnType<typeof extractHtml>>;
   try {
     extracted = await extractHtml({
-      url: clip.url,
+      url: clip.pageUrl ?? clip.url,
       html: uploadRow.contentText,
       fallbackTitle: clip.title,
       uploadedMedia: clip.uploadedMedia,

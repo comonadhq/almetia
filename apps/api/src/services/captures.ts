@@ -1807,7 +1807,23 @@ export async function createPageCapture(
   actor: CaptureActor,
   input: PageCaptureInput,
 ): Promise<CreatePageCaptureOutcome> {
-  const canonicalUrl = tryCanonicalizeUrl(input.url);
+  let pageUrl: string;
+  try {
+    const parsedPageUrl = new URL(input.url.trim());
+    if (
+      parsedPageUrl.protocol !== "http:" &&
+      parsedPageUrl.protocol !== "https:"
+    ) {
+      return { kind: "bad_request", message: "Invalid URL" };
+    }
+    parsedPageUrl.hash = "";
+    parsedPageUrl.username = "";
+    parsedPageUrl.password = "";
+    pageUrl = parsedPageUrl.href;
+  } catch {
+    return { kind: "bad_request", message: "Invalid URL" };
+  }
+  const canonicalUrl = tryCanonicalizeUrl(pageUrl);
   if (canonicalUrl === null) {
     return { kind: "bad_request", message: "Invalid URL" };
   }
@@ -1854,6 +1870,7 @@ export async function createPageCapture(
           kind: "web_clip",
           mode: "page_as_seen",
           url: canonicalUrl,
+          pageUrl,
           title: input.title ?? null,
           readingStatus: input.readingStatus,
           requestedProjectId,

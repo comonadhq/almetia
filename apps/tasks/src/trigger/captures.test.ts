@@ -4992,4 +4992,115 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       await spaceDb.client`delete from auth.users where id = ${LAPSED_USER}`;
     }
   });
+
+  test("B09 page_as_seen uses preserved pageUrl for relative images while keeping canonicalUrl for Document identity [criterion:B09-REPLAY-1]", async () => {
+    const uniq = `${Date.now()}-${randomUUID().slice(0, 6)}`;
+    const canonicalUrl = `https://trailing.example.test/articles-${uniq}`;
+    const pageUrl = `${canonicalUrl}/`;
+    const uploadedMediaId = randomUUID();
+    const transport = createInMemoryJobTransport();
+
+    await spaceDb.client`
+      insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+      values (${uploadedMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${uploadedMediaId}`}, ${createHash("sha256").update(`b09-trailing-${uniq}`).digest("hex")}, 'image/png', 120, 10, 10, 'clip', 'ready')
+    `;
+
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Directory Article</title></head>
+        <body>
+          <article>
+            <h1>Trailing Directory Article</h1>
+            <p>Directory pages without a base tag must resolve relative images inside their own directory rather than the parent root.</p>
+            <p><img src="diagram.png" alt="Uploaded diagram"></p>
+            <p><img src="remote.png" alt="Remote diagram"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const claim = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [upload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "web_clip",
+            filename: "page.html",
+            contentType: "text/html",
+            byteSize: Buffer.byteLength(html, "utf8"),
+            sha256: createHash("sha256").update(html, "utf8").digest("hex"),
+            contentText: html,
+          })
+          .returning({ id: captureUploads.id });
+        if (upload === undefined) throw new Error("Expected capture upload");
+        const payload = {
+          kind: "web_clip",
+          mode: "page_as_seen",
+          url: canonicalUrl,
+          pageUrl,
+          readingStatus: "inbox",
+          fallbackToInbox: true,
+          uploadedMedia: [
+            {
+              sourceUrl: `${pageUrl}diagram.png`,
+              mediaId: uploadedMediaId,
+            },
+          ],
+          remoteMediaUrls: [`${pageUrl}remote.png`],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+          values (${spaceId}::uuid, 'web_clip', ${`b09-trailing-${uniq}`}, ${`dtrail-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claim}::uuid, 300)
+        `);
+        return { eventId };
+      },
+    );
+
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken: claim },
+      { spaceDb, jobTransport: transport },
+    );
+    expect(out.outcome).toBe("completed");
+    if (
+      out.outcome !== "completed" ||
+      out.resultDocumentId === undefined ||
+      out.resultDocumentId === null
+    ) {
+      throw new Error("Expected completed trailing-slash page_as_seen replay");
+    }
+
+    const [docRow] = await spaceDb.db
+      .select({ canonicalUrl: documents.canonicalUrl })
+      .from(documents)
+      .where(eq(documents.id, out.resultDocumentId));
+    expect(docRow?.canonicalUrl).toBe(canonicalUrl);
+
+    const [snap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, out.resultDocumentId));
+    expect(snap?.markdownContent).toContain(
+      `![Uploaded diagram](almetia-media:${uploadedMediaId})`,
+    );
+    expect(snap?.markdownContent).toContain(
+      `![Remote diagram](${pageUrl}remote.png)`,
+    );
+    expect(snap?.sanitizedHtml).toContain(
+      `data-almetia-media="${uploadedMediaId}"`,
+    );
+    expect(snap?.sanitizedHtml).toContain(
+      `data-almetia-retry-url="${pageUrl}remote.png"`,
+    );
+  });
 });

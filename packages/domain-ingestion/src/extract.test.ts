@@ -4604,4 +4604,73 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.sanitizedHtml).not.toContain(victimMediaId);
     expect(doc.boundMediaIds).toBeUndefined();
   });
+
+  test("extractHtml preserves trailing-slash page URL for relative image resolution while keeping canonicalUrl for identity [criterion:B09-REPLAY-1]", async () => {
+    const uploadedMediaId = "33333333-4444-4555-8666-777777777777";
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Slash Guide</title></head>
+        <body>
+          <article>
+            <h1>Trailing Slash Guide</h1>
+            <p>Relative images on directory URLs without a base element must resolve against the trailing-slash directory rather than the parent path.</p>
+            <p><img src="diagram.png" alt="Uploaded diagram"></p>
+            <p><img src="remote.png" alt="Remote diagram"></p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://example.com/articles/",
+      html,
+      uploadedMedia: [
+        {
+          sourceUrl: "https://example.com/articles/diagram.png",
+          mediaId: uploadedMediaId,
+        },
+      ],
+    });
+
+    expect(doc.canonicalUrl).toBe("https://example.com/articles");
+    expect(doc.effectiveBaseUrl).toBe("https://example.com/articles/");
+    expect(doc.boundMediaIds).toEqual([uploadedMediaId]);
+    expect(doc.markdown).toContain(
+      `![Uploaded diagram](almetia-media:${uploadedMediaId})`,
+    );
+    expect(doc.markdown).toContain(
+      "![Remote diagram](https://example.com/articles/remote.png)",
+    );
+    expect(doc.sanitizedHtml).toContain(
+      `data-almetia-media="${uploadedMediaId}"`,
+    );
+    expect(doc.sanitizedHtml).toContain(
+      'data-almetia-retry-url="https://example.com/articles/remote.png"',
+    );
+    expect(doc.imageUrls).toEqual(["https://example.com/articles/remote.png"]);
+
+    const docWithoutUploads = await extractHtml({
+      url: "https://example.com/articles/",
+      html,
+    });
+    expect(docWithoutUploads.canonicalUrl).toBe("https://example.com/articles");
+    expect(docWithoutUploads.effectiveBaseUrl).toBe(
+      "https://example.com/articles/",
+    );
+    expect(docWithoutUploads.markdown).toContain(
+      "![Uploaded diagram](https://example.com/articles/diagram.png)",
+    );
+    expect(docWithoutUploads.markdown).toContain(
+      "![Remote diagram](https://example.com/articles/remote.png)",
+    );
+    expect(docWithoutUploads.sanitizedHtml).toContain(
+      "https://example.com/articles/diagram.png",
+    );
+    expect(docWithoutUploads.sanitizedHtml).toContain(
+      "https://example.com/articles/remote.png",
+    );
+    expect(docWithoutUploads.imageUrls).toEqual([
+      "https://example.com/articles/diagram.png",
+      "https://example.com/articles/remote.png",
+    ]);
+  });
 });

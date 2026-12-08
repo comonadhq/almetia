@@ -4558,7 +4558,11 @@ export async function extractHtml(
       code: "blocked_target",
     });
   }
-  const canonicalUrl = canonicalizeUrl(parsedUrl.href);
+  parsedUrl.hash = "";
+  parsedUrl.username = "";
+  parsedUrl.password = "";
+  const extractionBaseUrl = parsedUrl.href;
+  const canonicalUrl = canonicalizeUrl(extractionBaseUrl);
   const cleanedDom = stripUntrustedInternalMediaFromDom(input.html);
 
   const uploadedEntries = input.uploadedMedia ?? [];
@@ -4567,7 +4571,7 @@ export async function extractHtml(
     const trimmed = entry.sourceUrl.trim();
     if (trimmed.length === 0) continue;
     preferredUploadedUrls.add(trimmed);
-    const resolved = resolveSafeHttpUrlForDefuddle(trimmed, canonicalUrl);
+    const resolved = resolveSafeHttpUrlForDefuddle(trimmed, extractionBaseUrl);
     if (resolved !== null) {
       preferredUploadedUrls.add(resolved);
     }
@@ -4575,7 +4579,7 @@ export async function extractHtml(
 
   const extracted = await runDefuddle(
     cleanedDom,
-    canonicalUrl,
+    extractionBaseUrl,
     preferredUploadedUrls.size > 0 ? preferredUploadedUrls : undefined,
   );
 
@@ -4643,10 +4647,10 @@ export async function extractHtml(
 
   const fallbackTitle = input.fallbackTitle?.trim();
   const title =
-    extracted.title === canonicalUrl &&
-    fallbackTitle !== undefined &&
-    fallbackTitle.length > 0
-      ? fallbackTitle
+    extracted.title === extractionBaseUrl
+      ? fallbackTitle !== undefined && fallbackTitle.length > 0
+        ? fallbackTitle
+        : canonicalUrl
       : extracted.title;
   const contentHash = createHash("sha256")
     .update(markdown, "utf8")
