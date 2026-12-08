@@ -835,4 +835,200 @@ describe("@almetia/domain-ingestion email attachments", () => {
       builtAcrossImgs.batch.documents[0]?.embeddedMedia?.[0]?.placeholderUri,
     ).toBe("almetia-cid:figure%40x.test.long");
   });
+
+  test("does not download unused cid fallbacks when a higher-priority candidate wins while still retrying needed cid downloads", async () => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    let downloadCalls = 0;
+    const failTransient = async (url: string): Promise<Uint8Array> => {
+      downloadCalls += 1;
+      throw new FetchFailed({
+        url,
+        code: "http_error",
+        reason: "HTTP 503",
+        retryable: true,
+      });
+    };
+
+    const parsedHttpWins = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Unused Lazy CID After HTTP Srcset",
+      html: '<p>Before <img srcset="https://cdn.example.test/chart.png 2x" data-srcset="cid:unused@example.test 2x" alt="Chart"> after.</p>',
+      messageId: "<cid-unused-http-wins@trusted.example>",
+    });
+    const builtHttpWins = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedHttpWins,
+      emailKey: "email_cid_unused_http_wins",
+      attachments: [
+        {
+          id: "att_unused",
+          filename: "unused.png",
+          content_id: "<unused@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/unused.png",
+        },
+      ],
+      downloadBytes: failTransient,
+    });
+    expect(builtHttpWins.batch.documents[0]?.htmlContent).toBe(
+      "Before ![Chart](https://cdn.example.test/chart.png) after.",
+    );
+    expect(builtHttpWins.batch.documents[0]?.embeddedMedia).toBeUndefined();
+    expect(downloadCalls).toBe(0);
+
+    const parsedHigherCidWins = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Unused Lower CID In Srcset",
+      html: '<p><img srcset="cid:good@example.test 2x, cid:unused503@example.test 1x" alt="Chart"></p>',
+      messageId: "<cid-higher-wins@trusted.example>",
+    });
+    const builtHigherCidWins = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedHigherCidWins,
+      emailKey: "email_cid_higher_wins",
+      attachments: [
+        {
+          id: "att_unused503",
+          filename: "unused503.png",
+          content_id: "<unused503@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/unused503.png",
+        },
+        {
+          id: "att_good",
+          filename: "good.png",
+          content_id: "<good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+      downloadBytes: failTransient,
+    });
+    expect(builtHigherCidWins.batch.documents[0]?.htmlContent).toBe(
+      "![Chart](almetia-cid:good%40example.test)",
+    );
+    expect(builtHigherCidWins.batch.documents[0]?.embeddedMedia).toHaveLength(
+      1,
+    );
+    expect(downloadCalls).toBe(0);
+
+    const parsedImplicitInvariant = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Implicit 1x Wins Regardless Of Half-Density CID",
+      html: '<p><img src="https://cdn.example.test/real.png" srcset="cid:unused503@example.test .5x" alt="Chart"></p>',
+      messageId: "<cid-implicit-invariant@trusted.example>",
+    });
+    const builtImplicitInvariant = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedImplicitInvariant,
+      emailKey: "email_cid_implicit_invariant",
+      attachments: [
+        {
+          id: "att_unused503",
+          filename: "unused503.png",
+          content_id: "<unused503@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/unused503.png",
+        },
+      ],
+      downloadBytes: failTransient,
+    });
+    expect(builtImplicitInvariant.batch.documents[0]?.htmlContent).toBe(
+      "![Chart](https://cdn.example.test/real.png)",
+    );
+    expect(
+      builtImplicitInvariant.batch.documents[0]?.embeddedMedia,
+    ).toBeUndefined();
+    expect(downloadCalls).toBe(0);
+
+    const parsedValidNativeProven = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Valid Native Half-Density CID Prevents Lazy CID Download",
+      html: '<p><img src="https://cdn.example.test/real.png" srcset="cid:valid@example.test .5x" data-srcset="cid:unused503@example.test 2x" alt="Chart"></p>',
+      messageId: "<cid-valid-native-proven@trusted.example>",
+    });
+    const builtValidNativeProven = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedValidNativeProven,
+      emailKey: "email_cid_valid_native_proven",
+      attachments: [
+        {
+          id: "att_valid",
+          filename: "valid.png",
+          content_id: "<valid@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+        {
+          id: "att_unused503",
+          filename: "unused503.png",
+          content_id: "<unused503@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/unused503.png",
+        },
+      ],
+      downloadBytes: failTransient,
+    });
+    expect(builtValidNativeProven.batch.documents[0]?.htmlContent).toBe(
+      "![Chart](https://cdn.example.test/real.png)",
+    );
+    expect(
+      builtValidNativeProven.batch.documents[0]?.embeddedMedia,
+    ).toBeUndefined();
+    expect(downloadCalls).toBe(0);
+
+    const parsedNeeded = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Needed CID Transient Failure",
+      html: '<p><img srcset="cid:needed503@example.test 2x" alt="Chart"></p>',
+      messageId: "<cid-needed-503@trusted.example>",
+    });
+    await expect(
+      buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsedNeeded,
+        emailKey: "email_cid_needed_503",
+        attachments: [
+          {
+            id: "att_needed503",
+            filename: "needed503.png",
+            content_id: "<needed503@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/needed503.png",
+          },
+        ],
+        downloadBytes: failTransient,
+      }),
+    ).rejects.toThrow(/503/);
+    expect(downloadCalls).toBe(1);
+  });
 });

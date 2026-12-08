@@ -5,11 +5,13 @@ import {
   type CanonicalImportBatch,
   detectAttachmentFormat,
   extractEmailAttachment,
+  type HtmlImageCandidateSnapshot,
   htmlToCleanMarkdown,
   MAX_EMAIL_ATTACHMENT_DECOMPRESSED_BYTES,
   MAX_EMAIL_ATTACHMENT_WIRE_BYTES,
   MAX_EMAIL_ATTACHMENTS,
   type ParsedNewsletterResult,
+  selectHtmlImageFromSnapshot,
 } from "@almetia/connectors";
 import { type AlmetiaDb, projectItems, projects } from "@almetia/db";
 import {
@@ -282,32 +284,9 @@ export async function buildEmailImportBatchWithAttachments(input: {
 
   const downloadFn = input.downloadBytes ?? downloadAttachmentBytesGuarded;
   const rawHtml = input.parsedNewsletter.rawHtml ?? null;
-  const hasCidAttachmentCandidate = input.attachments.some(
-    (meta) => normalizeContentId(meta.content_id) !== null,
-  );
-  const referencedCids = new Set<string>();
-  if (
-    hasCidAttachmentCandidate &&
-    rawHtml !== null &&
-    /<img\b/i.test(rawHtml)
-  ) {
-    htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
-      onRawImageCandidate: (rawSrc) => {
-        for (const candidate of parseCidUriCandidates(rawSrc)) {
-          referencedCids.add(candidate);
-        }
-      },
-    });
-  }
-
-  const cidEmbeddedByNormId = new Map<string, CanonicalEmbeddedMedia>();
-  const documentAttachments: ResendEmailAttachmentMeta[] = [];
-  let cidAttempts = 0;
-  let cidTotalBytes = 0;
-  const cidDeadlineMs = Date.now() + MAX_EMAIL_CID_DEADLINE_MS;
-
-  for (const meta of input.attachments) {
-    const normCid = normalizeContentId(meta.content_id);
+  const isImageCidAttachmentMeta = (
+    meta: ResendEmailAttachmentMeta,
+  ): boolean => {
     const isImageMime =
       meta.content_type !== null &&
       meta.content_type !== undefined &&
@@ -316,15 +295,42 @@ export async function buildEmailImportBatchWithAttachments(input: {
         ?.trim()
         .toLowerCase()
         .startsWith("image/");
-    const isReferencedCid = normCid !== null && referencedCids.has(normCid);
-
-    if (
-      isReferencedCid &&
+    return (
       detectAttachmentFormat(meta.filename, meta.content_type) === null &&
       (isImageMime ||
         meta.content_disposition?.toLowerCase() === "inline" ||
         /\.(?:png|jpe?g|webp|gif|avif)$/i.test(meta.filename))
-    ) {
+    );
+  };
+
+  const cidCandidatesByNormId = new Map<string, ResendEmailAttachmentMeta[]>();
+  for (const meta of input.attachments) {
+    const normCid = normalizeContentId(meta.content_id);
+    if (normCid !== null && isImageCidAttachmentMeta(meta)) {
+      const existing = cidCandidatesByNormId.get(normCid);
+      if (existing !== undefined) {
+        existing.push(meta);
+      } else {
+        cidCandidatesByNormId.set(normCid, [meta]);
+      }
+    }
+  }
+
+  const cidEmbeddedByNormId = new Map<string, CanonicalEmbeddedMedia>();
+  const resolvedCidState = new Map<string, "valid" | "invalid">();
+  const attemptedCidNormIds = new Set<string>();
+  let cidAttempts = 0;
+  let cidTotalBytes = 0;
+  const cidDeadlineMs = Date.now() + MAX_EMAIL_CID_DEADLINE_MS;
+
+  const ensureCidResolved = async (normCid: string): Promise<boolean> => {
+    const existingState = resolvedCidState.get(normCid);
+    if (existingState !== undefined) {
+      return existingState === "valid";
+    }
+    attemptedCidNormIds.add(normCid);
+    const metas = cidCandidatesByNormId.get(normCid) ?? [];
+    for (const meta of metas) {
       if (
         cidEmbeddedByNormId.has(normCid) ||
         cidEmbeddedByNormId.size >= MAX_MEDIA_PER_DOCUMENT ||
@@ -332,7 +338,7 @@ export async function buildEmailImportBatchWithAttachments(input: {
         cidTotalBytes >= MAX_EMAIL_CID_TOTAL_BYTES ||
         Date.now() >= cidDeadlineMs
       ) {
-        continue;
+        break;
       }
       cidAttempts += 1;
       let bytes: Uint8Array | null = null;
@@ -373,9 +379,121 @@ export async function buildEmailImportBatchWithAttachments(input: {
         bytes,
         sourceUrl: null,
       });
+      resolvedCidState.set(normCid, "valid");
+      return true;
+    }
+    resolvedCidState.set(normCid, "invalid");
+    return false;
+  };
+
+  if (
+    cidCandidatesByNormId.size > 0 &&
+    rawHtml !== null &&
+    /<img\b/i.test(rawHtml)
+  ) {
+    const imageSnapshots: HtmlImageCandidateSnapshot[] = [];
+    htmlToCleanMarkdown(rawHtml, parentDoc.canonicalUrl ?? undefined, {
+      onImageSnapshot: (snapshot) => {
+        imageSnapshots.push(snapshot);
+      },
+    });
+
+    const classifyCidRawSrc = (
+      rawSrc: string,
+    ):
+      | { readonly kind: "valid"; readonly normCid: string }
+      | { readonly kind: "tentative"; readonly normCid: string }
+      | { readonly kind: "ineligible" } => {
+      const candidates = parseCidUriCandidates(rawSrc);
+      for (const candidate of candidates) {
+        if (resolvedCidState.get(candidate) === "valid") {
+          return { kind: "valid", normCid: candidate };
+        }
+      }
+      for (const candidate of candidates) {
+        if (
+          !resolvedCidState.has(candidate) &&
+          cidCandidatesByNormId.has(candidate)
+        ) {
+          return { kind: "tentative", normCid: candidate };
+        }
+      }
+      return { kind: "ineligible" };
+    };
+
+    const selectionOptions = {
+      canResolveImageSrc: (rawSrc: string) =>
+        classifyCidRawSrc(rawSrc).kind !== "ineligible",
+      resolveImageSrc: (rawSrc: string) => {
+        const classified = classifyCidRawSrc(rawSrc);
+        if (classified.kind === "valid") {
+          return `valid:${classified.normCid}`;
+        }
+        if (classified.kind === "tentative") {
+          return `tentative:${classified.normCid}`;
+        }
+        return null;
+      },
+    };
+
+    const baseUrl = parentDoc.canonicalUrl ?? undefined;
+    for (const snapshot of imageSnapshots) {
+      const maxIterations = cidCandidatesByNormId.size + 1;
+      for (let iter = 0; iter < maxIterations; iter += 1) {
+        const selection = selectHtmlImageFromSnapshot(
+          snapshot,
+          baseUrl,
+          selectionOptions,
+        );
+        if (selection.fromNativeImplicitSrc) {
+          let hasProvenNativeCandidate = false;
+          let firstTentativeNativeCid: string | null = null;
+          for (const nativeUrl of selection.nativeSrcsetEligibleUrls) {
+            const classified = classifyCidRawSrc(nativeUrl);
+            if (classified.kind === "ineligible") {
+              hasProvenNativeCandidate = true;
+              break;
+            }
+            if (classified.kind === "valid") {
+              hasProvenNativeCandidate = true;
+              break;
+            }
+            if (firstTentativeNativeCid === null) {
+              firstTentativeNativeCid = classified.normCid;
+            }
+          }
+          if (!hasProvenNativeCandidate && firstTentativeNativeCid !== null) {
+            const withoutNative = selectHtmlImageFromSnapshot(
+              { ...snapshot, nativeSrcset: null },
+              baseUrl,
+              selectionOptions,
+            );
+            if (withoutNative.resolvedSrc !== selection.resolvedSrc) {
+              await ensureCidResolved(firstTentativeNativeCid);
+              continue;
+            }
+          }
+        }
+        if (selection.resolvedSrc?.startsWith("tentative:")) {
+          const normCid = selection.resolvedSrc.slice("tentative:".length);
+          await ensureCidResolved(normCid);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  const documentAttachments: ResendEmailAttachmentMeta[] = [];
+  for (const meta of input.attachments) {
+    const normCid = normalizeContentId(meta.content_id);
+    if (
+      normCid !== null &&
+      attemptedCidNormIds.has(normCid) &&
+      isImageCidAttachmentMeta(meta)
+    ) {
       continue;
     }
-
     documentAttachments.push(meta);
   }
 
