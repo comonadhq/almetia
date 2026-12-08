@@ -3394,6 +3394,7 @@ const EPUB_CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container";
 const EPUB_OPF_NS = "http://www.idpf.org/2007/opf";
 const EPUB_DC_NS = "http://purl.org/dc/elements/1.1/";
 const EPUB_XHTML_NS = "http://www.w3.org/1999/xhtml";
+const EPUB_OPS_NS = "http://www.idpf.org/2007/ops";
 const MAX_EPUB_XML_DEPTH = 128;
 const MAX_EPUB_XML_NODES = 100_000;
 const MAX_EPUB_XML_NS_BINDINGS = 4_096;
@@ -3549,6 +3550,7 @@ type EpubXhtmlFrame =
       readonly kind: "enter";
       readonly node: XmlNodeLike;
       readonly depth: number;
+      readonly insideEpubSwitch?: boolean;
     }
   | {
       readonly kind: "exit";
@@ -3672,7 +3674,9 @@ function normalizeEpubXhtmlChapter(
     }
 
     if (node.nodeType === 3 || node.nodeType === 4) {
-      out.push(escapeEpubXhtmlTextToHtml(node.nodeValue ?? ""));
+      if (frame.insideEpubSwitch !== true) {
+        out.push(escapeEpubXhtmlTextToHtml(node.nodeValue ?? ""));
+      }
       continue;
     }
 
@@ -3724,6 +3728,51 @@ function normalizeEpubXhtmlChapter(
     const isXhtml =
       resolvedNs === EPUB_XHTML_NS || (prefix === "" && !activeNs.has(""));
     const lowerLocal = localName.toLowerCase();
+
+    if (frame.insideEpubSwitch === true) {
+      if (resolvedNs === EPUB_OPS_NS && lowerLocal === "default") {
+        stack.push({
+          kind: "exit",
+          closeTag: null,
+          previous: previous ?? [],
+        });
+        if (node.childNodes !== undefined) {
+          const children = Array.from(node.childNodes);
+          for (let i = children.length - 1; i >= 0; i -= 1) {
+            const child = children[i];
+            if (child !== undefined) {
+              stack.push({ kind: "enter", node: child, depth: depth + 1 });
+            }
+          }
+        }
+        continue;
+      }
+      restorePrevious(previous);
+      continue;
+    }
+
+    if (resolvedNs === EPUB_OPS_NS && lowerLocal === "switch") {
+      stack.push({
+        kind: "exit",
+        closeTag: null,
+        previous: previous ?? [],
+      });
+      if (node.childNodes !== undefined) {
+        const children = Array.from(node.childNodes);
+        for (let i = children.length - 1; i >= 0; i -= 1) {
+          const child = children[i];
+          if (child !== undefined) {
+            stack.push({
+              kind: "enter",
+              node: child,
+              depth: depth + 1,
+              insideEpubSwitch: true,
+            });
+          }
+        }
+      }
+      continue;
+    }
 
     if (
       !isXhtml ||

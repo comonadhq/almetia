@@ -1679,4 +1679,50 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       "almetia-epub-asset:caf%C3%A9.png",
     );
   });
+
+  test("preserves EPUB 3 epub:switch epub:default fallback prose and archive images while skipping epub:case", () => {
+    const formulaPng = makeTestPng(4, 4);
+    const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Chemistry</dc:title></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+    const chapter = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Chemistry</title></head>
+<body>
+<h1>Caffeine</h1>
+<p>The structure of caffeine is shown below.</p>
+<epub:switch id="caffeine">
+  <epub:case required-namespace="http://www.xml-cml.org/schema">
+    <cml:molecule xmlns:cml="http://www.xml-cml.org/schema"/>
+    <p>Unsupported CML branch</p>
+  </epub:case>
+  <epub:default>
+    <p>Caffeine is C8H10N4O2, a purine alkaloid.</p>
+    <p><img src="formula.png" alt="Formula"/></p>
+  </epub:default>
+</epub:switch>
+<p>It is a stimulant.</p>
+</body></html>`;
+
+    const res = extractEmailAttachment({
+      filename: "chemistry.epub",
+      contentType: "application/epub+zip",
+      bytes: buildZipBuffer([
+        { name: "META-INF/container.xml", content: containerXml },
+        { name: "content.opf", content: opf },
+        { name: "chapter.xhtml", content: chapter },
+        { name: "formula.png", content: formulaPng },
+      ]),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.markdownBody).toContain(
+      "Caffeine is C8H10N4O2, a purine alkaloid.",
+    );
+    expect(res.markdownBody).toContain(
+      "![Formula](almetia-epub-asset:formula.png)",
+    );
+    expect(res.markdownBody).not.toContain("Unsupported CML branch");
+    expect(res.embeddedMedia).toHaveLength(1);
+  });
 });
