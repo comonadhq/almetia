@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { verifyRehostImageBytes } from "@almetia/connectors";
-import { humanizeSvgAltText, rasterizeInlineSvgToPng } from "./svg-raster";
+import {
+  humanizeSvgAltText,
+  rasterizeInlineSvgToPng,
+  resolveBundledSvgFontFiles,
+} from "./svg-raster";
 
 describe("svg-raster pure-WASM SVG diagram rasterization", () => {
   test("rasterizes content SVG diagrams with currentColor and scoped styles into verified high-DPI PNGs [criterion:B08-MEDIA-1] [prop:b08-inline-svg-media] [control:b08-svg-raster]", async () => {
@@ -86,5 +94,69 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     const rootAttackSvg = `<svg xmlns="http://www.w3.org/2000/svg" href="https://attacker.example/root" fill="\\75 rl(https://attacker.example/p)" width="200" height="100" viewBox="0 0 200 100"><style>@\\69 mport/*x*/"https://attacker.example/a.css"; rect { fill: image-set("https://attacker.example/b.png" 1x); }</style><feImage href="https://attacker.example/f.png" /><rect width="200" height="100" stroke="#111"/></svg>`;
     const rootAttackResult = await rasterizeInlineSvgToPng(rootAttackSvg);
     expect(rootAttackResult).not.toBeNull();
+  });
+
+  test("resolves bundled Geist and KaTeX TTF fonts under Node 22 strict exports and renders visible text glyphs", async () => {
+    const fontFiles = resolveBundledSvgFontFiles();
+    expect(fontFiles.length).toBeGreaterThanOrEqual(20);
+    expect(fontFiles.some((f) => f.endsWith("Geist-Regular.ttf"))).toBe(true);
+    expect(fontFiles.some((f) => f.endsWith("GeistMono-Regular.ttf"))).toBe(
+      true,
+    );
+    expect(fontFiles.some((f) => f.endsWith("KaTeX_Main-Regular.ttf"))).toBe(
+      true,
+    );
+
+    const blankSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" viewBox="0 0 240 80"><rect width="240" height="80" fill="#ffffff"/></svg>`;
+    const textOnlySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" viewBox="0 0 240 80"><text x="120" y="48" text-anchor="middle" font-family="Inter, sans-serif" font-size="22" font-weight="700" fill="#111827">1234 × 5678</text></svg>`;
+    const blankPng = await rasterizeInlineSvgToPng(blankSvg);
+    const textPng = await rasterizeInlineSvgToPng(textOnlySvg);
+    expect(blankPng).not.toBeNull();
+    expect(textPng).not.toBeNull();
+    if (blankPng !== null && textPng !== null) {
+      expect(Buffer.compare(blankPng.bytes, textPng.bytes)).not.toBe(0);
+      expect(textPng.bytes.byteLength).toBeGreaterThan(
+        blankPng.bytes.byteLength,
+      );
+    }
+
+    const svgRasterModulePath = resolve(import.meta.dirname, "svg-raster.ts");
+    const nodeOut = execFileSync(
+      "node",
+      [
+        "-e",
+        [
+          'const path = require("node:path");',
+          'const { createRequire } = require("node:module");',
+          `const req = createRequire(${JSON.stringify(svgRasterModulePath)});`,
+          'const geistSans = req.resolve("geist/font/sans");',
+          'const katexMain = req.resolve("katex");',
+          "console.log(JSON.stringify({ geistDist: path.dirname(geistSans), katexDist: path.dirname(katexMain) }));",
+        ].join(" "),
+      ],
+      { encoding: "utf8" },
+    );
+    const parsedNode: unknown = JSON.parse(nodeOut);
+    expect(parsedNode).toMatchObject({
+      geistDist: expect.stringContaining("geist"),
+      katexDist: expect.stringContaining("katex"),
+    });
+
+    const emptyFontDir = mkdtempSync(join(tmpdir(), "almetia-empty-fonts-"));
+    try {
+      const prevEnv = process.env.ALMETIA_SVG_FONTS_DIR;
+      process.env.ALMETIA_SVG_FONTS_DIR = emptyFontDir;
+      try {
+        expect(resolveBundledSvgFontFiles().length).toBeGreaterThanOrEqual(20);
+      } finally {
+        if (prevEnv === undefined) {
+          delete process.env.ALMETIA_SVG_FONTS_DIR;
+        } else {
+          process.env.ALMETIA_SVG_FONTS_DIR = prevEnv;
+        }
+      }
+    } finally {
+      rmSync(emptyFontDir, { recursive: true, force: true });
+    }
   });
 });
