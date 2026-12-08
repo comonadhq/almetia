@@ -1363,4 +1363,60 @@ After.]]></description>
       '![Revenue \\[USD\\] and `[EUR]`](http://fixture.almetia.test/assets/paren\\(2\\).png "Notes ((USD\\)\\)")',
     );
   });
+
+  test("does not count HTML tags inside quoted attributes or raw script blocks toward open HTML container depth", () => {
+    const markdownWithQuotedAttrDiv = [
+      '<div data-example="<div>">Old layout</div>',
+      "",
+      "# Heading",
+      "",
+      "```txt",
+      "fenced line",
+      "```",
+    ].join("\n");
+    const htmlWithQuotedClosingDiv = [
+      '<div data-example="</div>">',
+      "",
+      "# Overview",
+      "",
+      '<img src="https://cdn.example/hero.png" alt="Hero">',
+      "</div>",
+    ].join("\n");
+    const markdownWithScriptDiv = [
+      '<script>const example = "<div>";</script>',
+      "",
+      "# Heading",
+      "",
+      "```txt",
+      "code",
+      "```",
+    ].join("\n");
+
+    expect(looksLikeHtmlFragment(markdownWithQuotedAttrDiv)).toBe(false);
+    expect(looksLikeHtmlFragment(htmlWithQuotedClosingDiv)).toBe(true);
+    expect(looksLikeHtmlFragment(markdownWithScriptDiv)).toBe(false);
+
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Quoted Attr RSS</title>
+          <link>https://example.com</link>
+          <item>
+            <guid>urn:rss:quoted-attr:1</guid>
+            <title>Quoted Div Attr</title>
+            <description><![CDATA[${markdownWithQuotedAttrDiv}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:quoted-close-attr:2</guid>
+            <title>Quoted Closing Div Attr</title>
+            <description><![CDATA[${htmlWithQuotedClosingDiv}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    expect(parsed.entries[0]?.markdownBody).toBe(markdownWithQuotedAttrDiv);
+    expect(parsed.entries[1]?.markdownBody).toContain(
+      "![Hero](https://cdn.example/hero.png)",
+    );
+  });
 });

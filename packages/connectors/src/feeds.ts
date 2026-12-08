@@ -1494,7 +1494,15 @@ const MARKDOWN_SYNTAX_TOKEN_TYPES: ReadonlySet<string> = new Set([
 interface ExtractedHtmlTag {
   readonly name: string;
   readonly kind: "open" | "close" | "selfClosing";
+  readonly end: number;
 }
+
+const RAW_TEXT_HTML_TAGS: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "textarea",
+  "title",
+]);
 
 function extractHtmlTagAt(
   input: string,
@@ -1508,7 +1516,9 @@ function extractHtmlTagAt(
     const rest = input.slice(pos + 1, pos + 16);
     if (/^doctype\s+[a-z]/i.test(rest)) {
       const closeIdx = input.indexOf(">", pos + 1);
-      return closeIdx !== -1 ? { name: "!doctype", kind: "selfClosing" } : null;
+      return closeIdx !== -1
+        ? { name: "!doctype", kind: "selfClosing", end: closeIdx + 1 }
+        : null;
     }
     return null;
   }
@@ -1526,7 +1536,9 @@ function extractHtmlTagAt(
     const tagName = input.slice(nameStart, pos).toLowerCase();
     if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
     while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
-    return input[pos] === ">" ? { name: tagName, kind: "close" } : null;
+    return input[pos] === ">"
+      ? { name: tagName, kind: "close", end: pos + 1 }
+      : null;
   }
 
   if (!isAsciiLetter(input[pos])) return null;
@@ -1537,18 +1549,20 @@ function extractHtmlTagAt(
   const tagName = input.slice(nameStart, pos).toLowerCase();
   if (!KNOWN_HTML_TAG_NAMES.has(tagName)) return null;
 
-  if (input[pos] === ">") return { name: tagName, kind: "open" };
+  if (input[pos] === ">") return { name: tagName, kind: "open", end: pos + 1 };
   if (input[pos] === "/" && input[pos + 1] === ">") {
-    return { name: tagName, kind: "selfClosing" };
+    return { name: tagName, kind: "selfClosing", end: pos + 2 };
   }
   if (!isHtmlWhitespace(input[pos])) return null;
 
   while (pos < len) {
     while (pos < len && isHtmlWhitespace(input[pos])) pos += 1;
     if (pos >= len) return null;
-    if (input[pos] === ">") return { name: tagName, kind: "open" };
+    if (input[pos] === ">") {
+      return { name: tagName, kind: "open", end: pos + 1 };
+    }
     if (input[pos] === "/" && input[pos + 1] === ">") {
-      return { name: tagName, kind: "selfClosing" };
+      return { name: tagName, kind: "selfClosing", end: pos + 2 };
     }
     if (!isHtmlAttrNameStart(input[pos])) return null;
     while (pos < len && isHtmlAttrNameChar(input[pos])) pos += 1;
@@ -1692,6 +1706,15 @@ function scanHtmlTagsInToken(
           containerDepth = Math.max(0, containerDepth - 1);
         }
       }
+      let nextSearchFrom = tag.end;
+      if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
+        const closeRe = new RegExp(`</${tag.name}\\s*>`, "i");
+        const closeMatch = closeRe.exec(raw.slice(tag.end));
+        if (closeMatch === null) break;
+        nextSearchFrom = tag.end + closeMatch.index + closeMatch[0].length;
+      }
+      pos = raw.indexOf("<", nextSearchFrom);
+      continue;
     }
     pos = raw.indexOf("<", pos + 1);
   }
