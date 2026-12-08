@@ -779,6 +779,7 @@ interface ParsedCommonMarkDefinition {
 interface ParsedCommonMarkInlineImage {
   readonly kind: "inline";
   readonly url: string;
+  readonly title: string | null;
   readonly fullStart: number;
   readonly fullEnd: number;
   readonly labelEnd: number;
@@ -809,6 +810,7 @@ interface PendingCommonMarkImage {
   destEnd: number;
   angleBracketed: boolean;
   hasDest: boolean;
+  title: string | null;
   readonly urlParts: string[];
 }
 
@@ -911,6 +913,7 @@ function parseCommonMarkImageGraph(markdown: string): {
           destEnd: -1,
           angleBracketed: false,
           hasDest: false,
+          title: null,
           urlParts: [],
         });
       } else if (token.type === "link") {
@@ -960,6 +963,11 @@ function parseCommonMarkImageGraph(markdown: string): {
         activeImageDest !== null
       ) {
         inDestString = true;
+      } else if (token.type === "resourceTitle") {
+        const top = stack[stack.length - 1];
+        if (top?.kind === "image") {
+          top.title = formatNormalizedImageTitle(ctx.sliceSerialize(token));
+        }
       } else if (
         inDestString &&
         (activeImageDest !== null || activeDef !== null)
@@ -1055,6 +1063,7 @@ function parseCommonMarkImageGraph(markdown: string): {
                 images.push({
                   kind: "inline",
                   url,
+                  title: top.title,
                   fullStart: top.fullStart,
                   fullEnd: token.end.offset + offsetShift,
                   labelEnd: top.labelEnd,
@@ -1141,16 +1150,50 @@ export function normalizeCommonMarkReferenceImages(
 
   for (let pass = 0; pass < 3; pass += 1) {
     const { definitions, images } = parseCommonMarkImageGraph(working);
-    const refImages = images.filter(
-      (img): img is ParsedCommonMarkReferenceImage =>
-        img.kind === "reference" && definitions.has(img.refId),
-    );
-    if (refImages.length === 0) break;
+    const candidates: {
+      readonly fullStart: number;
+      readonly fullEnd: number;
+      readonly replacement: string;
+      readonly refId: string | null;
+    }[] = [];
 
-    const leafImages = refImages
+    for (const img of images) {
+      const rawAlt =
+        img.labelEnd >= img.fullStart + 2
+          ? working.slice(img.fullStart + 2, img.labelEnd)
+          : "";
+      if (img.kind === "reference") {
+        const def = definitions.get(img.refId);
+        if (def === undefined) continue;
+        const replacement =
+          def.url.length > 0 && isAllowedUrl(def.url)
+            ? `![${escapeReferenceImageAlt(rawAlt)}](${escapeMarkdownImageDestination(def.url)}${def.title !== null ? ` ${def.title}` : ""})`
+            : "";
+        candidates.push({
+          fullStart: img.fullStart,
+          fullEnd: img.fullEnd,
+          replacement,
+          refId: img.refId,
+        });
+      } else if (img.url.length > 0 && isAllowedUrl(img.url)) {
+        const replacement = `![${escapeReferenceImageAlt(rawAlt)}](${escapeMarkdownImageDestination(img.url)}${img.title !== null ? ` ${img.title}` : ""})`;
+        if (replacement !== working.slice(img.fullStart, img.fullEnd)) {
+          candidates.push({
+            fullStart: img.fullStart,
+            fullEnd: img.fullEnd,
+            replacement,
+            refId: null,
+          });
+        }
+      }
+    }
+
+    if (candidates.length === 0) break;
+
+    const leafImages = candidates
       .filter(
         (candidate) =>
-          !refImages.some(
+          !candidates.some(
             (other) =>
               other !== candidate &&
               other.fullStart >= candidate.fullStart &&
@@ -1163,22 +1206,15 @@ export function normalizeCommonMarkReferenceImages(
     let cursor = 0;
     for (const img of leafImages) {
       if (img.fullStart < cursor) continue;
-      const def = definitions.get(img.refId);
-      if (def === undefined) continue;
-      inlinedDefIds.add(img.refId);
-      next += working.slice(cursor, img.fullStart);
-      if (def.url.length > 0 && isAllowedUrl(def.url)) {
-        const rawAlt =
-          img.labelEnd >= img.fullStart + 2
-            ? working.slice(img.fullStart + 2, img.labelEnd)
-            : "";
-        const alt = escapeReferenceImageAlt(rawAlt);
-        const titlePart = def.title !== null ? ` ${def.title}` : "";
-        next += `![${alt}](${escapeMarkdownImageDestination(def.url)}${titlePart})`;
+      if (img.refId !== null) {
+        inlinedDefIds.add(img.refId);
       }
+      next += working.slice(cursor, img.fullStart);
+      next += img.replacement;
       cursor = img.fullEnd;
     }
     next += working.slice(cursor);
+    if (next === working) break;
     working = next;
   }
 

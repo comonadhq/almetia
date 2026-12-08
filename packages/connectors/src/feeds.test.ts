@@ -1419,4 +1419,28 @@ After.]]></description>
       "![Hero](https://cdn.example/hero.png)",
     );
   });
+
+  test("normalizes fresh inline images containing parentheses, spaces, alt brackets, and title parens idempotently", () => {
+    const markdown = [
+      "![Revenue](http://fixture.almetia.test/assets/paren(1).png)",
+      "",
+      '![Revenue [USD]](http://fixture.almetia.test/assets/paren(2).png "Notes (USD)")',
+      "",
+      "![Angle](<http://fixture.almetia.test/assets/figure (2026) one.png?sig=exact>)",
+    ].join("\n");
+
+    const normalized = normalizeCommonMarkReferenceImages(markdown, () => true);
+    expect(normalized).toBe(
+      [
+        "![Revenue](http://fixture.almetia.test/assets/paren\\(1\\).png)",
+        "",
+        '![Revenue \\[USD\\]](http://fixture.almetia.test/assets/paren\\(2\\).png "Notes (USD\\)")',
+        "",
+        "![Angle](http://fixture.almetia.test/assets/figure%20\\(2026\\)%20one.png?sig=exact)",
+      ].join("\n"),
+    );
+    expect(normalizeCommonMarkReferenceImages(normalized, () => true)).toBe(
+      normalized,
+    );
+  });
 });
