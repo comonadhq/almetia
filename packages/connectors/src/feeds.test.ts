@@ -2265,4 +2265,72 @@ After.]]></description>
       ).toEqual(["http://fixture.almetia.test/assets/feed.png"]);
     }
   });
+
+  test("converts multiline HTML figures and imgs on 4-space ordered-list blockquote continuation lines", () => {
+    const orderedFigureContinuation = [
+      "# Heading",
+      "",
+      "10. > A quote.",
+      "    > <figure>",
+      "    > <img",
+      '    > src="feed.png" alt="A">',
+      "    > <figcaption>A caption.</figcaption>",
+      "    > </figure>",
+      "    > Still quoted.",
+    ].join("\n");
+    const orderedImgContinuation = [
+      "# Heading",
+      "",
+      "10. > A quote.",
+      "    > <img",
+      '    > src="feed.png" alt="B">',
+      "    > Still quoted.",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Ordered List Blockquote Continuation RSS</title>
+          <item>
+            <guid>urn:rss:ordered-bq-cont:1</guid>
+            <title>Ordered Figure Continuation</title>
+            <description><![CDATA[${orderedFigureContinuation}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:ordered-bq-cont:2</guid>
+            <title>Ordered Img Continuation</title>
+            <description><![CDATA[${orderedImgContinuation}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r25.rss.xml",
+    );
+    const figMd = parsed.entries[0]?.markdownBody ?? "";
+    expect(figMd).toBe(
+      [
+        "# Heading",
+        "",
+        "10. > A quote.",
+        "    > ![A](http://fixture.almetia.test/assets/feed.png)",
+        "    > ",
+        "    > A caption.",
+        "    > Still quoted.",
+      ].join("\n"),
+    );
+    expect(scanCommonMarkImageOccurrences(figMd).map((occ) => occ.url)).toEqual(
+      ["http://fixture.almetia.test/assets/feed.png"],
+    );
+
+    const imgMd = parsed.entries[1]?.markdownBody ?? "";
+    expect(imgMd).toBe(
+      [
+        "# Heading",
+        "",
+        "10. > A quote.",
+        "    > ![B](http://fixture.almetia.test/assets/feed.png)",
+        "    > Still quoted.",
+      ].join("\n"),
+    );
+  });
 });

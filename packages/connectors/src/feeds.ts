@@ -1474,8 +1474,9 @@ export function normalizeCommonMarkReferenceImages(
       : extractBlockquoteLinePrefix(markdown, img.fullStart);
     const bqCount = countBlockquoteChars(rawBqPrefix);
     const hasSpacedNestedQuotes = bqCount > 1 && />[ \t]+>/.test(rawBqPrefix);
+    const leadingBqIndent = /^[ \t]*/.exec(rawBqPrefix)?.[0] ?? "";
     const effectiveBqPrefix = hasSpacedNestedQuotes
-      ? `${">".repeat(bqCount)} `
+      ? `${leadingBqIndent}${">".repeat(bqCount)} `
       : rawBqPrefix;
 
     let alt = rawAlt;
@@ -2585,17 +2586,24 @@ function extractContainerLineInfo(
   for (let k = 0; k < raw.length; k += 1) {
     if (raw[k] === ">") bqDepth += 1;
   }
-  const allowListIndent = /(?:^|[ \t>])(?:[-*+]|\d+[.)])[ \t]+/.test(raw);
-  const continuationPrefix = allowListIndent
+  const hasListMarker = /(?:^|[ \t>])(?:[-*+]|\d+[.)])[ \t]+/.test(raw);
+  const hasDeepQuoteIndent =
+    bqDepth > 0 && /(?:^|>)(?:[ \t]*\t| {4,})/.test(raw);
+  const allowListIndent = hasListMarker || hasDeepQuoteIndent;
+  const continuationPrefix = hasListMarker
     ? raw.replace(/([-*+]|\d+[.)])(?=[ \t]+)/g, (m) => " ".repeat(m.length))
-    : raw;
+    : raw.length > 0
+      ? raw
+      : /^[ \t]+$/.test(before)
+        ? before
+        : "";
   return { bqDepth, continuationPrefix, allowListIndent };
 }
 
 function isAtBlockTagStart(markdown: string, offset: number): boolean {
   const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
   const before = markdown.slice(lineStart, offset);
-  return /^(?:(?: {0,3}>[ \t]?)|(?: {0,3}(?:[-*+]|\d+[.)])[ \t]+))* {0,3}$/.test(
+  return /^(?:(?:[ \t]*>[ \t]?)|(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+))*[ \t]*$/.test(
     before,
   );
 }
