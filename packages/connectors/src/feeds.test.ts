@@ -3485,4 +3485,100 @@ After.]]></description>
       ).map((occ) => occ.url),
     ).toEqual(["https://files.example.test/tram.jpg?w=2048"]);
   });
+
+  test("converts inline HTML and plain prose inside pretty-printed RSS and Atom entries while keeping explicit 4-space indented code blocks", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Pod</title>
+          <link>https://pod.example.com/</link>
+          <item>
+            <title>Pretty Plain</title>
+            <link>https://pod.example.com/ep1</link>
+            <guid>ep1</guid>
+            <description>
+              In this episode we talk about Rust and WebAssembly.
+            </description>
+          </item>
+          <item>
+            <title>Pretty Inline HTML</title>
+            <link>https://pod.example.com/ep2</link>
+            <guid>ep2</guid>
+            <description>
+              Read the &lt;a href="https://pod.example.com/notes"&gt;show notes&lt;/a&gt; for links.
+            </description>
+          </item>
+          <item>
+            <title>Pretty CDATA Inline HTML</title>
+            <link>https://pod.example.com/ep3</link>
+            <guid>ep3</guid>
+            <description>
+              <![CDATA[Read the <a href="https://pod.example.com/notes">show notes</a> for links.]]>
+            </description>
+          </item>
+          <item>
+            <title>Pretty CDATA Multiline Inline HTML</title>
+            <link>https://pod.example.com/ep4</link>
+            <guid>ep4</guid>
+            <description>
+              <![CDATA[
+                Read the <a href="https://pod.example.com/notes">show notes</a> for links.
+              ]]>
+            </description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsedRss = parseFeedDocument(rss, "https://pod.example.com/rss.xml");
+    expect(parsedRss.entries[0]?.markdownBody).toBe(
+      "In this episode we talk about Rust and WebAssembly.",
+    );
+    expect(parsedRss.entries[1]?.markdownBody).toBe(
+      "Read the [show notes](https://pod.example.com/notes) for links.",
+    );
+    expect(parsedRss.entries[2]?.markdownBody).toBe(
+      "Read the [show notes](https://pod.example.com/notes) for links.",
+    );
+    expect(parsedRss.entries[3]?.markdownBody).toBe(
+      "Read the [show notes](https://pod.example.com/notes) for links.",
+    );
+
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Notes</title>
+        <entry>
+          <id>urn:atom:pretty:1</id>
+          <title>Pretty Atom Summary</title>
+          <link href="https://notes.example.com/post1"/>
+          <summary>
+            Check out &lt;a href="https://example.com/post"&gt;this post&lt;/a&gt;
+          </summary>
+        </entry>
+        <entry>
+          <id>urn:atom:pretty:2</id>
+          <title>Pretty Atom Text</title>
+          <link href="https://notes.example.com/post2"/>
+          <summary type="text">
+            Plain words only
+          </summary>
+        </entry>
+      </feed>`;
+
+    const parsedAtom = parseFeedDocument(
+      atom,
+      "https://notes.example.com/atom.xml",
+    );
+    expect(parsedAtom.entries[0]?.markdownBody).toBe(
+      "Check out [this post](https://example.com/post)",
+    );
+    expect(parsedAtom.entries[1]?.markdownBody).toBe("Plain words only");
+    expect(
+      looksLikeHtmlFragment(
+        '\n        Check out <a href="https://example.com/post">this post</a>\n      ',
+      ),
+    ).toBe(true);
+    expect(looksLikeHtmlFragment('    <img src="p.png" alt="Figure">')).toBe(
+      false,
+    );
+  });
 });

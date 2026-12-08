@@ -291,19 +291,119 @@ export function trimMarkdownEdges(raw: string): string {
   return withoutTrailingWhitespace.trimStart();
 }
 
+function dedentPrettyPrintedXmlText(raw: string): string {
+  const normalized = raw.replace(/\r\n?/g, "\n").replace(/^\uFEFF+/, "");
+  if (!/^[ \t]*\n/.test(normalized)) {
+    return trimMarkdownEdges(normalized);
+  }
+  const body = normalized
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/[ \t\n]+$/, "");
+  if (body.length === 0) return "";
+  const lines = body.split("\n");
+  let minCols = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const cols = measureLeadingColumns(line);
+    if (cols < minCols) minCols = cols;
+    if (minCols === 0) break;
+  }
+  if (!Number.isFinite(minCols) || minCols === 0) {
+    return trimMarkdownEdges(body);
+  }
+  const dedented = lines
+    .map((line) => {
+      if (line.trim().length === 0) return "";
+      let cols = 0;
+      let idx = 0;
+      while (idx < line.length && cols < minCols) {
+        const ch = line[idx];
+        if (ch === " ") {
+          cols += 1;
+          idx += 1;
+        } else if (ch === "\t") {
+          const width = 4 - (cols % 4);
+          cols += width;
+          idx += 1;
+          if (cols > minCols) {
+            return `${" ".repeat(cols - minCols)}${line.slice(idx)}`;
+          }
+        } else {
+          break;
+        }
+      }
+      return line.slice(idx);
+    })
+    .join("\n");
+  return trimMarkdownEdges(dedented);
+}
+
+function extractXmlElementRawText(node: XmlElementLike): string {
+  if (node.childNodes !== undefined) {
+    const children = Array.from(node.childNodes);
+    const hasCdata = children.some((child) => child.nodeType === 4);
+    const onlyTextOrCdataOrComment = children.every(
+      (child) =>
+        child.nodeType === 3 || child.nodeType === 4 || child.nodeType === 8,
+    );
+    if (hasCdata && onlyTextOrCdataOrComment) {
+      let start = 0;
+      let end = children.length;
+      while (start < end) {
+        const child = children[start];
+        if (
+          child !== undefined &&
+          (child.nodeType === 8 ||
+            (child.nodeType === 3 &&
+              (child.nodeValue ?? "").trim().length === 0))
+        ) {
+          start += 1;
+        } else {
+          break;
+        }
+      }
+      while (end > start) {
+        const child = children[end - 1];
+        if (
+          child !== undefined &&
+          (child.nodeType === 8 ||
+            (child.nodeType === 3 &&
+              (child.nodeValue ?? "").trim().length === 0))
+        ) {
+          end -= 1;
+        } else {
+          break;
+        }
+      }
+      let joined = "";
+      for (let idx = start; idx < end; idx += 1) {
+        const child = children[idx];
+        if (
+          child !== undefined &&
+          (child.nodeType === 3 || child.nodeType === 4)
+        ) {
+          joined += child.nodeValue ?? "";
+        }
+      }
+      return dedentPrettyPrintedXmlText(joined);
+    }
+  }
+  return dedentPrettyPrintedXmlText(node.textContent ?? "");
+}
+
 function firstChildRawText(
   parent: XmlElementLike,
   names: readonly string[],
 ): string | null {
   const [first] = directChildrenByTag(parent, names);
   if (first !== undefined) {
-    const text = trimMarkdownEdges(first.textContent ?? "");
+    const text = extractXmlElementRawText(first);
     if (text.length > 0) return text;
   }
   for (const name of names) {
     const nodes = Array.from(parent.getElementsByTagName(name));
     for (const node of nodes) {
-      const text = trimMarkdownEdges(node.textContent ?? "");
+      const text = extractXmlElementRawText(node);
       if (text.length > 0) return text;
     }
   }
@@ -746,7 +846,7 @@ function extractAtomContent(
         }
       : null;
   }
-  const text = trimMarkdownEdges(node.textContent ?? "");
+  const text = extractXmlElementRawText(node);
   return text.length > 0 ? { format, value: text } : null;
 }
 
@@ -3025,6 +3125,7 @@ function stripHtmlInternalsForClassification(input: string): string {
 
 export function looksLikeHtmlFragment(input: string): boolean {
   const normalized = input.replace(/\r\n?/g, "\n").replace(/^\uFEFF+/, "");
+  const hadLeadingNewline = /^[ \t]*\n/.test(normalized);
   const dedented = dedentCommonIndent(normalized);
   const wasDedented = dedented !== normalized;
   const candidate = dedented.replace(/^(?:[ \t]*\n)+/, "");
@@ -3089,7 +3190,9 @@ export function looksLikeHtmlFragment(input: string): boolean {
     return false;
   }
   if (hasBlockHtmlTag) return true;
-  return hasInlineHtmlTag && !hasIndentedCode && !wasDedented;
+  return (
+    hasInlineHtmlTag && !hasIndentedCode && (!wasDedented || hadLeadingNewline)
+  );
 }
 
 const SKIP_HTML_IMG_CONVERSION_TOKENS: ReadonlySet<string> = new Set([
