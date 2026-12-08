@@ -1273,5 +1273,67 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       );
       expect(sharedMatches).toHaveLength(1);
     });
+
+    test("stamps rehostDispatchPending on cached Snapshots and recovers dispatch on cache replay when first claim never ran", async () => {
+      const url = "https://fixtures.almetia.test/b07-cache-replay/article";
+      const documentId = await seedPending("Cache Replay Recovery", url);
+      const htmlWithImg = `<!doctype html><html><head><title>Cache Replay Recovery</title></head><body><article><h1>Cache Replay Recovery</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><p><img src="https://cdn.example/cache-replay.png" alt="Replay" /></p></article></body></html>`;
+
+      const committedWithoutClaim = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+        },
+      );
+      expect(committedWithoutClaim.status).toBe("ready");
+
+      const [docBeforeReplay] = await spaceDb.db
+        .select({ metadata: documents.metadata })
+        .from(documents)
+        .where(eq(documents.id, documentId));
+      const metaBefore = docBeforeReplay?.metadata;
+      expect(
+        typeof metaBefore === "object" &&
+          metaBefore !== null &&
+          "rehostDispatchPending" in metaBefore &&
+          metaBefore.rehostDispatchPending === true,
+      ).toBe(true);
+
+      const transport = createInMemoryJobTransport();
+      const replayed = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+          jobTransport: transport,
+        },
+      );
+      expect(replayed.status).toBe("ready");
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+
+      const [docAfterReplay] = await spaceDb.db
+        .select({ metadata: documents.metadata })
+        .from(documents)
+        .where(eq(documents.id, documentId));
+      const metaAfter = docAfterReplay?.metadata;
+      expect(
+        typeof metaAfter === "object" &&
+          metaAfter !== null &&
+          "rehostDispatchPending" in metaAfter,
+      ).toBe(false);
+
+      const secondReplay = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+          jobTransport: transport,
+        },
+      );
+      expect(secondReplay.status).toBe("ready");
+      expect(transport.runs).toHaveLength(1);
+    });
   });
 });

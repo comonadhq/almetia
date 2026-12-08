@@ -749,8 +749,10 @@ export async function claimSnapshotMediaRehost(
       followUpFromClaimToken: input.expectedPriorClaimToken ?? null,
     };
 
+    const { rehostDispatchPending: _clearedPending, ...baseMeta } =
+      asPlainMetadata(docRow.metadata);
     const nextMeta = {
-      ...asPlainMetadata(docRow.metadata),
+      ...baseMeta,
       mediaRehost: nextState,
     };
 

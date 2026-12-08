@@ -39,6 +39,7 @@ import {
   selectTransport,
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
+import { SnapshotMediaRehostStateSchema } from "@almetia/schemas";
 import { queue, schedules, schemaTask } from "@trigger.dev/sdk/v3";
 import {
   and,
@@ -253,7 +254,11 @@ async function resolveStaleOutcome(
 
 type ClaimResult =
   | { readonly kind: "missing" }
-  | { readonly kind: "already_ready"; readonly snapshotId: string }
+  | {
+      readonly kind: "already_ready";
+      readonly snapshotId: string;
+      readonly needsRehostDispatchRecovery: boolean;
+    }
   | { readonly kind: "already_fetching"; readonly attempts: number }
   | { readonly kind: "already_blocked"; readonly attempts: number }
   | {
@@ -282,6 +287,62 @@ function formatFetchError(err: IngestionError | undefined): string {
   }
   const detail = code !== undefined ? `${code}: ${err.message}` : err.message;
   return detail.slice(0, 500);
+}
+
+function hasPendingRehostDispatch(
+  metadata: unknown,
+  snapshotId: string,
+): boolean {
+  if (snapshotId.length === 0) return false;
+  const record = parseMetadataRecord(metadata);
+  const parsedState = SnapshotMediaRehostStateSchema.safeParse(
+    record.mediaRehost,
+  );
+  if (parsedState.success) {
+    return (
+      parsedState.data.status === "queued" &&
+      !parsedState.data.dispatchConfirmed &&
+      parsedState.data.snapshotId === snapshotId
+    );
+  }
+  return (
+    record.rehostDispatchPending === true &&
+    (record.mediaRehost === undefined || record.mediaRehost === null)
+  );
+}
+
+async function dispatchSnapshotMediaRehostBestEffort(
+  deps: CacheDocumentDeps,
+  spaceId: string,
+  documentId: string,
+  snapshotId: string,
+): Promise<void> {
+  if (deps.jobTransport === undefined || snapshotId.length === 0) return;
+  const rehostClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
+    spaceId,
+    documentId,
+    snapshotId,
+  }).catch(() => null);
+  if (rehostClaim !== null && rehostClaim.claimed) {
+    const dispatchOutcome = await dispatchJobResult(
+      deps.jobTransport,
+      "document.rehost_media",
+      {
+        spaceId,
+        documentId,
+        snapshotId,
+        claimToken: rehostClaim.claimToken,
+      },
+      { retryNonce: rehostClaim.claimToken },
+    );
+    if (dispatchOutcome.ok) {
+      await markSnapshotMediaRehostDispatched(deps.spaceDb, {
+        spaceId,
+        documentId,
+        claimToken: rehostClaim.claimToken,
+      }).catch(() => undefined);
+    }
+  }
 }
 
 export async function executeCacheDocumentUrl(
@@ -369,7 +430,14 @@ export async function executeCacheDocumentUrl(
           payload.spaceId,
           payload.documentId,
         );
-        return { kind: "already_ready", snapshotId };
+        return {
+          kind: "already_ready",
+          snapshotId,
+          needsRehostDispatchRecovery: hasPendingRehostDispatch(
+            doc.metadata,
+            snapshotId,
+          ),
+        };
       }
 
       if (doc.fetchStatus === "fetching") {
@@ -418,7 +486,14 @@ export async function executeCacheDocumentUrl(
                 payload.documentId,
                 { kind: "completed" },
               );
-              return { kind: "already_ready", snapshotId };
+              return {
+                kind: "already_ready",
+                snapshotId,
+                needsRehostDispatchRecovery: hasPendingRehostDispatch(
+                  doc.metadata,
+                  snapshotId,
+                ),
+              };
             }
           }
         }
@@ -460,6 +535,14 @@ export async function executeCacheDocumentUrl(
         attempts: 0,
       };
     case "already_ready":
+      if (claim.needsRehostDispatchRecovery) {
+        await dispatchSnapshotMediaRehostBestEffort(
+          deps,
+          payload.spaceId,
+          payload.documentId,
+          claim.snapshotId,
+        );
+      }
       return {
         status: "ready",
         documentId: payload.documentId,
@@ -737,13 +820,73 @@ export async function executeCacheDocumentUrl(
               : {}),
           }
         : undefined;
-    const nextMetadata =
+    let snapshotMarkdown = extracted.markdown;
+    let snapshotContentHash = extracted.contentHash;
+    let prependedFeedMediaCount = 0;
+    if (!existingHasTranscript) {
+      const parsedFeedMedia = z
+        .array(z.string().url())
+        .max(10)
+        .safeParse(existingMetadata.feedMediaUrls);
+      if (parsedFeedMedia.success) {
+        const existingImageUrls = new Set<string>();
+        for (const existingUrl of extracted.imageUrls) {
+          existingImageUrls.add(existingUrl);
+          existingImageUrls.add(
+            existingUrl.replace(/\(/g, "%28").replace(/\)/g, "%29"),
+          );
+        }
+        const missingFeedUrls: string[] = [];
+        for (const url of parsedFeedMedia.data) {
+          if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            continue;
+          }
+          const escaped = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+          if (existingImageUrls.has(url) || existingImageUrls.has(escaped)) {
+            continue;
+          }
+          existingImageUrls.add(url);
+          existingImageUrls.add(escaped);
+          missingFeedUrls.push(escaped);
+        }
+        if (missingFeedUrls.length > 0) {
+          const prefix = missingFeedUrls
+            .map((escapedUrl) => `![](${escapedUrl})`)
+            .join("\n\n");
+          snapshotMarkdown =
+            snapshotMarkdown.length > 0
+              ? `${prefix}\n\n${snapshotMarkdown}`
+              : prefix;
+          snapshotContentHash = createHash("sha256")
+            .update(snapshotMarkdown, "utf8")
+            .digest("hex");
+          prependedFeedMediaCount = missingFeedUrls.length;
+        }
+      }
+    }
+
+    const hasYouTubeThumbnail =
+      extracted.documentKind === "video" &&
+      typeof extracted.metadata?.thumbnailUrl === "string" &&
+      extracted.metadata.thumbnailUrl.trim().length > 0;
+    const hasRehostableMedia =
+      (!existingHasTranscript &&
+        (extracted.imageUrls.length > 0 || prependedFeedMediaCount > 0)) ||
+      hasYouTubeThumbnail;
+
+    const baseMetadata =
       titleDecision.kind === "replace"
         ? {
             ...(mergedMetadata ?? existingMetadata),
             titleSource: TITLE_SOURCE_EXTRACTED,
           }
         : mergedMetadata;
+    const nextMetadata = hasRehostableMedia
+      ? {
+          ...(baseMetadata ?? existingMetadata),
+          rehostDispatchPending: true,
+        }
+      : baseMetadata;
 
     const updatedRows = await tx
       .update(documents)
@@ -798,51 +941,8 @@ export async function executeCacheDocumentUrl(
           snapshotId: existingSnapId,
         },
         committed: true,
-        hasRehostableMedia: false,
+        hasRehostableMedia: hasYouTubeThumbnail,
       };
-    }
-
-    let snapshotMarkdown = extracted.markdown;
-    let snapshotContentHash = extracted.contentHash;
-    let prependedFeedMediaCount = 0;
-    const parsedFeedMedia = z
-      .array(z.string().url())
-      .max(10)
-      .safeParse(existingMetadata.feedMediaUrls);
-    if (parsedFeedMedia.success) {
-      const existingImageUrls = new Set<string>();
-      for (const existingUrl of extracted.imageUrls) {
-        existingImageUrls.add(existingUrl);
-        existingImageUrls.add(
-          existingUrl.replace(/\(/g, "%28").replace(/\)/g, "%29"),
-        );
-      }
-      const missingFeedUrls: string[] = [];
-      for (const url of parsedFeedMedia.data) {
-        if (!url.startsWith("https://") && !url.startsWith("http://")) {
-          continue;
-        }
-        const escaped = url.replace(/\(/g, "%28").replace(/\)/g, "%29");
-        if (existingImageUrls.has(url) || existingImageUrls.has(escaped)) {
-          continue;
-        }
-        existingImageUrls.add(url);
-        existingImageUrls.add(escaped);
-        missingFeedUrls.push(escaped);
-      }
-      if (missingFeedUrls.length > 0) {
-        const prefix = missingFeedUrls
-          .map((escapedUrl) => `![](${escapedUrl})`)
-          .join("\n\n");
-        snapshotMarkdown =
-          snapshotMarkdown.length > 0
-            ? `${prefix}\n\n${snapshotMarkdown}`
-            : prefix;
-        snapshotContentHash = createHash("sha256")
-          .update(snapshotMarkdown, "utf8")
-          .digest("hex");
-        prependedFeedMediaCount = missingFeedUrls.length;
-      }
     }
 
     const insertedSnaps = await tx
@@ -910,8 +1010,7 @@ export async function executeCacheDocumentUrl(
         snapshotId: snap.id,
       },
       committed: true,
-      hasRehostableMedia:
-        extracted.imageUrls.length > 0 || prependedFeedMediaCount > 0,
+      hasRehostableMedia,
     };
   });
 
@@ -924,35 +1023,15 @@ export async function executeCacheDocumentUrl(
     });
 
     if (
-      deps.jobTransport !== undefined &&
       settledReady.outcome.snapshotId !== null &&
       settledReady.hasRehostableMedia
     ) {
-      const rehostClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
-        spaceId: payload.spaceId,
-        documentId: payload.documentId,
-        snapshotId: settledReady.outcome.snapshotId,
-      }).catch(() => null);
-      if (rehostClaim !== null && rehostClaim.claimed) {
-        const dispatchOutcome = await dispatchJobResult(
-          deps.jobTransport,
-          "document.rehost_media",
-          {
-            spaceId: payload.spaceId,
-            documentId: payload.documentId,
-            snapshotId: settledReady.outcome.snapshotId,
-            claimToken: rehostClaim.claimToken,
-          },
-          { retryNonce: rehostClaim.claimToken },
-        );
-        if (dispatchOutcome.ok) {
-          await markSnapshotMediaRehostDispatched(deps.spaceDb, {
-            spaceId: payload.spaceId,
-            documentId: payload.documentId,
-            claimToken: rehostClaim.claimToken,
-          }).catch(() => undefined);
-        }
-      }
+      await dispatchSnapshotMediaRehostBestEffort(
+        deps,
+        payload.spaceId,
+        payload.documentId,
+        settledReady.outcome.snapshotId,
+      );
     }
   }
 
