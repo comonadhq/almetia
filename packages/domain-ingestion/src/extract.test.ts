@@ -3932,4 +3932,73 @@ describe("@almetia/domain-ingestion", () => {
       );
     }
   });
+
+  test("preserves nested list-item blockquote indentation when removing multiline comments or scripts before images", () => {
+    const quotedListComment = [
+      "> - > `x` <!-- note",
+      ">   > -->",
+      ">   > ![A](https://example.test/p.png)",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Quoted List Comment Feed</title>
+          <item>
+            <guid>urn:rss:qlc:1</guid>
+            <title>Quoted List Comment Image</title>
+            <content:encoded><![CDATA[${quotedListComment}]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.test/feed.xml");
+    const entry = parsed.entries[0];
+    expect(entry).toBeDefined();
+    if (entry !== undefined) {
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      expect(cleanedMarkdown).toBe(
+        "> - > `x`\n>   > ![A](https://example.test/p.png)",
+      );
+      expect(extractMarkdownImageUrls(cleanedMarkdown)).toEqual([
+        "https://example.test/p.png",
+      ]);
+      const rewritten = rewriteMarkdownPreservingParity(
+        cleanedMarkdown,
+        new Map([
+          [
+            "https://example.test/p.png",
+            "almetia-media:00000000-0000-4000-8000-000000000001",
+          ],
+        ]),
+      );
+      expect(rewritten.applied.size).toBe(1);
+      expect(rewritten.paritySkipped).toEqual([]);
+    }
+
+    const orderedQuotedListComment = [
+      "> 10. > `x` <!-- note",
+      ">     > -->",
+      ">     > ![A](https://example.test/p.png)",
+    ].join("\n");
+    expect(sanitizeMarkdown(orderedQuotedListComment)).toBe(
+      "> 10. > `x`\n>     > ![A](https://example.test/p.png)",
+    );
+
+    const multilineImgInQuotedList = [
+      "> - > `x` <!-- note",
+      ">   > -->",
+      ">   > ![A",
+      ">   > B](https://example.test/p.png)",
+    ].join("\n");
+    expect(sanitizeMarkdown(multilineImgInQuotedList)).toBe(
+      "> - > `x`\n>   > ![A B](https://example.test/p.png)",
+    );
+
+    const scriptInQuotedList = [
+      "> - > <script></script>",
+      ">   > ![A](https://example.test/p.png)",
+    ].join("\n");
+    expect(sanitizeMarkdown(scriptInQuotedList)).toBe(
+      "> - > ![A](https://example.test/p.png)",
+    );
+  });
 });

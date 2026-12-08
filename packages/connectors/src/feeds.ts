@@ -1306,6 +1306,7 @@ interface ParsedCommonMarkInlineImage {
   readonly destEnd: number;
   readonly angleBracketed: boolean;
   readonly isNested: boolean;
+  readonly inList: boolean;
   readonly hasInnerMedia: boolean;
   readonly plainAlt: string;
   readonly codeRanges: readonly CommonMarkCodeRange[];
@@ -1319,6 +1320,7 @@ interface ParsedCommonMarkReferenceImage {
   readonly fullEnd: number;
   readonly labelEnd: number;
   readonly isNested: boolean;
+  readonly inList: boolean;
   readonly hasInnerMedia: boolean;
   readonly plainAlt: string;
   readonly codeRanges: readonly CommonMarkCodeRange[];
@@ -1331,6 +1333,7 @@ type ParsedCommonMarkImage =
 interface PendingCommonMarkImage {
   readonly kind: "image";
   readonly fullStart: number;
+  readonly inList: boolean;
   inLabel: boolean;
   labelEnd: number;
   labelText: string | null;
@@ -1396,6 +1399,7 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
   const referencedByLinkIds = new Set<string>();
   const stack: CommonMarkInlineFrame[] = [];
   let containerDepth = 0;
+  let listDepth = 0;
   let activeImageDest: PendingCommonMarkImage | null = null;
   let activeDef: PendingCommonMarkDefinition | null = null;
   let inDestString = false;
@@ -1431,6 +1435,9 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
         token.type === "listUnordered"
       ) {
         containerDepth += 1;
+        if (token.type === "listOrdered" || token.type === "listUnordered") {
+          listDepth += 1;
+        }
       } else if (token.type === "definition") {
         activeDef = {
           rawStart: token.start.offset + offsetShift,
@@ -1472,6 +1479,7 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
         stack.push({
           kind: "image",
           fullStart: token.start.offset + offsetShift,
+          inList: listDepth > 0,
           inLabel: false,
           labelEnd: -1,
           labelText: null,
@@ -1640,6 +1648,9 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
         token.type === "listUnordered"
       ) {
         containerDepth = Math.max(0, containerDepth - 1);
+        if (token.type === "listOrdered" || token.type === "listUnordered") {
+          listDepth = Math.max(0, listDepth - 1);
+        }
       } else if (
         token.type === "characterReference" &&
         inDestString &&
@@ -1741,6 +1752,7 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
                   destEnd: top.destEnd,
                   angleBracketed: top.angleBracketed,
                   isNested,
+                  inList: top.inList,
                   hasInnerMedia: top.hasInnerMedia,
                   plainAlt: top.plainAltParts.join(""),
                   codeRanges: top.codeRanges,
@@ -1762,6 +1774,7 @@ function parseCommonMarkImageGraph(markdown: string): CommonMarkImageGraph {
                 fullEnd: imageEnd,
                 labelEnd: top.labelEnd,
                 isNested,
+                inList: top.inList,
                 hasInnerMedia: top.hasInnerMedia,
                 plainAlt: top.plainAltParts.join(""),
                 codeRanges: top.codeRanges,
@@ -1883,13 +1896,17 @@ export function normalizeCommonMarkReferenceImages(
           img.labelEnd,
           img.codeRanges,
         );
-    const onListLine = isOnListItemLine(markdown, img.fullStart);
+    const insideList = img.inList || isOnListItemLine(markdown, img.fullStart);
     const lineStart = markdown.lastIndexOf("\n", img.fullStart - 1) + 1;
-    const rawBqPrefix = onListLine
+    const rawBqPrefix = insideList
       ? ""
       : extractBlockquoteLinePrefix(markdown, img.fullStart);
     const bqCount = countBlockquoteChars(rawBqPrefix);
-    const hasSpacedNestedQuotes = bqCount > 1 && />[ \t]+>/.test(rawBqPrefix);
+    const hasSpacedNestedQuotes =
+      !insideList &&
+      rawAlt.includes("\n") &&
+      bqCount > 1 &&
+      />[ \t]+>/.test(rawBqPrefix);
     const leadingBqIndent = /^[ \t]*/.exec(rawBqPrefix)?.[0] ?? "";
     const effectiveBqPrefix = hasSpacedNestedQuotes
       ? `${leadingBqIndent}${">".repeat(bqCount)} `
@@ -1897,7 +1914,7 @@ export function normalizeCommonMarkReferenceImages(
 
     let alt = rawAlt;
     if (rawAlt.includes("\n")) {
-      if (onListLine) {
+      if (insideList) {
         alt = rawAlt.replace(/[ \t]*\r?\n(?:[ \t]*>[ \t]?)*[ \t]*/g, " ");
       } else if (effectiveBqPrefix.length > 0) {
         alt = img.hasInnerMedia
