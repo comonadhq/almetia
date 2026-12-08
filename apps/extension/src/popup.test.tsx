@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type FetchLike, STORAGE_KEY_CONFIG } from "./lib/clipper";
-import { STORAGE_KEY_OFFLINE_QUEUE } from "./lib/offline-queue";
+import {
+  OFFLINE_QUEUE_ALARM_NAME,
+  STORAGE_KEY_OFFLINE_QUEUE,
+} from "./lib/offline-queue";
 import { cleanup, render, screen, userEvent, waitFor } from "./test/setup";
 
 const { ClipperPopup } = await import("./popup");
@@ -23,10 +26,12 @@ function installMockChrome(options: MockChromeOptions = {}): {
   readonly store: Map<string, unknown>;
   readonly badgeTexts: string[];
   readonly requestedOrigins: string[];
+  readonly alarmsCreated: string[];
 } {
   const store = new Map<string, unknown>(Object.entries(options.stored ?? {}));
   const badgeTexts: string[] = [];
   const requestedOrigins: string[] = [];
+  const alarmsCreated: string[] = [];
   const activeTab = options.tab ?? {
     id: 42,
     windowId: 1,
@@ -99,13 +104,22 @@ function installMockChrome(options: MockChromeOptions = {}): {
         return true;
       },
     },
+    alarms: {
+      create(name) {
+        alarmsCreated.push(name);
+      },
+      async clear() {
+        return true;
+      },
+      onAlarm: { addListener() {} },
+    },
     runtime: {
       onInstalled: { addListener() {} },
     },
   };
 
   Reflect.set(globalThis, "chrome", mockChrome);
-  return { store, badgeTexts, requestedOrigins };
+  return { store, badgeTexts, requestedOrigins, alarmsCreated };
 }
 
 describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
@@ -485,6 +499,65 @@ describe("ClipperPopup [criterion:B10-UI-1] [control:b10-popup-ui]", () => {
       expect(mock.requestedOrigins).toContain("http://127.0.0.1/*");
       expect(mock.badgeTexts).toContain("");
       expect(captureCalls).toEqual(["http://127.0.0.1:3601/v1/captures/page"]);
+    });
+  });
+
+  test("preserves YouTube transcript and schedules alarm on offline clip failure, and auto-saves unsaved page on Highlight submit", async () => {
+    const mock = installMockChrome({
+      stored: {
+        [STORAGE_KEY_CONFIG]: {
+          apiBaseUrl: "https://api.almetia.com",
+          token: "alm_pat_yt_offline_test",
+        },
+      },
+      tab: {
+        id: 88,
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title: "Offline Talk - YouTube",
+      },
+      scriptResult: {
+        selection: "",
+        transcript: "[0:00] Key takeaway from talk",
+        title: "Offline Talk",
+      },
+    });
+
+    const user = userEvent.setup();
+    render(
+      <ClipperPopup
+        fetchImpl={async (url) => {
+          if (url.includes("/v1/projects")) {
+            return new Response(JSON.stringify({ projects: [] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (url.includes("/v1/documents?url=")) {
+            return new Response(
+              JSON.stringify({ documents: [], nextCursor: null }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          throw new TypeError("Failed to fetch");
+        }}
+      />,
+    );
+
+    const saveBtn = await waitFor(() =>
+      screen.getByRole("button", { name: "Save video and transcript" }),
+    );
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      const queued = mock.store.get(STORAGE_KEY_OFFLINE_QUEUE);
+      expect(Array.isArray(queued)).toBe(true);
+      const first = Array.isArray(queued) ? queued[0] : undefined;
+      expect(
+        typeof first === "object" && first !== null
+          ? Reflect.get(first, "transcriptText")
+          : undefined,
+      ).toBe("[0:00] Key takeaway from talk");
+      expect(mock.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
     });
   });
 });

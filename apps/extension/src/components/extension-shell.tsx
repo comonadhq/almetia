@@ -102,8 +102,11 @@ import {
   createIndexedDbPayloadStore,
   createMemoryPayloadStore,
   discardOfflineQueueEntry,
+  enqueueDocumentHighlight,
   enqueuePageCapture,
+  enqueueStandaloneHighlight,
   flushOfflineQueue,
+  OFFLINE_QUEUE_ALARM_NAME,
   type OfflineQueueEntry,
   readOfflineQueue,
   resumeAuthPausedQueueEntries,
@@ -163,6 +166,22 @@ const BgAuthResponseSchema = z.object({
     ])
     .optional(),
 });
+
+const BgHighlightResponseSchema = z.object({
+  ok: z.boolean(),
+  standalone: z.boolean().optional(),
+  documentId: z.string().nullable().optional(),
+  highlightId: z.string().nullable().optional(),
+  queuedOffline: z.boolean().optional(),
+  queuedChainedWork: z.boolean().optional(),
+  authExpired: z.boolean().optional(),
+  spaceLapsed: z.boolean().optional(),
+  error: z.string().optional(),
+});
+
+function scheduleQueueRetryAlarm(webext: WebExtApi): void {
+  void webext.alarms?.create(OFFLINE_QUEUE_ALARM_NAME, { delayInMinutes: 1 });
+}
 
 function createDefaultPayloadStore() {
   return typeof indexedDB !== "undefined"
@@ -964,6 +983,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             initialStatus: "polling",
           },
         );
+        scheduleQueueRetryAlarm(webext);
         setQueueEntries(await readOfflineQueue(webext.storage.local));
       }
 
@@ -986,6 +1006,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           webext.storage.local,
         );
         if (updated !== null) setActiveConfig(updated);
+        await webext.action.setBadgeText({ text: "KEY" });
         toast.error(error.message);
       } else if (error instanceof ExtensionApiError && error.isLapsedError) {
         const updated = await updateExtensionAuthStatus(
@@ -1003,17 +1024,26 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
           {
             url: urlCheck.url,
             title: activeTab.title,
-            mode: pageAsSeen ? "page_as_seen" : "url_only",
+            mode: isYouTubeTab
+              ? "url_only"
+              : pageAsSeen
+                ? "page_as_seen"
+                : "url_only",
             projectId: chosenProjectId,
             highlightText:
               selectionText.trim().length > 0
                 ? selectionText.trim()
                 : undefined,
             highlightNote: note.trim().length > 0 ? note.trim() : undefined,
+            transcriptText:
+              transcriptText.trim().length > 0
+                ? transcriptText.trim()
+                : undefined,
             lastError:
               error instanceof Error ? error.message : "Queued offline",
           },
         );
+        scheduleQueueRetryAlarm(webext);
         setQueueEntries(await readOfflineQueue(webext.storage.local));
         setOutcome({
           message: "Saved to offline queue. Will sync automatically.",
@@ -1032,16 +1062,71 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   }
 
   async function handleSaveStandalone(textValue: string, noteValue: string) {
-    if (activeConfig === null || textValue.trim().length === 0) return;
+    const webext = tryGetWebExtApi();
+    if (
+      activeConfig === null ||
+      textValue.trim().length === 0 ||
+      webext === null
+    ) {
+      return;
+    }
     setSaving(true);
+    const chosenProjectId =
+      selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
+    const trimmedText = textValue.trim();
+    const trimmedNote =
+      noteValue.trim().length > 0 ? noteValue.trim() : undefined;
+
     try {
-      const chosenProjectId =
-        selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
+      if (
+        useBackgroundTransport &&
+        webext.runtime.sendMessage !== undefined &&
+        urlCheck.ok
+      ) {
+        const raw = await webext.runtime.sendMessage({
+          type: "almetia:create_highlight",
+          tabId: activeTab.id,
+          url: urlCheck.url,
+          title: activeTab.title,
+          text: trimmedText,
+          note: trimmedNote,
+          projectId: chosenProjectId,
+          standalone: true,
+        });
+        const parsed = BgHighlightResponseSchema.safeParse(raw);
+        if (!parsed.success || !parsed.data.ok) {
+          if (
+            parsed.success &&
+            (parsed.data.authExpired || parsed.data.spaceLapsed)
+          ) {
+            const refreshed = await readExtensionConfig(webext.storage.local);
+            if (refreshed !== null) setActiveConfig(refreshed);
+          }
+          toast.error(
+            parsed.success && parsed.data.error !== undefined
+              ? parsed.data.error
+              : "Failed to save Standalone Highlight.",
+          );
+          return;
+        }
+        setSelectionText("");
+        setNote("");
+        setQuickHighlightText("");
+        setQuickHighlightNote("");
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
+        toast.success(
+          parsed.data.queuedOffline
+            ? "Standalone Highlight queued offline."
+            : "Saved as Standalone Highlight.",
+        );
+        return;
+      }
+
       await createStandaloneHighlight(
         activeConfig,
         {
-          text: textValue.trim(),
-          note: noteValue.trim().length > 0 ? noteValue.trim() : undefined,
+          text: trimmedText,
+          note: trimmedNote,
           attributedUrl: urlCheck.ok ? urlCheck.url : undefined,
           attributedWork: activeTab.title,
           projectId: chosenProjectId,
@@ -1054,11 +1139,42 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       setQuickHighlightNote("");
       toast.success("Saved as Standalone Highlight.");
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : "Failed to save Standalone Highlight.",
-      );
+      if (error instanceof ExtensionApiError && error.isAuthError) {
+        const updated = await updateExtensionAuthStatus(
+          "expired",
+          webext.storage.local,
+        );
+        if (updated !== null) setActiveConfig(updated);
+        await webext.action.setBadgeText({ text: "KEY" });
+        toast.error(error.message);
+      } else if (error instanceof ExtensionApiError && error.isLapsedError) {
+        const updated = await updateExtensionAuthStatus(
+          "lapsed",
+          webext.storage.local,
+        );
+        if (updated !== null) setActiveConfig(updated);
+        toast.error(error.message);
+      } else if (isRetryableCaptureError(error) && urlCheck.ok) {
+        await enqueueStandaloneHighlight(
+          { storage: webext.storage.local },
+          {
+            url: urlCheck.url,
+            title: activeTab.title,
+            text: trimmedText,
+            note: trimmedNote,
+            projectId: chosenProjectId,
+          },
+        );
+        scheduleQueueRetryAlarm(webext);
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
+        toast.info("Offline: Standalone Highlight queued.");
+      } else {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : "Failed to save Standalone Highlight.",
+        );
+      }
     } finally {
       setSaving(false);
     }
@@ -1076,17 +1192,78 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       return;
     }
     setSaving(true);
+    const trimmedText = quickHighlightText.trim();
+    const trimmedNote =
+      quickHighlightNote.trim().length > 0
+        ? quickHighlightNote.trim()
+        : undefined;
+    const chosenProjectId =
+      selectedProjectId === INBOX_PROJECT_VALUE ? null : selectedProjectId;
+
     try {
+      if (useBackgroundTransport && webext.runtime.sendMessage !== undefined) {
+        const raw = await webext.runtime.sendMessage({
+          type: "almetia:create_highlight",
+          tabId: activeTab.id,
+          url: urlCheck.url,
+          title: activeTab.title,
+          documentId: existingDoc?.id ?? null,
+          text: trimmedText,
+          note: trimmedNote,
+          projectId: chosenProjectId,
+          standalone: false,
+        });
+        const parsed = BgHighlightResponseSchema.safeParse(raw);
+        if (!parsed.success || !parsed.data.ok) {
+          if (
+            parsed.success &&
+            (parsed.data.authExpired || parsed.data.spaceLapsed)
+          ) {
+            const refreshed = await readExtensionConfig(webext.storage.local);
+            if (refreshed !== null) setActiveConfig(refreshed);
+          }
+          toast.error(
+            parsed.success && parsed.data.error !== undefined
+              ? parsed.data.error
+              : "Failed to save highlight.",
+          );
+          return;
+        }
+        if (
+          parsed.data.highlightId !== null &&
+          parsed.data.highlightId !== undefined
+        ) {
+          setPageHighlights((prev) => [
+            {
+              id: parsed.data.highlightId ?? `hl-${Date.now()}`,
+              text: trimmedText,
+              note: trimmedNote ?? null,
+              color: "amber",
+              createdAt: new Date().toISOString(),
+            },
+            ...prev,
+          ]);
+        }
+        setQuickHighlightText("");
+        setQuickHighlightNote("");
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
+        toast.success(
+          parsed.data.queuedOffline
+            ? "Highlight queued offline."
+            : parsed.data.queuedChainedWork
+              ? "Page saved; highlight queued for extraction."
+              : "Highlight saved.",
+        );
+        return;
+      }
+
       if (existingDoc !== null) {
         const created = await createDocumentHighlight(
           activeConfig,
           {
             documentId: existingDoc.id,
-            text: quickHighlightText.trim(),
-            note:
-              quickHighlightNote.trim().length > 0
-                ? quickHighlightNote.trim()
-                : undefined,
+            text: trimmedText,
+            note: trimmedNote,
           },
           effectiveFetch,
         );
@@ -1104,17 +1281,118 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         setQuickHighlightNote("");
         toast.success("Highlight saved.");
       } else {
-        setSelectionText(quickHighlightText.trim());
-        setNote(quickHighlightNote.trim());
-        setActiveTabKey("clip");
-        toast.info(
-          "Save the page to attach this Highlight, or use Standalone.",
+        const effectiveMode = pageAsSeen ? "page_as_seen" : "url_only";
+        const submitted = await captureActivePage(
+          activeConfig,
+          {
+            url: urlCheck.url,
+            title: activeTab.title,
+            mode: effectiveMode,
+            html:
+              effectiveMode === "page_as_seen"
+                ? `<article><h1>${activeTab.title ?? urlCheck.url}</h1><p>${trimmedText}</p></article>`
+                : undefined,
+            projectId: chosenProjectId,
+          },
+          effectiveFetch,
         );
+        if (submitted.documentId !== null) {
+          const created = await createDocumentHighlight(
+            activeConfig,
+            {
+              documentId: submitted.documentId,
+              text: trimmedText,
+              note: trimmedNote,
+            },
+            effectiveFetch,
+          );
+          setPageHighlights((prev) => [
+            {
+              id: created.highlight.id,
+              text: created.highlight.text,
+              note: created.highlight.note,
+              color: "amber",
+              createdAt: new Date().toISOString(),
+            },
+            ...prev,
+          ]);
+          toast.success("Page and highlight saved.");
+        } else {
+          await enqueuePageCapture(
+            {
+              storage: webext.storage.local,
+              payloadStore: createDefaultPayloadStore(),
+            },
+            {
+              url: urlCheck.url,
+              title: activeTab.title,
+              mode: effectiveMode,
+              projectId: chosenProjectId,
+              highlightText: trimmedText,
+              highlightNote: trimmedNote,
+              captureEventId: submitted.captureEventId,
+              initialStatus: "polling",
+            },
+          );
+          scheduleQueueRetryAlarm(webext);
+          setQueueEntries(await readOfflineQueue(webext.storage.local));
+          toast.success("Page saved; highlight queued for extraction.");
+        }
+        setQuickHighlightText("");
+        setQuickHighlightNote("");
       }
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : "Failed to save highlight.",
-      );
+      if (error instanceof ExtensionApiError && error.isAuthError) {
+        const updated = await updateExtensionAuthStatus(
+          "expired",
+          webext.storage.local,
+        );
+        if (updated !== null) setActiveConfig(updated);
+        await webext.action.setBadgeText({ text: "KEY" });
+        toast.error(error.message);
+      } else if (error instanceof ExtensionApiError && error.isLapsedError) {
+        const updated = await updateExtensionAuthStatus(
+          "lapsed",
+          webext.storage.local,
+        );
+        if (updated !== null) setActiveConfig(updated);
+        toast.error(error.message);
+      } else if (isRetryableCaptureError(error)) {
+        if (existingDoc !== null) {
+          await enqueueDocumentHighlight(
+            { storage: webext.storage.local },
+            {
+              url: urlCheck.url,
+              documentId: existingDoc.id,
+              title: activeTab.title,
+              text: trimmedText,
+              note: trimmedNote,
+            },
+          );
+        } else {
+          await enqueuePageCapture(
+            {
+              storage: webext.storage.local,
+              payloadStore: createDefaultPayloadStore(),
+            },
+            {
+              url: urlCheck.url,
+              title: activeTab.title,
+              mode: pageAsSeen ? "page_as_seen" : "url_only",
+              projectId: chosenProjectId,
+              highlightText: trimmedText,
+              highlightNote: trimmedNote,
+            },
+          );
+        }
+        scheduleQueueRetryAlarm(webext);
+        setQueueEntries(await readOfflineQueue(webext.storage.local));
+        toast.info("Offline: Highlight queued.");
+      } else {
+        toast.error(
+          error instanceof Error ? error.message : "Failed to save highlight.",
+        );
+      }
     } finally {
       setSaving(false);
     }
