@@ -447,29 +447,64 @@ export async function buildEmailImportBatchWithAttachments(input: {
         );
         if (selection.fromNativeImplicitSrc) {
           let hasProvenNativeCandidate = false;
-          let firstTentativeNativeCid: string | null = null;
+          const tentativeInlineCids: string[] = [];
+          const tentativeRemoteCids: string[] = [];
+          const seenTentative = new Set<string>();
           for (const nativeUrl of selection.nativeSrcsetEligibleUrls) {
             const classified = classifyCidRawSrc(nativeUrl);
-            if (classified.kind === "ineligible") {
+            if (
+              classified.kind === "ineligible" ||
+              classified.kind === "valid"
+            ) {
               hasProvenNativeCandidate = true;
               break;
             }
-            if (classified.kind === "valid") {
-              hasProvenNativeCandidate = true;
-              break;
-            }
-            if (firstTentativeNativeCid === null) {
-              firstTentativeNativeCid = classified.normCid;
+            if (!seenTentative.has(classified.normCid)) {
+              seenTentative.add(classified.normCid);
+              const metas = cidCandidatesByNormId.get(classified.normCid) ?? [];
+              if (metas.some((m) => m.content != null)) {
+                tentativeInlineCids.push(classified.normCid);
+              } else {
+                tentativeRemoteCids.push(classified.normCid);
+              }
             }
           }
-          if (!hasProvenNativeCandidate && firstTentativeNativeCid !== null) {
+          const orderedTentativeNativeCids = [
+            ...tentativeInlineCids,
+            ...tentativeRemoteCids,
+          ];
+          if (
+            !hasProvenNativeCandidate &&
+            orderedTentativeNativeCids.length > 0
+          ) {
             const withoutNative = selectHtmlImageFromSnapshot(
               { ...snapshot, nativeSrcset: null },
               baseUrl,
               selectionOptions,
             );
             if (withoutNative.resolvedSrc !== selection.resolvedSrc) {
-              await ensureCidResolved(firstTentativeNativeCid);
+              let provenAny = false;
+              let firstRetryableError: RetryableAttachmentDownloadError | null =
+                null;
+              for (const nativeCid of orderedTentativeNativeCids) {
+                try {
+                  if (await ensureCidResolved(nativeCid)) {
+                    provenAny = true;
+                    break;
+                  }
+                } catch (err) {
+                  if (err instanceof RetryableAttachmentDownloadError) {
+                    if (firstRetryableError === null) {
+                      firstRetryableError = err;
+                    }
+                    continue;
+                  }
+                  throw err;
+                }
+              }
+              if (!provenAny && firstRetryableError !== null) {
+                throw firstRetryableError;
+              }
               continue;
             }
           }

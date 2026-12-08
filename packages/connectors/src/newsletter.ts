@@ -1135,15 +1135,15 @@ export function selectHtmlImageFromSnapshot(
     resolveSafeImageHttpUrl(rawUrl, baseUrl) !== null;
 
   const nativeAllValid = parseValidSrcsetCandidates(snapshot.nativeSrcset);
-  const nativeSrcsetEligibleUrls: string[] = [];
-  const nativeEligibleUrlSet = new Set<string>();
   for (const candidate of nativeAllValid) {
     noteRawCandidate(candidate.url);
-    if (isEligibleNativeSrcsetCandidate(candidate.url)) {
-      nativeSrcsetEligibleUrls.push(candidate.url);
-      nativeEligibleUrlSet.add(candidate.url);
-    }
   }
+  const nativeSrcsetEligibleUrls = parseRankedSrcsetUrls(
+    snapshot.nativeSrcset,
+    undefined,
+    isEligibleNativeSrcsetCandidate,
+  );
+  const nativeEligibleUrlSet = new Set<string>(nativeSrcsetEligibleUrls);
   const trimmedImgSrc = snapshot.imgSrc?.trim() ?? "";
   for (const u of parseRankedSrcsetUrls(
     snapshot.nativeSrcset,

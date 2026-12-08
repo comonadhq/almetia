@@ -1031,4 +1031,159 @@ describe("@almetia/domain-ingestion email attachments", () => {
     ).rejects.toThrow(/503/);
     expect(downloadCalls).toBe(1);
   });
+
+  test("proves native srcset eligibility via valid sibling CID regardless of markup order or density before failing on 503", async () => {
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(4, 0);
+    ihdrData.writeUInt32BE(4, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 2;
+    const idatData = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0));
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makeChunk("IHDR", ihdrData),
+      makeChunk("IDAT", idatData),
+      makeChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    let downloadCalls = 0;
+    const parsedLowFirst = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Lower Density CID Listed First",
+      html: '<p>Before <img src="https://cdn.example.test/figure.png" srcset="cid:low@example.test .5x, cid:good@example.test .75x" data-src="https://cdn.example.test/lazy.png" alt="Figure"> after.</p>',
+      messageId: "<cid-low-first@trusted.example>",
+    });
+    const builtLowFirst = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedLowFirst,
+      emailKey: "email_cid_low_first",
+      attachments: [
+        {
+          id: "att_low",
+          filename: "low.png",
+          content_id: "<low@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/low.png",
+        },
+        {
+          id: "att_good",
+          filename: "good.png",
+          content_id: "<good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          content: validPng.toString("base64"),
+        },
+      ],
+      downloadBytes: async (url) => {
+        downloadCalls += 1;
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      },
+    });
+    expect(builtLowFirst.batch.documents[0]?.htmlContent).toBe(
+      "Before ![Figure](https://cdn.example.test/figure.png) after.",
+    );
+    expect(builtLowFirst.batch.documents[0]?.embeddedMedia).toBeUndefined();
+    expect(downloadCalls).toBe(0);
+
+    const parsedRemotePair = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Remote 503 Sibling With Valid Remote Sibling",
+      html: '<p>Before <img src="https://cdn.example.test/figure.png" srcset="cid:flaky@example.test .75x, cid:remote-good@example.test .5x" data-src="https://cdn.example.test/lazy.png" alt="Figure"> after.</p>',
+      messageId: "<cid-remote-sibling@trusted.example>",
+    });
+    const builtRemotePair = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedRemotePair,
+      emailKey: "email_cid_remote_sibling",
+      attachments: [
+        {
+          id: "att_flaky",
+          filename: "flaky.png",
+          content_id: "<flaky@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/flaky.png",
+        },
+        {
+          id: "att_remote_good",
+          filename: "remote-good.png",
+          content_id: "<remote-good@example.test>",
+          content_disposition: "inline",
+          content_type: "image/png",
+          download_url: "https://files.example.test/remote-good.png",
+        },
+      ],
+      downloadBytes: async (url) => {
+        if (url.endsWith("remote-good.png")) {
+          return validPng;
+        }
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      },
+    });
+    expect(builtRemotePair.batch.documents[0]?.htmlContent).toBe(
+      "Before ![Figure](https://cdn.example.test/figure.png) after.",
+    );
+    expect(builtRemotePair.batch.documents[0]?.embeddedMedia).toBeUndefined();
+
+    const parsedOnlyTransientAndCorrupt = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "No Valid Native Sibling Rethrows 503",
+      html: '<p>Before <img src="https://cdn.example.test/figure.png" srcset="cid:flaky@example.test .5x, cid:corrupt@example.test .75x" data-src="https://cdn.example.test/lazy.png" alt="Figure"> after.</p>',
+      messageId: "<cid-only-transient-corrupt@trusted.example>",
+    });
+    await expect(
+      buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsedOnlyTransientAndCorrupt,
+        emailKey: "email_cid_only_transient_corrupt",
+        attachments: [
+          {
+            id: "att_flaky",
+            filename: "flaky.png",
+            content_id: "<flaky@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            download_url: "https://files.example.test/flaky.png",
+          },
+          {
+            id: "att_corrupt",
+            filename: "corrupt.png",
+            content_id: "<corrupt@example.test>",
+            content_disposition: "inline",
+            content_type: "image/png",
+            content: Buffer.from("corrupt").toString("base64"),
+          },
+        ],
+        downloadBytes: async (url) => {
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+      }),
+    ).rejects.toThrow(/503/);
+  });
 });
