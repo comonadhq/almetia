@@ -252,6 +252,18 @@ function ReaderBlockContent({
           const mediaHlList = Array.from(mediaHlIds);
           const isFocusedMediaHl =
             focusedHighlightId !== null && mediaHlIds.has(focusedHighlightId);
+          const mediaHref =
+            mediaOverlaps.find((seg) => seg.href !== null)?.href ?? null;
+          const resolvedMediaHref = resolveReaderSegmentHref(mediaHref);
+          const inlineFigure = (
+            <ReaderMediaFigure
+              slot={part.slot}
+              resolved={mediaById?.get(part.slot.mediaId)}
+              loading={mediaLoading}
+              onRequestRefreshUrl={onRefreshMediaUrl}
+              inline
+            />
+          );
           return (
             <span
               key={part.slot.id}
@@ -272,13 +284,22 @@ function ReaderBlockContent({
                 isFocusedMediaHl && "ring-2 ring-foreground",
               )}
             >
-              <ReaderMediaFigure
-                slot={part.slot}
-                resolved={mediaById?.get(part.slot.mediaId)}
-                loading={mediaLoading}
-                onRequestRefreshUrl={onRefreshMediaUrl}
-                inline
-              />
+              {resolvedMediaHref !== null ? (
+                <a
+                  href={resolvedMediaHref.href}
+                  target={resolvedMediaHref.external ? "_blank" : undefined}
+                  rel={
+                    resolvedMediaHref.external
+                      ? "noopener noreferrer"
+                      : undefined
+                  }
+                  className="inline-flex align-middle"
+                >
+                  {inlineFigure}
+                </a>
+              ) : (
+                inlineFigure
+              )}
             </span>
           );
         }
