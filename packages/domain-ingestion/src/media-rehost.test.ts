@@ -3861,4 +3861,98 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       "https://cdn.example/html-only-503.png",
     );
   });
+
+  test("returns noop without fetching when a redelivered payload replays a claim already at MAX_REHOST_ATTEMPTS", async () => {
+    const png = makeRealPng(16, 16, 0xe5);
+    const doc = await seedSpaceDocSnap({
+      markdown: "Legacy prose only.",
+      sanitizedHtml:
+        '<p>Legacy prose</p><img src="https://cdn.example/replay-exhausted.png" alt="Replay" />',
+    });
+
+    let fakeNow = 1_700_000_000_000;
+    let fetchCalls = 0;
+    let uploadCalls = 0;
+    const timeoutStorage: RehostStorageClient = {
+      uploadObject: async () => {
+        uploadCalls += 1;
+        fakeNow += 60_000;
+        return { ok: false, message: "Upload timed out" };
+      },
+      deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+    };
+
+    let thirdClaimToken = "";
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        nowMs: () => fakeNow,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      thirdClaimToken = claim.claimToken;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: timeoutStorage,
+          nowMs: () => fakeNow,
+          deadlineMs: 30_000,
+          fetchBinary: async (url) => {
+            fetchCalls += 1;
+            return {
+              statusCode: 200,
+              finalUrl: url,
+              contentType: "image/png",
+              bytes: png,
+            };
+          },
+        },
+      );
+      expect(out.status).toBe("partial");
+    }
+
+    expect(fetchCalls).toBe(3);
+    expect(uploadCalls).toBe(3);
+
+    const replayOut = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: thirdClaimToken,
+      },
+      {
+        spaceDb,
+        storage: timeoutStorage,
+        nowMs: () => fakeNow,
+        deadlineMs: 30_000,
+        fetchBinary: async (url) => {
+          fetchCalls += 1;
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: png,
+          };
+        },
+      },
+    );
+    expect(replayOut).toEqual({ status: "noop", snapshotId: doc.snapshotId });
+    expect(fetchCalls).toBe(3);
+    expect(uploadCalls).toBe(3);
+
+    const [docAfter] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(parseMediaRehostState(docAfter?.metadata)?.retryCount).toBe(3);
+  });
 });

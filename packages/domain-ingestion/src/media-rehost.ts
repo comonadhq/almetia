@@ -1162,7 +1162,9 @@ export async function rehostSnapshotMedia(
       !force &&
       existingState !== null &&
       existingState.snapshotId === input.snapshotId &&
-      existingState.status === "done"
+      (existingState.status === "done" ||
+        (existingState.status === "partial" &&
+          existingState.retryCount >= MAX_REHOST_ATTEMPTS))
     ) {
       return { kind: "abort" as const, status: "noop" as const };
     }
