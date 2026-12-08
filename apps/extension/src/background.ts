@@ -1154,6 +1154,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
           tabId: msg.tabId ?? sender?.tab?.id,
           api: deps.api,
         });
+        void deps.api.runtime
+          .sendMessage?.({ type: "almetia:refresh_active_tab" })
+          ?.catch(() => {});
         return { ok: opened };
       }
       default: {
@@ -1214,6 +1217,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
         tabId: tab?.id,
         api: deps.api,
       });
+      void deps.api.runtime
+        .sendMessage?.({ type: "almetia:refresh_active_tab" })
+        ?.catch(() => {});
       return;
     }
     if (targetUrl === undefined) return;
@@ -1260,6 +1266,9 @@ export function createBackgroundController(deps: BackgroundDeps) {
         tabId: tab?.id,
         api: deps.api,
       });
+      void deps.api.runtime
+        .sendMessage?.({ type: "almetia:refresh_active_tab" })
+        ?.catch(() => {});
       return;
     }
     if (command !== "clip-selection") return;

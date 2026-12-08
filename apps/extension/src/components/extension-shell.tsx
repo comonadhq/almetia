@@ -98,6 +98,7 @@ import {
   testApiConnection,
   validateClippableUrl,
 } from "../lib/clipper";
+import { SidepanelNotificationSchema } from "../lib/messages";
 import {
   clearOfflineQueue,
   createIndexedDbPayloadStore,
@@ -382,6 +383,14 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
   const activeConfigRef = useRef<ExtensionConfig | null>(null);
   const activeTabIdRef = useRef<number | undefined>(undefined);
   const activeWindowIdRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     activeConfigRef.current = activeConfig;
@@ -487,15 +496,9 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
     [effectiveFetch],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    const webext = tryGetWebExtApi();
-    if (webext === null) {
-      setReady(true);
-      return;
-    }
-
-    const syncActiveTabState = async (
+  const syncActiveTabState = useCallback(
+    async (
+      webext: WebExtApi,
       config: ExtensionConfig,
       skipProjects: boolean,
     ) => {
@@ -511,7 +514,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       setOutcome(null);
 
       const tabResult = await queryActiveTab(webext);
-      if (cancelled || generation !== tabGenRef.current) return;
+      if (!mountedRef.current || generation !== tabGenRef.current) return null;
       setActiveTab(tabResult.tab);
       activeTabIdRef.current = tabResult.tab.id;
       activeWindowIdRef.current = tabResult.tab.windowId;
@@ -526,7 +529,30 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         skipProjects,
         generation,
       });
-    };
+      return tabResult;
+    },
+    [hydratePageAndProjects],
+  );
+
+  const handleRefreshActiveTab = useCallback(async () => {
+    const webext = tryGetWebExtApi();
+    const cfg = activeConfigRef.current;
+    if (webext === null || cfg === null) return;
+    const result = await syncActiveTabState(webext, cfg, true);
+    if (result !== null && result.tab.url === undefined) {
+      toast.info(
+        "Click the Almetia toolbar icon on this tab to grant activeTab access.",
+      );
+    }
+  }, [syncActiveTabState]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const webext = tryGetWebExtApi();
+    if (webext === null) {
+      setReady(true);
+      return;
+    }
 
     void (async () => {
       const [stored, prefs, cachedProjects, queue] = await Promise.all([
@@ -559,7 +585,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       setPortalBaseUrl(derivePortalBaseUrl(stored));
       setView("main");
 
-      await syncActiveTabState(stored, false);
+      await syncActiveTabState(webext, stored, false);
       if (!cancelled) {
         setReady(true);
       }
@@ -597,12 +623,12 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
             setPortalBaseUrl(derivePortalBaseUrl(nextConfig));
             if (prevConfig === null) {
               setView("main");
-              void syncActiveTabState(nextConfig, false);
+              void syncActiveTabState(webext, nextConfig, false);
             } else if (
               prevConfig.token !== nextConfig.token ||
               prevConfig.spaceId !== nextConfig.spaceId
             ) {
-              void syncActiveTabState(nextConfig, false);
+              void syncActiveTabState(webext, nextConfig, false);
             }
           }
         });
@@ -628,7 +654,7 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       ) {
         return;
       }
-      void syncActiveTabState(cfg, true);
+      void syncActiveTabState(webext, cfg, true);
     };
     const onTabUpdated = (
       tabId: number,
@@ -643,13 +669,23 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
         return;
       }
       if (changeInfo.url !== undefined || changeInfo.status === "complete") {
-        void syncActiveTabState(cfg, true);
+        void syncActiveTabState(webext, cfg, true);
       }
+    };
+    const onRuntimeMessage = (rawMessage: unknown) => {
+      const parsed = SidepanelNotificationSchema.safeParse(rawMessage);
+      if (!parsed.success) return undefined;
+      const cfg = activeConfigRef.current;
+      if (cfg !== null) {
+        void syncActiveTabState(webext, cfg, true);
+      }
+      return undefined;
     };
 
     if (surface === "sidepanel") {
       webext.tabs.onActivated?.addListener(onTabActivated);
       webext.tabs.onUpdated?.addListener(onTabUpdated);
+      webext.runtime.onMessage?.addListener(onRuntimeMessage);
     }
 
     return () => {
@@ -658,11 +694,16 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
       if (surface === "sidepanel") {
         webext.tabs.onActivated?.removeListener?.(onTabActivated);
         webext.tabs.onUpdated?.removeListener?.(onTabUpdated);
+        webext.runtime.onMessage?.removeListener?.(onRuntimeMessage);
       }
     };
-  }, [hydratePageAndProjects, surface]);
+  }, [surface, syncActiveTabState]);
 
   const urlCheck = validateClippableUrl(activeTab.url);
+  const needsTabGrant =
+    surface === "sidepanel" &&
+    activeTab.id !== undefined &&
+    activeTab.url === undefined;
   const isYouTubeTab = urlCheck.ok && isYouTubeVideoUrl(urlCheck.url);
   const authState = resolveExtensionAuthState(activeConfig);
   const activePortalBase = derivePortalBaseUrl(
@@ -1943,7 +1984,10 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                       )}
                     </div>
                     <p className="truncate font-mono text-[11px] text-muted-foreground">
-                      {activeTab.url ?? "No URL"}
+                      {activeTab.url ??
+                        (needsTabGrant
+                          ? "Tab access not granted yet"
+                          : "No URL")}
                     </p>
                     {existingDoc !== null && (
                       <a
@@ -1962,7 +2006,29 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                   </CardContent>
                 </Card>
 
-                {!urlCheck.ok ? (
+                {needsTabGrant ? (
+                  <Card>
+                    <CardContent className="flex flex-col gap-2 p-3">
+                      <p className="text-xs font-medium text-foreground">
+                        Grant access to this tab
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Click the Almetia toolbar icon or choose Open Almetia
+                        Sidepanel on this tab to grant activeTab access, then
+                        refresh.
+                      </p>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleRefreshActiveTab()}
+                      >
+                        <RefreshCw className="size-3.5" aria-hidden="true" />
+                        Refresh tab access
+                      </Button>
+                    </CardContent>
+                  </Card>
+                ) : !urlCheck.ok ? (
                   <p className="text-xs text-muted-foreground">
                     {urlCheck.reason}
                   </p>
@@ -2155,13 +2221,37 @@ export function ExtensionShell({ surface, fetchImpl }: ExtensionShellProps) {
                     type="button"
                     variant="secondary"
                     size="sm"
-                    disabled={activeTab.id === undefined}
+                    disabled={activeTab.id === undefined || !urlCheck.ok}
                     onClick={() => void handleShowHighlightsOnPage()}
                   >
                     <Highlighter className="size-3.5" aria-hidden="true" />
                     Show on page
                   </Button>
                 </div>
+
+                {needsTabGrant && (
+                  <Card>
+                    <CardContent className="flex flex-col gap-2 p-3">
+                      <p className="text-xs font-medium text-foreground">
+                        Grant access to this tab
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Click the Almetia toolbar icon or choose Open Almetia
+                        Sidepanel on this tab to load saved highlights here,
+                        then refresh.
+                      </p>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleRefreshActiveTab()}
+                      >
+                        <RefreshCw className="size-3.5" aria-hidden="true" />
+                        Refresh tab access
+                      </Button>
+                    </CardContent>
+                  </Card>
+                )}
 
                 {urlCheck.ok && (
                   <form

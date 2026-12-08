@@ -90,3 +90,7 @@ export const ContentScriptMessageSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type ContentScriptMessage = z.infer<typeof ContentScriptMessageSchema>;
+
+export const SidepanelNotificationSchema = z.object({
+  type: z.literal("almetia:refresh_active_tab"),
+});

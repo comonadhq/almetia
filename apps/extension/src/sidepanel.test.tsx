@@ -118,6 +118,9 @@ function installSidepanelMock(stored: Record<string, unknown>) {
         fn({ tabId: nextTab.id ?? 0, windowId: nextTab.windowId ?? 2 });
       }
     },
+    setCurrentTab(nextTab: WebExtTab) {
+      currentTab = nextTab;
+    },
     activateOtherWindowTab(tabId: number, windowId: number) {
       for (const fn of activatedListeners) {
         fn({ tabId, windowId });
@@ -676,6 +679,67 @@ describe("ClipperSidepanel [criterion:B10-UI-1] [control:b10-sidepanel-ui]", () 
         screen.getByRole("button", { name: "Sign in with Almetia" }),
       ).toBeTruthy();
       expect(screen.queryByText("Deep Work Essay")).toBeNull();
+    });
+  });
+
+  test("shows explicit activeTab grant prompt and refreshes when Sidepanel switches to an uninvoked tab", async () => {
+    const mock = installSidepanelMock({
+      [STORAGE_KEY_CONFIG]: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_sidepanel_activetab",
+      },
+    });
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.includes("/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ documents: [], nextCursor: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    render(<ClipperSidepanel fetchImpl={fetchImpl} />);
+    await waitFor(() => {
+      expect(screen.getByText("Deep Work Essay")).toBeTruthy();
+    });
+
+    mock.switchTab({
+      id: 208,
+      windowId: 2,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Grant access to this tab")).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Refresh tab access" }),
+      ).toBeTruthy();
+      expect(
+        screen.queryByText("Open a web page (http or https) to clip it."),
+      ).toBeNull();
+    });
+
+    mock.setCurrentTab({
+      id: 208,
+      windowId: 2,
+      url: "https://example.invalid/granted-tab/",
+      title: "Granted Article",
+    });
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Refresh tab access" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Granted Article")).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Save page to Almetia" }),
+      ).toBeTruthy();
     });
   });
 });
