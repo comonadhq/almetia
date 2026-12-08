@@ -599,4 +599,40 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(rssBody).toContain("![](https://example.com/figures/cover.png)");
     expect(rssBody).not.toContain("figures/figures/");
   });
+
+  test("ignores fenced markdown examples with info-string lines when deduplicating feed media images", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Fenced Example Feed</title>
+          <link>https://example.com/</link>
+          <item>
+            <title>Fence Closing Rule</title>
+            <link>https://example.com/posts/fenced</link>
+            <guid>urn:fenced:1</guid>
+            <media:content medium="image" url="https://cdn.example/figure.png" />
+            <description><![CDATA[~~~
+~~~ markdown
+![example](https://cdn.example/figure.png)
+~~~]]></description>
+          </item>
+          <item>
+            <title>Backtick Info String Not A Fence</title>
+            <link>https://example.com/posts/inline-ticks</link>
+            <guid>urn:fenced:2</guid>
+            <media:content medium="image" url="https://cdn.example/inline.png" />
+            <description><![CDATA[\`\`\`code\`span ![real](https://cdn.example/inline.png)]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
+    const firstBody = parsed.entries[0]?.markdownBody ?? "";
+    expect(firstBody.startsWith("![](https://cdn.example/figure.png)")).toBe(
+      true,
+    );
+    const secondBody = parsed.entries[1]?.markdownBody ?? "";
+    expect(secondBody.startsWith("![](https://cdn.example/inline.png)")).toBe(
+      false,
+    );
+  });
 });

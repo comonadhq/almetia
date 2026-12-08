@@ -440,26 +440,44 @@ function extractMarkdownImageDestinations(
 
   while (i < len) {
     if (atLineStart) {
+      let lineEnd = markdown.indexOf("\n", i);
+      if (lineEnd === -1) lineEnd = len;
       let lead = i;
-      while (lead < len && lead - i < 3 && markdown[lead] === " ") lead += 1;
+      while (lead < lineEnd && lead - i < 3 && markdown[lead] === " ") {
+        lead += 1;
+      }
       const ch = markdown[lead];
       if (ch === "`" || ch === "~") {
         let run = lead;
-        while (run < len && markdown[run] === ch) run += 1;
+        while (run < lineEnd && markdown[run] === ch) run += 1;
         const runLen = run - lead;
         if (runLen >= 3) {
+          const rest = markdown.slice(run, lineEnd);
           if (!inFence) {
-            inFence = true;
-            fenceChar = ch;
-            fenceLen = runLen;
-          } else if (ch === fenceChar && runLen >= fenceLen) {
+            if (ch !== "`" || !rest.includes("`")) {
+              inFence = true;
+              fenceChar = ch;
+              fenceLen = runLen;
+              i = lineEnd < len ? lineEnd + 1 : len;
+              atLineStart = true;
+              continue;
+            }
+          } else if (
+            ch === fenceChar &&
+            runLen >= fenceLen &&
+            /^[ \t\r]*$/.test(rest)
+          ) {
             inFence = false;
+            i = lineEnd < len ? lineEnd + 1 : len;
+            atLineStart = true;
+            continue;
           }
-          while (i < len && markdown[i] !== "\n") i += 1;
-          if (i < len) i += 1;
-          atLineStart = true;
-          continue;
         }
+      }
+      if (inFence) {
+        i = lineEnd < len ? lineEnd + 1 : len;
+        atLineStart = true;
+        continue;
       }
       atLineStart = false;
     }
@@ -470,11 +488,10 @@ function extractMarkdownImageDestinations(
       i += 1;
       continue;
     }
-    if (inFence) {
-      i += 1;
-      continue;
-    }
     if (ch === "\\") {
+      if (i + 1 < len && markdown[i + 1] === "\n") {
+        atLineStart = true;
+      }
       i += 2;
       continue;
     }
@@ -482,8 +499,38 @@ function extractMarkdownImageDestinations(
       let tickEnd = i;
       while (tickEnd < len && markdown[tickEnd] === "`") tickEnd += 1;
       const tickCount = tickEnd - i;
-      const closer = markdown.indexOf("`".repeat(tickCount), tickEnd);
-      i = closer === -1 ? tickEnd : closer + tickCount;
+      let scan = tickEnd;
+      let spanEnd: number | null = null;
+      while (scan < len) {
+        if (markdown[scan] === "\n") {
+          let nextLine = scan + 1;
+          while (
+            nextLine < len &&
+            (markdown[nextLine] === " " ||
+              markdown[nextLine] === "\t" ||
+              markdown[nextLine] === "\r")
+          ) {
+            nextLine += 1;
+          }
+          if (nextLine < len && markdown[nextLine] === "\n") {
+            break;
+          }
+          scan += 1;
+          continue;
+        }
+        if (markdown[scan] === "`") {
+          let run = 0;
+          while (scan + run < len && markdown[scan + run] === "`") run += 1;
+          if (run === tickCount) {
+            spanEnd = scan + run;
+            break;
+          }
+          scan += run;
+          continue;
+        }
+        scan += 1;
+      }
+      i = spanEnd ?? tickEnd;
       continue;
     }
     if (ch === "!" && markdown[i + 1] === "[") {
@@ -504,22 +551,33 @@ function extractMarkdownImageDestinations(
           destStart += 1;
         }
         let destEnd = destStart;
-        let parenDepth = 0;
-        while (destEnd < len) {
-          const dch = markdown[destEnd];
-          if (dch === "\\") {
-            destEnd += 2;
-            continue;
+        if (markdown[destStart] === "<") {
+          destEnd = destStart + 1;
+          while (destEnd < len && markdown[destEnd] !== ">") {
+            if (markdown[destEnd] === "\\") destEnd += 2;
+            else destEnd += 1;
           }
-          if (dch === "(") {
-            parenDepth += 1;
-          } else if (dch === ")") {
-            if (parenDepth === 0) break;
-            parenDepth -= 1;
-          } else if (/\s/.test(dch ?? "") && parenDepth === 0) {
-            break;
+          if (destEnd < len && markdown[destEnd] === ">") {
+            destEnd += 1;
           }
-          destEnd += 1;
+        } else {
+          let parenDepth = 0;
+          while (destEnd < len) {
+            const dch = markdown[destEnd];
+            if (dch === "\\") {
+              destEnd += 2;
+              continue;
+            }
+            if (dch === "(") {
+              parenDepth += 1;
+            } else if (dch === ")") {
+              if (parenDepth === 0) break;
+              parenDepth -= 1;
+            } else if (/\s/.test(dch ?? "") && parenDepth === 0) {
+              break;
+            }
+            destEnd += 1;
+          }
         }
         let closeParen = destEnd;
         while (closeParen < len && markdown[closeParen] !== ")") {
