@@ -2561,4 +2561,40 @@ describe("@almetia/domain-ingestion", () => {
     expect(result.applied.size).toBe(1);
     expect(result.markdown).toContain(`![Revenue USD](${ref1})`);
   });
+
+  test("normalizes formatted links in alt text and 4-level nested images idempotently with zero Highlight parity skips", () => {
+    const url = "http://fixture.almetia.test/assets/paren(1).png";
+    const markdown = [
+      `![x[_USD_](https://example.org)y](${url})`,
+      "",
+      `![Outer ![Inner ![Middle ![Deep](${url})](${url}?m)](${url}?i)](${url}?o)`,
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(markdown);
+    expect(sanitizeMarkdown(cleaned)).toBe(cleaned);
+    expect(cleaned).toBe(
+      [
+        "![xUSDy](http://fixture.almetia.test/assets/paren\\(1\\).png)",
+        "",
+        "![Outer Inner Middle Deep](http://fixture.almetia.test/assets/paren\\(1\\).png?o)",
+      ].join("\n"),
+    );
+
+    const urls = extractMarkdownImageUrls(cleaned);
+    expect(urls).toEqual([url, `${url}?o`]);
+
+    const ref1 = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const ref2 = "almetia-media:22222222-2222-4222-8222-222222222222";
+    const result = rewriteMarkdownPreservingParity(
+      cleaned,
+      new Map([
+        [url, ref1],
+        [`${url}?o`, ref2],
+      ]),
+    );
+    expect(result.paritySkipped).toEqual([]);
+    expect(result.applied.size).toBe(2);
+    expect(result.markdown).toContain(`![xUSDy](${ref1})`);
+    expect(result.markdown).toContain(`![Outer Inner Middle Deep](${ref2})`);
+  });
 });

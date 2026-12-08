@@ -1468,7 +1468,7 @@ After.]]></description>
       "![Revenue \\[USD\\] and EUR and GBP](http://fixture.almetia.test/assets/paren\\(2\\).png)",
     );
     expect(normalized).toContain(
-      "![Revenue see `[USD]`](http://fixture.almetia.test/assets/paren\\(3\\).png)",
+      "![Revenue see \\[USD\\]](http://fixture.almetia.test/assets/paren\\(3\\).png)",
     );
   });
 
@@ -1512,5 +1512,33 @@ After.]]></description>
       </rss>`;
     const parsed = parseFeedDocument(rss, "https://example.com/rss.xml");
     expect(parsed.entries[0]?.markdownBody).toBe(markdownWithMultilineTitle);
+  });
+
+  test("preserves exact CommonMark alt text for formatted links and deeply nested images in a single idempotent pass", () => {
+    const url = "http://fixture.almetia.test/assets/paren(1).png";
+    const formattedLinkInAlt = `![x[_USD_](https://example.org)y](${url})`;
+    const outerEmWrappingLink = `![a_[USD](https://example.org)_b](${url})`;
+    const deepNestedImages = `![Outer ![Inner ![Middle ![Deep](${url})](${url}?m)](${url}?i)](${url}?o)`;
+
+    for (const sample of [
+      formattedLinkInAlt,
+      outerEmWrappingLink,
+      deepNestedImages,
+    ]) {
+      const normalized = normalizeCommonMarkReferenceImages(sample, () => true);
+      expect(micromark(normalized)).toBe(micromark(sample));
+      expect(normalizeCommonMarkReferenceImages(normalized, () => true)).toBe(
+        normalized,
+      );
+    }
+
+    expect(
+      normalizeCommonMarkReferenceImages(formattedLinkInAlt, () => true),
+    ).toBe("![xUSDy](http://fixture.almetia.test/assets/paren\\(1\\).png)");
+    expect(
+      normalizeCommonMarkReferenceImages(deepNestedImages, () => true),
+    ).toBe(
+      "![Outer Inner Middle Deep](http://fixture.almetia.test/assets/paren\\(1\\).png?o)",
+    );
   });
 });
