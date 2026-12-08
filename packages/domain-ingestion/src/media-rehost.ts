@@ -1577,9 +1577,17 @@ export async function rehostSnapshotMedia(
     }
 
     if (remainingNewMediaSlots <= 0) {
-      for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) terminalFailed.add(dl.url);
-      }
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: null,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
       continue;
     }
 
@@ -1686,9 +1694,17 @@ export async function rehostSnapshotMedia(
     }
     if (reservedOutcome.kind === "cap_exhausted") {
       remainingNewMediaSlots = 0;
-      for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) terminalFailed.add(dl.url);
-      }
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: null,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
       continue;
     }
     if (reservedOutcome.kind === "space_deleted") {
@@ -1863,7 +1879,27 @@ export async function rehostSnapshotMedia(
       let deduplicatedCount = 0;
       const publishNowIso = new Date(nowMs()).toISOString();
 
-      for (const hash of sortedHashesToCommit) {
+      const primaryCommitHashes = sortedHashesToCommit.filter((hash) => {
+        const prep = preparedByHash.get(hash);
+        return (
+          prep !== undefined &&
+          (prep.reservedMediaId !== null || prep.existingMediaId !== null)
+        );
+      });
+      const deferredCapCommitHashes = sortedHashesToCommit.filter((hash) => {
+        const prep = preparedByHash.get(hash);
+        return (
+          prep !== undefined &&
+          prep.reservedMediaId === null &&
+          prep.existingMediaId === null
+        );
+      });
+      const publishOrderHashes = [
+        ...primaryCommitHashes,
+        ...deferredCapCommitHashes,
+      ];
+
+      for (const hash of publishOrderHashes) {
         const prep = preparedByHash.get(hash);
         if (prep === undefined) continue;
 

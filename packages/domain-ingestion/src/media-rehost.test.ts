@@ -3461,4 +3461,114 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       "![Healthy 51](almetia-media:",
     );
   });
+
+  test("defers cap-full candidates to the publish transaction so a link committed right after reuse lookup still reuses media", async () => {
+    const pngNew1 = makeRealPng(20, 20, 0xa1);
+    const pngShared2 = makeRealPng(20, 20, 0xa2);
+    const shared2Hash = createHash("sha256").update(pngShared2).digest("hex");
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![New1](https://cdn.example/new1.png)\n\n![Shared2](https://cdn.example/shared2.png)",
+      sanitizedHtml: null,
+    });
+
+    const media199 = Array.from({ length: 199 }, (_, i) => {
+      const mId = randomUUID();
+      return {
+        id: mId,
+        spaceId: doc.spaceId,
+        storageKey: `${doc.spaceId}/${mId}`,
+        contentHash: createHash("sha256")
+          .update(`existing-cap-toctou-${i}`)
+          .digest("hex"),
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 12,
+        height: 12,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(media199);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      media199.map((m) => ({
+        spaceId: doc.spaceId,
+        mediaId: m.id,
+        documentId: doc.documentId,
+        snapshotId: null,
+      })),
+    );
+
+    const shared2MediaId = randomUUID();
+    let executeCount = 0;
+    let injectedLink = false;
+    const proxiedDb = new Proxy(spaceDb.db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<typeof target.execute>) => {
+            executeCount += 1;
+            const res = await target.execute(...args);
+            if (executeCount === 2 && !injectedLink) {
+              injectedLink = true;
+              await spaceDb.db.insert(documentMedia).values({
+                id: shared2MediaId,
+                spaceId: doc.spaceId,
+                storageKey: `${doc.spaceId}/${shared2MediaId}`,
+                contentHash: shared2Hash,
+                mimeType: "image/png",
+                byteSize: pngShared2.byteLength,
+                width: 20,
+                height: 20,
+                origin: "rehost",
+                status: "ready",
+              });
+              await spaceDb.db.insert(documentMediaLinks).values({
+                spaceId: doc.spaceId,
+                mediaId: shared2MediaId,
+                documentId: doc.documentId,
+                snapshotId: null,
+              });
+            }
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const interceptedSpaceDb: SpaceDb = { ...spaceDb, db: proxiedDb };
+
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb: interceptedSpaceDb,
+        concurrency: 1,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.includes("shared2") ? pngShared2 : pngNew1,
+        }),
+      },
+    );
+
+    expect(injectedLink).toBe(true);
+    expect(out.status).toBe("done");
+    if (out.status === "done") {
+      expect(out.rehostedCount).toBe(1);
+      expect(out.skippedCount).toBe(1);
+    }
+    const [updatedSnap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(updatedSnap?.markdownContent).toContain(
+      `![Shared2](${formatMediaRef(shared2MediaId)})`,
+    );
+  });
 });
