@@ -3383,4 +3383,82 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       reason: "retries_exhausted",
     });
   });
+
+  test("deprioritizes prior transient 503 URLs so 50 leading 503s never starve a healthy image at position 51", async () => {
+    const png = makeRealPng(12, 12, 0x44);
+    const storage = createInMemoryStorage();
+    const lines = [
+      ...Array.from(
+        { length: 50 },
+        (_, i) => `![Flaky ${i}](https://cdn.example/flaky-${i}.png)`,
+      ),
+      "![Healthy 51](https://cdn.example/healthy-51.png)",
+    ];
+    const doc = await seedSpaceDocSnap({
+      markdown: lines.join("\n\n"),
+      sanitizedHtml: null,
+    });
+
+    let healthyFetches = 0;
+    const fetchBinary = async (url: string) => {
+      if (url.includes("flaky-")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      healthyFetches += 1;
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    let totalRehosted = 0;
+    let batches = 0;
+    while (batches < 10) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      if (!claim.claimed) {
+        expect(claim.reason).toBe("retries_exhausted");
+        break;
+      }
+      batches += 1;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          fetchBinary,
+        },
+      );
+      expect(out.status).toBe("partial");
+      if (out.status === "partial") {
+        totalRehosted += out.rehostedCount;
+      }
+    }
+
+    expect(healthyFetches).toBe(1);
+    expect(totalRehosted).toBe(1);
+    expect(batches).toBeLessThanOrEqual(6);
+    const [updatedSnap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(updatedSnap?.markdownContent).toContain(
+      "![Healthy 51](almetia-media:",
+    );
+  });
 });

@@ -704,6 +704,10 @@ export async function claimSnapshotMediaRehost(
       !force && existing !== null && existing.snapshotId === input.snapshotId
         ? existing.failedUrlHashes
         : [];
+    const preservedTransientHashes =
+      !force && existing !== null && existing.snapshotId === input.snapshotId
+        ? existing.transientFailedUrlHashes
+        : [];
     const nextRetryCount =
       force || existing === null || existing.snapshotId !== input.snapshotId
         ? 0
@@ -728,6 +732,10 @@ export async function claimSnapshotMediaRehost(
           : 0,
       failedUrls: preservedFailed.slice(0, MAX_REHOST_FAILED_URLS_STORED),
       failedUrlHashes: preservedFailedHashes.slice(
+        0,
+        MAX_REHOST_FAILED_URL_HASHES_STORED,
+      ),
+      transientFailedUrlHashes: preservedTransientHashes.slice(
         0,
         MAX_REHOST_FAILED_URL_HASHES_STORED,
       ),
@@ -1199,6 +1207,13 @@ export async function rehostSnapshotMedia(
           ]
         : [],
     );
+    const priorTransientHashes = new Set<string>(
+      !force &&
+        existingState !== null &&
+        existingState.snapshotId === input.snapshotId
+        ? existingState.transientFailedUrlHashes
+        : [],
+    );
 
     const markdownUrls = extractMarkdownImageUrls(snapRow.markdown_content);
     const markdownUrlSet = new Set<string>(markdownUrls);
@@ -1254,6 +1269,10 @@ export async function rehostSnapshotMedia(
         0,
         MAX_REHOST_FAILED_URL_HASHES_STORED,
       ),
+      transientFailedUrlHashes: Array.from(priorTransientHashes).slice(
+        0,
+        MAX_REHOST_FAILED_URL_HASHES_STORED,
+      ),
       retryCount:
         existingState !== null && existingState.snapshotId === input.snapshotId
           ? existingState.retryCount
@@ -1290,10 +1309,12 @@ export async function rehostSnapshotMedia(
       existingLinkedMediaByHash,
       priorFailedSet,
       priorFailedHashes,
+      priorTransientHashes,
       activeClaimToken,
       priorRetryCount: nextClaimState.retryCount,
       markdownUrlSet,
       htmlUrlSet,
+      ytThumbUrl,
       rawCandidates,
     };
   });
@@ -1303,9 +1324,21 @@ export async function rehostSnapshotMedia(
   }
 
   const { markdownUrlSet, htmlUrlSet, rawCandidates } = loaded;
+  const untriedCandidates = rawCandidates.filter(
+    (c) => !loaded.priorTransientHashes.has(hashFailedUrl(c.url)),
+  );
+  const priorTransientCandidates = rawCandidates.filter((c) =>
+    loaded.priorTransientHashes.has(hashFailedUrl(c.url)),
+  );
+  const orderedCandidates = [...untriedCandidates, ...priorTransientCandidates];
 
-  const candidatesToProcess = rawCandidates.slice(0, maxCandidates);
-  const unprocessedCandidates = rawCandidates.slice(candidatesToProcess.length);
+  const candidatesToProcess = orderedCandidates.slice(0, maxCandidates);
+  const unprocessedCandidates = orderedCandidates.slice(
+    candidatesToProcess.length,
+  );
+  const unprocessedUntriedCount = unprocessedCandidates.filter(
+    (c) => !loaded.priorTransientHashes.has(hashFailedUrl(c.url)),
+  ).length;
 
   let remainingBytes = maxTotalBytes;
   const terminalFailed = new Set<string>(loaded.priorFailedSet);
@@ -2087,16 +2120,56 @@ export async function rehostSnapshotMedia(
       const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
       const nowIso = new Date(nowMs()).toISOString();
 
+      const rewrittenHashes = new Set<string>();
+      for (const rewrittenUrl of finalRewrites.keys()) {
+        rewrittenHashes.add(hashFailedUrl(rewrittenUrl));
+      }
+      if (ytThumbCanonicalId !== null && loaded.ytThumbUrl !== null) {
+        rewrittenHashes.add(hashFailedUrl(loaded.ytThumbUrl));
+      }
+      const nextTransientHashes = new Set<string>();
+      if (nextStatus === "partial") {
+        for (const priorHash of loaded.priorTransientHashes) {
+          if (
+            !rewrittenHashes.has(priorHash) &&
+            !allTerminalHashes.has(priorHash) &&
+            nextTransientHashes.size < MAX_REHOST_FAILED_URL_HASHES_STORED
+          ) {
+            nextTransientHashes.add(priorHash);
+          }
+        }
+      }
+      let addedNewTransientHash = false;
+      for (const retryUrl of effectiveTransientFailed) {
+        const retryHash = hashFailedUrl(retryUrl);
+        if (
+          !loaded.priorTransientHashes.has(retryHash) &&
+          nextTransientHashes.size < MAX_REHOST_FAILED_URL_HASHES_STORED
+        ) {
+          addedNewTransientHash = true;
+        }
+        if (nextTransientHashes.size < MAX_REHOST_FAILED_URL_HASHES_STORED) {
+          nextTransientHashes.add(retryHash);
+        }
+      }
+
       const madeDurableProgress =
         rehostedCount > 0 ||
         allTerminalHashes.size > loaded.priorFailedHashes.size;
       const hasUntouchedOrDeferredWork =
         !terminalHashCapExhausted &&
         (unprocessedCandidates.length > 0 || effectiveBudgetDeferred.size > 0);
+      const madeDiscoveryProgress =
+        !terminalHashCapExhausted &&
+        addedNewTransientHash &&
+        unprocessedUntriedCount > 0;
       const shouldIncrementRetryCount =
         (effectiveTransientFailed.size > 0 &&
+          !madeDiscoveryProgress &&
           (!madeDurableProgress || !hasUntouchedOrDeferredWork)) ||
-        (effectiveBudgetDeferred.size > 0 && !madeDurableProgress);
+        (effectiveBudgetDeferred.size > 0 &&
+          !madeDurableProgress &&
+          !madeDiscoveryProgress);
       const nextRetryCount = shouldIncrementRetryCount
         ? loaded.priorRetryCount + 1
         : loaded.priorRetryCount;
@@ -2120,6 +2193,10 @@ export async function rehostSnapshotMedia(
           MAX_REHOST_FAILED_URLS_STORED,
         ),
         failedUrlHashes: Array.from(allTerminalHashes).slice(
+          0,
+          MAX_REHOST_FAILED_URL_HASHES_STORED,
+        ),
+        transientFailedUrlHashes: Array.from(nextTransientHashes).slice(
           0,
           MAX_REHOST_FAILED_URL_HASHES_STORED,
         ),
