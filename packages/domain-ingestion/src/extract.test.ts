@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { Duplex } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import { parseFeedDocument } from "@almetia/connectors";
 import {
   buildHighlightAnchor,
   projectMarkdownToReaderText,
@@ -16,6 +17,7 @@ import {
 } from "@almetia/schemas";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
+import { prepareFeedEntrySnapshotContent } from "./feeds";
 import { rewriteMarkdownPreservingParity } from "./media-rehost";
 import {
   buildPinnedTlsConnectOptions,
@@ -2860,5 +2862,108 @@ describe("@almetia/domain-ingestion", () => {
       { kind: "paragraph", text: "Visible" },
       { kind: "paragraph", text: "A" },
     ]);
+  });
+
+  test("normalizes list-item fenced code blocks so Reader closes the fence and rehosting writes media with zero parity skips", () => {
+    const unorderedBody = [
+      "# Heading",
+      "",
+      "- ~~~html",
+      "  <title>",
+      "  ~~~",
+      "",
+      'See <img src="feed.png" alt="A">.',
+      "",
+      "Closing tag example: </title>.",
+    ].join("\n");
+    const orderedBody = [
+      "# Heading",
+      "",
+      "10. ~~~html",
+      "    <title>",
+      "    ~~~",
+      "",
+      'See <img src="feed.png" alt="B">.',
+      "",
+      "Closing tag example: </title>.",
+    ].join("\n");
+    const implicitCloseBody = [
+      "# Heading",
+      "",
+      "10. ~~~html",
+      "    <title>",
+      "",
+      'See <img src="feed.png" alt="C">.',
+    ].join("\n");
+    const nestedListBody = [
+      "# Heading",
+      "",
+      "- outer",
+      "  - ~~~html",
+      "    <title>",
+      "    ~~~",
+      "",
+      'See <img src="feed.png" alt="D">.',
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>List Fence Worker Parity RSS</title>
+          <item>
+            <guid>urn:rss:list-fence-parity:1</guid>
+            <title>Unordered</title>
+            <description><![CDATA[${unorderedBody}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:list-fence-parity:2</guid>
+            <title>Ordered</title>
+            <description><![CDATA[${orderedBody}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:list-fence-parity:3</guid>
+            <title>Implicit Close</title>
+            <description><![CDATA[${implicitCloseBody}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:list-fence-parity:4</guid>
+            <title>Nested List</title>
+            <description><![CDATA[${nestedListBody}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r26.rss.xml",
+    );
+    const ref = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const expectedLabels = ["See A.", "See B.", "See C.", "See D."] as const;
+
+    for (let idx = 0; idx < expectedLabels.length; idx += 1) {
+      const entry = parsed.entries[idx];
+      expect(entry).toBeDefined();
+      if (entry === undefined) continue;
+      const { cleanedMarkdown } = prepareFeedEntrySnapshotContent(entry);
+      const proj = projectMarkdownToReaderText(cleanedMarkdown);
+      expect(
+        proj.blocks.some(
+          (b) => b.kind === "code" && b.text.includes("<title>"),
+        ),
+      ).toBe(true);
+      expect(
+        proj.blocks.some(
+          (b) => b.kind === "paragraph" && b.text === expectedLabels[idx],
+        ),
+      ).toBe(true);
+      expect(proj.plainText).not.toContain("http://fixture.almetia.test");
+
+      const rewritten = rewriteMarkdownPreservingParity(
+        cleanedMarkdown,
+        new Map([["http://fixture.almetia.test/assets/feed.png", ref]]),
+      );
+      expect(rewritten.paritySkipped).toEqual([]);
+      expect(rewritten.applied.size).toBe(1);
+      expect(rewritten.markdown).toContain(`](${ref})`);
+      expect(sanitizeMarkdown(cleanedMarkdown)).toBe(cleanedMarkdown);
+    }
   });
 });

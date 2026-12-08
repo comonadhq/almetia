@@ -9,6 +9,7 @@ import zlib from "node:zlib";
 import {
   type CommonMarkImageOccurrence,
   normalizeCommonMarkReferenceImages,
+  normalizeListItemFencedCodeBlocks,
   parseRankedSrcsetUrls,
   scanCommonMarkCodeRanges,
   scanCommonMarkImageOccurrences,
@@ -3413,7 +3414,7 @@ export function sanitizeMarkdown(
   let current = content;
   for (let pass = 0; pass < 3; pass += 1) {
     const normalizedContent = normalizeCommonMarkReferenceImages(
-      current,
+      normalizeListItemFencedCodeBlocks(current),
       (url) => isSafeHtmlUrl(url, false, allowEmbeddedPlaceholders),
     );
     const segments = splitMarkdownCodeSegments(normalizedContent);

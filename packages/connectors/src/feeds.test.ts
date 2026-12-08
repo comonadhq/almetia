@@ -2203,7 +2203,7 @@ After.]]></description>
       "http://fixture.almetia.test/assets/r25.rss.xml",
     );
     const md1 = parsed.entries[0]?.markdownBody ?? "";
-    expect(md1).toContain("- ~~~html\n  <title>\n  ~~~");
+    expect(md1).toContain("-\n  ~~~html\n  <title>\n  ~~~");
     expect(md1).toContain(
       "See ![A](http://fixture.almetia.test/assets/feed.png).",
     );
@@ -2212,7 +2212,7 @@ After.]]></description>
     ]);
 
     const md2 = parsed.entries[1]?.markdownBody ?? "";
-    expect(md2).toContain("10. ~~~html\n    <title>\n    ~~~");
+    expect(md2).toContain("10.\n    ~~~html\n    <title>\n    ~~~");
     expect(md2).toContain(
       "See ![B](http://fixture.almetia.test/assets/feed.png).",
     );
