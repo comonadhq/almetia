@@ -1796,6 +1796,7 @@ function extractHtmlTagAt(
   input: string,
   ltIndex: number,
   blockquoteDepth = 0,
+  allowListIndent = false,
 ): ExtractedHtmlTag | null {
   const len = input.length;
   let pos = ltIndex + 1;
@@ -1810,7 +1811,12 @@ function extractHtmlTagAt(
         let probe = pos;
         while (remaining > 0 && probe < len) {
           let spaces = 0;
-          while (probe < len && spaces < 3 && input[probe] === " ") {
+          while (
+            probe < len &&
+            (allowListIndent
+              ? input[probe] === " " || input[probe] === "\t"
+              : spaces < 3 && input[probe] === " ")
+          ) {
             probe += 1;
             spaces += 1;
           }
@@ -2438,13 +2444,28 @@ const BLOCK_HTML_IMAGE_WRAPPER_TAGS: ReadonlySet<string> = new Set([
   "section",
 ]);
 
-function countBlockquoteDepthOnLine(markdown: string, offset: number): number {
-  const prefix = extractBlockquoteLinePrefix(markdown, offset);
-  let depth = 0;
-  for (let k = 0; k < prefix.length; k += 1) {
-    if (prefix[k] === ">") depth += 1;
+function extractContainerLineInfo(
+  markdown: string,
+  offset: number,
+): {
+  readonly bqDepth: number;
+  readonly continuationPrefix: string;
+  readonly allowListIndent: boolean;
+} {
+  const lineStart = markdown.lastIndexOf("\n", offset - 1) + 1;
+  const before = markdown.slice(lineStart, offset);
+  const match =
+    /^((?:(?:[ \t]*>[ \t]?)|(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+))+)/.exec(before);
+  const raw = match?.[1] ?? "";
+  let bqDepth = 0;
+  for (let k = 0; k < raw.length; k += 1) {
+    if (raw[k] === ">") bqDepth += 1;
   }
-  return depth;
+  const allowListIndent = /(?:^|[ \t>])(?:[-*+]|\d+[.)])[ \t]+/.test(raw);
+  const continuationPrefix = allowListIndent
+    ? raw.replace(/([-*+]|\d+[.)])(?=[ \t]+)/g, (m) => " ".repeat(m.length))
+    : raw;
+  return { bqDepth, continuationPrefix, allowListIndent };
 }
 
 function isAtBlockTagStart(markdown: string, offset: number): boolean {
@@ -2458,12 +2479,18 @@ function isAtBlockTagStart(markdown: string, offset: number): boolean {
 function stripLeadingBlockquoteMarkers(
   line: string,
   requiredDepth: number,
+  allowListIndent = false,
 ): string | null {
   let pos = 0;
   let count = 0;
   while (count < requiredDepth && pos < line.length) {
     let spaces = 0;
-    while (pos < line.length && spaces < 3 && line[pos] === " ") {
+    while (
+      pos < line.length &&
+      (allowListIndent
+        ? line[pos] === " " || line[pos] === "\t"
+        : spaces < 3 && line[pos] === " ")
+    ) {
       pos += 1;
       spaces += 1;
     }
@@ -2533,6 +2560,7 @@ function staysWithinBlockquoteWithoutBlankLine(
   start: number,
   end: number,
   bqDepth: number,
+  allowListIndent = false,
 ): boolean {
   let nl = markdown.indexOf("\n", start);
   while (nl !== -1 && nl < end) {
@@ -2542,7 +2570,11 @@ function staysWithinBlockquoteWithoutBlankLine(
     const line = markdown.slice(lineStart, lineEnd);
     let contentLine = line;
     if (bqDepth > 0) {
-      const stripped = stripLeadingBlockquoteMarkers(line, bqDepth);
+      const stripped = stripLeadingBlockquoteMarkers(
+        line,
+        bqDepth,
+        allowListIndent,
+      );
       if (stripped === null) return false;
       contentLine = stripped;
     }
@@ -2558,6 +2590,7 @@ function findBalancedHtmlElementEnd(
   tagName: string,
   bqDepth: number,
   codeSkipRanges: readonly { readonly start: number; readonly end: number }[],
+  allowListIndent = false,
 ): { readonly end: number; readonly hasLiveImg: boolean } | null {
   const len = markdown.length;
   let pos = openTagEnd;
@@ -2588,7 +2621,11 @@ function findBalancedHtmlElementEnd(
       const nextLine = markdown.slice(nextLineStart, nextLineEnd);
       let contentLine = nextLine;
       if (bqDepth > 0) {
-        const stripped = stripLeadingBlockquoteMarkers(nextLine, bqDepth);
+        const stripped = stripLeadingBlockquoteMarkers(
+          nextLine,
+          bqDepth,
+          allowListIndent,
+        );
         if (stripped === null) return null;
         contentLine = stripped;
       }
@@ -2623,7 +2660,7 @@ function findBalancedHtmlElementEnd(
       continue;
     }
 
-    const tag = extractHtmlTagAt(markdown, pos, bqDepth);
+    const tag = extractHtmlTagAt(markdown, pos, bqDepth, allowListIndent);
     if (tag !== null) {
       if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
         const closeEnd = findRawTextCloseTagEnd(
@@ -2651,6 +2688,7 @@ function findBalancedHtmlElementEnd(
                 openTagEnd,
                 tag.end,
                 bqDepth,
+                allowListIndent,
               )
             ) {
               return null;
@@ -2667,9 +2705,15 @@ function findBalancedHtmlElementEnd(
   return null;
 }
 
-function stripBlockquoteContinuations(snippet: string, depth: number): string {
+function stripBlockquoteContinuations(
+  snippet: string,
+  depth: number,
+  allowListIndent = false,
+): string {
   if (depth <= 0 || !snippet.includes("\n")) return snippet;
-  const lineBqRe = new RegExp(`^(?: {0,3}>[ \\t]?){1,${String(depth)}}`);
+  const lineBqRe = allowListIndent
+    ? new RegExp(`^(?:[ \\t]*>[ \\t]?){1,${String(depth)}}`)
+    : new RegExp(`^(?: {0,3}>[ \\t]?){1,${String(depth)}}`);
   const lines = snippet.split("\n");
   for (let k = 1; k < lines.length; k += 1) {
     lines[k] = (lines[k] ?? "").replace(lineBqRe, "");
@@ -2768,8 +2812,9 @@ function convertInlineHtmlImagesToMarkdown(
         continue;
       }
     } else {
-      const bqDepth = countBlockquoteDepthOnLine(markdown, i);
-      const tag = extractHtmlTagAt(markdown, i, bqDepth);
+      const { bqDepth, continuationPrefix, allowListIndent } =
+        extractContainerLineInfo(markdown, i);
+      const tag = extractHtmlTagAt(markdown, i, bqDepth, allowListIndent);
       if (tag !== null) {
         if (tag.kind === "open" && RAW_TEXT_HTML_TAGS.has(tag.name)) {
           const closeEnd = findRawTextCloseTagEnd(
@@ -2795,17 +2840,18 @@ function convertInlineHtmlImagesToMarkdown(
             tag.name,
             bqDepth,
             codeSkipRanges,
+            allowListIndent,
           );
           if (balanced !== null && balanced.hasLiveImg) {
             const cleanSpan = stripBlockquoteContinuations(
               markdown.slice(i, balanced.end),
               bqDepth,
+              allowListIndent,
             );
             const converted = htmlToCleanMarkdown(cleanSpan, baseUrl);
-            const bqPrefix = extractBlockquoteLinePrefix(markdown, i);
             const formatted =
-              bqPrefix.length > 0
-                ? converted.replace(/\n/g, `\n${bqPrefix}`)
+              continuationPrefix.length > 0
+                ? converted.replace(/\n/g, `\n${continuationPrefix}`)
                 : converted;
             edits.push({ start: i, end: balanced.end, text: formatted });
             i = balanced.end;
@@ -2817,6 +2863,7 @@ function convertInlineHtmlImagesToMarkdown(
           const cleanTag = stripBlockquoteContinuations(
             markdown.slice(i, tag.end),
             bqDepth,
+            allowListIndent,
           );
           const converted = htmlToCleanMarkdown(cleanTag, baseUrl);
           edits.push({ start: i, end: tag.end, text: converted });

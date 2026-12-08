@@ -1970,4 +1970,61 @@ After.]]></description>
       "# Heading\n\nSee ![Figure](http://fixture.almetia.test/assets/feed.png).",
     );
   });
+
+  test("converts multiline HTML img and figure tags inside list-item blockquotes", () => {
+    const listQuotedImg = [
+      "# Heading",
+      "",
+      "- > <img",
+      '  > src="feed.png" alt="A">',
+    ].join("\n");
+    const orderedQuotedImg = [
+      "# Heading",
+      "",
+      "10. > <img",
+      '    > src="feed.png" alt="B">',
+    ].join("\n");
+    const listQuotedFigure = [
+      "# Heading",
+      "",
+      "- > <figure>",
+      '  >   <img src="feed.png" alt="C">',
+      "  > </figure>",
+      "  > Still quoted.",
+    ].join("\n");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>List Blockquote HTML RSS</title>
+          <item>
+            <guid>urn:rss:list-bq-img:1</guid>
+            <title>Unordered List Blockquote Img</title>
+            <description><![CDATA[${listQuotedImg}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:list-bq-img:2</guid>
+            <title>Ordered List Blockquote Img</title>
+            <description><![CDATA[${orderedQuotedImg}]]></description>
+          </item>
+          <item>
+            <guid>urn:rss:list-bq-img:3</guid>
+            <title>List Blockquote Figure</title>
+            <description><![CDATA[${listQuotedFigure}]]></description>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "http://fixture.almetia.test/assets/r24.rss.xml",
+    );
+    expect(parsed.entries[0]?.markdownBody).toBe(
+      "# Heading\n\n- > ![A](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(parsed.entries[1]?.markdownBody).toBe(
+      "# Heading\n\n10. > ![B](http://fixture.almetia.test/assets/feed.png)",
+    );
+    expect(parsed.entries[2]?.markdownBody).toBe(
+      "# Heading\n\n- > ![C](http://fixture.almetia.test/assets/feed.png)\n  > Still quoted.",
+    );
+  });
 });
