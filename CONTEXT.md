@@ -9,7 +9,7 @@ context Platform : packages/supabase/**, packages/db/**, packages/schemas/**, pa
 context Ingestion : packages/connectors/**, packages/domain-ingestion/**, apps/tasks/**, apps/desktop/**
 context Recall : packages/domain-recall/**
 context Brain : packages/domain-retrieval/**, packages/domain-ai/**, packages/sqlite-sync/**
-context Surface : packages/ui/**, apps/app/**, apps/mobile/**
+context Surface : packages/ui/**, apps/app/**, apps/mobile/**, apps/extension/**
 pure packages/schemas/**
 pure packages/domain-recall/**
 ```
