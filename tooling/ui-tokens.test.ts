@@ -73,7 +73,7 @@ describe("Geist UI tokens", () => {
     }
   });
 
-  test("hslToHex converts opaque and alpha HSL tokens accurately [control:b12-mobile-tokens] [criterion:B12-TOKENS-1]", () => {
+  test("hslToHex converts opaque and alpha HSL tokens accurately [control:b12-hsl-to-hex] [criterion:B12-TOKENS-1]", () => {
     expect(hslToHex("hsl(0 0% 100%)")).toBe("#ffffff");
     expect(hslToHex("hsl(0 0% 0%)")).toBe("#000000");
     expect(hslToHex("hsl(0 0% 4%)")).toBe("#0a0a0a");

@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "specs": ["formal/b12-mobile-foundation-contract.md"],
+  "tests": [
+    "tooling/ui-tokens.test.ts",
+    "tooling/boundaries.test.ts",
+    "apps/mobile/src/theme/theme-preference.test.ts",
+    "apps/mobile/src/lib/auth/apple-auth.test.ts",
+    "tooling/ci-affected.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B12-TOKENS-1",
+      "controls": ["b12-hsl-to-hex", "b12-mobile-tokens", "token-drift"]
+    },
+    {
+      "criterion": "B12-TOKENS-2",
+      "controls": ["b12-mobile-tokens", "token-idempotent"]
+    },
+    {
+      "criterion": "B12-THEME-1",
+      "controls": ["b12-mobile-theme"]
+    },
+    {
+      "criterion": "B12-SWIFTUI-1",
+      "controls": ["b12-swiftui-boundary", "boundary-no-effect-in-clients"]
+    },
+    {
+      "criterion": "B12-SWIFTUI-2",
+      "controls": ["b12-swiftui-boundary"]
+    },
+    {
+      "criterion": "B12-APPLE-1",
+      "controls": ["b12-apple-auth"]
+    },
+    {
+      "criterion": "B12-APPLE-2",
+      "controls": ["b12-apple-auth"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ci-affected-full-triggers",
+      "kind": "regression",
+      "reason": "Preserves existing full-suite trigger checks in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "ci-affected-graph",
+      "kind": "regression",
+      "reason": "Preserves existing import-graph affected selection checks in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "ci-affected-guard",
+      "kind": "regression",
+      "reason": "Preserves existing fail-safe affected-test guard checks in tooling/ci-affected.test.ts."
+    }
+  ]
+}
