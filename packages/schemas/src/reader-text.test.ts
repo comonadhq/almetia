@@ -1312,7 +1312,12 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "code", language: "ts", text: "    const x = 1;" },
     ]);
 
-    for (const prefix of ["10. > - ## Sub", "10. > -"] as const) {
+    for (const [prefix, expectedText] of [
+      ["10. > - ## Sub", "> - ## Sub"],
+      ["10. > -", "> -"],
+      ["10. > - - -", "> - - -"],
+      ["10. >\t  code", "> code"],
+    ] as const) {
       const nestedQuoteListOutdent = projectMarkdownToReaderText(
         [
           prefix,
@@ -1333,11 +1338,31 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         {
           kind: "list_item",
           language: undefined,
-          text: prefix.slice("10. ".length),
+          text: expectedText,
         },
         { kind: "paragraph", language: undefined, text: "Outdent" },
         { kind: "list_item", language: undefined, text: "~~~md" },
         { kind: "paragraph", language: undefined, text: "Alpha Beta photo" },
+      ]);
+    }
+
+    for (const [prefix, expectedText] of [
+      ["10. - * _", "- * _"],
+      ["10. >\tcode", "> code"],
+    ] as const) {
+      const nestedContainerLazyFence = projectMarkdownToReaderText(
+        [prefix, "lazy", "", "    ~~~ts", "    a  b", "    ~~~"].join("\n"),
+      );
+      expect(
+        nestedContainerLazyFence.blocks.map((block) => ({
+          kind: block.kind,
+          language: block.language,
+          text: block.text,
+        })),
+      ).toEqual([
+        { kind: "list_item", language: undefined, text: expectedText },
+        { kind: "paragraph", language: undefined, text: "lazy" },
+        { kind: "code", language: "ts", text: "    a  b" },
       ]);
     }
 

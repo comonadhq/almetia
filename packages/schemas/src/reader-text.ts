@@ -1154,6 +1154,10 @@ function isHorizontalRule(trimmed: string): boolean {
   return /^(?:[-*_]\s*){3,}$/.test(trimmed);
 }
 
+function isThematicBreak(trimmed: string): boolean {
+  return /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(trimmed);
+}
+
 interface FenceOpener {
   readonly fenceChar: "`" | "~";
   readonly fenceLen: number;
@@ -1191,27 +1195,41 @@ function isFenceCloser(
   return run >= fenceLen && run === closeTrimmed.length;
 }
 
-function columnWidth(text: string): number {
-  let col = 0;
+function advanceColumns(startCol: number, text: string): number {
+  let col = startCol;
   for (let i = 0; i < text.length; i += 1) {
     col += text[i] === "\t" ? 4 - (col % 4) : 1;
   }
   return col;
 }
 
-function indentColumnWidth(line: string): number {
-  let col = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
+function columnWidth(text: string): number {
+  return advanceColumns(0, text);
+}
+
+function leadingIndentColumns(
+  text: string,
+  startCol: number,
+): { readonly width: number; readonly index: number } {
+  let col = startCol;
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
     if (ch === " ") {
       col += 1;
+      index += 1;
     } else if (ch === "\t") {
       col += 4 - (col % 4);
+      index += 1;
     } else {
       break;
     }
   }
-  return col;
+  return { width: col - startCol, index };
+}
+
+function indentColumnWidth(line: string): number {
+  return leadingIndentColumns(line, 0).width;
 }
 
 function stripIndentColumns(line: string, maxColumns: number): string {
@@ -1416,42 +1434,67 @@ function consumeListItemIndentedCode(
   return null;
 }
 
-function containerBodyOpensParagraph(rawBody: string): boolean {
+function containerBodyOpensParagraph(
+  rawBody: string,
+  startCol: number,
+): boolean {
   let inner = rawBody;
+  let col = startCol;
   for (let depth = 0; depth < 16; depth += 1) {
-    if (indentColumnWidth(inner) >= 4) {
+    const lead = leadingIndentColumns(inner, col);
+    if (lead.width >= 4) {
       return false;
     }
-    const trimmedInner = inner.trim();
-    if (trimmedInner.length === 0 || isHorizontalRule(trimmedInner)) {
+    const content = inner.slice(lead.index);
+    const contentCol = col + lead.width;
+    const trimmedInner = content.trim();
+    if (trimmedInner.length === 0 || isThematicBreak(trimmedInner)) {
       return false;
     }
-    if (/^[ \t]*>/.test(inner)) {
-      inner = inner.replace(/^[ \t]*>[ \t]?/, "");
+    if (content[0] === ">") {
+      const nextCol = contentCol + 1;
+      const afterQuote = content.slice(1);
+      if (afterQuote[0] === " ") {
+        inner = afterQuote.slice(1);
+        col = nextCol + 1;
+      } else if (afterQuote[0] === "\t") {
+        const tabWidth = 4 - (nextCol % 4);
+        inner = `${" ".repeat(tabWidth - 1)}${afterQuote.slice(1)}`;
+        col = nextCol + 1;
+      } else {
+        inner = afterQuote;
+        col = nextCol;
+      }
       continue;
     }
-    const listMarker =
-      /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(inner);
+    const listMarker = /^([-*+]|\d{1,9}[.)])([ \t]+)([^ \t][\s\S]*)$/.exec(
+      content,
+    );
     if (listMarker !== null) {
-      const markerEnd = columnWidth(listMarker[1] ?? "");
-      const afterGap = columnWidth(
-        (listMarker[1] ?? "") + (listMarker[2] ?? ""),
-      );
+      const markerPart = listMarker[1] ?? "";
+      const gap = listMarker[2] ?? "";
+      const rest = listMarker[3] ?? "";
+      const markerEnd = advanceColumns(contentCol, markerPart);
+      const afterGap = advanceColumns(markerEnd, gap);
       if (afterGap - markerEnd >= 5) {
         return false;
       }
-      inner = listMarker[3] ?? "";
+      inner = rest;
+      col = afterGap;
       continue;
     }
-    if (/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]*$/.test(inner)) {
+    if (/^(?:[-*+]|\d{1,9}[.)])[ \t]*$/.test(content)) {
       return false;
     }
-    break;
+    return (
+      !/^#{1,6}(?:[ \t]|$)/.test(trimmedInner) &&
+      parseFenceOpener(trimmedInner) === null
+    );
   }
   const trimmed = inner.trim();
   return (
     trimmed.length > 0 &&
-    !isHorizontalRule(trimmed) &&
+    !isThematicBreak(trimmed) &&
     !/^#{1,6}(?:[ \t]|$)/.test(trimmed) &&
     parseFenceOpener(trimmed) === null
   );
@@ -1466,7 +1509,7 @@ function listItemContentIndents(line: string): {
   let remaining = line;
   let opensParagraph = false;
   for (let depth = 0; depth < 8; depth += 1) {
-    if (indents.length > 0 && isHorizontalRule(remaining.trim())) {
+    if (indents.length > 0 && isThematicBreak(remaining.trim())) {
       break;
     }
     const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
@@ -1477,7 +1520,10 @@ function listItemContentIndents(line: string): {
       if (bareMatch !== null) {
         indents.push(columnWidth(prefix + (bareMatch[1] ?? "")) + 1);
       } else if (indents.length > 0) {
-        opensParagraph = containerBodyOpensParagraph(remaining);
+        opensParagraph = containerBodyOpensParagraph(
+          remaining,
+          columnWidth(prefix),
+        );
       }
       break;
     }
