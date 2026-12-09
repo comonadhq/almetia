@@ -1367,6 +1367,78 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ]);
     }
 
+    const blockquoteLazyContinuationFence = projectMarkdownToReaderText(
+      [
+        "10. intro",
+        "",
+        "    > quote",
+        "lazy continuation",
+        "",
+        "    ~~~ts",
+        "    const value = 1;",
+        "    ~~~",
+      ].join("\n"),
+    );
+    expect(
+      blockquoteLazyContinuationFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "intro" },
+      { kind: "blockquote", language: undefined, text: "quote" },
+      { kind: "paragraph", language: undefined, text: "lazy continuation" },
+      { kind: "code", language: "ts", text: "    const value = 1;" },
+    ]);
+
+    const blockquoteIndentedContinuationFence = projectMarkdownToReaderText(
+      [
+        "10. intro",
+        "",
+        "    > quote",
+        "    >     continued",
+        "lazy continuation",
+        "",
+        "    ~~~ts",
+        "    const value = 1;",
+        "    ~~~",
+      ].join("\n"),
+    );
+    expect(
+      blockquoteIndentedContinuationFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "intro" },
+      { kind: "blockquote", language: undefined, text: "quote continued" },
+      { kind: "paragraph", language: undefined, text: "lazy continuation" },
+      { kind: "code", language: "ts", text: "    const value = 1;" },
+    ]);
+
+    for (const quoteBody of [
+      ["    > # Heading"],
+      ["    > quote", "    >"],
+      ["    > ~~~ts", "    > code", "    > ~~~"],
+    ] as const) {
+      const nonParagraphQuoteOutdent = projectMarkdownToReaderText(
+        [
+          "10. intro",
+          "",
+          ...quoteBody,
+          "Outdent",
+          "    - ~~~md",
+          "      Alpha  Beta",
+          "      ![photo](https://reader.example/outside.png)",
+          "      ~~~",
+        ].join("\n"),
+      );
+      expect(nonParagraphQuoteOutdent.blocks.at(-2)?.kind).toBe("list_item");
+      expect(nonParagraphQuoteOutdent.blocks.at(-1)?.kind).toBe("paragraph");
+    }
+
     const markerInlineMultiline = projectMarkdownToReaderText(
       ["- ~~~ts", "  const x = 1;", "  const y = 2;", "  ~~~", "- tail"].join(
         "\n",

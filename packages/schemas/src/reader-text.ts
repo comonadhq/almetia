@@ -1567,6 +1567,45 @@ function consumeListItemIndentedCode(
   return null;
 }
 
+function stripBlockquotePrefixes(
+  rawBody: string,
+  startCol: number,
+): {
+  readonly inner: string;
+  readonly col: number;
+  readonly quoteDepth: number;
+} {
+  let inner = rawBody;
+  let col = startCol;
+  let quoteDepth = 0;
+  for (let depth = 0; depth < 16; depth += 1) {
+    const lead = leadingIndentColumns(inner, col);
+    if (lead.width >= 4) {
+      break;
+    }
+    const content = inner.slice(lead.index);
+    const contentCol = col + lead.width;
+    if (content[0] !== ">") {
+      break;
+    }
+    quoteDepth += 1;
+    const nextCol = contentCol + 1;
+    const afterQuote = content.slice(1);
+    if (afterQuote[0] === " ") {
+      inner = afterQuote.slice(1);
+      col = nextCol + 1;
+    } else if (afterQuote[0] === "\t") {
+      const tabWidth = 4 - (nextCol % 4);
+      inner = `${" ".repeat(tabWidth - 1)}${afterQuote.slice(1)}`;
+      col = nextCol + 1;
+    } else {
+      inner = afterQuote;
+      col = nextCol;
+    }
+  }
+  return { inner, col, quoteDepth };
+}
+
 function containerBodyOpensParagraph(
   rawBody: string,
   startCol: number,
@@ -1931,13 +1970,60 @@ export function projectMarkdownToReaderText(
 
     if (trimmed.startsWith(">")) {
       const quoteLines: string[] = [];
+      let quoteOpenParagraph = false;
+      let quoteParagraphDepth = 0;
+      let quoteFence: FenceOpener | null = null;
+      let quoteFenceDepth = 0;
       while (index < lines.length) {
         const rawCurrent = lines[index] ?? "";
         const current = rawCurrent.trim();
         if (!current.startsWith(">")) {
           break;
         }
-        popListIndentsAbove(indentColumnWidth(rawCurrent));
+        const currentIndent = indentColumnWidth(rawCurrent);
+        popListIndentsAbove(currentIndent);
+        const startCol = Math.min(activeListIndent(), currentIndent);
+        const strippedList = stripIndentColumns(rawCurrent, startCol);
+        const unwrapped = stripBlockquotePrefixes(strippedList, startCol);
+        if (quoteFence !== null && unwrapped.quoteDepth >= quoteFenceDepth) {
+          if (
+            isFenceCloser(
+              unwrapped.inner,
+              quoteFence.fenceChar,
+              quoteFence.fenceLen,
+            )
+          ) {
+            quoteFence = null;
+          }
+          quoteOpenParagraph = false;
+        } else {
+          quoteFence = null;
+          const innerLead = leadingIndentColumns(
+            unwrapped.inner,
+            unwrapped.col,
+          );
+          const innerContent = unwrapped.inner.slice(innerLead.index).trim();
+          const fenceOpener =
+            innerLead.width < 4 ? parseFenceOpener(innerContent) : null;
+          if (fenceOpener !== null) {
+            quoteFence = fenceOpener;
+            quoteFenceDepth = unwrapped.quoteDepth;
+            quoteOpenParagraph = false;
+          } else if (
+            quoteOpenParagraph &&
+            unwrapped.quoteDepth === quoteParagraphDepth &&
+            innerContent.length > 0 &&
+            innerLead.width >= 4
+          ) {
+            quoteOpenParagraph = true;
+          } else {
+            quoteOpenParagraph = containerBodyOpensParagraph(
+              strippedList,
+              startCol,
+            );
+            quoteParagraphDepth = quoteOpenParagraph ? unwrapped.quoteDepth : 0;
+          }
+        }
         const stripped = current.replace(/^>+\s?/, "").trim();
         if (stripped.length > 0) {
           quoteLines.push(stripped);
@@ -1959,7 +2045,7 @@ export function projectMarkdownToReaderText(
       } else if (quote.mediaAnchors.length > 0) {
         pushStandaloneMedia(quote.mediaAnchors);
       }
-      openParagraph = false;
+      openParagraph = quoteOpenParagraph;
       continue;
     }
 
