@@ -31,7 +31,7 @@ Four milestones resolve these seams in order across Web, Media Storage, Extensio
 
 Goal. A daily reader triages, edits WYSIWYG Markdown, reads rehosted images, reviews via hotkeys, clips from browsers, and shares on Geist mobile.
 Decision. Is Almetia ready for daily use across web, extensions, and mobile without UX, image, Markdown, or share blockers?
-Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk. Today 2 of 4 pass.
+Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk. Today 3 of 4 pass.
 
 ## Scope
 

@@ -140,7 +140,7 @@ describe("tooling/ci-workflow", () => {
     ]);
   });
 
-  test("[control:ci-parallel-contract] check workflow preserves required names, protects main and merge_group from cancellation, and runs independent checks in parallel", () => {
+  test("[control:ci-parallel-contract] [criterion:B11-PKG-3] check workflow preserves required names, protects main and merge_group from cancellation, and runs independent checks in parallel", () => {
     const raw = readFileSync(CHECK_WORKFLOW_PATH, "utf8");
     const parsed = CheckWorkflowSchema.parse(Bun.YAML.parse(raw));
 
