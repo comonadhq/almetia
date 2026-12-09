@@ -132,6 +132,10 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     );
     expect(detectLossyMarkdown("<!-- hidden -->")).toBe("html");
     expect(detectLossyMarkdown("> - [x] Quoted task")).toBe("task_list");
+    expect(detectLossyMarkdown("1. [x] Ordered task")).toBe("task_list");
+    expect(detectLossyMarkdown("> 2) [ ] Quoted ordered task")).toBe(
+      "task_list",
+    );
 
     expect(
       detectLossyMarkdown(

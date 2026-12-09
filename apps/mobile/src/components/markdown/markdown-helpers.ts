@@ -174,7 +174,7 @@ export function detectLossyMarkdown(
     }
     const line = stripInlineCode(rawLine);
     const unquoted = line.replace(/^\s*(?:>\s*)+/, "");
-    if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(unquoted)) {
+    if (/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s+/.test(unquoted)) {
       return "task_list";
     }
     if (
