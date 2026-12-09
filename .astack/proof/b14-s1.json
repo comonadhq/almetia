@@ -1,0 +1,315 @@
+{
+  "version": 1,
+  "change": "b14-s1",
+  "base": "567ec975aceb22d8f165e088940c9958ecd48a1a",
+  "scope": [
+    { "path": ".astack/proof/*", "obligation": "B14-SHARE-1" },
+    { "path": "apps/api/src/doors.test.ts", "obligation": "B14-IMAGE-1" },
+    { "path": "apps/api/src/services/captures*", "obligation": "B14-IMAGE-1" },
+    { "path": "apps/api/src/trpc/router.ts", "obligation": "B14-IMAGE-1" },
+    {
+      "path": "apps/app/src/app/(portal)/library/page.tsx",
+      "obligation": "B14-IMAGE-1"
+    },
+    { "path": "apps/app/src/lib/portal-m2.ts", "obligation": "B14-IMAGE-1" },
+    { "path": "apps/mobile/app.json", "obligation": "B14-ANDROID-1" },
+    { "path": "apps/mobile/app/_layout.tsx", "obligation": "B14-ANDROID-1" },
+    { "path": "apps/mobile/app/share.tsx", "obligation": "B14-ANDROID-1" },
+    {
+      "path": "apps/mobile/ios-extensions/ShareExtension/*",
+      "obligation": "B14-SHARE-1"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-app-group/ios/*",
+      "obligation": "B14-SHARE-1"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-app-group/src/*",
+      "obligation": "B14-SHARE-1"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/ios/*",
+      "obligation": "B14-ANDROID-1"
+    },
+    { "path": "apps/mobile/plugins/*", "obligation": "B14-XCODE-1" },
+    { "path": "apps/mobile/src/lib/auth/*", "obligation": "B14-SHARE-1" },
+    { "path": "apps/mobile/src/lib/mobile-sync*", "obligation": "B14-SHARE-1" },
+    {
+      "path": "apps/mobile/src/lib/share-capture.ts",
+      "obligation": "B14-ANDROID-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-classify*",
+      "obligation": "B14-CLASSIFY-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-intent-guard*",
+      "obligation": "B14-ANDROID-1"
+    },
+    { "path": "apps/mobile/src/lib/share-queue*", "obligation": "B14-SHARE-1" },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "B14-IMAGE-1"
+    },
+    { "path": "docs/plans/almetia-experience/*", "obligation": "B14-SHARE-1" },
+    { "path": "formal/B14ShareImage*", "obligation": "B14-SHARE-1" },
+    { "path": "formal/b14-share-image*", "obligation": "B14-SHARE-1" },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B14-IMAGE-1"
+    },
+    { "path": "packages/schemas/src/captures*", "obligation": "B14-IMAGE-1" },
+    { "path": "packages/schemas/src/export.ts", "obligation": "B14-IMAGE-1" },
+    {
+      "path": "packages/supabase/supabase/migrations/*",
+      "obligation": "B14-IMAGE-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/*",
+      "obligation": "B14-IMAGE-1"
+    },
+    { "path": "tooling/ci/*", "obligation": "B14-XCODE-1" },
+    { "path": "tooling/parity/doors.test.ts", "obligation": "B14-IMAGE-1" }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/mobile/src/lib/share-queue.ts",
+      "symbol": "drainPendingImageShares"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Document Media",
+      "Highlight",
+      "Project",
+      "Capture Event"
+    ],
+    "invariants": [
+      {
+        "name": "Staged shared images in App Group pending-media belong strictly to the active Space and are purged completely on sign-out or Space switch",
+        "modelRef": "TenantShareImageIsolation"
+      },
+      {
+        "name": "Offline App Group queue draining leaves same-Space staged images intact until authenticated online upload acknowledges the capture",
+        "modelRef": "StagedImageSurvivesOfflineUntilAck"
+      },
+      {
+        "name": "Android share intent submission locks concurrent double-taps and reuses one idempotency key across retryable failures so at most one capture commits per intent",
+        "modelRef": "NoDuplicateAndroidCapture"
+      },
+      {
+        "name": "ShareExtension DevelopmentTeam attributes bind to target.uuid with zero undefined TargetAttributes keys in project.pbxproj",
+        "modelRef": "TargetAttributesUuidBound"
+      },
+      {
+        "name": "Creating a kind=image Document always records its Capture Event before persisting the Document, Snapshot, and Document Media link",
+        "modelRef": "ImageDocumentRequiresCaptureEvent"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D4"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b14-share-image-links.json",
+      "criteria": [
+        "B14-IMAGE-1",
+        "B14-XCODE-1",
+        "B14-CLASSIFY-1",
+        "B14-SHARE-1",
+        "B14-ANDROID-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "SharedTextClassification",
+        "link": {
+          "path": "apps/mobile/src/lib/share-classify.ts",
+          "symbol": "SharedTextClassification"
+        }
+      },
+      {
+        "name": "AppGroupImageShareItem",
+        "link": {
+          "path": "apps/mobile/src/lib/share-queue.ts",
+          "symbol": "AppGroupImageShareItem"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "classifySharedText",
+        "from": "SharedTextClassification",
+        "to": "SharedTextClassification",
+        "link": {
+          "path": "apps/mobile/src/lib/share-classify.ts",
+          "symbol": "classifySharedText"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseBareHttpUrl",
+        "from": "SharedTextClassification",
+        "to": "SharedTextClassification",
+        "link": {
+          "path": "apps/mobile/src/lib/share-classify.ts",
+          "symbol": "parseBareHttpUrl"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "TypeScript classifySharedText and Swift ShareTextClassifier produce identical URL versus passage classifications across every fixture while share-queue preserves staged images offline and wipes pending-media on ack, quarantine, sign-out, or Space switch.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b14-classify-parity"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b14-share-queue"
+      }
+    ],
+    "typedWitness": "apps/mobile/src/lib/share-classify.ts"
+  },
+  "abstraction": {
+    "hides": "Xcode PBXNativeTarget UUID lookup, ImageIO HEIC-to-JPEG transcoding, RFC 4648 base64 binary transfer across the App Group native bridge, signed storage uploads, and Android ACTION_SEND intent lifecycle deduplication.",
+    "callersKnow": [
+      "captures.image ships across tRPC, REST /v1/captures/image, and MCP captures_image, recording Capture Event first and linking one ready tenant Document Media row to a kind=image Document and Snapshot.",
+      "with-almetia-share-extension.cjs binds DevelopmentTeam to target.uuid idempotently with zero TargetAttributes[undefined] keys.",
+      "share-classify.ts and ShareTextClassifier.swift classify shared text identically across all fixtures in classify-shared-text-fixtures.json.",
+      "drainPendingImageShares uploads staged App Group images online only and wipeAppGroupQueue plus AlmetiaAppGroupModule.wipeQueue remove pending-media/ on sign-out and Space switch.",
+      "Android declares one non-duplicate ACTION_SEND intent filter (text/plain and image/*) and share-intent-guard.ts prevents duplicate navigation, clobbered edits, and double-tap captures."
+    ],
+    "deletionTest": "Passing pbxTargetByName without .uuid reintroduces TargetAttributes[undefined]; removing pending-media from wipeQueue leaves Tenant A shared photos in the App Group after Space switch; removing classifySharedText strips passages containing URLs; removing beginSubmit lock allows double-tap duplicate captures.",
+    "alternatives": [
+      {
+        "name": "Store shared image bytes inline inside SQLite sync_outbox or capture_uploads base64 JSON",
+        "rejectedBecause": "ADR 0014 D1 and D4 require direct binary upload through /v1/media/uploads and /v1/media/finalize with magic-byte validation and 10 MB limits."
+      },
+      {
+        "name": "Decode shared iOS HEIC images with UIImage(contentsOfFile:) inside ShareExtension",
+        "rejectedBecause": "Full RGBA decode of a 48 MP HEIC exceeds the 120 MB iOS Share Extension memory limit and triggers jetsam termination."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/share-queue.ts",
+          "symbol": "drainAppGroupShareQueue"
+        },
+        "modelAction": "DrainOfflineQueue"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/share-queue.ts",
+          "symbol": "drainPendingImageShares"
+        },
+        "modelAction": "UploadAndAckSharedImage"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/auth/sign-out.ts",
+          "symbol": "performMobileSpaceSwitch"
+        },
+        "modelAction": "SwitchSpace"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/auth/sign-out.ts",
+          "symbol": "performMobileLocalWipe"
+        },
+        "modelAction": "SignOut"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/share-intent-guard.ts",
+          "symbol": "createShareIntentGuard"
+        },
+        "modelAction": "BeginAndroidSubmit"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/plugins/with-almetia-share-extension.cjs",
+          "symbol": "applyShareExtensionXcodeTarget"
+        },
+        "modelAction": "BindXcodeTargetAttribute"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "captureImageDocument"
+        },
+        "modelAction": "UploadAndAckSharedImage"
+      }
+    ],
+    "omitted": [
+      "Exact ImageIO HEIC compression ratios, SwiftUI Form layout, and Android ExpoShareIntentModule native intent callbacks are verified by xcrun swiftc typecheck, compiled Swift classifier parity tests, expo config --json validation, and unit/DB tests."
+    ]
+  },
+  "model": {
+    "module": "formal/B14ShareImage.tla",
+    "config": "formal/B14ShareImage.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B14 mobile share and image capture state machine over Space lifecycle {none, spaceA, spaceB}, staged App Group image lifecycle across offline drain, online ack, sign-out, and Space switch, Android intent submit locking, and Xcode TargetAttributes UUID binding."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "TenantShareImageIsolation",
+      "StagedImageSurvivesOfflineUntilAck",
+      "NoDuplicateAndroidCapture",
+      "TargetAttributesUuidBound",
+      "ImageDocumentRequiresCaptureEvent"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B14ShareImage.tla",
+    "action": "SwitchSpace",
+    "original": "  /\\ activeSpace' = nextSpace\n  /\\ stagedImageSpace' = \"none\"",
+    "replacement": "  /\\ activeSpace' = nextSpace\n  /\\ stagedImageSpace' = stagedImageSpace",
+    "defect": "Switching Spaces without purging App Group pending-media leaves Tenant A staged shared images readable on disk after Tenant B signs in.",
+    "expect": {
+      "kind": "invariant",
+      "name": "TenantShareImageIsolation"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model exhaustively verifies App Group staged image tenant isolation, offline persistence until online ack, single-capture Android submit locking, Xcode TargetAttributes UUID binding, and Capture Event prerequisite before image Document creation.",
+    "Actual Postgres NOT VALID constraint migration, Drizzle schema drift, 3-door parity, ImageIO Swift compilation, and compiled Swift/TS classifier fixture parity are proved by DB tests, parity:doors, xcrun swiftc, and unit tests."
+  ]
+}
