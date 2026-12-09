@@ -1318,6 +1318,27 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const legacyFenceAndTailAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyMarkerInlinePlain,
+      startOffset: "~~~ts\n\n".length,
+      endOffset: legacyMarkerInlinePlain.length,
+    });
+    expect(legacyFenceAndTailAnchor.ok).toBe(true);
+    if (legacyFenceAndTailAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        markerInlineMultiline.plainText,
+        legacyFenceAndTailAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe("const x = 1;\nconst y = 2;\n\ntail");
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(31);
+      }
+    }
+
     const markerInlineIndented = projectMarkdownToReaderText(
       [
         "- ~~~ts",

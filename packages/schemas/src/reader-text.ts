@@ -2586,9 +2586,13 @@ export function resolveHighlightAnchor(
         continue;
       }
       if (usedProjectedFallback && !contextHasWordChar) {
+        const prefixEffectivelyEmpty =
+          anchor.prefix.length === 0 ||
+          (strippedFencePrefix.length === 0 &&
+            /^(?:~+|`+)[^\n]*\n\n$/.test(anchor.prefix));
         const matchesEntireSameSnapshot =
           snapshotMatches &&
-          anchor.prefix.length === 0 &&
+          prefixEffectivelyEmpty &&
           anchor.suffix.length === 0 &&
           candidates.length === 1 &&
           start === 0 &&
