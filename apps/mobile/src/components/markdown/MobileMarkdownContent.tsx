@@ -29,6 +29,7 @@ import { useMobileTheme } from "@/theme/theme-context";
 import {
   collectMarkdownDefinitions,
   extractClozePlaceholders,
+  formatClozePlaceholdersAsText,
   type MobileAlmetiaLink,
   type MobileMarkdownClozeMode,
   parseAlmetiaMarkdownUri,
@@ -299,7 +300,12 @@ export function MobileMarkdownContent({
         }
         case "image":
         case "imageReference": {
-          const altLabel = node.alt?.trim() || "Image";
+          const altLabel =
+            formatClozePlaceholdersAsText(
+              node.alt?.trim() ?? "",
+              preparedCloze?.tokens,
+              clozeMode,
+            ) || "Image";
           return (
             <Text
               key={key}
@@ -337,7 +343,12 @@ export function MobileMarkdownContent({
     const mediaId = parseMobileMediaUri(node.url);
     const localUri =
       mediaId !== null ? effectiveResolveMediaUri(mediaId) : null;
-    const alt = node.alt?.trim() || "Image";
+    const formattedAlt = formatClozePlaceholdersAsText(
+      node.alt?.trim() ?? "",
+      preparedCloze?.tokens,
+      clozeMode,
+    );
+    const alt = formattedAlt || "Image";
     if (localUri !== null && localUri.length > 0) {
       return (
         <View

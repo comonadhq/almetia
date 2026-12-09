@@ -13,6 +13,7 @@ import {
   collectMarkdownDefinitions,
   detectLossyMarkdown,
   extractClozePlaceholders,
+  formatClozePlaceholdersAsText,
   formatLossyMarkdownNotice,
   formatLossySwitchWarning,
   isAllowedMarkdownUrl,
@@ -337,5 +338,41 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     expect(undoDepth(fresh)).toBe(0);
     expect(undo(fresh)).toBe(false);
     expect(fresh.doc.textContent).toBe("");
+  });
+
+  test("masks cloze spans after unclosed or escaped backticks, skips indented code, and formats alt text [criterion:B13-MD-1]", () => {
+    const acrossBlank = [
+      "Unclosed ` mark in paragraph one.",
+      "",
+      "Capital: {{c1::**Paris**::city}} with `inline` code.",
+    ].join("\n");
+    const blankPrepared = extractClozePlaceholders(acrossBlank);
+    expect(blankPrepared.tokens.size).toBe(1);
+    expect(blankPrepared.markdown).not.toContain("Paris");
+
+    const escapedTick = "Use \\` and {{c1::Paris}} and \\` here.";
+    const escapedPrepared = extractClozePlaceholders(escapedTick);
+    expect(escapedPrepared.tokens.size).toBe(1);
+    expect(escapedPrepared.markdown).not.toContain("Paris");
+
+    const indentedCode = "    const sample = '{{c1::keep}}';\n";
+    const indentedPrepared = extractClozePlaceholders(indentedCode);
+    expect(indentedPrepared.tokens.size).toBe(0);
+    expect(indentedPrepared.markdown).toBe(indentedCode);
+
+    const altSource = `![{{c1::Diagram::figure}}](almetia-media:${MEDIA_UUID})`;
+    const altPrepared = extractClozePlaceholders(altSource);
+    const ast = parseMobileMarkdownAst(altPrepared.markdown);
+    const para = ast.children[0];
+    expect(para?.type).toBe("paragraph");
+    if (para?.type === "paragraph" && para.children[0]?.type === "image") {
+      const rawAlt = para.children[0].alt ?? "";
+      expect(
+        formatClozePlaceholdersAsText(rawAlt, altPrepared.tokens, "masked"),
+      ).toBe("[figure]");
+      expect(
+        formatClozePlaceholdersAsText(rawAlt, altPrepared.tokens, "revealed"),
+      ).toBe("Diagram");
+    }
   });
 });

@@ -289,6 +289,8 @@ export type ClozePlaceholderPart =
   | { readonly kind: "text"; readonly value: string }
   | { readonly kind: "cloze"; readonly placeholder: ClozePlaceholder };
 
+const ASCII_PUNCTUATION_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
+
 function findClosingBackticks(
   source: string,
   from: number,
@@ -296,6 +298,20 @@ function findClosingBackticks(
 ): number {
   let pos = from;
   while (pos < source.length) {
+    if (source[pos] === "\n") {
+      let next = pos + 1;
+      while (
+        next < source.length &&
+        (source[next] === " " || source[next] === "\t")
+      ) {
+        next += 1;
+      }
+      if (next >= source.length || source[next] === "\n") {
+        return -1;
+      }
+      pos += 1;
+      continue;
+    }
     if (source[pos] === "`") {
       let run = 0;
       while (pos + run < source.length && source[pos + run] === "`") {
@@ -327,6 +343,8 @@ export function extractClozePlaceholders(
   let i = 0;
   let fenceChar: "`" | "~" | null = null;
   let fenceLen = 0;
+  let previousLineBlank = true;
+  let inIndentedCode = false;
   let nextIdx = 0;
 
   while (i < source.length) {
@@ -335,37 +353,72 @@ export function extractClozePlaceholders(
       const lineEnd = source.indexOf("\n", i);
       const rawLine =
         lineEnd === -1 ? source.slice(i) : source.slice(i, lineEnd);
-      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
-      if (fenceMatch !== null) {
-        const marker = fenceMatch[1] ?? "";
-        const ch = marker[0];
-        if (fenceChar === null && (ch === "`" || ch === "~")) {
-          fenceChar = ch;
-          fenceLen = marker.length;
-          const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
-          out += source.slice(i, nextPos);
-          i = nextPos;
-          continue;
-        }
+      const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+
+      if (fenceChar !== null) {
+        const closeMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
         if (
-          ch === fenceChar &&
-          marker.length >= fenceLen &&
-          (fenceMatch[2] ?? "").trim().length === 0
+          closeMatch !== null &&
+          closeMatch[1]?.[0] === fenceChar &&
+          closeMatch[1].length >= fenceLen &&
+          (closeMatch[2] ?? "").trim().length === 0
         ) {
           fenceChar = null;
           fenceLen = 0;
-          const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
-          out += source.slice(i, nextPos);
-          i = nextPos;
-          continue;
+          previousLineBlank = false;
         }
-      }
-      if (fenceChar !== null) {
-        const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
         out += source.slice(i, nextPos);
         i = nextPos;
         continue;
       }
+
+      if (/^[ \t]*$/.test(rawLine)) {
+        previousLineBlank = true;
+        out += source.slice(i, nextPos);
+        i = nextPos;
+        continue;
+      }
+
+      if (
+        (previousLineBlank || inIndentedCode) &&
+        /^(?: {4}|\t)/.test(rawLine)
+      ) {
+        inIndentedCode = true;
+        previousLineBlank = false;
+        out += source.slice(i, nextPos);
+        i = nextPos;
+        continue;
+      }
+
+      inIndentedCode = false;
+      previousLineBlank = false;
+
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+      if (fenceMatch !== null) {
+        const marker = fenceMatch[1] ?? "";
+        const ch = marker[0];
+        const info = fenceMatch[2] ?? "";
+        if (
+          (ch === "~" || (ch === "`" && !info.includes("`"))) &&
+          marker.length >= 3
+        ) {
+          fenceChar = ch;
+          fenceLen = marker.length;
+          out += source.slice(i, nextPos);
+          i = nextPos;
+          continue;
+        }
+      }
+    }
+
+    if (
+      source[i] === "\\" &&
+      i + 1 < source.length &&
+      ASCII_PUNCTUATION_RE.test(source[i + 1] ?? "")
+    ) {
+      out += source.slice(i, i + 2);
+      i += 2;
+      continue;
     }
 
     if (source[i] === "`") {
@@ -448,6 +501,28 @@ export function splitClozePlaceholderText(
     parts.push({ kind: "text", value: text.slice(cursor) });
   }
   return parts;
+}
+
+export function formatClozePlaceholdersAsText(
+  text: string,
+  tokens: ReadonlyMap<string, ClozePlaceholder> | undefined,
+  clozeMode: MobileMarkdownClozeMode | undefined,
+): string {
+  if (clozeMode === undefined || tokens === undefined || tokens.size === 0) {
+    return text;
+  }
+  return splitClozePlaceholderText(text, tokens)
+    .map((part) => {
+      if (part.kind === "text") {
+        return part.value;
+      }
+      if (clozeMode === "masked") {
+        const hint = part.placeholder.hint?.trim();
+        return hint !== undefined && hint.length > 0 ? `[${hint}]` : "[...]";
+      }
+      return part.placeholder.answerMarkdown;
+    })
+    .join("");
 }
 
 export function parseMobileMarkdownAst(source: string): Root {
