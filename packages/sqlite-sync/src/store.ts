@@ -745,6 +745,11 @@ export interface LocalSpaceStore {
   ) => readonly LocalDocumentMediaRow[];
   readonly getCachedMediaPathById: (mediaId: string) => string | null;
   readonly hasLiveMediaPathReference: (localPath: string) => boolean;
+  readonly markDocumentMediaMissingOnDisk: (
+    documentId: string,
+    mediaIds: readonly string[],
+    nowIso?: string | undefined,
+  ) => void;
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
   readonly listHighlights: (
@@ -3635,6 +3640,28 @@ export function createLocalSpaceStore(
       );
       const first = rows[0];
       return first !== undefined && CountRowSchema.parse(first).count > 0;
+    },
+    markDocumentMediaMissingOnDisk(documentId, mediaIds, nowIso) {
+      const normalized = [
+        ...new Set(
+          mediaIds
+            .map((id) => id.trim().toLowerCase())
+            .filter((id) => id.length > 0),
+        ),
+      ];
+      if (normalized.length === 0) return;
+      const evictedAt = nowIso ?? new Date().toISOString();
+      const placeholders = normalized.map(() => "?").join(", ");
+      driver.run(
+        `update document_media_cache
+         set local_path = null,
+             byte_size = 0,
+             evicted_at = coalesce(evicted_at, ?)
+         where document_id = ?
+           and lower(media_id) in (${placeholders})
+           and local_path is not null`,
+        [evictedAt, documentId, ...normalized],
+      );
     },
     listPendingMediaDeletes,
     acknowledgeMediaDeletes,

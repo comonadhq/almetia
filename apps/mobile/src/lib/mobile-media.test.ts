@@ -711,4 +711,114 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
 
     store.close();
   });
+
+  test("invalidates stale document_media_cache rows when OS removes a cached file before offline open [criterion:B13-MEDIA-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    const md = `![Chart](almetia-media:${MEDIA_1})`;
+    const projection = projectMarkdownToReaderText(md);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "OS Evicted Cache Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000201",
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        markdownContent: md,
+        extractedWith: "defuddle",
+        contentHash: "snap-os-purge",
+        syncSeq: 2,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO, pinDocument: true },
+    );
+
+    const fs = createMemoryMediaFs();
+    const cachedPath = fs.backend.mediaFilePath(SPACE_A, HASH_1, "png");
+    await fs.backend.downloadToPath(
+      "https://storage.example/chart.png",
+      cachedPath,
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: cachedPath,
+        mimeType: "image/png",
+        byteSize: 256,
+        width: 1200,
+        height: 600,
+      },
+      { nowIso: NOW_ISO, pinDocument: true },
+    );
+
+    fs.files.delete(cachedPath);
+
+    const offlineResult = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: projection.media,
+      getStore: () => store,
+      fileBackend: fs.backend,
+      fetchFn: async () => new Response(null, { status: 503 }),
+      nowIso: NOW_ISO,
+    });
+    expect(offlineResult).toEqual({
+      kind: "ok",
+      cachedCount: 0,
+      downloadedCount: 0,
+      failedCount: 1,
+      deletedPaths: [],
+    });
+
+    const propsAfterOsPurge = buildNativeReaderMediaProps(
+      projection.media,
+      store.listDocumentMedia(DOC_OLD),
+    );
+    expect(propsAfterOsPurge[0]?.state).toBe("evicted");
+    expect(propsAfterOsPurge[0]?.localPath).toBeNull();
+    expect(propsAfterOsPurge[0]?.width).toBe(1200);
+    expect(propsAfterOsPurge[0]?.height).toBe(600);
+    expect(store.getCachedMediaPathById(MEDIA_1)).toBeNull();
+
+    store.close();
+  });
 });

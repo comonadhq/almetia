@@ -41,12 +41,18 @@ function FallbackMediaCard({
   readonly containerWidth: number;
   readonly palette: GeistMobilePalette;
 }) {
+  const [failedUri, setFailedUri] = useState<string | null>(null);
   const height = computeAspectPlaceholderHeight(
     item.width,
     item.height,
     containerWidth,
   );
-  if (item.state === "cached" && item.localPath !== null) {
+  if (
+    item.state === "cached" &&
+    item.localPath !== null &&
+    failedUri !== item.localPath
+  ) {
+    const imageUri = item.localPath;
     return (
       <View
         style={[
@@ -58,9 +64,10 @@ function FallbackMediaCard({
         ]}
       >
         <Image
-          source={{ uri: item.localPath }}
+          source={{ uri: imageUri }}
           accessibilityLabel={item.alt || "Article image"}
           resizeMode="contain"
+          onError={() => setFailedUri(imageUri)}
           style={{ width: "100%", height }}
         />
         {item.alt.trim().length > 0 ? (

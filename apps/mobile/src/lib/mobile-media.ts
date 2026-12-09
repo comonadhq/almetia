@@ -261,20 +261,35 @@ export async function ensureDocumentMediaCached(
     existingByMediaId.set(row.media_id.toLowerCase(), row);
   }
 
+  const nowIso = options.nowIso ?? new Date().toISOString();
   const missingIds: string[] = [];
+  const staleOnDiskIds: string[] = [];
   let cachedCount = 0;
   for (const mediaId of uniqueMediaIds) {
     const row = existingByMediaId.get(mediaId);
     if (
       row !== undefined &&
       row.local_path !== null &&
-      row.evicted_at === null &&
-      (await options.fileBackend.fileExists(row.local_path))
+      row.evicted_at === null
     ) {
-      cachedCount += 1;
+      if (await options.fileBackend.fileExists(row.local_path)) {
+        cachedCount += 1;
+      } else {
+        staleOnDiskIds.push(mediaId);
+        missingIds.push(mediaId);
+      }
     } else {
       missingIds.push(mediaId);
     }
+  }
+
+  if (staleOnDiskIds.length > 0) {
+    store.markDocumentMediaMissingOnDisk(
+      options.documentId,
+      staleOnDiskIds,
+      nowIso,
+    );
+    notifyMobileSpaceViewChange();
   }
 
   if (missingIds.length === 0) {
@@ -298,7 +313,6 @@ export async function ensureDocumentMediaCached(
   const fetchFn: SyncFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
-  const nowIso = options.nowIso ?? new Date().toISOString();
   let downloadedCount = 0;
   let failedCount = 0;
 
