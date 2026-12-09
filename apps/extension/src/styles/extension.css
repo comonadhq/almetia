@@ -1,6 +1,8 @@
 @import "@almetia/ui/styles/globals.css";
 @source "../../../../packages/ui/src";
 @source "../";
+@source not "../../../../packages/ui/src/**/*.test.*";
+@source not "../**/*.test.*";
 
 @font-face {
   font-family: "Geist";

@@ -1,4 +1,12 @@
-import { existsSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
@@ -43,6 +51,15 @@ describe("extension deterministic store zip packaging [control:b11-store-package
         const paths = entries.map((e) => e.path);
         expect(paths).toContain("BUILD_INSTRUCTIONS.md");
         expect(paths).toContain("package.json");
+        expect(paths).toContain("bun.lock");
+        const instructionsEntry = entries.find(
+          (e) => e.path === "BUILD_INSTRUCTIONS.md",
+        );
+        const instructionsText = new TextDecoder().decode(
+          instructionsEntry?.bytes ?? new Uint8Array(),
+        );
+        expect(instructionsText).toContain("bun install --frozen-lockfile");
+        expect(instructionsText).toContain("bun run build");
         const sourcePkgEntry = entries.find((e) => e.path === "package.json");
         const sourcePkg = z
           .object({
@@ -67,13 +84,57 @@ describe("extension deterministic store zip packaging [control:b11-store-package
         ]);
         expect(sourcePkg.scripts.prepare).toBeUndefined();
         expect(sourcePkg.scripts.build).toBe(
-          "bun --cwd apps/extension run build",
+          "bun run --cwd apps/extension build",
         );
         expect(paths).toContain("apps/extension/scripts/build.ts");
         expect(paths).toContain("apps/extension/scripts/generate-icons.ts");
         expect(paths).toContain("packages/schemas/package.json");
         expect(paths).toContain("packages/ui/package.json");
         expect(paths).toContain("packages/tsconfig/package.json");
+
+        const verifyDir = mkdtempSync(
+          path.join(tmpdir(), "almetia-amo-frozen-"),
+        );
+        const emptyCache = mkdtempSync(
+          path.join(tmpdir(), "almetia-amo-cache-"),
+        );
+        try {
+          const manifestPaths = new Set([
+            "package.json",
+            "bun.lock",
+            "apps/extension/package.json",
+            "packages/schemas/package.json",
+            "packages/ui/package.json",
+            "packages/tsconfig/package.json",
+          ]);
+          for (const entry of entries) {
+            if (!manifestPaths.has(entry.path)) continue;
+            const outPath = path.join(verifyDir, entry.path);
+            mkdirSync(path.dirname(outPath), { recursive: true });
+            writeFileSync(outPath, entry.bytes);
+          }
+          const frozenCheck = Bun.spawnSync(
+            [
+              "bun",
+              "install",
+              "--lockfile-only",
+              "--frozen-lockfile",
+              "--offline",
+              "--no-cache",
+            ],
+            {
+              cwd: verifyDir,
+              env: { ...process.env, BUN_INSTALL_CACHE_DIR: emptyCache },
+              stdout: "pipe",
+              stderr: "pipe",
+            },
+          );
+          expect(frozenCheck.exitCode).toBe(0);
+        } finally {
+          rmSync(verifyDir, { recursive: true, force: true });
+          rmSync(emptyCache, { recursive: true, force: true });
+        }
+
         for (const p of paths) {
           expect(p).not.toContain("node_modules/");
           expect(p).not.toContain("/dist/");

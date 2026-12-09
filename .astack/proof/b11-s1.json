@@ -52,6 +52,10 @@
       "obligation": "B11-PKG-1"
     },
     {
+      "path": "apps/extension/src/styles/extension.css",
+      "obligation": "B11-PKG-2"
+    },
+    {
       "path": "apps/web/src/app/legal.test.tsx",
       "obligation": "B11-PRIVACY-1"
     },

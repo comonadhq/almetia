@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { z } from "zod";
@@ -317,10 +327,10 @@ function buildAmoInstructions(version: string): string {
     "",
     "## Reproduce the exact Firefox MV3 bundle",
     "",
-    "1. Install dependencies from the repository root inside this archive:",
+    "1. Install locked dependencies from the repository root inside this archive:",
     "",
     "```bash",
-    "bun install",
+    "bun install --frozen-lockfile",
     "```",
     "",
     "2. Build the browser extension targets:",
@@ -333,6 +343,107 @@ function buildAmoInstructions(version: string): string {
     "4. Optional: regenerate PNG icons deterministically from SVG paths with `bun run --filter=@almetia/extension icons:generate`.",
     "",
   ].join("\n");
+}
+
+const BunLockfileSchema = z.looseObject({
+  lockfileVersion: z.number().int(),
+  workspaces: z.record(z.string(), z.unknown()),
+  packages: z.record(z.string(), z.unknown()),
+});
+
+function buildFirefoxSourceLockfileBytes(
+  repoRoot: string,
+  rootPackageName: string,
+  amoRootPackageJsonText: string,
+  sourceRoots: readonly string[],
+): Uint8Array {
+  const rootLockPath = path.join(repoRoot, "bun.lock");
+  const parsedLock = BunLockfileSchema.parse(
+    Bun.JSONC.parse(readFileSync(rootLockPath, "utf8")),
+  );
+
+  const nextWorkspaces: Record<string, unknown> = {
+    "": { name: rootPackageName },
+  };
+  const keptWorkspaceNames = new Set<string>();
+  for (const ws of sourceRoots) {
+    const entry = parsedLock.workspaces[ws];
+    if (entry === undefined) {
+      throw new Error(
+        `[firefox-source] Workspace ${ws} missing from root bun.lock`,
+      );
+    }
+    nextWorkspaces[ws] = entry;
+    if (typeof entry === "object" && entry !== null) {
+      const wsName = Reflect.get(entry, "name");
+      if (typeof wsName === "string" && wsName.length > 0) {
+        keptWorkspaceNames.add(wsName);
+      }
+    }
+  }
+
+  const nextPackages: Record<string, unknown> = {};
+  for (const [pkgKey, pkgValue] of Object.entries(parsedLock.packages)) {
+    if (
+      Array.isArray(pkgValue) &&
+      typeof pkgValue[0] === "string" &&
+      pkgValue[0].includes("@workspace:") &&
+      !keptWorkspaceNames.has(pkgKey)
+    ) {
+      continue;
+    }
+    nextPackages[pkgKey] = pkgValue;
+  }
+
+  const seedLock = {
+    ...parsedLock,
+    workspaces: nextWorkspaces,
+    packages: nextPackages,
+  };
+
+  const stageDir = mkdtempSync(path.join(tmpdir(), "almetia-amo-lock-stage-"));
+  const emptyCacheDir = mkdtempSync(
+    path.join(tmpdir(), "almetia-amo-lock-cache-"),
+  );
+  try {
+    writeFileSync(
+      path.join(stageDir, "package.json"),
+      amoRootPackageJsonText,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(stageDir, "bun.lock"),
+      `${JSON.stringify(seedLock, null, 2)}\n`,
+      "utf8",
+    );
+    for (const relRoot of sourceRoots) {
+      const dstDir = path.join(stageDir, relRoot);
+      mkdirSync(dstDir, { recursive: true });
+      writeFileSync(
+        path.join(dstDir, "package.json"),
+        readFileSync(path.join(repoRoot, relRoot, "package.json")),
+      );
+    }
+
+    const pruned = Bun.spawnSync(
+      ["bun", "install", "--lockfile-only", "--offline", "--no-cache"],
+      {
+        cwd: stageDir,
+        env: { ...process.env, BUN_INSTALL_CACHE_DIR: emptyCacheDir },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    if (pruned.exitCode !== 0) {
+      throw new Error(
+        `[firefox-source] Failed to prune locked bun.lock offline: ${pruned.stderr.toString().trim()}`,
+      );
+    }
+    return new Uint8Array(readFileSync(path.join(stageDir, "bun.lock")));
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+    rmSync(emptyCacheDir, { recursive: true, force: true });
+  }
 }
 
 function verifyBinaryPackageArchive(
@@ -451,6 +562,7 @@ function verifyFirefoxSourceArchive(zipBytes: Uint8Array): {
   const mustExist = [
     "BUILD_INSTRUCTIONS.md",
     "package.json",
+    "bun.lock",
     "apps/extension/package.json",
     "apps/extension/scripts/build.ts",
     "apps/extension/scripts/generate-icons.ts",
@@ -464,6 +576,34 @@ function verifyFirefoxSourceArchive(zipBytes: Uint8Array): {
     }
   }
   const decoder = new TextDecoder();
+  const lockEntry = entries.find((e) => e.path === "bun.lock");
+  const lockParsed = BunLockfileSchema.parse(
+    Bun.JSONC.parse(decoder.decode(lockEntry?.bytes ?? new Uint8Array())),
+  );
+  const lockWorkspaces = Object.keys(lockParsed.workspaces).sort();
+  if (
+    lockWorkspaces.join(",") !==
+    ",apps/extension,packages/schemas,packages/tsconfig,packages/ui"
+  ) {
+    throw new Error(
+      `[firefox-source] Unexpected bun.lock workspaces: ${lockWorkspaces.join(",")}`,
+    );
+  }
+  if (Object.keys(lockParsed.packages).length === 0) {
+    throw new Error("[firefox-source] bun.lock packages map must not be empty");
+  }
+  const instructionsEntry = entries.find(
+    (e) => e.path === "BUILD_INSTRUCTIONS.md",
+  );
+  if (
+    !decoder
+      .decode(instructionsEntry?.bytes ?? new Uint8Array())
+      .includes("bun install --frozen-lockfile")
+  ) {
+    throw new Error(
+      "[firefox-source] BUILD_INSTRUCTIONS.md must instruct bun install --frozen-lockfile",
+    );
+  }
   for (const entry of entries) {
     if (!isAllowedSourceEntry(entry.path)) {
       throw new Error(
@@ -599,9 +739,22 @@ export async function packageExtensionBundles(options?: {
         : {}),
     },
     scripts: {
-      build: "bun --cwd apps/extension run build",
+      build: "bun run --cwd apps/extension build",
     },
   };
+  const amoRootPackageJsonText = `${JSON.stringify(amoRootPackageJson, null, 2)}\n`;
+  const sourceRoots = [
+    "apps/extension",
+    "packages/schemas",
+    "packages/ui",
+    "packages/tsconfig",
+  ] as const;
+  const firefoxSourceLockBytes = buildFirefoxSourceLockfileBytes(
+    repoRoot,
+    rootPkgParsed.name,
+    amoRootPackageJsonText,
+    sourceRoots,
+  );
 
   const sourceEntries: ZipInputEntry[] = [
     {
@@ -610,17 +763,13 @@ export async function packageExtensionBundles(options?: {
     },
     {
       path: "package.json",
-      bytes: new TextEncoder().encode(
-        `${JSON.stringify(amoRootPackageJson, null, 2)}\n`,
-      ),
+      bytes: new TextEncoder().encode(amoRootPackageJsonText),
+    },
+    {
+      path: "bun.lock",
+      bytes: firefoxSourceLockBytes,
     },
   ];
-  const sourceRoots = [
-    "apps/extension",
-    "packages/schemas",
-    "packages/ui",
-    "packages/tsconfig",
-  ] as const;
   for (const relRoot of sourceRoots) {
     const absRoot = path.join(repoRoot, relRoot);
     collectFilesRecursively(
