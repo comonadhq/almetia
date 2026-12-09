@@ -116,25 +116,35 @@ export function parseMobileMediaUri(rawUrl: string): string | null {
   return parseMediaRef(rawUrl);
 }
 
-function stripInlineCode(line: string): string {
-  let out = "";
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === "`") {
-      let ticks = 0;
-      while (i + ticks < line.length && line[i + ticks] === "`") {
-        ticks += 1;
-      }
-      const closeIdx = line.indexOf("`".repeat(ticks), i + ticks);
-      if (closeIdx !== -1) {
-        i = closeIdx + ticks;
-        continue;
-      }
-    }
-    out += line[i];
-    i += 1;
+const LOSSY_MARKDOWN_PRIORITY: readonly LossyMarkdownKind[] = [
+  "tilde_fence",
+  "task_list",
+  "image",
+  "html",
+  "math",
+  "footnote",
+  "reference_link",
+];
+
+function collectNonCodeSlices(
+  source: string,
+  codeRanges: readonly MarkdownCodeRange[],
+): readonly string[] {
+  if (codeRanges.length === 0) {
+    return [source];
   }
-  return out;
+  const slices: string[] = [];
+  let cursor = 0;
+  for (const range of codeRanges) {
+    if (range.start > cursor) {
+      slices.push(source.slice(cursor, range.start));
+    }
+    cursor = Math.max(cursor, range.end);
+  }
+  if (cursor < source.length) {
+    slices.push(source.slice(cursor));
+  }
+  return slices;
 }
 
 export function detectLossyMarkdown(
@@ -143,68 +153,73 @@ export function detectLossyMarkdown(
   if (markdown.includes("\r")) {
     return "crlf";
   }
-  const lines = markdown.split("\n");
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  for (const rawLine of lines) {
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
-    if (fenceMatch !== null) {
-      const marker = fenceMatch[1] ?? "";
-      const ch = marker[0];
-      if (fenceChar === null) {
-        if (ch === "~") {
-          return "tilde_fence";
-        }
-        fenceChar = "`";
-        fenceLen = marker.length;
-        continue;
-      }
+  const root = parseMobileMarkdownAst(markdown);
+  const found = new Set<LossyMarkdownKind>();
+
+  const visit = (node: Nodes): void => {
+    if (node.type === "code") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
       if (
-        ch === fenceChar &&
-        marker.length >= fenceLen &&
-        (fenceMatch[2] ?? "").trim().length === 0
+        start !== undefined &&
+        end !== undefined &&
+        /^~{3,}/.test(markdown.slice(start, end))
       ) {
-        fenceChar = null;
-        fenceLen = 0;
-        continue;
+        found.add("tilde_fence");
+      }
+      return;
+    }
+    if (node.type === "inlineCode") {
+      return;
+    }
+    if (node.type === "listItem" && typeof node.checked === "boolean") {
+      found.add("task_list");
+    } else if (node.type === "image" || node.type === "imageReference") {
+      found.add("image");
+    } else if (node.type === "html") {
+      found.add("html");
+    } else if (
+      node.type === "footnoteReference" ||
+      node.type === "footnoteDefinition"
+    ) {
+      found.add("footnote");
+    } else if (node.type === "linkReference" || node.type === "definition") {
+      found.add("reference_link");
+    }
+    if ("children" in node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        visit(child);
       }
     }
-    if (fenceChar !== null) {
-      continue;
+  };
+  visit(root);
+
+  const codeRanges = collectMarkdownCodeRanges(root);
+  for (const slice of collectNonCodeSlices(markdown, codeRanges)) {
+    for (const line of slice.split("\n")) {
+      if (
+        /\$\$/.test(line) ||
+        /(?:^|[^\\$])\$(?!\d+(?:[.,]\d+)?(?:\b|\s|$))[^$\s][^$]*\$(?!\d)/.test(
+          line,
+        )
+      ) {
+        found.add("math");
+      }
+      if (/\[\^[^\]]+\]/.test(line)) {
+        found.add("footnote");
+      }
+      if (/!\[[^\]]*\]\[[^\]]*\]/.test(line)) {
+        found.add("image");
+      }
+      if (/\[[^\]]+\]\[[^\]]*\]/.test(line)) {
+        found.add("reference_link");
+      }
     }
-    const line = stripInlineCode(rawLine);
-    const unquoted = line.replace(/^\s*(?:>\s*)+/, "");
-    if (/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s+/.test(unquoted)) {
-      return "task_list";
-    }
-    if (
-      /!\[[^\]]*\]\([^)]+\)/.test(line) ||
-      /!\[[^\]]*\]\[[^\]]*\]/.test(line)
-    ) {
-      return "image";
-    }
-    if (
-      /<!--/.test(line) ||
-      /<[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?\/?>/.test(line)
-    ) {
-      return "html";
-    }
-    if (
-      /\$\$/.test(line) ||
-      /(?:^|[^\\$])\$(?!\d+(?:[.,]\d+)?(?:\b|\s|$))[^$\s][^$]*\$(?!\d)/.test(
-        line,
-      )
-    ) {
-      return "math";
-    }
-    if (/\[\^[^\]]+\]/.test(line)) {
-      return "footnote";
-    }
-    if (
-      /^\s*\[[^\]]+\]:\s+\S+/.test(unquoted) ||
-      /\[[^\]]+\]\[[^\]]*\]/.test(line)
-    ) {
-      return "reference_link";
+  }
+
+  for (const kind of LOSSY_MARKDOWN_PRIORITY) {
+    if (found.has(kind)) {
+      return kind;
     }
   }
   return null;

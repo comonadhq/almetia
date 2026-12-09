@@ -148,6 +148,29 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     expect(formatLossySwitchWarning("math")).toContain("Rich mode");
   });
 
+  test("detects multiline images and multiline HTML via the Markdown AST while ignoring fenced and indented code [criterion:B13-MD-2]", () => {
+    expect(
+      detectLossyMarkdown("![diagram](\n  https://example.com/image.png\n)"),
+    ).toBe("image");
+    expect(
+      detectLossyMarkdown(
+        '![diagram](\n  https://example.com/image.png\n  "Caption"\n)',
+      ),
+    ).toBe("image");
+    expect(
+      detectLossyMarkdown(
+        "[diagram]: https://example.com/image.png\n\n![diagram]",
+      ),
+    ).toBe("image");
+    expect(detectLossyMarkdown("<!--\nmultiline comment\n-->")).toBe("html");
+    expect(
+      detectLossyMarkdown(
+        "```\n![diagram](\n  https://example.com/image.png\n)\n```\n\n    ![indented](\n      https://example.com/image.png\n    )",
+      ),
+    ).toBeNull();
+    expect(detectLossyMarkdown("    ~~~\n    indented tildes\n")).toBeNull();
+  });
+
   test("builds CSP-locked offline WebView HTML, validates bridge messages, and round-trips Tiptap Markdown [criterion:B13-MD-2]", () => {
     expect(MOBILE_EDITOR_BUNDLE_SOURCE_HASH).toMatch(/^[0-9a-f]{64}$/);
     expect(MOBILE_EDITOR_WEBVIEW_JS.length).toBeGreaterThan(10_000);
