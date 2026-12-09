@@ -37,7 +37,7 @@ public struct ReaderScrollRestoreState: Equatable {
 
   public mutating func setInitialProgress(_ value: Double?) -> Bool {
     let clamped = max(0.0, min(1.0, value ?? 0.0))
-    if abs(clamped - initialProgress) < 0.0005 { return false }
+    if clamped == initialProgress { return false }
     initialProgress = clamped
     if !hasUserScrolled {
       pendingInitialProgressRestore = true

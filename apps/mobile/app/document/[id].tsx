@@ -98,9 +98,10 @@ export default function MobileDocumentReaderScreen() {
   const [showHighlights, setShowHighlights] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [scrollRequest, setScrollRequest] = useState<ScrollJumpRequest | null>(
-    null,
-  );
+  const [scrollRequest, setScrollRequest] = useState<{
+    readonly documentKey: string;
+    readonly request: ScrollJumpRequest;
+  } | null>(null);
   const [selection, setSelection] = useState<NativeSelectionPayload | null>(
     null,
   );
@@ -180,6 +181,7 @@ export default function MobileDocumentReaderScreen() {
       initializedProgressDocRef.current = null;
       lastQueuedProgressRef.current = -1;
       setInitialProgress(0);
+      setScrollRequest(null);
       setSelection(null);
       setStatusNotice(null);
     }
@@ -530,9 +532,27 @@ export default function MobileDocumentReaderScreen() {
     [documentId],
   );
 
-  const jumpToOffset = useCallback((offset: number) => {
-    setScrollRequest((prev) => createScrollJumpRequest(prev, offset));
-  }, []);
+  const readerDocumentKey = view.document?.id ?? documentId ?? "";
+  const activeScrollRequest =
+    scrollRequest !== null && scrollRequest.documentKey === readerDocumentKey
+      ? scrollRequest.request
+      : null;
+
+  const jumpToOffset = useCallback(
+    (offset: number) => {
+      if (readerDocumentKey.length === 0) return;
+      setScrollRequest((prev) => ({
+        documentKey: readerDocumentKey,
+        request: createScrollJumpRequest(
+          prev !== null && prev.documentKey === readerDocumentKey
+            ? prev.request
+            : null,
+          offset,
+        ),
+      }));
+    },
+    [readerDocumentKey],
+  );
 
   const handleStepMatch = useCallback(
     (delta: number) => {
@@ -572,8 +592,6 @@ export default function MobileDocumentReaderScreen() {
       </View>
     );
   }
-
-  const readerDocumentKey = view.document?.id ?? documentId ?? "";
 
   return (
     <View style={[styles.container, { backgroundColor: palette.background }]}>
@@ -792,7 +810,7 @@ export default function MobileDocumentReaderScreen() {
           mediaSlots={projection.media}
           highlights={resolvedHighlights.spans}
           matches={matchSpans}
-          scrollRequest={scrollRequest}
+          scrollRequest={activeScrollRequest}
           initialProgress={initialProgress}
           preferences={preferences}
           palette={palette}

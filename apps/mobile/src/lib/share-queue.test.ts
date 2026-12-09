@@ -1217,6 +1217,7 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     expect(readerModule).toContain('Prop("documentKey")');
     expect(readerScreen).toContain("key={readerDocumentKey}");
     expect(readerScreen).toContain("documentKey={readerDocumentKey}");
+    expect(readerScreen).toContain("scrollRequest={activeScrollRequest}");
   });
 
   test("iOS Reader scroll restore state handles shared deduplicated image switches and image-to-text prop reordering on macOS", () => {
@@ -1278,7 +1279,26 @@ _ = s1.recordUserScroll(contentOffsetY: 1800, contentHeight: 2400, boundsHeight:
 s1.onMediaChanged(switchedEmptyTextDocument: false)
 assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 500, contentHeight: 2800), nil, "late media resize does not snap back after user scroll")
 
-print("reader-scroll-restore: 4 scenarios passed")
+// 5. Close saved progress (0.5000 -> 0.5004) restores exact B value in both prop orders
+for progressFirst in [true, false] {
+  var s2 = ReaderScrollRestoreState()
+  _ = s2.setDocumentKey("doc-close-a")
+  _ = s2.setInitialProgress(0.5000)
+  _ = s2.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400)
+  _ = s2.recordUserScroll(contentOffsetY: 900, contentHeight: 1400, boundsHeight: 400, attributedLength: 1)
+  if progressFirst {
+    _ = s2.setInitialProgress(0.5004)
+    _ = s2.setDocumentKey("doc-close-b")
+    assertEqual(s2.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400), 500.4, "restores exact 0.5004 when progress arrives before key")
+  } else {
+    _ = s2.setDocumentKey("doc-close-b")
+    _ = s2.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400)
+    _ = s2.setInitialProgress(0.5004)
+    assertEqual(s2.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400), 500.4, "restores exact 0.5004 when key arrives before progress")
+  }
+}
+
+print("reader-scroll-restore: 5 scenarios passed")
 `,
         "utf8",
       );
@@ -1293,7 +1313,7 @@ print("reader-scroll-restore: 4 scenarios passed")
         timeout: 15_000,
       });
       expect(run.status).toBe(0);
-      expect(run.stdout).toContain("reader-scroll-restore: 4 scenarios passed");
+      expect(run.stdout).toContain("reader-scroll-restore: 5 scenarios passed");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
