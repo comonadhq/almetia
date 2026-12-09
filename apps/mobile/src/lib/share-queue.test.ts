@@ -1318,4 +1318,85 @@ print("reader-scroll-restore: 5 scenarios passed")
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("drains queued iOS passages with unparseable punycode sourceUrl by omitting attributedUrl while still quarantining non-http schemes", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, "user-1");
+    const backend = createInMemoryAppGroupBackend();
+    const punycodeCaptureId = "ffffffff-ffff-4fff-8fff-ffffffffff01";
+    const validCaptureId = "ffffffff-ffff-4fff-8fff-ffffffffff02";
+    const jsCaptureId = "ffffffff-ffff-4fff-8fff-ffffffffff03";
+
+    await backend.writeFileAtomic(
+      `${PENDING_CAPTURES_DIR}/${punycodeCaptureId}.json`,
+      JSON.stringify({
+        version: 1,
+        captureId: punycodeCaptureId,
+        spaceId: SPACE_A,
+        kind: "passage",
+        text: "Note referencing https://xn--a.example.com/a in prose.",
+        sourceUrl: "https://xn--a.example.com/a",
+        createdAt: "2026-12-09T12:00:00.000Z",
+      }),
+    );
+    await backend.writeFileAtomic(
+      `${PENDING_CAPTURES_DIR}/${validCaptureId}.json`,
+      JSON.stringify({
+        version: 1,
+        captureId: validCaptureId,
+        spaceId: SPACE_A,
+        kind: "passage",
+        text: "Note referencing https://almetia.com/guide in prose.",
+        sourceUrl: "https://almetia.com/guide",
+        createdAt: "2026-12-09T12:01:00.000Z",
+      }),
+    );
+    await backend.writeFileAtomic(
+      `${PENDING_CAPTURES_DIR}/${jsCaptureId}.json`,
+      JSON.stringify({
+        version: 1,
+        captureId: jsCaptureId,
+        spaceId: SPACE_A,
+        kind: "passage",
+        text: "Suspicious payload",
+        sourceUrl: "javascript:alert(1)",
+        createdAt: "2026-12-09T12:02:00.000Z",
+      }),
+    );
+
+    const drained = await drainAppGroupShareQueue({
+      store,
+      authorizedSpaceId: SPACE_A,
+      backend,
+    });
+
+    expect(drained.enqueuedCount).toBe(2);
+    expect(drained.quarantinedCount).toBe(1);
+
+    const punycodeOp = store.getOutboxItem(punycodeCaptureId);
+    expect(punycodeOp?.kind).toBe("highlight.standalone.create");
+    expect(JSON.parse(punycodeOp?.payload_json ?? "{}")).toEqual({
+      clientOpId: punycodeCaptureId,
+      kind: "highlight.standalone.create",
+      text: "Note referencing https://xn--a.example.com/a in prose.",
+      provenance: "unverified",
+    });
+
+    const validOp = store.getOutboxItem(validCaptureId);
+    expect(JSON.parse(validOp?.payload_json ?? "{}")).toEqual({
+      clientOpId: validCaptureId,
+      kind: "highlight.standalone.create",
+      text: "Note referencing https://almetia.com/guide in prose.",
+      provenance: "unverified",
+      attributedUrl: "https://almetia.com/guide",
+    });
+
+    expect(store.getOutboxItem(jsCaptureId)).toBeNull();
+    expect(
+      await backend.readFile(`${QUARANTINE_DIR}/${jsCaptureId}.json`),
+    ).not.toBeNull();
+    store.close();
+  });
 });

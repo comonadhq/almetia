@@ -355,11 +355,22 @@ export const AppGroupUrlShareItemSchema = z.strictObject({
   title: z.string().max(500).nullable().optional(),
 });
 
+const PassageSourceUrlSchema = z
+  .string()
+  .trim()
+  .refine((value) => /^https?:\/\//i.test(value), {
+    message: "Source URL must use http or https",
+  })
+  .transform((value) => {
+    const parsed = SafeHttpUrlSchema.safeParse(value);
+    return parsed.success ? parsed.data : null;
+  });
+
 export const AppGroupPassageShareItemSchema = z.strictObject({
   ...BaseShareFields,
   kind: z.literal("passage"),
   text: z.string().trim().min(1).max(20_000),
-  sourceUrl: SafeHttpUrlSchema.nullable().optional(),
+  sourceUrl: PassageSourceUrlSchema.nullable().optional(),
   sourceTitle: z.string().max(512).nullable().optional(),
 });
 
@@ -477,6 +488,12 @@ export function buildSyncOpFromShareItem(
     case "passage": {
       const trimmedNote = item.note?.trim() ?? "";
       const trimmedSourceTitle = item.sourceTitle?.trim() ?? "";
+      const safeSourceUrl =
+        item.sourceUrl !== undefined &&
+        item.sourceUrl !== null &&
+        SafeHttpUrlSchema.safeParse(item.sourceUrl).success
+          ? item.sourceUrl
+          : null;
       candidate = {
         clientOpId: item.captureId,
         kind: "highlight.standalone.create",
@@ -486,9 +503,7 @@ export function buildSyncOpFromShareItem(
         ...(trimmedSourceTitle.length > 0
           ? { attributedWork: trimmedSourceTitle.slice(0, 512) }
           : {}),
-        ...(item.sourceUrl !== undefined && item.sourceUrl !== null
-          ? { attributedUrl: item.sourceUrl }
-          : {}),
+        ...(safeSourceUrl !== null ? { attributedUrl: safeSourceUrl } : {}),
         ...(item.projectId !== undefined && item.projectId !== null
           ? { projectId: item.projectId, fallbackToInbox: true }
           : {}),
