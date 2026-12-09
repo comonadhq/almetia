@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "change": "remove-pilot-draft-notice",
+  "base": "888ba6d07f4ebc83587d84febe5ea22eb5930d86",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "LEGAL-PUB-1"
+    },
+    {
+      "path": "apps/web/src/app/legal.test.tsx",
+      "obligation": "B18-UX-BACKUP-1"
+    },
+    {
+      "path": "apps/web/src/app/privacy/page.tsx",
+      "obligation": "B11-PRIVACY-1"
+    },
+    {
+      "path": "apps/web/src/app/terms/page.tsx",
+      "obligation": "LEGAL-PUB-1"
+    },
+    {
+      "path": "formal/LegalPublishGate.tla",
+      "obligation": "LEGAL-PUB-1"
+    },
+    {
+      "path": "formal/LegalPublishGate.cfg",
+      "obligation": "LEGAL-PUB-1"
+    },
+    {
+      "path": "formal/legal-publish-contract.md",
+      "obligation": "LEGAL-PUB-1"
+    },
+    {
+      "path": "formal/legal-publish-links.json",
+      "obligation": "LEGAL-PUB-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/web/src/app/privacy/page.tsx",
+      "symbol": "PrivacyPage"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Removing Pilot Draft notices from legal pages requires explicit owner approval",
+        "modelRef": "DraftRemovalRequiresOwnerApproval"
+      },
+      {
+        "name": "Published legal pages carry no Pilot Draft banner or eyebrow",
+        "modelRef": "PublishRequiresNoDraftBanner"
+      },
+      {
+        "name": "Published legal pages retain verified privacy, browser extension, trial, and deletion disclosures",
+        "modelRef": "PublishRequiresVerifiedDisclosures"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0011-space-deletion-and-paid-trial-lifecycle.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0011-space-deletion-and-paid-trial-lifecycle.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/legal-publish-links.json",
+      "criteria": ["LEGAL-PUB-1", "B11-PRIVACY-1", "B18-UX-BACKUP-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PrivacyPage",
+        "link": {
+          "path": "apps/web/src/app/privacy/page.tsx",
+          "symbol": "PrivacyPage"
+        }
+      },
+      {
+        "name": "TermsPage",
+        "link": {
+          "path": "apps/web/src/app/terms/page.tsx",
+          "symbol": "TermsPage"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "PrivacyPage",
+        "from": "PrivacyPage",
+        "to": "PrivacyPage",
+        "link": {
+          "path": "apps/web/src/app/privacy/page.tsx",
+          "symbol": "PrivacyPage"
+        },
+        "effects": []
+      },
+      {
+        "name": "TermsPage",
+        "from": "TermsPage",
+        "to": "TermsPage",
+        "link": {
+          "path": "apps/web/src/app/terms/page.tsx",
+          "symbol": "TermsPage"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Static React server markup rendered by PrivacyPage and TermsPage omits Pilot Draft notices while retaining all Space, Stripe, zero-analytics, Web Clipper, trial, export, and deletion disclosures.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:legal-published-copy"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:legal-terms-published"
+      }
+    ],
+    "typedWitness": "apps/web/src/app/legal.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Next.js App Router static page layout markup for /privacy and /terms.",
+    "callersKnow": [
+      "https://almetia.com/privacy and https://almetia.com/terms render published legal copy without Pilot Draft banners or Legal Pilot Draft eyebrows.",
+      "https://almetia.com/privacy#browser-extensions retains narrow activeTab, zero passive tracking, Chrome Web Store, Microsoft Edge Add-ons, Mozilla AMO, and support@comonad.co.uk disclosures."
+    ],
+    "deletionTest": "Removing the Pilot Draft absence assertions in apps/web/src/app/legal.test.tsx allows draft banners to regress onto live store privacy policy URLs.",
+    "alternatives": [
+      {
+        "name": "Remove Pilot Draft notice only from /privacy while leaving it on /terms",
+        "rejectedBecause": "Both /privacy and /terms cross-link in their footer and share the same Pilot Draft notice block; updating both keeps legal status consistent across almetia.com."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/web/src/app/privacy/page.tsx",
+          "symbol": "PrivacyPage"
+        },
+        "modelAction": "PublishPage"
+      },
+      {
+        "concrete": {
+          "path": "apps/web/src/app/terms/page.tsx",
+          "symbol": "TermsPage"
+        },
+        "modelAction": "PublishPage"
+      }
+    ],
+    "omitted": [
+      "Exact HTML text matching for every privacy and terms disclosure is proved by apps/web/src/app/legal.test.tsx."
+    ]
+  },
+  "model": {
+    "module": "formal/LegalPublishGate.tla",
+    "config": "formal/LegalPublishGate.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite 2-page publication gate over {privacy, terms} enforcing owner approval before draft-banner removal and verified disclosures before publication."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "DraftRemovalRequiresOwnerApproval",
+      "PublishRequiresNoDraftBanner",
+      "PublishRequiresVerifiedDisclosures"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/LegalPublishGate.tla",
+    "action": "PublishPage",
+    "original": "  /\\ draftBannerRemoved[p]\n  /\\ disclosuresVerified[p]",
+    "replacement": "  /\\ disclosuresVerified[p]",
+    "defect": "Publishing a legal page without requiring draftBannerRemoved allows a Pilot Draft banner to ship to production store privacy URLs.",
+    "expect": {
+      "kind": "invariant",
+      "name": "PublishRequiresNoDraftBanner"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model verifies ordering between owner approval, draft banner removal, disclosure verification, and publication.",
+    "Exact rendered HTML disclosures and absence of Pilot Draft text are verified by apps/web/src/app/legal.test.tsx."
+  ]
+}

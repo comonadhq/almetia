@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "specs": ["formal/legal-publish-contract.md"],
+  "tests": ["apps/web/src/app/legal.test.tsx"],
+  "links": [
+    {
+      "criterion": "LEGAL-PUB-1",
+      "controls": ["legal-published-copy", "legal-terms-published"]
+    },
+    {
+      "criterion": "B11-PRIVACY-1",
+      "controls": ["b11-privacy-disclosure", "legal-published-copy"]
+    },
+    {
+      "criterion": "B18-UX-BACKUP-1",
+      "controls": ["legal-published-copy", "legal-terms-published"]
+    }
+  ],
+  "exemptions": []
+}
