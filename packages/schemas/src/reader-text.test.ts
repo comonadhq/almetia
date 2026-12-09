@@ -2249,6 +2249,50 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         selection: "heading\n\nbody",
         expectedExact: "heading\nbody",
       },
+      {
+        markdown: ["-     hello", "      world", "- tail"].join("\n"),
+        legacyPlain: "hello\n\nworld\n\ntail",
+        selection: "hello\n\nworld",
+        expectedExact: "hello\nworld",
+      },
+      {
+        markdown: ["-     hello", "      world", "      third", "- tail"].join(
+          "\n",
+        ),
+        legacyPlain: "hello\n\nworld third\n\ntail",
+        selection: "hello\n\nworld third",
+        expectedExact: "hello\nworld\nthird",
+      },
+      {
+        markdown: ["-     **hello**", "      _world_", "- tail"].join("\n"),
+        legacyPlain: "hello\n\nworld\n\ntail",
+        selection: "hello\n\nworld",
+        expectedExact: "**hello**\n_world_",
+      },
+      {
+        markdown: ["-     - hello", "      world", "- tail"].join("\n"),
+        legacyPlain: "- hello\n\nworld\n\ntail",
+        selection: "- hello\n\nworld",
+        expectedExact: "- hello\nworld",
+      },
+      {
+        markdown: ["-     hello", "      world"].join("\n"),
+        legacyPlain: "hello\n\nworld",
+        selection: "hello\n\nworld",
+        expectedExact: "hello\nworld",
+      },
+      {
+        markdown: [
+          "Intro paragraph.",
+          "",
+          "- -     hello",
+          "        world",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "Intro paragraph.\n\n- hello\n\nworld\n\ntail",
+        selection: "hello\n\nworld",
+        expectedExact: "hello\nworld",
+      },
     ]) {
       const projected = projectMarkdownToReaderText(blockCase.markdown);
       const start = blockCase.legacyPlain.indexOf(blockCase.selection);
@@ -2411,6 +2455,99 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
           SNAPSHOT_V1,
         ).status,
       ).toBe("unanchored");
+    }
+
+    const deletedIndentedListAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior notes end with the\n\nhello\n\nworld\n\nand exit.",
+      startOffset: "Prior notes end with the\n\n".length,
+      endOffset: "Prior notes end with the\n\nhello\n\nworld".length,
+    });
+    expect(deletedIndentedListAnchor.ok).toBe(true);
+    if (deletedIndentedListAnchor.ok) {
+      const unrelatedCode = projectMarkdownToReaderText(
+        "An unrelated note uses the\n\n```\nhello\nworld\n```\n\nand stops.",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedCode.plainText,
+          deletedIndentedListAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          unrelatedCode.plainText,
+          deletedIndentedListAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const indentedShadowAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "hello\n\nworld\n\ntail\n\nhello\n\nworld\n\nother",
+      startOffset: 0,
+      endOffset: "hello".length,
+    });
+    expect(indentedShadowAnchor.ok).toBe(true);
+    if (indentedShadowAnchor.ok) {
+      const indentedShadowDoc = projectMarkdownToReaderText(
+        [
+          "-     hello",
+          "      **world**",
+          "- tail",
+          "",
+          "hello",
+          "",
+          "world",
+          "",
+          "other",
+        ].join("\n"),
+      );
+      const resolvedV1 = resolveHighlightAnchor(
+        indentedShadowDoc.plainText,
+        indentedShadowAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolvedV1.status).toBe("exact");
+      if (resolvedV1.status !== "unanchored") {
+        expect(resolvedV1.startOffset).toBe(0);
+        expect(resolvedV1.endOffset).toBe("hello".length);
+      }
+      const resolvedV2 = resolveHighlightAnchor(
+        indentedShadowDoc.plainText,
+        indentedShadowAnchor.value,
+        SNAPSHOT_V2,
+      );
+      expect(resolvedV2.status).toBe("reanchored");
+      if (resolvedV2.status !== "unanchored") {
+        expect(resolvedV2.startOffset).toBe(0);
+        expect(resolvedV2.endOffset).toBe("hello".length);
+      }
+    }
+
+    const proseVsUnrelatedFenceAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Quick\n\nhello\n\nand slow.",
+      startOffset: "Quick\n\n".length,
+      endOffset: "Quick\n\nhello".length,
+    });
+    expect(proseVsUnrelatedFenceAnchor.ok).toBe(true);
+    if (proseVsUnrelatedFenceAnchor.ok) {
+      const updatedDoc = projectMarkdownToReaderText(
+        "Quick\n\nhello\n\nnext.\n\nOther\n\n```\nhello\nand slow extra\n```\n\nend",
+      );
+      const resolved = resolveHighlightAnchor(
+        updatedDoc.plainText,
+        proseVsUnrelatedFenceAnchor.value,
+        SNAPSHOT_V2,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe("Quick\n\n".length);
+        expect(resolved.endOffset).toBe("Quick\n\nhello".length);
+      }
     }
 
     const truncatedPrefixToken = "x".repeat(48);

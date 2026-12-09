@@ -1867,8 +1867,9 @@ function advanceContainerState(
 function findClosingDisplayMathIndex(
   lines: readonly string[],
   startIndex: number,
+  endIndex: number = lines.length,
 ): number {
-  for (let scan = startIndex + 1; scan < lines.length; scan += 1) {
+  for (let scan = startIndex + 1; scan < endIndex; scan += 1) {
     if ((lines[scan] ?? "").trim() === "$$") {
       return scan;
     }
@@ -2751,6 +2752,8 @@ interface HighlightResolutionState {
   flattened: TextOffsetMap | null;
   inlineComputed: boolean;
   inlineMigrated: TextOffsetMap | null;
+  indentedListCodeComputed: boolean;
+  indentedListCode: TextOffsetMap | null;
 }
 
 export interface HighlightResolutionIndex {
@@ -2770,8 +2773,23 @@ export function createHighlightResolutionIndex(
       flattened: null,
       inlineComputed: false,
       inlineMigrated: null,
+      indentedListCodeComputed: false,
+      indentedListCode: null,
     },
   };
+}
+
+function hasSingleLineBreak(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      const prevIsNl = i > 0 && text.charCodeAt(i - 1) === 10;
+      const nextIsNl = i + 1 < text.length && text.charCodeAt(i + 1) === 10;
+      if (!prevIsNl && !nextIsNl) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function buildFlattenedMap(plainText: string): TextOffsetMap | null {
@@ -2822,8 +2840,15 @@ function dedentLines(text: string): string {
   );
 }
 
-function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
-  if (
+function buildLegacyBlockOffsetMap(
+  plainText: string,
+  splitFirstLineOnMultilineBlocks: boolean,
+): TextOffsetMap | null {
+  if (splitFirstLineOnMultilineBlocks) {
+    if (!hasSingleLineBreak(plainText)) {
+      return null;
+    }
+  } else if (
     !INLINE_MARKDOWN_TRIGGER_RE.test(plainText) &&
     !LEGACY_BLOCK_MARKDOWN_TRIGGER_RE.test(plainText)
   ) {
@@ -2944,248 +2969,310 @@ function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
     );
   };
 
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index];
-    if (line === undefined) break;
-    const { trimmed } = line;
+  const appendLegacyRange = (startIndex: number, endIndex: number): void => {
+    let index = startIndex;
+    while (index < endIndex) {
+      const line = lines[index];
+      if (line === undefined) break;
+      const { trimmed } = line;
 
-    if (trimmed.length === 0) {
-      index += 1;
-      continue;
-    }
-
-    if (isHorizontalRule(trimmed)) {
-      changedAny = true;
-      index += 1;
-      continue;
-    }
-
-    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
-    if (fenceMatch !== null) {
-      changedAny = true;
-      const fence = fenceMatch[1] ?? "```";
-      const fenceChar = fence[0] ?? "`";
-      const fenceLen = fence.length;
-      const fencePrefix = fenceChar.repeat(fenceLen);
-      const codeChars: string[] = [];
-      const codeStarts: number[] = [];
-      const codeEnds: number[] = [];
-      let prevLineEnd = line.start + line.raw.length;
-      let hasCodeLine = false;
-      index += 1;
-      while (index < lines.length) {
-        const candidate = lines[index];
-        if (candidate === undefined) break;
-        const closeTrimmed = candidate.trimmed;
-        if (
-          closeTrimmed.startsWith(fencePrefix) &&
-          closeTrimmed.replaceAll(fenceChar, "").trim().length === 0
-        ) {
-          index += 1;
-          break;
-        }
-        if (hasCodeLine) {
-          codeChars.push("\n");
-          codeStarts.push(prevLineEnd);
-          codeEnds.push(candidate.start);
-        }
-        for (let i = candidate.trimStart; i < candidate.raw.length; i += 1) {
-          codeChars.push(candidate.raw[i] ?? "");
-          codeStarts.push(candidate.start + i);
-          codeEnds.push(candidate.start + i + 1);
-        }
-        prevLineEnd = candidate.start + candidate.raw.length;
-        hasCodeLine = true;
+      if (trimmed.length === 0) {
         index += 1;
+        continue;
       }
-      const rawCode = codeChars.join("");
-      const codeText = rawCode.trimEnd();
-      if (codeText.length > 0) {
-        appendBlock(
-          codeText,
-          codeStarts.slice(0, codeText.length),
-          codeEnds.slice(0, codeText.length),
-          line.start,
-          prevLineEnd,
-        );
-      }
-      continue;
-    }
 
-    if (trimmed === "$$") {
-      const closingIdx = findClosingDisplayMathIndex(rawLines, index);
-      if (closingIdx !== -1) {
+      if (isHorizontalRule(trimmed)) {
         changedAny = true;
-        const mathChars: string[] = [];
-        const mathStarts: number[] = [];
-        const mathEnds: number[] = [];
-        let prevEnd = line.start + line.raw.length;
-        for (let scan = index + 1; scan < closingIdx; scan += 1) {
-          const entry = lines[scan];
-          if (entry === undefined) continue;
-          if (scan > index + 1) {
-            mathChars.push("\n");
-            mathStarts.push(prevEnd);
-            mathEnds.push(entry.start);
+        index += 1;
+        continue;
+      }
+
+      const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+      if (fenceMatch !== null) {
+        changedAny = true;
+        const fence = fenceMatch[1] ?? "```";
+        const fenceChar = fence[0] ?? "`";
+        const fenceLen = fence.length;
+        const fencePrefix = fenceChar.repeat(fenceLen);
+        const codeChars: string[] = [];
+        const codeStarts: number[] = [];
+        const codeEnds: number[] = [];
+        let prevLineEnd = line.start + line.raw.length;
+        let hasCodeLine = false;
+        index += 1;
+        while (index < endIndex) {
+          const candidate = lines[index];
+          if (candidate === undefined) break;
+          const closeTrimmed = candidate.trimmed;
+          if (
+            closeTrimmed.startsWith(fencePrefix) &&
+            closeTrimmed.replaceAll(fenceChar, "").trim().length === 0
+          ) {
+            index += 1;
+            break;
           }
-          for (let i = entry.trimStart; i < entry.raw.length; i += 1) {
-            mathChars.push(entry.raw[i] ?? "");
-            mathStarts.push(entry.start + i);
-            mathEnds.push(entry.start + i + 1);
+          if (hasCodeLine) {
+            codeChars.push("\n");
+            codeStarts.push(prevLineEnd);
+            codeEnds.push(candidate.start);
           }
-          prevEnd = entry.start + entry.raw.length;
+          for (let i = candidate.trimStart; i < candidate.raw.length; i += 1) {
+            codeChars.push(candidate.raw[i] ?? "");
+            codeStarts.push(candidate.start + i);
+            codeEnds.push(candidate.start + i + 1);
+          }
+          prevLineEnd = candidate.start + candidate.raw.length;
+          hasCodeLine = true;
+          index += 1;
         }
-        const joinedMath = mathChars.join("");
-        const mStart = joinedMath.length - joinedMath.trimStart().length;
-        const mEnd = Math.max(mStart, joinedMath.trimEnd().length);
-        const mathBody = joinedMath.slice(mStart, mEnd);
-        index = closingIdx + 1;
-        if (mathBody.length > 0) {
+        const rawCode = codeChars.join("");
+        const codeText = rawCode.trimEnd();
+        if (codeText.length > 0) {
           appendBlock(
-            mathBody,
-            mathStarts.slice(mStart, mEnd),
-            mathEnds.slice(mStart, mEnd),
+            codeText,
+            codeStarts.slice(0, codeText.length),
+            codeEnds.slice(0, codeText.length),
             line.start,
-            prevEnd,
+            prevLineEnd,
           );
         }
         continue;
       }
-    }
 
-    const singleLineMathMatch = /^\$\$([^\n$]+?)\$\$$/.exec(trimmed);
-    if (singleLineMathMatch !== null) {
-      changedAny = true;
-      const innerRaw = singleLineMathMatch[1] ?? "";
-      const mStart = innerRaw.length - innerRaw.trimStart().length;
-      const mEnd = Math.max(mStart, innerRaw.trimEnd().length);
-      const mathBody = innerRaw.slice(mStart, mEnd);
-      const base = line.start + line.trimStart + 2 + mStart;
-      index += 1;
-      if (mathBody.length > 0) {
-        const starts: number[] = [];
-        const ends: number[] = [];
-        for (let i = 0; i < mathBody.length; i += 1) {
-          starts.push(base + i);
-          ends.push(base + i + 1);
+      if (trimmed === "$$") {
+        const closingIdx = findClosingDisplayMathIndex(
+          rawLines,
+          index,
+          endIndex,
+        );
+        if (closingIdx !== -1) {
+          changedAny = true;
+          const mathChars: string[] = [];
+          const mathStarts: number[] = [];
+          const mathEnds: number[] = [];
+          let prevEnd = line.start + line.raw.length;
+          for (let scan = index + 1; scan < closingIdx; scan += 1) {
+            const entry = lines[scan];
+            if (entry === undefined) continue;
+            if (scan > index + 1) {
+              mathChars.push("\n");
+              mathStarts.push(prevEnd);
+              mathEnds.push(entry.start);
+            }
+            for (let i = entry.trimStart; i < entry.raw.length; i += 1) {
+              mathChars.push(entry.raw[i] ?? "");
+              mathStarts.push(entry.start + i);
+              mathEnds.push(entry.start + i + 1);
+            }
+            prevEnd = entry.start + entry.raw.length;
+          }
+          const joinedMath = mathChars.join("");
+          const mStart = joinedMath.length - joinedMath.trimStart().length;
+          const mEnd = Math.max(mStart, joinedMath.trimEnd().length);
+          const mathBody = joinedMath.slice(mStart, mEnd);
+          index = closingIdx + 1;
+          if (mathBody.length > 0) {
+            appendBlock(
+              mathBody,
+              mathStarts.slice(mStart, mEnd),
+              mathEnds.slice(mStart, mEnd),
+              line.start,
+              prevEnd,
+            );
+          }
+          continue;
         }
-        appendBlock(mathBody, starts, ends, base, base + mathBody.length);
       }
-      continue;
-    }
 
-    const headingMatch = /^(#{1,6}\s+)([\s\S]+)$/.exec(trimmed);
-    if (headingMatch !== null) {
-      changedAny = true;
-      const prefixLen = (headingMatch[1] ?? "# ").length;
-      const rawHeading = (headingMatch[2] ?? "").replace(/(?:^|\s+)#+\s*$/, "");
-      const bodyStart = line.start + line.trimStart + prefixLen;
-      appendInlineItems(
-        [{ text: rawHeading, start: bodyStart }],
-        bodyStart,
-        line.start + line.raw.length,
-      );
-      index += 1;
-      continue;
-    }
+      const singleLineMathMatch = /^\$\$([^\n$]+?)\$\$$/.exec(trimmed);
+      if (singleLineMathMatch !== null) {
+        changedAny = true;
+        const innerRaw = singleLineMathMatch[1] ?? "";
+        const mStart = innerRaw.length - innerRaw.trimStart().length;
+        const mEnd = Math.max(mStart, innerRaw.trimEnd().length);
+        const mathBody = innerRaw.slice(mStart, mEnd);
+        const base = line.start + line.trimStart + 2 + mStart;
+        index += 1;
+        if (mathBody.length > 0) {
+          const starts: number[] = [];
+          const ends: number[] = [];
+          for (let i = 0; i < mathBody.length; i += 1) {
+            starts.push(base + i);
+            ends.push(base + i + 1);
+          }
+          appendBlock(mathBody, starts, ends, base, base + mathBody.length);
+        }
+        continue;
+      }
 
-    if (trimmed.startsWith(">")) {
-      changedAny = true;
-      const quoteItems: { readonly text: string; readonly start: number }[] =
-        [];
+      const headingMatch = /^(#{1,6}\s+)([\s\S]+)$/.exec(trimmed);
+      if (headingMatch !== null) {
+        changedAny = true;
+        const prefixLen = (headingMatch[1] ?? "# ").length;
+        const rawHeading = (headingMatch[2] ?? "").replace(
+          /(?:^|\s+)#+\s*$/,
+          "",
+        );
+        const bodyStart = line.start + line.trimStart + prefixLen;
+        appendInlineItems(
+          [{ text: rawHeading, start: bodyStart }],
+          bodyStart,
+          line.start + line.raw.length,
+        );
+        index += 1;
+        continue;
+      }
+
+      if (trimmed.startsWith(">")) {
+        changedAny = true;
+        const quoteItems: { readonly text: string; readonly start: number }[] =
+          [];
+        const blockStart = line.start;
+        let blockEnd = line.start + line.raw.length;
+        while (index < endIndex) {
+          const entry = lines[index];
+          if (entry === undefined || !entry.trimmed.startsWith(">")) {
+            break;
+          }
+          const markerMatch = /^>+\s?/.exec(entry.trimmed);
+          const markerLen = markerMatch !== null ? markerMatch[0].length : 1;
+          const afterMarker = entry.trimmed.slice(markerLen);
+          const innerLead = afterMarker.length - afterMarker.trimStart().length;
+          const stripped = afterMarker.trim();
+          if (stripped.length > 0) {
+            quoteItems.push({
+              text: stripped,
+              start: entry.start + entry.trimStart + markerLen + innerLead,
+            });
+          }
+          blockEnd = entry.start + entry.raw.length;
+          index += 1;
+        }
+        appendInlineItems(quoteItems, blockStart, blockEnd);
+        continue;
+      }
+
+      const unorderedMatch = /^([-*+]\s+)([\s\S]+)$/.exec(trimmed);
+      if (unorderedMatch !== null) {
+        changedAny = true;
+        const prefixLen = (unorderedMatch[1] ?? "- ").length;
+        const bodyStart = line.start + line.trimStart + prefixLen;
+        appendInlineItems(
+          [{ text: unorderedMatch[2] ?? "", start: bodyStart }],
+          bodyStart,
+          line.start + line.raw.length,
+        );
+        index += 1;
+        continue;
+      }
+
+      const orderedMatch = /^(\d+[.)]\s+)([\s\S]+)$/.exec(trimmed);
+      if (orderedMatch !== null) {
+        changedAny = true;
+        const prefixLen = (orderedMatch[1] ?? "1. ").length;
+        const bodyStart = line.start + line.trimStart + prefixLen;
+        appendInlineItems(
+          [{ text: orderedMatch[2] ?? "", start: bodyStart }],
+          bodyStart,
+          line.start + line.raw.length,
+        );
+        index += 1;
+        continue;
+      }
+
+      const paragraphItems: {
+        readonly text: string;
+        readonly start: number;
+      }[] = [];
       const blockStart = line.start;
       let blockEnd = line.start + line.raw.length;
-      while (index < lines.length) {
+      while (index < endIndex) {
         const entry = lines[index];
-        if (entry === undefined || !entry.trimmed.startsWith(">")) {
+        if (entry === undefined) break;
+        const current = entry.trimmed;
+        const startsClosedDisplayMath =
+          current === "$$" &&
+          findClosingDisplayMathIndex(rawLines, index, endIndex) !== -1;
+        if (
+          current.length === 0 ||
+          isHorizontalRule(current) ||
+          /^(`{3,}|~{3,})/.test(current) ||
+          startsClosedDisplayMath ||
+          /^\$\$[^\n$]+?\$\$$/.test(current) ||
+          /^#{1,6}\s+/.test(current) ||
+          current.startsWith(">") ||
+          /^[-*+]\s+/.test(current) ||
+          /^\d+[.)]\s+/.test(current)
+        ) {
           break;
         }
-        const markerMatch = /^>+\s?/.exec(entry.trimmed);
-        const markerLen = markerMatch !== null ? markerMatch[0].length : 1;
-        const afterMarker = entry.trimmed.slice(markerLen);
-        const innerLead = afterMarker.length - afterMarker.trimStart().length;
-        const stripped = afterMarker.trim();
-        if (stripped.length > 0) {
-          quoteItems.push({
-            text: stripped,
-            start: entry.start + entry.trimStart + markerLen + innerLead,
-          });
-        }
+        paragraphItems.push({
+          text: current,
+          start: entry.start + entry.trimStart,
+        });
         blockEnd = entry.start + entry.raw.length;
         index += 1;
       }
-      appendInlineItems(quoteItems, blockStart, blockEnd);
-      continue;
-    }
-
-    const unorderedMatch = /^([-*+]\s+)([\s\S]+)$/.exec(trimmed);
-    if (unorderedMatch !== null) {
-      changedAny = true;
-      const prefixLen = (unorderedMatch[1] ?? "- ").length;
-      const bodyStart = line.start + line.trimStart + prefixLen;
-      appendInlineItems(
-        [{ text: unorderedMatch[2] ?? "", start: bodyStart }],
-        bodyStart,
-        line.start + line.raw.length,
-      );
-      index += 1;
-      continue;
-    }
-
-    const orderedMatch = /^(\d+[.)]\s+)([\s\S]+)$/.exec(trimmed);
-    if (orderedMatch !== null) {
-      changedAny = true;
-      const prefixLen = (orderedMatch[1] ?? "1. ").length;
-      const bodyStart = line.start + line.trimStart + prefixLen;
-      appendInlineItems(
-        [{ text: orderedMatch[2] ?? "", start: bodyStart }],
-        bodyStart,
-        line.start + line.raw.length,
-      );
-      index += 1;
-      continue;
-    }
-
-    const paragraphItems: { readonly text: string; readonly start: number }[] =
-      [];
-    const blockStart = line.start;
-    let blockEnd = line.start + line.raw.length;
-    while (index < lines.length) {
-      const entry = lines[index];
-      if (entry === undefined) break;
-      const current = entry.trimmed;
-      const startsClosedDisplayMath =
-        current === "$$" && findClosingDisplayMathIndex(rawLines, index) !== -1;
-      if (
-        current.length === 0 ||
-        isHorizontalRule(current) ||
-        /^(`{3,}|~{3,})/.test(current) ||
-        startsClosedDisplayMath ||
-        /^\$\$[^\n$]+?\$\$$/.test(current) ||
-        /^#{1,6}\s+/.test(current) ||
-        current.startsWith(">") ||
-        /^[-*+]\s+/.test(current) ||
-        /^\d+[.)]\s+/.test(current)
-      ) {
-        break;
+      if (paragraphItems.length === 0) {
+        paragraphItems.push({
+          text: trimmed,
+          start: line.start + line.trimStart,
+        });
+        blockEnd = line.start + line.raw.length;
+        index += 1;
       }
-      paragraphItems.push({
-        text: current,
-        start: entry.start + entry.trimStart,
-      });
-      blockEnd = entry.start + entry.raw.length;
-      index += 1;
+      appendInlineItems(paragraphItems, blockStart, blockEnd);
     }
-    if (paragraphItems.length === 0) {
-      paragraphItems.push({
-        text: trimmed,
-        start: line.start + line.trimStart,
-      });
-      blockEnd = line.start + line.raw.length;
-      index += 1;
+  };
+
+  if (!splitFirstLineOnMultilineBlocks) {
+    appendLegacyRange(0, lines.length);
+  } else {
+    let cursor = 0;
+    while (cursor < lines.length) {
+      while (
+        cursor < lines.length &&
+        (lines[cursor]?.trimmed.length ?? 0) === 0
+      ) {
+        cursor += 1;
+      }
+      if (cursor >= lines.length) break;
+      const blockStart = cursor;
+      while (
+        cursor < lines.length &&
+        (lines[cursor]?.trimmed.length ?? 0) > 0
+      ) {
+        cursor += 1;
+      }
+      const blockEnd = cursor;
+      const firstLine = lines[blockStart];
+      if (firstLine === undefined) continue;
+      if (blockEnd - blockStart === 1) {
+        appendInlineItems(
+          [
+            {
+              text: firstLine.trimmed,
+              start: firstLine.start + firstLine.trimStart,
+            },
+          ],
+          firstLine.start,
+          firstLine.start + firstLine.raw.length,
+        );
+      } else {
+        changedAny = true;
+        appendInlineItems(
+          [
+            {
+              text: firstLine.trimmed,
+              start: firstLine.start + firstLine.trimStart,
+            },
+          ],
+          firstLine.start,
+          firstLine.start + firstLine.raw.length,
+        );
+        appendLegacyRange(blockStart + 1, blockEnd);
+      }
     }
-    appendInlineItems(paragraphItems, blockStart, blockEnd);
   }
 
   if (!changedAny) {
@@ -3200,6 +3287,14 @@ function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
     origStarts,
     origEnds,
   };
+}
+
+function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
+  return buildLegacyBlockOffsetMap(plainText, false);
+}
+
+function buildIndentedListCodeMap(plainText: string): TextOffsetMap | null {
+  return buildLegacyBlockOffsetMap(plainText, true);
 }
 
 function hasWholeWordInPrefixMatch(
@@ -3338,32 +3433,38 @@ export function resolveHighlightAnchor(
     return buildInlineMigratedMap(plainText);
   };
 
+  const getIndentedListCodeMap = (): TextOffsetMap | null => {
+    if (indexState !== null) {
+      if (!indexState.indentedListCodeComputed) {
+        indexState.indentedListCode = buildIndentedListCodeMap(plainText);
+        indexState.indentedListCodeComputed = true;
+      }
+      return indexState.indentedListCode;
+    }
+    return buildIndentedListCodeMap(plainText);
+  };
+
   type AnchorMigrationKind = "none" | "projected" | "flattened" | "inline";
+  type AnchorInlineMapKind = "inline" | "indented";
   type AnchorCandidate = {
     readonly start: number;
     readonly end: number;
     readonly caseExact: boolean;
     readonly migrationKind: AnchorMigrationKind;
-    inlineStart?: number | undefined;
-    inlineEnd?: number | undefined;
+    readonly inlineMapKind?: AnchorInlineMapKind | undefined;
+    readonly inlineMap?: TextOffsetMap | undefined;
+    readonly inlineStart?: number | undefined;
+    readonly inlineEnd?: number | undefined;
   };
 
   const candidates: AnchorCandidate[] = [];
-  const seenCandidates = new Map<string, AnchorCandidate>();
+  const seenCandidates = new Set<string>();
   const addCandidate = (candidate: AnchorCandidate): void => {
-    const key = `${candidate.start}:${candidate.end}`;
-    const existing = seenCandidates.get(key);
-    if (existing !== undefined) {
-      if (
-        existing.inlineStart === undefined &&
-        candidate.inlineStart !== undefined
-      ) {
-        existing.inlineStart = candidate.inlineStart;
-        existing.inlineEnd = candidate.inlineEnd;
-      }
+    const key = `${candidate.migrationKind}:${candidate.inlineMapKind ?? ""}:${candidate.start}:${candidate.end}`;
+    if (seenCandidates.has(key)) {
       return;
     }
-    seenCandidates.set(key, candidate);
+    seenCandidates.add(key);
     candidates.push(candidate);
   };
 
@@ -3420,7 +3521,6 @@ export function resolveHighlightAnchor(
     }
   }
 
-  let inlineMigrated: TextOffsetMap | null = null;
   if (!hasPerfectDirectCandidate) {
     const exactCanFlatten =
       (anchor.exact.includes(" ") || anchor.exact.includes("\n\n")) &&
@@ -3464,45 +3564,61 @@ export function resolveHighlightAnchor(
       projectedExact !== null &&
       projectedExact.trim().length > 0 &&
       projectedExact !== anchor.exact;
-    if (exactCanInline || projectedCanInline) {
-      inlineMigrated = getInlineMigratedMap();
-      if (inlineMigrated !== null) {
-        const inlineMap = inlineMigrated;
-        const addInlineMatches = (needle: string): void => {
-          for (const inlineStart of findAllOccurrences(
-            inlineMap.text,
-            needle,
-          )) {
-            const inlineEnd = inlineStart + needle.length;
-            const origStart = inlineMap.origStarts[inlineStart];
-            const origEnd = inlineMap.origEnds[inlineEnd - 1];
-            if (origStart !== undefined && origEnd !== undefined) {
-              addCandidate({
-                start: origStart,
-                end: origEnd,
-                caseExact: true,
-                migrationKind: "inline",
-                inlineStart,
-                inlineEnd,
-              });
-            }
-          }
-        };
-
-        if (exactCanInline) {
-          addInlineMatches(anchor.exact);
-          const dedentedExact = dedentLines(anchor.exact);
-          if (
-            dedentedExact.trim().length > 0 &&
-            dedentedExact !== anchor.exact &&
-            dedentedExact !== projectedExact
-          ) {
-            addInlineMatches(dedentedExact);
-          }
+    const addMappedMatches = (
+      map: TextOffsetMap,
+      inlineMapKind: AnchorInlineMapKind,
+      needle: string,
+    ): void => {
+      for (const inlineStart of findAllOccurrences(map.text, needle)) {
+        const inlineEnd = inlineStart + needle.length;
+        const origStart = map.origStarts[inlineStart];
+        const origEnd = map.origEnds[inlineEnd - 1];
+        if (origStart !== undefined && origEnd !== undefined) {
+          addCandidate({
+            start: origStart,
+            end: origEnd,
+            caseExact: true,
+            migrationKind: "inline",
+            inlineMapKind,
+            inlineMap: map,
+            inlineStart,
+            inlineEnd,
+          });
         }
-
-        if (projectedCanInline && projectedExact !== null) {
-          addInlineMatches(projectedExact);
+      }
+    };
+    const searchOffsetMap = (
+      map: TextOffsetMap,
+      inlineMapKind: AnchorInlineMapKind,
+    ): void => {
+      if (exactCanInline) {
+        addMappedMatches(map, inlineMapKind, anchor.exact);
+        const dedentedExact = dedentLines(anchor.exact);
+        if (
+          dedentedExact.trim().length > 0 &&
+          dedentedExact !== anchor.exact &&
+          dedentedExact !== projectedExact
+        ) {
+          addMappedMatches(map, inlineMapKind, dedentedExact);
+        }
+      }
+      if (projectedCanInline && projectedExact !== null) {
+        addMappedMatches(map, inlineMapKind, projectedExact);
+      }
+    };
+    if (exactCanInline || projectedCanInline) {
+      const inlineMigrated = getInlineMigratedMap();
+      if (inlineMigrated !== null) {
+        searchOffsetMap(inlineMigrated, "inline");
+      }
+      if (
+        anchor.exact.includes("\n\n") ||
+        anchor.prefix.includes("\n\n") ||
+        anchor.suffix.includes("\n\n")
+      ) {
+        const indentedListCodeMap = getIndentedListCodeMap();
+        if (indentedListCodeMap !== null) {
+          searchOffsetMap(indentedListCodeMap, "indented");
         }
       }
     }
@@ -3540,7 +3656,9 @@ export function resolveHighlightAnchor(
   const prefixEffectivelyEmpty =
     anchor.prefix.length === 0 ||
     (strippedFencePrefix.length === 0 &&
-      /^(?:~+|`+)[^\n]*\n\n[ \t]*$/.test(anchor.prefix));
+      /^(?:~+|`+)[^\n]*\n\n[ \t]*$/.test(anchor.prefix)) ||
+    (snapshotMatches &&
+      /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/.test(anchor.prefix));
   const suffixEffectivelyEmpty =
     anchor.suffix.length === 0 ||
     (strippedFenceSuffix.length === 0 &&
@@ -3560,7 +3678,17 @@ export function resolveHighlightAnchor(
   const dedentedStrippedSuffix = needsLegacyContext
     ? dedentLines(strippedFenceSuffixRaw)
     : "";
-  const prefixEndsNewline = /\n[ \t]*$/.test(anchor.prefix);
+  const trailingListMarkerPrefixRaw =
+    needsLegacyContext &&
+    /\n\n(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/.test(anchor.prefix)
+      ? anchor.prefix.replace(/\n\n(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/, "")
+      : "";
+  const trailingListMarkerPrefix =
+    trailingListMarkerPrefixRaw.length > 0
+      ? projectMarkdownToReaderText(trailingListMarkerPrefixRaw).plainText
+      : "";
+  const prefixEndsNewline =
+    /\n[ \t]*$/.test(anchor.prefix) || trailingListMarkerPrefixRaw.length > 0;
   const prefixEndsSpace = !prefixEndsNewline && /[ \t]$/.test(anchor.prefix);
   const suffixStartsNewline = /^[ \t]*\n/.test(anchor.suffix);
   const suffixStartsSpace =
@@ -3578,6 +3706,13 @@ export function resolveHighlightAnchor(
     strippedFenceSuffix.length,
   );
 
+  const prefixMayBeTruncated =
+    snapshotMatches &&
+    anchor.startOffset > anchor.prefix.length &&
+    anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
+  const suffixMayBeTruncated =
+    snapshotMatches &&
+    anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
   let foundCandidate = false;
   let bestStart = candidates[0]?.start ?? 0;
   let bestEnd = candidates[0]?.end ?? bestStart;
@@ -3588,8 +3723,15 @@ export function resolveHighlightAnchor(
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const candidate of candidates) {
-    const { start, end, caseExact, migrationKind, inlineStart, inlineEnd } =
-      candidate;
+    const {
+      start,
+      end,
+      caseExact,
+      migrationKind,
+      inlineMap,
+      inlineStart,
+      inlineEnd,
+    } = candidate;
     const migrated = migrationKind !== "none";
     const beforeSlice = plainText.slice(
       Math.max(
@@ -3601,52 +3743,33 @@ export function resolveHighlightAnchor(
       ),
       start,
     );
-    const afterSlice = plainText.slice(
-      end,
-      Math.min(
-        plainText.length,
-        end +
-          (needsLegacyContext
-            ? maxSuffixContext * 2 + 16
-            : maxSuffixContext + 2),
-      ),
-    );
     const inlineBeforeSlice =
-      inlineMigrated !== null && inlineStart !== undefined
-        ? inlineMigrated.text.slice(
+      inlineMap !== undefined && inlineStart !== undefined
+        ? inlineMap.text.slice(
             Math.max(0, inlineStart - (maxPrefixContext * 2 + 16)),
             inlineStart,
           )
         : undefined;
-    const inlineAfterSlice =
-      inlineMigrated !== null && inlineEnd !== undefined
-        ? inlineMigrated.text.slice(
-            inlineEnd,
-            Math.min(
-              inlineMigrated.text.length,
-              inlineEnd + (maxSuffixContext * 2 + 16),
-            ),
-          )
-        : undefined;
-    const prefixMayBeTruncated =
-      snapshotMatches &&
-      anchor.startOffset > anchor.prefix.length &&
-      anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
     const directPrefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
     let prefixScore = directPrefixScore;
-    let prefixMatchedWord = hasWholeWordInPrefixMatch(
-      anchor.prefix,
-      beforeSlice,
-      directPrefixScore,
-      prefixMayBeTruncated,
-    );
+    let prefixMatchedWord =
+      migrated && directPrefixScore > 0
+        ? hasWholeWordInPrefixMatch(
+            anchor.prefix,
+            beforeSlice,
+            directPrefixScore,
+            prefixMayBeTruncated,
+          )
+        : false;
     let prefixMatchedFull =
+      migrated &&
       anchor.prefix.length > 0 &&
       directPrefixScore === anchor.prefix.length &&
       (prefixMatchedWord || !prefixExpectedWord);
     const considerPrefix = (target: string, actual: string): void => {
       if (target.length === 0) return;
       const len = commonSuffixLength(target, actual);
+      if (len === 0) return;
       const wholeWord = hasWholeWordInPrefixMatch(
         target,
         actual,
@@ -3658,18 +3781,25 @@ export function resolveHighlightAnchor(
       }
       const isFullMatch =
         len === target.length && (wholeWord || !prefixExpectedWord);
-      const unmatchedPrefix = target.slice(0, target.length - len);
       const isTruncatedFencePrefixMatch =
+        !isFullMatch &&
         prefixMayBeTruncated &&
         wholeWord &&
-        len > 0 &&
-        (/^[^\s\n]{1,24}\n\n$/.test(unmatchedPrefix) ||
-          (/^[^\s\n]{1,24}$/.test(unmatchedPrefix) &&
-            target.startsWith("\n\n", target.length - len)));
+        (() => {
+          const unmatchedPrefix = target.slice(0, target.length - len);
+          return (
+            /^[^\s\n]{1,24}\n\n$/.test(unmatchedPrefix) ||
+            (/^[^\s\n]{1,24}$/.test(unmatchedPrefix) &&
+              target.startsWith("\n\n", target.length - len))
+          );
+        })();
       if (isFullMatch || isTruncatedFencePrefixMatch) {
         prefixMatchedFull = true;
       }
-      if (len > prefixScore) {
+      if (
+        len > prefixScore &&
+        (migrated || isFullMatch || isTruncatedFencePrefixMatch)
+      ) {
         prefixScore = len;
       }
     };
@@ -3711,6 +3841,8 @@ export function resolveHighlightAnchor(
           const inlineBeforeTrimmed = inlineBeforeSlice.replace(/\n+$/, "");
           considerPrefix(projectedPrefix, inlineBeforeTrimmed);
           considerPrefix(strippedFencePrefix, inlineBeforeTrimmed);
+          considerPrefix(trailingListMarkerPrefixRaw, inlineBeforeTrimmed);
+          considerPrefix(trailingListMarkerPrefix, inlineBeforeTrimmed);
         } else if (prefixEndsSpace && /[ \t]$/.test(inlineBeforeSlice)) {
           const inlineBeforeSpaceTrimmed = inlineBeforeSlice.replace(
             /[ \t]+$/,
@@ -3724,6 +3856,8 @@ export function resolveHighlightAnchor(
         const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
         considerPrefix(projectedPrefix, beforeTrimmed);
         considerPrefix(strippedFencePrefix, beforeTrimmed);
+        considerPrefix(trailingListMarkerPrefixRaw, beforeTrimmed);
+        considerPrefix(trailingListMarkerPrefix, beforeTrimmed);
       } else if (prefixEndsSpace && /[ \t]$/.test(beforeSlice)) {
         const beforeSpaceTrimmed = beforeSlice.replace(/[ \t]+$/, "");
         considerPrefix(projectedPrefix, beforeSpaceTrimmed);
@@ -3731,24 +3865,67 @@ export function resolveHighlightAnchor(
       }
     }
 
-    const suffixMayBeTruncated =
-      snapshotMatches &&
-      anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
+    if (migrated) {
+      const splitsLeadingWord =
+        prefixScore === 0 &&
+        isUnicodeWordCharBefore(plainText, start) &&
+        isUnicodeWordCharAt(plainText, start);
+      const edgeBefore =
+        migrationKind === "inline" && inlineBeforeSlice !== undefined
+          ? inlineBeforeSlice
+          : beforeSlice;
+      if (
+        splitsLeadingWord ||
+        (!prefixEffectivelyEmpty && !prefixMatchedFull) ||
+        (prefixExpectedWord && !prefixMatchedWord) ||
+        (prefixEffectivelyEmpty &&
+          anchor.prefix.length > 0 &&
+          /[\p{L}\p{N}]/u.test(edgeBefore))
+      ) {
+        continue;
+      }
+    }
+
+    const afterSlice = plainText.slice(
+      end,
+      Math.min(
+        plainText.length,
+        end +
+          (needsLegacyContext
+            ? maxSuffixContext * 2 + 16
+            : maxSuffixContext + 2),
+      ),
+    );
+    const inlineAfterSlice =
+      inlineMap !== undefined && inlineEnd !== undefined
+        ? inlineMap.text.slice(
+            inlineEnd,
+            Math.min(
+              inlineMap.text.length,
+              inlineEnd + (maxSuffixContext * 2 + 16),
+            ),
+          )
+        : undefined;
     const directSuffixScore = commonPrefixLength(anchor.suffix, afterSlice);
     let suffixScore = directSuffixScore;
-    let suffixMatchedWord = hasWholeWordInSuffixMatch(
-      anchor.suffix,
-      afterSlice,
-      directSuffixScore,
-      suffixMayBeTruncated,
-    );
+    let suffixMatchedWord =
+      migrated && directSuffixScore > 0
+        ? hasWholeWordInSuffixMatch(
+            anchor.suffix,
+            afterSlice,
+            directSuffixScore,
+            suffixMayBeTruncated,
+          )
+        : false;
     let suffixMatchedFull =
+      migrated &&
       anchor.suffix.length > 0 &&
       directSuffixScore === anchor.suffix.length &&
       (suffixMatchedWord || !suffixExpectedWord);
     const considerSuffix = (target: string, actual: string): void => {
       if (target.length === 0) return;
       const len = commonPrefixLength(target, actual);
+      if (len === 0) return;
       const wholeWord = hasWholeWordInSuffixMatch(
         target,
         actual,
@@ -3760,18 +3937,25 @@ export function resolveHighlightAnchor(
       }
       const isFullMatch =
         len === target.length && (wholeWord || !suffixExpectedWord);
-      const unmatchedSuffix = target.slice(len);
       const isTruncatedFenceSuffixMatch =
+        !isFullMatch &&
         suffixMayBeTruncated &&
         wholeWord &&
-        len > 0 &&
-        (/^\n\n(?:[-*+]|\d+[.)]|~+|`+)?[ \t]*$/.test(unmatchedSuffix) ||
-          (target.slice(0, len).endsWith("\n\n") &&
-            /^(?:[-*+]|\d+[.)]|~+|`+)?[ \t]*$/.test(unmatchedSuffix)));
+        (() => {
+          const unmatchedSuffix = target.slice(len);
+          return (
+            /^\n\n(?:[-*+]|\d+[.)]|~+|`+)?[ \t]*$/.test(unmatchedSuffix) ||
+            (target.slice(0, len).endsWith("\n\n") &&
+              /^(?:[-*+]|\d+[.)]|~+|`+)?[ \t]*$/.test(unmatchedSuffix))
+          );
+        })();
       if (isFullMatch || isTruncatedFenceSuffixMatch) {
         suffixMatchedFull = true;
       }
-      if (len > suffixScore) {
+      if (
+        len > suffixScore &&
+        (migrated || isFullMatch || isTruncatedFenceSuffixMatch)
+      ) {
         suffixScore = len;
       }
     };
@@ -3833,68 +4017,54 @@ export function resolveHighlightAnchor(
       }
     }
 
-    const contextHasWordChar = prefixMatchedWord || suffixMatchedWord;
-    const coversWholeInlineDocument =
-      inlineMigrated !== null &&
-      inlineStart === 0 &&
-      inlineEnd === inlineMigrated.text.length;
-    const coversWholePlainDocument =
-      plainText.slice(0, start).trim().length === 0 &&
-      plainText.slice(end).trim().length === 0 &&
-      candidates.every((other) => other.start >= start && other.end <= end);
-    const matchesEntireSameSnapshot =
-      snapshotMatches &&
-      prefixEffectivelyEmpty &&
-      suffixEffectivelyEmpty &&
-      (coversWholeInlineDocument || coversWholePlainDocument);
-
+    let isWholeInlineWrapper = false;
     if (migrated) {
-      const splitsLeadingWord =
-        prefixScore === 0 &&
-        isUnicodeWordCharBefore(plainText, start) &&
-        isUnicodeWordCharAt(plainText, start);
       const splitsTrailingWord =
         suffixScore === 0 &&
         isUnicodeWordCharBefore(plainText, end) &&
         isUnicodeWordCharAt(plainText, end);
-      if (splitsLeadingWord || splitsTrailingWord) {
-        continue;
-      }
-      const edgeBefore =
-        migrationKind === "inline" && inlineBeforeSlice !== undefined
-          ? inlineBeforeSlice
-          : beforeSlice;
       const edgeAfter =
         migrationKind === "inline" && inlineAfterSlice !== undefined
           ? inlineAfterSlice
           : afterSlice;
       if (
-        (!prefixEffectivelyEmpty && !prefixMatchedFull) ||
+        splitsTrailingWord ||
         (!suffixEffectivelyEmpty && !suffixMatchedFull) ||
-        (prefixExpectedWord && !prefixMatchedWord) ||
         (suffixExpectedWord && !suffixMatchedWord) ||
-        (prefixEffectivelyEmpty &&
-          anchor.prefix.length > 0 &&
-          /[\p{L}\p{N}]/u.test(edgeBefore)) ||
         (suffixEffectivelyEmpty &&
           anchor.suffix.length > 0 &&
           /[\p{L}\p{N}]/u.test(edgeAfter))
       ) {
         continue;
       }
+      const contextHasWordChar = prefixMatchedWord || suffixMatchedWord;
+      const coversWholeInlineDocument =
+        inlineMap !== undefined &&
+        inlineStart === 0 &&
+        inlineEnd === inlineMap.text.length;
+      const coversWholePlainDocument =
+        !coversWholeInlineDocument &&
+        plainText.slice(0, start).trim().length === 0 &&
+        plainText.slice(end).trim().length === 0 &&
+        candidates.every((other) => other.start >= start && other.end <= end);
+      const matchesEntireSameSnapshot =
+        snapshotMatches &&
+        prefixEffectivelyEmpty &&
+        suffixEffectivelyEmpty &&
+        (coversWholeInlineDocument || coversWholePlainDocument);
       if (!contextHasWordChar && !matchesEntireSameSnapshot) {
         continue;
       }
+      isWholeInlineWrapper =
+        coversWholeInlineDocument &&
+        matchesEntireSameSnapshot &&
+        hasLegacyFenceEdge;
     }
 
     const contextScore = prefixScore + suffixScore;
     const score = contextScore + (caseExact ? 1 : 0);
     const directContextScore = directPrefixScore + directSuffixScore;
     const distance = Math.abs(start - anchor.startOffset);
-    const isWholeInlineWrapper =
-      coversWholeInlineDocument &&
-      matchesEntireSameSnapshot &&
-      hasLegacyFenceEdge;
 
     if (
       !foundCandidate ||
