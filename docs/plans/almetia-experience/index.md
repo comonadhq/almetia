@@ -98,12 +98,11 @@ Proof. `bun tooling/ui-tokens.ts --check && bun run boundaries:check && bun run 
 Depends on. M2.
 Blocks.
 - B12 Generate mobile Geist light and dark tokens (`TS` and `Swift`), isolate `@expo/ui/swift-ui` to `.ios.tsx`, and add Sign in with Apple. Lane. e. Brief. done. Ticket. 140.
-- B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B12. Brief. B13.md. Ticket. 141.
-- B14 Fix iOS Share target UUID, shared `classifySharedText`, `kind = 'image'` Document plus HEIC-to-JPEG Share, Android intent duplicates, and EAS checks. Lane. e. Depends on. B12. Brief. stub. Ticket. 142.
+- B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B12. Brief. done. Ticket. 141.
+- B14 Fix iOS Share target UUID, shared `classifySharedText`, `kind = 'image'` Document plus HEIC-to-JPEG Share, Android intent duplicates, and EAS checks. Lane. e. Depends on. B12. Brief. B14.md. Ticket. 142.
 
 ## Not yet specified
 
-- M4 (`B14`) block brief stays stubbed until its preceding block exits.
 - Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, Apple Sign-In service ID, physical iPhone signing, and Apple TestFlight remain at owner gates.
 
 ## Premises
