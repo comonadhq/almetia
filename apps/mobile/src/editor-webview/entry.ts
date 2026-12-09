@@ -1,8 +1,15 @@
 import { Editor, Extension, type JSONContent } from "@tiptap/core";
 import { TableKit } from "@tiptap/extension-table/kit";
 import { Markdown } from "@tiptap/markdown";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { EditorState, Plugin, PluginKey } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
+
+export function resetEditorStateHistory(state: EditorState): EditorState {
+  return EditorState.create({
+    doc: state.doc,
+    plugins: state.plugins,
+  });
+}
 
 interface MobileGeistColorsPayload {
   readonly surface: string;
@@ -284,7 +291,10 @@ function bootstrap(): void {
   });
   editorRef = editor;
 
-  const setMarkdownSafely = (markdown: string): void => {
+  const setMarkdownSafely = (
+    markdown: string,
+    options?: { readonly resetHistory?: boolean },
+  ): void => {
     isProgrammaticSync = true;
     try {
       if (editor.markdown !== undefined) {
@@ -296,6 +306,9 @@ function bootstrap(): void {
           emitUpdate: false,
         });
       }
+      if (options?.resetHistory === true) {
+        editor.view.updateState(resetEditorStateHistory(editor.state));
+      }
       lastMarkdown = editor.getMarkdown();
       syncPlaceholderClass(editor);
       emitSelection(editor);
@@ -305,7 +318,7 @@ function bootstrap(): void {
     }
   };
 
-  setMarkdownSafely(config.initialMarkdown);
+  setMarkdownSafely(config.initialMarkdown, { resetHistory: true });
 
   rootEl.addEventListener("click", (event) => {
     const target = event.target;
@@ -330,9 +343,10 @@ function bootstrap(): void {
     }
     if (cmd.type === "sync" && typeof cmd.markdown === "string") {
       const nextKey = cmd.documentKey ?? currentDocKey;
-      if (nextKey !== currentDocKey || cmd.markdown !== lastMarkdown) {
+      const docChanged = nextKey !== currentDocKey;
+      if (docChanged || cmd.markdown !== lastMarkdown) {
         currentDocKey = nextKey;
-        setMarkdownSafely(cmd.markdown);
+        setMarkdownSafely(cmd.markdown, { resetHistory: docChanged });
       }
       return;
     }
@@ -419,8 +433,10 @@ function bootstrap(): void {
   post({ type: "ready" });
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", bootstrap, { once: true });
-} else {
-  bootstrap();
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap, { once: true });
+  } else {
+    bootstrap();
+  }
 }

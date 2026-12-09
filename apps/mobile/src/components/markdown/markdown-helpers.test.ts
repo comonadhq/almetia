@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { getSchema } from "@tiptap/core";
 import { TableKit } from "@tiptap/extension-table/kit";
 import { Markdown, MarkdownManager } from "@tiptap/markdown";
+import { history, undo, undoDepth } from "@tiptap/pm/history";
+import { EditorState } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
+import { resetEditorStateHistory } from "@/editor-webview/entry";
 import { GEIST_MOBILE_TOKENS } from "@/theme/geist-tokens.generated";
 import {
   buildMobileTiptapWebViewHtml,
@@ -311,5 +315,23 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     expect(defs.get("ref")).toBe("https://almetia.com/guide");
     expect(defs.get("img")).toBe(`almetia-media:${MEDIA_UUID}`);
     expect(transformMarkdownUrl(defs.get("evil") ?? "")).toBe("");
+  });
+
+  test("resets ProseMirror undo history when switching documents in the WebView editor [criterion:B13-MD-2]", () => {
+    const schema = getSchema([StarterKit]);
+    let state = EditorState.create({
+      schema,
+      plugins: [history()],
+    });
+    state = state.apply(state.tr.insertText("First reflection draft"));
+    expect(undoDepth(state)).toBeGreaterThan(0);
+
+    const clearedDoc = state.apply(state.tr.delete(0, state.doc.content.size));
+    expect(undoDepth(clearedDoc)).toBeGreaterThan(0);
+
+    const fresh = resetEditorStateHistory(clearedDoc);
+    expect(undoDepth(fresh)).toBe(0);
+    expect(undo(fresh)).toBe(false);
+    expect(fresh.doc.textContent).toBe("");
   });
 });
