@@ -16,7 +16,7 @@ export default function TermsPage() {
     <article className="mx-auto max-w-3xl px-6 py-16 sm:py-20">
       <header className="border-b border-border pb-8">
         <p className="font-mono text-xs uppercase tracking-wider text-evergreen">
-          Legal Pilot Draft · Updated December 2, 2026
+          Legal · Updated December 9, 2026
         </p>
         <h1 className="mt-3 font-serif text-4xl font-medium tracking-tight text-foreground">
           Terms of Service
@@ -25,14 +25,6 @@ export default function TermsPage() {
           These terms govern your access to Almetia, provided by Comonad
           (comonad.co.uk). By creating an account or using the service, you
           agree to these terms.
-        </p>
-        <p
-          role="note"
-          className="mt-4 rounded-md border border-border bg-muted/40 px-4 py-3 text-xs leading-relaxed text-muted-foreground"
-        >
-          <strong className="text-foreground">Pilot Draft Notice:</strong> These
-          terms of service are drafted for the paid pilot release and await
-          final legal counsel sign-off prior to general availability.
         </p>
       </header>
 
