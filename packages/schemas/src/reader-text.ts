@@ -3066,6 +3066,9 @@ export function resolveHighlightAnchor(
     !prefixEffectivelyEmpty && /[\p{L}\p{N}]/u.test(strippedFencePrefixRaw);
   const suffixExpectedWord =
     !suffixEffectivelyEmpty && /[\p{L}\p{N}]/u.test(strippedFenceSuffixRaw);
+  const hasLegacyFenceEdge =
+    (prefixEffectivelyEmpty && anchor.prefix.length > 0) ||
+    (suffixEffectivelyEmpty && anchor.suffix.length > 0);
   const maxPrefixContext = Math.max(
     anchor.prefix.length,
     projectedPrefix.length,
@@ -3084,6 +3087,7 @@ export function resolveHighlightAnchor(
   let bestEnd = candidates[0]?.end ?? bestStart;
   let bestScore = -1;
   let bestMigrated = true;
+  let bestWholeInlineWrapper = false;
   let bestDirectContextScore = -1;
   let bestDistance = Number.POSITIVE_INFINITY;
 
@@ -3111,6 +3115,23 @@ export function resolveHighlightAnchor(
             : maxSuffixContext + 2),
       ),
     );
+    const inlineBeforeSlice =
+      inlineMigrated !== null && inlineStart !== undefined
+        ? inlineMigrated.text.slice(
+            Math.max(0, inlineStart - (maxPrefixContext * 2 + 16)),
+            inlineStart,
+          )
+        : undefined;
+    const inlineAfterSlice =
+      inlineMigrated !== null && inlineEnd !== undefined
+        ? inlineMigrated.text.slice(
+            inlineEnd,
+            Math.min(
+              inlineMigrated.text.length,
+              inlineEnd + (maxSuffixContext * 2 + 16),
+            ),
+          )
+        : undefined;
     const directPrefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
     let prefixScore = directPrefixScore;
     let prefixMatchedWord = hasWholeWordInPrefixMatch(
@@ -3143,16 +3164,12 @@ export function resolveHighlightAnchor(
         considerPrefix(anchor.prefix, flatBefore);
         considerPrefix(strippedFencePrefixRaw, flatBefore);
       }
-      if (inlineMigrated !== null && inlineStart !== undefined) {
-        const inlineBefore = inlineMigrated.text.slice(
-          Math.max(0, inlineStart - (maxPrefixContext * 2 + 16)),
-          inlineStart,
-        );
-        considerPrefix(anchor.prefix, inlineBefore);
-        considerPrefix(projectedPrefix, inlineBefore);
-        considerPrefix(strippedFencePrefixRaw, inlineBefore);
-        if (anchor.prefix.endsWith("\n") && inlineBefore.endsWith("\n")) {
-          const inlineBeforeTrimmed = inlineBefore.replace(/\n+$/, "");
+      if (inlineBeforeSlice !== undefined) {
+        considerPrefix(anchor.prefix, inlineBeforeSlice);
+        considerPrefix(projectedPrefix, inlineBeforeSlice);
+        considerPrefix(strippedFencePrefixRaw, inlineBeforeSlice);
+        if (anchor.prefix.endsWith("\n") && inlineBeforeSlice.endsWith("\n")) {
+          const inlineBeforeTrimmed = inlineBeforeSlice.replace(/\n+$/, "");
           considerPrefix(projectedPrefix, inlineBeforeTrimmed);
           considerPrefix(strippedFencePrefix, inlineBeforeTrimmed);
         }
@@ -3196,19 +3213,15 @@ export function resolveHighlightAnchor(
         considerSuffix(anchor.suffix, flatAfter);
         considerSuffix(strippedFenceSuffixRaw, flatAfter);
       }
-      if (inlineMigrated !== null && inlineEnd !== undefined) {
-        const inlineAfter = inlineMigrated.text.slice(
-          inlineEnd,
-          Math.min(
-            inlineMigrated.text.length,
-            inlineEnd + (maxSuffixContext * 2 + 16),
-          ),
-        );
-        considerSuffix(anchor.suffix, inlineAfter);
-        considerSuffix(projectedSuffix, inlineAfter);
-        considerSuffix(strippedFenceSuffixRaw, inlineAfter);
-        if (anchor.suffix.startsWith("\n") && inlineAfter.startsWith("\n")) {
-          const inlineAfterTrimmed = inlineAfter.replace(/^\n+/, "");
+      if (inlineAfterSlice !== undefined) {
+        considerSuffix(anchor.suffix, inlineAfterSlice);
+        considerSuffix(projectedSuffix, inlineAfterSlice);
+        considerSuffix(strippedFenceSuffixRaw, inlineAfterSlice);
+        if (
+          anchor.suffix.startsWith("\n") &&
+          inlineAfterSlice.startsWith("\n")
+        ) {
+          const inlineAfterTrimmed = inlineAfterSlice.replace(/^\n+/, "");
           considerSuffix(projectedSuffix, inlineAfterTrimmed);
           considerSuffix(strippedFenceSuffix, inlineAfterTrimmed);
         }
@@ -3221,6 +3234,19 @@ export function resolveHighlightAnchor(
     }
 
     const contextHasWordChar = prefixMatchedWord || suffixMatchedWord;
+    const coversWholeDocument =
+      (plainText.slice(0, start).trim().length === 0 &&
+        plainText.slice(end).trim().length === 0) ||
+      (migrationKind === "inline" &&
+        inlineMigrated !== null &&
+        inlineStart === 0 &&
+        inlineEnd === inlineMigrated.text.length);
+    const matchesEntireSameSnapshot =
+      snapshotMatches &&
+      prefixEffectivelyEmpty &&
+      suffixEffectivelyEmpty &&
+      coversWholeDocument &&
+      candidates.every((other) => other.start >= start && other.end <= end);
 
     if (migrated) {
       const splitsLeadingWord =
@@ -3235,30 +3261,29 @@ export function resolveHighlightAnchor(
         continue;
       }
       if (migrationKind === "flattened" || migrationKind === "inline") {
+        const edgeBefore =
+          migrationKind === "inline" && inlineBeforeSlice !== undefined
+            ? inlineBeforeSlice
+            : beforeSlice;
+        const edgeAfter =
+          migrationKind === "inline" && inlineAfterSlice !== undefined
+            ? inlineAfterSlice
+            : afterSlice;
         if (
           (prefixExpectedWord && !prefixMatchedWord) ||
           (suffixExpectedWord && !suffixMatchedWord) ||
           (prefixEffectivelyEmpty &&
             anchor.prefix.length > 0 &&
-            /[\p{L}\p{N}]/u.test(beforeSlice)) ||
+            /[\p{L}\p{N}]/u.test(edgeBefore)) ||
           (suffixEffectivelyEmpty &&
             anchor.suffix.length > 0 &&
-            /[\p{L}\p{N}]/u.test(afterSlice))
+            /[\p{L}\p{N}]/u.test(edgeAfter))
         ) {
           continue;
         }
       }
-      if (!contextHasWordChar) {
-        const matchesEntireSameSnapshot =
-          snapshotMatches &&
-          prefixEffectivelyEmpty &&
-          suffixEffectivelyEmpty &&
-          candidates.length === 1 &&
-          plainText.slice(0, start).trim().length === 0 &&
-          plainText.slice(end).trim().length === 0;
-        if (!matchesEntireSameSnapshot) {
-          continue;
-        }
+      if (!contextHasWordChar && !matchesEntireSameSnapshot) {
+        continue;
       }
     }
 
@@ -3266,29 +3291,46 @@ export function resolveHighlightAnchor(
     const score = contextScore + (caseExact ? 1 : 0);
     const directContextScore = directPrefixScore + directSuffixScore;
     const distance = Math.abs(start - anchor.startOffset);
+    const isWholeInlineWrapper =
+      migrationKind === "inline" &&
+      matchesEntireSameSnapshot &&
+      hasLegacyFenceEdge;
+    const wrapsBest =
+      isWholeInlineWrapper &&
+      !bestWholeInlineWrapper &&
+      start <= bestStart &&
+      bestEnd <= end &&
+      (start < bestStart || end > bestEnd);
+    const wrappedByBest =
+      bestWholeInlineWrapper &&
+      !isWholeInlineWrapper &&
+      bestStart <= start &&
+      end <= bestEnd &&
+      (bestStart < start || bestEnd > end);
 
     if (
       !foundCandidate ||
       score > bestScore ||
-      (score === bestScore && !migrated && bestMigrated) ||
+      (score === bestScore && wrapsBest) ||
       (score === bestScore &&
-        migrated === bestMigrated &&
-        directContextScore > bestDirectContextScore) ||
-      (score === bestScore &&
-        migrated === bestMigrated &&
-        directContextScore === bestDirectContextScore &&
-        distance < bestDistance) ||
-      (score === bestScore &&
-        migrated === bestMigrated &&
-        directContextScore === bestDirectContextScore &&
-        distance === bestDistance &&
-        start < bestStart)
+        !wrappedByBest &&
+        ((!migrated && bestMigrated) ||
+          (migrated === bestMigrated &&
+            directContextScore > bestDirectContextScore) ||
+          (migrated === bestMigrated &&
+            directContextScore === bestDirectContextScore &&
+            distance < bestDistance) ||
+          (migrated === bestMigrated &&
+            directContextScore === bestDirectContextScore &&
+            distance === bestDistance &&
+            start < bestStart)))
     ) {
       foundCandidate = true;
       bestStart = start;
       bestEnd = end;
       bestScore = score;
       bestMigrated = migrated;
+      bestWholeInlineWrapper = isWholeInlineWrapper;
       bestDirectContextScore = directContextScore;
       bestDistance = distance;
     }

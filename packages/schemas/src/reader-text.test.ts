@@ -1651,6 +1651,79 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const soleFenceTrailingEmptyImg = projectMarkdownToReaderText(
+      [
+        "- ~~~sh",
+        "  echo **hello** ![](https://example.com/x.png)",
+        "  ~~~",
+      ].join("\n"),
+    );
+    const legacyTrailingImgAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\necho hello",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\necho hello".length,
+    });
+    expect(legacyTrailingImgAnchor.ok).toBe(true);
+    if (legacyTrailingImgAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleFenceTrailingEmptyImg.plainText,
+        legacyTrailingImgAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(14);
+        expect(resolved.exact).toBe("echo **hello**");
+      }
+    }
+
+    const soleFenceLeadingEmptyImg = projectMarkdownToReaderText(
+      [
+        "- ~~~sh",
+        "  ![](https://example.com/x.png) echo **hello**",
+        "  ~~~",
+      ].join("\n"),
+    );
+    if (legacyTrailingImgAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleFenceLeadingEmptyImg.plainText,
+        legacyTrailingImgAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(31);
+        expect(resolved.endOffset).toBe(45);
+        expect(resolved.exact).toBe("echo **hello**");
+      }
+    }
+
+    const soleFenceBoldOnly = projectMarkdownToReaderText(
+      ["- ~~~sh", "  **hello**", "  ~~~"].join("\n"),
+    );
+    const legacySoleBoldAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\nhello",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\nhello".length,
+    });
+    expect(legacySoleBoldAnchor.ok).toBe(true);
+    if (legacySoleBoldAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleFenceBoldOnly.plainText,
+        legacySoleBoldAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(9);
+        expect(resolved.exact).toBe("**hello**");
+      }
+    }
+
     const inlineCodeVsProseHello = projectMarkdownToReaderText(
       ["- ~~~sh", "  echo **hello**", "  ~~~", "", "hello"].join("\n"),
     );
