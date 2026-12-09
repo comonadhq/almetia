@@ -235,6 +235,58 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       },
     ]);
 
+    const separateUrlOps: unknown[] = [];
+    const separateUrlRes = await saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Knowledge compounds when you revisit highlights.",
+        title: "Spaced Repetition",
+        sourceUrl: "https://example.com/spaced-repetition",
+      },
+      idempotencyKey: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa09",
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "jwt-ok",
+      userId: "user-android",
+      spaceId: SPACE_A,
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        separateUrlOps.push(...body.ops);
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa09",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: "99999999-9999-4999-8999-999999999909",
+              },
+            ],
+            serverTime: "2026-12-09T12:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(separateUrlRes.mode).toBe("uploaded");
+    expect(separateUrlOps).toEqual([
+      {
+        clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa09",
+        kind: "highlight.standalone.create",
+        text: "Knowledge compounds when you revisit highlights.",
+        provenance: "unverified",
+        attributedWork: "Spaced Repetition",
+        attributedUrl: "https://example.com/spaced-repetition",
+      },
+    ]);
+
+    const shareScreenSource = readFileSync(
+      path.resolve(import.meta.dir, "../../app/share.tsx"),
+      "utf8",
+    );
+    expect(shareScreenSource).toContain("setSourceUrl(draft.sourceUrl)");
+
     const offlineUrlRes = await saveSharedContent({
       payload: {
         kind: "text",

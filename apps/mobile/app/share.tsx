@@ -210,6 +210,7 @@ export default function ShareExtensionScreen() {
   );
   const [title, setTitle] = useState("");
   const [noteOrCaption, setNoteOrCaption] = useState("");
+  const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [imageFile, setImageFile] = useState<ShareIntentImageFile | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
     null,
@@ -241,6 +242,7 @@ export default function ShareExtensionScreen() {
       setRawText("");
       setTitle(draft.title);
       setNoteOrCaption(draft.caption);
+      setSourceUrl(null);
       return;
     }
     if (draft.kind === "url") {
@@ -248,6 +250,7 @@ export default function ShareExtensionScreen() {
       setRawText(draft.url);
       setTitle(draft.title);
       setNoteOrCaption("");
+      setSourceUrl(null);
       return;
     }
     if (draft.kind === "passage") {
@@ -255,6 +258,7 @@ export default function ShareExtensionScreen() {
       setRawText(draft.text);
       setTitle(draft.sourceTitle);
       setNoteOrCaption("");
+      setSourceUrl(draft.sourceUrl);
     }
   }, [guard, hasShareIntent, intentFingerprint, shareIntent]);
 
@@ -299,6 +303,7 @@ export default function ShareExtensionScreen() {
               rawText,
               title,
               note: noteOrCaption,
+              sourceUrl,
               projectId: selectedProjectId,
             };
 

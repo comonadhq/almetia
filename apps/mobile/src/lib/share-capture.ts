@@ -21,7 +21,7 @@ import {
   drainPendingAppGroupShares,
   type SerializedShareDrainOptions,
 } from "./mobile-sync";
-import { classifySharedText } from "./share-classify";
+import { classifySharedText, parseBareHttpUrl } from "./share-classify";
 import {
   type AppGroupFileBackend,
   drainAppGroupShareQueue,
@@ -329,6 +329,7 @@ export type SharedContentPayload =
       readonly rawText: string;
       readonly title?: string | null;
       readonly note?: string | null;
+      readonly sourceUrl?: string | null;
       readonly projectId?: string | null;
     }
   | {
@@ -504,6 +505,13 @@ export async function saveSharedContent(
       fallbackToInbox: true,
     };
   } else {
+    const fallbackSourceUrl =
+      options.payload.sourceUrl !== undefined &&
+      options.payload.sourceUrl !== null &&
+      options.payload.sourceUrl.trim().length > 0
+        ? parseBareHttpUrl(options.payload.sourceUrl)
+        : null;
+    const attributedUrl = classified.sourceUrl ?? fallbackSourceUrl;
     candidateOp = {
       clientOpId: opId,
       kind: "highlight.standalone.create",
@@ -513,9 +521,7 @@ export async function saveSharedContent(
       ...(trimmedTitle.length > 0
         ? { attributedWork: trimmedTitle.slice(0, 512) }
         : {}),
-      ...(classified.sourceUrl !== null
-        ? { attributedUrl: classified.sourceUrl }
-        : {}),
+      ...(attributedUrl !== null ? { attributedUrl } : {}),
       ...(projectId !== undefined ? { projectId, fallbackToInbox: true } : {}),
     };
   }
