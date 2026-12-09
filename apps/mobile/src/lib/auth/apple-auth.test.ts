@@ -153,12 +153,17 @@ describe("Sign in with Apple mobile flow [control:b12-apple-auth] [criterion:B12
     ).rejects.toThrow("Invalid Apple token");
   });
 
-  test("formats signed-in account label safely when Apple omits email", () => {
-    expect(formatSignedInAccountLabel("reader@example.com")).toBe(
+  test("formats signed-in account label safely when email is omitted", () => {
+    expect(formatSignedInAccountLabel("reader@example.com", "apple")).toBe(
       "reader@example.com",
     );
-    expect(formatSignedInAccountLabel("   ")).toBe("Signed in with Apple");
-    expect(formatSignedInAccountLabel(null)).toBe("Signed in with Apple");
-    expect(formatSignedInAccountLabel(undefined)).toBe("Signed in with Apple");
+    expect(formatSignedInAccountLabel("   ", "apple")).toBe(
+      "Signed in with Apple",
+    );
+    expect(formatSignedInAccountLabel(null, "apple")).toBe(
+      "Signed in with Apple",
+    );
+    expect(formatSignedInAccountLabel(undefined, "google")).toBe("Signed in");
+    expect(formatSignedInAccountLabel(null)).toBe("Signed in");
   });
 });

@@ -241,10 +241,7 @@ export async function signInWithMobileApple(): Promise<Session | null> {
       Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, rawNonce),
     requestCredential: ({ nonce }) =>
       AppleAuthentication.signInAsync({
-        requestedScopes: [
-          AppleAuthentication.AppleAuthenticationScope.FULL_NAME,
-          AppleAuthentication.AppleAuthenticationScope.EMAIL,
-        ],
+        requestedScopes: [AppleAuthentication.AppleAuthenticationScope.EMAIL],
         nonce,
       }),
     signInWithIdToken: async ({ provider, token, nonce }) => {

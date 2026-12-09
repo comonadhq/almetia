@@ -1,5 +1,5 @@
 import { useRouter } from "expo-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Alert,
   Pressable,
@@ -34,6 +34,7 @@ export default function MobileLoginScreen() {
   const [code, setCode] = useState("");
   const [awaitingCode, setAwaitingCode] = useState(false);
   const [busy, setBusy] = useState(false);
+  const authInFlightRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -55,6 +56,8 @@ export default function MobileLoginScreen() {
   }
 
   async function handleApple() {
+    if (authInFlightRef.current || !configured) return;
+    authInFlightRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -66,11 +69,14 @@ export default function MobileLoginScreen() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Apple sign-in failed");
     } finally {
+      authInFlightRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleGoogle() {
+    if (authInFlightRef.current || !configured) return;
+    authInFlightRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -82,6 +88,7 @@ export default function MobileLoginScreen() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Google sign-in failed");
     } finally {
+      authInFlightRef.current = false;
       setBusy(false);
     }
   }
@@ -232,7 +239,12 @@ export default function MobileLoginScreen() {
             Signed in
           </Text>
           <Text style={[styles.subtitle, { color: tokens.colors.textMuted }]}>
-            {formatSignedInAccountLabel(userEmail)}
+            {formatSignedInAccountLabel(
+              userEmail,
+              typeof session.user.app_metadata.provider === "string"
+                ? session.user.app_metadata.provider
+                : null,
+            )}
           </Text>
           {notice ? (
             <Text style={[styles.notice, { color: tokens.colors.success }]}>

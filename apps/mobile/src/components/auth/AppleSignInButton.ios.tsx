@@ -37,6 +37,10 @@ export function AppleSignInButton(props: AppleSignInButtonProps) {
   return (
     <View
       pointerEvents={props.disabled ? "none" : "auto"}
+      accessibilityElementsHidden={props.disabled}
+      importantForAccessibility={
+        props.disabled ? "no-hide-descendants" : "auto"
+      }
       style={props.disabled ? styles.disabled : undefined}
     >
       <AppleAuthentication.AppleAuthenticationButton
@@ -51,7 +55,11 @@ export function AppleSignInButton(props: AppleSignInButtonProps) {
           styles.button,
           { height: Math.max(44, tokens.controlHeight.lg) },
         ]}
-        onPress={props.onPress}
+        onPress={() => {
+          if (!props.disabled) {
+            props.onPress();
+          }
+        }}
       />
     </View>
   );

@@ -54,12 +54,13 @@ export function isAppleAuthCancelledError(error: unknown): boolean {
 
 export function formatSignedInAccountLabel(
   email: string | null | undefined,
+  provider?: string | null,
 ): string {
   const trimmed = email?.trim();
   if (trimmed !== undefined && trimmed.length > 0) {
     return trimmed;
   }
-  return "Signed in with Apple";
+  return provider === "apple" ? "Signed in with Apple" : "Signed in";
 }
 
 export async function signInWithAppleToken<TSession>(
