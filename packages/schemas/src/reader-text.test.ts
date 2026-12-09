@@ -1724,6 +1724,57 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const soleFenceImageUrlOverlap = projectMarkdownToReaderText(
+      ["- ~~~sh", "  ![](https://hello.test/x) **hello**", "  ~~~"].join("\n"),
+    );
+    if (legacySoleBoldAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleFenceImageUrlOverlap.plainText,
+        legacySoleBoldAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(26);
+        expect(resolved.endOffset).toBe(35);
+        expect(resolved.exact).toBe("**hello**");
+      }
+    }
+
+    const soleFenceLinkUrlOverlap = projectMarkdownToReaderText(
+      ["- ~~~sh", "  [hello](https://hello.test/x)", "  ~~~"].join("\n"),
+    );
+    if (legacySoleBoldAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleFenceLinkUrlOverlap.plainText,
+        legacySoleBoldAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(29);
+        expect(resolved.exact).toBe("[hello](https://hello.test/x)");
+      }
+    }
+
+    const soleFencePlainImageUrlOverlap = projectMarkdownToReaderText(
+      ["- ~~~sh", "  ![](https://hello.test/x) hello", "  ~~~"].join("\n"),
+    );
+    if (legacySoleBoldAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleFencePlainImageUrlOverlap.plainText,
+        legacySoleBoldAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(26);
+        expect(resolved.endOffset).toBe(31);
+        expect(resolved.exact).toBe("hello");
+      }
+    }
+
     const inlineCodeVsProseHello = projectMarkdownToReaderText(
       ["- ~~~sh", "  echo **hello**", "  ~~~", "", "hello"].join("\n"),
     );

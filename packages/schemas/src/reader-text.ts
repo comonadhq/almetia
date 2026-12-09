@@ -3236,19 +3236,19 @@ export function resolveHighlightAnchor(
     }
 
     const contextHasWordChar = prefixMatchedWord || suffixMatchedWord;
-    const coversWholeDocument =
-      (plainText.slice(0, start).trim().length === 0 &&
-        plainText.slice(end).trim().length === 0) ||
-      (migrationKind === "inline" &&
-        inlineMigrated !== null &&
-        inlineStart === 0 &&
-        inlineEnd === inlineMigrated.text.length);
+    const coversWholeInlineDocument =
+      inlineMigrated !== null &&
+      inlineStart === 0 &&
+      inlineEnd === inlineMigrated.text.length;
+    const coversWholePlainDocument =
+      plainText.slice(0, start).trim().length === 0 &&
+      plainText.slice(end).trim().length === 0 &&
+      candidates.every((other) => other.start >= start && other.end <= end);
     const matchesEntireSameSnapshot =
       snapshotMatches &&
       prefixEffectivelyEmpty &&
       suffixEffectivelyEmpty &&
-      coversWholeDocument &&
-      candidates.every((other) => other.start >= start && other.end <= end);
+      (coversWholeInlineDocument || coversWholePlainDocument);
 
     if (migrated) {
       const splitsLeadingWord =
@@ -3294,28 +3294,18 @@ export function resolveHighlightAnchor(
     const directContextScore = directPrefixScore + directSuffixScore;
     const distance = Math.abs(start - anchor.startOffset);
     const isWholeInlineWrapper =
-      migrationKind === "inline" &&
+      coversWholeInlineDocument &&
       matchesEntireSameSnapshot &&
       hasLegacyFenceEdge;
-    const wrapsBest =
-      isWholeInlineWrapper &&
-      !bestWholeInlineWrapper &&
-      start <= bestStart &&
-      bestEnd <= end &&
-      (start < bestStart || end > bestEnd);
-    const wrappedByBest =
-      bestWholeInlineWrapper &&
-      !isWholeInlineWrapper &&
-      bestStart <= start &&
-      end <= bestEnd &&
-      (bestStart < start || bestEnd > end);
 
     if (
       !foundCandidate ||
       score > bestScore ||
-      (score === bestScore && wrapsBest) ||
       (score === bestScore &&
-        !wrappedByBest &&
+        isWholeInlineWrapper &&
+        !bestWholeInlineWrapper) ||
+      (score === bestScore &&
+        isWholeInlineWrapper === bestWholeInlineWrapper &&
         ((!migrated && bestMigrated) ||
           (migrated === bestMigrated &&
             directContextScore > bestDirectContextScore) ||
