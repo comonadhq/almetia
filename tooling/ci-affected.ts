@@ -50,6 +50,8 @@ const RESOLVE_CANDIDATES = [
   "/index.ios.tsx",
   "/index.android.ts",
   "/index.android.tsx",
+  "/index.native.ts",
+  "/index.native.tsx",
   "/index.js",
   "/index.mjs",
   "/index.cjs",

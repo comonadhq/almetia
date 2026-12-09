@@ -54,6 +54,14 @@ describe("Geist UI tokens", () => {
         "apps/docs/src",
         "apps/extension/src",
         "apps/extension/public",
+        "apps/mobile/app/_layout.tsx",
+        "apps/mobile/app/login.tsx",
+        "apps/mobile/app/auth/callback.tsx",
+        "apps/mobile/app/(tabs)/_layout.tsx",
+        "apps/mobile/src/theme/theme-context.tsx",
+        "apps/mobile/src/theme/theme-preference.ts",
+        "apps/mobile/src/ui/native",
+        "apps/mobile/src/components/auth",
       ]),
     ).toEqual([]);
   });

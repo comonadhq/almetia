@@ -220,10 +220,3 @@ export interface MobileThemeTokens {
     readonly lg: number;
   };
 }
-
-export interface GeneratedMobileTokensModule {
-  readonly GEIST_MOBILE_TOKENS: Readonly<
-    Record<MobileColorScheme, MobileThemeTokens>
-  >;
-  readonly GEIST_TOKENS_HASH: string;
-}

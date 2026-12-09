@@ -530,6 +530,16 @@ describe("tooling/ci-affected", () => {
     expect(iosWidget.dbFiles).toContain("tooling/boundaries.test.ts");
     expect(iosWidget.unitFiles).toContain("apps/mobile/src/lib/mobile.test.ts");
 
+    const widgetImporters = graph.reverseImportGraph.get(
+      "apps/mobile/widgets/daily-recall.ios.tsx",
+    );
+    expect(widgetImporters?.has("apps/mobile/src/lib/auth/supabase.ts")).toBe(
+      true,
+    );
+    expect(
+      widgetImporters?.has("apps/mobile/src/lib/sync-active-space.ts"),
+    ).toBe(true);
+
     const loginScreen = selectAffectedTests({
       eventName: "pull_request",
       changedFiles: ["apps/mobile/app/login.tsx"],

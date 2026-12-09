@@ -42,7 +42,7 @@ describe("boundaries:check [control:boundary-no-effect-in-clients]", () => {
 
       writeFileSync(
         join(dir, "apps/mobile/src/ui/native/leak.tsx"),
-        'import { Host } from "@expo/ui/swift-ui";\nimport { font } from "@expo/ui/swift-ui/modifiers";\nexport const bad = [Host, font];\n',
+        'import { Host } from "@expo/ui/swift-ui";\nimport { font } from "@expo/ui/swift-ui/modifiers";\nconst cjs = require("@expo/ui/swift-ui");\nexport const bad = [Host, font, cjs];\n',
         "utf8",
       );
       const verdict = checkBoundaries(dir);
@@ -60,6 +60,10 @@ describe("boundaries:check [control:boundary-no-effect-in-clients]", () => {
         {
           file: "apps/mobile/src/ui/native/leak.tsx",
           specifier: "@expo/ui/swift-ui/modifiers",
+        },
+        {
+          file: "apps/mobile/src/ui/native/leak.tsx",
+          specifier: "@expo/ui/swift-ui",
         },
       ]);
     } finally {

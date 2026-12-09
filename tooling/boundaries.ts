@@ -22,7 +22,7 @@ const FORBIDDEN_CLIENT_IMPORTS = [
 const IOS_ONLY_SWIFT_UI_IMPORT = /^@expo\/ui\/swift-ui(?:\/|$)/;
 
 const IMPORT_RE =
-  /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
+  /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|(?:import|require)\(\s*["']([^"']+)["']\s*\)/g;
 
 export interface BoundaryViolation {
   readonly file: string;

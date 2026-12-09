@@ -10,6 +10,7 @@ import {
 import { dirname, join, relative, resolve } from "node:path";
 import {
   GEIST_TOKENS,
+  type GeistColorKey,
   type HexColor,
   type MobileColorScheme,
   SEMANTIC_COLOR_ROLES,
@@ -263,26 +264,16 @@ export function renderTokenCss(tokens: ThemeTokens = GEIST_TOKENS): TokenCss {
   return `${sections.join("\n\n")}\n`;
 }
 
+function isSemanticColorRole(key: string): key is SemanticColorRole {
+  return Object.hasOwn(SEMANTIC_COLOR_ROLES, key);
+}
+
 const SEMANTIC_ROLE_ENTRIES: readonly (readonly [
   SemanticColorRole,
-  (typeof SEMANTIC_COLOR_ROLES)[SemanticColorRole],
-])[] = [
-  ["background", SEMANTIC_COLOR_ROLES.background],
-  ["surface", SEMANTIC_COLOR_ROLES.surface],
-  ["surfaceRaised", SEMANTIC_COLOR_ROLES.surfaceRaised],
-  ["border", SEMANTIC_COLOR_ROLES.border],
-  ["separator", SEMANTIC_COLOR_ROLES.separator],
-  ["text", SEMANTIC_COLOR_ROLES.text],
-  ["textMuted", SEMANTIC_COLOR_ROLES.textMuted],
-  ["textFaint", SEMANTIC_COLOR_ROLES.textFaint],
-  ["accent", SEMANTIC_COLOR_ROLES.accent],
-  ["onAccent", SEMANTIC_COLOR_ROLES.onAccent],
-  ["danger", SEMANTIC_COLOR_ROLES.danger],
-  ["warning", SEMANTIC_COLOR_ROLES.warning],
-  ["success", SEMANTIC_COLOR_ROLES.success],
-  ["focus", SEMANTIC_COLOR_ROLES.focus],
-  ["scrim", SEMANTIC_COLOR_ROLES.scrim],
-];
+  GeistColorKey,
+])[] = Object.keys(SEMANTIC_COLOR_ROLES)
+  .filter(isSemanticColorRole)
+  .map((role) => [role, SEMANTIC_COLOR_ROLES[role]]);
 
 function renderMobileSchemeLiteral(
   tokens: ThemeTokens,
