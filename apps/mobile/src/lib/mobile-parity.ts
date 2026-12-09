@@ -861,6 +861,98 @@ export function readVerifiedMobileProjectDetailView(
   };
 }
 
+export function reloadVerifiedMobileProjectDetailView(
+  params: MobileAuthScopeParams & {
+    readonly projectId: string;
+    readonly trackedDraftName?: string | null | undefined;
+    readonly onReplaceRoute?: ((nextProjectId: string) => void) | undefined;
+  },
+): {
+  readonly projectId: string;
+  readonly replacedRoute: boolean;
+  readonly detail: MobileProjectDetailView;
+} {
+  let cached: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cached ??= params.getStore();
+    return cached;
+  };
+  const scopeParams: MobileAuthScopeParams = {
+    sessionUserId: params.sessionUserId,
+    ...(params.previousUserId !== undefined
+      ? { previousUserId: params.previousUserId }
+      : {}),
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  };
+  const current = readVerifiedMobileProjectDetailView({
+    ...scopeParams,
+    projectId: params.projectId,
+  });
+  if (
+    !current.authorized ||
+    current.spaceId === null ||
+    current.project !== null
+  ) {
+    return {
+      projectId: params.projectId,
+      replacedRoute: false,
+      detail: current,
+    };
+  }
+
+  const store = getStoreOnce();
+  const mappedId = store.resolveCreatedProjectId(
+    current.spaceId,
+    params.projectId,
+  );
+  const candidateIds: string[] = [];
+  if (mappedId !== null && mappedId !== params.projectId) {
+    candidateIds.push(mappedId);
+  }
+  if (
+    candidateIds.length === 0 &&
+    params.trackedDraftName !== undefined &&
+    params.trackedDraftName !== null &&
+    params.trackedDraftName.trim().length > 0 &&
+    store.getOutboxItem(params.projectId) === null
+  ) {
+    const normalizedName = params.trackedDraftName.trim().toLowerCase();
+    const matched = store
+      .listProjects()
+      .find((entry) => entry.name.trim().toLowerCase() === normalizedName);
+    if (matched !== undefined && matched.id !== params.projectId) {
+      candidateIds.push(matched.id);
+    }
+  }
+
+  for (const nextProjectId of candidateIds) {
+    const remapped = readVerifiedMobileProjectDetailView({
+      ...scopeParams,
+      projectId: nextProjectId,
+    });
+    if (remapped.project !== null) {
+      params.onReplaceRoute?.(nextProjectId);
+      return {
+        projectId: nextProjectId,
+        replacedRoute: true,
+        detail: remapped,
+      };
+    }
+  }
+
+  return {
+    projectId: params.projectId,
+    replacedRoute: false,
+    detail: current,
+  };
+}
+
 function matchesSearchNeedle(
   needle: string,
   fields: readonly (string | null | undefined)[],

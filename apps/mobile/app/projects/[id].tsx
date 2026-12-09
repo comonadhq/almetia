@@ -1,4 +1,10 @@
-import { Link, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import {
+  Link,
+  Stack,
+  useFocusEffect,
+  useLocalSearchParams,
+  useRouter,
+} from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
@@ -19,18 +25,22 @@ import {
   queueMobileProjectItemsChange,
   queueMobileProjectLearningPause,
   queueMobileProjectUpdate,
-  readVerifiedMobileProjectDetailView,
+  reloadVerifiedMobileProjectDetailView,
 } from "@/lib/mobile-parity";
 import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
 import { useMobileTheme } from "@/theme/theme-context";
 
 export default function MobileProjectDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
   const projectId = typeof id === "string" ? id : "";
   const { session, userEmail } = useMobileAuth();
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
+  const activeProjectIdRef = useRef(projectId);
+  const trackedDraftNameRef = useRef<string | null>(null);
 
   const [detail, setDetail] = useState<MobileProjectDetailView | null>(null);
   const [editingDescription, setEditingDescription] = useState(false);
@@ -39,21 +49,40 @@ export default function MobileProjectDetailScreen() {
   const [docFilter, setDocFilter] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    sessionUserIdRef.current = sessionUserId;
-  }, [sessionUserId]);
+  const replaceActiveRoute = useCallback(
+    (nextProjectId: string) => {
+      activeProjectIdRef.current = nextProjectId;
+      trackedDraftNameRef.current = null;
+      router.replace({
+        pathname: "/projects/[id]",
+        params: { id: nextProjectId },
+      });
+    },
+    [router],
+  );
 
-  const reload = useCallback(() => {
-    if (projectId.length === 0) return;
-    const next = readVerifiedMobileProjectDetailView({
-      sessionUserId: sessionUserIdRef.current,
-      getStore: getMobileSpaceStore,
-      projectId,
-    });
-    setDetail(next);
-  }, [projectId]);
+  const reload = useCallback(
+    (overrideProjectId?: string) => {
+      const targetProjectId = overrideProjectId ?? activeProjectIdRef.current;
+      if (targetProjectId.length === 0) return;
+      const reloaded = reloadVerifiedMobileProjectDetailView({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+        projectId: targetProjectId,
+        trackedDraftName: trackedDraftNameRef.current,
+        onReplaceRoute: replaceActiveRoute,
+      });
+      if (reloaded.detail.project !== null) {
+        trackedDraftNameRef.current = reloaded.detail.project.isLocalDraft
+          ? reloaded.detail.project.name
+          : null;
+      }
+      setDetail(reloaded.detail);
+    },
+    [replaceActiveRoute],
+  );
 
-  useEffect(() => subscribeMobileSpaceView(reload), [reload]);
+  useEffect(() => subscribeMobileSpaceView(() => reload()), [reload]);
 
   useFocusEffect(
     useCallback(() => {
@@ -62,8 +91,15 @@ export default function MobileProjectDetailScreen() {
   );
 
   useEffect(() => {
-    reload();
-  }, [reload, sessionUserId]);
+    const sessionChanged = lastSessionUserIdRef.current !== sessionUserId;
+    lastSessionUserIdRef.current = sessionUserId;
+    sessionUserIdRef.current = sessionUserId;
+    if (sessionChanged || activeProjectIdRef.current !== projectId) {
+      activeProjectIdRef.current = projectId;
+      trackedDraftNameRef.current = null;
+    }
+    reload(projectId);
+  }, [projectId, reload, sessionUserId]);
 
   const project = detail?.project ?? null;
   const availableDocuments = detail?.availableDocuments;

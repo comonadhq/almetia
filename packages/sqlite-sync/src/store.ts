@@ -678,6 +678,20 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly updatedAt: string;
 }
 
+export interface AcknowledgeCreatedProjectOutboxItemParams {
+  readonly outboxId: string;
+  readonly clientOpId?: string | undefined;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly name: string;
+  readonly descriptionMarkdown: string;
+  readonly status: string;
+  readonly learningPaused: boolean;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+}
+
 export interface AcknowledgeLearningEnrolmentOutboxItemParams {
   readonly outboxId: string;
   readonly spaceId: string;
@@ -768,6 +782,10 @@ export interface LocalSpaceStore {
     input: EnqueueNoteDraftInput,
   ) => EnqueuedNoteDraft;
   readonly listProjects: () => readonly LocalProjectRow[];
+  readonly resolveCreatedProjectId: (
+    spaceId: string,
+    draftId: string,
+  ) => string | null;
   readonly listProjectItems: (
     projectId?: string,
   ) => readonly LocalProjectItemRow[];
@@ -831,6 +849,9 @@ export interface LocalSpaceStore {
   ) => AcknowledgedEntityRevision | null;
   readonly acknowledgeCreatedHighlightOutboxItem: (
     params: AcknowledgeCreatedHighlightOutboxItemParams,
+  ) => void;
+  readonly acknowledgeCreatedProjectOutboxItem: (
+    params: AcknowledgeCreatedProjectOutboxItemParams,
   ) => void;
   readonly acknowledgeLearningEnrolmentOutboxItem: (
     params: AcknowledgeLearningEnrolmentOutboxItemParams,
@@ -4008,6 +4029,19 @@ export function createLocalSpaceStore(
         )
         .map((row) => LocalProjectRowSchema.parse(row));
     },
+    resolveCreatedProjectId(spaceId, draftId) {
+      if (spaceId.length === 0 || draftId.length === 0) {
+        return null;
+      }
+      const rows = driver.all(
+        "select value from sync_meta where key = ? limit 1",
+        [`created_project_alias:${spaceId}:${draftId}`],
+      );
+      const first = rows[0];
+      if (first === undefined) return null;
+      const value = MetaRowSchema.parse(first).value;
+      return value.length > 0 ? value : null;
+    },
     searchLocalSpace(rawQuery, limit = 25) {
       const trimmed = rawQuery.trim();
       if (trimmed.length === 0 || limit <= 0) {
@@ -4639,6 +4673,55 @@ export function createLocalSpaceStore(
             params.updatedAt,
           ],
         );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeCreatedProjectOutboxItem(params) {
+      driver.transaction(() => {
+        driver.run(
+          `insert into projects (
+             id, space_id, name, description_markdown, status, learning_paused,
+             sync_seq, sync_xid, updated_at, deleted_at
+           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null)
+           on conflict(id) do update set
+             name = excluded.name,
+             description_markdown = excluded.description_markdown,
+             status = excluded.status,
+             learning_paused = excluded.learning_paused,
+             sync_seq = excluded.sync_seq,
+             sync_xid = excluded.sync_xid,
+             updated_at = excluded.updated_at,
+             deleted_at = excluded.deleted_at
+           where excluded.sync_xid > projects.sync_xid
+              or (excluded.sync_xid = projects.sync_xid and excluded.sync_seq >= projects.sync_seq)`,
+          [
+            params.entityId,
+            params.spaceId,
+            params.name,
+            params.descriptionMarkdown,
+            params.status,
+            params.learningPaused ? 1 : 0,
+            params.syncSeq,
+            params.syncXid,
+            params.updatedAt,
+          ],
+        );
+        if (params.spaceId.length > 0 && params.outboxId.length > 0) {
+          writeMeta(
+            `created_project_alias:${params.spaceId}:${params.outboxId}`,
+            params.entityId,
+          );
+          if (
+            params.clientOpId !== undefined &&
+            params.clientOpId.length > 0 &&
+            params.clientOpId !== params.outboxId
+          ) {
+            writeMeta(
+              `created_project_alias:${params.spaceId}:${params.clientOpId}`,
+              params.entityId,
+            );
+          }
+        }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },

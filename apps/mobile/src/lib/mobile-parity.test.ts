@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  createLocalSpaceStore,
+  flushOutbox,
+  openAutoSqlite,
+} from "@almetia/sqlite-sync";
 import { saveMobileNoteDraft } from "./mobile-notes";
 import {
   filterAvailableProjectDocuments,
@@ -20,6 +24,7 @@ import {
   readVerifiedMobileProjectsView,
   readVerifiedMobileSearchView,
   readVerifiedMobileTodayView,
+  reloadVerifiedMobileProjectDetailView,
 } from "./mobile-parity";
 import { resetMobileSpaceVerificationState } from "./mobile-space-view";
 
@@ -424,6 +429,143 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
     });
     expect(signedOut.authorized).toBe(false);
     expect(signedOut.inboxCount).toBe(0);
+
+    store.close();
+  });
+
+  test("remaps open draft Project routes to the server Project ID after creation syncs and clears aliases on wipe [criterion:B13-DATA-1]", async () => {
+    const store = await seedParityStore();
+    const scope = { sessionUserId: USER_ID, getStore: () => store };
+    const serverProjectId = "40000000-0000-4000-8000-000000000099";
+
+    const created = queueMobileProjectCreate({
+      ...scope,
+      name: "Offline Research",
+      descriptionMarkdown: "Draft description before sync.",
+      nowIso: NOW_ISO,
+    });
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") {
+      throw new Error("Expected project.create to enqueue");
+    }
+    const draftId = created.clientOpId;
+
+    const beforeSync = reloadVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: draftId,
+    });
+    expect(beforeSync.replacedRoute).toBe(false);
+    expect(beforeSync.projectId).toBe(draftId);
+    expect(beforeSync.detail.project?.isLocalDraft).toBe(true);
+    expect(beforeSync.detail.project?.name).toBe("Offline Research");
+
+    const flush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      nowIso: "2026-12-09T12:05:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            serverTime: "2026-12-09T12:05:00.000Z",
+            results: [
+              {
+                clientOpId: draftId,
+                kind: "project.create",
+                status: "applied",
+                replayed: false,
+                entityId: serverProjectId,
+                serverRecord: {
+                  id: serverProjectId,
+                  name: "Offline Research",
+                  descriptionMarkdown: "Draft description before sync.",
+                  status: "active",
+                  learningPaused: false,
+                  syncSeq: 12,
+                  syncXid: 2,
+                  updatedAt: "2026-12-09T12:05:00.000Z",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(flush.flushedCount).toBe(1);
+    expect(flush.failedCount).toBe(0);
+
+    const replacedRoutes: string[] = [];
+    const afterSync = reloadVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: draftId,
+      trackedDraftName: "Offline Research",
+      onReplaceRoute: (nextId) => replacedRoutes.push(nextId),
+    });
+    expect(afterSync.replacedRoute).toBe(true);
+    expect(afterSync.projectId).toBe(serverProjectId);
+    expect(replacedRoutes).toEqual([serverProjectId]);
+    expect(afterSync.detail.project?.id).toBe(serverProjectId);
+    expect(afterSync.detail.project?.isLocalDraft).toBe(false);
+    expect(afterSync.detail.project?.pendingSync).toBe(false);
+    expect(afterSync.detail.project?.name).toBe("Offline Research");
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 15,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: serverProjectId,
+          spaceId: SPACE_ID,
+          name: "Renamed on Web",
+          descriptionMarkdown: "Updated remotely.",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 15,
+          syncXid: 2,
+          updatedAt: "2026-12-09T12:10:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    const afterRename = reloadVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: draftId,
+      trackedDraftName: "Offline Research",
+    });
+    expect(afterRename.replacedRoute).toBe(true);
+    expect(afterRename.projectId).toBe(serverProjectId);
+    expect(afterRename.detail.project?.name).toBe("Renamed on Web");
+
+    const duplicate = queueMobileProjectCreate({
+      ...scope,
+      name: "Systems Study",
+      nowIso: "2026-12-09T12:11:00.000Z",
+    });
+    expect(duplicate.kind).toBe("ok");
+    if (duplicate.kind === "ok") {
+      store.markFailed(duplicate.clientOpId, "duplicate_name: already exists");
+      const failedReload = reloadVerifiedMobileProjectDetailView({
+        ...scope,
+        projectId: duplicate.clientOpId,
+        trackedDraftName: "Systems Study",
+      });
+      expect(failedReload.replacedRoute).toBe(false);
+      expect(failedReload.detail.project).toBeNull();
+    }
+
+    store.wipe();
+    expect(store.resolveCreatedProjectId(SPACE_ID, draftId)).toBeNull();
 
     store.close();
   });
