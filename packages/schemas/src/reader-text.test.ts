@@ -2370,6 +2370,49 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const deletedCodeStopwordPlain = [
+      "Earlier code notes end with the",
+      "# Safety limit\nProceed only on green.",
+      "and describe fallback rules.",
+    ].join("\n\n");
+    const deletedCodeStopwordStart =
+      deletedCodeStopwordPlain.indexOf("# Safety limit");
+    const deletedCodeStopwordSel = "# Safety limit\nProceed only on green.";
+    const deletedCodeStopwordAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: deletedCodeStopwordPlain,
+      startOffset: deletedCodeStopwordStart,
+      endOffset: deletedCodeStopwordStart + deletedCodeStopwordSel.length,
+    });
+    expect(deletedCodeStopwordAnchor.ok).toBe(true);
+    if (deletedCodeStopwordAnchor.ok) {
+      const unrelatedProjectedProse = projectMarkdownToReaderText(
+        [
+          "An unrelated release uses the",
+          "",
+          "# Safety limit",
+          "",
+          "Proceed only on green.",
+          "",
+          "and prints details.",
+        ].join("\n"),
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedProjectedProse.plainText,
+          deletedCodeStopwordAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          unrelatedProjectedProse.plainText,
+          deletedCodeStopwordAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const truncatedPrefixToken = "x".repeat(48);
     const truncatedPrefixFence = projectMarkdownToReaderText(
       ["- ~~~sh", `  ${truncatedPrefixToken} echo **hello**`, "  ~~~"].join(
@@ -2784,22 +2827,22 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     );
     expect(combiningMarkWordReplacedSnapshot.status).toBe("unanchored");
 
-    const validCandidateBeatsInvalidHigherScore = resolveHighlightAnchor(
-      "Old removed. Changed.\n\nunremoved. Context remains.",
+    const validCandidateBeatsInvalidCandidate = resolveHighlightAnchor(
+      "unremoved. Context remains.\n\nOld removed. Context remains.",
       {
         snapshotId: SNAPSHOT_V1,
-        startOffset: 4,
-        endOffset: 13,
+        startOffset: 2,
+        endOffset: 11,
         exact: "- removed",
-        prefix: "Old ",
+        prefix: "",
         suffix: ". Context remains.",
       },
       SNAPSHOT_V2,
     );
-    expect(validCandidateBeatsInvalidHigherScore.status).toBe("reanchored");
-    if (validCandidateBeatsInvalidHigherScore.status === "reanchored") {
-      expect(validCandidateBeatsInvalidHigherScore.startOffset).toBe(4);
-      expect(validCandidateBeatsInvalidHigherScore.endOffset).toBe(11);
+    expect(validCandidateBeatsInvalidCandidate.status).toBe("reanchored");
+    if (validCandidateBeatsInvalidCandidate.status === "reanchored") {
+      expect(validCandidateBeatsInvalidCandidate.startOffset).toBe(33);
+      expect(validCandidateBeatsInvalidCandidate.endOffset).toBe(40);
     }
 
     const deletedProseAnchor = buildHighlightAnchor({

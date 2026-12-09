@@ -3860,29 +3860,27 @@ export function resolveHighlightAnchor(
       if (splitsLeadingWord || splitsTrailingWord) {
         continue;
       }
-      if (migrationKind === "flattened" || migrationKind === "inline") {
-        const edgeBefore =
-          migrationKind === "inline" && inlineBeforeSlice !== undefined
-            ? inlineBeforeSlice
-            : beforeSlice;
-        const edgeAfter =
-          migrationKind === "inline" && inlineAfterSlice !== undefined
-            ? inlineAfterSlice
-            : afterSlice;
-        if (
-          (!prefixEffectivelyEmpty && !prefixMatchedFull) ||
-          (!suffixEffectivelyEmpty && !suffixMatchedFull) ||
-          (prefixExpectedWord && !prefixMatchedWord) ||
-          (suffixExpectedWord && !suffixMatchedWord) ||
-          (prefixEffectivelyEmpty &&
-            anchor.prefix.length > 0 &&
-            /[\p{L}\p{N}]/u.test(edgeBefore)) ||
-          (suffixEffectivelyEmpty &&
-            anchor.suffix.length > 0 &&
-            /[\p{L}\p{N}]/u.test(edgeAfter))
-        ) {
-          continue;
-        }
+      const edgeBefore =
+        migrationKind === "inline" && inlineBeforeSlice !== undefined
+          ? inlineBeforeSlice
+          : beforeSlice;
+      const edgeAfter =
+        migrationKind === "inline" && inlineAfterSlice !== undefined
+          ? inlineAfterSlice
+          : afterSlice;
+      if (
+        (!prefixEffectivelyEmpty && !prefixMatchedFull) ||
+        (!suffixEffectivelyEmpty && !suffixMatchedFull) ||
+        (prefixExpectedWord && !prefixMatchedWord) ||
+        (suffixExpectedWord && !suffixMatchedWord) ||
+        (prefixEffectivelyEmpty &&
+          anchor.prefix.length > 0 &&
+          /[\p{L}\p{N}]/u.test(edgeBefore)) ||
+        (suffixEffectivelyEmpty &&
+          anchor.suffix.length > 0 &&
+          /[\p{L}\p{N}]/u.test(edgeAfter))
+      ) {
+        continue;
       }
       if (!contextHasWordChar && !matchesEntireSameSnapshot) {
         continue;
