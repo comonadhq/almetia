@@ -27,6 +27,7 @@ import {
   parseAlmetiaMarkdownUri,
   parseWebViewMessage,
   shouldAllowWebViewNavigation,
+  transformMarkdownUrl,
 } from "./markdown-helpers";
 import { MOBILE_EDITOR_WEBVIEW_JS } from "./tiptap-webview-bundle.generated";
 
@@ -94,30 +95,72 @@ export function MobileMarkdownEditor({
   const [linkDraft, setLinkDraft] = useState("");
   const [showCitationPicker, setShowCitationPicker] = useState(false);
   const [citationQuery, setCitationQuery] = useState("");
-  const [initialBootState, setInitialBootState] = useState(() => ({
+  const [webViewBootConfig, setWebViewBootConfig] = useState(() => ({
     documentKey,
     markdown: value,
+    placeholder,
     scheme,
     tokens,
+    editable,
+    minHeight,
+    maxLength,
   }));
 
   const webViewRef = useRef<WebView<{}> | null>(null);
-  const lastEmittedRef = useRef<string>(value);
+  const pendingEmittedRef = useRef<string[]>([]);
+  const lastSyncedValueRef = useRef<string>(value);
+  const latestValueRef = useRef<string>(value);
+  const latestDocKeyRef = useRef<string>(documentKey);
+  const latestSchemeRef = useRef(scheme);
+  const latestTokensRef = useRef(tokens);
+  const latestEditableRef = useRef(editable);
   const previousDocKeyRef = useRef<string>(documentKey);
+  const userRichOverrideDocKeyRef = useRef<string | null>(null);
 
   const lossyKind = useMemo(() => detectLossyMarkdown(value), [value]);
 
   useEffect(() => {
+    latestValueRef.current = value;
+  }, [value]);
+
+  useEffect(() => {
+    latestDocKeyRef.current = documentKey;
+  }, [documentKey]);
+
+  useEffect(() => {
+    latestSchemeRef.current = scheme;
+    latestTokensRef.current = tokens;
+  }, [scheme, tokens]);
+
+  useEffect(() => {
+    latestEditableRef.current = editable;
+  }, [editable]);
+
+  useEffect(() => {
     if (previousDocKeyRef.current !== documentKey) {
       previousDocKeyRef.current = documentKey;
-      lastEmittedRef.current = value;
-      const nextLossy = detectLossyMarkdown(value);
-      setMode(nextLossy !== null ? "raw" : "wysiwyg");
+      pendingEmittedRef.current = [];
+      lastSyncedValueRef.current = "";
+      userRichOverrideDocKeyRef.current = null;
       setShowLinkInput(false);
       setShowCitationPicker(false);
-      setInitialBootState({ documentKey, markdown: value, scheme, tokens });
+      if (detectLossyMarkdown(value) !== null) {
+        setMode("raw");
+      } else {
+        setMode("wysiwyg");
+      }
     }
-  }, [documentKey, scheme, tokens, value]);
+  }, [documentKey, value]);
+
+  useEffect(() => {
+    if (
+      mode === "wysiwyg" &&
+      lossyKind !== null &&
+      userRichOverrideDocKeyRef.current !== documentKey
+    ) {
+      setMode("raw");
+    }
+  }, [documentKey, lossyKind, mode]);
 
   const sendToWebView = useCallback(
     (script: string) => {
@@ -129,8 +172,20 @@ export function MobileMarkdownEditor({
 
   useEffect(() => {
     if (mode !== "wysiwyg" || !webViewReady) return;
-    if (value === lastEmittedRef.current) return;
-    lastEmittedRef.current = value;
+    const queue = pendingEmittedRef.current;
+    const matchIdx = queue.indexOf(value);
+    if (matchIdx !== -1) {
+      pendingEmittedRef.current = queue.slice(matchIdx + 1);
+      lastSyncedValueRef.current = value;
+      return;
+    }
+    if (
+      value === lastSyncedValueRef.current &&
+      documentKey === previousDocKeyRef.current
+    ) {
+      return;
+    }
+    lastSyncedValueRef.current = value;
     sendToWebView(
       buildWebViewCommandScript({
         type: "sync",
@@ -165,17 +220,17 @@ export function MobileMarkdownEditor({
   const html = useMemo(
     () =>
       buildMobileTiptapWebViewHtml({
-        initialMarkdown: initialBootState.markdown,
-        documentKey: initialBootState.documentKey,
-        placeholder,
-        scheme: initialBootState.scheme,
-        tokens: initialBootState.tokens,
+        initialMarkdown: webViewBootConfig.markdown,
+        documentKey: webViewBootConfig.documentKey,
+        placeholder: webViewBootConfig.placeholder,
+        scheme: webViewBootConfig.scheme,
+        tokens: webViewBootConfig.tokens,
         bundleJs: MOBILE_EDITOR_WEBVIEW_JS,
-        editable,
-        minHeight,
-        maxLength,
+        editable: webViewBootConfig.editable,
+        minHeight: webViewBootConfig.minHeight,
+        maxLength: webViewBootConfig.maxLength,
       }),
-    [editable, initialBootState, maxLength, minHeight, placeholder],
+    [webViewBootConfig],
   );
 
   const handleMessage = useCallback(
@@ -183,11 +238,41 @@ export function MobileMarkdownEditor({
       const parsed = parseWebViewMessage(event.nativeEvent.data);
       if (parsed === null) return;
       switch (parsed.type) {
-        case "ready":
+        case "ready": {
           setWebViewReady(true);
+          const currentValue = latestValueRef.current;
+          const currentDocKey = latestDocKeyRef.current;
+          lastSyncedValueRef.current = currentValue;
+          pendingEmittedRef.current = [];
+          webViewRef.current?.injectJavaScript(
+            buildWebViewCommandScript({
+              type: "sync",
+              markdown: currentValue,
+              documentKey: currentDocKey,
+            }),
+          );
+          webViewRef.current?.injectJavaScript(
+            buildWebViewCommandScript({
+              type: "theme",
+              scheme: latestSchemeRef.current,
+              colors: latestTokensRef.current.colors,
+              radii: latestTokensRef.current.radii,
+            }),
+          );
+          webViewRef.current?.injectJavaScript(
+            buildWebViewCommandScript({
+              type: "setEditable",
+              editable: latestEditableRef.current,
+            }),
+          );
           break;
+        }
         case "change":
-          lastEmittedRef.current = parsed.markdown;
+          pendingEmittedRef.current = [
+            ...pendingEmittedRef.current.slice(-15),
+            parsed.markdown,
+          ];
+          lastSyncedValueRef.current = parsed.markdown;
           onChange(parsed.markdown);
           break;
         case "selection":
@@ -199,7 +284,9 @@ export function MobileMarkdownEditor({
           );
           break;
         case "linkTap": {
-          const almetia = parseAlmetiaMarkdownUri(parsed.href);
+          const safe = transformMarkdownUrl(parsed.href);
+          if (safe.length === 0) break;
+          const almetia = parseAlmetiaMarkdownUri(safe);
           if (almetia !== null) {
             if (almetia.entityType === "document") {
               router.push(`/document/${almetia.entityId}`);
@@ -209,11 +296,11 @@ export function MobileMarkdownEditor({
               router.push("/highlights");
             }
           } else if (
-            parsed.href.startsWith("http://") ||
-            parsed.href.startsWith("https://") ||
-            parsed.href.startsWith("mailto:")
+            safe.startsWith("http://") ||
+            safe.startsWith("https://") ||
+            safe.startsWith("mailto:")
           ) {
-            void Linking.openURL(parsed.href);
+            void Linking.openURL(safe);
           }
           break;
         }
@@ -244,6 +331,21 @@ export function MobileMarkdownEditor({
       setShowLinkInput(false);
       return;
     }
+    const enterRich = () => {
+      userRichOverrideDocKeyRef.current = documentKey;
+      setWebViewReady(false);
+      setWebViewBootConfig({
+        documentKey,
+        markdown: value,
+        placeholder,
+        scheme,
+        tokens,
+        editable,
+        minHeight,
+        maxLength,
+      });
+      setMode("wysiwyg");
+    };
     const currentLossy = detectLossyMarkdown(value);
     if (currentLossy !== null) {
       Alert.alert(
@@ -251,27 +353,23 @@ export function MobileMarkdownEditor({
         formatLossySwitchWarning(currentLossy),
         [
           { text: "Stay in Raw", style: "cancel" },
-          {
-            text: "Switch to Rich",
-            onPress: () => {
-              setWebViewReady(false);
-              setInitialBootState({
-                documentKey,
-                markdown: value,
-                scheme,
-                tokens,
-              });
-              setMode("wysiwyg");
-            },
-          },
+          { text: "Switch to Rich", onPress: enterRich },
         ],
       );
       return;
     }
-    setWebViewReady(false);
-    setInitialBootState({ documentKey, markdown: value, scheme, tokens });
-    setMode("wysiwyg");
-  }, [documentKey, mode, scheme, tokens, value]);
+    enterRich();
+  }, [
+    documentKey,
+    editable,
+    maxLength,
+    minHeight,
+    mode,
+    placeholder,
+    scheme,
+    tokens,
+    value,
+  ]);
 
   const applyLink = useCallback(() => {
     const trimmed = linkDraft.trim();
@@ -619,7 +717,7 @@ export function MobileMarkdownEditor({
         <View style={{ height: editorHeight }}>
           <WebView<{}>
             ref={webViewRef}
-            originWhitelist={["about:blank"]}
+            originWhitelist={["*"]}
             source={{ html, baseUrl: "" }}
             javaScriptEnabled
             domStorageEnabled={false}
@@ -639,7 +737,7 @@ export function MobileMarkdownEditor({
         <TextInput
           value={value}
           onChangeText={(next) => {
-            lastEmittedRef.current = next;
+            lastSyncedValueRef.current = next;
             onChange(next);
           }}
           editable={editable}

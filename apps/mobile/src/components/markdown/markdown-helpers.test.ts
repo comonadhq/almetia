@@ -118,6 +118,13 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     );
     expect(detectLossyMarkdown("- [x] Check")).toBe("task_list");
 
+    expect(detectLossyMarkdown("Costs $5 and $10.")).toBeNull();
+    expect(detectLossyMarkdown("![alt][ref]\n\n[ref]: https://a.com")).toBe(
+      "image",
+    );
+    expect(detectLossyMarkdown("<!-- hidden -->")).toBe("html");
+    expect(detectLossyMarkdown("> - [x] Quoted task")).toBe("task_list");
+
     expect(
       detectLossyMarkdown(
         "```\n<span>ignored</span>\n![img](x)\n```\n`<span>ok</span>`",
@@ -133,7 +140,7 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     expect(MOBILE_EDITOR_WEBVIEW_JS.length).toBeGreaterThan(10_000);
 
     const html = buildMobileTiptapWebViewHtml({
-      initialMarkdown: "Hello **world**",
+      initialMarkdown: "Hello **world** </SCRIPT>",
       documentKey: "note-1",
       placeholder: "Write...",
       scheme: "dark",
@@ -146,6 +153,7 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     expect(html).toContain("default-src 'none'");
     expect(html).toContain('data-theme="dark"');
     expect(html).toContain(GEIST_MOBILE_TOKENS.dark.colors.surface);
+    expect(html.toLowerCase()).not.toContain("hello **world** </script>");
 
     expect(shouldAllowWebViewNavigation("about:blank")).toBe(true);
     expect(shouldAllowWebViewNavigation("https://example.com")).toBe(false);

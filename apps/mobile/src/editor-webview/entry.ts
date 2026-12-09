@@ -38,10 +38,12 @@ interface IncomingCommand {
   readonly editable?: boolean;
 }
 
-interface AlmetiaWindow extends Window {
-  __ALMETIA_TIPTAP_CONFIG__?: BootstrapConfig;
-  __ALMETIA_TIPTAP_RECEIVE__?: (cmd: IncomingCommand) => void;
-  ReactNativeWebView?: { postMessage: (msg: string) => void };
+declare global {
+  interface Window {
+    __ALMETIA_TIPTAP_CONFIG__?: BootstrapConfig;
+    __ALMETIA_TIPTAP_RECEIVE__?: (cmd: IncomingCommand) => void;
+    ReactNativeWebView?: { postMessage: (msg: string) => void };
+  }
 }
 
 const ALMETIA_URI_RE =
@@ -150,8 +152,7 @@ function applyThemeVars(
 }
 
 function bootstrap(): void {
-  const win = window as AlmetiaWindow;
-  const config = win.__ALMETIA_TIPTAP_CONFIG__;
+  const config = window.__ALMETIA_TIPTAP_CONFIG__;
   const rootEl = document.getElementById("editor-root");
   if (config === undefined || rootEl === null) {
     return;
@@ -164,7 +165,7 @@ function bootstrap(): void {
   let editorRef: Editor | null = null;
 
   const post = (payload: Record<string, unknown>): void => {
-    win.ReactNativeWebView?.postMessage(JSON.stringify(payload));
+    window.ReactNativeWebView?.postMessage(JSON.stringify(payload));
   };
 
   const maxLengthGuard = Extension.create({
@@ -311,14 +312,14 @@ function bootstrap(): void {
     if (!(target instanceof Element)) return;
     const anchor = target.closest("a");
     if (anchor === null) return;
+    event.preventDefault();
     const href = anchor.getAttribute("href") ?? "";
     if (isAllowedUri(href)) {
-      event.preventDefault();
       post({ type: "linkTap", href });
     }
   });
 
-  win.__ALMETIA_TIPTAP_RECEIVE__ = (cmd: IncomingCommand) => {
+  window.__ALMETIA_TIPTAP_RECEIVE__ = (cmd: IncomingCommand) => {
     if (cmd.type === "theme" && cmd.scheme && cmd.colors && cmd.radii) {
       applyThemeVars(cmd.scheme, cmd.colors, cmd.radii);
       return;

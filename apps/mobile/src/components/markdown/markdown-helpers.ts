@@ -173,23 +173,35 @@ export function detectLossyMarkdown(
       continue;
     }
     const line = stripInlineCode(rawLine);
-    if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(line)) {
+    const unquoted = line.replace(/^\s*(?:>\s*)+/, "");
+    if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(unquoted)) {
       return "task_list";
     }
-    if (/!\[[^\]]*\]\([^)]+\)/.test(line)) {
+    if (
+      /!\[[^\]]*\]\([^)]+\)/.test(line) ||
+      /!\[[^\]]*\]\[[^\]]*\]/.test(line)
+    ) {
       return "image";
     }
-    if (/<[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?\/?>/.test(line)) {
+    if (
+      /<!--/.test(line) ||
+      /<[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?\/?>/.test(line)
+    ) {
       return "html";
     }
-    if (/\$\$/.test(line) || /(?:^|[^\\])\$[^$\s][^$]*\$/.test(line)) {
+    if (
+      /\$\$/.test(line) ||
+      /(?:^|[^\\$])\$(?!\d+(?:[.,]\d+)?(?:\b|\s|$))[^$\s][^$]*\$(?!\d)/.test(
+        line,
+      )
+    ) {
       return "math";
     }
     if (/\[\^[^\]]+\]/.test(line)) {
       return "footnote";
     }
     if (
-      /^\s*\[[^\]]+\]:\s+\S+/.test(line) ||
+      /^\s*\[[^\]]+\]:\s+\S+/.test(unquoted) ||
       /\[[^\]]+\]\[[^\]]*\]/.test(line)
     ) {
       return "reference_link";
@@ -409,7 +421,7 @@ export function buildMobileTiptapWebViewHtml(params: {
   readonly minHeight: number;
   readonly maxLength?: number | undefined;
 }): string {
-  const safeBundle = params.bundleJs.replaceAll("</script", "<\\/script");
+  const safeBundle = params.bundleJs.replace(/<\/script/gi, "<\\/script");
   const bootstrapConfig = escapeInlineJson({
     initialMarkdown: params.initialMarkdown,
     documentKey: params.documentKey,
