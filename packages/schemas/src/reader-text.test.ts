@@ -1361,6 +1361,58 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const threeLineFence = projectMarkdownToReaderText(
+      [
+        "- ~~~ts",
+        "  const x = 1;",
+        "  const y = 2;",
+        "  const z = 3;",
+        "  ~~~",
+      ].join("\n"),
+    );
+    const legacyThreeLinePlain =
+      "~~~ts\n\nconst x = 1; const y = 2; const z = 3;";
+    const legacyFirstTwoLinesAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyThreeLinePlain,
+      startOffset: 7,
+      endOffset: 32,
+    });
+    expect(legacyFirstTwoLinesAnchor.ok).toBe(true);
+    if (legacyFirstTwoLinesAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        threeLineFence.plainText,
+        legacyFirstTwoLinesAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(25);
+        expect(resolved.exact).toBe("const x = 1;\nconst y = 2;");
+      }
+    }
+    const legacyLastTwoLinesAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyThreeLinePlain,
+      startOffset: 20,
+      endOffset: legacyThreeLinePlain.length,
+    });
+    expect(legacyLastTwoLinesAnchor.ok).toBe(true);
+    if (legacyLastTwoLinesAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        threeLineFence.plainText,
+        legacyLastTwoLinesAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(13);
+        expect(resolved.endOffset).toBe(38);
+        expect(resolved.exact).toBe("const y = 2;\nconst z = 3;");
+      }
+    }
+
     const markerInlineIndented = projectMarkdownToReaderText(
       [
         "- ~~~ts",

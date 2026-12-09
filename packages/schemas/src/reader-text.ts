@@ -2515,12 +2515,18 @@ export function resolveHighlightAnchor(
   for (const candidate of candidates) {
     const { start, end, caseExact, migrated } = candidate;
     const beforeSlice = plainText.slice(
-      Math.max(0, start - (maxPrefixContext + 2)),
+      Math.max(
+        0,
+        start - (migrated ? maxPrefixContext * 2 + 16 : maxPrefixContext + 2),
+      ),
       start,
     );
     const afterSlice = plainText.slice(
       end,
-      Math.min(plainText.length, end + maxSuffixContext + 2),
+      Math.min(
+        plainText.length,
+        end + (migrated ? maxSuffixContext * 2 + 16 : maxSuffixContext + 2),
+      ),
     );
     let prefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
     let matchedPrefix =
@@ -2535,6 +2541,18 @@ export function resolveHighlightAnchor(
       if (directProjectedScore > prefixScore) {
         prefixScore = directProjectedScore;
         matchedPrefix = beforeSlice.slice(beforeSlice.length - prefixScore);
+      }
+      if (
+        anchor.prefix.length > 0 &&
+        (beforeSlice.includes("\n") || /[ \t]{2}/.test(beforeSlice))
+      ) {
+        const flatBefore =
+          flattenSingleLineBreaksWithOffsets(beforeSlice).flattened;
+        const flatPrefixScore = commonSuffixLength(anchor.prefix, flatBefore);
+        if (flatPrefixScore > prefixScore) {
+          prefixScore = flatPrefixScore;
+          matchedPrefix = flatBefore.slice(flatBefore.length - prefixScore);
+        }
       }
       if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
         const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
@@ -2564,6 +2582,18 @@ export function resolveHighlightAnchor(
       if (directProjectedScore > suffixScore) {
         suffixScore = directProjectedScore;
         matchedSuffix = afterSlice.slice(0, suffixScore);
+      }
+      if (
+        anchor.suffix.length > 0 &&
+        (afterSlice.includes("\n") || /[ \t]{2}/.test(afterSlice))
+      ) {
+        const flatAfter =
+          flattenSingleLineBreaksWithOffsets(afterSlice).flattened;
+        const flatSuffixScore = commonPrefixLength(anchor.suffix, flatAfter);
+        if (flatSuffixScore > suffixScore) {
+          suffixScore = flatSuffixScore;
+          matchedSuffix = flatAfter.slice(0, suffixScore);
+        }
       }
       if (
         projectedSuffix.length > 0 &&
