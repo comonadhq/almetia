@@ -38,6 +38,10 @@ public final class AlmetiaReaderTextModule: Module {
     View(AlmetiaReaderTextView.self) {
       Events("onSelectionChange", "onHighlightAction", "onScrollProgress")
 
+      Prop("documentKey") { (view: AlmetiaReaderTextView, value: String?) in
+        view.setDocumentKey(value)
+      }
+
       Prop("plainText") { (view: AlmetiaReaderTextView, value: String) in
         view.setPlainText(value)
       }

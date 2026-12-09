@@ -14,6 +14,10 @@
     { "path": "apps/app/src/lib/portal-m2.ts", "obligation": "B14-IMAGE-1" },
     { "path": "apps/mobile/app.json", "obligation": "B14-ANDROID-1" },
     { "path": "apps/mobile/app/_layout.tsx", "obligation": "B14-ANDROID-1" },
+    {
+      "path": "apps/mobile/app/document/[id].tsx",
+      "obligation": "B14-SHARE-1"
+    },
     { "path": "apps/mobile/app/share.tsx", "obligation": "B14-ANDROID-1" },
     {
       "path": "apps/mobile/ios-extensions/ShareExtension/*",
@@ -29,9 +33,17 @@
     },
     {
       "path": "apps/mobile/modules/almetia-reader-text/ios/*",
-      "obligation": "B14-ANDROID-1"
+      "obligation": "B14-SHARE-1"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/src/*",
+      "obligation": "B14-SHARE-1"
     },
     { "path": "apps/mobile/plugins/*", "obligation": "B14-XCODE-1" },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderSurface.tsx",
+      "obligation": "B14-SHARE-1"
+    },
     { "path": "apps/mobile/src/lib/auth/*", "obligation": "B14-SHARE-1" },
     { "path": "apps/mobile/src/lib/mobile-sync*", "obligation": "B14-SHARE-1" },
     {

@@ -573,6 +573,8 @@ export default function MobileDocumentReaderScreen() {
     );
   }
 
+  const readerDocumentKey = view.document?.id ?? documentId ?? "";
+
   return (
     <View style={[styles.container, { backgroundColor: palette.background }]}>
       <Stack.Screen
@@ -782,6 +784,8 @@ export default function MobileDocumentReaderScreen() {
 
       {projection !== null ? (
         <ReaderSurface
+          key={readerDocumentKey}
+          documentKey={readerDocumentKey}
           plainText={projection.plainText}
           blocks={projection.blocks}
           media={nativeMedia}

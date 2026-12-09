@@ -67,11 +67,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private var textColor: UIColor = UIColor(red: 0.09, green: 0.09, blue: 0.09, alpha: 1.0)
   private var mutedColor: UIColor = UIColor(red: 0.40, green: 0.40, blue: 0.40, alpha: 1.0)
   private var surfaceBackgroundColor: UIColor = .clear
-  private var initialProgress: Double = 0.0
-  private var pendingInitialProgressRestore: Bool = true
-  private var hasUserScrolled: Bool = false
-  private var lastScrollRequestId: Int = -1
-  private var lastReportedProgress: Double = -1.0
+  private var scrollRestore = ReaderScrollRestoreState()
   private var isRenderingText: Bool = false
 
   public required init(appContext: AppContext? = nil) {
@@ -84,44 +80,44 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     super.layoutSubviews()
     textView.frame = bounds
     if !media.isEmpty && bounds.width > 40.0 && abs(bounds.width - lastLayoutWidth) > 1.0 {
+      scrollRestore.onLayoutAffectingPropChanged()
       renderAttributedText(resetScroll: false)
     }
+    applyPendingInitialProgressIfReady()
+  }
+
+  func setDocumentKey(_ value: String?) {
+    if !scrollRestore.setDocumentKey(value) { return }
     applyPendingInitialProgressIfReady()
   }
 
   func setPlainText(_ value: String) {
     if plainText == value { return }
     plainText = value
-    pendingInitialProgressRestore = true
-    hasUserScrolled = false
-    lastScrollRequestId = -1
-    lastReportedProgress = initialProgress
+    scrollRestore.onPlainTextChanged()
     renderAttributedText(resetScroll: true)
     applyPendingInitialProgressIfReady()
   }
 
   func setInitialProgress(_ value: Double?) {
-    let clamped = max(0.0, min(1.0, value ?? 0.0))
-    if abs(clamped - initialProgress) < 0.0005 { return }
-    initialProgress = clamped
-    if !hasUserScrolled {
-      pendingInitialProgressRestore = true
-      lastReportedProgress = clamped
+    if scrollRestore.setInitialProgress(value) {
       applyPendingInitialProgressIfReady()
     }
   }
 
   private func applyPendingInitialProgressIfReady() {
-    guard pendingInitialProgressRestore, bounds.height > 1.0, textView.attributedText.length > 0 else {
+    guard scrollRestore.pendingInitialProgressRestore, bounds.height > 1.0, textView.attributedText.length > 0 else {
       return
     }
     isRenderingText = true
     textView.layoutIfNeeded()
-    let scrollableHeight = max(0.0, textView.contentSize.height - textView.bounds.height)
-    let targetY = scrollableHeight * CGFloat(initialProgress)
-    textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
-    lastReportedProgress = initialProgress
-    pendingInitialProgressRestore = false
+    if let targetY = scrollRestore.computePendingTargetY(
+      boundsHeight: Double(textView.bounds.height),
+      attributedLength: textView.attributedText.length,
+      contentHeight: Double(textView.contentSize.height)
+    ) {
+      textView.setContentOffset(CGPoint(x: 0.0, y: CGFloat(targetY)), animated: false)
+    }
     isRenderingText = false
   }
 
@@ -137,7 +133,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     }
     if next == blocks { return }
     blocks = next
+    scrollRestore.onLayoutAffectingPropChanged()
     renderAttributedText(resetScroll: false)
+    applyPendingInitialProgressIfReady()
   }
 
   func setHighlights(_ rawHighlights: [[String: Any]]) {
@@ -198,12 +196,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     let nextMediaIds = next.map(\.mediaId)
     let switchedEmptyTextDocument = plainText.isEmpty && previousMediaIds != nextMediaIds
     media = next
-    if switchedEmptyTextDocument {
-      pendingInitialProgressRestore = true
-      hasUserScrolled = false
-      lastScrollRequestId = -1
-      lastReportedProgress = initialProgress
-    }
+    scrollRestore.onMediaChanged(switchedEmptyTextDocument: switchedEmptyTextDocument)
     renderAttributedText(resetScroll: switchedEmptyTextDocument)
     applyPendingInitialProgressIfReady()
   }
@@ -214,12 +207,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       let offset = Self.intValue(raw["offset"]),
       let requestId = Self.intValue(raw["requestId"])
     else { return }
-    if requestId == lastScrollRequestId { return }
-    lastScrollRequestId = requestId
     let nativeLength = textView.attributedText.length
-    guard nativeLength > 0 else { return }
-    pendingInitialProgressRestore = false
-    hasUserScrolled = true
+    guard scrollRestore.markScrollRequestHandled(requestId: requestId, hasContent: nativeLength > 0) else {
+      return
+    }
     let mappedOffset = attachmentMapper.plainOffsetToNative(offset)
     let safeOffset = max(0, min(mappedOffset, nativeLength - 1))
     let range = NSRange(location: safeOffset, length: 1)
@@ -230,20 +221,26 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     let clamped = CGFloat(max(13.0, min(28.0, value)))
     if abs(clamped - fontSize) < 0.01 { return }
     fontSize = clamped
+    scrollRestore.onLayoutAffectingPropChanged()
     renderAttributedText(resetScroll: false)
+    applyPendingInitialProgressIfReady()
   }
 
   func setLineHeightMultiple(_ value: Double) {
     let clamped = CGFloat(max(1.2, min(2.2, value)))
     if abs(clamped - lineHeightMultiple) < 0.01 { return }
     lineHeightMultiple = clamped
+    scrollRestore.onLayoutAffectingPropChanged()
     renderAttributedText(resetScroll: false)
+    applyPendingInitialProgressIfReady()
   }
 
   func setFontFamily(_ value: String) {
     if fontFamily == value { return }
     fontFamily = value
+    scrollRestore.onLayoutAffectingPropChanged()
     renderAttributedText(resetScroll: false)
+    applyPendingInitialProgressIfReady()
   }
 
   func setTextColorHex(_ value: String) {
@@ -547,21 +544,16 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   }
 
   public func scrollViewDidScroll(_ scrollView: UIScrollView) {
-    if isRenderingText || pendingInitialProgressRestore { return }
+    if isRenderingText { return }
     guard scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking else {
       return
     }
-    hasUserScrolled = true
-    let scrollableHeight = scrollView.contentSize.height - scrollView.bounds.height
-    let rawProgress: Double
-    if scrollableHeight <= 1.0 {
-      rawProgress = textView.attributedText.length > 0 ? 1.0 : 0.0
-    } else {
-      rawProgress = max(0.0, min(1.0, Double(scrollView.contentOffset.y / scrollableHeight)))
-    }
-    let rounded = (rawProgress * 1000.0).rounded() / 1000.0
-    if lastReportedProgress < 0 || abs(rounded - lastReportedProgress) >= 0.01 || rounded == 0.0 || rounded == 1.0 {
-      lastReportedProgress = rounded
+    if let rounded = scrollRestore.recordUserScroll(
+      contentOffsetY: Double(scrollView.contentOffset.y),
+      contentHeight: Double(scrollView.contentSize.height),
+      boundsHeight: Double(scrollView.bounds.height),
+      attributedLength: textView.attributedText.length
+    ) {
       onScrollProgress(["progress": rounded])
     }
   }

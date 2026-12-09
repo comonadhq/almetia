@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { crc32 } from "node:zlib";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
@@ -1175,6 +1178,18 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
       "utf8",
     );
 
+    const readerModule = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-reader-text/ios/AlmetiaReaderTextModule.swift",
+      ),
+      "utf8",
+    );
+    const readerScreen = readFileSync(
+      path.resolve(import.meta.dir, "../../app/document/[id].tsx"),
+      "utf8",
+    );
+
     expect(infoPlist).toContain(
       "NSExtensionActivationSupportsImageWithMaxCount",
     );
@@ -1197,10 +1212,90 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     expect(appGroupModule).toContain("Self.pendingMediaDir");
     expect(readerTextView).toContain("textView.attributedText.length > 0");
     expect(readerTextView).toContain("fitImageAttachmentSize(");
-    expect(readerTextView).toContain(
-      "private var pendingInitialProgressRestore: Bool = true",
+    expect(readerTextView).toContain("ReaderScrollRestoreState()");
+    expect(readerTextView).toContain("setDocumentKey(");
+    expect(readerModule).toContain('Prop("documentKey")');
+    expect(readerScreen).toContain("key={readerDocumentKey}");
+    expect(readerScreen).toContain("documentKey={readerDocumentKey}");
+  });
+
+  test("iOS Reader scroll restore state handles shared deduplicated image switches and image-to-text prop reordering on macOS", () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const restoreStatePath = path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-reader-text/ios/ReaderScrollRestoreState.swift",
     );
-    expect(readerTextView).toContain("switchedEmptyTextDocument");
-    expect(readerTextView).toContain("hasUserScrolled");
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "almetia-b14-reader-scroll-"),
+    );
+    try {
+      const harnessPath = path.join(tmpDir, "main.swift");
+      const binPath = path.join(tmpDir, "reader-scroll-test");
+      fs.writeFileSync(
+        harnessPath,
+        `
+import Foundation
+
+func assertEqual(_ actual: Double?, _ expected: Double?, _ message: String) {
+  switch (actual, expected) {
+  case (nil, nil):
+    return
+  case let (a?, e?) where abs(a - e) < 0.001:
+    return
+  default:
+    fputs("FAIL: \\(message) — got \\(String(describing: actual)), expected \\(String(describing: expected))\\n", stderr)
+    exit(1)
+  }
+}
+
+// 1. Fresh image-only mount with initialProgress set before media renders
+var s1 = ReaderScrollRestoreState()
+_ = s1.setDocumentKey("doc-img-a")
+_ = s1.setInitialProgress(0.6)
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 0, contentHeight: 0), nil, "waits for content")
+s1.onMediaChanged(switchedEmptyTextDocument: true)
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400), 600.0, "restores 0.6 on image-only mount")
+
+// 2. User scrolls in Doc A, then switches to Doc B sharing the exact same deduplicated image and same saved progress
+_ = s1.recordUserScroll(contentOffsetY: 950, contentHeight: 1400, boundsHeight: 400, attributedLength: 1)
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400), nil, "does not snap back after user scroll")
+_ = s1.setInitialProgress(0.6)
+_ = s1.setDocumentKey("doc-img-b")
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 1, contentHeight: 1400), 600.0, "restores B saved progress even with identical media and progress")
+
+// 3. Switch from image-only Doc B -> text Doc C when setPlainText runs BEFORE setMedia([]) removes old attachment
+_ = s1.recordUserScroll(contentOffsetY: 800, contentHeight: 1400, boundsHeight: 400, attributedLength: 1)
+_ = s1.setInitialProgress(0.5)
+s1.onPlainTextChanged()
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 500, contentHeight: 3400), 1500.0, "temporary offset with stale attachment")
+s1.onMediaChanged(switchedEmptyTextDocument: false)
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 499, contentHeight: 2400), 1000.0, "recomputes exact 0.5 offset once stale attachment is removed")
+
+// 4. After user scrolls in Doc C, late media download resize must NOT snap back
+_ = s1.recordUserScroll(contentOffsetY: 1800, contentHeight: 2400, boundsHeight: 400, attributedLength: 499)
+s1.onMediaChanged(switchedEmptyTextDocument: false)
+assertEqual(s1.computePendingTargetY(boundsHeight: 400, attributedLength: 500, contentHeight: 2800), nil, "late media resize does not snap back after user scroll")
+
+print("reader-scroll-restore: 4 scenarios passed")
+`,
+        "utf8",
+      );
+      const compile = spawnSync(
+        "xcrun",
+        ["swiftc", restoreStatePath, harnessPath, "-o", binPath],
+        { encoding: "utf8", timeout: 30_000 },
+      );
+      expect(compile.status).toBe(0);
+      const run = spawnSync(binPath, [], {
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("reader-scroll-restore: 4 scenarios passed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
