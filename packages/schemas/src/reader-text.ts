@@ -2816,6 +2816,12 @@ function splitLinesWithOffsets(text: string): {
   return { entries, rawLines };
 }
 
+function dedentLines(text: string): string {
+  return text.replace(/(?:^|\n)[ \t]+/g, (match) =>
+    match.startsWith("\n") ? "\n" : "",
+  );
+}
+
 function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
   if (
     !INLINE_MARKDOWN_TRIGGER_RE.test(plainText) &&
@@ -2984,7 +2990,7 @@ function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
           codeStarts.push(prevLineEnd);
           codeEnds.push(candidate.start);
         }
-        for (let i = 0; i < candidate.raw.length; i += 1) {
+        for (let i = candidate.trimStart; i < candidate.raw.length; i += 1) {
           codeChars.push(candidate.raw[i] ?? "");
           codeStarts.push(candidate.start + i);
           codeEnds.push(candidate.start + i + 1);
@@ -3023,7 +3029,7 @@ function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
             mathStarts.push(prevEnd);
             mathEnds.push(entry.start);
           }
-          for (let i = 0; i < entry.raw.length; i += 1) {
+          for (let i = entry.trimStart; i < entry.raw.length; i += 1) {
             mathChars.push(entry.raw[i] ?? "");
             mathStarts.push(entry.start + i);
             mathEnds.push(entry.start + i + 1);
@@ -3485,6 +3491,14 @@ export function resolveHighlightAnchor(
 
         if (exactCanInline) {
           addInlineMatches(anchor.exact);
+          const dedentedExact = dedentLines(anchor.exact);
+          if (
+            dedentedExact.trim().length > 0 &&
+            dedentedExact !== anchor.exact &&
+            dedentedExact !== projectedExact
+          ) {
+            addInlineMatches(dedentedExact);
+          }
         }
 
         if (projectedCanInline && projectedExact !== null) {
@@ -3649,6 +3663,14 @@ export function resolveHighlightAnchor(
         considerPrefix(anchor.prefix, inlineBeforeSlice);
         considerPrefix(projectedPrefix, inlineBeforeSlice);
         considerPrefix(strippedFencePrefixRaw, inlineBeforeSlice);
+        const dedentedPrefix = dedentLines(anchor.prefix);
+        if (dedentedPrefix !== anchor.prefix) {
+          considerPrefix(dedentedPrefix, inlineBeforeSlice);
+        }
+        const dedentedStrippedPrefix = dedentLines(strippedFencePrefixRaw);
+        if (dedentedStrippedPrefix !== strippedFencePrefixRaw) {
+          considerPrefix(dedentedStrippedPrefix, inlineBeforeSlice);
+        }
         if (anchor.prefix.endsWith("\n") && inlineBeforeSlice.endsWith("\n")) {
           const inlineBeforeTrimmed = inlineBeforeSlice.replace(/\n+$/, "");
           considerPrefix(projectedPrefix, inlineBeforeTrimmed);
@@ -3709,6 +3731,14 @@ export function resolveHighlightAnchor(
         considerSuffix(anchor.suffix, inlineAfterSlice);
         considerSuffix(projectedSuffix, inlineAfterSlice);
         considerSuffix(strippedFenceSuffixRaw, inlineAfterSlice);
+        const dedentedSuffix = dedentLines(anchor.suffix);
+        if (dedentedSuffix !== anchor.suffix) {
+          considerSuffix(dedentedSuffix, inlineAfterSlice);
+        }
+        const dedentedStrippedSuffix = dedentLines(strippedFenceSuffixRaw);
+        if (dedentedStrippedSuffix !== strippedFenceSuffixRaw) {
+          considerSuffix(dedentedStrippedSuffix, inlineAfterSlice);
+        }
         if (
           anchor.suffix.startsWith("\n") &&
           inlineAfterSlice.startsWith("\n")
