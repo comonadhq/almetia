@@ -1,0 +1,522 @@
+import { parseMediaRef } from "@almetia/schemas";
+import type { Root } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
+import { z } from "zod";
+import type {
+  MobileColorScheme,
+  MobileThemeTokens,
+} from "@/theme/geist-tokens.generated";
+
+export type MobileMarkdownClozeMode = "masked" | "revealed";
+export type MobileAlmetiaEntityType = "document" | "highlight" | "note";
+export type MobileAlmetiaRelation = "backlink" | "supports" | "contradicts";
+
+export interface MobileAlmetiaLink {
+  readonly entityType: MobileAlmetiaEntityType;
+  readonly entityId: string;
+  readonly relation: MobileAlmetiaRelation;
+  readonly href: string;
+}
+
+export type LossyMarkdownKind =
+  | "crlf"
+  | "tilde_fence"
+  | "image"
+  | "html"
+  | "math"
+  | "footnote"
+  | "reference_link"
+  | "task_list";
+
+export interface ClozeSegment {
+  readonly kind: "text" | "cloze";
+  readonly value: string;
+  readonly hint?: string | undefined;
+}
+
+const ALMETIA_URI_RE =
+  /^almetia:\/\/(document|highlight|note)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})(?:\?rel=(backlink|supports|contradicts))?$/;
+const FRAGMENT_RE = /^#[A-Za-z0-9._-]+$/;
+
+export function parseAlmetiaMarkdownUri(
+  rawUrl: string,
+): MobileAlmetiaLink | null {
+  const trimmed = rawUrl.trim();
+  const match = ALMETIA_URI_RE.exec(trimmed);
+  if (match === null) {
+    return null;
+  }
+  const entityType = match[1];
+  const rawId = match[2];
+  const rawRel = match[3];
+  if (
+    (entityType !== "document" &&
+      entityType !== "highlight" &&
+      entityType !== "note") ||
+    rawId === undefined
+  ) {
+    return null;
+  }
+  const entityId = rawId.toLowerCase();
+  const relation: MobileAlmetiaRelation =
+    rawRel === "supports" || rawRel === "contradicts" ? rawRel : "backlink";
+  const href =
+    relation === "backlink"
+      ? `almetia://${entityType}/${entityId}`
+      : `almetia://${entityType}/${entityId}?rel=${relation}`;
+  return { entityType, entityId, relation, href };
+}
+
+export function transformMarkdownUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return "";
+    }
+  }
+  if (
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/\\") ||
+    trimmed.startsWith("\\\\")
+  ) {
+    return "";
+  }
+  if (FRAGMENT_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const almetiaLink = parseAlmetiaMarkdownUri(trimmed);
+  if (almetiaLink !== null) {
+    return almetiaLink.href;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.hostname.length > 0 ? parsed.toString() : "";
+    }
+    if (parsed.protocol === "mailto:") {
+      return parsed.pathname.trim().length > 0 ? parsed.toString() : "";
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+export function isAllowedMarkdownUrl(rawUrl: string): boolean {
+  return transformMarkdownUrl(rawUrl).length > 0;
+}
+
+export function parseMobileMediaUri(rawUrl: string): string | null {
+  return parseMediaRef(rawUrl);
+}
+
+function stripInlineCode(line: string): string {
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < line.length && line[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const closeIdx = line.indexOf("`".repeat(ticks), i + ticks);
+      if (closeIdx !== -1) {
+        i = closeIdx + ticks;
+        continue;
+      }
+    }
+    out += line[i];
+    i += 1;
+  }
+  return out;
+}
+
+export function detectLossyMarkdown(
+  markdown: string,
+): LossyMarkdownKind | null {
+  if (markdown.includes("\r")) {
+    return "crlf";
+  }
+  const lines = markdown.split("\n");
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  for (const rawLine of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+    if (fenceMatch !== null) {
+      const marker = fenceMatch[1] ?? "";
+      const ch = marker[0];
+      if (fenceChar === null) {
+        if (ch === "~") {
+          return "tilde_fence";
+        }
+        fenceChar = "`";
+        fenceLen = marker.length;
+        continue;
+      }
+      if (
+        ch === fenceChar &&
+        marker.length >= fenceLen &&
+        (fenceMatch[2] ?? "").trim().length === 0
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+        continue;
+      }
+    }
+    if (fenceChar !== null) {
+      continue;
+    }
+    const line = stripInlineCode(rawLine);
+    if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(line)) {
+      return "task_list";
+    }
+    if (/!\[[^\]]*\]\([^)]+\)/.test(line)) {
+      return "image";
+    }
+    if (/<[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?\/?>/.test(line)) {
+      return "html";
+    }
+    if (/\$\$/.test(line) || /(?:^|[^\\])\$[^$\s][^$]*\$/.test(line)) {
+      return "math";
+    }
+    if (/\[\^[^\]]+\]/.test(line)) {
+      return "footnote";
+    }
+    if (
+      /^\s*\[[^\]]+\]:\s+\S+/.test(line) ||
+      /\[[^\]]+\]\[[^\]]*\]/.test(line)
+    ) {
+      return "reference_link";
+    }
+  }
+  return null;
+}
+
+export function formatLossyMarkdownNotice(kind: LossyMarkdownKind): string {
+  switch (kind) {
+    case "crlf":
+      return "Opened in Raw mode to preserve CRLF line endings.";
+    case "tilde_fence":
+      return "Opened in Raw mode to preserve tilde code fences.";
+    case "image":
+      return "Opened in Raw mode to preserve embedded images.";
+    case "html":
+      return "Opened in Raw mode to preserve inline HTML.";
+    case "math":
+      return "Opened in Raw mode to preserve math notation.";
+    case "footnote":
+      return "Opened in Raw mode to preserve footnotes.";
+    case "reference_link":
+      return "Opened in Raw mode to preserve reference-style links.";
+    case "task_list":
+      return "Opened in Raw mode to preserve task list checkboxes.";
+    default: {
+      const unhandled: never = kind;
+      return unhandled;
+    }
+  }
+}
+
+export function formatLossySwitchWarning(kind: LossyMarkdownKind): string {
+  return `${formatLossyMarkdownNotice(kind)} Switching to Rich mode may normalize that syntax.`;
+}
+
+export function splitClozeSegments(text: string): readonly ClozeSegment[] {
+  const segments: ClozeSegment[] = [];
+  const openRe = /\{\{c\d+::/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = openRe.exec(text)) !== null) {
+    const start = match.index;
+    const bodyStart = start + match[0].length;
+    const closeIdx = text.indexOf("}}", bodyStart);
+    if (closeIdx === -1) {
+      break;
+    }
+    if (start > cursor) {
+      segments.push({ kind: "text", value: text.slice(cursor, start) });
+    }
+    const inner = text.slice(bodyStart, closeIdx);
+    const hintSep = inner.indexOf("::");
+    if (hintSep !== -1) {
+      segments.push({
+        kind: "cloze",
+        value: inner.slice(0, hintSep),
+        hint: inner.slice(hintSep + 2),
+      });
+    } else {
+      segments.push({ kind: "cloze", value: inner });
+    }
+    cursor = closeIdx + 2;
+    openRe.lastIndex = cursor;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: "text", value: text.slice(cursor) });
+  }
+  return segments;
+}
+
+export function parseMobileMarkdownAst(source: string): Root {
+  return fromMarkdown(source, {
+    extensions: [gfm()],
+    mdastExtensions: [gfmFromMarkdown()],
+  });
+}
+
+export const EditorActiveMarksSchema = z.strictObject({
+  bold: z.boolean(),
+  italic: z.boolean(),
+  strike: z.boolean(),
+  code: z.boolean(),
+  heading2: z.boolean(),
+  heading3: z.boolean(),
+  bulletList: z.boolean(),
+  orderedList: z.boolean(),
+  blockquote: z.boolean(),
+  codeBlock: z.boolean(),
+  link: z.boolean(),
+  inCodeOrLink: z.boolean(),
+});
+export type EditorActiveMarks = z.infer<typeof EditorActiveMarksSchema>;
+
+export const EMPTY_EDITOR_ACTIVE_MARKS: EditorActiveMarks = {
+  bold: false,
+  italic: false,
+  strike: false,
+  code: false,
+  heading2: false,
+  heading3: false,
+  bulletList: false,
+  orderedList: false,
+  blockquote: false,
+  codeBlock: false,
+  link: false,
+  inCodeOrLink: false,
+};
+
+export const WebViewToNativeMessageSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("ready") }),
+  z.strictObject({
+    type: z.literal("change"),
+    markdown: z.string(),
+    seq: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    type: z.literal("selection"),
+    marks: EditorActiveMarksSchema,
+  }),
+  z.strictObject({
+    type: z.literal("height"),
+    height: z.number().finite().positive().max(20_000),
+  }),
+  z.strictObject({
+    type: z.literal("linkTap"),
+    href: z.string(),
+  }),
+]);
+export type WebViewToNativeMessage = z.infer<
+  typeof WebViewToNativeMessageSchema
+>;
+
+export type EditorCommandName =
+  | "bold"
+  | "italic"
+  | "strike"
+  | "code"
+  | "heading2"
+  | "heading3"
+  | "bulletList"
+  | "orderedList"
+  | "blockquote"
+  | "codeBlock"
+  | "insertTable"
+  | "setLink"
+  | "unsetLink"
+  | "insertCitation"
+  | "undo"
+  | "redo"
+  | "focus";
+
+export type NativeToWebViewCommand =
+  | {
+      readonly type: "sync";
+      readonly markdown: string;
+      readonly documentKey: string;
+    }
+  | {
+      readonly type: "theme";
+      readonly scheme: MobileColorScheme;
+      readonly colors: MobileThemeTokens["colors"];
+      readonly radii: MobileThemeTokens["radii"];
+    }
+  | {
+      readonly type: "command";
+      readonly name: EditorCommandName;
+      readonly payload?:
+        { readonly href?: string; readonly label?: string } | undefined;
+    }
+  | {
+      readonly type: "setEditable";
+      readonly editable: boolean;
+    };
+
+export function parseWebViewMessage(
+  rawData: string,
+): WebViewToNativeMessage | null {
+  try {
+    const decoded: unknown = JSON.parse(rawData);
+    const parsed = WebViewToNativeMessageSchema.safeParse(decoded);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function shouldAllowWebViewNavigation(url: string): boolean {
+  const normalized = url.trim().toLowerCase();
+  return normalized === "about:blank" || normalized.startsWith("about:srcdoc");
+}
+
+function escapeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+export function buildWebViewCommandScript(
+  command: NativeToWebViewCommand,
+): string {
+  return `window.__ALMETIA_TIPTAP_RECEIVE__ && window.__ALMETIA_TIPTAP_RECEIVE__(${escapeInlineJson(command)}); true;`;
+}
+
+export function buildMobileTiptapWebViewHtml(params: {
+  readonly initialMarkdown: string;
+  readonly documentKey: string;
+  readonly placeholder: string;
+  readonly scheme: MobileColorScheme;
+  readonly tokens: MobileThemeTokens;
+  readonly bundleJs: string;
+  readonly editable: boolean;
+  readonly minHeight: number;
+  readonly maxLength?: number | undefined;
+}): string {
+  const safeBundle = params.bundleJs.replaceAll("</script", "<\\/script");
+  const bootstrapConfig = escapeInlineJson({
+    initialMarkdown: params.initialMarkdown,
+    documentKey: params.documentKey,
+    placeholder: params.placeholder,
+    scheme: params.scheme,
+    colors: params.tokens.colors,
+    radii: params.tokens.radii,
+    editable: params.editable,
+    minHeight: params.minHeight,
+    maxLength: params.maxLength ?? null,
+  });
+
+  return `<!DOCTYPE html>
+<html lang="en" data-theme="${params.scheme}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';" />
+<style>
+  :root {
+    --bg: ${params.tokens.colors.surface};
+    --bg-raised: ${params.tokens.colors.surfaceRaised};
+    --border: ${params.tokens.colors.border};
+    --text: ${params.tokens.colors.text};
+    --text-muted: ${params.tokens.colors.textMuted};
+    --text-faint: ${params.tokens.colors.textFaint};
+    --accent: ${params.tokens.colors.accent};
+    --radius-sm: ${params.tokens.radii.small}px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  #editor-root {
+    min-height: ${Math.max(88, Math.round(params.minHeight))}px;
+    padding: 10px 12px;
+  }
+  .ProseMirror {
+    outline: none;
+    min-height: ${Math.max(68, Math.round(params.minHeight) - 20)}px;
+    word-wrap: break-word;
+  }
+  .ProseMirror p { margin: 0 0 8px 0; }
+  .ProseMirror p:last-child { margin-bottom: 0; }
+  .ProseMirror h1, .ProseMirror h2, .ProseMirror h3 {
+    margin: 10px 0 6px 0;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+  .ProseMirror h1 { font-size: 20px; }
+  .ProseMirror h2 { font-size: 18px; }
+  .ProseMirror h3 { font-size: 16px; }
+  .ProseMirror ul, .ProseMirror ol { margin: 4px 0 8px 0; padding-left: 22px; }
+  .ProseMirror blockquote {
+    margin: 6px 0;
+    padding-left: 12px;
+    border-left: 3px solid var(--border);
+    color: var(--text-muted);
+  }
+  .ProseMirror code {
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 13px;
+    background: var(--bg-raised);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  .ProseMirror pre {
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    overflow-x: auto;
+    margin: 6px 0;
+  }
+  .ProseMirror pre code { background: transparent; padding: 0; }
+  .ProseMirror a { color: var(--accent); text-decoration: underline; }
+  .ProseMirror table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 8px 0;
+    font-size: 13px;
+  }
+  .ProseMirror th, .ProseMirror td {
+    border: 1px solid var(--border);
+    padding: 5px 8px;
+    text-align: left;
+  }
+  .ProseMirror th { background: var(--bg-raised); font-weight: 600; }
+  .almetia-empty::before {
+    content: attr(data-placeholder);
+    color: var(--text-faint);
+    pointer-events: none;
+    position: absolute;
+  }
+</style>
+</head>
+<body>
+<div id="editor-root"></div>
+<script>window.__ALMETIA_TIPTAP_CONFIG__ = ${bootstrapConfig};</script>
+<script>${safeBundle}</script>
+</body>
+</html>`;
+}

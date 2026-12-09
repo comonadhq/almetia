@@ -1,0 +1,198 @@
+import { describe, expect, test } from "bun:test";
+import { TableKit } from "@tiptap/extension-table/kit";
+import { Markdown, MarkdownManager } from "@tiptap/markdown";
+import StarterKit from "@tiptap/starter-kit";
+import { GEIST_MOBILE_TOKENS } from "@/theme/geist-tokens.generated";
+import {
+  buildMobileTiptapWebViewHtml,
+  buildWebViewCommandScript,
+  detectLossyMarkdown,
+  formatLossyMarkdownNotice,
+  formatLossySwitchWarning,
+  isAllowedMarkdownUrl,
+  parseAlmetiaMarkdownUri,
+  parseMobileMarkdownAst,
+  parseMobileMediaUri,
+  parseWebViewMessage,
+  shouldAllowWebViewNavigation,
+  splitClozeSegments,
+  transformMarkdownUrl,
+} from "./markdown-helpers";
+import {
+  MOBILE_EDITOR_BUNDLE_SOURCE_HASH,
+  MOBILE_EDITOR_WEBVIEW_JS,
+} from "./tiptap-webview-bundle.generated";
+
+const DOC_UUID = "11111111-1111-4111-8111-111111111111";
+const MEDIA_UUID = "22222222-2222-4222-8222-222222222222";
+
+describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile-markdown]", () => {
+  test("parses almetia:// URIs, blocks unsafe schemes, and parses almetia-media refs [criterion:B13-MD-1]", () => {
+    expect(
+      parseAlmetiaMarkdownUri(`almetia://document/${DOC_UUID.toUpperCase()}`),
+    ).toEqual({
+      entityType: "document",
+      entityId: DOC_UUID,
+      relation: "backlink",
+      href: `almetia://document/${DOC_UUID}`,
+    });
+    expect(
+      parseAlmetiaMarkdownUri(`almetia://highlight/${DOC_UUID}?rel=supports`),
+    ).toEqual({
+      entityType: "highlight",
+      entityId: DOC_UUID,
+      relation: "supports",
+      href: `almetia://highlight/${DOC_UUID}?rel=supports`,
+    });
+    expect(parseAlmetiaMarkdownUri("almetia://document/not-a-uuid")).toBeNull();
+
+    expect(isAllowedMarkdownUrl(`almetia://note/${DOC_UUID}`)).toBe(true);
+    expect(isAllowedMarkdownUrl("https://almetia.com/docs")).toBe(true);
+    expect(isAllowedMarkdownUrl("mailto:support@comonad.co.uk")).toBe(true);
+    expect(isAllowedMarkdownUrl("#section-1")).toBe(true);
+    expect(isAllowedMarkdownUrl("javascript:alert(1)")).toBe(false);
+    expect(isAllowedMarkdownUrl("data:text/html,<h1>x</h1>")).toBe(false);
+    expect(isAllowedMarkdownUrl("file:///etc/passwd")).toBe(false);
+    expect(transformMarkdownUrl("//evil.example/path")).toBe("");
+    expect(parseMobileMediaUri(`almetia-media:${MEDIA_UUID}`)).toBe(MEDIA_UUID);
+    expect(parseMobileMediaUri("https://example.com/a.png")).toBeNull();
+  });
+
+  test("parses GFM tables, lists, code, blockquotes, links, images, and Cloze tokens natively [criterion:B13-MD-1]", () => {
+    const md = [
+      "# Heading",
+      "",
+      "> Quote with **bold** and `code` and [Ref](almetia://note/" +
+        DOC_UUID +
+        ")",
+      "",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "- [x] Done item",
+      "- [ ] Open item",
+      "",
+      `![Diagram](almetia-media:${MEDIA_UUID})`,
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+    ].join("\n");
+    const ast = parseMobileMarkdownAst(md);
+    const types = ast.children.map((node) => node.type);
+    expect(types).toEqual([
+      "heading",
+      "blockquote",
+      "table",
+      "list",
+      "paragraph",
+      "code",
+    ]);
+
+    expect(
+      splitClozeSegments(
+        "Capital of France is {{c1::Paris::city}} in {{c2::Europe}}.",
+      ),
+    ).toEqual([
+      { kind: "text", value: "Capital of France is " },
+      { kind: "cloze", value: "Paris", hint: "city" },
+      { kind: "text", value: " in " },
+      { kind: "cloze", value: "Europe" },
+      { kind: "text", value: "." },
+    ]);
+  });
+
+  test("detects all lossy Markdown constructs while ignoring fenced and inline code [criterion:B13-MD-2]", () => {
+    expect(
+      detectLossyMarkdown("Plain **bold** and [link](https://a.com)"),
+    ).toBeNull();
+    expect(detectLossyMarkdown("a\r\nb")).toBe("crlf");
+    expect(detectLossyMarkdown("~~~\ncode\n~~~")).toBe("tilde_fence");
+    expect(detectLossyMarkdown("![alt](almetia-media:123)")).toBe("image");
+    expect(detectLossyMarkdown("<span>raw</span>")).toBe("html");
+    expect(detectLossyMarkdown("Formula $x^2$ here")).toBe("math");
+    expect(detectLossyMarkdown("Ref[^1]")).toBe("footnote");
+    expect(detectLossyMarkdown("[a][ref]\n\n[ref]: https://a.com")).toBe(
+      "reference_link",
+    );
+    expect(detectLossyMarkdown("- [x] Check")).toBe("task_list");
+
+    expect(
+      detectLossyMarkdown(
+        "```\n<span>ignored</span>\n![img](x)\n```\n`<span>ok</span>`",
+      ),
+    ).toBeNull();
+
+    expect(formatLossyMarkdownNotice("crlf")).toContain("CRLF");
+    expect(formatLossySwitchWarning("math")).toContain("Rich mode");
+  });
+
+  test("builds CSP-locked offline WebView HTML, validates bridge messages, and round-trips Tiptap Markdown [criterion:B13-MD-2]", () => {
+    expect(MOBILE_EDITOR_BUNDLE_SOURCE_HASH).toMatch(/^[0-9a-f]{64}$/);
+    expect(MOBILE_EDITOR_WEBVIEW_JS.length).toBeGreaterThan(10_000);
+
+    const html = buildMobileTiptapWebViewHtml({
+      initialMarkdown: "Hello **world**",
+      documentKey: "note-1",
+      placeholder: "Write...",
+      scheme: "dark",
+      tokens: GEIST_MOBILE_TOKENS.dark,
+      bundleJs: MOBILE_EDITOR_WEBVIEW_JS,
+      editable: true,
+      minHeight: 140,
+      maxLength: 5000,
+    });
+    expect(html).toContain("default-src 'none'");
+    expect(html).toContain('data-theme="dark"');
+    expect(html).toContain(GEIST_MOBILE_TOKENS.dark.colors.surface);
+
+    expect(shouldAllowWebViewNavigation("about:blank")).toBe(true);
+    expect(shouldAllowWebViewNavigation("https://example.com")).toBe(false);
+    expect(shouldAllowWebViewNavigation("javascript:alert(1)")).toBe(false);
+
+    expect(
+      parseWebViewMessage(
+        JSON.stringify({ type: "change", markdown: "Hi", seq: 1 }),
+      ),
+    ).toEqual({ type: "change", markdown: "Hi", seq: 1 });
+    expect(parseWebViewMessage("{not-json")).toBeNull();
+    expect(parseWebViewMessage(JSON.stringify({ type: "evil" }))).toBeNull();
+
+    const script = buildWebViewCommandScript({
+      type: "command",
+      name: "insertCitation",
+      payload: { href: `almetia://note/${DOC_UUID}`, label: "</script>Note" },
+    });
+    expect(script).not.toContain("</script>");
+
+    const manager = new MarkdownManager({
+      extensions: [
+        StarterKit.configure({
+          heading: { levels: [1, 2, 3, 4, 5, 6] },
+          link: {
+            openOnClick: false,
+            protocols: [
+              { scheme: "almetia", optionalSlashes: false },
+              "http",
+              "https",
+              "mailto",
+            ],
+            isAllowedUri: (url) => isAllowedMarkdownUrl(url),
+          },
+        }),
+        TableKit,
+        Markdown.configure({
+          indentation: { style: "space", size: 2 },
+          markedOptions: { gfm: true },
+        }),
+      ],
+      markedOptions: { gfm: true },
+    });
+    const roundTripped = manager.serialize(
+      manager.parse(`**Strong** and [Source](almetia://note/${DOC_UUID})`),
+    );
+    expect(roundTripped).toContain("**Strong**");
+    expect(roundTripped).toContain(`almetia://note/${DOC_UUID}`);
+  });
+});

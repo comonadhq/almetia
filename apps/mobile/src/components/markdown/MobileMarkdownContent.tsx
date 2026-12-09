@@ -1,0 +1,591 @@
+import { useRouter } from "expo-router";
+import type {
+  Blockquote,
+  Code,
+  Heading,
+  Image as MdastImage,
+  Link as MdastLink,
+  List,
+  ListItem,
+  Paragraph,
+  PhrasingContent,
+  RootContent,
+  Table,
+} from "mdast";
+import { Fragment, useCallback, useMemo } from "react";
+import {
+  Image,
+  Linking,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import type { MobileThemeTokens } from "@/theme/geist-tokens.generated";
+import { useMobileTheme } from "@/theme/theme-context";
+import {
+  type MobileAlmetiaLink,
+  type MobileMarkdownClozeMode,
+  parseAlmetiaMarkdownUri,
+  parseMobileMarkdownAst,
+  parseMobileMediaUri,
+  splitClozeSegments,
+  transformMarkdownUrl,
+} from "./markdown-helpers";
+
+export interface MobileMarkdownContentProps {
+  readonly markdown: string;
+  readonly clozeMode?: MobileMarkdownClozeMode | undefined;
+  readonly resolveMediaUri?: ((mediaId: string) => string | null) | undefined;
+  readonly onAlmetiaLinkPress?: ((link: MobileAlmetiaLink) => void) | undefined;
+  readonly compact?: boolean | undefined;
+}
+
+function renderClozeOrPlainText(
+  value: string,
+  keyPrefix: string,
+  clozeMode: MobileMarkdownClozeMode | undefined,
+  tokens: MobileThemeTokens,
+) {
+  if (clozeMode === undefined) {
+    return value;
+  }
+  const segments = splitClozeSegments(value);
+  if (segments.every((seg) => seg.kind === "text")) {
+    return value;
+  }
+  return segments.map((seg, idx) => {
+    if (seg.kind === "text") {
+      return <Fragment key={`${keyPrefix}-t-${idx}`}>{seg.value}</Fragment>;
+    }
+    const label =
+      clozeMode === "masked"
+        ? seg.hint !== undefined && seg.hint.trim().length > 0
+          ? `[${seg.hint.trim()}]`
+          : "[...]"
+        : seg.value;
+    return (
+      <Text
+        key={`${keyPrefix}-c-${idx}`}
+        style={{
+          backgroundColor: tokens.colors.surfaceRaised,
+          color: tokens.colors.accent,
+          fontWeight: "700",
+        }}
+      >
+        {` ${label} `}
+      </Text>
+    );
+  });
+}
+
+function extractNodePlainText(nodes: readonly PhrasingContent[]): string {
+  let out = "";
+  for (const child of nodes) {
+    if ("value" in child && typeof child.value === "string") {
+      out += child.value;
+    } else if ("children" in child && Array.isArray(child.children)) {
+      out += extractNodePlainText(child.children);
+    } else if (child.type === "image") {
+      out += child.alt ?? "";
+    }
+  }
+  return out;
+}
+
+export function MobileMarkdownContent({
+  markdown,
+  clozeMode,
+  resolveMediaUri,
+  onAlmetiaLinkPress,
+  compact = false,
+}: MobileMarkdownContentProps) {
+  const { tokens } = useMobileTheme();
+  const router = useRouter();
+
+  const ast = useMemo(() => parseMobileMarkdownAst(markdown), [markdown]);
+
+  const handleLinkPress = useCallback(
+    (rawUrl: string) => {
+      const safe = transformMarkdownUrl(rawUrl);
+      if (safe.length === 0) return;
+      const almetiaLink = parseAlmetiaMarkdownUri(safe);
+      if (almetiaLink !== null) {
+        if (onAlmetiaLinkPress !== undefined) {
+          onAlmetiaLinkPress(almetiaLink);
+          return;
+        }
+        if (almetiaLink.entityType === "document") {
+          router.push(`/document/${almetiaLink.entityId}`);
+        } else if (almetiaLink.entityType === "note") {
+          router.push(`/notes/${almetiaLink.entityId}`);
+        } else {
+          router.push("/highlights");
+        }
+        return;
+      }
+      if (
+        safe.startsWith("http://") ||
+        safe.startsWith("https://") ||
+        safe.startsWith("mailto:")
+      ) {
+        void Linking.openURL(safe);
+      }
+    },
+    [onAlmetiaLinkPress, router],
+  );
+
+  const renderInline = (
+    nodes: readonly PhrasingContent[],
+    keyPrefix: string,
+  ): React.ReactNode =>
+    nodes.map((node, idx) => {
+      const key = `${keyPrefix}-${idx}`;
+      switch (node.type) {
+        case "text":
+          return (
+            <Fragment key={key}>
+              {renderClozeOrPlainText(node.value, key, clozeMode, tokens)}
+            </Fragment>
+          );
+        case "strong":
+          return (
+            <Text key={key} style={styles.bold}>
+              {renderInline(node.children, key)}
+            </Text>
+          );
+        case "emphasis":
+          return (
+            <Text key={key} style={styles.italic}>
+              {renderInline(node.children, key)}
+            </Text>
+          );
+        case "delete":
+          return (
+            <Text key={key} style={styles.strike}>
+              {renderInline(node.children, key)}
+            </Text>
+          );
+        case "inlineCode":
+          return (
+            <Text
+              key={key}
+              style={[
+                styles.inlineCode,
+                {
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  color: tokens.colors.text,
+                },
+              ]}
+            >
+              {` ${node.value} `}
+            </Text>
+          );
+        case "break":
+          return <Text key={key}>{"\n"}</Text>;
+        case "link": {
+          const linkNode: MdastLink = node;
+          const safe = transformMarkdownUrl(linkNode.url);
+          const label = extractNodePlainText(linkNode.children) || safe;
+          if (safe.length === 0) {
+            return <Text key={key}>{label}</Text>;
+          }
+          const isAlmetia = parseAlmetiaMarkdownUri(safe) !== null;
+          return (
+            <Text
+              key={key}
+              accessibilityRole="link"
+              onPress={() => handleLinkPress(safe)}
+              style={[
+                styles.link,
+                {
+                  color: tokens.colors.accent,
+                  ...(isAlmetia
+                    ? {
+                        backgroundColor: tokens.colors.surfaceRaised,
+                        fontWeight: "600" as const,
+                      }
+                    : {}),
+                },
+              ]}
+            >
+              {renderInline(linkNode.children, key)}
+            </Text>
+          );
+        }
+        case "image": {
+          const imageNode: MdastImage = node;
+          const altLabel = imageNode.alt?.trim() || "Image";
+          return (
+            <Text
+              key={key}
+              style={[
+                styles.mediaInlineBadge,
+                {
+                  color: tokens.colors.textMuted,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                },
+              ]}
+            >
+              {` [${altLabel}] `}
+            </Text>
+          );
+        }
+        default: {
+          if ("value" in node && typeof node.value === "string") {
+            return <Text key={key}>{node.value}</Text>;
+          }
+          return null;
+        }
+      }
+    });
+
+  const renderStandaloneImage = (node: MdastImage, key: string) => {
+    const mediaId = parseMobileMediaUri(node.url);
+    const localUri =
+      mediaId !== null && resolveMediaUri !== undefined
+        ? resolveMediaUri(mediaId)
+        : null;
+    const alt = node.alt?.trim() || "Image";
+    if (localUri !== null && localUri.length > 0) {
+      return (
+        <View
+          key={key}
+          style={[
+            styles.imageFrame,
+            {
+              borderColor: tokens.colors.border,
+              backgroundColor: tokens.colors.surfaceRaised,
+              borderRadius: tokens.radii.medium,
+            },
+          ]}
+        >
+          <Image
+            source={{ uri: localUri }}
+            accessibilityLabel={alt}
+            resizeMode="contain"
+            style={styles.cachedImage}
+          />
+          {node.alt ? (
+            <Text
+              style={[styles.imageCaption, { color: tokens.colors.textMuted }]}
+            >
+              {alt}
+            </Text>
+          ) : null}
+        </View>
+      );
+    }
+    const safeRemote = mediaId === null ? transformMarkdownUrl(node.url) : "";
+    return (
+      <Pressable
+        key={key}
+        disabled={safeRemote.length === 0}
+        onPress={() => {
+          if (safeRemote.length > 0) {
+            handleLinkPress(safeRemote);
+          }
+        }}
+        style={[
+          styles.imagePlaceholder,
+          {
+            borderColor: tokens.colors.border,
+            backgroundColor: tokens.colors.surfaceRaised,
+            borderRadius: tokens.radii.medium,
+          },
+        ]}
+      >
+        <Text
+          style={[styles.imagePlaceholderTitle, { color: tokens.colors.text }]}
+        >
+          {alt}
+        </Text>
+        <Text
+          style={[
+            styles.imagePlaceholderSub,
+            { color: tokens.colors.textMuted },
+          ]}
+        >
+          {mediaId !== null
+            ? "Image unavailable offline"
+            : safeRemote.length > 0
+              ? "External image blocked (tap to open)"
+              : "Image"}
+        </Text>
+      </Pressable>
+    );
+  };
+
+  const renderBlock = (node: RootContent, key: string): React.ReactNode => {
+    const bodySize = compact ? 13 : 15;
+    const bodyLineHeight = compact ? 19 : 22;
+
+    switch (node.type) {
+      case "heading": {
+        const h: Heading = node;
+        const sizeByDepth: Readonly<Record<number, number>> = {
+          1: compact ? 18 : 22,
+          2: compact ? 16 : 19,
+          3: compact ? 15 : 17,
+          4: 15,
+          5: 14,
+          6: 13,
+        };
+        const fontSize = sizeByDepth[h.depth] ?? 15;
+        return (
+          <Text
+            key={key}
+            accessibilityRole="header"
+            style={[
+              styles.heading,
+              {
+                color: tokens.colors.text,
+                fontSize,
+                lineHeight: Math.round(fontSize * 1.3),
+              },
+            ]}
+          >
+            {renderInline(h.children, key)}
+          </Text>
+        );
+      }
+      case "paragraph": {
+        const p: Paragraph = node;
+        if (p.children.length === 1 && p.children[0]?.type === "image") {
+          return renderStandaloneImage(p.children[0], key);
+        }
+        return (
+          <Text
+            key={key}
+            selectable
+            style={{
+              color: tokens.colors.text,
+              fontSize: bodySize,
+              lineHeight: bodyLineHeight,
+            }}
+          >
+            {renderInline(p.children, key)}
+          </Text>
+        );
+      }
+      case "blockquote": {
+        const bq: Blockquote = node;
+        return (
+          <View
+            key={key}
+            style={[
+              styles.blockquote,
+              { borderLeftColor: tokens.colors.border },
+            ]}
+          >
+            {bq.children.map((child, idx) =>
+              renderBlock(child, `${key}-bq-${idx}`),
+            )}
+          </View>
+        );
+      }
+      case "list": {
+        const list: List = node;
+        const startNum = list.start ?? 1;
+        return (
+          <View key={key} style={styles.listContainer}>
+            {list.children.map((item: ListItem, idx) => {
+              const marker =
+                item.checked === true
+                  ? "[x]"
+                  : item.checked === false
+                    ? "[ ]"
+                    : list.ordered
+                      ? `${startNum + idx}.`
+                      : "•";
+              return (
+                <View key={`${key}-li-${idx}`} style={styles.listRow}>
+                  <Text
+                    style={[
+                      styles.listMarker,
+                      {
+                        color: tokens.colors.textMuted,
+                        fontSize: bodySize,
+                        lineHeight: bodyLineHeight,
+                      },
+                    ]}
+                  >
+                    {marker}
+                  </Text>
+                  <View style={styles.listBody}>
+                    {item.children.map((child, cIdx) =>
+                      renderBlock(child, `${key}-li-${idx}-${cIdx}`),
+                    )}
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        );
+      }
+      case "code": {
+        const codeNode: Code = node;
+        return (
+          <ScrollView
+            key={key}
+            horizontal
+            style={[
+              styles.codeBlock,
+              {
+                backgroundColor: tokens.colors.surfaceRaised,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.small,
+              },
+            ]}
+          >
+            <Text
+              selectable
+              style={[styles.codeText, { color: tokens.colors.text }]}
+            >
+              {codeNode.value}
+            </Text>
+          </ScrollView>
+        );
+      }
+      case "table": {
+        const table: Table = node;
+        return (
+          <ScrollView
+            key={key}
+            horizontal
+            style={[
+              styles.tableScroll,
+              {
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.small,
+              },
+            ]}
+          >
+            <View>
+              {table.children.map((row, rowIdx) => (
+                <View
+                  key={`${key}-tr-${rowIdx}`}
+                  style={[
+                    styles.tableRow,
+                    {
+                      borderBottomColor: tokens.colors.border,
+                      backgroundColor:
+                        rowIdx === 0
+                          ? tokens.colors.surfaceRaised
+                          : tokens.colors.surface,
+                    },
+                  ]}
+                >
+                  {row.children.map((cell, cellIdx) => (
+                    <View
+                      key={`${key}-td-${rowIdx}-${cellIdx}`}
+                      style={[
+                        styles.tableCell,
+                        { borderRightColor: tokens.colors.border },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.tableCellText,
+                          rowIdx === 0 ? styles.bold : null,
+                          { color: tokens.colors.text },
+                        ]}
+                      >
+                        {renderInline(
+                          cell.children,
+                          `${key}-c-${rowIdx}-${cellIdx}`,
+                        )}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ))}
+            </View>
+          </ScrollView>
+        );
+      }
+      case "thematicBreak":
+        return (
+          <View
+            key={key}
+            style={[styles.rule, { backgroundColor: tokens.colors.separator }]}
+          />
+        );
+      default:
+        return null;
+    }
+  };
+
+  if (markdown.trim().length === 0) {
+    return null;
+  }
+
+  return (
+    <View style={compact ? styles.compactRoot : styles.root}>
+      {ast.children.map((node, idx) => renderBlock(node, `md-${idx}`))}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { gap: 8 },
+  compactRoot: { gap: 5 },
+  heading: { fontWeight: "700", marginTop: 4 },
+  bold: { fontWeight: "700" },
+  italic: { fontStyle: "italic" },
+  strike: { textDecorationLine: "line-through" },
+  inlineCode: {
+    fontFamily: "Courier",
+    fontSize: 13,
+  },
+  link: { textDecorationLine: "underline" },
+  mediaInlineBadge: { fontSize: 12, fontWeight: "600" },
+  blockquote: {
+    borderLeftWidth: 3,
+    paddingLeft: 12,
+    gap: 4,
+  },
+  listContainer: { gap: 4 },
+  listRow: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
+  listMarker: { minWidth: 20, fontWeight: "600" },
+  listBody: { flex: 1, gap: 4 },
+  codeBlock: {
+    borderWidth: 1,
+    padding: 10,
+  },
+  codeText: {
+    fontFamily: "Courier",
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  tableScroll: { borderWidth: 1 },
+  tableRow: { flexDirection: "row", borderBottomWidth: 1 },
+  tableCell: {
+    minWidth: 96,
+    maxWidth: 220,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRightWidth: 1,
+  },
+  tableCellText: { fontSize: 13, lineHeight: 18 },
+  rule: { height: 1, marginVertical: 4 },
+  imageFrame: {
+    borderWidth: 1,
+    padding: 8,
+    gap: 6,
+    alignItems: "center",
+  },
+  cachedImage: {
+    width: "100%",
+    height: 200,
+  },
+  imageCaption: { fontSize: 12 },
+  imagePlaceholder: {
+    borderWidth: 1,
+    padding: 12,
+    gap: 4,
+  },
+  imagePlaceholderTitle: { fontSize: 13, fontWeight: "600" },
+  imagePlaceholderSub: { fontSize: 12 },
+});
