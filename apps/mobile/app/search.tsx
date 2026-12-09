@@ -1,5 +1,5 @@
-import { Link } from "expo-router";
-import { useMemo, useState } from "react";
+import { Link, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -12,6 +12,7 @@ import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownConte
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { readVerifiedMobileSearchView } from "@/lib/mobile-parity";
+import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
 import { useMobileTheme } from "@/theme/theme-context";
 
 export default function MobileSearchScreen() {
@@ -19,16 +20,28 @@ export default function MobileSearchScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const [query, setQuery] = useState("");
+  const [refreshTick, setRefreshTick] = useState(0);
 
-  const results = useMemo(
-    () =>
-      readVerifiedMobileSearchView({
-        sessionUserId,
-        getStore: getMobileSpaceStore,
-        query,
-      }),
-    [query, sessionUserId],
+  const bump = useCallback(() => {
+    setRefreshTick((prev) => prev + 1);
+  }, []);
+
+  useEffect(() => subscribeMobileSpaceView(bump), [bump]);
+
+  useFocusEffect(
+    useCallback(() => {
+      bump();
+    }, [bump]),
   );
+
+  const results = useMemo(() => {
+    void refreshTick;
+    return readVerifiedMobileSearchView({
+      sessionUserId,
+      getStore: getMobileSpaceStore,
+      query,
+    });
+  }, [query, refreshTick, sessionUserId]);
 
   const totalMatches =
     results.documents.length +

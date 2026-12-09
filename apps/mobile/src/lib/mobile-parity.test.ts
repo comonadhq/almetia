@@ -255,10 +255,17 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
       filter: "standalone",
     });
     expect(highlights.items.length).toBe(2);
-    expect(highlights.items[0]?.pendingSync).toBe(true);
-    expect(highlights.items.find((h) => h.id === HL_STANDALONE_ID)?.note).toBe(
-      "Updated standalone note",
+    const localDraftHighlight = highlights.items.find(
+      (h) => h.id !== HL_STANDALONE_ID,
     );
+    const syncedEditedHighlight = highlights.items.find(
+      (h) => h.id === HL_STANDALONE_ID,
+    );
+    expect(localDraftHighlight?.pendingSync).toBe(true);
+    expect(localDraftHighlight?.isLocalDraft).toBe(true);
+    expect(syncedEditedHighlight?.pendingSync).toBe(true);
+    expect(syncedEditedHighlight?.isLocalDraft).toBe(false);
+    expect(syncedEditedHighlight?.note).toBe("Updated standalone note");
 
     expect(
       queueMobileProjectCreate({
@@ -296,10 +303,22 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
 
     const projects = readVerifiedMobileProjectsView(scope);
     expect(projects.projects.length).toBe(2);
+    const localDraftProject = projects.projects.find(
+      (p) => p.id !== PROJECT_ID,
+    );
+    const syncedEditedProject = projects.projects.find(
+      (p) => p.id === PROJECT_ID,
+    );
+    expect(localDraftProject?.pendingSync).toBe(true);
+    expect(localDraftProject?.isLocalDraft).toBe(true);
+    expect(syncedEditedProject?.pendingSync).toBe(true);
+    expect(syncedEditedProject?.isLocalDraft).toBe(false);
     const detail = readVerifiedMobileProjectDetailView({
       ...scope,
       projectId: PROJECT_ID,
     });
+    expect(detail.project?.isLocalDraft).toBe(false);
+    expect(detail.project?.pendingSync).toBe(true);
     expect(detail.project?.learningPaused).toBe(true);
     expect(detail.project?.descriptionMarkdown).toBe(
       "Updated **systems** roadmap.",

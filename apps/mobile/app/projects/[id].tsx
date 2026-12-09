@@ -145,7 +145,7 @@ export default function MobileProjectDetailScreen() {
               <Text style={[styles.title, { color: tokens.colors.text }]}>
                 {project.name}
               </Text>
-              {!project.pendingSync ? (
+              {!project.isLocalDraft ? (
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => {
@@ -210,7 +210,7 @@ export default function MobileProjectDetailScreen() {
               </Text>
               <Switch
                 accessibilityLabel="Pause learning for this Project"
-                disabled={project.pendingSync}
+                disabled={project.isLocalDraft}
                 value={project.learningPaused}
                 onValueChange={handleTogglePause}
               />
@@ -254,7 +254,7 @@ export default function MobileProjectDetailScreen() {
               Documents ({String(detail?.documents.length ?? 0)})
             </Text>
             {(detail?.availableDocuments.length ?? 0) > 0 &&
-            !project.pendingSync ? (
+            !project.isLocalDraft ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={() => setShowAddDoc((prev) => !prev)}

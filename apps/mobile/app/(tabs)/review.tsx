@@ -750,9 +750,13 @@ export default function MobileReviewScreen() {
               <Text style={[styles.source, { color: tokens.colors.textMuted }]}>
                 {currentItem.title ?? "Almetia Space"}
               </Text>
-              <Text style={[styles.front, { color: tokens.colors.text }]}>
-                {currentItem.text}
-              </Text>
+              {currentItem.subject.kind === "note" ? (
+                <MobileMarkdownContent markdown={currentItem.text} />
+              ) : (
+                <Text style={[styles.front, { color: tokens.colors.text }]}>
+                  {currentItem.text}
+                </Text>
+              )}
               {currentItem.note !== null &&
               currentItem.note.trim().length > 0 ? (
                 <MobileMarkdownContent markdown={currentItem.note} compact />
@@ -892,9 +896,13 @@ export default function MobileReviewScreen() {
               <Text style={[styles.source, { color: tokens.colors.textMuted }]}>
                 {currentItem.title ?? "Reflect Prompt"}
               </Text>
-              <Text style={[styles.front, { color: tokens.colors.text }]}>
-                {currentItem.text}
-              </Text>
+              {currentItem.subject.kind === "note" ? (
+                <MobileMarkdownContent markdown={currentItem.text} />
+              ) : (
+                <Text style={[styles.front, { color: tokens.colors.text }]}>
+                  {currentItem.text}
+                </Text>
+              )}
               <TextInput
                 accessibilityLabel="Reflect Note title"
                 style={[

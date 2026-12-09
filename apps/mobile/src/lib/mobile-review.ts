@@ -1025,6 +1025,7 @@ export function readVerifiedMobileReviewSession(params: {
             rc.documentReadingStatus,
             rc.documentBrainStatus,
           ) &&
+          !rc.card.muted &&
           rc.card.dueAt.getTime() <= now.getTime(),
       ),
   ).length;

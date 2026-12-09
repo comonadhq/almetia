@@ -72,6 +72,7 @@ export interface MobileHighlightItem {
   readonly attributedLocator: string | null;
   readonly sourceTitle: string;
   readonly isStandalone: boolean;
+  readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
   readonly syncSeq: number;
 }
@@ -85,6 +86,7 @@ export interface MobileProjectSummary {
   readonly documentCount: number;
   readonly highlightCount: number;
   readonly noteCount: number;
+  readonly isLocalDraft: boolean;
   readonly pendingSync: boolean;
   readonly syncSeq: number;
   readonly updatedAt: string;
@@ -330,6 +332,7 @@ function listOverlayHighlights(
       attributedLocator: row.attributed_locator,
       sourceTitle: resolveHighlightSourceTitle(row, docsById),
       isStandalone: row.document_id === null,
+      isLocalDraft: false,
       pendingSync: false,
       syncSeq: row.sync_seq,
     });
@@ -356,6 +359,7 @@ function listOverlayHighlights(
           attributedLocator: null,
           sourceTitle: doc?.title ?? "Document",
           isStandalone: false,
+          isLocalDraft: true,
           pendingSync: true,
           syncSeq: 0,
         });
@@ -379,6 +383,7 @@ function listOverlayHighlights(
           attributedLocator: parsed.data.attributedLocator ?? null,
           sourceTitle,
           isStandalone: true,
+          isLocalDraft: true,
           pendingSync: true,
           syncSeq: 0,
         });
@@ -440,11 +445,12 @@ function listOverlayProjectsWithMemberships(
     string,
     {
       readonly row: LocalProjectRow;
+      readonly isLocalDraft: boolean;
       readonly pendingSync: boolean;
     }
   >();
   for (const row of store.listProjects()) {
-    byId.set(row.id, { row, pendingSync: false });
+    byId.set(row.id, { row, isLocalDraft: false, pendingSync: false });
   }
 
   const memberships = new Map<string, OverlayProjectMembership>();
@@ -471,6 +477,7 @@ function listOverlayProjectsWithMemberships(
   const deletedProjectIds = new Set<string>();
   const createdProjects: {
     readonly row: LocalProjectRow;
+    readonly isLocalDraft: boolean;
     readonly pendingSync: boolean;
   }[] = [];
 
@@ -490,6 +497,7 @@ function listOverlayProjectsWithMemberships(
             sync_seq: 0,
             updated_at: item.created_at,
           },
+          isLocalDraft: true,
           pendingSync: true,
         });
       } else if (item.kind === "project.update") {
@@ -510,6 +518,7 @@ function listOverlayProjectsWithMemberships(
                 ? { status: parsed.data.status }
                 : {}),
             },
+            isLocalDraft: current.isLocalDraft,
             pendingSync: true,
           });
         }
@@ -528,6 +537,7 @@ function listOverlayProjectsWithMemberships(
               ...current.row,
               learning_paused: parsed.data.learningPaused ? 1 : 0,
             },
+            isLocalDraft: current.isLocalDraft,
             pendingSync: true,
           });
         }
@@ -564,7 +574,7 @@ function listOverlayProjectsWithMemberships(
     ...[...byId.values()].filter((e) => !deletedProjectIds.has(e.row.id)),
   ];
   const projects: MobileProjectSummary[] = allEntries.map(
-    ({ row, pendingSync }) => {
+    ({ row, isLocalDraft, pendingSync }) => {
       const m = memberships.get(row.id);
       return {
         id: row.id,
@@ -575,6 +585,7 @@ function listOverlayProjectsWithMemberships(
         documentCount: m?.documentIds.size ?? 0,
         highlightCount: m?.highlightIds.size ?? 0,
         noteCount: m?.noteIds.size ?? 0,
+        isLocalDraft,
         pendingSync,
         syncSeq: row.sync_seq,
         updatedAt: row.updated_at,
@@ -887,6 +898,7 @@ export function readVerifiedMobileSearchView(
     attributedLocator: row.attributed_locator,
     sourceTitle: resolveHighlightSourceTitle(row, docsById),
     isStandalone: row.document_id === null,
+    isLocalDraft: false,
     pendingSync: false,
     syncSeq: row.sync_seq,
   }));

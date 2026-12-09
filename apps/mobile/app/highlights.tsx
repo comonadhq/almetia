@@ -413,7 +413,7 @@ export default function MobileHighlightsScreen() {
                     {item.sourceTitle}
                   </Text>
                 )}
-                {item.isStandalone && !item.pendingSync && !isEditing ? (
+                {item.isStandalone && !item.isLocalDraft && !isEditing ? (
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => {
