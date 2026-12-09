@@ -2266,7 +2266,9 @@ export function resolveHighlightAnchor(
 
   let bestStart = candidateStarts[0] ?? 0;
   let bestScore = -1;
-  let bestContextHasNonWhitespace = false;
+  let bestPrefixScore = 0;
+  let bestSuffixScore = 0;
+  let bestContextHasWordChar = false;
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const start of candidateStarts) {
@@ -2303,8 +2305,9 @@ export function resolveHighlightAnchor(
         : "";
     const matchedSuffix =
       suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
-    const contextHasNonWhitespace =
-      /\S/.test(matchedPrefix) || /\S/.test(matchedSuffix);
+    const contextHasWordChar =
+      /[\p{L}\p{N}]/u.test(matchedPrefix) ||
+      /[\p{L}\p{N}]/u.test(matchedSuffix);
     const contextScore = prefixScore + suffixScore;
     const score = contextScore + (caseExact ? 1 : 0);
     const distance = Math.abs(start - anchor.startOffset);
@@ -2316,27 +2319,43 @@ export function resolveHighlightAnchor(
     ) {
       bestStart = start;
       bestScore = score;
-      bestContextHasNonWhitespace = contextHasNonWhitespace;
+      bestPrefixScore = prefixScore;
+      bestSuffixScore = suffixScore;
+      bestContextHasWordChar = contextHasWordChar;
       bestDistance = distance;
     }
   }
 
   const bestEnd = bestStart + needleLength;
+  const resolvedExact = plainText.slice(bestStart, bestEnd);
 
-  if (usedProjectedFallback && !bestContextHasNonWhitespace) {
-    const matchesEntireSameSnapshot =
-      snapshotMatches &&
-      anchor.prefix.length === 0 &&
-      anchor.suffix.length === 0 &&
-      candidateStarts.length === 1 &&
-      bestStart === 0 &&
-      bestEnd === plainText.length;
-    if (!matchesEntireSameSnapshot) {
+  if (usedProjectedFallback) {
+    const splitsLeadingWord =
+      bestStart > 0 &&
+      bestPrefixScore === 0 &&
+      /[\p{L}\p{N}_]/u.test(plainText[bestStart - 1] ?? "") &&
+      /[\p{L}\p{N}_]/u.test(resolvedExact[0] ?? "");
+    const splitsTrailingWord =
+      bestEnd < plainText.length &&
+      bestSuffixScore === 0 &&
+      /[\p{L}\p{N}_]/u.test(resolvedExact[resolvedExact.length - 1] ?? "") &&
+      /[\p{L}\p{N}_]/u.test(plainText[bestEnd] ?? "");
+    if (splitsLeadingWord || splitsTrailingWord) {
       return { status: "unanchored", exact: anchor.exact };
     }
+    if (!bestContextHasWordChar) {
+      const matchesEntireSameSnapshot =
+        snapshotMatches &&
+        anchor.prefix.length === 0 &&
+        anchor.suffix.length === 0 &&
+        candidateStarts.length === 1 &&
+        bestStart === 0 &&
+        bestEnd === plainText.length;
+      if (!matchesEntireSameSnapshot) {
+        return { status: "unanchored", exact: anchor.exact };
+      }
+    }
   }
-
-  const resolvedExact = plainText.slice(bestStart, bestEnd);
 
   if (
     snapshotMatches &&

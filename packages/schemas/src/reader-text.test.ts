@@ -1066,6 +1066,20 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       SNAPSHOT_V2,
     );
     expect(deletedEmptyContextExactReplacedSnapshot.status).toBe("unanchored");
+
+    const punctuationOnlyReplacedSnapshot = resolveHighlightAnchor(
+      "unremoved.",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 0,
+        endOffset: 9,
+        exact: "- removed",
+        prefix: "",
+        suffix: ".",
+      },
+      SNAPSHOT_V2,
+    );
+    expect(punctuationOnlyReplacedSnapshot.status).toBe("unanchored");
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {
