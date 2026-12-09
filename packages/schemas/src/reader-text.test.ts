@@ -2607,6 +2607,48 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         ).status,
       ).toBe("unanchored");
     }
+
+    const longTokenSuffixBase = `Prior echo hello ${"x".repeat(47)}`;
+    const longTokenSuffixAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: longTokenSuffixBase,
+      startOffset: "Prior ".length,
+      endOffset: "Prior echo hello".length,
+    });
+    expect(longTokenSuffixAnchor.ok).toBe(true);
+    if (longTokenSuffixAnchor.ok) {
+      const mismatchedSuffixCode = projectMarkdownToReaderText(
+        `~~~\nPrior echo **hello** ${"x".repeat(47)}y\n~~~`,
+      );
+      expect(
+        resolveHighlightAnchor(
+          mismatchedSuffixCode.plainText,
+          longTokenSuffixAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const offsetLongPrefixBase = `A ${"x".repeat(47)} echo hello after.`;
+    const offsetLongPrefixAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: offsetLongPrefixBase,
+      startOffset: `A ${"x".repeat(47)} `.length,
+      endOffset: `A ${"x".repeat(47)} echo hello`.length,
+    });
+    expect(offsetLongPrefixAnchor.ok).toBe(true);
+    if (offsetLongPrefixAnchor.ok) {
+      const mismatchedOffsetPrefixCode = projectMarkdownToReaderText(
+        `~~~\ny${"x".repeat(47)} echo **hello** after.\n~~~`,
+      );
+      expect(
+        resolveHighlightAnchor(
+          mismatchedOffsetPrefixCode.plainText,
+          offsetLongPrefixAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
   });
 
   test("reuses HighlightResolutionIndex across exact, migrated, and missing anchors with identical results", () => {

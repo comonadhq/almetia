@@ -3486,6 +3486,7 @@ export function resolveHighlightAnchor(
           )
         : undefined;
     const prefixMayBeTruncated =
+      snapshotMatches &&
       anchor.startOffset > anchor.prefix.length &&
       anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
     const directPrefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
@@ -3546,6 +3547,7 @@ export function resolveHighlightAnchor(
     }
 
     const suffixMayBeTruncated =
+      snapshotMatches &&
       anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
     const directSuffixScore = commonPrefixLength(anchor.suffix, afterSlice);
     let suffixScore = directSuffixScore;
