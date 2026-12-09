@@ -2157,17 +2157,21 @@ export function resolveHighlightAnchor(
     }
   }
 
-  if (
-    usedProjectedFallback &&
-    !bestContextHasNonWhitespace &&
-    (projectedPrefix.length > 0 ||
-      projectedSuffix.length > 0 ||
-      candidateStarts.length > 1)
-  ) {
-    return { status: "unanchored", exact: anchor.exact };
+  const bestEnd = bestStart + needleLength;
+
+  if (usedProjectedFallback && !bestContextHasNonWhitespace) {
+    const matchesEntireSameSnapshot =
+      snapshotMatches &&
+      anchor.prefix.length === 0 &&
+      anchor.suffix.length === 0 &&
+      candidateStarts.length === 1 &&
+      bestStart === 0 &&
+      bestEnd === plainText.length;
+    if (!matchesEntireSameSnapshot) {
+      return { status: "unanchored", exact: anchor.exact };
+    }
   }
 
-  const bestEnd = bestStart + needleLength;
   const resolvedExact = plainText.slice(bestStart, bestEnd);
 
   if (

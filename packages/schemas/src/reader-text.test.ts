@@ -896,6 +896,48 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       SNAPSHOT_V1,
     );
     expect(unrelatedLegacy.status).toBe("unanchored");
+
+    const deletedEmptyContextReplacedSnapshot = resolveHighlightAnchor(
+      "Some removed wording remains.",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 0,
+        endOffset: 9,
+        exact: "- removed",
+        prefix: "",
+        suffix: "",
+      },
+      SNAPSHOT_V2,
+    );
+    expect(deletedEmptyContextReplacedSnapshot.status).toBe("unanchored");
+
+    const deletedEmptyContextSameSnapshotPartial = resolveHighlightAnchor(
+      "Some removed wording remains.",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 0,
+        endOffset: 9,
+        exact: "- removed",
+        prefix: "",
+        suffix: "",
+      },
+      SNAPSHOT_V1,
+    );
+    expect(deletedEmptyContextSameSnapshotPartial.status).toBe("unanchored");
+
+    const deletedEmptyContextExactReplacedSnapshot = resolveHighlightAnchor(
+      "removed",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 0,
+        endOffset: 9,
+        exact: "- removed",
+        prefix: "",
+        suffix: "",
+      },
+      SNAPSHOT_V2,
+    );
+    expect(deletedEmptyContextExactReplacedSnapshot.status).toBe("unanchored");
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {
