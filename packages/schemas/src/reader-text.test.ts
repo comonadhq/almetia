@@ -1619,6 +1619,51 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       expect(projected.blocks.at(-1)?.kind).toBe("code");
     }
 
+    const topLevelIndentedFence = projectMarkdownToReaderText(
+      ["    ~~~ts", "    const x = 1;", "    const y = 2;", "    ~~~"].join(
+        "\n",
+      ),
+    );
+    expect(topLevelIndentedFence.blocks).toEqual([
+      expect.objectContaining({
+        kind: "code",
+        text: "~~~ts\nconst x = 1;\nconst y = 2;\n~~~",
+      }),
+    ]);
+    const legacyTopLevelIndentedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "    const x = 1;\n    const y = 2;",
+      startOffset: 0,
+      endOffset: "    const x = 1;\n    const y = 2;".length,
+    });
+    expect(legacyTopLevelIndentedAnchor.ok).toBe(true);
+    if (legacyTopLevelIndentedAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        topLevelIndentedFence.plainText,
+        legacyTopLevelIndentedAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe("const x = 1;\nconst y = 2;");
+      }
+    }
+
+    const topLevelIndentedAfterBlank = projectMarkdownToReaderText(
+      [
+        "Intro paragraph.",
+        "",
+        "    ~~~ts",
+        `    ![photo](${nonInterruptingMediaRef})`,
+        "    ~~~",
+      ].join("\n"),
+    );
+    expect(topLevelIndentedAfterBlank.media).toEqual([]);
+    expect(topLevelIndentedAfterBlank.blocks.at(-1)).toMatchObject({
+      kind: "code",
+      text: `~~~ts\n![photo](${nonInterruptingMediaRef})\n~~~`,
+    });
+
     const listSetextThenContinuationFence = projectMarkdownToReaderText(
       [
         "10. Heading",

@@ -2194,17 +2194,8 @@ export function projectMarkdownToReaderText(
       lineIndent,
     );
 
-    if (isHorizontalRule(trimmed)) {
-      advanceContainerState(containerState, line);
-      index += 1;
-      continue;
-    }
-
-    const prevLineWasBlank =
-      index > 0 && (lines[index - 1] ?? "").trim().length === 0;
     if (
-      prevLineWasBlank &&
-      currentListIndent > 0 &&
+      containerState.leaf.kind !== "paragraph" &&
       lineIndent >= currentListIndent + 4
     ) {
       const codeIndent = currentListIndent + 4;
@@ -2219,6 +2210,12 @@ export function projectMarkdownToReaderText(
       }
       advanceLines(index, consumed.nextIndex);
       index = consumed.nextIndex;
+      continue;
+    }
+
+    if (isHorizontalRule(trimmed)) {
+      advanceContainerState(containerState, line);
+      index += 1;
       continue;
     }
 
