@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { crc32 } from "node:zlib";
 import {
   bootSpaceDb,
@@ -322,5 +324,46 @@ describe("B14 image Document capture service [control:b14-image-capture]", () =>
     if (fallbackMissing.kind === "ok") {
       expect(fallbackMissing.result.resolvedToInbox).toBe(true);
     }
+  });
+
+  test("splits NOT VALID add, VALIDATE CONSTRAINT, and constraint swap across separate migration transactions so validation never holds AccessExclusiveLock [criterion:B14-IMAGE-1]", () => {
+    const migrationsDir = path.resolve(
+      import.meta.dir,
+      "../../../../packages/supabase/supabase/migrations",
+    );
+    const addSql = readFileSync(
+      path.join(migrationsDir, "20261215000000_b14_document_image_kind.sql"),
+      "utf8",
+    ).toLowerCase();
+    const validateSql = readFileSync(
+      path.join(
+        migrationsDir,
+        "20261215000001_b14_document_image_kind_validate.sql",
+      ),
+      "utf8",
+    ).toLowerCase();
+    const swapSql = readFileSync(
+      path.join(
+        migrationsDir,
+        "20261215000002_b14_document_image_kind_swap.sql",
+      ),
+      "utf8",
+    ).toLowerCase();
+
+    expect(addSql).toContain("not valid");
+    expect(addSql).not.toContain("validate constraint");
+    expect(addSql).not.toContain("drop constraint");
+
+    expect(validateSql).toContain(
+      "validate constraint documents_kind_check_next",
+    );
+    expect(validateSql).not.toContain("add constraint");
+    expect(validateSql).not.toContain("drop constraint");
+    expect(validateSql).not.toContain("rename constraint");
+
+    expect(swapSql).toContain("drop constraint documents_kind_check");
+    expect(swapSql).toContain(
+      "rename constraint documents_kind_check_next to documents_kind_check",
+    );
   });
 });
