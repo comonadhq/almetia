@@ -1422,6 +1422,13 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ["    > # Heading"],
       ["    > quote", "    >"],
       ["    > ~~~ts", "    > code", "    > ~~~"],
+      ["    > Heading", "    > ======="],
+      ["    > Heading", "    > --"],
+      ["    > > Heading", "    > > ======="],
+      ["    > 10. Heading", "    >     ======="],
+      ["    > 10. intro", "    >     > nested quote", "    >     > ======="],
+      ["    > 10. intro", "    >     ~~~ts", "    >     code", "    >     ~~~"],
+      ["    Heading", "    ======="],
     ] as const) {
       const nonParagraphQuoteOutdent = projectMarkdownToReaderText(
         [
@@ -1438,6 +1445,63 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       expect(nonParagraphQuoteOutdent.blocks.at(-2)?.kind).toBe("list_item");
       expect(nonParagraphQuoteOutdent.blocks.at(-1)?.kind).toBe("paragraph");
     }
+
+    const listMarkerSetextOutdent = projectMarkdownToReaderText(
+      [
+        "10. Heading",
+        "    =======",
+        "Outdent",
+        "    - ~~~md",
+        "      Alpha  Beta",
+        "      ![photo](https://reader.example/outside.png)",
+        "      ~~~",
+      ].join("\n"),
+    );
+    expect(listMarkerSetextOutdent.blocks.at(-2)?.kind).toBe("list_item");
+    expect(listMarkerSetextOutdent.blocks.at(-1)?.kind).toBe("paragraph");
+
+    for (const openQuoteBody of [
+      ["    > Heading", "    >     ======="],
+      ["    > > Heading", "    > ======="],
+      ["    > ======="],
+      ["    > Heading", "    > =======", "    > Body"],
+      ["    > 10. intro", "    >", "    >     para"],
+      ["    > 10. intro", "    >     > nested quote"],
+    ] as const) {
+      const stillOpenQuoteLazy = projectMarkdownToReaderText(
+        [
+          "10. intro",
+          "",
+          ...openQuoteBody,
+          "lazy continuation",
+          "",
+          "    ~~~ts",
+          "    const value = 1;",
+          "    ~~~",
+        ].join("\n"),
+      );
+      expect(stillOpenQuoteLazy.blocks.at(-1)).toMatchObject({
+        kind: "code",
+        language: "ts",
+        text: "    const value = 1;",
+      });
+    }
+
+    const listSetextThenContinuationFence = projectMarkdownToReaderText(
+      [
+        "10. Heading",
+        "    =======",
+        "",
+        "    ~~~ts",
+        "    const value = 1;",
+        "    ~~~",
+      ].join("\n"),
+    );
+    expect(listSetextThenContinuationFence.blocks.at(-1)).toMatchObject({
+      kind: "code",
+      language: "ts",
+      text: "    const value = 1;",
+    });
 
     const markerInlineMultiline = projectMarkdownToReaderText(
       ["- ~~~ts", "  const x = 1;", "  const y = 2;", "  ~~~", "- tail"].join(
