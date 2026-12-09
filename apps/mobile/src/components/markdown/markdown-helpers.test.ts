@@ -14,6 +14,7 @@ import {
   parseMobileMarkdownAst,
   parseMobileMediaUri,
   parseWebViewMessage,
+  resolveWebViewSyncDecision,
   shouldAllowWebViewNavigation,
   splitClozeSegments,
   transformMarkdownUrl,
@@ -202,5 +203,46 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     );
     expect(roundTripped).toContain("**Strong**");
     expect(roundTripped).toContain(`almetia://note/${DOC_UUID}`);
+  });
+
+  test("forces WebView sync when documentKey changes to an empty draft while suppressing same-document echoes [criterion:B13-MD-2]", () => {
+    const afterFirstDoc = resolveWebViewSyncDecision(
+      {
+        syncedDocKey: "reflect-1",
+        syncedValue: "First reflection",
+        pendingEmitted: [],
+      },
+      { documentKey: "reflect-2", value: "" },
+    );
+    expect(afterFirstDoc.shouldSync).toBe(true);
+    expect(afterFirstDoc.nextState).toEqual({
+      syncedDocKey: "reflect-2",
+      syncedValue: "",
+      pendingEmitted: [],
+    });
+
+    const echoDecision = resolveWebViewSyncDecision(
+      {
+        syncedDocKey: "reflect-2",
+        syncedValue: "Typed",
+        pendingEmitted: ["Typed"],
+      },
+      { documentKey: "reflect-2", value: "Typed" },
+    );
+    expect(echoDecision.shouldSync).toBe(false);
+    expect(echoDecision.nextState.pendingEmitted).toEqual([]);
+
+    const unchangedDecision = resolveWebViewSyncDecision(
+      echoDecision.nextState,
+      { documentKey: "reflect-2", value: "Typed" },
+    );
+    expect(unchangedDecision.shouldSync).toBe(false);
+
+    const externalUpdate = resolveWebViewSyncDecision(echoDecision.nextState, {
+      documentKey: "reflect-2",
+      value:
+        "Typed [Source](almetia://highlight/11111111-1111-4111-8111-111111111111)",
+    });
+    expect(externalUpdate.shouldSync).toBe(true);
   });
 });

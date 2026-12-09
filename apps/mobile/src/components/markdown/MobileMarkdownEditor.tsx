@@ -26,8 +26,10 @@ import {
   isAllowedMarkdownUrl,
   parseAlmetiaMarkdownUri,
   parseWebViewMessage,
+  resolveWebViewSyncDecision,
   shouldAllowWebViewNavigation,
   transformMarkdownUrl,
+  type WebViewSyncState,
 } from "./markdown-helpers";
 import { MOBILE_EDITOR_WEBVIEW_JS } from "./tiptap-webview-bundle.generated";
 
@@ -107,8 +109,11 @@ export function MobileMarkdownEditor({
   }));
 
   const webViewRef = useRef<WebView<{}> | null>(null);
-  const pendingEmittedRef = useRef<string[]>([]);
-  const lastSyncedValueRef = useRef<string>(value);
+  const syncStateRef = useRef<WebViewSyncState>({
+    syncedDocKey: null,
+    syncedValue: null,
+    pendingEmitted: [],
+  });
   const latestValueRef = useRef<string>(value);
   const latestDocKeyRef = useRef<string>(documentKey);
   const latestSchemeRef = useRef(scheme);
@@ -139,12 +144,15 @@ export function MobileMarkdownEditor({
   useEffect(() => {
     if (previousDocKeyRef.current !== documentKey) {
       previousDocKeyRef.current = documentKey;
-      pendingEmittedRef.current = [];
-      lastSyncedValueRef.current = "";
+      syncStateRef.current = {
+        ...syncStateRef.current,
+        pendingEmitted: [],
+      };
       userRichOverrideDocKeyRef.current = null;
       setShowLinkInput(false);
       setShowCitationPicker(false);
       if (detectLossyMarkdown(value) !== null) {
+        setWebViewReady(false);
         setMode("raw");
       } else {
         setMode("wysiwyg");
@@ -158,6 +166,7 @@ export function MobileMarkdownEditor({
       lossyKind !== null &&
       userRichOverrideDocKeyRef.current !== documentKey
     ) {
+      setWebViewReady(false);
       setMode("raw");
     }
   }, [documentKey, lossyKind, mode]);
@@ -172,20 +181,14 @@ export function MobileMarkdownEditor({
 
   useEffect(() => {
     if (mode !== "wysiwyg" || !webViewReady) return;
-    const queue = pendingEmittedRef.current;
-    const matchIdx = queue.indexOf(value);
-    if (matchIdx !== -1) {
-      pendingEmittedRef.current = queue.slice(matchIdx + 1);
-      lastSyncedValueRef.current = value;
+    const decision = resolveWebViewSyncDecision(syncStateRef.current, {
+      documentKey,
+      value,
+    });
+    syncStateRef.current = decision.nextState;
+    if (!decision.shouldSync) {
       return;
     }
-    if (
-      value === lastSyncedValueRef.current &&
-      documentKey === previousDocKeyRef.current
-    ) {
-      return;
-    }
-    lastSyncedValueRef.current = value;
     sendToWebView(
       buildWebViewCommandScript({
         type: "sync",
@@ -242,8 +245,11 @@ export function MobileMarkdownEditor({
           setWebViewReady(true);
           const currentValue = latestValueRef.current;
           const currentDocKey = latestDocKeyRef.current;
-          lastSyncedValueRef.current = currentValue;
-          pendingEmittedRef.current = [];
+          syncStateRef.current = {
+            syncedDocKey: currentDocKey,
+            syncedValue: currentValue,
+            pendingEmitted: [],
+          };
           webViewRef.current?.injectJavaScript(
             buildWebViewCommandScript({
               type: "sync",
@@ -268,11 +274,17 @@ export function MobileMarkdownEditor({
           break;
         }
         case "change":
-          pendingEmittedRef.current = [
-            ...pendingEmittedRef.current.slice(-15),
-            parsed.markdown,
-          ];
-          lastSyncedValueRef.current = parsed.markdown;
+          if (syncStateRef.current.syncedDocKey !== latestDocKeyRef.current) {
+            break;
+          }
+          syncStateRef.current = {
+            syncedDocKey: latestDocKeyRef.current,
+            syncedValue: parsed.markdown,
+            pendingEmitted: [
+              ...syncStateRef.current.pendingEmitted.slice(-15),
+              parsed.markdown,
+            ],
+          };
           onChange(parsed.markdown);
           break;
         case "selection":
@@ -327,6 +339,7 @@ export function MobileMarkdownEditor({
 
   const toggleMode = useCallback(() => {
     if (mode === "wysiwyg") {
+      setWebViewReady(false);
       setMode("raw");
       setShowLinkInput(false);
       return;
@@ -736,10 +749,7 @@ export function MobileMarkdownEditor({
       ) : (
         <TextInput
           value={value}
-          onChangeText={(next) => {
-            lastSyncedValueRef.current = next;
-            onChange(next);
-          }}
+          onChangeText={onChange}
           editable={editable}
           multiline
           maxLength={maxLength}

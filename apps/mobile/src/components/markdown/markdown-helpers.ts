@@ -532,3 +532,47 @@ export function buildMobileTiptapWebViewHtml(params: {
 </body>
 </html>`;
 }
+
+export interface WebViewSyncState {
+  readonly syncedDocKey: string | null;
+  readonly syncedValue: string | null;
+  readonly pendingEmitted: readonly string[];
+}
+
+export interface WebViewSyncDecision {
+  readonly shouldSync: boolean;
+  readonly nextState: WebViewSyncState;
+}
+
+export function resolveWebViewSyncDecision(
+  state: WebViewSyncState,
+  params: { readonly documentKey: string; readonly value: string },
+): WebViewSyncDecision {
+  if (state.syncedDocKey === params.documentKey) {
+    const matchIdx = state.pendingEmitted.indexOf(params.value);
+    if (matchIdx !== -1) {
+      return {
+        shouldSync: false,
+        nextState: {
+          syncedDocKey: params.documentKey,
+          syncedValue: params.value,
+          pendingEmitted: state.pendingEmitted.slice(matchIdx + 1),
+        },
+      };
+    }
+    if (state.syncedValue === params.value) {
+      return {
+        shouldSync: false,
+        nextState: state,
+      };
+    }
+  }
+  return {
+    shouldSync: true,
+    nextState: {
+      syncedDocKey: params.documentKey,
+      syncedValue: params.value,
+      pendingEmitted: [],
+    },
+  };
+}
