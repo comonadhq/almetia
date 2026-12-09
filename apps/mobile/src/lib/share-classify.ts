@@ -12,9 +12,48 @@ export type SharedTextClassification =
     };
 
 const MAX_TITLE_LINE_UTF16 = 140;
-const HTTP_TOKEN_RE = /https?:\/\/[^\s<>"]+/gi;
+const SHARED_WS_EDGE_RE = /^[\s\u0085\uFEFF]+|[\s\u0085\uFEFF]+$/g;
+const SHARED_WS_ANY_RE = /[\s\u0085\uFEFF]/;
+const HTTP_TOKEN_RE = /https?:\/\/[^\s\u0085\uFEFF<>"]+/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?'"]$/;
 const SENTENCE_TERMINATOR_RE = /[.!?]$/;
+
+function trimSharedWhitespace(value: string): string {
+  return value.replace(SHARED_WS_EDGE_RE, "");
+}
+
+function hasValidAuthorityPort(normalizedUrl: string): boolean {
+  const afterScheme = normalizedUrl.startsWith("https://")
+    ? normalizedUrl.slice(8)
+    : normalizedUrl.slice(7);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority =
+    authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  const atIndex = authority.lastIndexOf("@");
+  const hostPort = atIndex === -1 ? authority : authority.slice(atIndex + 1);
+  let portText: string | null = null;
+  if (hostPort.startsWith("[")) {
+    const closeBracket = hostPort.indexOf("]");
+    if (closeBracket === -1) return false;
+    if (closeBracket + 1 < hostPort.length) {
+      if (hostPort[closeBracket + 1] !== ":") return false;
+      portText = hostPort.slice(closeBracket + 2);
+    }
+  } else {
+    const colon = hostPort.indexOf(":");
+    if (colon !== -1) {
+      portText = hostPort.slice(colon + 1);
+    }
+  }
+  if (portText === null || portText.length === 0) {
+    return true;
+  }
+  if (!/^\d{1,5}$/.test(portText)) {
+    return false;
+  }
+  const port = Number(portText);
+  return port >= 1 && port <= 65_535;
+}
 
 function normalizeHttpSchemePrefix(raw: string): string {
   const lower = raw.toLowerCase();
@@ -41,11 +80,11 @@ function isValidHttpHost(hostname: string): boolean {
 }
 
 export function parseBareHttpUrl(rawCandidate: string): string | null {
-  let candidate = rawCandidate.trim();
+  let candidate = trimSharedWhitespace(rawCandidate);
   if (candidate.startsWith("<") && candidate.endsWith(">")) {
-    candidate = candidate.slice(1, -1).trim();
+    candidate = trimSharedWhitespace(candidate.slice(1, -1));
   }
-  if (candidate.length === 0 || /\s/.test(candidate)) {
+  if (candidate.length === 0 || SHARED_WS_ANY_RE.test(candidate)) {
     return null;
   }
   const lower = candidate.toLowerCase();
@@ -53,6 +92,9 @@ export function parseBareHttpUrl(rawCandidate: string): string | null {
     return null;
   }
   const normalized = normalizeHttpSchemePrefix(candidate);
+  if (!hasValidAuthorityPort(normalized)) {
+    return null;
+  }
   try {
     const parsed = new URL(normalized);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -115,7 +157,7 @@ export function extractFirstHttpUrl(text: string): string | null {
 }
 
 export function classifySharedText(rawText: string): SharedTextClassification {
-  const trimmed = rawText.trim();
+  const trimmed = trimSharedWhitespace(rawText);
   if (trimmed.length === 0) {
     return { kind: "empty" };
   }
@@ -127,7 +169,7 @@ export function classifySharedText(rawText: string): SharedTextClassification {
 
   const nonEmptyLines = trimmed
     .split(/\r?\n/)
-    .map((line) => line.trim())
+    .map((line) => trimSharedWhitespace(line))
     .filter((line) => line.length > 0);
   if (nonEmptyLines.length === 2) {
     const firstLine = nonEmptyLines[0];

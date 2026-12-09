@@ -7,8 +7,58 @@ enum SharedTextClassification: Equatable {
 }
 
 private let maxTitleLineUtf16Count = 140
+private let sharedWhitespaceSet = CharacterSet.whitespacesAndNewlines.union(
+  CharacterSet(charactersIn: "\u{FEFF}")
+)
 private let trailingUrlPunctuation: Set<Character> = [".", ",", ";", ":", "!", "?", "'", "\""]
 private let sentenceTerminators: Set<Character> = [".", "!", "?"]
+
+private func trimSharedWhitespace(_ value: String) -> String {
+  value.trimmingCharacters(in: sharedWhitespaceSet)
+}
+
+private func hasValidAuthorityPort(_ normalizedUrl: String) -> Bool {
+  let afterScheme = normalizedUrl.hasPrefix("https://")
+    ? String(normalizedUrl.dropFirst(8))
+    : String(normalizedUrl.dropFirst(7))
+  let authority: String
+  if let endIdx = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+    authority = String(afterScheme[..<endIdx])
+  } else {
+    authority = afterScheme
+  }
+  let hostPort: String
+  if let atIdx = authority.lastIndex(of: "@") {
+    hostPort = String(authority[authority.index(after: atIdx)...])
+  } else {
+    hostPort = authority
+  }
+  var portText: String? = nil
+  if hostPort.hasPrefix("[") {
+    guard let closeIdx = hostPort.firstIndex(of: "]") else {
+      return false
+    }
+    let afterBracket = hostPort.index(after: closeIdx)
+    if afterBracket < hostPort.endIndex {
+      guard hostPort[afterBracket] == ":" else {
+        return false
+      }
+      portText = String(hostPort[hostPort.index(after: afterBracket)...])
+    }
+  } else if let colonIdx = hostPort.firstIndex(of: ":") {
+    portText = String(hostPort[hostPort.index(after: colonIdx)...])
+  }
+  guard let rawPort = portText, !rawPort.isEmpty else {
+    return true
+  }
+  guard rawPort.count <= 5,
+        rawPort.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+        let port = Int(rawPort),
+        port >= 1 && port <= 65_535 else {
+    return false
+  }
+  return true
+}
 
 private func normalizeHttpSchemePrefix(_ raw: String) -> String {
   let lower = raw.lowercased()
@@ -35,12 +85,11 @@ private func isValidHttpHost(_ host: String) -> Bool {
 }
 
 func parseBareHttpUrl(_ rawCandidate: String) -> String? {
-  var candidate = rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
+  var candidate = trimSharedWhitespace(rawCandidate)
   if candidate.hasPrefix("<") && candidate.hasSuffix(">") && candidate.count >= 2 {
-    candidate = String(candidate.dropFirst().dropLast())
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    candidate = trimSharedWhitespace(String(candidate.dropFirst().dropLast()))
   }
-  if candidate.isEmpty || candidate.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+  if candidate.isEmpty || candidate.rangeOfCharacter(from: sharedWhitespaceSet) != nil {
     return nil
   }
   let lower = candidate.lowercased()
@@ -48,6 +97,9 @@ func parseBareHttpUrl(_ rawCandidate: String) -> String? {
     return nil
   }
   let normalized = normalizeHttpSchemePrefix(candidate)
+  guard hasValidAuthorityPort(normalized) else {
+    return nil
+  }
   guard let components = URLComponents(string: normalized),
         let scheme = components.scheme?.lowercased(),
         scheme == "http" || scheme == "https",
@@ -88,7 +140,7 @@ private func stripTrailingUrlPunctuation(_ token: String) -> String {
 
 func extractFirstHttpUrl(from text: String) -> String? {
   guard let regex = try? NSRegularExpression(
-    pattern: "https?://[^\\s<>\"]+",
+    pattern: "https?://[^\\s\\u0085\\uFEFF<>\"]+",
     options: [.caseInsensitive]
   ) else {
     return nil
@@ -106,7 +158,7 @@ func extractFirstHttpUrl(from text: String) -> String? {
 }
 
 func classifySharedText(_ rawText: String) -> SharedTextClassification {
-  let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+  let trimmed = trimSharedWhitespace(rawText)
   if trimmed.isEmpty {
     return .empty
   }
@@ -118,7 +170,7 @@ func classifySharedText(_ rawText: String) -> SharedTextClassification {
   let normalizedLines = trimmed
     .replacingOccurrences(of: "\r\n", with: "\n")
     .components(separatedBy: "\n")
-    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .map { trimSharedWhitespace($0) }
     .filter { !$0.isEmpty }
 
   if normalizedLines.count == 2 {

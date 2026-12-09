@@ -152,5 +152,41 @@
       "text": "This quoted paragraph exceeds one hundred forty characters so it should never be collapsed into a link title when shared alongside a link on line two\nhttps://almetia.com/long",
       "sourceUrl": "https://almetia.com/long"
     }
+  },
+  {
+    "name": "BOM U+FEFF prefixed bare url trims identically in TS and Swift",
+    "input": "\uFEFFhttps://almetia.com/bom",
+    "expected": {
+      "kind": "url",
+      "url": "https://almetia.com/bom",
+      "title": null
+    }
+  },
+  {
+    "name": "NEL U+0085 prefixed bare url trims identically in TS and Swift",
+    "input": "\u0085https://almetia.com/nel",
+    "expected": {
+      "kind": "url",
+      "url": "https://almetia.com/nel",
+      "title": null
+    }
+  },
+  {
+    "name": "out-of-range port 99999 is rejected identically in TS and Swift",
+    "input": "https://example.com:99999/path",
+    "expected": {
+      "kind": "passage",
+      "text": "https://example.com:99999/path",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "port 0 is rejected identically in TS and Swift",
+    "input": "https://example.com:0/path",
+    "expected": {
+      "kind": "passage",
+      "text": "https://example.com:0/path",
+      "sourceUrl": null
+    }
   }
 ]
