@@ -7,6 +7,7 @@ import {
   buildMobileTiptapWebViewHtml,
   buildWebViewCommandScript,
   detectLossyMarkdown,
+  extractClozePlaceholders,
   formatLossyMarkdownNotice,
   formatLossySwitchWarning,
   isAllowedMarkdownUrl,
@@ -16,6 +17,7 @@ import {
   parseWebViewMessage,
   resolveWebViewSyncDecision,
   shouldAllowWebViewNavigation,
+  splitClozePlaceholderText,
   splitClozeSegments,
   transformMarkdownUrl,
 } from "./markdown-helpers";
@@ -244,5 +246,52 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
         "Typed [Source](almetia://highlight/11111111-1111-4111-8111-111111111111)",
     });
     expect(externalUpdate.shouldSync).toBe(true);
+  });
+
+  test("masks cloze spans with formatted Markdown before AST parsing while skipping code spans [criterion:B13-MD-1]", () => {
+    const source = [
+      "Capital: {{c1::**Paris**::city}} and **bold {{c2::*italic*}}**.",
+      "",
+      "Keep `{{c3::inline}}` literal.",
+      "",
+      "```",
+      "{{c4::fenced}}",
+      "```",
+    ].join("\n");
+    const prepared = extractClozePlaceholders(source);
+    expect(prepared.tokens.size).toBe(2);
+    expect(prepared.markdown).not.toContain("Paris");
+    expect(prepared.markdown).not.toContain("italic");
+    expect(prepared.markdown).toContain("`{{c3::inline}}`");
+    expect(prepared.markdown).toContain("{{c4::fenced}}");
+
+    const ast = parseMobileMarkdownAst(prepared.markdown);
+    expect(JSON.stringify(ast)).not.toContain("Paris");
+    expect(JSON.stringify(ast)).not.toContain("italic");
+
+    const firstPara = ast.children[0];
+    expect(firstPara?.type).toBe("paragraph");
+    if (firstPara?.type === "paragraph") {
+      const firstText = firstPara.children[0];
+      expect(firstText?.type).toBe("text");
+      if (firstText?.type === "text") {
+        const parts = splitClozePlaceholderText(
+          firstText.value,
+          prepared.tokens,
+        );
+        expect(parts).toEqual([
+          { kind: "text", value: "Capital: " },
+          {
+            kind: "cloze",
+            placeholder: {
+              token: expect.any(String),
+              answerMarkdown: "**Paris**",
+              hint: "city",
+            },
+          },
+          { kind: "text", value: " and " },
+        ]);
+      }
+    }
   });
 });

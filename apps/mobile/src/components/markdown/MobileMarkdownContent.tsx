@@ -25,15 +25,16 @@ import {
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { resolveVerifiedCachedMediaUri } from "@/lib/mobile-media";
-import type { MobileThemeTokens } from "@/theme/geist-tokens.generated";
 import { useMobileTheme } from "@/theme/theme-context";
 import {
+  extractClozePlaceholders,
   type MobileAlmetiaLink,
   type MobileMarkdownClozeMode,
   parseAlmetiaMarkdownUri,
+  parseInlineMarkdownPhrasing,
   parseMobileMarkdownAst,
   parseMobileMediaUri,
-  splitClozeSegments,
+  splitClozePlaceholderText,
   transformMarkdownUrl,
 } from "./markdown-helpers";
 
@@ -43,44 +44,6 @@ export interface MobileMarkdownContentProps {
   readonly resolveMediaUri?: ((mediaId: string) => string | null) | undefined;
   readonly onAlmetiaLinkPress?: ((link: MobileAlmetiaLink) => void) | undefined;
   readonly compact?: boolean | undefined;
-}
-
-function renderClozeOrPlainText(
-  value: string,
-  keyPrefix: string,
-  clozeMode: MobileMarkdownClozeMode | undefined,
-  tokens: MobileThemeTokens,
-) {
-  if (clozeMode === undefined) {
-    return value;
-  }
-  const segments = splitClozeSegments(value);
-  if (segments.every((seg) => seg.kind === "text")) {
-    return value;
-  }
-  return segments.map((seg, idx) => {
-    if (seg.kind === "text") {
-      return <Fragment key={`${keyPrefix}-t-${idx}`}>{seg.value}</Fragment>;
-    }
-    const label =
-      clozeMode === "masked"
-        ? seg.hint !== undefined && seg.hint.trim().length > 0
-          ? `[${seg.hint.trim()}]`
-          : "[...]"
-        : seg.value;
-    return (
-      <Text
-        key={`${keyPrefix}-c-${idx}`}
-        style={{
-          backgroundColor: tokens.colors.surfaceRaised,
-          color: tokens.colors.accent,
-          fontWeight: "700",
-        }}
-      >
-        {` ${label} `}
-      </Text>
-    );
-  });
 }
 
 export function MobileMarkdownContent({
@@ -109,7 +72,18 @@ export function MobileMarkdownContent({
     [resolveMediaUri, sessionUserId],
   );
 
-  const ast = useMemo(() => parseMobileMarkdownAst(markdown), [markdown]);
+  const preparedCloze = useMemo(
+    () => (clozeMode !== undefined ? extractClozePlaceholders(markdown) : null),
+    [clozeMode, markdown],
+  );
+
+  const ast = useMemo(
+    () =>
+      parseMobileMarkdownAst(
+        preparedCloze !== null ? preparedCloze.markdown : markdown,
+      ),
+    [markdown, preparedCloze],
+  );
 
   const handleLinkPress = useCallback(
     (rawUrl: string) => {
@@ -144,32 +118,97 @@ export function MobileMarkdownContent({
   const renderInline = (
     nodes: readonly PhrasingContent[],
     keyPrefix: string,
+    allowCloze = true,
   ): React.ReactNode =>
     nodes.map((node, idx) => {
       const key = `${keyPrefix}-${idx}`;
       switch (node.type) {
-        case "text":
+        case "text": {
+          if (
+            !allowCloze ||
+            clozeMode === undefined ||
+            preparedCloze === null ||
+            preparedCloze.tokens.size === 0
+          ) {
+            return <Fragment key={key}>{node.value}</Fragment>;
+          }
+          const parts = splitClozePlaceholderText(
+            node.value,
+            preparedCloze.tokens,
+          );
+          if (parts.every((part) => part.kind === "text")) {
+            return <Fragment key={key}>{node.value}</Fragment>;
+          }
           return (
             <Fragment key={key}>
-              {renderClozeOrPlainText(node.value, key, clozeMode, tokens)}
+              {parts.map((part, partIdx) => {
+                if (part.kind === "text") {
+                  return (
+                    <Fragment key={`${key}-t-${partIdx}`}>
+                      {part.value}
+                    </Fragment>
+                  );
+                }
+                const { placeholder } = part;
+                if (clozeMode === "masked") {
+                  const label =
+                    placeholder.hint !== undefined &&
+                    placeholder.hint.trim().length > 0
+                      ? `[${placeholder.hint.trim()}]`
+                      : "[...]";
+                  return (
+                    <Text
+                      key={`${key}-c-${partIdx}`}
+                      style={{
+                        backgroundColor: tokens.colors.surfaceRaised,
+                        color: tokens.colors.accent,
+                        fontWeight: "700",
+                      }}
+                    >
+                      {` ${label} `}
+                    </Text>
+                  );
+                }
+                const revealedNodes = parseInlineMarkdownPhrasing(
+                  placeholder.answerMarkdown,
+                );
+                return (
+                  <Text
+                    key={`${key}-c-${partIdx}`}
+                    style={{
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      color: tokens.colors.accent,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {" "}
+                    {renderInline(
+                      revealedNodes,
+                      `${key}-c-${partIdx}-r`,
+                      false,
+                    )}{" "}
+                  </Text>
+                );
+              })}
             </Fragment>
           );
+        }
         case "strong":
           return (
             <Text key={key} style={styles.bold}>
-              {renderInline(node.children, key)}
+              {renderInline(node.children, key, allowCloze)}
             </Text>
           );
         case "emphasis":
           return (
             <Text key={key} style={styles.italic}>
-              {renderInline(node.children, key)}
+              {renderInline(node.children, key, allowCloze)}
             </Text>
           );
         case "delete":
           return (
             <Text key={key} style={styles.strike}>
-              {renderInline(node.children, key)}
+              {renderInline(node.children, key, allowCloze)}
             </Text>
           );
         case "inlineCode":
@@ -194,7 +233,9 @@ export function MobileMarkdownContent({
           const safe = transformMarkdownUrl(linkNode.url);
           if (safe.length === 0) {
             return (
-              <Text key={key}>{renderInline(linkNode.children, key)}</Text>
+              <Text key={key}>
+                {renderInline(linkNode.children, key, allowCloze)}
+              </Text>
             );
           }
           const isAlmetia = parseAlmetiaMarkdownUri(safe) !== null;
@@ -216,7 +257,7 @@ export function MobileMarkdownContent({
                 },
               ]}
             >
-              {renderInline(linkNode.children, key)}
+              {renderInline(linkNode.children, key, allowCloze)}
             </Text>
           );
         }

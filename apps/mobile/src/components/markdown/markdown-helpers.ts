@@ -1,5 +1,5 @@
 import { parseMediaRef } from "@almetia/schemas";
-import type { Root } from "mdast";
+import type { PhrasingContent, Root } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
@@ -274,11 +274,205 @@ export function splitClozeSegments(text: string): readonly ClozeSegment[] {
   return segments;
 }
 
+export interface ClozePlaceholder {
+  readonly token: string;
+  readonly answerMarkdown: string;
+  readonly hint?: string | undefined;
+}
+
+export interface PreparedClozeMarkdown {
+  readonly markdown: string;
+  readonly tokens: ReadonlyMap<string, ClozePlaceholder>;
+}
+
+export type ClozePlaceholderPart =
+  | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "cloze"; readonly placeholder: ClozePlaceholder };
+
+function findClosingBackticks(
+  source: string,
+  from: number,
+  ticks: number,
+): number {
+  let pos = from;
+  while (pos < source.length) {
+    if (source[pos] === "`") {
+      let run = 0;
+      while (pos + run < source.length && source[pos + run] === "`") {
+        run += 1;
+      }
+      if (run === ticks) {
+        return pos;
+      }
+      pos += run;
+      continue;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+export function extractClozePlaceholders(
+  source: string,
+): PreparedClozeMarkdown {
+  if (!source.includes("{{c")) {
+    return { markdown: source, tokens: new Map() };
+  }
+  let prefix = "ALMETIACLOZETOKEN";
+  while (source.includes(prefix)) {
+    prefix += "X";
+  }
+  const tokens = new Map<string, ClozePlaceholder>();
+  let out = "";
+  let i = 0;
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  let nextIdx = 0;
+
+  while (i < source.length) {
+    const atLineStart = i === 0 || source[i - 1] === "\n";
+    if (atLineStart) {
+      const lineEnd = source.indexOf("\n", i);
+      const rawLine =
+        lineEnd === -1 ? source.slice(i) : source.slice(i, lineEnd);
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+      if (fenceMatch !== null) {
+        const marker = fenceMatch[1] ?? "";
+        const ch = marker[0];
+        if (fenceChar === null && (ch === "`" || ch === "~")) {
+          fenceChar = ch;
+          fenceLen = marker.length;
+          const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+          out += source.slice(i, nextPos);
+          i = nextPos;
+          continue;
+        }
+        if (
+          ch === fenceChar &&
+          marker.length >= fenceLen &&
+          (fenceMatch[2] ?? "").trim().length === 0
+        ) {
+          fenceChar = null;
+          fenceLen = 0;
+          const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+          out += source.slice(i, nextPos);
+          i = nextPos;
+          continue;
+        }
+      }
+      if (fenceChar !== null) {
+        const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+        out += source.slice(i, nextPos);
+        i = nextPos;
+        continue;
+      }
+    }
+
+    if (source[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < source.length && source[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const closeIdx = findClosingBackticks(source, i + ticks, ticks);
+      if (closeIdx !== -1) {
+        out += source.slice(i, closeIdx + ticks);
+        i = closeIdx + ticks;
+        continue;
+      }
+      out += source.slice(i, i + ticks);
+      i += ticks;
+      continue;
+    }
+
+    if (source[i] === "{" && source[i + 1] === "{") {
+      const openMatch = /^\{\{c\d+::/.exec(source.slice(i));
+      if (openMatch !== null) {
+        const bodyStart = i + openMatch[0].length;
+        const closeIdx = source.indexOf("}}", bodyStart);
+        if (closeIdx !== -1) {
+          const inner = source.slice(bodyStart, closeIdx);
+          const hintSep = inner.indexOf("::");
+          const token = `${prefix}${nextIdx}END`;
+          nextIdx += 1;
+          const placeholder: ClozePlaceholder =
+            hintSep !== -1
+              ? {
+                  token,
+                  answerMarkdown: inner.slice(0, hintSep),
+                  hint: inner.slice(hintSep + 2),
+                }
+              : {
+                  token,
+                  answerMarkdown: inner,
+                };
+          tokens.set(token, placeholder);
+          out += token;
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    out += source[i];
+    i += 1;
+  }
+
+  return { markdown: out, tokens };
+}
+
+export function splitClozePlaceholderText(
+  text: string,
+  tokens: ReadonlyMap<string, ClozePlaceholder>,
+): readonly ClozePlaceholderPart[] {
+  if (tokens.size === 0 || text.length === 0) {
+    return text.length === 0 ? [] : [{ kind: "text", value: text }];
+  }
+  const pattern = new RegExp(Array.from(tokens.keys()).join("|"), "g");
+  const parts: ClozePlaceholderPart[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const start = match.index;
+    const key = match[0];
+    const placeholder = tokens.get(key);
+    if (placeholder === undefined) {
+      continue;
+    }
+    if (start > cursor) {
+      parts.push({ kind: "text", value: text.slice(cursor, start) });
+    }
+    parts.push({ kind: "cloze", placeholder });
+    cursor = start + key.length;
+  }
+  if (cursor < text.length) {
+    parts.push({ kind: "text", value: text.slice(cursor) });
+  }
+  return parts;
+}
+
 export function parseMobileMarkdownAst(source: string): Root {
   return fromMarkdown(source, {
     extensions: [gfm()],
     mdastExtensions: [gfmFromMarkdown()],
   });
+}
+
+export function parseInlineMarkdownPhrasing(
+  source: string,
+): readonly PhrasingContent[] {
+  const root = parseMobileMarkdownAst(source);
+  const inline: PhrasingContent[] = [];
+  for (const child of root.children) {
+    if (child.type === "paragraph") {
+      if (inline.length > 0) {
+        inline.push({ type: "text", value: " " });
+      }
+      inline.push(...child.children);
+    } else if ("value" in child && typeof child.value === "string") {
+      inline.push({ type: "text", value: child.value });
+    }
+  }
+  return inline.length > 0 ? inline : [{ type: "text", value: source }];
 }
 
 export const EditorActiveMarksSchema = z.strictObject({
