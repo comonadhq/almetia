@@ -1433,14 +1433,18 @@ function listItemContentIndents(line: string): {
       if (bareMatch !== null) {
         indents.push(columnWidth(prefix + (bareMatch[1] ?? "")) + 1);
       } else if (indents.length > 0) {
-        const bodyTrimmed = remaining.trim();
+        let innerBody = remaining;
+        while (/^[ \t]{0,3}>/.test(innerBody)) {
+          innerBody = innerBody.replace(/^[ \t]{0,3}>[ \t]?/, "");
+        }
+        const bodyTrimmed = innerBody.trim();
+        const startsIndentedCodeInQuote =
+          innerBody !== remaining && indentColumnWidth(innerBody) >= 4;
         opensParagraph =
           bodyTrimmed.length > 0 &&
+          !startsIndentedCodeInQuote &&
           !isHorizontalRule(bodyTrimmed) &&
           !/^#{1,6}(?:[ \t]|$)/.test(bodyTrimmed) &&
-          !bodyTrimmed.startsWith(">") &&
-          bodyTrimmed !== "$$" &&
-          !/^\$\$[^\n$]+?\$\$$/.test(bodyTrimmed) &&
           parseFenceOpener(bodyTrimmed) === null;
       }
       break;
