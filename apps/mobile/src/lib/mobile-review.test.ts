@@ -274,6 +274,7 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       getStore: () => store,
       nowIso: NOW_ISO,
       seed: 20261201,
+      limits: { recall: 10, rediscover: 1, reflect: 1 },
     });
     expect(initial.authorized).toBe(true);
     expect(initial.recall).toHaveLength(1);
@@ -1211,6 +1212,7 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       getStore: () => store,
       nowIso: NOW_ISO,
       seed: 20261201,
+      limits: { recall: 10, rediscover: 1, reflect: 1 },
     });
     expect(initial.rediscover).toHaveLength(1);
     expect(initial.reflect).toHaveLength(1);
@@ -2042,6 +2044,113 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       seed: 20261209,
     });
     expect(afterRemove.items).toHaveLength(0);
+
+    store.close();
+  });
+
+  test("matches server flat TODAY_REVIEW_LIMITS with 3 eligible non-recall Highlights and ignores muted Recall Cards [criterion:B13-REVIEW-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    const hlIds = [
+      "40000000-0000-4000-8000-000000000201",
+      "40000000-0000-4000-8000-000000000202",
+      "40000000-0000-4000-8000-000000000203",
+    ] as const;
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 20,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Parity Doc",
+          author: "Author",
+          canonicalUrl: "https://example.com/parity",
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0.5,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: hlIds.map((id, idx) => ({
+        id,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: `Eligible quote ${idx + 1}`,
+        note: null,
+        color: "amber",
+        locationStart: String(idx),
+        contentHash: `hash-parity-${idx + 1}`,
+        provenance: "unverified",
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+        convertedFromDocumentId: null,
+        anchor: null,
+        syncSeq: 2 + idx,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      })),
+      recallCards: [
+        {
+          id: "50000000-0000-4000-8000-000000000299",
+          spaceId: SPACE_ID,
+          highlightId: hlIds[0],
+          noteId: null,
+          mode: "cloze",
+          front: "Muted {{c1::card}}",
+          back: null,
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 1,
+          muted: true,
+          syncSeq: 10,
+          syncXid: 1,
+          createdAt: "2026-11-29T00:00:00.000Z",
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: hlIds.map((hlId, idx) => ({
+        id: `70000000-0000-4000-8000-00000000020${idx + 1}`,
+        spaceId: SPACE_ID,
+        highlightId: hlId,
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-11-29T00:00:00.000Z",
+        syncSeq: 11 + idx,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      })),
+      reviewEvents: [],
+    });
+
+    const session = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261209,
+    });
+    expect(session.authorized).toBe(true);
+    expect(session.recall).toHaveLength(0);
+    expect(session.totalDueRecall).toBe(0);
+    expect(session.rediscover).toHaveLength(3);
+    expect(session.reflect).toHaveLength(0);
 
     store.close();
   });

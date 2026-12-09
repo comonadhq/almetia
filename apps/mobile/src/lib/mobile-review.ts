@@ -3,7 +3,6 @@ import {
   type DailyRediscoverCandidate,
   type DailyReflectCandidate,
   foldRecallCard,
-  isUnreadNoneDocument,
   planDailyReview,
   type RecallCardState,
   type RecallEvent,
@@ -1059,47 +1058,18 @@ export function readVerifiedMobileReviewSession(params: {
 
   const requestedRecallLimit =
     params.limits?.recall ?? TODAY_REVIEW_LIMITS.recallLimit;
+  const requestedRediscoverLimit =
+    params.limits?.rediscover ?? TODAY_REVIEW_LIMITS.rediscoverLimit;
   const requestedReflectLimit =
     params.limits?.reflect ?? TODAY_REVIEW_LIMITS.reflectLimit;
-  const totalDueRecall = recallCandidates.filter(
-    (entry) =>
-      entry.enrolled &&
-      entry.pausedByProject !== true &&
-      !isUnreadNoneDocument(
-        entry.documentReadingStatus,
-        entry.documentBrainStatus,
-      ) &&
-      !entry.card.muted &&
-      entry.card.dueAt.getTime() <= now.getTime(),
-  ).length;
-  const eligibleNonRecallCount = rediscoverCandidates.filter(
-    (entry) =>
-      entry.enrolled &&
-      entry.pausedByProject !== true &&
-      !isUnreadNoneDocument(
-        entry.documentReadingStatus,
-        entry.documentBrainStatus,
-      ) &&
-      !recallCandidates.some(
-        (rc) =>
-          rc.subjectKey === entry.subjectKey &&
-          rc.enrolled &&
-          rc.pausedByProject !== true &&
-          !isUnreadNoneDocument(
-            rc.documentReadingStatus,
-            rc.documentBrainStatus,
-          ) &&
-          !rc.card.muted &&
-          rc.card.dueAt.getTime() <= now.getTime(),
-      ),
-  ).length;
-  const defaultRediscoverLimit =
-    requestedReflectLimit > 0 && eligibleNonRecallCount >= 2
-      ? Math.min(
-          TODAY_REVIEW_LIMITS.rediscoverLimit,
-          Math.max(1, eligibleNonRecallCount - 1),
-        )
-      : TODAY_REVIEW_LIMITS.rediscoverLimit;
+  const totalDueRecall = planDailyReview({
+    recall: recallCandidates,
+    rediscover: [],
+    reflect: [],
+    now,
+    limits: { recall: recallCandidates.length, rediscover: 0, reflect: 0 },
+    seed,
+  }).recall.length;
   const plan = planDailyReview({
     recall: recallCandidates,
     rediscover: rediscoverCandidates,
@@ -1107,7 +1077,7 @@ export function readVerifiedMobileReviewSession(params: {
     now,
     limits: {
       recall: requestedRecallLimit,
-      rediscover: params.limits?.rediscover ?? defaultRediscoverLimit,
+      rediscover: requestedRediscoverLimit,
       reflect: requestedReflectLimit,
     },
     seed,
