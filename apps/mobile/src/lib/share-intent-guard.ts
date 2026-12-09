@@ -145,14 +145,18 @@ export function buildShareIntentFingerprint(
   }
 }
 
-export type BeginShareSubmitResult =
-  | { readonly ok: true; readonly idempotencyKey: string }
+export type BeginShareSubmitResult<TPayload> =
+  | {
+      readonly ok: true;
+      readonly idempotencyKey: string;
+      readonly payload: TPayload;
+    }
   | { readonly ok: false; readonly reason: "in_flight" };
 
 export type ShareSubmitOutcome =
   "succeeded" | "failed_retryable" | "failed_terminal";
 
-export interface ShareIntentGuard {
+export interface ShareIntentGuard<TPayload = unknown> {
   readonly shouldHydrateDraft: (fingerprint: string | null) => boolean;
   readonly shouldNavigateToShare: (
     fingerprint: string | null,
@@ -162,21 +166,26 @@ export interface ShareIntentGuard {
   readonly beginSubmit: (
     fingerprint: string | null,
     mintKey: () => string,
-  ) => BeginShareSubmitResult;
+    payload: TPayload,
+  ) => BeginShareSubmitResult<TPayload>;
   readonly finishSubmit: (outcome: ShareSubmitOutcome) => {
     readonly shouldResetIntent: boolean;
   };
   readonly cancelDraft: () => { readonly shouldResetIntent: boolean };
   readonly isInFlight: () => boolean;
+  readonly hasPendingRetry: () => boolean;
 }
 
-export function createShareIntentGuard(): ShareIntentGuard {
+export function createShareIntentGuard<
+  TPayload = unknown,
+>(): ShareIntentGuard<TPayload> {
   let lastHydratedFingerprint: string | null = null;
   let lastNavigatedFingerprint: string | null = null;
   let inFlight = false;
-  let activeKey: {
+  let activeSubmit: {
     readonly fingerprint: string | null;
     readonly key: string;
+    readonly payload: TPayload;
   } | null = null;
 
   return {
@@ -185,8 +194,8 @@ export function createShareIntentGuard(): ShareIntentGuard {
         return false;
       }
       lastHydratedFingerprint = fingerprint;
-      if (activeKey !== null && activeKey.fingerprint !== fingerprint) {
-        activeKey = null;
+      if (activeSubmit !== null && activeSubmit.fingerprint !== fingerprint) {
+        activeSubmit = null;
       }
       return true;
     },
@@ -200,27 +209,31 @@ export function createShareIntentGuard(): ShareIntentGuard {
     clearNavigation() {
       lastNavigatedFingerprint = null;
     },
-    beginSubmit(fingerprint, mintKey) {
+    beginSubmit(fingerprint, mintKey, payload) {
       if (inFlight) {
         return { ok: false, reason: "in_flight" };
       }
       inFlight = true;
-      if (activeKey === null || activeKey.fingerprint !== fingerprint) {
-        activeKey = { fingerprint, key: mintKey() };
+      if (activeSubmit === null || activeSubmit.fingerprint !== fingerprint) {
+        activeSubmit = { fingerprint, key: mintKey(), payload };
       }
-      return { ok: true, idempotencyKey: activeKey.key };
+      return {
+        ok: true,
+        idempotencyKey: activeSubmit.key,
+        payload: activeSubmit.payload,
+      };
     },
     finishSubmit(outcome) {
       inFlight = false;
       switch (outcome) {
         case "succeeded":
-          activeKey = null;
+          activeSubmit = null;
           lastHydratedFingerprint = null;
           return { shouldResetIntent: true };
         case "failed_retryable":
           return { shouldResetIntent: false };
         case "failed_terminal":
-          activeKey = null;
+          activeSubmit = null;
           return { shouldResetIntent: false };
         default: {
           const exhaustive: never = outcome;
@@ -230,12 +243,15 @@ export function createShareIntentGuard(): ShareIntentGuard {
     },
     cancelDraft() {
       inFlight = false;
-      activeKey = null;
+      activeSubmit = null;
       lastHydratedFingerprint = null;
       return { shouldResetIntent: true };
     },
     isInFlight() {
       return inFlight;
+    },
+    hasPendingRetry() {
+      return !inFlight && activeSubmit !== null;
     },
   };
 }

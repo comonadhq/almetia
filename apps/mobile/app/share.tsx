@@ -39,6 +39,23 @@ interface ShareStatusBanner {
   readonly text: string;
 }
 
+type SubmittedShareDraft =
+  | {
+      readonly kind: "image";
+      readonly imagePath: string;
+      readonly title: string;
+      readonly caption: string;
+      readonly projectId: string | null;
+    }
+  | {
+      readonly kind: "text";
+      readonly rawText: string;
+      readonly title: string;
+      readonly note: string;
+      readonly sourceUrl: string | null;
+      readonly projectId: string | null;
+    };
+
 function normalizeLocalFileUri(rawPath: string): string {
   const trimmed = rawPath.trim();
   return trimmed.startsWith("/") ? `file://${trimmed}` : trimmed;
@@ -104,10 +121,12 @@ function classifySubmitOutcome(
 function ShareDestinationPicker({
   projects,
   selectedProjectId,
+  disabled,
   onSelect,
 }: {
   readonly projects: readonly ProjectChoice[];
   readonly selectedProjectId: string | null;
+  readonly disabled: boolean;
   readonly onSelect: (projectId: string | null) => void;
 }) {
   const { tokens } = useMobileTheme();
@@ -124,6 +143,7 @@ function ShareDestinationPicker({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Save to Inbox"
+          disabled={disabled}
           onPress={() => onSelect(null)}
           style={[
             styles.chip,
@@ -137,6 +157,7 @@ function ShareDestinationPicker({
                   ? tokens.colors.accent
                   : tokens.colors.surface,
               borderRadius: tokens.radii.small,
+              opacity: disabled ? 0.6 : 1,
             },
           ]}
         >
@@ -161,6 +182,7 @@ function ShareDestinationPicker({
               key={project.id}
               accessibilityRole="button"
               accessibilityLabel={`Save to ${project.name}`}
+              disabled={disabled}
               onPress={() => onSelect(selected ? null : project.id)}
               style={[
                 styles.chip,
@@ -172,6 +194,7 @@ function ShareDestinationPicker({
                     ? tokens.colors.accent
                     : tokens.colors.surface,
                   borderRadius: tokens.radii.small,
+                  opacity: disabled ? 0.6 : 1,
                 },
               ]}
             >
@@ -204,7 +227,7 @@ export default function ShareExtensionScreen() {
   const { hasShareIntent, shareIntent, resetShareIntent } =
     useShareIntentContext();
 
-  const [guard] = useState(createShareIntentGuard);
+  const [guard] = useState(() => createShareIntentGuard<SubmittedShareDraft>());
   const [rawText, setRawText] = useState(
     typeof params.url === "string" ? params.url : "",
   );
@@ -216,6 +239,7 @@ export default function ShareExtensionScreen() {
     null,
   );
   const [saving, setSaving] = useState(false);
+  const [retryLocked, setRetryLocked] = useState(false);
   const [status, setStatus] = useState<ShareStatusBanner | null>(null);
 
   const intentFingerprint = useMemo(
@@ -237,6 +261,7 @@ export default function ShareExtensionScreen() {
     }
     const draft = extractSharedIntentDraft(shareIntent);
     setStatus(null);
+    setRetryLocked(false);
     if (draft.kind === "image") {
       setImageFile(draft.file);
       setRawText("");
@@ -267,6 +292,7 @@ export default function ShareExtensionScreen() {
       return;
     }
     const { shouldResetIntent } = guard.cancelDraft();
+    setRetryLocked(false);
     if (shouldResetIntent && hasShareIntent) {
       resetShareIntent();
     }
@@ -278,7 +304,28 @@ export default function ShareExtensionScreen() {
   }
 
   async function handleSave() {
-    const started = guard.beginSubmit(intentFingerprint, createClientOpId);
+    const currentDraft: SubmittedShareDraft =
+      imageFile !== null
+        ? {
+            kind: "image",
+            imagePath: imageFile.path,
+            title,
+            caption: noteOrCaption,
+            projectId: selectedProjectId,
+          }
+        : {
+            kind: "text",
+            rawText,
+            title,
+            note: noteOrCaption,
+            sourceUrl,
+            projectId: selectedProjectId,
+          };
+    const started = guard.beginSubmit(
+      intentFingerprint,
+      createClientOpId,
+      currentDraft,
+    );
     if (!started.ok) {
       return;
     }
@@ -287,24 +334,25 @@ export default function ShareExtensionScreen() {
 
     try {
       const currentSession = await getMobileSession();
+      const submitted = started.payload;
       const payload =
-        imageFile !== null
+        submitted.kind === "image"
           ? {
               kind: "image" as const,
               bytes: await new File(
-                normalizeLocalFileUri(imageFile.path),
+                normalizeLocalFileUri(submitted.imagePath),
               ).bytes(),
-              title,
-              caption: noteOrCaption,
-              projectId: selectedProjectId,
+              title: submitted.title,
+              caption: submitted.caption,
+              projectId: submitted.projectId,
             }
           : {
               kind: "text" as const,
-              rawText,
-              title,
-              note: noteOrCaption,
-              sourceUrl,
-              projectId: selectedProjectId,
+              rawText: submitted.rawText,
+              title: submitted.title,
+              note: submitted.note,
+              sourceUrl: submitted.sourceUrl,
+              projectId: submitted.projectId,
             };
 
       const result = await saveSharedContent({
@@ -330,6 +378,7 @@ export default function ShareExtensionScreen() {
         text: err instanceof Error ? err.message : "Could not capture share",
       });
     } finally {
+      setRetryLocked(guard.hasPendingRetry());
       setSaving(false);
     }
   }
@@ -343,6 +392,7 @@ export default function ShareExtensionScreen() {
       borderRadius: tokens.radii.small,
     },
   ];
+  const inputsLocked = saving || retryLocked;
   const isPassage = textClassification?.kind === "passage";
   const modeHint =
     imageFile !== null
@@ -393,6 +443,7 @@ export default function ShareExtensionScreen() {
           <TextInput
             value={rawText}
             onChangeText={setRawText}
+            editable={!inputsLocked}
             placeholder="https://example.com/article or quote"
             placeholderTextColor={tokens.colors.textFaint}
             autoCapitalize="none"
@@ -409,6 +460,7 @@ export default function ShareExtensionScreen() {
       <TextInput
         value={title}
         onChangeText={setTitle}
+        editable={!inputsLocked}
         placeholder="Title"
         placeholderTextColor={tokens.colors.textFaint}
         accessibilityLabel="Share title"
@@ -423,6 +475,7 @@ export default function ShareExtensionScreen() {
           <TextInput
             value={noteOrCaption}
             onChangeText={setNoteOrCaption}
+            editable={!inputsLocked}
             placeholder={imageFile !== null ? "Add a caption" : "Add a note"}
             placeholderTextColor={tokens.colors.textFaint}
             multiline
@@ -437,6 +490,7 @@ export default function ShareExtensionScreen() {
       <ShareDestinationPicker
         projects={activeProjects}
         selectedProjectId={selectedProjectId}
+        disabled={inputsLocked}
         onSelect={setSelectedProjectId}
       />
 
@@ -474,7 +528,11 @@ export default function ShareExtensionScreen() {
           onPress={() => void handleSave()}
         >
           <Text style={[styles.buttonText, { color: tokens.colors.onAccent }]}>
-            {saving ? "Saving..." : "Save to Almetia"}
+            {saving
+              ? "Saving..."
+              : retryLocked
+                ? "Retry Save"
+                : "Save to Almetia"}
           </Text>
         </Pressable>
       </View>

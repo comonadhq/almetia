@@ -132,12 +132,22 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(fpEmpty).toBeNull();
   });
 
-  test("[criterion:B14-ANDROID-1] deduplicates hydration and navigation across AppState refreshes, locks double-tap saves, and preserves intent + key across transient retries", () => {
-    const guard = createShareIntentGuard();
+  test("[criterion:B14-ANDROID-1] deduplicates hydration and navigation across AppState refreshes, locks double-tap saves, and preserves intent + key + submitted payload across transient retries", () => {
+    const guard = createShareIntentGuard<{
+      readonly title: string;
+      readonly caption: string;
+      readonly projectId: string | null;
+    }>();
     const fp = buildShareIntentFingerprint({
-      type: "weburl",
-      webUrl: "https://example.com/android-share",
-      meta: { title: "Android Share" },
+      type: "media",
+      text: "Book page photo",
+      files: [
+        {
+          fileName: "IMG_2048.png",
+          mimeType: "image/png",
+          path: "/data/user/0/com.almetia.app/cache/IMG_2048.png",
+        },
+      ],
     });
 
     expect(guard.shouldNavigateToShare(fp, "/")).toBe(true);
@@ -153,29 +163,55 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       return `op-key-${minted}`;
     };
 
-    const first = guard.beginSubmit(fp, mintKey);
-    expect(first).toEqual({ ok: true, idempotencyKey: "op-key-1" });
+    const initialPayload = {
+      title: "Original Title",
+      caption: "Original Caption",
+      projectId: null,
+    };
+    const editedPayload = {
+      title: "Edited Title",
+      caption: "Edited Caption",
+      projectId: PROJECT_A,
+    };
 
-    const doubleTap = guard.beginSubmit(fp, mintKey);
+    const first = guard.beginSubmit(fp, mintKey, initialPayload);
+    expect(first).toEqual({
+      ok: true,
+      idempotencyKey: "op-key-1",
+      payload: initialPayload,
+    });
+
+    const doubleTap = guard.beginSubmit(fp, mintKey, editedPayload);
     expect(doubleTap).toEqual({ ok: false, reason: "in_flight" });
     expect(minted).toBe(1);
 
     const retryFinish = guard.finishSubmit("failed_retryable");
     expect(retryFinish).toEqual({ shouldResetIntent: false });
+    expect(guard.hasPendingRetry()).toBe(true);
 
-    const retryAttempt = guard.beginSubmit(fp, mintKey);
-    expect(retryAttempt).toEqual({ ok: true, idempotencyKey: "op-key-1" });
+    const retryAttempt = guard.beginSubmit(fp, mintKey, editedPayload);
+    expect(retryAttempt).toEqual({
+      ok: true,
+      idempotencyKey: "op-key-1",
+      payload: initialPayload,
+    });
     expect(minted).toBe(1);
 
     const successFinish = guard.finishSubmit("succeeded");
     expect(successFinish).toEqual({ shouldResetIntent: true });
+    expect(guard.hasPendingRetry()).toBe(false);
 
     guard.clearNavigation();
     expect(guard.shouldNavigateToShare(fp, "/")).toBe(true);
 
-    const nextSubmit = guard.beginSubmit(fp, mintKey);
-    expect(nextSubmit).toEqual({ ok: true, idempotencyKey: "op-key-2" });
+    const nextSubmit = guard.beginSubmit(fp, mintKey, editedPayload);
+    expect(nextSubmit).toEqual({
+      ok: true,
+      idempotencyKey: "op-key-2",
+      payload: editedPayload,
+    });
     expect(guard.cancelDraft()).toEqual({ shouldResetIntent: true });
+    expect(guard.hasPendingRetry()).toBe(false);
   });
 
   test("[criterion:B14-ANDROID-1] saves passages with URLs via sync.push, queues offline on 503, and uploads images via media doors plus captures.image", async () => {
