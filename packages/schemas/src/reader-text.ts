@@ -1154,6 +1154,217 @@ function isHorizontalRule(trimmed: string): boolean {
   return /^(?:[-*_]\s*){3,}$/.test(trimmed);
 }
 
+interface FenceOpener {
+  readonly fenceChar: "`" | "~";
+  readonly fenceLen: number;
+  readonly language: string;
+}
+
+function parseFenceOpener(text: string): FenceOpener | null {
+  const match = /^(`{3,}|~{3,})([\s\S]*)$/.exec(text);
+  if (match === null) {
+    return null;
+  }
+  const fence = match[1] ?? "```";
+  const fenceChar: "`" | "~" = fence[0] === "~" ? "~" : "`";
+  const info = match[2] ?? "";
+  if (fenceChar === "`" && info.includes("`")) {
+    return null;
+  }
+  const language = info.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  return { fenceChar, fenceLen: fence.length, language };
+}
+
+function isFenceCloser(
+  candidate: string,
+  fenceChar: "`" | "~",
+  fenceLen: number,
+): boolean {
+  if (indentColumnWidth(candidate) > 3) {
+    return false;
+  }
+  const closeTrimmed = candidate.trim();
+  return (
+    closeTrimmed.startsWith(fenceChar.repeat(fenceLen)) &&
+    closeTrimmed.replaceAll(fenceChar, "").trim().length === 0
+  );
+}
+
+function columnWidth(text: string): number {
+  let col = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    col += text[i] === "\t" ? 4 - (col % 4) : 1;
+  }
+  return col;
+}
+
+function indentColumnWidth(line: string): number {
+  let col = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") {
+      col += 1;
+    } else if (ch === "\t") {
+      col += 4 - (col % 4);
+    } else {
+      break;
+    }
+  }
+  return col;
+}
+
+function stripIndentColumns(line: string, maxColumns: number): string {
+  if (maxColumns <= 0) {
+    return line;
+  }
+  let col = 0;
+  let idx = 0;
+  while (idx < line.length && col < maxColumns) {
+    const ch = line[idx];
+    if (ch === " ") {
+      col += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const nextCol = col + (4 - (col % 4));
+      if (nextCol > maxColumns) {
+        return " ".repeat(nextCol - maxColumns) + line.slice(idx + 1);
+      }
+      col = nextCol;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(idx);
+}
+
+function consumeFencedCodeBlock(
+  lines: readonly string[],
+  startIndex: number,
+  opener: FenceOpener,
+  listContentIndent: number,
+  stripIndent: number,
+): { readonly nextIndex: number; readonly block: RawBlock | null } {
+  const codeLines: string[] = [];
+  let cursor = startIndex + 1;
+  while (cursor < lines.length) {
+    const candidate = lines[cursor] ?? "";
+    const isBlank = candidate.trim().length === 0;
+    if (
+      listContentIndent > 0 &&
+      !isBlank &&
+      indentColumnWidth(candidate) < listContentIndent
+    ) {
+      break;
+    }
+    const closerCandidate =
+      listContentIndent > 0
+        ? stripIndentColumns(candidate, listContentIndent)
+        : stripIndent >= 4
+          ? stripIndentColumns(candidate, stripIndent)
+          : candidate;
+    if (isFenceCloser(closerCandidate, opener.fenceChar, opener.fenceLen)) {
+      cursor += 1;
+      break;
+    }
+    const stripped =
+      stripIndent > 0 ? stripIndentColumns(candidate, stripIndent) : candidate;
+    codeLines.push(stripIndent > 0 && isBlank ? "" : stripped);
+    cursor += 1;
+  }
+  const codeText = codeLines.join("\n").trimEnd();
+  return {
+    nextIndex: cursor,
+    block:
+      codeText.length > 0
+        ? {
+            kind: "code",
+            ...(opener.language.length > 0
+              ? { language: opener.language }
+              : {}),
+            text: codeText,
+          }
+        : null,
+  };
+}
+
+function matchListItemFence(
+  lines: readonly string[],
+  index: number,
+): {
+  readonly fenceLineIndex: number;
+  readonly opener: FenceOpener;
+  readonly listContentIndent: number;
+  readonly stripIndent: number;
+} | null {
+  const line = lines[index] ?? "";
+  let prefix = "";
+  let remaining = line;
+  let lastMarkerEndCol = 0;
+  let matchedMarker = false;
+
+  for (let depth = 0; depth < 8; depth += 1) {
+    const markerMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]+)$/.exec(
+      remaining,
+    );
+    if (markerMatch !== null) {
+      const markerPart = markerMatch[1] ?? "";
+      const gap = markerMatch[2] ?? " ";
+      const rest = markerMatch[3] ?? "";
+      const markerEndCol = columnWidth(prefix + markerPart);
+      const afterGapCol = columnWidth(prefix + markerPart + gap);
+      const gapWidth = afterGapCol - markerEndCol;
+      if (gapWidth >= 5) {
+        return null;
+      }
+      const opener = parseFenceOpener(rest.trim());
+      if (opener !== null) {
+        return {
+          fenceLineIndex: index,
+          opener,
+          listContentIndent: afterGapCol,
+          stripIndent: afterGapCol,
+        };
+      }
+      prefix += markerPart + gap;
+      lastMarkerEndCol = afterGapCol;
+      remaining = rest;
+      matchedMarker = true;
+      continue;
+    }
+
+    const bareMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))[ \t]*$/.exec(remaining);
+    if (bareMatch !== null) {
+      const markerPart = bareMatch[1] ?? "";
+      const contentIndent = columnWidth(prefix + markerPart) + 1;
+      if (index + 1 < lines.length) {
+        const nextLine = lines[index + 1] ?? "";
+        const nextIndent = indentColumnWidth(nextLine);
+        if (nextIndent >= contentIndent && nextIndent <= contentIndent + 3) {
+          const opener = parseFenceOpener(
+            stripIndentColumns(nextLine, nextIndent).trim(),
+          );
+          if (opener !== null) {
+            return {
+              fenceLineIndex: index + 1,
+              opener,
+              listContentIndent: contentIndent,
+              stripIndent: nextIndent,
+            };
+          }
+        }
+      }
+      return null;
+    }
+
+    if (matchedMarker && lastMarkerEndCol > 0) {
+      return null;
+    }
+    break;
+  }
+  return null;
+}
+
 function findClosingDisplayMathIndex(
   lines: readonly string[],
   startIndex: number,
@@ -1197,36 +1408,35 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const fenceMatch = /^(`{3,}|~{3,})([\s\S]*)$/.exec(trimmed);
-    if (fenceMatch !== null) {
-      const fence = fenceMatch[1] ?? "```";
-      const fenceChar = fence[0] ?? "`";
-      const fenceLen = fence.length;
-      const rawLang =
-        (fenceMatch[2] ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-      const codeLines: string[] = [];
-      index += 1;
-      while (index < lines.length) {
-        const candidate = lines[index] ?? "";
-        const closeTrimmed = candidate.trim();
-        if (
-          closeTrimmed.startsWith(fenceChar.repeat(fenceLen)) &&
-          closeTrimmed.replaceAll(fenceChar, "").trim().length === 0
-        ) {
-          index += 1;
-          break;
-        }
-        codeLines.push(candidate);
-        index += 1;
+    const fenceOpener = parseFenceOpener(trimmed);
+    if (fenceOpener !== null) {
+      const consumed = consumeFencedCodeBlock(
+        lines,
+        index,
+        fenceOpener,
+        0,
+        indentColumnWidth(line),
+      );
+      if (consumed.block !== null) {
+        rawBlocks.push(consumed.block);
       }
-      const codeText = codeLines.join("\n").trimEnd();
-      if (codeText.length > 0) {
-        rawBlocks.push({
-          kind: "code",
-          ...(rawLang.length > 0 ? { language: rawLang } : {}),
-          text: codeText,
-        });
+      index = consumed.nextIndex;
+      continue;
+    }
+
+    const listFence = matchListItemFence(lines, index);
+    if (listFence !== null) {
+      const consumed = consumeFencedCodeBlock(
+        lines,
+        listFence.fenceLineIndex,
+        listFence.opener,
+        listFence.listContentIndent,
+        listFence.stripIndent,
+      );
+      if (consumed.block !== null) {
+        rawBlocks.push(consumed.block);
       }
+      index = consumed.nextIndex;
       continue;
     }
 
@@ -1364,7 +1574,8 @@ export function projectMarkdownToReaderText(
       if (
         current.length === 0 ||
         isHorizontalRule(current) ||
-        /^(`{3,}|~{3,})/.test(current) ||
+        parseFenceOpener(current) !== null ||
+        matchListItemFence(lines, index) !== null ||
         startsClosedDisplayMath ||
         /^\$\$[^\n$]+?\$\$$/.test(current) ||
         /^#{1,6}\s+/.test(current) ||
@@ -1862,27 +2073,76 @@ export function resolveHighlightAnchor(
     }
   }
 
+  let needleLength = anchor.exact.length;
+  let usedProjectedFallback = false;
+
+  if (candidateStarts.length === 0) {
+    const projectedExact = projectMarkdownToReaderText(anchor.exact).plainText;
+    if (projectedExact.length > 0 && projectedExact !== anchor.exact) {
+      const projectedCandidates = findAllOccurrences(plainText, projectedExact);
+      if (projectedCandidates.length > 0) {
+        candidateStarts = projectedCandidates;
+        needleLength = projectedExact.length;
+        caseExact = true;
+        usedProjectedFallback = true;
+      }
+    }
+  }
+
   if (candidateStarts.length === 0) {
     return { status: "unanchored", exact: anchor.exact };
   }
 
+  const projectedPrefix = usedProjectedFallback
+    ? projectMarkdownToReaderText(anchor.prefix).plainText
+    : "";
+  const projectedSuffix = usedProjectedFallback
+    ? projectMarkdownToReaderText(anchor.suffix).plainText
+    : "";
+
   let bestStart = candidateStarts[0] ?? 0;
   let bestScore = -1;
+  let bestContextHasNonWhitespace = false;
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const start of candidateStarts) {
-    const end = start + anchor.exact.length;
+    const end = start + needleLength;
     const beforeSlice = plainText.slice(
-      Math.max(0, start - anchor.prefix.length),
+      Math.max(
+        0,
+        start - Math.max(anchor.prefix.length, projectedPrefix.length),
+      ),
       start,
     );
     const afterSlice = plainText.slice(
       end,
-      Math.min(plainText.length, end + anchor.suffix.length),
+      Math.min(
+        plainText.length,
+        end + Math.max(anchor.suffix.length, projectedSuffix.length),
+      ),
     );
-    const prefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
-    const suffixScore = commonPrefixLength(anchor.suffix, afterSlice);
-    const score = prefixScore + suffixScore + (caseExact ? 1 : 0);
+    const prefixScore = usedProjectedFallback
+      ? Math.max(
+          commonSuffixLength(anchor.prefix, beforeSlice),
+          commonSuffixLength(projectedPrefix, beforeSlice),
+        )
+      : commonSuffixLength(anchor.prefix, beforeSlice);
+    const suffixScore = usedProjectedFallback
+      ? Math.max(
+          commonPrefixLength(anchor.suffix, afterSlice),
+          commonPrefixLength(projectedSuffix, afterSlice),
+        )
+      : commonPrefixLength(anchor.suffix, afterSlice);
+    const matchedPrefix =
+      prefixScore > 0
+        ? beforeSlice.slice(beforeSlice.length - prefixScore)
+        : "";
+    const matchedSuffix =
+      suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
+    const contextHasNonWhitespace =
+      /\S/.test(matchedPrefix) || /\S/.test(matchedSuffix);
+    const contextScore = prefixScore + suffixScore;
+    const score = contextScore + (caseExact ? 1 : 0);
     const distance = Math.abs(start - anchor.startOffset);
 
     if (
@@ -1892,11 +2152,22 @@ export function resolveHighlightAnchor(
     ) {
       bestStart = start;
       bestScore = score;
+      bestContextHasNonWhitespace = contextHasNonWhitespace;
       bestDistance = distance;
     }
   }
 
-  const bestEnd = bestStart + anchor.exact.length;
+  if (
+    usedProjectedFallback &&
+    !bestContextHasNonWhitespace &&
+    (projectedPrefix.length > 0 ||
+      projectedSuffix.length > 0 ||
+      candidateStarts.length > 1)
+  ) {
+    return { status: "unanchored", exact: anchor.exact };
+  }
+
+  const bestEnd = bestStart + needleLength;
   const resolvedExact = plainText.slice(bestStart, bestEnd);
 
   if (

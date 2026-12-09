@@ -729,6 +729,175 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(bulk.blocks[199]?.text).toBe("_\u2028{199}\u2029end");
   });
 
+  test("[control:reader-list-code-fence] parses unordered, ordered, and tight list-item fenced code blocks without treating their closer as a new opener and preserves legacy 7397a2a Highlight anchors [criterion:BUG-161-1]", () => {
+    const unorderedMd = [
+      "- first",
+      "- ~~~html",
+      "  <title>",
+      "  ~~~",
+      "- last",
+      "",
+      "See ![A](https://example.com/feed.png).",
+    ].join("\n");
+
+    const unordered = projectMarkdownToReaderText(unorderedMd);
+    expect(
+      unordered.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+        language: block.language,
+        ordered: block.ordered,
+        orderIndex: block.orderIndex,
+      })),
+    ).toEqual([
+      {
+        kind: "list_item",
+        text: "first",
+        language: undefined,
+        ordered: false,
+        orderIndex: undefined,
+      },
+      {
+        kind: "code",
+        text: "<title>",
+        language: "html",
+        ordered: undefined,
+        orderIndex: undefined,
+      },
+      {
+        kind: "list_item",
+        text: "last",
+        language: undefined,
+        ordered: false,
+        orderIndex: undefined,
+      },
+      {
+        kind: "paragraph",
+        text: "See A.",
+        language: undefined,
+        ordered: undefined,
+        orderIndex: undefined,
+      },
+    ]);
+
+    const orderedMd = [
+      "10. ~~~html",
+      "    <title>",
+      "      <span>nested</span>",
+      "    ~~~",
+      "11. next",
+    ].join("\n");
+    const ordered = projectMarkdownToReaderText(orderedMd);
+    expect(
+      ordered.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+        language: block.language,
+        ordered: block.ordered,
+        orderIndex: block.orderIndex,
+      })),
+    ).toEqual([
+      {
+        kind: "code",
+        text: "<title>\n  <span>nested</span>",
+        language: "html",
+        ordered: undefined,
+        orderIndex: undefined,
+      },
+      {
+        kind: "list_item",
+        text: "next",
+        language: undefined,
+        ordered: true,
+        orderIndex: 11,
+      },
+    ]);
+
+    const tightMd = ["- first", "- ~~~", "  code", "  ~~~", "- last"].join(
+      "\n",
+    );
+    const tight = projectMarkdownToReaderText(tightMd);
+    expect(
+      tight.blocks.map((block) => ({ kind: block.kind, text: block.text })),
+    ).toEqual([
+      { kind: "list_item", text: "first" },
+      { kind: "code", text: "code" },
+      { kind: "list_item", text: "last" },
+    ]);
+
+    const inlineBackticksInList = projectMarkdownToReaderText(
+      "- ```inline``` item",
+    );
+    expect(inlineBackticksInList.blocks[0]?.kind).toBe("list_item");
+    expect(inlineBackticksInList.blocks[0]?.text).toBe("inline item");
+
+    const tabAndNestedCloser = projectMarkdownToReaderText(
+      [
+        "-\t~~~html",
+        "\t<title>",
+        "\t    ~~~",
+        "\t~~~",
+        "-",
+        "  ```ts",
+        "  const x = 1;",
+        "  ```",
+        "- tail",
+      ].join("\n"),
+    );
+    expect(
+      tabAndNestedCloser.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "code", language: "html", text: "<title>\n    ~~~" },
+      { kind: "code", language: "ts", text: "const x = 1;" },
+      { kind: "list_item", language: undefined, text: "tail" },
+    ]);
+
+    const legacyPlainText7397a2a =
+      "first\n\n~~~html\n\n<title>\n\n- last\n\nSee ![A](https://example.com/feed.png).";
+    for (const [passage, expectedText] of [
+      ["first", "first"],
+      ["<title>", "<title>"],
+      ["last", "last"],
+      ["- last", "last"],
+      ["See ![A](https://example.com/feed.png).", "See A."],
+    ] as const) {
+      const startOffset = legacyPlainText7397a2a.indexOf(passage);
+      const built = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: legacyPlainText7397a2a,
+        startOffset,
+        endOffset: startOffset + passage.length,
+      });
+      expect(built.ok).toBe(true);
+      if (!built.ok) continue;
+      const resolved = resolveHighlightAnchor(
+        unordered.plainText,
+        built.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).not.toBe("unanchored");
+      expect(resolved.exact).toBe(expectedText);
+    }
+
+    const unrelatedLegacy = resolveHighlightAnchor(
+      "alpha removed omega",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 4,
+        endOffset: 13,
+        exact: "- removed",
+        prefix: "foo ",
+        suffix: " bar",
+      },
+      SNAPSHOT_V1,
+    );
+    expect(unrelatedLegacy.status).toBe("unanchored");
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({
