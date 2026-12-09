@@ -25,7 +25,7 @@ import {
 export const MOBILE_MEDIA_CACHE_DIR_NAME = "almetia-media";
 
 interface InFlightMediaDownload {
-  readonly promise: Promise<void>;
+  readonly promise: Promise<boolean>;
   owners: number;
 }
 
@@ -45,6 +45,17 @@ function getInFlightDownloadMap(
   return map;
 }
 
+async function deleteMediaPathQuietly(
+  backend: MobileMediaFileBackend,
+  targetPath: string,
+): Promise<void> {
+  try {
+    await backend.deleteFileIfExists(targetPath);
+  } catch {
+    return;
+  }
+}
+
 async function downloadMediaPathShared(
   backend: MobileMediaFileBackend,
   url: string,
@@ -52,11 +63,22 @@ async function downloadMediaPathShared(
 ): Promise<{
   readonly hasOtherOwners: () => boolean;
   readonly release: () => void;
-}> {
+} | null> {
   const map = getInFlightDownloadMap(backend);
   let entry = map.get(targetPath);
   if (entry === undefined) {
-    const promise = backend.downloadToPath(url, targetPath);
+    const promise = (async (): Promise<boolean> => {
+      if (await backend.fileExists(targetPath)) {
+        return false;
+      }
+      try {
+        await backend.downloadToPath(url, targetPath);
+        return true;
+      } catch (error) {
+        await deleteMediaPathQuietly(backend, targetPath);
+        throw error;
+      }
+    })();
     entry = { promise, owners: 1 };
     map.set(targetPath, entry);
   } else {
@@ -73,7 +95,11 @@ async function downloadMediaPathShared(
     }
   };
   try {
-    await activeEntry.promise;
+    const downloaded = await activeEntry.promise;
+    if (!downloaded) {
+      release();
+      return null;
+    }
     return {
       hasOtherOwners: () => activeEntry.owners > 1,
       release,
@@ -396,15 +422,11 @@ export async function ensureDocumentMediaCached(
               ext,
             );
             try {
-              const alreadyOnDisk =
-                await options.fileBackend.fileExists(targetPath);
-              const lease = alreadyOnDisk
-                ? null
-                : await downloadMediaPathShared(
-                    options.fileBackend,
-                    item.url,
-                    targetPath,
-                  );
+              const lease = await downloadMediaPathShared(
+                options.fileBackend,
+                item.url,
+                targetPath,
+              );
               try {
                 if (!(await checkValid())) {
                   if (lease !== null && !lease.hasOtherOwners()) {

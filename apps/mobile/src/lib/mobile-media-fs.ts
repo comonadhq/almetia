@@ -19,6 +19,16 @@ function getSpaceMediaDirectory(spaceId: string): Directory {
   );
 }
 
+function deleteFileQuietly(file: File): void {
+  try {
+    if (file.exists) {
+      file.delete();
+    }
+  } catch {
+    return;
+  }
+}
+
 const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
   mediaFilePath(spaceId, contentHash, extension) {
     const dir = getSpaceMediaDirectory(spaceId);
@@ -40,7 +50,19 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
   },
   async downloadToPath(url, targetPath) {
     const target = new File(targetPath);
-    await File.downloadFileAsync(url, target, { idempotent: true });
+    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const staging = new File(
+      target.parentDirectory,
+      `${target.name}.tmp-${suffix}`,
+    );
+    const stagingPath = staging.uri;
+    try {
+      await File.downloadFileAsync(url, staging, { idempotent: true });
+      await staging.move(target, { overwrite: true });
+    } catch (error) {
+      deleteFileQuietly(new File(stagingPath));
+      throw error;
+    }
   },
   async deleteFileIfExists(path) {
     const file = new File(path);

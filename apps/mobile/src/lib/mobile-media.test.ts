@@ -821,4 +821,242 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
 
     store.close();
   });
+
+  test("removes partial files after failed downloads and blocks concurrent readers from caching in-flight partial output [criterion:B13-MEDIA-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    const md = `![Diagram](almetia-media:${MEDIA_1})`;
+    const projection = projectMarkdownToReaderText(md);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Doc Partial A",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: DOC_NEW,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Doc Partial B",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000301",
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        markdownContent: md,
+        extractedWith: "defuddle",
+        contentHash: "snap-partial-a",
+        syncSeq: 3,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO, pinDocument: true },
+    );
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000302",
+        spaceId: SPACE_A,
+        documentId: DOC_NEW,
+        markdownContent: md,
+        extractedWith: "defuddle",
+        contentHash: "snap-partial-b",
+        syncSeq: 4,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO },
+    );
+
+    const files = new Map<string, string>();
+    let downloadAttempts = 0;
+    let releaseFirstFailure: (() => void) | null = null;
+    let partialWritten = false;
+    const backend: MobileMediaFileBackend = {
+      mediaFilePath(spaceId, contentHash, extension) {
+        return `file:///cache/almetia-media/${spaceId}/${contentHash}.${extension}`;
+      },
+      async ensureSpaceMediaDir() {},
+      async fileExists(path) {
+        return files.has(path);
+      },
+      async downloadToPath(url, targetPath) {
+        downloadAttempts += 1;
+        if (downloadAttempts === 1) {
+          files.set(targetPath, "PARTIAL_CORRUPT_BYTES");
+          partialWritten = true;
+          await new Promise<void>((resolve) => {
+            releaseFirstFailure = resolve;
+          });
+          throw new Error("connection reset mid-stream");
+        }
+        files.set(targetPath, `COMPLETE:${url}`);
+      },
+      async deleteFileIfExists(path) {
+        files.delete(path);
+      },
+      async purgeAllMedia() {
+        files.clear();
+      },
+    };
+    const fetchFn = async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              mediaId: MEDIA_1,
+              mimeType: "image/png",
+              byteSize: 256,
+              width: 800,
+              height: 400,
+              contentHash: HASH_1,
+              url: "https://storage.example/partial-test.png",
+              expiresAt: "2026-12-09T12:10:00.000Z",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const targetPath = backend.mediaFilePath(SPACE_A, HASH_1, "png");
+
+    const firstOpen = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: projection.media,
+      getStore: () => store,
+      fileBackend: backend,
+      fetchFn,
+      nowIso: NOW_ISO,
+    });
+    while (!partialWritten) {
+      await Promise.resolve();
+    }
+
+    const concurrentOpen = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_NEW,
+      mediaSlots: projection.media,
+      getStore: () => store,
+      fileBackend: backend,
+      fetchFn,
+      nowIso: NOW_ISO,
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+    expect(store.getCachedMediaPathById(MEDIA_1)).toBeNull();
+
+    const failNow: () => void = releaseFirstFailure ?? (() => {});
+    failNow();
+
+    expect(await firstOpen).toEqual({
+      kind: "ok",
+      cachedCount: 0,
+      downloadedCount: 0,
+      failedCount: 1,
+      deletedPaths: [],
+    });
+    expect(await concurrentOpen).toEqual({
+      kind: "ok",
+      cachedCount: 0,
+      downloadedCount: 0,
+      failedCount: 1,
+      deletedPaths: [],
+    });
+    expect(files.has(targetPath)).toBe(false);
+    expect(store.getCachedMediaPathById(MEDIA_1)).toBeNull();
+
+    const retryOpen = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: projection.media,
+      getStore: () => store,
+      fileBackend: backend,
+      fetchFn,
+      nowIso: NOW_ISO,
+    });
+    expect(retryOpen).toEqual({
+      kind: "ok",
+      cachedCount: 1,
+      downloadedCount: 1,
+      failedCount: 0,
+      deletedPaths: [],
+    });
+    expect(downloadAttempts).toBe(2);
+    expect(files.get(targetPath)).toBe(
+      "COMPLETE:https://storage.example/partial-test.png",
+    );
+
+    const thirdOpen = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: projection.media,
+      getStore: () => store,
+      fileBackend: backend,
+      fetchFn,
+      nowIso: NOW_ISO,
+    });
+    expect(thirdOpen).toEqual({
+      kind: "ok",
+      cachedCount: 1,
+      downloadedCount: 0,
+      failedCount: 0,
+      deletedPaths: [],
+    });
+    expect(downloadAttempts).toBe(2);
+
+    store.close();
+  });
 });
