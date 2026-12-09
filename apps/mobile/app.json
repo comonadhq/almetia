@@ -43,15 +43,6 @@
       },
       "intentFilters": [
         {
-          "action": "SEND",
-          "category": ["DEFAULT"],
-          "data": [
-            {
-              "mimeType": "text/plain"
-            }
-          ]
-        },
-        {
           "action": "VIEW",
           "category": ["BROWSABLE", "DEFAULT"],
           "data": [
@@ -82,7 +73,7 @@
         "expo-share-intent",
         {
           "disableIOS": true,
-          "androidIntentFilters": ["text/*"]
+          "androidIntentFilters": ["text/plain", "image/*"]
         }
       ],
       [

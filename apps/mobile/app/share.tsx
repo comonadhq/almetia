@@ -1,76 +1,352 @@
-import { useLocalSearchParams } from "expo-router";
+import { createClientOpId } from "@almetia/sqlite-sync";
+import { File } from "expo-file-system";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useShareIntentContext } from "expo-share-intent";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  View,
 } from "react-native";
+import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL, getMobileSession } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { captureSharedLink, extractShareIntentText } from "@/lib/share-capture";
+import { isTrustedOfflineCache } from "@/lib/mobile-space-view";
+import {
+  type SaveSharedContentResult,
+  saveSharedContent,
+} from "@/lib/share-capture";
+import { classifySharedText } from "@/lib/share-classify";
+import {
+  buildShareIntentFingerprint,
+  createShareIntentGuard,
+  extractSharedIntentDraft,
+  type ShareIntentImageFile,
+} from "@/lib/share-intent-guard";
 import { useMobileTheme } from "@/theme/theme-context";
+
+interface ProjectChoice {
+  readonly id: string;
+  readonly name: string;
+}
+
+interface ShareStatusBanner {
+  readonly tone: "success" | "error";
+  readonly text: string;
+}
+
+function normalizeLocalFileUri(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  return trimmed.startsWith("/") ? `file://${trimmed}` : trimmed;
+}
+
+function readTrustedActiveProjects(
+  sessionUserId: string | null,
+): readonly ProjectChoice[] {
+  if (sessionUserId === null) {
+    return [];
+  }
+  const store = getMobileSpaceStore();
+  if (!isTrustedOfflineCache(store, sessionUserId)) {
+    return [];
+  }
+  return store
+    .listProjects()
+    .filter((project) => project.status === "active")
+    .map((project) => ({ id: project.id, name: project.name.trim() }))
+    .filter((project) => project.name.length > 0);
+}
+
+function formatSaveOutcome(result: SaveSharedContentResult): ShareStatusBanner {
+  switch (result.mode) {
+    case "uploaded":
+      return { tone: "success", text: `Saved ${result.label}` };
+    case "queued_offline":
+      return { tone: "success", text: `Queued offline: ${result.label}` };
+    case "sign_in_required":
+      return { tone: "error", text: `Sign in to save: ${result.reason}` };
+    case "billing_required":
+      return {
+        tone: "error",
+        text: `Subscription required: ${result.reason}`,
+      };
+    case "space_switch_required":
+      return { tone: "error", text: result.reason };
+    case "failed_retryable":
+      return {
+        tone: "error",
+        text: `Could not upload right now: ${result.reason}`,
+      };
+    case "failed_terminal":
+      return { tone: "error", text: `Failed to save: ${result.reason}` };
+    default: {
+      const exhaustive: never = result;
+      return exhaustive;
+    }
+  }
+}
+
+function classifySubmitOutcome(
+  result: SaveSharedContentResult,
+): "succeeded" | "failed_retryable" | "failed_terminal" {
+  if (result.mode === "uploaded" || result.mode === "queued_offline") {
+    return "succeeded";
+  }
+  return result.mode === "failed_terminal"
+    ? "failed_terminal"
+    : "failed_retryable";
+}
+
+function ShareDestinationPicker({
+  projects,
+  selectedProjectId,
+  onSelect,
+}: {
+  readonly projects: readonly ProjectChoice[];
+  readonly selectedProjectId: string | null;
+  readonly onSelect: (projectId: string | null) => void;
+}) {
+  const { tokens } = useMobileTheme();
+  if (projects.length === 0) {
+    return null;
+  }
+
+  return (
+    <View style={styles.destinationGroup}>
+      <Text style={[styles.label, { color: tokens.colors.text }]}>
+        Destination
+      </Text>
+      <View style={styles.chipsRow}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Save to Inbox"
+          onPress={() => onSelect(null)}
+          style={[
+            styles.chip,
+            {
+              borderColor:
+                selectedProjectId === null
+                  ? tokens.colors.accent
+                  : tokens.colors.border,
+              backgroundColor:
+                selectedProjectId === null
+                  ? tokens.colors.accent
+                  : tokens.colors.surface,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.chipText,
+              {
+                color:
+                  selectedProjectId === null
+                    ? tokens.colors.onAccent
+                    : tokens.colors.text,
+              },
+            ]}
+          >
+            Inbox
+          </Text>
+        </Pressable>
+        {projects.map((project) => {
+          const selected = selectedProjectId === project.id;
+          return (
+            <Pressable
+              key={project.id}
+              accessibilityRole="button"
+              accessibilityLabel={`Save to ${project.name}`}
+              onPress={() => onSelect(selected ? null : project.id)}
+              style={[
+                styles.chip,
+                {
+                  borderColor: selected
+                    ? tokens.colors.accent
+                    : tokens.colors.border,
+                  backgroundColor: selected
+                    ? tokens.colors.accent
+                    : tokens.colors.surface,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.chipText,
+                  {
+                    color: selected
+                      ? tokens.colors.onAccent
+                      : tokens.colors.text,
+                  },
+                ]}
+              >
+                {project.name}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
 
 export default function ShareExtensionScreen() {
   const { tokens } = useMobileTheme();
+  const { session } = useMobileAuth();
+  const router = useRouter();
   const params = useLocalSearchParams<{ url?: string }>();
   const { hasShareIntent, shareIntent, resetShareIntent } =
     useShareIntentContext();
-  const [text, setText] = useState(
+
+  const [guard] = useState(createShareIntentGuard);
+  const [rawText, setRawText] = useState(
     typeof params.url === "string" ? params.url : "",
   );
-  const [status, setStatus] = useState<string | null>(null);
+  const [title, setTitle] = useState("");
+  const [noteOrCaption, setNoteOrCaption] = useState("");
+  const [imageFile, setImageFile] = useState<ShareIntentImageFile | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
+    null,
+  );
+  const [saving, setSaving] = useState(false);
+  const [status, setStatus] = useState<ShareStatusBanner | null>(null);
+
+  const intentFingerprint = useMemo(
+    () => (hasShareIntent ? buildShareIntentFingerprint(shareIntent) : null),
+    [hasShareIntent, shareIntent],
+  );
+  const activeProjects = useMemo(
+    () => readTrustedActiveProjects(session?.user.id ?? null),
+    [session?.user.id],
+  );
+  const textClassification = useMemo(
+    () => (imageFile === null ? classifySharedText(rawText) : null),
+    [imageFile, rawText],
+  );
 
   useEffect(() => {
-    if (!hasShareIntent) return;
-    const incoming = extractShareIntentText(shareIntent);
-    if (incoming.length > 0) {
-      setText(incoming);
+    if (!hasShareIntent || !guard.shouldHydrateDraft(intentFingerprint)) {
+      return;
     }
-  }, [hasShareIntent, shareIntent]);
+    const draft = extractSharedIntentDraft(shareIntent);
+    setStatus(null);
+    if (draft.kind === "image") {
+      setImageFile(draft.file);
+      setRawText("");
+      setTitle(draft.title);
+      setNoteOrCaption(draft.caption);
+      return;
+    }
+    if (draft.kind === "url") {
+      setImageFile(null);
+      setRawText(draft.url);
+      setTitle(draft.title);
+      setNoteOrCaption("");
+      return;
+    }
+    if (draft.kind === "passage") {
+      setImageFile(null);
+      setRawText(draft.text);
+      setTitle(draft.sourceTitle);
+      setNoteOrCaption("");
+    }
+  }, [guard, hasShareIntent, intentFingerprint, shareIntent]);
 
-  async function handleSave() {
-    try {
-      const session = await getMobileSession();
-      const authToken = session?.access_token ?? "";
-      const userId = session?.user.id ?? null;
-      const result = await captureSharedLink({
-        rawText: text,
-        store: getMobileSpaceStore(),
-        apiBaseUrl: DEFAULT_MOBILE_API_URL,
-        authToken,
-        userId,
-      });
-      if (hasShareIntent && result.mode !== "space_switch_required") {
-        resetShareIntent();
-      }
-      switch (result.mode) {
-        case "uploaded":
-          setStatus(`Saved ${result.url}`);
-          break;
-        case "sign_in_required":
-          setStatus(`Sign in to sync: ${result.url}`);
-          break;
-        case "space_switch_required":
-          setStatus(result.reason);
-          break;
-        case "failed":
-          setStatus(`Failed to save: ${result.reason}`);
-          break;
-        case "queued_offline":
-          setStatus(`Queued offline: ${result.url}`);
-          break;
-        default: {
-          const unhandled: never = result;
-          return unhandled;
-        }
-      }
-    } catch (err) {
-      setStatus(err instanceof Error ? err.message : "Could not capture URL");
+  function handleCancel() {
+    if (saving) {
+      return;
+    }
+    const { shouldResetIntent } = guard.cancelDraft();
+    if (shouldResetIntent && hasShareIntent) {
+      resetShareIntent();
+    }
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace("/");
     }
   }
+
+  async function handleSave() {
+    const started = guard.beginSubmit(intentFingerprint, createClientOpId);
+    if (!started.ok) {
+      return;
+    }
+    setSaving(true);
+    setStatus(null);
+
+    try {
+      const currentSession = await getMobileSession();
+      const payload =
+        imageFile !== null
+          ? {
+              kind: "image" as const,
+              bytes: await new File(
+                normalizeLocalFileUri(imageFile.path),
+              ).bytes(),
+              title,
+              caption: noteOrCaption,
+              projectId: selectedProjectId,
+            }
+          : {
+              kind: "text" as const,
+              rawText,
+              title,
+              note: noteOrCaption,
+              projectId: selectedProjectId,
+            };
+
+      const result = await saveSharedContent({
+        payload,
+        idempotencyKey: started.idempotencyKey,
+        store: getMobileSpaceStore(),
+        apiBaseUrl: DEFAULT_MOBILE_API_URL,
+        authToken: currentSession?.access_token ?? "",
+        userId: currentSession?.user.id ?? null,
+      });
+
+      const { shouldResetIntent } = guard.finishSubmit(
+        classifySubmitOutcome(result),
+      );
+      if (shouldResetIntent && hasShareIntent) {
+        resetShareIntent();
+      }
+      setStatus(formatSaveOutcome(result));
+    } catch (err) {
+      guard.finishSubmit("failed_retryable");
+      setStatus({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Could not capture share",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const inputStyle = [
+    styles.input,
+    {
+      borderColor: tokens.colors.border,
+      backgroundColor: tokens.colors.surface,
+      color: tokens.colors.text,
+      borderRadius: tokens.radii.small,
+    },
+  ];
+  const isPassage = textClassification?.kind === "passage";
+  const modeHint =
+    imageFile !== null
+      ? "Saves as Image Document"
+      : isPassage
+        ? "Saves as Standalone Highlight (unverified)"
+        : textClassification?.kind === "url"
+          ? "Saves as Web Document"
+          : "Paste a link or passage";
 
   return (
     <ScrollView
@@ -79,44 +355,138 @@ export default function ShareExtensionScreen() {
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
+      <Text style={[styles.hint, { color: tokens.colors.textMuted }]}>
+        {modeHint}
+      </Text>
+
+      {imageFile !== null ? (
+        <View
+          style={[
+            styles.imageCard,
+            {
+              borderColor: tokens.colors.border,
+              backgroundColor: tokens.colors.surface,
+              borderRadius: tokens.radii.medium,
+            },
+          ]}
+        >
+          <Image
+            source={{ uri: normalizeLocalFileUri(imageFile.path) }}
+            style={styles.previewImage}
+            resizeMode="contain"
+            accessibilityLabel="Shared image preview"
+          />
+          <Text style={[styles.metaText, { color: tokens.colors.textMuted }]}>
+            {imageFile.fileName}
+          </Text>
+        </View>
+      ) : (
+        <>
+          <Text style={[styles.label, { color: tokens.colors.text }]}>
+            Shared link or passage
+          </Text>
+          <TextInput
+            value={rawText}
+            onChangeText={setRawText}
+            placeholder="https://example.com/article or quote"
+            placeholderTextColor={tokens.colors.textFaint}
+            autoCapitalize="none"
+            multiline
+            accessibilityLabel="Shared link or passage"
+            style={[...inputStyle, styles.multilineInput]}
+          />
+        </>
+      )}
+
       <Text style={[styles.label, { color: tokens.colors.text }]}>
-        Shared link from Safari or app
+        {isPassage ? "Source title (optional)" : "Title (optional)"}
       </Text>
       <TextInput
-        value={text}
-        onChangeText={setText}
-        placeholder="https://example.com/article"
+        value={title}
+        onChangeText={setTitle}
+        placeholder="Title"
         placeholderTextColor={tokens.colors.textFaint}
-        autoCapitalize="none"
-        accessibilityLabel="Shared URL"
-        style={[
-          styles.input,
-          {
-            borderColor: tokens.colors.border,
-            backgroundColor: tokens.colors.surface,
-            color: tokens.colors.text,
-            borderRadius: tokens.radii.small,
-          },
-        ]}
+        accessibilityLabel="Share title"
+        style={inputStyle}
       />
-      <Pressable
-        accessibilityRole="button"
-        style={[
-          styles.button,
-          {
-            backgroundColor: tokens.colors.accent,
-            borderRadius: tokens.radii.small,
-          },
-        ]}
-        onPress={() => void handleSave()}
-      >
-        <Text style={[styles.buttonText, { color: tokens.colors.onAccent }]}>
-          Save to Almetia
-        </Text>
-      </Pressable>
-      {status ? (
-        <Text style={[styles.status, { color: tokens.colors.success }]}>
-          {status}
+
+      {imageFile !== null || isPassage ? (
+        <>
+          <Text style={[styles.label, { color: tokens.colors.text }]}>
+            {imageFile !== null ? "Caption (optional)" : "Note (optional)"}
+          </Text>
+          <TextInput
+            value={noteOrCaption}
+            onChangeText={setNoteOrCaption}
+            placeholder={imageFile !== null ? "Add a caption" : "Add a note"}
+            placeholderTextColor={tokens.colors.textFaint}
+            multiline
+            accessibilityLabel={
+              imageFile !== null ? "Image caption" : "Passage note"
+            }
+            style={[...inputStyle, styles.multilineInput]}
+          />
+        </>
+      ) : null}
+
+      <ShareDestinationPicker
+        projects={activeProjects}
+        selectedProjectId={selectedProjectId}
+        onSelect={setSelectedProjectId}
+      />
+
+      <View style={styles.actionsRow}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Cancel share"
+          disabled={saving}
+          onPress={handleCancel}
+          style={[
+            styles.secondaryButton,
+            {
+              borderColor: tokens.colors.border,
+              backgroundColor: tokens.colors.surface,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text style={[styles.buttonText, { color: tokens.colors.text }]}>
+            Cancel
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Save to Almetia"
+          disabled={saving}
+          style={[
+            styles.primaryButton,
+            {
+              backgroundColor: tokens.colors.accent,
+              borderRadius: tokens.radii.small,
+              opacity: saving ? 0.6 : 1,
+            },
+          ]}
+          onPress={() => void handleSave()}
+        >
+          <Text style={[styles.buttonText, { color: tokens.colors.onAccent }]}>
+            {saving ? "Saving..." : "Save to Almetia"}
+          </Text>
+        </Pressable>
+      </View>
+
+      {status !== null ? (
+        <Text
+          style={[
+            styles.status,
+            {
+              color:
+                status.tone === "success"
+                  ? tokens.colors.success
+                  : tokens.colors.danger,
+            },
+          ]}
+        >
+          {status.text}
         </Text>
       ) : null}
     </ScrollView>
@@ -126,12 +496,51 @@ export default function ShareExtensionScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   container: { padding: 18, gap: 12 },
+  hint: { fontSize: 13 },
   label: { fontSize: 14, fontWeight: "600" },
   input: {
     borderWidth: 1,
     padding: 12,
   },
-  button: {
+  multilineInput: {
+    minHeight: 72,
+    textAlignVertical: "top",
+  },
+  imageCard: {
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+    alignItems: "center",
+  },
+  previewImage: {
+    width: "100%",
+    height: 200,
+  },
+  metaText: { fontSize: 12 },
+  destinationGroup: { gap: 8 },
+  chipsRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  chip: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  chipText: {
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  actionsRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 4,
+  },
+  secondaryButton: {
+    flex: 1,
+    borderWidth: 1,
+    paddingVertical: 12,
+    alignItems: "center",
+  },
+  primaryButton: {
+    flex: 2,
     paddingVertical: 12,
     alignItems: "center",
   },

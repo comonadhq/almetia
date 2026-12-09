@@ -1,0 +1,238 @@
+import { classifySharedText, parseBareHttpUrl } from "./share-classify";
+
+export interface ShareIntentImageFile {
+  readonly path: string;
+  readonly mimeType: string;
+  readonly fileName: string;
+  readonly size?: number | null;
+  readonly width?: number | null;
+  readonly height?: number | null;
+}
+
+export interface ShareIntentSnapshot {
+  readonly type?: "media" | "file" | "text" | "weburl" | null;
+  readonly webUrl?: string | null;
+  readonly text?: string | null;
+  readonly meta?: { readonly title?: string | undefined } | null;
+  readonly files?: readonly ShareIntentImageFile[] | null;
+}
+
+export type SharedIntentDraft =
+  | {
+      readonly kind: "url";
+      readonly url: string;
+      readonly title: string;
+    }
+  | {
+      readonly kind: "passage";
+      readonly text: string;
+      readonly sourceTitle: string;
+      readonly sourceUrl: string | null;
+    }
+  | {
+      readonly kind: "image";
+      readonly file: ShareIntentImageFile;
+      readonly title: string;
+      readonly caption: string;
+    }
+  | { readonly kind: "empty" };
+
+function stripFileExtension(fileName: string): string {
+  const trimmed = fileName.trim();
+  const dot = trimmed.lastIndexOf(".");
+  return dot > 0 ? trimmed.slice(0, dot) : trimmed;
+}
+
+export function extractSharedIntentDraft(
+  intent: ShareIntentSnapshot | null | undefined,
+): SharedIntentDraft {
+  if (intent === null || intent === undefined) {
+    return { kind: "empty" };
+  }
+  const metaTitle = intent.meta?.title?.trim() ?? "";
+  const files = intent.files ?? [];
+  const firstImage = files.find(
+    (file) =>
+      file.path.trim().length > 0 &&
+      file.mimeType.trim().toLowerCase().startsWith("image/"),
+  );
+  if (firstImage !== undefined) {
+    const suggestedTitle =
+      metaTitle.length > 0
+        ? metaTitle
+        : stripFileExtension(firstImage.fileName);
+    return {
+      kind: "image",
+      file: firstImage,
+      title: suggestedTitle,
+      caption: intent.text?.trim() ?? "",
+    };
+  }
+
+  const rawWebUrl = intent.webUrl?.trim() ?? "";
+  if (rawWebUrl.length > 0) {
+    const parsedUrl = parseBareHttpUrl(rawWebUrl);
+    if (parsedUrl !== null) {
+      return {
+        kind: "url",
+        url: parsedUrl,
+        title: metaTitle,
+      };
+    }
+  }
+
+  const rawText = intent.text?.trim() ?? "";
+  const classified = classifySharedText(rawText);
+  switch (classified.kind) {
+    case "empty":
+      return { kind: "empty" };
+    case "url":
+      return {
+        kind: "url",
+        url: classified.url,
+        title:
+          classified.title !== null && classified.title.length > 0
+            ? classified.title
+            : metaTitle,
+      };
+    case "passage":
+      return {
+        kind: "passage",
+        text: classified.text,
+        sourceTitle: metaTitle,
+        sourceUrl: classified.sourceUrl,
+      };
+    default: {
+      const exhaustive: never = classified;
+      return exhaustive;
+    }
+  }
+}
+
+export function buildShareIntentFingerprint(
+  intent: ShareIntentSnapshot | null | undefined,
+): string | null {
+  const draft = extractSharedIntentDraft(intent);
+  switch (draft.kind) {
+    case "empty":
+      return null;
+    case "url":
+      return JSON.stringify(["url", draft.url, draft.title]);
+    case "passage":
+      return JSON.stringify([
+        "passage",
+        draft.text,
+        draft.sourceTitle,
+        draft.sourceUrl ?? "",
+      ]);
+    case "image":
+      return JSON.stringify([
+        "image",
+        draft.file.path,
+        draft.file.fileName,
+        draft.file.mimeType,
+        draft.file.size ?? null,
+        draft.title,
+        draft.caption,
+      ]);
+    default: {
+      const exhaustive: never = draft;
+      return exhaustive;
+    }
+  }
+}
+
+export type BeginShareSubmitResult =
+  | { readonly ok: true; readonly idempotencyKey: string }
+  | { readonly ok: false; readonly reason: "in_flight" };
+
+export type ShareSubmitOutcome =
+  "succeeded" | "failed_retryable" | "failed_terminal";
+
+export interface ShareIntentGuard {
+  readonly shouldHydrateDraft: (fingerprint: string | null) => boolean;
+  readonly shouldNavigateToShare: (
+    fingerprint: string | null,
+    currentPathname: string,
+  ) => boolean;
+  readonly clearNavigation: () => void;
+  readonly beginSubmit: (
+    fingerprint: string | null,
+    mintKey: () => string,
+  ) => BeginShareSubmitResult;
+  readonly finishSubmit: (outcome: ShareSubmitOutcome) => {
+    readonly shouldResetIntent: boolean;
+  };
+  readonly cancelDraft: () => { readonly shouldResetIntent: boolean };
+  readonly isInFlight: () => boolean;
+}
+
+export function createShareIntentGuard(): ShareIntentGuard {
+  let lastHydratedFingerprint: string | null = null;
+  let lastNavigatedFingerprint: string | null = null;
+  let inFlight = false;
+  let activeKey: {
+    readonly fingerprint: string | null;
+    readonly key: string;
+  } | null = null;
+
+  return {
+    shouldHydrateDraft(fingerprint) {
+      if (fingerprint === null || fingerprint === lastHydratedFingerprint) {
+        return false;
+      }
+      lastHydratedFingerprint = fingerprint;
+      if (activeKey !== null && activeKey.fingerprint !== fingerprint) {
+        activeKey = null;
+      }
+      return true;
+    },
+    shouldNavigateToShare(fingerprint, currentPathname) {
+      if (fingerprint === null || fingerprint === lastNavigatedFingerprint) {
+        return false;
+      }
+      lastNavigatedFingerprint = fingerprint;
+      return currentPathname !== "/share";
+    },
+    clearNavigation() {
+      lastNavigatedFingerprint = null;
+    },
+    beginSubmit(fingerprint, mintKey) {
+      if (inFlight) {
+        return { ok: false, reason: "in_flight" };
+      }
+      inFlight = true;
+      if (activeKey === null || activeKey.fingerprint !== fingerprint) {
+        activeKey = { fingerprint, key: mintKey() };
+      }
+      return { ok: true, idempotencyKey: activeKey.key };
+    },
+    finishSubmit(outcome) {
+      inFlight = false;
+      switch (outcome) {
+        case "succeeded":
+          activeKey = null;
+          lastHydratedFingerprint = null;
+          return { shouldResetIntent: true };
+        case "failed_retryable":
+          return { shouldResetIntent: false };
+        case "failed_terminal":
+          activeKey = null;
+          return { shouldResetIntent: false };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    },
+    cancelDraft() {
+      inFlight = false;
+      activeKey = null;
+      lastHydratedFingerprint = null;
+      return { shouldResetIntent: true };
+    },
+    isInFlight() {
+      return inFlight;
+    },
+  };
+}

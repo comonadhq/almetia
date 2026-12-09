@@ -365,6 +365,13 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
           appleTeamId: z.literal("2NXKTJVY86"),
           usesAppleSignIn: z.literal(true),
         }),
+        android: z.object({
+          intentFilters: z.array(
+            z.object({
+              action: z.string(),
+            }),
+          ),
+        }),
         extra: z.object({
           eas: z.object({
             projectId: z.uuid(),
@@ -388,5 +395,13 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
       .map((entry) => entry.targetName)
       .sort();
     expect(extNames).toEqual(["ExpoWidgetsTarget", "ShareExtension"]);
+    expect(
+      evaluated.android.intentFilters.filter(
+        (entry) => entry.action === "SEND",
+      ),
+    ).toEqual([]);
+    expect(
+      evaluated.android.intentFilters.some((entry) => entry.action === "VIEW"),
+    ).toBe(true);
   });
 });

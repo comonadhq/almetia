@@ -1,0 +1,355 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { crc32 } from "node:zlib";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { saveSharedContent } from "./share-capture";
+import {
+  buildShareIntentFingerprint,
+  createShareIntentGuard,
+  extractSharedIntentDraft,
+} from "./share-intent-guard";
+
+const SPACE_A = "11111111-1111-4111-8111-111111111111";
+const PROJECT_A = "33333333-3333-4333-8333-333333333331";
+
+function makeValidPng(width: number, height: number): Uint8Array {
+  const u32BE = (n: number): number[] => [
+    (n >>> 24) & 0xff,
+    (n >>> 16) & 0xff,
+    (n >>> 8) & 0xff,
+    n & 0xff,
+  ];
+  const pngChunk = (type: string, data: readonly number[]): number[] => {
+    const typeAndData = [
+      ...Array.from(type, (ch) => ch.charCodeAt(0)),
+      ...data,
+    ];
+    return [
+      ...u32BE(data.length),
+      ...typeAndData,
+      ...u32BE(crc32(Uint8Array.from(typeAndData)) >>> 0),
+    ];
+  };
+  return new Uint8Array([
+    0x89,
+    0x50,
+    0x4e,
+    0x47,
+    0x0d,
+    0x0a,
+    0x1a,
+    0x0a,
+    ...pngChunk("IHDR", [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0]),
+    ...pngChunk("IDAT", [0x78, 0x9c, 0x63, 0x01, 0x00, 0x00, 0x02, 0x00, 0x01]),
+    ...pngChunk("IEND", []),
+  ]);
+}
+
+describe("B14 Android share intent deduplication, save lock, and parity [control:b14-android-share]", () => {
+  test("[criterion:B14-ANDROID-1] extracts URL, passage with inline URL, and image drafts and fingerprints intents deterministically", () => {
+    const passageIntent = {
+      type: "text" as const,
+      text: "Great point about memory systems in https://example.com/essay — worth revisiting.",
+      meta: { title: "Essay Notes" },
+    };
+    const passageDraft = extractSharedIntentDraft(passageIntent);
+    expect(passageDraft).toEqual({
+      kind: "passage",
+      text: "Great point about memory systems in https://example.com/essay — worth revisiting.",
+      sourceTitle: "Essay Notes",
+      sourceUrl: "https://example.com/essay",
+    });
+
+    const urlIntent = {
+      type: "text" as const,
+      text: "Local-First Software\nhttps://inkandswitch.com/local-first/",
+    };
+    expect(extractSharedIntentDraft(urlIntent)).toEqual({
+      kind: "url",
+      url: "https://inkandswitch.com/local-first/",
+      title: "Local-First Software",
+    });
+
+    const imageIntent = {
+      type: "media" as const,
+      text: "Book page photo",
+      files: [
+        {
+          fileName: "IMG_1024.png",
+          mimeType: "image/png",
+          path: "/data/user/0/com.almetia.app/cache/IMG_1024.png",
+          size: 2048,
+          width: 800,
+          height: 1200,
+        },
+      ],
+    };
+    expect(extractSharedIntentDraft(imageIntent)).toEqual({
+      kind: "image",
+      file: {
+        fileName: "IMG_1024.png",
+        mimeType: "image/png",
+        path: "/data/user/0/com.almetia.app/cache/IMG_1024.png",
+        size: 2048,
+        width: 800,
+        height: 1200,
+      },
+      title: "IMG_1024",
+      caption: "Book page photo",
+    });
+
+    const fp1 = buildShareIntentFingerprint(passageIntent);
+    const fp1Repeat = buildShareIntentFingerprint({ ...passageIntent });
+    const fp2 = buildShareIntentFingerprint(urlIntent);
+    const fpEmpty = buildShareIntentFingerprint({ text: "   " });
+
+    expect(fp1).not.toBeNull();
+    expect(fp1).toBe(fp1Repeat);
+    expect(fp1).not.toBe(fp2);
+    expect(fpEmpty).toBeNull();
+  });
+
+  test("[criterion:B14-ANDROID-1] deduplicates hydration and navigation across AppState refreshes, locks double-tap saves, and preserves intent + key across transient retries", () => {
+    const guard = createShareIntentGuard();
+    const fp = buildShareIntentFingerprint({
+      type: "weburl",
+      webUrl: "https://example.com/android-share",
+      meta: { title: "Android Share" },
+    });
+
+    expect(guard.shouldNavigateToShare(fp, "/")).toBe(true);
+    expect(guard.shouldNavigateToShare(fp, "/")).toBe(false);
+    expect(guard.shouldNavigateToShare(fp, "/share")).toBe(false);
+
+    expect(guard.shouldHydrateDraft(fp)).toBe(true);
+    expect(guard.shouldHydrateDraft(fp)).toBe(false);
+
+    let minted = 0;
+    const mintKey = () => {
+      minted += 1;
+      return `op-key-${minted}`;
+    };
+
+    const first = guard.beginSubmit(fp, mintKey);
+    expect(first).toEqual({ ok: true, idempotencyKey: "op-key-1" });
+
+    const doubleTap = guard.beginSubmit(fp, mintKey);
+    expect(doubleTap).toEqual({ ok: false, reason: "in_flight" });
+    expect(minted).toBe(1);
+
+    const retryFinish = guard.finishSubmit("failed_retryable");
+    expect(retryFinish).toEqual({ shouldResetIntent: false });
+
+    const retryAttempt = guard.beginSubmit(fp, mintKey);
+    expect(retryAttempt).toEqual({ ok: true, idempotencyKey: "op-key-1" });
+    expect(minted).toBe(1);
+
+    const successFinish = guard.finishSubmit("succeeded");
+    expect(successFinish).toEqual({ shouldResetIntent: true });
+
+    guard.clearNavigation();
+    expect(guard.shouldNavigateToShare(fp, "/")).toBe(true);
+
+    const nextSubmit = guard.beginSubmit(fp, mintKey);
+    expect(nextSubmit).toEqual({ ok: true, idempotencyKey: "op-key-2" });
+    expect(guard.cancelDraft()).toEqual({ shouldResetIntent: true });
+  });
+
+  test("[criterion:B14-ANDROID-1] saves passages with URLs via sync.push, queues offline on 503, and uploads images via media doors plus captures.image", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, "user-android");
+
+    const pushedOps: unknown[] = [];
+    const passageRes = await saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Keep this passage with https://example.com/ref intact.",
+        title: "Reference Book",
+        note: "Chapter 2",
+        projectId: PROJECT_A,
+      },
+      idempotencyKey: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "jwt-ok",
+      userId: "user-android",
+      spaceId: SPACE_A,
+      fetchFn: async (input, init) => {
+        expect(String(input)).toBe("https://api.almetia.test/v1/sync/push");
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        pushedOps.push(...body.ops);
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: "99999999-9999-4999-8999-999999999901",
+              },
+            ],
+            serverTime: "2026-12-09T12:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(passageRes.mode).toBe("uploaded");
+    expect(pushedOps).toEqual([
+      {
+        clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+        kind: "highlight.standalone.create",
+        text: "Keep this passage with https://example.com/ref intact.",
+        provenance: "unverified",
+        note: "Chapter 2",
+        attributedWork: "Reference Book",
+        attributedUrl: "https://example.com/ref",
+        projectId: PROJECT_A,
+        fallbackToInbox: true,
+      },
+    ]);
+
+    const offlineUrlRes = await saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "https://example.com/offline-url",
+        title: "Offline Link",
+      },
+      idempotencyKey: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02",
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "jwt-ok",
+      userId: "user-android",
+      spaceId: SPACE_A,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+        }),
+    });
+    expect(offlineUrlRes.mode).toBe("queued_offline");
+    expect(
+      store.getOutboxItem("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02")?.kind,
+    ).toBe("capture.create");
+
+    const pngBytes = makeValidPng(8, 8);
+    const mediaId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+    const imageSteps: string[] = [];
+    const imageRes = await saveSharedContent({
+      payload: {
+        kind: "image",
+        bytes: pngBytes,
+        title: "Android Diagram",
+        caption: "Scanned diagram",
+        projectId: PROJECT_A,
+      },
+      idempotencyKey: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03",
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "jwt-ok",
+      userId: "user-android",
+      spaceId: SPACE_A,
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        imageSteps.push(`${init?.method ?? "GET"} ${url}`);
+        if (url.endsWith("/v1/media/uploads")) {
+          return new Response(
+            JSON.stringify({
+              mediaId,
+              storageKey: `${SPACE_A}/${mediaId}`,
+              uploadUrl: "https://storage.almetia.test/put/android-1",
+              token: "tok",
+              expiresAt: "2026-12-09T13:00:00.000Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://storage.almetia.test/put/android-1") {
+          return new Response(null, { status: 200 });
+        }
+        if (url.endsWith("/v1/media/finalize")) {
+          return new Response(
+            JSON.stringify({
+              media: {
+                id: mediaId,
+                spaceId: SPACE_A,
+                storageKey: `${SPACE_A}/${mediaId}`,
+                contentHash: "c".repeat(64),
+                mimeType: "image/png",
+                byteSize: pngBytes.byteLength,
+                width: 8,
+                height: 8,
+                origin: "share",
+                sourceUrl: null,
+                status: "ready",
+                expiresAt: null,
+                createdAt: "2026-12-09T12:00:00.000Z",
+                updatedAt: "2026-12-09T12:00:00.000Z",
+              },
+              deduplicated: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/captures/image")) {
+          return new Response(
+            JSON.stringify({
+              captureEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccc01",
+              documentId: "cccccccc-cccc-4ccc-8ccc-cccccccccc02",
+              snapshotId: "cccccccc-cccc-4ccc-8ccc-cccccccccc03",
+              mediaId,
+              duplicate: false,
+              resolvedToInbox: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+    expect(imageRes.mode).toBe("uploaded");
+    expect(imageSteps).toEqual([
+      "POST https://api.almetia.test/v1/media/uploads",
+      "PUT https://storage.almetia.test/put/android-1",
+      "POST https://api.almetia.test/v1/media/finalize",
+      "POST https://api.almetia.test/v1/captures/image",
+    ]);
+
+    store.close();
+  });
+
+  test("[criterion:B14-ANDROID-1] app.json removes duplicate manual Android ACTION_SEND filter and _layout.tsx routes Android share intents once per fingerprint", () => {
+    const appJson = JSON.parse(
+      readFileSync(path.resolve(import.meta.dir, "../../app.json"), "utf8"),
+    ) as {
+      expo: {
+        android: { intentFilters: Array<{ action?: string }> };
+        plugins: unknown[];
+      };
+    };
+
+    const manualSendFilters = appJson.expo.android.intentFilters.filter(
+      (entry) => entry.action === "SEND",
+    );
+    expect(manualSendFilters).toHaveLength(0);
+
+    const sharePlugin = appJson.expo.plugins.find(
+      (entry): entry is [string, Record<string, unknown>] =>
+        Array.isArray(entry) && entry[0] === "expo-share-intent",
+    );
+    expect(sharePlugin?.[1]).toEqual({
+      disableIOS: true,
+      androidIntentFilters: ["text/plain", "image/*"],
+    });
+
+    const layoutSource = readFileSync(
+      path.resolve(import.meta.dir, "../../app/_layout.tsx"),
+      "utf8",
+    );
+    expect(layoutSource).toContain("AndroidShareIntentRouter");
+    expect(layoutSource).toContain("resetOnBackground: false");
+  });
+});
