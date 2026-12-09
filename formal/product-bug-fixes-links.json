@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "specs": ["formal/product-bug-fixes-contract.md"],
+  "tests": [
+    "apps/app/src/proxy.test.ts",
+    "packages/domain-ingestion/src/extract.test.ts",
+    "apps/app/src/test/web-reader.test.tsx",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "BUG-152-1",
+      "controls": ["login-proxy-redirect"]
+    },
+    {
+      "criterion": "BUG-155-1",
+      "controls": ["ingest-u2028-u2029"]
+    },
+    {
+      "criterion": "BUG-161-1",
+      "controls": ["rehost-list-code-fence"]
+    },
+    {
+      "criterion": "BUG-161-2",
+      "controls": ["rehost-list-code-fence"]
+    },
+    {
+      "criterion": "BUG-157-1",
+      "controls": ["reader-drag-no-shift"]
+    },
+    {
+      "criterion": "BUG-157-2",
+      "controls": ["b09-reader-drag-no-shift"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "blocked-targets",
+      "kind": "regression",
+      "reason": "Preserves existing SSRF blocked-target assertions in packages/domain-ingestion/src/extract.test.ts."
+    },
+    {
+      "control": "b09-extract-html",
+      "kind": "regression",
+      "reason": "Preserves existing B09 HTML extraction assertions in packages/domain-ingestion/src/extract.test.ts."
+    },
+    {
+      "control": "b04-reader-offset-parity",
+      "kind": "regression",
+      "reason": "Preserves existing B04 inline style offset parity assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b09-reader-selection-marks",
+      "kind": "regression",
+      "reason": "Preserves existing Web Reader selection mark assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b09-trpc-reader",
+      "kind": "regression",
+      "reason": "Preserves existing Web Reader progress restore assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b03-reader-polish",
+      "kind": "regression",
+      "reason": "Preserves existing B03 Web Reader polish assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b08-web-reader-render",
+      "kind": "regression",
+      "reason": "Preserves existing B08 Web Reader media and math assertions in apps/app/src/test/web-reader.test.tsx."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves existing B09 Web Reader axe smoke assertions in tooling/e2e/ui-smoke-web-reader.spec.ts."
+    }
+  ]
+}

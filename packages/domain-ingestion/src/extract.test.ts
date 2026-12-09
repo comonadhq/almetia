@@ -4679,7 +4679,30 @@ describe("@almetia/domain-ingestion", () => {
     ]);
   });
 
-  test("[control:rehost-list-code-fence] rewrites images after a list-item fenced code block with paritySkippedCount 0 [criterion:BUG-161-2]", () => {
+  test("[control:ingest-u2028-u2029] preserves heading, list, and code fence blocks containing U+2028 or U+2029 across sanitizeMarkdown and Reader projection [criterion:BUG-155-1]", () => {
+    const markdown = [
+      "# Title\u2028Line",
+      "",
+      "- Unordered\u2029Item",
+      "1. Ordered\u2028Item",
+      "",
+      "```ts\u2028extra",
+      "const ok = true;",
+      "```",
+    ].join("\n");
+    const sanitized = sanitizeMarkdown(markdown);
+    const projected = projectMarkdownToReaderText(sanitized);
+
+    expect(projected.blocks.map((block) => block.kind)).toEqual([
+      "heading",
+      "list_item",
+      "list_item",
+      "code",
+    ]);
+    expect(projected.blocks[3]?.text).toBe("const ok = true;");
+  });
+
+  test("[control:rehost-list-code-fence] rewrites images after a list-item fenced code block with paritySkippedCount 0 [criterion:BUG-161-1] [criterion:BUG-161-2]", () => {
     const markdown = [
       "- first",
       "- ~~~html",

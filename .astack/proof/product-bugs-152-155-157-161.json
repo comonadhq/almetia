@@ -1,0 +1,239 @@
+{
+  "version": 1,
+  "change": "product-bugs-152-155-157-161",
+  "base": "577c4bda76a1bf761e9ac53178d5c5435786cb1d",
+  "scope": [
+    {
+      "path": "apps/app/src/proxy.ts",
+      "obligation": "BUG-152-1"
+    },
+    {
+      "path": "apps/app/src/proxy.test.ts",
+      "obligation": "BUG-152-1"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "BUG-152-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.ts",
+      "obligation": "BUG-155-1"
+    },
+    {
+      "path": "packages/schemas/src/reader-text.test.ts",
+      "obligation": "BUG-155-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.test.ts",
+      "obligation": "BUG-161-2"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "BUG-157-1"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "BUG-157-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "BUG-157-2"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "BUG-161-1"
+    },
+    {
+      "path": "formal/ProductBugFixes.tla",
+      "obligation": "BUG-161-1"
+    },
+    {
+      "path": "formal/ProductBugFixes.cfg",
+      "obligation": "BUG-161-1"
+    },
+    {
+      "path": "formal/product-bug-fixes-contract.md",
+      "obligation": "BUG-161-1"
+    },
+    {
+      "path": "formal/product-bug-fixes-links.json",
+      "obligation": "BUG-161-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/schemas/src/reader-text.ts",
+      "symbol": "projectMarkdownToReaderText"
+    },
+    "terms": ["Space", "Document", "Document Media", "Highlight"],
+    "invariants": [
+      {
+        "name": "Signed-in /login redirects emit an absolute same-origin URL and preserve refreshed auth cookies",
+        "modelRef": "LoginRedirectAlwaysAbsolute"
+      },
+      {
+        "name": "Line-separator characters U+2028 and U+2029 inside Markdown block lines never misclassify headings, lists, or fences as paragraphs",
+        "modelRef": "LineSepBlockNeverMisclassified"
+      },
+      {
+        "name": "List-item fenced code blocks close at their indented closer without swallowing trailing images or skipping media rehost parity",
+        "modelRef": "ListFenceClosesCleanly"
+      },
+      {
+        "name": "Web Reader pointer drag defers selectionchange capture until release and mounts the selection card out of flow with zero prose shift",
+        "modelRef": "NoMidDragCapture"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/product-bug-fixes-links.json",
+      "criteria": [
+        "BUG-152-1",
+        "BUG-155-1",
+        "BUG-161-1",
+        "BUG-161-2",
+        "BUG-157-1",
+        "BUG-157-2"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ReaderProjection",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "ReaderProjection"
+        }
+      },
+      {
+        "name": "ResolvedHighlightAnchor",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "ResolvedHighlightAnchor"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "projectMarkdownToReaderText",
+        "from": "ReaderProjection",
+        "to": "ReaderProjection",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "projectMarkdownToReaderText"
+        },
+        "effects": []
+      },
+      {
+        "name": "resolveHighlightAnchor",
+        "from": "ReaderProjection",
+        "to": "ResolvedHighlightAnchor",
+        "link": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "resolveHighlightAnchor"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Exact UTF-16 ReaderProjection plainText, blocks, media parity, and Highlight anchor resolution",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:rehost-list-code-fence"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ingest-u2028-u2029"
+      }
+    ],
+    "typedWitness": "packages/domain-ingestion/src/extract.test.ts"
+  },
+  "abstraction": {
+    "hides": "Next.js proxy URL cloning, CommonMark list-item fence indentation stripping, and DOM pointer-drag event gating behind pure domain projection and UI surface boundaries.",
+    "callersKnow": [
+      "Signed-in /login redirects always emit absolute same-origin 307 URLs with preserved session cookies.",
+      "projectMarkdownToReaderText handles U+2028/U+2029 block lines and list-item fenced code blocks while keeping media rehost parity intact.",
+      "ReaderSurface never shifts prose vertically during or after pointer-drag text selection."
+    ],
+    "deletionTest": "Removing any of the four fixes reintroduces HTTP 500 on signed-in /login?next, misparsed U+2028/U+2029 blocks, parity-skipped images after list-item code fences, or mid-drag prose layout shift.",
+    "alternatives": [
+      {
+        "name": "Keep the selection card in normal flow above prose and only suppress mid-drag selectionchange",
+        "rejectedBecause": "Mounting the card in normal flow on pointerup or keyboard selection still shifts prose vertically whenever a selection opens or changes height."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/app/src/proxy.ts",
+          "symbol": "proxy"
+        },
+        "modelAction": "HandleSignedInLoginRedirect"
+      },
+      {
+        "concrete": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "projectMarkdownToReaderText"
+        },
+        "modelAction": "CloseListItemFence"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-surface.tsx",
+          "symbol": "ReaderSurface"
+        },
+        "modelAction": "SelectionChangeEvent"
+      }
+    ],
+    "omitted": [
+      "HTTP transport headers, Supabase auth token refresh wire payloads, and Chromium font rasterization are verified by mounted unit tests and Playwright E2E."
+    ]
+  },
+  "model": {
+    "module": "formal/ProductBugFixes.tla",
+    "config": "formal/ProductBugFixes.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single-request redirect, single line-separator block projection, single list-item fence lifecycle, and single pointer-drag selection lifecycle."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "LoginRedirectAlwaysAbsolute",
+      "LineSepBlockNeverMisclassified",
+      "ListFenceClosesCleanly",
+      "NoMidDragCapture",
+      "ProseStationary"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/ProductBugFixes.tla",
+    "action": "SelectionChangeEvent",
+    "original": "  /\\ pointerDragging = FALSE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the pointer-drag guard lets selectionchange mount the selection card while the mouse button is still held down.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoMidDragCapture"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks the safety invariants across all four bug fixes in bounded state space.",
+    "Concrete runtime behavior is verified by Bun unit tests across apps/app, packages/schemas, and packages/domain-ingestion plus Chromium Playwright E2E."
+  ]
+}
