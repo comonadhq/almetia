@@ -1,4 +1,5 @@
 import type { DocumentDownloadState } from "@almetia/sqlite-sync";
+import { GEIST_MOBILE_TOKENS } from "../../theme/geist-tokens.generated";
 
 export type ReaderFontFamily = "serif" | "sans" | "mono";
 export type ReaderThemeMode = "light" | "sepia" | "dark";
@@ -30,21 +31,28 @@ export interface GeistMobilePalette {
   readonly colorScheme: "light" | "dark";
 }
 
+function buildGeneratedReaderPalette(
+  scheme: "light" | "dark",
+): GeistMobilePalette {
+  const colors = GEIST_MOBILE_TOKENS[scheme].colors;
+  return {
+    background: colors.background,
+    surface: colors.surface,
+    surfaceSubtle: colors.surfaceRaised,
+    border: colors.border,
+    text: colors.text,
+    textMuted: colors.textMuted,
+    accent: colors.accent,
+    onAccent: colors.onAccent,
+    colorScheme: scheme,
+  };
+}
+
 export const GEIST_MOBILE_PALETTES: Record<
   ReaderThemeMode,
   GeistMobilePalette
 > = {
-  light: {
-    background: "#ffffff",
-    surface: "#fafafa",
-    surfaceSubtle: "#f2f2f2",
-    border: "#e5e5e5",
-    text: "#171717",
-    textMuted: "#666666",
-    accent: "#0070f3",
-    onAccent: "#ffffff",
-    colorScheme: "light",
-  },
+  light: buildGeneratedReaderPalette("light"),
   sepia: {
     background: "#faf8f4",
     surface: "#f3efe6",
@@ -56,17 +64,7 @@ export const GEIST_MOBILE_PALETTES: Record<
     onAccent: "#ffffff",
     colorScheme: "light",
   },
-  dark: {
-    background: "#0a0a0a",
-    surface: "#141414",
-    surfaceSubtle: "#1f1f1f",
-    border: "#292929",
-    text: "#ededed",
-    textMuted: "#a1a1a1",
-    accent: "#52a8ff",
-    onAccent: "#0a0a0a",
-    colorScheme: "dark",
-  },
+  dark: buildGeneratedReaderPalette("dark"),
 };
 
 export interface DownloadLabelDescriptor {

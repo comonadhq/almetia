@@ -501,4 +501,57 @@ describe("tooling/ci-affected", () => {
       rmSync(isolatedDir, { recursive: true, force: true });
     }
   });
+
+  test("maps mobile generated tokens, .ios.tsx SwiftUI adapters, and Apple auth screens to tests", () => {
+    const config = loadFullSuiteInputsConfig();
+    const graph = buildReverseImportGraph();
+
+    const swiftTokens = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: [
+        "apps/mobile/ios-extensions/ShareExtension/GeistTokens.generated.swift",
+      ],
+      ...graph,
+      config,
+    });
+    expect(swiftTokens.ok).toBe(true);
+    expect(swiftTokens.dbFiles).toContain("tooling/ui-tokens.test.ts");
+    expect(swiftTokens.unitFiles).toContain(
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+    );
+
+    const iosWidget = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/mobile/widgets/daily-recall.ios.tsx"],
+      ...graph,
+      config,
+    });
+    expect(iosWidget.ok).toBe(true);
+    expect(iosWidget.dbFiles).toContain("tooling/boundaries.test.ts");
+    expect(iosWidget.unitFiles).toContain("apps/mobile/src/lib/mobile.test.ts");
+
+    const widgetImporters = graph.reverseImportGraph.get(
+      "apps/mobile/widgets/daily-recall.ios.tsx",
+    );
+    expect(widgetImporters?.has("apps/mobile/src/lib/auth/supabase.ts")).toBe(
+      true,
+    );
+    expect(
+      widgetImporters?.has("apps/mobile/src/lib/sync-active-space.ts"),
+    ).toBe(true);
+
+    const loginScreen = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/mobile/app/login.tsx"],
+      ...graph,
+      config,
+    });
+    expect(loginScreen.ok).toBe(true);
+    expect(loginScreen.unitFiles).toContain(
+      "apps/mobile/src/lib/auth/apple-auth.test.ts",
+    );
+    expect(loginScreen.unitFiles).toContain(
+      "apps/mobile/src/theme/theme-preference.test.ts",
+    );
+  });
 });

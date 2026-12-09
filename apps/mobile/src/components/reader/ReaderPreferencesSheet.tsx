@@ -1,5 +1,5 @@
-import { Button, Host, HStack } from "@expo/ui/swift-ui";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { NativeActionButton } from "@/ui/native/controls";
 import {
   type GeistMobilePalette,
   type ReaderFontFamily,
@@ -59,27 +59,12 @@ export function ReaderPreferencesSheet(props: ReaderPreferencesSheetProps) {
         <Text style={[styles.title, { color: palette.text }]}>
           Appearance & Type
         </Text>
-        {Platform.OS === "ios" ? (
-          <Host matchContents colorScheme={palette.colorScheme}>
-            <HStack spacing={8}>
-              <Button label="Done" onPress={onClose} />
-            </HStack>
-          </Host>
-        ) : (
-          <Pressable
-            onPress={onClose}
-            accessibilityLabel="Close preferences"
-            style={[
-              styles.chip,
-              {
-                borderColor: palette.border,
-                backgroundColor: palette.surfaceSubtle,
-              },
-            ]}
-          >
-            <Text style={[styles.chipText, { color: palette.text }]}>Done</Text>
-          </Pressable>
-        )}
+        <NativeActionButton
+          label="Done"
+          accessibilityLabel="Close preferences"
+          colorScheme={palette.colorScheme}
+          onPress={onClose}
+        />
       </View>
 
       <View style={styles.section}>

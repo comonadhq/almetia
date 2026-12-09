@@ -181,3 +181,42 @@ export const GEIST_TOKENS = {
     error: "#cb2a2f",
   },
 } as const satisfies ThemeTokens;
+
+export type GeistColorKey = keyof GeistColorTokens;
+
+export const SEMANTIC_COLOR_ROLES = {
+  background: "background-100",
+  surface: "background-200",
+  surfaceRaised: "gray-100",
+  border: "gray-alpha-400",
+  separator: "gray-alpha-200",
+  text: "gray-1000",
+  textMuted: "gray-900",
+  textFaint: "gray-700",
+  accent: "blue-700",
+  onAccent: "on-accent",
+  danger: "red-900",
+  warning: "amber-900",
+  success: "green-900",
+  focus: "focus-color",
+  scrim: "overlay",
+} as const satisfies Record<string, GeistColorKey>;
+
+export type SemanticColorRole = keyof typeof SEMANTIC_COLOR_ROLES;
+export type HexColor = `#${string}`;
+export type MobileColorScheme = "light" | "dark";
+
+export interface MobileThemeTokens {
+  readonly colors: Readonly<Record<SemanticColorRole, HexColor>>;
+  readonly radii: {
+    readonly small: number;
+    readonly medium: number;
+    readonly large: number;
+  };
+  readonly spacingUnit: number;
+  readonly controlHeight: {
+    readonly sm: number;
+    readonly md: number;
+    readonly lg: number;
+  };
+}

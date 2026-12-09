@@ -180,11 +180,50 @@
     "apps/extension/src/**/*.{css,mts,cts}": ["tooling/ui-tokens.test.ts"],
     "apps/mobile/app.json": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      "apps/mobile/src/lib/auth/apple-auth.test.ts",
       "tooling/e2e/pilot-m3/share-flow.test.ts"
     ],
     "apps/mobile/ios-extensions/**": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m3/share-flow.test.ts"
+    ],
+    "apps/mobile/src/theme/**": [
+      "apps/mobile/src/theme/theme-preference.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/widgets/**": [
+      "tooling/boundaries.test.ts",
+      "apps/mobile/src/lib/mobile.test.ts"
+    ],
+    "apps/mobile/src/ui/native/**": [
+      "tooling/boundaries.test.ts",
+      "apps/mobile/src/theme/theme-preference.test.ts"
+    ],
+    "apps/mobile/src/components/reader/ReaderPreferencesSheet.tsx": [
+      "tooling/boundaries.test.ts",
+      "apps/mobile/src/theme/theme-preference.test.ts"
+    ],
+    "apps/mobile/src/components/auth/**": [
+      "apps/mobile/src/lib/auth/apple-auth.test.ts",
+      "tooling/boundaries.test.ts"
+    ],
+    "apps/mobile/src/lib/auth/supabase.ts": [
+      "apps/mobile/src/lib/auth/auth.test.ts",
+      "apps/mobile/src/lib/auth/apple-auth.test.ts"
+    ],
+    "apps/mobile/app/{_layout,login}.tsx": [
+      "apps/mobile/src/lib/auth/apple-auth.test.ts",
+      "apps/mobile/src/theme/theme-preference.test.ts",
+      "tooling/boundaries.test.ts"
+    ],
+    "apps/mobile/app/auth/callback.tsx": [
+      "apps/mobile/src/lib/auth/auth.test.ts",
+      "apps/mobile/src/theme/theme-preference.test.ts"
+    ],
+    "apps/mobile/app/(tabs)/_layout.tsx": [
+      "apps/mobile/src/theme/theme-preference.test.ts",
+      "apps/mobile/src/lib/auth/apple-auth.test.ts"
     ],
     "apps/app/src/**/*.{tsx,jsx,html}": [
       "tooling/ui-controls.test.ts",
