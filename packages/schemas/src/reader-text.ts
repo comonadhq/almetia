@@ -2434,6 +2434,14 @@ function flattenSingleLineBreaksWithOffsets(input: string): {
   };
 }
 
+function stripLegacyFenceMarkers(text: string): string {
+  return text
+    .replace(/(?:^|\n\n)(?:~+|`+)[^\n]*(?:\n\n|$)/g, (match) =>
+      match.startsWith("\n\n") && match.endsWith("\n\n") ? "\n\n" : "",
+    )
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
@@ -2459,11 +2467,12 @@ export function resolveHighlightAnchor(
     };
   }
 
+  type AnchorMigrationKind = "none" | "projected" | "flattened";
   type AnchorCandidate = {
     readonly start: number;
     readonly end: number;
     readonly caseExact: boolean;
-    readonly migrated: boolean;
+    readonly migrationKind: AnchorMigrationKind;
   };
 
   const candidates: AnchorCandidate[] = [];
@@ -2482,7 +2491,7 @@ export function resolveHighlightAnchor(
       start,
       end: start + anchor.exact.length,
       caseExact: true,
-      migrated: false,
+      migrationKind: "none",
     });
   }
 
@@ -2498,7 +2507,7 @@ export function resolveHighlightAnchor(
           start,
           end: start + anchor.exact.length,
           caseExact: false,
-          migrated: false,
+          migrationKind: "none",
         });
       }
     }
@@ -2514,7 +2523,7 @@ export function resolveHighlightAnchor(
           start,
           end: start + projectedLen,
           caseExact: true,
-          migrated: true,
+          migrationKind: "projected",
         });
       }
     }
@@ -2541,7 +2550,7 @@ export function resolveHighlightAnchor(
               start: origStart,
               end: origEnd,
               caseExact: true,
-              migrated: true,
+              migrationKind: "flattened",
             });
           }
         }
@@ -2561,26 +2570,50 @@ export function resolveHighlightAnchor(
     return { status: "unanchored", exact: anchor.exact };
   }
 
-  const hasMigratedCandidate = candidates.some((c) => c.migrated);
+  const hasMigratedCandidate = candidates.some(
+    (c) => c.migrationKind !== "none",
+  );
   const projectedPrefix = hasMigratedCandidate
     ? projectMarkdownToReaderText(anchor.prefix).plainText
     : "";
+  const strippedFencePrefixRaw = hasMigratedCandidate
+    ? stripLegacyFenceMarkers(anchor.prefix)
+    : "";
   const strippedFencePrefix = hasMigratedCandidate
-    ? projectMarkdownToReaderText(
-        anchor.prefix.replace(/(?:^|\n\n)(?:~+|`+)[^\n]*\n\n$/, ""),
-      ).plainText
+    ? projectMarkdownToReaderText(strippedFencePrefixRaw).plainText
     : "";
   const projectedSuffix = hasMigratedCandidate
     ? projectMarkdownToReaderText(anchor.suffix).plainText
     : "";
+  const strippedFenceSuffixRaw = hasMigratedCandidate
+    ? stripLegacyFenceMarkers(anchor.suffix)
+    : "";
+  const strippedFenceSuffix = hasMigratedCandidate
+    ? projectMarkdownToReaderText(strippedFenceSuffixRaw).plainText
+    : "";
+  const prefixEffectivelyEmpty =
+    anchor.prefix.length === 0 ||
+    (strippedFencePrefix.length === 0 &&
+      /^(?:~+|`+)[^\n]*\n\n$/.test(anchor.prefix));
+  const suffixEffectivelyEmpty =
+    anchor.suffix.length === 0 ||
+    (strippedFenceSuffix.length === 0 &&
+      /^\n\n(?:~+|`+)[^\n]*$/.test(anchor.suffix));
+  const prefixExpectedWord =
+    !prefixEffectivelyEmpty && /[\p{L}\p{N}]/u.test(strippedFencePrefixRaw);
+  const suffixExpectedWord =
+    !suffixEffectivelyEmpty && /[\p{L}\p{N}]/u.test(strippedFenceSuffixRaw);
   const maxPrefixContext = Math.max(
     anchor.prefix.length,
     projectedPrefix.length,
+    strippedFencePrefixRaw.length,
     strippedFencePrefix.length,
   );
   const maxSuffixContext = Math.max(
     anchor.suffix.length,
     projectedSuffix.length,
+    strippedFenceSuffixRaw.length,
+    strippedFenceSuffix.length,
   );
 
   let foundCandidate = false;
@@ -2591,7 +2624,8 @@ export function resolveHighlightAnchor(
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const candidate of candidates) {
-    const { start, end, caseExact, migrated } = candidate;
+    const { start, end, caseExact, migrationKind } = candidate;
+    const migrated = migrationKind !== "none";
     const beforeSlice = plainText.slice(
       Math.max(
         0,
@@ -2612,13 +2646,13 @@ export function resolveHighlightAnchor(
         ? beforeSlice.slice(beforeSlice.length - prefixScore)
         : "";
     if (migrated) {
-      const directProjectedScore = commonSuffixLength(
-        projectedPrefix,
-        beforeSlice,
-      );
-      if (directProjectedScore > prefixScore) {
-        prefixScore = directProjectedScore;
-        matchedPrefix = beforeSlice.slice(beforeSlice.length - prefixScore);
+      for (const targetPrefix of [projectedPrefix, strippedFencePrefixRaw]) {
+        if (targetPrefix.length === 0) continue;
+        const directScore = commonSuffixLength(targetPrefix, beforeSlice);
+        if (directScore > prefixScore) {
+          prefixScore = directScore;
+          matchedPrefix = beforeSlice.slice(beforeSlice.length - prefixScore);
+        }
       }
       if (
         anchor.prefix.length > 0 &&
@@ -2626,10 +2660,13 @@ export function resolveHighlightAnchor(
       ) {
         const flatBefore =
           flattenSingleLineBreaksWithOffsets(beforeSlice).flattened;
-        const flatPrefixScore = commonSuffixLength(anchor.prefix, flatBefore);
-        if (flatPrefixScore > prefixScore) {
-          prefixScore = flatPrefixScore;
-          matchedPrefix = flatBefore.slice(flatBefore.length - prefixScore);
+        for (const targetPrefix of [anchor.prefix, strippedFencePrefixRaw]) {
+          if (targetPrefix.length === 0) continue;
+          const flatPrefixScore = commonSuffixLength(targetPrefix, flatBefore);
+          if (flatPrefixScore > prefixScore) {
+            prefixScore = flatPrefixScore;
+            matchedPrefix = flatBefore.slice(flatBefore.length - prefixScore);
+          }
         }
       }
       if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
@@ -2653,13 +2690,13 @@ export function resolveHighlightAnchor(
     let suffixScore = commonPrefixLength(anchor.suffix, afterSlice);
     let matchedSuffix = suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
     if (migrated) {
-      const directProjectedScore = commonPrefixLength(
-        projectedSuffix,
-        afterSlice,
-      );
-      if (directProjectedScore > suffixScore) {
-        suffixScore = directProjectedScore;
-        matchedSuffix = afterSlice.slice(0, suffixScore);
+      for (const targetSuffix of [projectedSuffix, strippedFenceSuffixRaw]) {
+        if (targetSuffix.length === 0) continue;
+        const directScore = commonPrefixLength(targetSuffix, afterSlice);
+        if (directScore > suffixScore) {
+          suffixScore = directScore;
+          matchedSuffix = afterSlice.slice(0, suffixScore);
+        }
       }
       if (
         anchor.suffix.length > 0 &&
@@ -2667,29 +2704,34 @@ export function resolveHighlightAnchor(
       ) {
         const flatAfter =
           flattenSingleLineBreaksWithOffsets(afterSlice).flattened;
-        const flatSuffixScore = commonPrefixLength(anchor.suffix, flatAfter);
-        if (flatSuffixScore > suffixScore) {
-          suffixScore = flatSuffixScore;
-          matchedSuffix = flatAfter.slice(0, suffixScore);
+        for (const targetSuffix of [anchor.suffix, strippedFenceSuffixRaw]) {
+          if (targetSuffix.length === 0) continue;
+          const flatSuffixScore = commonPrefixLength(targetSuffix, flatAfter);
+          if (flatSuffixScore > suffixScore) {
+            suffixScore = flatSuffixScore;
+            matchedSuffix = flatAfter.slice(0, suffixScore);
+          }
         }
       }
-      if (
-        projectedSuffix.length > 0 &&
-        anchor.suffix.startsWith("\n") &&
-        afterSlice.startsWith("\n")
-      ) {
+      if (anchor.suffix.startsWith("\n") && afterSlice.startsWith("\n")) {
         const afterTrimmed = afterSlice.replace(/^\n+/, "");
-        const migratedScore = commonPrefixLength(projectedSuffix, afterTrimmed);
-        if (migratedScore > suffixScore) {
-          suffixScore = migratedScore;
-          matchedSuffix = afterTrimmed.slice(0, suffixScore);
+        for (const migratedSuffix of [projectedSuffix, strippedFenceSuffix]) {
+          if (migratedSuffix.length === 0) continue;
+          const migratedScore = commonPrefixLength(
+            migratedSuffix,
+            afterTrimmed,
+          );
+          if (migratedScore > suffixScore) {
+            suffixScore = migratedScore;
+            matchedSuffix = afterTrimmed.slice(0, suffixScore);
+          }
         }
       }
     }
 
-    const contextHasWordChar =
-      /[\p{L}\p{N}]/u.test(matchedPrefix) ||
-      /[\p{L}\p{N}]/u.test(matchedSuffix);
+    const prefixMatchedWord = /[\p{L}\p{N}]/u.test(matchedPrefix);
+    const suffixMatchedWord = /[\p{L}\p{N}]/u.test(matchedSuffix);
+    const contextHasWordChar = prefixMatchedWord || suffixMatchedWord;
 
     if (migrated) {
       const splitsLeadingWord =
@@ -2703,15 +2745,25 @@ export function resolveHighlightAnchor(
       if (splitsLeadingWord || splitsTrailingWord) {
         continue;
       }
+      if (migrationKind === "flattened") {
+        if (
+          (prefixExpectedWord && !prefixMatchedWord) ||
+          (suffixExpectedWord && !suffixMatchedWord) ||
+          (prefixEffectivelyEmpty &&
+            anchor.prefix.length > 0 &&
+            /[\p{L}\p{N}]/u.test(beforeSlice)) ||
+          (suffixEffectivelyEmpty &&
+            anchor.suffix.length > 0 &&
+            /[\p{L}\p{N}]/u.test(afterSlice))
+        ) {
+          continue;
+        }
+      }
       if (!contextHasWordChar) {
-        const prefixEffectivelyEmpty =
-          anchor.prefix.length === 0 ||
-          (strippedFencePrefix.length === 0 &&
-            /^(?:~+|`+)[^\n]*\n\n$/.test(anchor.prefix));
         const matchesEntireSameSnapshot =
           snapshotMatches &&
           prefixEffectivelyEmpty &&
-          anchor.suffix.length === 0 &&
+          suffixEffectivelyEmpty &&
           candidates.length === 1 &&
           start === 0 &&
           end === plainText.length;

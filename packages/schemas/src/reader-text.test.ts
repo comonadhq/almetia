@@ -1775,6 +1775,43 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       expect(validCandidateBeatsInvalidHigherScore.startOffset).toBe(4);
       expect(validCandidateBeatsInvalidHigherScore.endOffset).toBe(11);
     }
+
+    const deletedProseAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior removed words after.",
+      startOffset: 6,
+      endOffset: 19,
+    });
+    expect(deletedProseAnchor.ok).toBe(true);
+    if (deletedProseAnchor.ok) {
+      const unrelatedCode = projectMarkdownToReaderText(
+        "~~~\nSome removed\nwords\nafter.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedCode.plainText,
+          deletedProseAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          unrelatedCode.plainText,
+          deletedProseAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+      const swappedUnrelatedCode = projectMarkdownToReaderText(
+        "~~~\nPrior\nremoved\nwords other.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          swappedUnrelatedCode.plainText,
+          deletedProseAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {
