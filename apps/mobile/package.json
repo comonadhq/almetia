@@ -66,6 +66,7 @@
     "@types/bun": "catalog:",
     "@types/mdast": "catalog:",
     "@types/react": "catalog:",
+    "react-doctor": "catalog:",
     "typescript": "catalog:"
   }
 }

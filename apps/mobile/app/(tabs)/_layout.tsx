@@ -1,6 +1,7 @@
 import { Link, Tabs } from "expo-router";
 import { Pressable, StyleSheet, Text } from "react-native";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { MOBILE_TAB_DESCRIPTORS } from "@/lib/navigation";
 import { useMobileTheme } from "@/theme/theme-context";
 
 function AccountHeaderButton() {
@@ -9,6 +10,8 @@ function AccountHeaderButton() {
   return (
     <Link href="/login" asChild>
       <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={session !== null ? "Account" : "Sign in"}
         style={[
           styles.accountButton,
           {
@@ -42,9 +45,13 @@ export default function TabsLayout() {
         headerRight: () => <AccountHeaderButton />,
       }}
     >
-      <Tabs.Screen name="index" options={{ title: "Library" }} />
-      <Tabs.Screen name="notes" options={{ title: "Notes" }} />
-      <Tabs.Screen name="recall" options={{ title: "Daily Recall" }} />
+      {MOBILE_TAB_DESCRIPTORS.map((tab) => (
+        <Tabs.Screen
+          key={tab.id}
+          name={tab.routeName}
+          options={{ title: tab.title }}
+        />
+      ))}
     </Tabs>
   );
 }

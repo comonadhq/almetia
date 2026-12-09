@@ -18,7 +18,8 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { GEIST_MOBILE_PALETTES } from "@/components/reader/geist-theme";
+import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
+import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
@@ -35,8 +36,7 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
-
-const LIGHT_GEIST = GEIST_MOBILE_PALETTES.light;
+import { useMobileTheme } from "@/theme/theme-context";
 
 const EMPTY_DETAIL_VIEW: VerifiedNoteDetailView = {
   authorized: false,
@@ -50,23 +50,20 @@ const EMPTY_DETAIL_VIEW: VerifiedNoteDetailView = {
 export default function MobileNoteDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
+  const { tokens } = useMobileTheme();
   const routeId = typeof id === "string" && id.length > 0 ? id : null;
   const activeRouteIdRef = useRef<string | null>(routeId);
   const { session, userEmail } = useMobileAuth();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
-  sessionUserIdRef.current = sessionUserId;
 
   const [view, setView] = useState<VerifiedNoteDetailView>(EMPTY_DETAIL_VIEW);
   const [title, setTitle] = useState("");
   const [slug, setSlug] = useState("");
   const [bodyMarkdown, setBodyMarkdown] = useState("");
   const titleRef = useRef(title);
-  titleRef.current = title;
   const slugRef = useRef(slug);
-  slugRef.current = slug;
   const bodyMarkdownRef = useRef(bodyMarkdown);
-  bodyMarkdownRef.current = bodyMarkdown;
   const [relation, setRelation] = useState<UserKnowledgeRelation>("backlink");
   const [showLinkPicker, setShowLinkPicker] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -79,6 +76,22 @@ export default function MobileNoteDetailScreen() {
   const lastHydratedSessionRef = useRef<string | null>(sessionUserId);
   const navigationTokenRef = useRef(0);
   const trackedDraftSlugRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    sessionUserIdRef.current = sessionUserId;
+  }, [sessionUserId]);
+
+  useEffect(() => {
+    titleRef.current = title;
+  }, [title]);
+
+  useEffect(() => {
+    slugRef.current = slug;
+  }, [slug]);
+
+  useEffect(() => {
+    bodyMarkdownRef.current = bodyMarkdown;
+  }, [bodyMarkdown]);
 
   const replaceActiveRoute = useCallback(
     (nextRouteId: string) => {
@@ -290,51 +303,105 @@ export default function MobileNoteDetailScreen() {
 
   return (
     <ScrollView
-      style={styles.container}
+      style={[styles.container, { backgroundColor: tokens.colors.background }]}
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
       <Stack.Screen options={{ title: view.note?.title ?? "Note" }} />
       {!view.authorized || view.note === null ? (
-        <Text style={styles.empty}>
+        <Text style={[styles.empty, { color: tokens.colors.textMuted }]}>
           {view.authorized
             ? "Note not found in the local Space cache."
             : "Sign in to open Evergreen Notes."}
         </Text>
       ) : (
         <>
-          <View style={styles.section}>
-            <Text style={styles.label}>Title</Text>
+          <View
+            style={[
+              styles.section,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text style={[styles.label, { color: tokens.colors.textMuted }]}>
+              Title
+            </Text>
             <TextInput
               accessibilityLabel="Note title"
               value={title}
               onChangeText={setTitle}
-              style={styles.input}
+              placeholderTextColor={tokens.colors.textFaint}
+              style={[
+                styles.input,
+                {
+                  borderColor: tokens.colors.border,
+                  color: tokens.colors.text,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
             />
-            <Text style={styles.label}>Slug</Text>
+            <Text style={[styles.label, { color: tokens.colors.textMuted }]}>
+              Slug
+            </Text>
             <TextInput
               accessibilityLabel="Note slug"
               value={slug}
               onChangeText={setSlug}
               autoCapitalize="none"
-              style={styles.input}
+              placeholderTextColor={tokens.colors.textFaint}
+              style={[
+                styles.input,
+                {
+                  borderColor: tokens.colors.border,
+                  color: tokens.colors.text,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
             />
             <View style={styles.labelRow}>
-              <Text style={styles.label}>Markdown</Text>
+              <Text style={[styles.label, { color: tokens.colors.textMuted }]}>
+                Markdown
+              </Text>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Toggle link picker"
+                accessibilityLabel="Toggle typed link picker"
                 onPress={() => setShowLinkPicker((open) => !open)}
-                style={styles.secondaryButton}
+                style={[
+                  styles.secondaryButton,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
               >
-                <Text style={styles.secondaryButtonText}>
-                  {showLinkPicker ? "Hide @ Links" : "Insert @ Link"}
+                <Text
+                  style={[
+                    styles.secondaryButtonText,
+                    { color: tokens.colors.text },
+                  ]}
+                >
+                  {showLinkPicker ? "Hide Relations" : "Typed @ Link"}
                 </Text>
               </Pressable>
             </View>
 
             {showLinkPicker ? (
-              <View style={styles.linkPicker}>
+              <View
+                style={[
+                  styles.linkPicker,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
                 <View style={styles.relationRow}>
                   {USER_KNOWLEDGE_RELATIONS.map((rel) => (
                     <Pressable
@@ -343,15 +410,28 @@ export default function MobileNoteDetailScreen() {
                       onPress={() => setRelation(rel)}
                       style={[
                         styles.relationChip,
-                        relation === rel ? styles.relationChipActive : null,
+                        {
+                          borderColor:
+                            relation === rel
+                              ? tokens.colors.accent
+                              : tokens.colors.border,
+                          backgroundColor:
+                            relation === rel
+                              ? tokens.colors.accent
+                              : tokens.colors.surface,
+                          borderRadius: tokens.radii.small,
+                        },
                       ]}
                     >
                       <Text
                         style={[
                           styles.relationChipText,
-                          relation === rel
-                            ? styles.relationChipTextActive
-                            : null,
+                          {
+                            color:
+                              relation === rel
+                                ? tokens.colors.onAccent
+                                : tokens.colors.text,
+                          },
                         ]}
                       >
                         {rel}
@@ -360,7 +440,9 @@ export default function MobileNoteDetailScreen() {
                   ))}
                 </View>
                 {view.linkCandidates.length === 0 ? (
-                  <Text style={styles.muted}>
+                  <Text
+                    style={[styles.muted, { color: tokens.colors.textMuted }]}
+                  >
                     No cached Documents, Highlights, or Notes to link.
                   </Text>
                 ) : (
@@ -368,13 +450,31 @@ export default function MobileNoteDetailScreen() {
                     <Pressable
                       key={`${candidate.entityType}:${candidate.entityId}`}
                       accessibilityRole="button"
-                      style={styles.candidateRow}
+                      style={[
+                        styles.candidateRow,
+                        {
+                          borderColor: tokens.colors.border,
+                          backgroundColor: tokens.colors.surface,
+                          borderRadius: tokens.radii.small,
+                        },
+                      ]}
                       onPress={() => handleInsertCandidate(candidate)}
                     >
-                      <Text style={styles.candidateTitle} numberOfLines={1}>
+                      <Text
+                        style={[
+                          styles.candidateTitle,
+                          { color: tokens.colors.text },
+                        ]}
+                        numberOfLines={1}
+                      >
                         {candidate.label}
                       </Text>
-                      <Text style={styles.candidateMeta}>
+                      <Text
+                        style={[
+                          styles.candidateMeta,
+                          { color: tokens.colors.textMuted },
+                        ]}
+                      >
                         {candidate.entityType} · {candidate.subtitle}
                       </Text>
                     </Pressable>
@@ -383,15 +483,18 @@ export default function MobileNoteDetailScreen() {
               </View>
             ) : null}
 
-            <TextInput
-              accessibilityLabel="Note Markdown body"
+            <MobileMarkdownEditor
               value={bodyMarkdown}
-              onChangeText={setBodyMarkdown}
-              multiline
-              style={[styles.input, styles.markdownInput]}
+              onChange={setBodyMarkdown}
+              documentKey={`note-detail:${routeId ?? "none"}`}
+              placeholder="Write your Note..."
+              variant="full"
+              minHeight={180}
+              linkCandidates={view.linkCandidates}
+              accessibilityLabel="Note Markdown editor"
             />
             {(statusMessage ?? view.note.syncError) ? (
-              <Text style={styles.status}>
+              <Text style={[styles.status, { color: tokens.colors.accent }]}>
                 {statusMessage ?? view.note.syncError}
               </Text>
             ) : null}
@@ -399,36 +502,96 @@ export default function MobileNoteDetailScreen() {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Save draft offline"
-                style={styles.secondaryButton}
+                style={[
+                  styles.secondaryButton,
+                  styles.flexButton,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
                 onPress={handleSaveOffline}
               >
-                <Text style={styles.secondaryButtonText}>Save Offline</Text>
+                <Text
+                  style={[
+                    styles.secondaryButtonText,
+                    { color: tokens.colors.text },
+                  ]}
+                >
+                  Save Offline
+                </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Save and sync note"
-                style={styles.primaryButton}
+                style={[
+                  styles.primaryButton,
+                  styles.flexButton,
+                  {
+                    backgroundColor: tokens.colors.accent,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
                 disabled={syncing}
                 onPress={() => void handleSaveAndSync()}
               >
-                <Text style={styles.primaryButtonText}>
+                <Text
+                  style={[
+                    styles.primaryButtonText,
+                    { color: tokens.colors.onAccent },
+                  ]}
+                >
                   {syncing ? "Syncing..." : "Save & Sync"}
                 </Text>
               </Pressable>
             </View>
           </View>
 
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>
+          <View
+            style={[
+              styles.section,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>
               Outgoing Links ({String(view.outgoingLinks.length)})
             </Text>
             {view.outgoingLinks.length === 0 ? (
-              <Text style={styles.muted}>No synced outgoing links yet.</Text>
+              <Text style={[styles.muted, { color: tokens.colors.textMuted }]}>
+                No synced outgoing links yet.
+              </Text>
             ) : (
               view.outgoingLinks.map((link) => (
-                <View key={link.id} style={styles.linkCard}>
-                  <Text style={styles.linkRelation}>{link.relation}</Text>
-                  <Text style={styles.linkTarget}>
+                <View
+                  key={link.id}
+                  style={[
+                    styles.linkCard,
+                    {
+                      borderColor: tokens.colors.border,
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.linkRelation,
+                      { color: tokens.colors.accent },
+                    ]}
+                  >
+                    {link.relation}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.linkTarget,
+                      { color: tokens.colors.textMuted },
+                    ]}
+                  >
                     {link.to_type} · {link.to_id}
                   </Text>
                 </View>
@@ -436,12 +599,23 @@ export default function MobileNoteDetailScreen() {
             )}
           </View>
 
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>
+          <View
+            style={[
+              styles.section,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>
               Backlinks ({String(view.backlinks.length)})
             </Text>
             {view.backlinks.length === 0 ? (
-              <Text style={styles.muted}>No citing Notes yet.</Text>
+              <Text style={[styles.muted, { color: tokens.colors.textMuted }]}>
+                No citing Notes yet.
+              </Text>
             ) : (
               view.backlinks.map((item) => (
                 <Link
@@ -452,17 +626,36 @@ export default function MobileNoteDetailScreen() {
                   }}
                   asChild
                 >
-                  <Pressable style={styles.linkCard}>
+                  <Pressable
+                    style={[
+                      styles.linkCard,
+                      {
+                        borderColor: tokens.colors.border,
+                        backgroundColor: tokens.colors.surfaceRaised,
+                        borderRadius: tokens.radii.small,
+                      },
+                    ]}
+                  >
                     <View style={styles.cardTopRow}>
-                      <Text style={styles.candidateTitle}>
+                      <Text
+                        style={[
+                          styles.candidateTitle,
+                          { color: tokens.colors.text },
+                        ]}
+                      >
                         {item.sourceTitle}
                       </Text>
-                      <Text style={styles.linkRelation}>{item.relation}</Text>
+                      <Text
+                        style={[
+                          styles.linkRelation,
+                          { color: tokens.colors.accent },
+                        ]}
+                      >
+                        {item.relation}
+                      </Text>
                     </View>
                     {item.excerpt.length > 0 ? (
-                      <Text style={styles.muted} numberOfLines={3}>
-                        {item.excerpt}
-                      </Text>
+                      <MobileMarkdownContent markdown={item.excerpt} compact />
                     ) : null}
                   </Pressable>
                 </Link>
@@ -476,155 +669,48 @@ export default function MobileNoteDetailScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: LIGHT_GEIST.surface },
-  content: { padding: 16, gap: 16 },
-  section: {
-    backgroundColor: LIGHT_GEIST.background,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    padding: 14,
-    gap: 8,
-  },
-  sectionTitle: {
-    fontSize: 15,
-    fontWeight: "600",
-    color: LIGHT_GEIST.text,
-  },
+  container: { flex: 1 },
+  content: { padding: 16, gap: 16, paddingBottom: 32 },
+  empty: { fontSize: 14 },
+  section: { borderWidth: 1, padding: 14, gap: 8 },
+  sectionTitle: { fontSize: 15, fontWeight: "600" },
   labelRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  label: {
-    fontSize: 12,
-    fontWeight: "600",
-    color: LIGHT_GEIST.textMuted,
-  },
+  label: { fontSize: 12, fontWeight: "600" },
   input: {
     borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 14,
-    color: LIGHT_GEIST.text,
-    backgroundColor: LIGHT_GEIST.surface,
   },
-  markdownInput: {
-    minHeight: 160,
-    textAlignVertical: "top",
-  },
-  linkPicker: {
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    borderRadius: 8,
-    padding: 10,
-    gap: 8,
-    backgroundColor: LIGHT_GEIST.surface,
-  },
-  relationRow: {
-    flexDirection: "row",
-    gap: 6,
-  },
-  relationChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.background,
-  },
-  relationChipActive: {
-    borderColor: "#1d5b79",
-    backgroundColor: "#1d5b79",
-  },
-  relationChipText: {
-    fontSize: 12,
-    fontWeight: "500",
-    color: LIGHT_GEIST.text,
-  },
-  relationChipTextActive: {
-    color: "#ffffff",
-  },
-  candidateRow: {
-    paddingVertical: 6,
-    borderTopWidth: 1,
-    borderTopColor: LIGHT_GEIST.border,
-  },
-  candidateTitle: {
-    fontSize: 14,
-    fontWeight: "600",
-    color: LIGHT_GEIST.text,
-  },
-  candidateMeta: {
-    fontSize: 12,
-    color: LIGHT_GEIST.textMuted,
-  },
-  actionRow: {
-    flexDirection: "row",
-    gap: 10,
-    marginTop: 4,
-  },
-  primaryButton: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 8,
-    backgroundColor: "#1d5b79",
-  },
-  primaryButtonText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: "#ffffff",
-  },
+  linkPicker: { borderWidth: 1, padding: 10, gap: 8 },
+  relationRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  relationChip: { borderWidth: 1, paddingHorizontal: 10, paddingVertical: 5 },
+  relationChipText: { fontSize: 12, fontWeight: "600" },
+  candidateRow: { borderWidth: 1, padding: 8, gap: 2 },
+  candidateTitle: { fontSize: 13, fontWeight: "600" },
+  candidateMeta: { fontSize: 11 },
+  muted: { fontSize: 13 },
+  status: { fontSize: 12, fontWeight: "600" },
+  actionRow: { flexDirection: "row", gap: 8, marginTop: 4 },
+  flexButton: { flex: 1, alignItems: "center" },
+  primaryButton: { paddingVertical: 10, paddingHorizontal: 14 },
+  primaryButtonText: { fontSize: 13, fontWeight: "600" },
   secondaryButton: {
-    paddingHorizontal: 12,
+    borderWidth: 1,
     paddingVertical: 8,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.surface,
+    paddingHorizontal: 12,
   },
-  secondaryButtonText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: "#1d5b79",
-  },
-  status: {
-    fontSize: 12,
-    color: "#1d5b79",
-  },
-  linkCard: {
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    borderRadius: 8,
-    padding: 10,
-    gap: 4,
-    backgroundColor: LIGHT_GEIST.surface,
-  },
+  secondaryButtonText: { fontSize: 13, fontWeight: "600" },
+  linkCard: { borderWidth: 1, padding: 10, gap: 4 },
   cardTopRow: {
     flexDirection: "row",
-    alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    alignItems: "center",
   },
-  linkRelation: {
-    fontSize: 11,
-    fontWeight: "600",
-    color: "#1d5b79",
-  },
-  linkTarget: {
-    fontSize: 13,
-    color: LIGHT_GEIST.text,
-  },
-  muted: {
-    fontSize: 13,
-    color: LIGHT_GEIST.textMuted,
-  },
-  empty: {
-    marginTop: 40,
-    textAlign: "center",
-    fontSize: 14,
-    color: LIGHT_GEIST.textMuted,
-  },
+  linkRelation: { fontSize: 11, fontWeight: "700", textTransform: "uppercase" },
+  linkTarget: { fontSize: 12 },
 });

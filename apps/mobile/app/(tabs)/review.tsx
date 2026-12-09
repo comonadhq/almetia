@@ -13,7 +13,8 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { GEIST_MOBILE_PALETTES } from "@/components/reader/geist-theme";
+import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
+import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
@@ -23,7 +24,6 @@ import {
   consumeWidgetExposureOpening,
   EMPTY_MOBILE_REFLECT_DRAFT,
   EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
-  formatMobileClozePrompt,
   formatMobileNextInterval,
   type MobileRecallItem,
   type MobileReflectDraftState,
@@ -51,8 +51,7 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
-
-const LIGHT_GEIST = GEIST_MOBILE_PALETTES.light;
+import { useMobileTheme } from "@/theme/theme-context";
 
 type MobileReviewModeFilter = "all" | "rediscover" | "recall" | "reflect";
 
@@ -77,10 +76,7 @@ const RATINGS: readonly {
 ];
 
 function firstParam(value: string | string[] | undefined): string | undefined {
-  if (Array.isArray(value)) {
-    return value[0];
-  }
-  return value;
+  return Array.isArray(value) ? value[0] : value;
 }
 
 const EMPTY_SESSION: VerifiedMobileReviewSession = {
@@ -99,8 +95,9 @@ const EMPTY_SESSION: VerifiedMobileReviewSession = {
   pendingReviewEventCount: 0,
 };
 
-export default function MobileRecallScreen() {
+export default function MobileReviewScreen() {
   const router = useRouter();
+  const { tokens } = useMobileTheme();
   const params = useLocalSearchParams<{
     source?: string | string[];
     subjectKind?: string | string[];
@@ -321,9 +318,7 @@ export default function MobileRecallScreen() {
 
   const handleSync = useCallback(async () => {
     const activeUserId = sessionUserIdRef.current;
-    if (activeUserId === null) {
-      return;
-    }
+    if (activeUserId === null) return;
     setRefreshing(true);
     setErrorMessage(null);
     try {
@@ -433,7 +428,7 @@ export default function MobileRecallScreen() {
         clearMobileReflectDraftForItem(prev, activeOwnerKey, completedKey),
       );
       setStatusMessage(
-        "Saved Reflect Evergreen Note and queued reflect event offline.",
+        "Saved Reflect Evergreen Note with source link and queued offline.",
       );
       setReviewSession((prev) =>
         advanceMobileReviewSession(prev, completedKey),
@@ -473,7 +468,7 @@ export default function MobileRecallScreen() {
 
   return (
     <ScrollView
-      style={styles.container}
+      style={[styles.container, { backgroundColor: tokens.colors.background }]}
       contentContainerStyle={styles.content}
       refreshControl={
         <RefreshControl
@@ -484,20 +479,34 @@ export default function MobileRecallScreen() {
     >
       <View style={styles.headerRow}>
         <View style={styles.headerText}>
-          <Text style={styles.heading}>Daily Review</Text>
-          <Text style={styles.subheading}>
-            Rediscover ({reviewSession.rediscover.length}) · Recall (
-            {reviewSession.recall.length}) · Reflect (
+          <Text style={[styles.heading, { color: tokens.colors.text }]}>
+            Daily Review
+          </Text>
+          <Text style={[styles.subheading, { color: tokens.colors.textMuted }]}>
+            Recall ({reviewSession.recall.length}
+            {reviewSession.totalDueRecall > reviewSession.recall.length
+              ? `/${reviewSession.totalDueRecall}`
+              : ""}
+            ) · Rediscover ({reviewSession.rediscover.length}) · Reflect (
             {reviewSession.reflect.length})
           </Text>
         </View>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Sync queued reviews"
-          style={styles.syncButton}
+          style={[
+            styles.syncButton,
+            {
+              backgroundColor: tokens.colors.surfaceRaised,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
           onPress={() => void handleSync()}
         >
-          <Text style={styles.syncButtonText}>
+          <Text
+            style={[styles.syncButtonText, { color: tokens.colors.accent }]}
+          >
             {reviewSession.pendingReviewEventCount > 0
               ? `Sync (${String(reviewSession.pendingReviewEventCount)})`
               : "Sync"}
@@ -515,7 +524,17 @@ export default function MobileRecallScreen() {
             accessibilityRole="button"
             style={[
               styles.pill,
-              selectedProjectId === null && styles.pillActive,
+              {
+                borderColor:
+                  selectedProjectId === null
+                    ? tokens.colors.accent
+                    : tokens.colors.border,
+                backgroundColor:
+                  selectedProjectId === null
+                    ? tokens.colors.accent
+                    : tokens.colors.surface,
+                borderRadius: tokens.radii.small,
+              },
             ]}
             onPress={() => {
               setSelectedProjectId(null);
@@ -525,7 +544,12 @@ export default function MobileRecallScreen() {
             <Text
               style={[
                 styles.pillText,
-                selectedProjectId === null && styles.pillTextActive,
+                {
+                  color:
+                    selectedProjectId === null
+                      ? tokens.colors.onAccent
+                      : tokens.colors.text,
+                },
               ]}
             >
               All Space
@@ -537,14 +561,32 @@ export default function MobileRecallScreen() {
               <Pressable
                 key={project.id}
                 accessibilityRole="button"
-                style={[styles.pill, active && styles.pillActive]}
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: active
+                      ? tokens.colors.accent
+                      : tokens.colors.border,
+                    backgroundColor: active
+                      ? tokens.colors.accent
+                      : tokens.colors.surface,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
                 onPress={() => {
                   setSelectedProjectId(project.id);
                   setRevealedCardKey(null);
                 }}
               >
                 <Text
-                  style={[styles.pillText, active && styles.pillTextActive]}
+                  style={[
+                    styles.pillText,
+                    {
+                      color: active
+                        ? tokens.colors.onAccent
+                        : tokens.colors.text,
+                    },
+                  ]}
                 >
                   {project.learningPaused
                     ? `${project.name} (Paused)`
@@ -564,11 +606,27 @@ export default function MobileRecallScreen() {
               key={tab.value}
               accessibilityRole="tab"
               accessibilityState={{ selected: active }}
-              style={[styles.modeTab, active && styles.modeTabActive]}
+              style={[
+                styles.modeTab,
+                {
+                  borderColor: active
+                    ? tokens.colors.accent
+                    : tokens.colors.border,
+                  backgroundColor: active
+                    ? tokens.colors.accent
+                    : tokens.colors.surface,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
               onPress={() => setModeFilter(tab.value)}
             >
               <Text
-                style={[styles.modeTabText, active && styles.modeTabTextActive]}
+                style={[
+                  styles.modeTabText,
+                  {
+                    color: active ? tokens.colors.onAccent : tokens.colors.text,
+                  },
+                ]}
               >
                 {tab.label}
               </Text>
@@ -578,38 +636,93 @@ export default function MobileRecallScreen() {
       </View>
 
       {statusMessage !== null ? (
-        <View style={styles.noticeBanner}>
-          <Text style={styles.noticeText}>{statusMessage}</Text>
+        <View
+          style={[
+            styles.banner,
+            {
+              backgroundColor: tokens.colors.surfaceRaised,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text style={[styles.bannerText, { color: tokens.colors.success }]}>
+            {statusMessage}
+          </Text>
         </View>
       ) : null}
 
       {errorMessage !== null ? (
-        <View style={styles.errorBanner}>
-          <Text style={styles.errorText}>{errorMessage}</Text>
+        <View
+          style={[
+            styles.banner,
+            {
+              backgroundColor: tokens.colors.surfaceRaised,
+              borderColor: tokens.colors.danger,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text style={[styles.bannerText, { color: tokens.colors.danger }]}>
+            {errorMessage}
+          </Text>
         </View>
       ) : null}
 
       {reviewSession.projectPaused ? (
-        <View style={styles.card}>
-          <Text style={styles.badge}>Project learning paused</Text>
-          <Text style={styles.front}>Learning is paused for this Project.</Text>
-          <Text style={styles.back}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: tokens.colors.surface,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.medium,
+            },
+          ]}
+        >
+          <Text style={[styles.badge, { color: tokens.colors.warning }]}>
+            Project learning paused
+          </Text>
+          <Text style={[styles.front, { color: tokens.colors.text }]}>
+            Learning is paused for this Project.
+          </Text>
+          <Text style={[styles.back, { color: tokens.colors.textMuted }]}>
             Resume Project learning or switch back to All Space to continue
             reviewing.
           </Text>
         </View>
       ) : currentItem === null ? (
-        <View style={styles.card}>
-          <Text style={styles.emptyTitle}>All caught up for today.</Text>
-          <Text style={styles.emptyBody}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: tokens.colors.surface,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.medium,
+            },
+          ]}
+        >
+          <Text style={[styles.emptyTitle, { color: tokens.colors.text }]}>
+            All caught up for today.
+          </Text>
+          <Text style={[styles.emptyBody, { color: tokens.colors.textMuted }]}>
             Enrol Highlights or Evergreen Notes to populate Rediscover, Recall,
             and Reflect offline.
           </Text>
         </View>
       ) : (
-        <View style={styles.card}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: tokens.colors.surface,
+              borderColor: tokens.colors.border,
+              borderRadius: tokens.radii.medium,
+            },
+          ]}
+        >
           <View style={styles.cardTopRow}>
-            <Text style={styles.badge}>
+            <Text style={[styles.badge, { color: tokens.colors.accent }]}>
               {currentItem.kind === "rediscover"
                 ? "Rediscover"
                 : currentItem.kind === "recall"
@@ -619,7 +732,11 @@ export default function MobileRecallScreen() {
                   : "Reflect"}
             </Text>
             <View style={styles.enrolRow}>
-              <Text style={styles.enrolLabel}>Enrol in learning</Text>
+              <Text
+                style={[styles.enrolLabel, { color: tokens.colors.textMuted }]}
+              >
+                Enrol
+              </Text>
               <Switch
                 accessibilityLabel="Enrol in learning"
                 value={currentItem.enrolled}
@@ -630,55 +747,109 @@ export default function MobileRecallScreen() {
 
           {currentItem.kind === "rediscover" ? (
             <>
-              <Text style={styles.source}>
+              <Text style={[styles.source, { color: tokens.colors.textMuted }]}>
                 {currentItem.title ?? "Almetia Space"}
               </Text>
-              <Text style={styles.front}>{currentItem.text}</Text>
-              {currentItem.note !== null ? (
-                <Text style={styles.back}>{currentItem.note}</Text>
+              <Text style={[styles.front, { color: tokens.colors.text }]}>
+                {currentItem.text}
+              </Text>
+              {currentItem.note !== null &&
+              currentItem.note.trim().length > 0 ? (
+                <MobileMarkdownContent markdown={currentItem.note} compact />
               ) : null}
               <Pressable
                 accessibilityRole="button"
-                style={styles.primaryButton}
+                style={[
+                  styles.primaryButton,
+                  {
+                    backgroundColor: tokens.colors.accent,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
                 onPress={handleRediscoverContinue}
               >
-                <Text style={styles.primaryButtonText}>Continue</Text>
+                <Text
+                  style={[
+                    styles.primaryButtonText,
+                    { color: tokens.colors.onAccent },
+                  ]}
+                >
+                  Continue
+                </Text>
               </Pressable>
             </>
           ) : currentItem.kind === "recall" ? (
             <>
-              <Text style={styles.source}>
+              <Text style={[styles.source, { color: tokens.colors.textMuted }]}>
                 {currentItem.sourceTitle ?? "Almetia Space"}
               </Text>
-              <Text style={styles.front}>
-                {currentItem.mode === "cloze"
-                  ? formatMobileClozePrompt(currentItem.front, isRevealed)
-                  : currentItem.front}
-              </Text>
+              <MobileMarkdownContent
+                markdown={currentItem.front}
+                clozeMode={
+                  currentItem.mode === "cloze"
+                    ? isRevealed
+                      ? "revealed"
+                      : "masked"
+                    : undefined
+                }
+              />
               {isRevealed &&
               currentItem.mode === "qa" &&
               currentItem.back !== null ? (
-                <Text style={styles.answerBox}>{currentItem.back}</Text>
+                <View
+                  style={[
+                    styles.answerBox,
+                    {
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      borderColor: tokens.colors.border,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                >
+                  <MobileMarkdownContent markdown={currentItem.back} />
+                </View>
               ) : null}
               {!isRevealed ? (
                 <Pressable
                   accessibilityRole="button"
-                  style={styles.primaryButton}
+                  style={[
+                    styles.primaryButton,
+                    {
+                      backgroundColor: tokens.colors.accent,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
                   onPress={() => setRevealedCardKey(currentItem.key)}
                 >
-                  <Text style={styles.primaryButtonText}>Reveal Answer</Text>
+                  <Text
+                    style={[
+                      styles.primaryButtonText,
+                      { color: tokens.colors.onAccent },
+                    ]}
+                  >
+                    Reveal Answer
+                  </Text>
                 </Pressable>
               ) : (
                 <View style={styles.ratingRow}>
                   {RATINGS.map((rating) => {
                     const previewLabel = recallPreviews?.get(rating.value);
+                    const isGood = rating.value === 3;
                     return (
                       <Pressable
                         key={rating.value}
                         accessibilityRole="button"
                         style={[
                           styles.ratingButton,
-                          rating.value === 3 && styles.goodButton,
+                          {
+                            borderColor: isGood
+                              ? tokens.colors.accent
+                              : tokens.colors.border,
+                            backgroundColor: isGood
+                              ? tokens.colors.accent
+                              : tokens.colors.surfaceRaised,
+                            borderRadius: tokens.radii.small,
+                          },
                         ]}
                         onPress={() =>
                           handleRateRecall(currentItem, rating.value)
@@ -687,7 +858,11 @@ export default function MobileRecallScreen() {
                         <Text
                           style={[
                             styles.ratingButtonText,
-                            rating.value === 3 && styles.goodButtonText,
+                            {
+                              color: isGood
+                                ? tokens.colors.onAccent
+                                : tokens.colors.text,
+                            },
                           ]}
                         >
                           {rating.label}
@@ -696,7 +871,11 @@ export default function MobileRecallScreen() {
                           <Text
                             style={[
                               styles.ratingSubtext,
-                              rating.value === 3 && styles.goodButtonText,
+                              {
+                                color: isGood
+                                  ? tokens.colors.onAccent
+                                  : tokens.colors.textMuted,
+                              },
                             ]}
                           >
                             {previewLabel}
@@ -710,13 +889,23 @@ export default function MobileRecallScreen() {
             </>
           ) : (
             <>
-              <Text style={styles.source}>
+              <Text style={[styles.source, { color: tokens.colors.textMuted }]}>
                 {currentItem.title ?? "Reflect Prompt"}
               </Text>
-              <Text style={styles.front}>{currentItem.text}</Text>
+              <Text style={[styles.front, { color: tokens.colors.text }]}>
+                {currentItem.text}
+              </Text>
               <TextInput
                 accessibilityLabel="Reflect Note title"
-                style={styles.input}
+                style={[
+                  styles.input,
+                  {
+                    borderColor: tokens.colors.border,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    color: tokens.colors.text,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
                 value={visibleDraft.title}
                 onChangeText={(nextTitle) => {
                   if (activeOwnerKey === null) return;
@@ -731,13 +920,11 @@ export default function MobileRecallScreen() {
                   );
                 }}
                 placeholder={`Reflection on ${currentItem.title ?? "Highlight"}`}
-                placeholderTextColor={LIGHT_GEIST.textMuted}
+                placeholderTextColor={tokens.colors.textFaint}
               />
-              <TextInput
-                accessibilityLabel="Reflect Note body"
-                style={[styles.input, styles.multilineInput]}
+              <MobileMarkdownEditor
                 value={visibleDraft.body}
-                onChangeText={(nextBody) => {
+                onChange={(nextBody) => {
                   if (activeOwnerKey === null) return;
                   const itemKey = currentItem.key;
                   setReflectDraft((prev) =>
@@ -749,19 +936,36 @@ export default function MobileRecallScreen() {
                     ),
                   );
                 }}
-                multiline
-                placeholder="Synthesize in your own words and cite Highlights below..."
-                placeholderTextColor={LIGHT_GEIST.textMuted}
+                documentKey={`reflect:${activeOwnerKey ?? "anon"}:${currentItem.key}`}
+                placeholder="Synthesize in your own words. Source links automatically on save..."
+                variant="full"
+                minHeight={130}
+                linkCandidates={reviewSession.linkCandidates}
+                accessibilityLabel="Reflect Note editor"
               />
               {highlightCandidates.length > 0 ? (
                 <View style={styles.citeSection}>
-                  <Text style={styles.citeHeading}>Cite Highlight</Text>
+                  <Text
+                    style={[
+                      styles.citeHeading,
+                      { color: tokens.colors.textMuted },
+                    ]}
+                  >
+                    Quick cite Highlight
+                  </Text>
                   <View style={styles.citeWrap}>
                     {highlightCandidates.map((candidate) => (
                       <Pressable
                         key={candidate.entityId}
                         accessibilityRole="button"
-                        style={styles.citeChip}
+                        style={[
+                          styles.citeChip,
+                          {
+                            borderColor: tokens.colors.border,
+                            backgroundColor: tokens.colors.surfaceRaised,
+                            borderRadius: tokens.radii.small,
+                          },
+                        ]}
                         onPress={() => {
                           if (activeOwnerKey === null) return;
                           const itemKey = currentItem.key;
@@ -779,14 +983,19 @@ export default function MobileRecallScreen() {
                                 body: appendMobileReflectCitation(
                                   existing.body,
                                   candidate,
-                                  "supports",
                                 ),
                               },
                             );
                           });
                         }}
                       >
-                        <Text style={styles.citeChipText} numberOfLines={1}>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.citeChipText,
+                            { color: tokens.colors.text },
+                          ]}
+                        >
                           + {candidate.label}
                         </Text>
                       </Pressable>
@@ -796,10 +1005,23 @@ export default function MobileRecallScreen() {
               ) : null}
               <Pressable
                 accessibilityRole="button"
-                style={styles.primaryButton}
+                style={[
+                  styles.primaryButton,
+                  {
+                    backgroundColor: tokens.colors.accent,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
                 onPress={handleSaveReflect}
               >
-                <Text style={styles.primaryButtonText}>Save Reflect Note</Text>
+                <Text
+                  style={[
+                    styles.primaryButtonText,
+                    { color: tokens.colors.onAccent },
+                  ]}
+                >
+                  Save Reflection Note
+                </Text>
               </Pressable>
             </>
           )}
@@ -810,173 +1032,82 @@ export default function MobileRecallScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: LIGHT_GEIST.background },
-  content: { padding: 16, gap: 12 },
+  container: { flex: 1 },
+  content: { padding: 16, gap: 12, paddingBottom: 36 },
   headerRow: {
     flexDirection: "row",
-    alignItems: "center",
     justifyContent: "space-between",
-    gap: 12,
+    alignItems: "center",
+    gap: 10,
   },
-  headerText: { flex: 1, gap: 2 },
-  heading: { fontSize: 22, fontWeight: "700", color: LIGHT_GEIST.text },
-  subheading: { fontSize: 12, color: LIGHT_GEIST.textMuted },
-  syncButton: {
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.surface,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  syncButtonText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: LIGHT_GEIST.text,
-  },
-  pillRow: { gap: 8, paddingVertical: 2 },
-  pill: {
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.surface,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  pillActive: {
-    backgroundColor: LIGHT_GEIST.text,
-    borderColor: LIGHT_GEIST.text,
-  },
-  pillText: { fontSize: 12, fontWeight: "600", color: LIGHT_GEIST.text },
-  pillTextActive: { color: LIGHT_GEIST.surface },
+  headerText: { flex: 1 },
+  heading: { fontSize: 22, fontWeight: "700" },
+  subheading: { fontSize: 12, marginTop: 2 },
+  syncButton: { borderWidth: 1, paddingHorizontal: 12, paddingVertical: 7 },
+  syncButtonText: { fontSize: 13, fontWeight: "600" },
+  pillRow: { gap: 8 },
+  pill: { borderWidth: 1, paddingHorizontal: 10, paddingVertical: 6 },
+  pillText: { fontSize: 12, fontWeight: "600" },
   modeRow: { flexDirection: "row", gap: 6 },
   modeTab: {
     flex: 1,
-    borderRadius: 8,
     borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.surface,
-    paddingVertical: 8,
+    paddingVertical: 7,
     alignItems: "center",
   },
-  modeTabActive: {
-    backgroundColor: LIGHT_GEIST.accent,
-    borderColor: LIGHT_GEIST.accent,
-  },
-  modeTabText: {
-    fontSize: 12,
-    fontWeight: "600",
-    color: LIGHT_GEIST.text,
-  },
-  modeTabTextActive: { color: "#ffffff" },
-  noticeBanner: {
-    borderRadius: 10,
-    backgroundColor: "#e6f4ea",
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  noticeText: { fontSize: 13, color: "#1d5b37" },
-  errorBanner: {
-    borderRadius: 10,
-    backgroundColor: "#fdecea",
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  errorText: { fontSize: 13, color: "#9c2b23" },
-  card: {
-    backgroundColor: LIGHT_GEIST.surface,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    padding: 18,
-    gap: 12,
-  },
+  modeTabText: { fontSize: 12, fontWeight: "600" },
+  banner: { borderWidth: 1, paddingHorizontal: 12, paddingVertical: 8 },
+  bannerText: { fontSize: 13, fontWeight: "500" },
+  card: { borderWidth: 1, padding: 14, gap: 12 },
   cardTopRow: {
     flexDirection: "row",
-    alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    alignItems: "center",
   },
   badge: {
     fontSize: 12,
     fontWeight: "700",
-    color: LIGHT_GEIST.accent,
     textTransform: "uppercase",
+    letterSpacing: 0.4,
   },
-  enrolRow: { flexDirection: "row", alignItems: "center", gap: 8 },
-  enrolLabel: { fontSize: 12, color: LIGHT_GEIST.textMuted },
-  source: { fontSize: 12, fontWeight: "600", color: LIGHT_GEIST.accent },
-  front: { fontSize: 18, lineHeight: 26, color: LIGHT_GEIST.text },
-  back: { fontSize: 14, lineHeight: 20, color: LIGHT_GEIST.textMuted },
-  answerBox: {
-    borderRadius: 10,
-    backgroundColor: "#f3f6f4",
-    padding: 12,
-    fontSize: 15,
-    color: LIGHT_GEIST.text,
-  },
+  enrolRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  enrolLabel: { fontSize: 12 },
+  source: { fontSize: 12, fontWeight: "500" },
+  front: { fontSize: 16, lineHeight: 23 },
+  back: { fontSize: 14, lineHeight: 20 },
+  answerBox: { borderWidth: 1, padding: 12 },
+  emptyTitle: { fontSize: 16, fontWeight: "600" },
+  emptyBody: { fontSize: 13, lineHeight: 19 },
   primaryButton: {
-    borderRadius: 10,
-    backgroundColor: "#2d6a4f",
-    paddingVertical: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
     alignItems: "center",
   },
-  primaryButtonText: { fontSize: 14, fontWeight: "600", color: "#ffffff" },
-  ratingRow: { flexDirection: "row", gap: 8, marginTop: 4 },
+  primaryButtonText: { fontSize: 14, fontWeight: "600" },
+  ratingRow: { flexDirection: "row", gap: 6 },
   ratingButton: {
     flex: 1,
-    borderRadius: 8,
     borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
     paddingVertical: 10,
     alignItems: "center",
     gap: 2,
   },
-  goodButton: { backgroundColor: "#2d6a4f", borderColor: "#2d6a4f" },
-  ratingButtonText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: LIGHT_GEIST.text,
-  },
-  ratingSubtext: { fontSize: 11, color: LIGHT_GEIST.textMuted },
-  goodButtonText: { color: "#ffffff" },
+  ratingButtonText: { fontSize: 13, fontWeight: "700" },
+  ratingSubtext: { fontSize: 11 },
   input: {
-    borderRadius: 10,
     borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.background,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 9,
     fontSize: 14,
-    color: LIGHT_GEIST.text,
   },
-  multilineInput: { minHeight: 100, textAlignVertical: "top" },
   citeSection: { gap: 6 },
-  citeHeading: {
-    fontSize: 12,
-    fontWeight: "600",
-    color: LIGHT_GEIST.textMuted,
-  },
+  citeHeading: { fontSize: 12, fontWeight: "600" },
   citeWrap: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   citeChip: {
-    maxWidth: "100%",
-    borderRadius: 8,
     borderWidth: 1,
-    borderColor: LIGHT_GEIST.border,
-    backgroundColor: LIGHT_GEIST.background,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    maxWidth: "100%",
   },
-  citeChipText: { fontSize: 12, color: LIGHT_GEIST.text },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "600",
-    color: LIGHT_GEIST.text,
-    textAlign: "center",
-  },
-  emptyBody: {
-    fontSize: 13,
-    color: LIGHT_GEIST.textMuted,
-    textAlign: "center",
-  },
+  citeChipText: { fontSize: 12 },
 });
