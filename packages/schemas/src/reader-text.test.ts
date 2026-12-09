@@ -2716,6 +2716,56 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const twoLevelNestedFenceDoc = projectMarkdownToReaderText(
+      [
+        "- - ~~~~md",
+        "    ```",
+        "    hello",
+        "    ~~~",
+        "    world",
+        "    ~~~",
+        "    ```",
+        "    ~~~~",
+        "- tail",
+        "",
+        "hello",
+        "",
+        "world",
+        "",
+        "other",
+      ].join("\n"),
+    );
+    const legacyTwoLevelNestedFencePlain =
+      "- ~~~~md\n\n    hello\n    ~~~\n    world\n    ~~~\n\n- tail\n\nhello\n\nworld\n\nother";
+    for (const [sel, expectedStart, expectedEnd] of [
+      ["world", 14, 19],
+      ["hello", 4, 9],
+      ["hello\n    ~~~\n    world", 4, 19],
+    ] as const) {
+      const idx = legacyTwoLevelNestedFencePlain.indexOf(sel);
+      const anchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: legacyTwoLevelNestedFencePlain,
+        startOffset: idx,
+        endOffset: idx + sel.length,
+      });
+      expect(anchor.ok).toBe(true);
+      if (anchor.ok) {
+        for (const snap of [SNAPSHOT_V1, SNAPSHOT_V2] as const) {
+          const resolved = resolveHighlightAnchor(
+            twoLevelNestedFenceDoc.plainText,
+            anchor.value,
+            snap,
+          );
+          expect(resolved.status).toBe("reanchored");
+          if (resolved.status !== "unanchored") {
+            expect(resolved.startOffset).toBe(expectedStart);
+            expect(resolved.endOffset).toBe(expectedEnd);
+          }
+        }
+      }
+    }
+
     const nestedListNoIntroDoc = projectMarkdownToReaderText(
       [
         "- -     hello",

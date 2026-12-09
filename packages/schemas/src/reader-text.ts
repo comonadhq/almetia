@@ -3614,8 +3614,10 @@ function hasWholeWordInSuffixMatch(
 
 function stripLegacyFenceMarkers(text: string): string {
   return text
-    .replace(/(?:^|\n\n)(?:~+|`+)[^\n]*(?:\n\n|$)/g, (match) =>
-      match.startsWith("\n\n") && match.endsWith("\n\n") ? "\n\n" : "",
+    .replace(
+      /(?:^|\n\n)(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~+|`+)[^\n]*(?:\n\n|$)/g,
+      (match) =>
+        match.startsWith("\n\n") && match.endsWith("\n\n") ? "\n\n" : "",
     )
     .replace(/\n{3,}/g, "\n\n");
 }
@@ -3948,7 +3950,9 @@ export function resolveHighlightAnchor(
   const prefixEffectivelyEmpty =
     anchor.prefix.length === 0 ||
     (strippedFencePrefix.length === 0 &&
-      /^(?:~+|`+)[^\n]*\n\n[ \t]*$/.test(anchor.prefix)) ||
+      /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~+|`+)[^\n]*\n\n[ \t]*$/.test(
+        anchor.prefix,
+      )) ||
     /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/.test(anchor.prefix);
   const suffixEffectivelyEmpty =
     anchor.suffix.length === 0 ||
