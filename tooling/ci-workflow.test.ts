@@ -17,6 +17,7 @@ import {
 import {
   buildTurboFilterArgs,
   buildTurboTestArgs,
+  buildUiAppTurboArgs,
   DB_TEST_PACKAGES,
   discoverTestableWorkspacePackages,
   partitionWorkspaceTestPackages,
@@ -127,6 +128,15 @@ describe("tooling/ci-workflow", () => {
       "--continue",
       "--concurrency=2",
       "--filter=@almetia/domain-recall",
+    ]);
+    expect(buildUiAppTurboArgs()).toEqual([
+      "bunx",
+      "--no-install",
+      "turbo",
+      "run",
+      "build",
+      "--filter=@almetia/app",
+      "--filter=@almetia/extension",
     ]);
   });
 

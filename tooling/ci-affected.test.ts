@@ -273,6 +273,25 @@ describe("tooling/ci-affected", () => {
     });
     expect(extBuildRes.ok).toBe(true);
     expect(extBuildRes.unitFiles).toContain("apps/extension/src/build.test.ts");
+    expect(extBuildRes.unitFiles).toContain(
+      "apps/extension/src/package.test.ts",
+    );
+    expect(extBuildRes.uiFiles).toContain(
+      "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+    );
+
+    const extConsentRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: [
+        "apps/app/src/components/settings/extension-connect-consent.tsx",
+      ],
+      ...graph,
+      config,
+    });
+    expect(extConsentRes.ok).toBe(true);
+    expect(extConsentRes.uiFiles).toContain(
+      "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+    );
 
     expect(graph.allDbFiles).toContain(
       "packages/domain-ingestion/src/persist.test.ts",

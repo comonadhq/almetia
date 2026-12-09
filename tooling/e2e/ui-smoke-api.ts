@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb } from "@almetia/db";
 import { selectTransport } from "@almetia/jobs";
+import { parseExtensionRedirectAllowlist } from "@almetia/schemas";
 
 export function derivePerUserClientIp(authHeader: string | null): string {
   if (authHeader === null || authHeader.trim().length === 0) {
@@ -40,11 +41,16 @@ if (import.meta.main) {
     process.exit(1);
   }
 
+  const extensionRedirectAllowlist = parseExtensionRedirectAllowlist(
+    process.env.EXTENSION_REDIRECT_URIS,
+  );
   const spaceDb = bootSpaceDb({ connectionString: databaseUrl });
   const app = createApiApp({
     spaceDb,
     jwks: { jwksUrl },
     issuerBaseUrl,
+    portalBaseUrl:
+      process.env.ALMETIA_APP_URL ?? corsOrigins[0] ?? "http://127.0.0.1:3601",
     corsOrigins,
     jobTransport: transportSelection.transport,
     spaceDelete: {
@@ -54,6 +60,9 @@ if (import.meta.main) {
     media: {
       supabaseUrl,
       supabaseServiceRoleKey,
+    },
+    extensionAuth: {
+      redirectAllowlist: extensionRedirectAllowlist,
     },
   });
 
