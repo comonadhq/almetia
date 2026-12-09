@@ -3627,18 +3627,34 @@ export function resolveHighlightAnchor(
       directPrefixScore,
       prefixMayBeTruncated,
     );
+    let prefixMatchedFull =
+      anchor.prefix.length > 0 &&
+      directPrefixScore === anchor.prefix.length &&
+      (prefixMatchedWord || !prefixExpectedWord);
     const considerPrefix = (target: string, actual: string): void => {
       if (target.length === 0) return;
       const len = commonSuffixLength(target, actual);
-      if (
-        hasWholeWordInPrefixMatch(
-          target,
-          actual,
-          len,
-          prefixMayBeTruncated && target === anchor.prefix,
-        )
-      ) {
+      const wholeWord = hasWholeWordInPrefixMatch(
+        target,
+        actual,
+        len,
+        prefixMayBeTruncated,
+      );
+      if (wholeWord) {
         prefixMatchedWord = true;
+      }
+      const isFullMatch =
+        len === target.length && (wholeWord || !prefixExpectedWord);
+      const unmatchedPrefix = target.slice(0, target.length - len);
+      const isTruncatedFencePrefixMatch =
+        prefixMayBeTruncated &&
+        wholeWord &&
+        len > 0 &&
+        (/^[^\s\n]{1,24}\n\n$/.test(unmatchedPrefix) ||
+          (/^[^\s\n]{1,24}$/.test(unmatchedPrefix) &&
+            target.startsWith("\n\n", target.length - len)));
+      if (isFullMatch || isTruncatedFencePrefixMatch) {
+        prefixMatchedFull = true;
       }
       if (len > prefixScore) {
         prefixScore = len;
@@ -3658,6 +3674,15 @@ export function resolveHighlightAnchor(
           flattenSingleLineBreaksWithOffsets(beforeSlice).flattened;
         considerPrefix(anchor.prefix, flatBefore);
         considerPrefix(strippedFencePrefixRaw, flatBefore);
+        if (anchor.prefix.endsWith("\n") && flatBefore.endsWith("\n")) {
+          const flatBeforeTrimmed = flatBefore.replace(/\n+$/, "");
+          considerPrefix(projectedPrefix, flatBeforeTrimmed);
+          considerPrefix(strippedFencePrefix, flatBeforeTrimmed);
+        } else if (/[ \t]$/.test(anchor.prefix) && /[ \t]$/.test(flatBefore)) {
+          const flatBeforeSpaceTrimmed = flatBefore.replace(/[ \t]+$/, "");
+          considerPrefix(projectedPrefix, flatBeforeSpaceTrimmed);
+          considerPrefix(strippedFencePrefix, flatBeforeSpaceTrimmed);
+        }
       }
       if (inlineBeforeSlice !== undefined) {
         considerPrefix(anchor.prefix, inlineBeforeSlice);
@@ -3675,12 +3700,26 @@ export function resolveHighlightAnchor(
           const inlineBeforeTrimmed = inlineBeforeSlice.replace(/\n+$/, "");
           considerPrefix(projectedPrefix, inlineBeforeTrimmed);
           considerPrefix(strippedFencePrefix, inlineBeforeTrimmed);
+        } else if (
+          /[ \t]$/.test(anchor.prefix) &&
+          /[ \t]$/.test(inlineBeforeSlice)
+        ) {
+          const inlineBeforeSpaceTrimmed = inlineBeforeSlice.replace(
+            /[ \t]+$/,
+            "",
+          );
+          considerPrefix(projectedPrefix, inlineBeforeSpaceTrimmed);
+          considerPrefix(strippedFencePrefix, inlineBeforeSpaceTrimmed);
         }
       }
       if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
         const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
         considerPrefix(projectedPrefix, beforeTrimmed);
         considerPrefix(strippedFencePrefix, beforeTrimmed);
+      } else if (/[ \t]$/.test(anchor.prefix) && /[ \t]$/.test(beforeSlice)) {
+        const beforeSpaceTrimmed = beforeSlice.replace(/[ \t]+$/, "");
+        considerPrefix(projectedPrefix, beforeSpaceTrimmed);
+        considerPrefix(strippedFencePrefix, beforeSpaceTrimmed);
       }
     }
 
@@ -3695,18 +3734,34 @@ export function resolveHighlightAnchor(
       directSuffixScore,
       suffixMayBeTruncated,
     );
+    let suffixMatchedFull =
+      anchor.suffix.length > 0 &&
+      directSuffixScore === anchor.suffix.length &&
+      (suffixMatchedWord || !suffixExpectedWord);
     const considerSuffix = (target: string, actual: string): void => {
       if (target.length === 0) return;
       const len = commonPrefixLength(target, actual);
-      if (
-        hasWholeWordInSuffixMatch(
-          target,
-          actual,
-          len,
-          suffixMayBeTruncated && target === anchor.suffix,
-        )
-      ) {
+      const wholeWord = hasWholeWordInSuffixMatch(
+        target,
+        actual,
+        len,
+        suffixMayBeTruncated,
+      );
+      if (wholeWord) {
         suffixMatchedWord = true;
+      }
+      const isFullMatch =
+        len === target.length && (wholeWord || !suffixExpectedWord);
+      const unmatchedSuffix = target.slice(len);
+      const isTruncatedFenceSuffixMatch =
+        suffixMayBeTruncated &&
+        wholeWord &&
+        len > 0 &&
+        (/^\n\n(?:[-*+]|\d+[.)]|~+|`+)?[ \t]*$/.test(unmatchedSuffix) ||
+          (target.slice(0, len).endsWith("\n\n") &&
+            /^(?:[-*+]|\d+[.)]|~+|`+)?[ \t]*$/.test(unmatchedSuffix)));
+      if (isFullMatch || isTruncatedFenceSuffixMatch) {
+        suffixMatchedFull = true;
       }
       if (len > suffixScore) {
         suffixScore = len;
@@ -3726,6 +3781,15 @@ export function resolveHighlightAnchor(
           flattenSingleLineBreaksWithOffsets(afterSlice).flattened;
         considerSuffix(anchor.suffix, flatAfter);
         considerSuffix(strippedFenceSuffixRaw, flatAfter);
+        if (anchor.suffix.startsWith("\n") && flatAfter.startsWith("\n")) {
+          const flatAfterTrimmed = flatAfter.replace(/^\n+/, "");
+          considerSuffix(projectedSuffix, flatAfterTrimmed);
+          considerSuffix(strippedFenceSuffix, flatAfterTrimmed);
+        } else if (/^[ \t]/.test(anchor.suffix) && /^[ \t]/.test(flatAfter)) {
+          const flatAfterSpaceTrimmed = flatAfter.replace(/^[ \t]+/, "");
+          considerSuffix(projectedSuffix, flatAfterSpaceTrimmed);
+          considerSuffix(strippedFenceSuffix, flatAfterSpaceTrimmed);
+        }
       }
       if (inlineAfterSlice !== undefined) {
         considerSuffix(anchor.suffix, inlineAfterSlice);
@@ -3746,12 +3810,26 @@ export function resolveHighlightAnchor(
           const inlineAfterTrimmed = inlineAfterSlice.replace(/^\n+/, "");
           considerSuffix(projectedSuffix, inlineAfterTrimmed);
           considerSuffix(strippedFenceSuffix, inlineAfterTrimmed);
+        } else if (
+          /^[ \t]/.test(anchor.suffix) &&
+          /^[ \t]/.test(inlineAfterSlice)
+        ) {
+          const inlineAfterSpaceTrimmed = inlineAfterSlice.replace(
+            /^[ \t]+/,
+            "",
+          );
+          considerSuffix(projectedSuffix, inlineAfterSpaceTrimmed);
+          considerSuffix(strippedFenceSuffix, inlineAfterSpaceTrimmed);
         }
       }
       if (anchor.suffix.startsWith("\n") && afterSlice.startsWith("\n")) {
         const afterTrimmed = afterSlice.replace(/^\n+/, "");
         considerSuffix(projectedSuffix, afterTrimmed);
         considerSuffix(strippedFenceSuffix, afterTrimmed);
+      } else if (/^[ \t]/.test(anchor.suffix) && /^[ \t]/.test(afterSlice)) {
+        const afterSpaceTrimmed = afterSlice.replace(/^[ \t]+/, "");
+        considerSuffix(projectedSuffix, afterSpaceTrimmed);
+        considerSuffix(strippedFenceSuffix, afterSpaceTrimmed);
       }
     }
 
@@ -3792,6 +3870,8 @@ export function resolveHighlightAnchor(
             ? inlineAfterSlice
             : afterSlice;
         if (
+          (!prefixEffectivelyEmpty && !prefixMatchedFull) ||
+          (!suffixEffectivelyEmpty && !suffixMatchedFull) ||
           (prefixExpectedWord && !prefixMatchedWord) ||
           (suffixExpectedWord && !suffixMatchedWord) ||
           (prefixEffectivelyEmpty &&

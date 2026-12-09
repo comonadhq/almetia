@@ -2267,6 +2267,74 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const deletedSharedStopwordsPlain = [
+      "Prior guidance describes the rules for the",
+      "Safety limit",
+      "Proceed only on green.",
+      "and explains the outcome.",
+    ].join("\n\n");
+    const deletedSharedStopwordsStart =
+      deletedSharedStopwordsPlain.indexOf("Safety limit");
+    const deletedSharedStopwordsSelection =
+      "Safety limit\n\nProceed only on green.";
+    const deletedSharedStopwordsAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: deletedSharedStopwordsPlain,
+      startOffset: deletedSharedStopwordsStart,
+      endOffset:
+        deletedSharedStopwordsStart + deletedSharedStopwordsSelection.length,
+    });
+    expect(deletedSharedStopwordsAnchor.ok).toBe(true);
+    if (deletedSharedStopwordsAnchor.ok) {
+      const unrelatedStopwordFence = projectMarkdownToReaderText(
+        [
+          "An unrelated code example runs on the",
+          "",
+          "```md",
+          "# Safety limit",
+          "Proceed only on green.",
+          "```",
+          "",
+          "and then exits.",
+        ].join("\n"),
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedStopwordFence.plainText,
+          deletedSharedStopwordsAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          unrelatedStopwordFence.plainText,
+          deletedSharedStopwordsAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const deletedInlineStopwordAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText:
+        "Prior guidance describes the rules for the echo hello and explains the outcome.",
+      startOffset: "Prior guidance describes the rules for the ".length,
+      endOffset: "Prior guidance describes the rules for the echo hello".length,
+    });
+    expect(deletedInlineStopwordAnchor.ok).toBe(true);
+    if (deletedInlineStopwordAnchor.ok) {
+      const unrelatedInlineStopwordCode = projectMarkdownToReaderText(
+        "~~~\nAn unrelated code example runs on the echo **hello** and then exits.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedInlineStopwordCode.plainText,
+          deletedInlineStopwordAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const truncatedPrefixToken = "x".repeat(48);
     const truncatedPrefixFence = projectMarkdownToReaderText(
       ["- ~~~sh", `  ${truncatedPrefixToken} echo **hello**`, "  ~~~"].join(
