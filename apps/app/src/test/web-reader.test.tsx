@@ -2523,6 +2523,10 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     selectPhrase(block1, "steady reading geometry");
     act(() => {
       document.dispatchEvent(new Event("selectionchange"));
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift" }));
+      window.dispatchEvent(
+        new MouseEvent("mouseup", { button: 2, buttons: 1, bubbles: true }),
+      );
     });
     expect(
       document.querySelector('[data-slot="selection-highlight-popover"]') ===
@@ -2540,6 +2544,9 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     expect(popover?.textContent).toContain("steady reading geometry");
 
     await user.click(screen.getByRole("button", { name: "Dismiss selection" }));
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift" }));
+    });
     expect(
       document.querySelector('[data-slot="selection-highlight-popover"]') ===
         null,

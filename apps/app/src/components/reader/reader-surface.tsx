@@ -797,7 +797,10 @@ export function ReaderSurface({
       isPointerDraggingRef.current = true;
     };
 
-    const handlePointerRelease = (event: Event) => {
+    const handlePointerRelease = (event: PointerEvent | MouseEvent) => {
+      if (event.button !== 0 || (event.buttons & 1) !== 0) {
+        return;
+      }
       const wasDragging = isPointerDraggingRef.current;
       isPointerDraggingRef.current = false;
       if (!wasDragging && isInsideSelectionPopover(event.target)) {
@@ -811,7 +814,10 @@ export function ReaderSurface({
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      if (isInsideSelectionPopover(event.target)) {
+      if (
+        isPointerDraggingRef.current ||
+        isInsideSelectionPopover(event.target)
+      ) {
         return;
       }
       captureCurrentSelection();
@@ -989,6 +995,7 @@ export function ReaderSurface({
                     selectionDraftVersionRef.current += 1;
                     setPendingAnchor(null);
                     setSelectionNote("");
+                    window.getSelection()?.removeAllRanges();
                   }}
                 >
                   <X className="size-3.5" aria-hidden="true" />

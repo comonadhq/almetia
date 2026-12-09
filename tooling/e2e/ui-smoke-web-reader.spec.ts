@@ -269,6 +269,8 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await expect(selectionPopover).toBeHidden();
 
       await page.mouse.move(geometry.endPt.x, geometry.endPt.y, { steps: 6 });
+      await page.keyboard.down("Shift");
+      await page.keyboard.up("Shift");
       const proseTopBeforeUp = await readProseTop();
       expect(
         Math.abs(proseTopBeforeUp - geometry.proseTopBefore),
@@ -326,6 +328,12 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await expect(selectionPopover.locator("blockquote")).toContainText(
         "Clear visual contrast",
       );
+
+      await page.getByRole("button", { name: "Dismiss selection" }).click();
+      await expect(selectionPopover).toBeHidden();
+      await page.keyboard.down("Shift");
+      await page.keyboard.up("Shift");
+      await expect(selectionPopover).toBeHidden();
     },
   );
 });
