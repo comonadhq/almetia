@@ -2739,6 +2739,7 @@ function hasWholeWordInPrefixMatch(
   target: string,
   actual: string,
   matchedLen: number,
+  mayBeTruncated = false,
 ): boolean {
   let effectiveLen = matchedLen;
   while (
@@ -2757,7 +2758,10 @@ function hasWholeWordInPrefixMatch(
     targetStart > 0 && isUnicodeWordCharBefore(target, targetStart);
   const cutActual =
     actualStart > 0 && isUnicodeWordCharBefore(actual, actualStart);
-  if ((cutTarget || cutActual) && isUnicodeWordCharAt(matched, 0)) {
+  if (
+    (cutTarget || (cutActual && !(targetStart === 0 && mayBeTruncated))) &&
+    isUnicodeWordCharAt(matched, 0)
+  ) {
     matched = matched.replace(/^[\p{L}\p{N}\p{M}_]+/u, "");
   }
   return /[\p{L}\p{N}]/u.test(matched);
@@ -2767,6 +2771,7 @@ function hasWholeWordInSuffixMatch(
   target: string,
   actual: string,
   matchedLen: number,
+  mayBeTruncated = false,
 ): boolean {
   let effectiveLen = matchedLen;
   while (
@@ -2784,7 +2789,8 @@ function hasWholeWordInSuffixMatch(
   const cutActual =
     effectiveLen < actual.length && isUnicodeWordCharAt(actual, effectiveLen);
   if (
-    (cutTarget || cutActual) &&
+    (cutTarget ||
+      (cutActual && !(effectiveLen === target.length && mayBeTruncated))) &&
     isUnicodeWordCharBefore(matched, matched.length)
   ) {
     matched = matched.replace(/[\p{L}\p{N}\p{M}_]+$/u, "");
@@ -3136,17 +3142,28 @@ export function resolveHighlightAnchor(
             ),
           )
         : undefined;
+    const prefixMayBeTruncated =
+      anchor.startOffset > anchor.prefix.length &&
+      anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
     const directPrefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
     let prefixScore = directPrefixScore;
     let prefixMatchedWord = hasWholeWordInPrefixMatch(
       anchor.prefix,
       beforeSlice,
       directPrefixScore,
+      prefixMayBeTruncated,
     );
     const considerPrefix = (target: string, actual: string): void => {
       if (target.length === 0) return;
       const len = commonSuffixLength(target, actual);
-      if (hasWholeWordInPrefixMatch(target, actual, len)) {
+      if (
+        hasWholeWordInPrefixMatch(
+          target,
+          actual,
+          len,
+          prefixMayBeTruncated && target === anchor.prefix,
+        )
+      ) {
         prefixMatchedWord = true;
       }
       if (len > prefixScore) {
@@ -3185,17 +3202,27 @@ export function resolveHighlightAnchor(
       }
     }
 
+    const suffixMayBeTruncated =
+      anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
     const directSuffixScore = commonPrefixLength(anchor.suffix, afterSlice);
     let suffixScore = directSuffixScore;
     let suffixMatchedWord = hasWholeWordInSuffixMatch(
       anchor.suffix,
       afterSlice,
       directSuffixScore,
+      suffixMayBeTruncated,
     );
     const considerSuffix = (target: string, actual: string): void => {
       if (target.length === 0) return;
       const len = commonPrefixLength(target, actual);
-      if (hasWholeWordInSuffixMatch(target, actual, len)) {
+      if (
+        hasWholeWordInSuffixMatch(
+          target,
+          actual,
+          len,
+          suffixMayBeTruncated && target === anchor.suffix,
+        )
+      ) {
         suffixMatchedWord = true;
       }
       if (len > suffixScore) {

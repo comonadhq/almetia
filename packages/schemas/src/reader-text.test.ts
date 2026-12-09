@@ -1903,6 +1903,61 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const truncatedPrefixToken = "x".repeat(48);
+    const truncatedPrefixFence = projectMarkdownToReaderText(
+      ["- ~~~sh", `  ${truncatedPrefixToken} echo **hello**`, "  ~~~"].join(
+        "\n",
+      ),
+    );
+    const legacyTruncatedPrefixPlain = `~~~sh\n\n${truncatedPrefixToken} echo hello`;
+    const legacyTruncatedPrefixAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyTruncatedPrefixPlain,
+      startOffset: `~~~sh\n\n${truncatedPrefixToken} `.length,
+      endOffset: legacyTruncatedPrefixPlain.length,
+    });
+    expect(legacyTruncatedPrefixAnchor.ok).toBe(true);
+    if (legacyTruncatedPrefixAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        truncatedPrefixFence.plainText,
+        legacyTruncatedPrefixAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(49);
+        expect(resolved.endOffset).toBe(63);
+        expect(resolved.exact).toBe("echo **hello**");
+      }
+    }
+
+    const truncatedSuffixFence = projectMarkdownToReaderText(
+      ["- ~~~sh", `  echo **hello** ${truncatedPrefixToken}`, "  ~~~"].join(
+        "\n",
+      ),
+    );
+    const legacyTruncatedSuffixPlain = `~~~sh\n\necho hello ${truncatedPrefixToken}`;
+    const legacyTruncatedSuffixAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyTruncatedSuffixPlain,
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\necho hello".length,
+    });
+    expect(legacyTruncatedSuffixAnchor.ok).toBe(true);
+    if (legacyTruncatedSuffixAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        truncatedSuffixFence.plainText,
+        legacyTruncatedSuffixAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(14);
+        expect(resolved.exact).toBe("echo **hello**");
+      }
+    }
+
     const markerInlineIndented = projectMarkdownToReaderText(
       [
         "- ~~~ts",
