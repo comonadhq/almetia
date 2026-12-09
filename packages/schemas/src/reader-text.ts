@@ -1741,14 +1741,8 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    if (lineIndent <= currentListIndent + 3) {
-      const bareIndents = listItemContentIndents(line);
-      if (bareIndents.length > 0) {
-        pushListIndents(bareIndents);
-      }
-    }
-
     const paragraphLines: string[] = [];
+    let canPushBareMarker = true;
     while (index < lines.length) {
       const rawCurrent = lines[index] ?? "";
       const current = rawCurrent.trim();
@@ -1771,8 +1765,16 @@ export function projectMarkdownToReaderText(
       ) {
         break;
       }
-      if (paragraphLines.length > 0) {
-        popListIndentsAbove(currentIndent);
+      popListIndentsAbove(currentIndent);
+      if (canPushBareMarker && currentIndent <= activeListIndent() + 3) {
+        const bareIndents = listItemContentIndents(rawCurrent);
+        if (bareIndents.length > 0) {
+          pushListIndents(bareIndents);
+        } else {
+          canPushBareMarker = false;
+        }
+      } else {
+        canPushBareMarker = false;
       }
       paragraphLines.push(current);
       index += 1;

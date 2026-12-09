@@ -1135,6 +1135,47 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("exact");
     }
 
+    const consecutiveBareMarkersFence = projectMarkdownToReaderText(
+      [
+        "10.",
+        "    11.",
+        "        ~~~ts",
+        "        const x = 1;",
+        "        const y = 2;",
+        "        ~~~",
+      ].join("\n"),
+    );
+    expect(
+      consecutiveBareMarkersFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "paragraph", language: undefined, text: "10. 11." },
+      {
+        kind: "code",
+        language: "ts",
+        text: "        const x = 1;\n        const y = 2;",
+      },
+    ]);
+    const savedNestedBareAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "10. 11.\n\n        const x = 1;\n        const y = 2;",
+      startOffset: "10. 11.\n\n".length,
+      endOffset: "10. 11.\n\n        const x = 1;\n        const y = 2;".length,
+    });
+    expect(savedNestedBareAnchor.ok).toBe(true);
+    if (savedNestedBareAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          consecutiveBareMarkersFence.plainText,
+          savedNestedBareAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("exact");
+    }
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );
