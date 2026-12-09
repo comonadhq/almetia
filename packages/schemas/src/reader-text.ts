@@ -1453,7 +1453,10 @@ function consumeFencedCodeBlock(
   };
 }
 
-function matchListItemFence(line: string): {
+function matchListItemFence(
+  line: string,
+  interruptingParagraph = false,
+): {
   readonly opener: FenceOpener;
   readonly listContentIndent: number;
   readonly listContentIndents: readonly number[];
@@ -1468,6 +1471,15 @@ function matchListItemFence(line: string): {
       /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(remaining);
     if (markerMatch !== null) {
       const markerPart = markerMatch[1] ?? "";
+      const marker = markerPart.trimStart();
+      if (
+        interruptingParagraph &&
+        marker.length >= 2 &&
+        marker !== "1." &&
+        marker !== "1)"
+      ) {
+        return null;
+      }
       const gap = markerMatch[2] ?? " ";
       const rest = markerMatch[3] ?? "";
       const markerEndCol = columnWidth(prefix + markerPart);
@@ -1533,6 +1545,7 @@ function consumeIndentedCodeLines(
 function consumeListItemIndentedCode(
   lines: readonly string[],
   index: number,
+  interruptingParagraph = false,
 ): {
   readonly nextIndex: number;
   readonly block: RawBlock | null;
@@ -1551,6 +1564,15 @@ function consumeListItemIndentedCode(
       return null;
     }
     const markerPart = match[1] ?? "";
+    const marker = markerPart.trimStart();
+    if (
+      interruptingParagraph &&
+      marker.length >= 2 &&
+      marker !== "1." &&
+      marker !== "1)"
+    ) {
+      return null;
+    }
     const gap = match[2] ?? "";
     const rest = match[3] ?? "";
     const markerEndCol = columnWidth(prefix + markerPart);
@@ -1649,6 +1671,26 @@ function leadingMatchedListIndent(
   return total;
 }
 
+function isLineInterruptingParagraph(
+  state: CommonMarkContainerState,
+  lineIndent: number,
+): boolean {
+  if (state.leaf.kind !== "paragraph") {
+    return false;
+  }
+  let total = 0;
+  for (const frame of state.containers) {
+    if (frame.kind !== "list") {
+      return false;
+    }
+    total += frame.indent;
+    if (lineIndent < total) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function advanceContainerState(
   state: CommonMarkContainerState,
   rawLine: string,
@@ -1742,6 +1784,8 @@ function advanceContainerState(
       closedUnmatched = true;
     }
   };
+  const lineInterruptsParagraph =
+    state.leaf.kind === "paragraph" && allContainersMatched;
   if (state.leaf.kind !== "paragraph") {
     closeUnmatched();
   }
@@ -1805,16 +1849,9 @@ function advanceContainerState(
       const afterGapRaw = listMatch[3] ?? "";
       const isBare = gap.length === 0 || afterGapRaw.trim().length === 0;
       const isOrdered = marker.length >= 2;
-      const orderNum = isOrdered ? Number.parseInt(marker.slice(0, -1), 10) : 0;
-      const unmatchedFrame = state.containers[matchedContainers];
-      const matchesSiblingList =
-        !closedUnmatched &&
-        unmatchedFrame !== undefined &&
-        unmatchedFrame.kind === "list";
       const canInterrupt =
-        (forceListStart && depth === 0) ||
-        state.leaf.kind !== "paragraph" ||
-        (!isBare && (!isOrdered || orderNum === 1 || matchesSiblingList));
+        !lineInterruptsParagraph ||
+        (!isBare && (!isOrdered || marker === "1." || marker === "1)"));
       if (canInterrupt) {
         closeUnmatched();
         const markerEndCol = advanceColumns(col + lead.width, marker);
@@ -1916,12 +1953,16 @@ export function projectMarkdownToReaderText(
   ): boolean => {
     const indent = indentColumnWidth(rawLine);
     const effectiveIndent = leadingMatchedListIndent(containerState, indent);
+    const interruptingParagraph = isLineInterruptingParagraph(
+      containerState,
+      indent,
+    );
     return (
       trimmedLine.length === 0 ||
       isHorizontalRule(trimmedLine) ||
       (indent <= effectiveIndent + 3 &&
         (parseFenceOpener(trimmedLine) !== null ||
-          matchListItemFence(rawLine) !== null)) ||
+          matchListItemFence(rawLine, interruptingParagraph) !== null)) ||
       (trimmedLine === "$$" &&
         findClosingDisplayMathIndex(lines, lineIndex) !== -1) ||
       /^\$\$[^\n$]+?\$\$$/.test(trimmedLine) ||
@@ -1998,8 +2039,14 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
+    const interruptingParagraph = isLineInterruptingParagraph(
+      containerState,
+      lineIndent,
+    );
     const listFence =
-      lineIndent <= currentListIndent + 3 ? matchListItemFence(line) : null;
+      lineIndent <= currentListIndent + 3
+        ? matchListItemFence(line, interruptingParagraph)
+        : null;
     if (listFence !== null) {
       const consumed = consumeFencedCodeBlock(
         lines,
@@ -2018,7 +2065,7 @@ export function projectMarkdownToReaderText(
 
     const listIndentedCode =
       lineIndent <= currentListIndent + 3
-        ? consumeListItemIndentedCode(lines, index)
+        ? consumeListItemIndentedCode(lines, index, interruptingParagraph)
         : null;
     if (listIndentedCode !== null) {
       if (listIndentedCode.block !== null) {

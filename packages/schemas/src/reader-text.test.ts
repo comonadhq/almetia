@@ -1498,6 +1498,87 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       });
     }
 
+    const nonInterruptingMediaRef =
+      "almetia-media:11111111-1111-4111-8111-111111111111";
+    for (const nonInterruptingParagraphCase of [
+      [
+        "before",
+        "9. ~~~md",
+        "   Alpha  Beta",
+        `   ![photo](${nonInterruptingMediaRef})`,
+        "   ~~~",
+      ].join("\n"),
+      [
+        "before",
+        "01. ~~~md",
+        `    ![photo](${nonInterruptingMediaRef})`,
+        "    ~~~",
+      ].join("\n"),
+      [
+        "before",
+        "- 9. ~~~md",
+        `     ![photo](${nonInterruptingMediaRef})`,
+        "     ~~~",
+      ].join("\n"),
+      [
+        "before",
+        "9.     Alpha",
+        `       ![photo](${nonInterruptingMediaRef})`,
+      ].join("\n"),
+      [
+        "1. item",
+        "",
+        "   before",
+        "   9. ~~~md",
+        "      Alpha",
+        `      ![photo](${nonInterruptingMediaRef})`,
+        "      ~~~",
+      ].join("\n"),
+      [
+        "before",
+        "9. item",
+        "    ~~~md",
+        `    ![photo](${nonInterruptingMediaRef})`,
+        "    ~~~",
+      ].join("\n"),
+    ]) {
+      const projected = projectMarkdownToReaderText(
+        nonInterruptingParagraphCase,
+      );
+      expect(projected.media.map((entry) => entry.alt)).toEqual(["photo"]);
+    }
+
+    for (const interruptingFenceCase of [
+      [
+        "before",
+        "1. ~~~md",
+        `   ![photo](${nonInterruptingMediaRef})`,
+        "   ~~~",
+      ].join("\n"),
+      [
+        "before",
+        "- - ~~~md",
+        `    ![photo](${nonInterruptingMediaRef})`,
+        "    ~~~",
+      ].join("\n"),
+      [
+        "1. item",
+        "2. ~~~md",
+        `   ![photo](${nonInterruptingMediaRef})`,
+        "   ~~~",
+      ].join("\n"),
+      [
+        "> quote",
+        "9. ~~~md",
+        `   ![photo](${nonInterruptingMediaRef})`,
+        "   ~~~",
+      ].join("\n"),
+    ]) {
+      const projected = projectMarkdownToReaderText(interruptingFenceCase);
+      expect(projected.media).toEqual([]);
+      expect(projected.blocks.at(-1)?.kind).toBe("code");
+    }
+
     const listSetextThenContinuationFence = projectMarkdownToReaderText(
       [
         "10. Heading",
