@@ -25,15 +25,25 @@ export default async function proxy(request: NextRequest) {
     const next = `${url.pathname}${url.search}`;
     url.pathname = "/login";
     url.search = next !== "/" ? `?next=${encodeURIComponent(next)}` : "";
-    return NextResponse.redirect(url);
+    const redirectResponse = NextResponse.redirect(url, 307);
+    for (const cookie of response.cookies.getAll()) {
+      redirectResponse.cookies.set(cookie);
+    }
+    return redirectResponse;
   }
 
   if (user && inSegment(pathname, "/login")) {
     const safeNext = safePostAuthPath(request.nextUrl.searchParams.get("next"));
-    return new NextResponse(null, {
-      status: 307,
-      headers: { Location: safeNext },
-    });
+    const target = new URL(safeNext, request.nextUrl.origin);
+    const url = request.nextUrl.clone();
+    url.pathname = target.pathname;
+    url.search = target.search;
+    url.hash = target.hash;
+    const redirectResponse = NextResponse.redirect(url, 307);
+    for (const cookie of response.cookies.getAll()) {
+      redirectResponse.cookies.set(cookie);
+    }
+    return redirectResponse;
   }
 
   return response;
