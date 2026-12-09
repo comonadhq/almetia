@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { GEIST_MOBILE_PALETTES } from "../components/reader/geist-theme";
 import { GEIST_MOBILE_TOKENS } from "./geist-tokens.generated";
 import {
+  createMobileThemePreferenceController,
   loadMobileThemePreference,
   MOBILE_THEME_PREFERENCE_KEY,
   parseMobileThemePreference,
@@ -56,6 +57,60 @@ describe("Mobile Geist theme preference and palettes [control:b12-mobile-theme] 
 
     await saveMobileThemePreference(storage, "light");
     expect(await loadMobileThemePreference(storage)).toBe("light");
+  });
+
+  test("ignores stale initial load after user override and serializes rapid writes", async () => {
+    let resolveLoad: ((value: string | null) => void) | undefined;
+    const writeLog: string[] = [];
+    const pendingWrites: (() => void)[] = [];
+    const storageState: { persisted: string | null } = { persisted: null };
+
+    const slowStorage: ThemePreferenceStorage = {
+      getItemAsync: () =>
+        new Promise<string | null>((resolve) => {
+          resolveLoad = resolve;
+        }),
+      setItemAsync: (_key, value) =>
+        new Promise<void>((resolve) => {
+          writeLog.push(`start:${value}`);
+          pendingWrites.push(() => {
+            storageState.persisted = value;
+            writeLog.push(`end:${value}`);
+            resolve();
+          });
+        }),
+    };
+
+    const observed: string[] = [];
+    const controller = createMobileThemePreferenceController(slowStorage, (p) =>
+      observed.push(p),
+    );
+
+    const loadPromise = controller.hydrate();
+    const firstWrite = controller.setPreference("dark");
+    const secondWrite = controller.setPreference("light");
+
+    if (resolveLoad !== undefined) {
+      resolveLoad("light");
+    }
+    await loadPromise;
+    expect(observed).toEqual(["dark", "light"]);
+    expect(writeLog).toEqual(["start:dark"]);
+
+    pendingWrites[0]?.();
+    await firstWrite;
+    await Promise.resolve();
+    expect(writeLog).toEqual(["start:dark", "end:dark", "start:light"]);
+
+    pendingWrites[1]?.();
+    await secondWrite;
+    expect(storageState.persisted).toBe("light");
+    expect(writeLog).toEqual([
+      "start:dark",
+      "end:dark",
+      "start:light",
+      "end:light",
+    ]);
   });
 
   test("derives Reader light and dark palettes from generated tokens while retaining sepia", () => {

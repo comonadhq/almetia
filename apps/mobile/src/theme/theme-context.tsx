@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { useColorScheme } from "react-native";
@@ -15,11 +16,11 @@ import {
   type MobileThemeTokens,
 } from "./geist-tokens.generated";
 import {
-  loadMobileThemePreference,
+  createMobileThemePreferenceController,
   type MobileThemePreference,
+  type MobileThemePreferenceController,
   resolveMobileColorScheme,
   resolveMobileThemeTokens,
-  saveMobileThemePreference,
   type ThemePreferenceStorage,
 } from "./theme-preference";
 
@@ -49,28 +50,30 @@ export function MobileThemeProvider(props: { readonly children: ReactNode }) {
   const systemScheme = useColorScheme();
   const [preference, setPreferenceState] =
     useState<MobileThemePreference>("system");
+  const controllerRef = useRef<MobileThemePreferenceController | null>(null);
 
   useEffect(() => {
-    let active = true;
-    void loadMobileThemePreference(secureStorePreferenceStorage)
-      .then((stored) => {
-        if (active) {
-          setPreferenceState(stored);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setPreferenceState("system");
-        }
-      });
+    const controller = createMobileThemePreferenceController(
+      secureStorePreferenceStorage,
+      setPreferenceState,
+    );
+    controllerRef.current = controller;
+    void controller.hydrate();
     return () => {
-      active = false;
+      controller.dispose();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
     };
   }, []);
 
   const setPreference = useCallback(async (next: MobileThemePreference) => {
+    const controller = controllerRef.current;
+    if (controller !== null) {
+      await controller.setPreference(next);
+      return;
+    }
     setPreferenceState(next);
-    await saveMobileThemePreference(secureStorePreferenceStorage, next);
   }, []);
 
   const scheme = resolveMobileColorScheme(preference, systemScheme);

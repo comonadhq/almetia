@@ -51,3 +51,52 @@ export async function saveMobileThemePreference(
 ): Promise<void> {
   await storage.setItemAsync(MOBILE_THEME_PREFERENCE_KEY, preference);
 }
+
+export interface MobileThemePreferenceController {
+  readonly hydrate: () => Promise<void>;
+  readonly setPreference: (next: MobileThemePreference) => Promise<void>;
+  readonly dispose: () => void;
+}
+
+export function createMobileThemePreferenceController(
+  storage: ThemePreferenceStorage,
+  onChange: (next: MobileThemePreference) => void,
+): MobileThemePreferenceController {
+  let version = 0;
+  let disposed = false;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  return {
+    hydrate: async () => {
+      const startVersion = version;
+      try {
+        const stored = await loadMobileThemePreference(storage);
+        if (!disposed && version === startVersion) {
+          onChange(stored);
+        }
+      } catch {
+        if (!disposed && version === startVersion) {
+          onChange("system");
+        }
+      }
+    },
+    setPreference: (next) => {
+      version += 1;
+      if (!disposed) {
+        onChange(next);
+      }
+      const task = writeChain.then(
+        () => saveMobileThemePreference(storage, next),
+        () => saveMobileThemePreference(storage, next),
+      );
+      writeChain = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task;
+    },
+    dispose: () => {
+      disposed = true;
+    },
+  };
+}
