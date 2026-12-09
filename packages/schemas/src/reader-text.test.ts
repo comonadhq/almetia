@@ -2210,6 +2210,40 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         expectedExact: "foo\n  bar\n```\nafter",
       },
       {
+        markdown: [
+          "- ~~~~md",
+          "  ```",
+          "  let value = 1;",
+          "    let value = 2;",
+          "  ```",
+          "  after",
+          "  ~~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain:
+          "~~~~md\n\n  let value = 1;\n    let value = 2;\n\nafter\n\n- tail",
+        selection: "let value = 1;\n    let value",
+        expectedExact: "let value = 1;\n  let value",
+      },
+      {
+        markdown: [
+          "Intro paragraph.",
+          "",
+          "- ~~~~md",
+          "  ```",
+          "  let value = 1;",
+          "    let value = 2;",
+          "  ```",
+          "  after",
+          "  ~~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain:
+          "Intro paragraph.\n\n~~~~md\n\n  let value = 1;\n    let value = 2;\n\nafter\n\n- tail",
+        selection: "let value = 1;\n    let value",
+        expectedExact: "let value = 1;\n  let value",
+      },
+      {
         markdown: ["- ~~~md", "  # heading", "  body", "  ~~~"].join("\n"),
         legacyPlain: "~~~md\n\nheading\n\nbody",
         selection: "heading\n\nbody",

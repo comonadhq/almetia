@@ -3540,11 +3540,11 @@ export function resolveHighlightAnchor(
   const prefixEffectivelyEmpty =
     anchor.prefix.length === 0 ||
     (strippedFencePrefix.length === 0 &&
-      /^(?:~+|`+)[^\n]*\n\n$/.test(anchor.prefix));
+      /^(?:~+|`+)[^\n]*\n\n[ \t]*$/.test(anchor.prefix));
   const suffixEffectivelyEmpty =
     anchor.suffix.length === 0 ||
     (strippedFenceSuffix.length === 0 &&
-      /^\n\n(?:~+|`+)[^\n]*$/.test(anchor.suffix));
+      /^[ \t]*\n\n(?:~+|`+)[^\n]*$/.test(anchor.suffix));
   const prefixExpectedWord =
     !prefixEffectivelyEmpty && /[\p{L}\p{N}]/u.test(strippedFencePrefixRaw);
   const suffixExpectedWord =
@@ -3552,6 +3552,19 @@ export function resolveHighlightAnchor(
   const hasLegacyFenceEdge =
     (prefixEffectivelyEmpty && anchor.prefix.length > 0) ||
     (suffixEffectivelyEmpty && anchor.suffix.length > 0);
+  const dedentedPrefix = needsLegacyContext ? dedentLines(anchor.prefix) : "";
+  const dedentedStrippedPrefix = needsLegacyContext
+    ? dedentLines(strippedFencePrefixRaw)
+    : "";
+  const dedentedSuffix = needsLegacyContext ? dedentLines(anchor.suffix) : "";
+  const dedentedStrippedSuffix = needsLegacyContext
+    ? dedentLines(strippedFenceSuffixRaw)
+    : "";
+  const prefixEndsNewline = /\n[ \t]*$/.test(anchor.prefix);
+  const prefixEndsSpace = !prefixEndsNewline && /[ \t]$/.test(anchor.prefix);
+  const suffixStartsNewline = /^[ \t]*\n/.test(anchor.suffix);
+  const suffixStartsSpace =
+    !suffixStartsNewline && /^[ \t]/.test(anchor.suffix);
   const maxPrefixContext = Math.max(
     anchor.prefix.length,
     projectedPrefix.length,
@@ -3674,11 +3687,11 @@ export function resolveHighlightAnchor(
           flattenSingleLineBreaksWithOffsets(beforeSlice).flattened;
         considerPrefix(anchor.prefix, flatBefore);
         considerPrefix(strippedFencePrefixRaw, flatBefore);
-        if (anchor.prefix.endsWith("\n") && flatBefore.endsWith("\n")) {
+        if (prefixEndsNewline && flatBefore.endsWith("\n")) {
           const flatBeforeTrimmed = flatBefore.replace(/\n+$/, "");
           considerPrefix(projectedPrefix, flatBeforeTrimmed);
           considerPrefix(strippedFencePrefix, flatBeforeTrimmed);
-        } else if (/[ \t]$/.test(anchor.prefix) && /[ \t]$/.test(flatBefore)) {
+        } else if (prefixEndsSpace && /[ \t]$/.test(flatBefore)) {
           const flatBeforeSpaceTrimmed = flatBefore.replace(/[ \t]+$/, "");
           considerPrefix(projectedPrefix, flatBeforeSpaceTrimmed);
           considerPrefix(strippedFencePrefix, flatBeforeSpaceTrimmed);
@@ -3688,22 +3701,17 @@ export function resolveHighlightAnchor(
         considerPrefix(anchor.prefix, inlineBeforeSlice);
         considerPrefix(projectedPrefix, inlineBeforeSlice);
         considerPrefix(strippedFencePrefixRaw, inlineBeforeSlice);
-        const dedentedPrefix = dedentLines(anchor.prefix);
         if (dedentedPrefix !== anchor.prefix) {
           considerPrefix(dedentedPrefix, inlineBeforeSlice);
         }
-        const dedentedStrippedPrefix = dedentLines(strippedFencePrefixRaw);
         if (dedentedStrippedPrefix !== strippedFencePrefixRaw) {
           considerPrefix(dedentedStrippedPrefix, inlineBeforeSlice);
         }
-        if (anchor.prefix.endsWith("\n") && inlineBeforeSlice.endsWith("\n")) {
+        if (prefixEndsNewline && inlineBeforeSlice.endsWith("\n")) {
           const inlineBeforeTrimmed = inlineBeforeSlice.replace(/\n+$/, "");
           considerPrefix(projectedPrefix, inlineBeforeTrimmed);
           considerPrefix(strippedFencePrefix, inlineBeforeTrimmed);
-        } else if (
-          /[ \t]$/.test(anchor.prefix) &&
-          /[ \t]$/.test(inlineBeforeSlice)
-        ) {
+        } else if (prefixEndsSpace && /[ \t]$/.test(inlineBeforeSlice)) {
           const inlineBeforeSpaceTrimmed = inlineBeforeSlice.replace(
             /[ \t]+$/,
             "",
@@ -3712,11 +3720,11 @@ export function resolveHighlightAnchor(
           considerPrefix(strippedFencePrefix, inlineBeforeSpaceTrimmed);
         }
       }
-      if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
+      if (prefixEndsNewline && beforeSlice.endsWith("\n")) {
         const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
         considerPrefix(projectedPrefix, beforeTrimmed);
         considerPrefix(strippedFencePrefix, beforeTrimmed);
-      } else if (/[ \t]$/.test(anchor.prefix) && /[ \t]$/.test(beforeSlice)) {
+      } else if (prefixEndsSpace && /[ \t]$/.test(beforeSlice)) {
         const beforeSpaceTrimmed = beforeSlice.replace(/[ \t]+$/, "");
         considerPrefix(projectedPrefix, beforeSpaceTrimmed);
         considerPrefix(strippedFencePrefix, beforeSpaceTrimmed);
@@ -3781,11 +3789,11 @@ export function resolveHighlightAnchor(
           flattenSingleLineBreaksWithOffsets(afterSlice).flattened;
         considerSuffix(anchor.suffix, flatAfter);
         considerSuffix(strippedFenceSuffixRaw, flatAfter);
-        if (anchor.suffix.startsWith("\n") && flatAfter.startsWith("\n")) {
+        if (suffixStartsNewline && flatAfter.startsWith("\n")) {
           const flatAfterTrimmed = flatAfter.replace(/^\n+/, "");
           considerSuffix(projectedSuffix, flatAfterTrimmed);
           considerSuffix(strippedFenceSuffix, flatAfterTrimmed);
-        } else if (/^[ \t]/.test(anchor.suffix) && /^[ \t]/.test(flatAfter)) {
+        } else if (suffixStartsSpace && /^[ \t]/.test(flatAfter)) {
           const flatAfterSpaceTrimmed = flatAfter.replace(/^[ \t]+/, "");
           considerSuffix(projectedSuffix, flatAfterSpaceTrimmed);
           considerSuffix(strippedFenceSuffix, flatAfterSpaceTrimmed);
@@ -3795,25 +3803,17 @@ export function resolveHighlightAnchor(
         considerSuffix(anchor.suffix, inlineAfterSlice);
         considerSuffix(projectedSuffix, inlineAfterSlice);
         considerSuffix(strippedFenceSuffixRaw, inlineAfterSlice);
-        const dedentedSuffix = dedentLines(anchor.suffix);
         if (dedentedSuffix !== anchor.suffix) {
           considerSuffix(dedentedSuffix, inlineAfterSlice);
         }
-        const dedentedStrippedSuffix = dedentLines(strippedFenceSuffixRaw);
         if (dedentedStrippedSuffix !== strippedFenceSuffixRaw) {
           considerSuffix(dedentedStrippedSuffix, inlineAfterSlice);
         }
-        if (
-          anchor.suffix.startsWith("\n") &&
-          inlineAfterSlice.startsWith("\n")
-        ) {
+        if (suffixStartsNewline && inlineAfterSlice.startsWith("\n")) {
           const inlineAfterTrimmed = inlineAfterSlice.replace(/^\n+/, "");
           considerSuffix(projectedSuffix, inlineAfterTrimmed);
           considerSuffix(strippedFenceSuffix, inlineAfterTrimmed);
-        } else if (
-          /^[ \t]/.test(anchor.suffix) &&
-          /^[ \t]/.test(inlineAfterSlice)
-        ) {
+        } else if (suffixStartsSpace && /^[ \t]/.test(inlineAfterSlice)) {
           const inlineAfterSpaceTrimmed = inlineAfterSlice.replace(
             /^[ \t]+/,
             "",
@@ -3822,11 +3822,11 @@ export function resolveHighlightAnchor(
           considerSuffix(strippedFenceSuffix, inlineAfterSpaceTrimmed);
         }
       }
-      if (anchor.suffix.startsWith("\n") && afterSlice.startsWith("\n")) {
+      if (suffixStartsNewline && afterSlice.startsWith("\n")) {
         const afterTrimmed = afterSlice.replace(/^\n+/, "");
         considerSuffix(projectedSuffix, afterTrimmed);
         considerSuffix(strippedFenceSuffix, afterTrimmed);
-      } else if (/^[ \t]/.test(anchor.suffix) && /^[ \t]/.test(afterSlice)) {
+      } else if (suffixStartsSpace && /^[ \t]/.test(afterSlice)) {
         const afterSpaceTrimmed = afterSlice.replace(/^[ \t]+/, "");
         considerSuffix(projectedSuffix, afterSpaceTrimmed);
         considerSuffix(strippedFenceSuffix, afterSpaceTrimmed);
