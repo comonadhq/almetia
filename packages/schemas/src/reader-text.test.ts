@@ -1312,6 +1312,35 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "code", language: "ts", text: "    const x = 1;" },
     ]);
 
+    for (const prefix of ["10. > - ## Sub", "10. > -"] as const) {
+      const nestedQuoteListOutdent = projectMarkdownToReaderText(
+        [
+          prefix,
+          "Outdent",
+          "    - ~~~md",
+          "      Alpha  Beta",
+          "      ![photo](https://reader.example/outside.png)",
+          "      ~~~",
+        ].join("\n"),
+      );
+      expect(
+        nestedQuoteListOutdent.blocks.map((block) => ({
+          kind: block.kind,
+          language: block.language,
+          text: block.text,
+        })),
+      ).toEqual([
+        {
+          kind: "list_item",
+          language: undefined,
+          text: prefix.slice("10. ".length),
+        },
+        { kind: "paragraph", language: undefined, text: "Outdent" },
+        { kind: "list_item", language: undefined, text: "~~~md" },
+        { kind: "paragraph", language: undefined, text: "Alpha Beta photo" },
+      ]);
+    }
+
     const markerInlineMultiline = projectMarkdownToReaderText(
       ["- ~~~ts", "  const x = 1;", "  const y = 2;", "  ~~~", "- tail"].join(
         "\n",

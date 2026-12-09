@@ -1416,6 +1416,47 @@ function consumeListItemIndentedCode(
   return null;
 }
 
+function containerBodyOpensParagraph(rawBody: string): boolean {
+  let inner = rawBody;
+  for (let depth = 0; depth < 16; depth += 1) {
+    if (indentColumnWidth(inner) >= 4) {
+      return false;
+    }
+    const trimmedInner = inner.trim();
+    if (trimmedInner.length === 0 || isHorizontalRule(trimmedInner)) {
+      return false;
+    }
+    if (/^[ \t]*>/.test(inner)) {
+      inner = inner.replace(/^[ \t]*>[ \t]?/, "");
+      continue;
+    }
+    const listMarker =
+      /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(inner);
+    if (listMarker !== null) {
+      const markerEnd = columnWidth(listMarker[1] ?? "");
+      const afterGap = columnWidth(
+        (listMarker[1] ?? "") + (listMarker[2] ?? ""),
+      );
+      if (afterGap - markerEnd >= 5) {
+        return false;
+      }
+      inner = listMarker[3] ?? "";
+      continue;
+    }
+    if (/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]*$/.test(inner)) {
+      return false;
+    }
+    break;
+  }
+  const trimmed = inner.trim();
+  return (
+    trimmed.length > 0 &&
+    !isHorizontalRule(trimmed) &&
+    !/^#{1,6}(?:[ \t]|$)/.test(trimmed) &&
+    parseFenceOpener(trimmed) === null
+  );
+}
+
 function listItemContentIndents(line: string): {
   readonly indents: readonly number[];
   readonly opensParagraph: boolean;
@@ -1425,6 +1466,9 @@ function listItemContentIndents(line: string): {
   let remaining = line;
   let opensParagraph = false;
   for (let depth = 0; depth < 8; depth += 1) {
+    if (indents.length > 0 && isHorizontalRule(remaining.trim())) {
+      break;
+    }
     const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
       remaining,
     );
@@ -1433,19 +1477,7 @@ function listItemContentIndents(line: string): {
       if (bareMatch !== null) {
         indents.push(columnWidth(prefix + (bareMatch[1] ?? "")) + 1);
       } else if (indents.length > 0) {
-        let innerBody = remaining;
-        while (/^[ \t]{0,3}>/.test(innerBody)) {
-          innerBody = innerBody.replace(/^[ \t]{0,3}>[ \t]?/, "");
-        }
-        const bodyTrimmed = innerBody.trim();
-        const startsIndentedCodeInQuote =
-          innerBody !== remaining && indentColumnWidth(innerBody) >= 4;
-        opensParagraph =
-          bodyTrimmed.length > 0 &&
-          !startsIndentedCodeInQuote &&
-          !isHorizontalRule(bodyTrimmed) &&
-          !/^#{1,6}(?:[ \t]|$)/.test(bodyTrimmed) &&
-          parseFenceOpener(bodyTrimmed) === null;
+        opensParagraph = containerBodyOpensParagraph(remaining);
       }
       break;
     }
