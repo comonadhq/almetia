@@ -1,0 +1,156 @@
+[
+  {
+    "name": "empty string",
+    "input": "",
+    "expected": { "kind": "empty" }
+  },
+  {
+    "name": "whitespace only",
+    "input": "   \n\t\r\n  ",
+    "expected": { "kind": "empty" }
+  },
+  {
+    "name": "bare https url",
+    "input": "https://almetia.com/docs",
+    "expected": {
+      "kind": "url",
+      "url": "https://almetia.com/docs",
+      "title": null
+    }
+  },
+  {
+    "name": "bare http url with surrounding whitespace and angle brackets",
+    "input": "  <http://example.com/essay?page=2#top>  ",
+    "expected": {
+      "kind": "url",
+      "url": "http://example.com/essay?page=2#top",
+      "title": null
+    }
+  },
+  {
+    "name": "uppercase scheme normalizes prefix only",
+    "input": "HTTPS://Almetia.com/Path",
+    "expected": {
+      "kind": "url",
+      "url": "https://Almetia.com/Path",
+      "title": null
+    }
+  },
+  {
+    "name": "two-line title plus bare url",
+    "input": "Local-First Software\nhttps://inkandswitch.com/local-first",
+    "expected": {
+      "kind": "url",
+      "url": "https://inkandswitch.com/local-first",
+      "title": "Local-First Software"
+    }
+  },
+  {
+    "name": "two-line title plus url separated by blank CRLF line",
+    "input": "Thinking in Systems\r\n\r\nhttps://example.com/systems",
+    "expected": {
+      "kind": "url",
+      "url": "https://example.com/systems",
+      "title": "Thinking in Systems"
+    }
+  },
+  {
+    "name": "sentence line followed by url stays passage",
+    "input": "A system is more than the sum of its parts.\nhttps://example.com/systems",
+    "expected": {
+      "kind": "passage",
+      "text": "A system is more than the sum of its parts.\nhttps://example.com/systems",
+      "sourceUrl": "https://example.com/systems"
+    }
+  },
+  {
+    "name": "inline url inside prose preserves full passage",
+    "input": "Read https://almetia.com/docs for the full offline sync notes.",
+    "expected": {
+      "kind": "passage",
+      "text": "Read https://almetia.com/docs for the full offline sync notes.",
+      "sourceUrl": "https://almetia.com/docs"
+    }
+  },
+  {
+    "name": "parenthesized wikipedia url with balanced inner parens",
+    "input": "See (https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+    "expected": {
+      "kind": "passage",
+      "text": "See (https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+      "sourceUrl": "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    }
+  },
+  {
+    "name": "url with trailing sentence punctuation",
+    "input": "Notes are at https://almetia.com/guide, worth reading!",
+    "expected": {
+      "kind": "passage",
+      "text": "Notes are at https://almetia.com/guide, worth reading!",
+      "sourceUrl": "https://almetia.com/guide"
+    }
+  },
+  {
+    "name": "multi-paragraph quote citing url",
+    "input": "First paragraph.\n\nSecond paragraph citing https://almetia.com/guide.",
+    "expected": {
+      "kind": "passage",
+      "text": "First paragraph.\n\nSecond paragraph citing https://almetia.com/guide.",
+      "sourceUrl": "https://almetia.com/guide"
+    }
+  },
+  {
+    "name": "two urls on one line stay passage with first sourceUrl",
+    "input": "https://a.example/one https://b.example/two",
+    "expected": {
+      "kind": "passage",
+      "text": "https://a.example/one https://b.example/two",
+      "sourceUrl": "https://a.example/one"
+    }
+  },
+  {
+    "name": "url followed by commentary stays passage",
+    "input": "https://almetia.com/post\nGreat insight about spaced repetition",
+    "expected": {
+      "kind": "passage",
+      "text": "https://almetia.com/post\nGreat insight about spaced repetition",
+      "sourceUrl": "https://almetia.com/post"
+    }
+  },
+  {
+    "name": "plain quote without url",
+    "input": "Knowledge compounds when you revisit highlights.",
+    "expected": {
+      "kind": "passage",
+      "text": "Knowledge compounds when you revisit highlights.",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "javascript scheme is never classified as url",
+    "input": "javascript:alert(1)",
+    "expected": {
+      "kind": "passage",
+      "text": "javascript:alert(1)",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "file scheme is never classified as url",
+    "input": "file:///etc/passwd",
+    "expected": {
+      "kind": "passage",
+      "text": "file:///etc/passwd",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "long first line over 140 UTF-16 code units plus url stays passage",
+    "input": "This quoted paragraph exceeds one hundred forty characters so it should never be collapsed into a link title when shared alongside a link on line two\nhttps://almetia.com/long",
+    "expected": {
+      "kind": "passage",
+      "text": "This quoted paragraph exceeds one hundred forty characters so it should never be collapsed into a link title when shared alongside a link on line two\nhttps://almetia.com/long",
+      "sourceUrl": "https://almetia.com/long"
+    }
+  }
+]

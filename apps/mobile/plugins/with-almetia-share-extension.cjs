@@ -14,6 +14,7 @@ const DEFAULT_APPLE_TEAM_ID = "2NXKTJVY86";
 
 const SOURCE_FILES = [
   "GeistTokens.generated.swift",
+  "ShareTextClassifier.swift",
   "ShareViewController.swift",
   "ShareExtensionView.swift",
 ];
@@ -206,10 +207,34 @@ function attachBuildFileToPhase(
   });
 }
 
+function findNativeTargetByName(pbxProject, targetName) {
+  const nativeTargets =
+    typeof pbxProject.pbxNativeTargetSection === "function"
+      ? pbxProject.pbxNativeTargetSection()
+      : pbxProject.hash.project.objects.PBXNativeTarget || {};
+  for (const key of Object.keys(nativeTargets)) {
+    if (key.endsWith("_comment")) continue;
+    const entry = nativeTargets[key];
+    if (!entry || typeof entry !== "object" || typeof entry.name !== "string") {
+      continue;
+    }
+    if (entry.name.replace(/^"|"$/g, "") === targetName) {
+      return { uuid: key, pbxNativeTarget: entry };
+    }
+  }
+  return null;
+}
+
 function applyShareExtensionXcodeTarget(pbxProject, config, resolved) {
   const extensionName = resolved.extensionName;
-  const existingTarget = pbxProject.pbxTargetByName(extensionName);
+  const devTeam =
+    resolved.appleTeamId || getMainAppDevelopmentTeam(pbxProject) || undefined;
+  const existingTarget = findNativeTargetByName(pbxProject, extensionName);
   if (existingTarget) {
+    if (devTeam) {
+      pbxProject.addTargetAttribute("DevelopmentTeam", devTeam);
+      pbxProject.addTargetAttribute("DevelopmentTeam", devTeam, existingTarget);
+    }
     return pbxProject;
   }
 
@@ -286,8 +311,6 @@ function applyShareExtensionXcodeTarget(pbxProject, config, resolved) {
 
   const currentProjectVersion = (config.ios && config.ios.buildNumber) || "1";
   const marketingVersion = config.version || "0.1.0";
-  const devTeam =
-    resolved.appleTeamId || getMainAppDevelopmentTeam(pbxProject) || undefined;
 
   const configurations = pbxProject.pbxXCBuildConfigurationSection();
   for (const key of Object.keys(configurations)) {
@@ -317,9 +340,8 @@ function applyShareExtensionXcodeTarget(pbxProject, config, resolved) {
 
   if (devTeam) {
     pbxProject.addTargetAttribute("DevelopmentTeam", devTeam);
-    const shareTarget = pbxProject.pbxTargetByName(extensionName);
-    if (shareTarget) {
-      pbxProject.addTargetAttribute("DevelopmentTeam", devTeam, shareTarget);
+    if (target && typeof target.uuid === "string" && target.uuid.length > 0) {
+      pbxProject.addTargetAttribute("DevelopmentTeam", devTeam, target);
     }
   }
 

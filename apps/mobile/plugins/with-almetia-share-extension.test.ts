@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -166,5 +168,225 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
     expect(swiftController).toContain(
       "final class ShareViewController: UIViewController",
     );
+  });
+
+  test("binds ShareExtension DevelopmentTeam to target.uuid with zero TargetAttributes[undefined] and stays idempotent [control:b14-xcode-plugin] [criterion:B14-XCODE-1]", () => {
+    const mobileReq = createRequire(path.join(MOBILE_ROOT, "package.json"));
+    const expoConfigPluginsPath = mobileReq.resolve("expo/config-plugins");
+    const innerConfigPluginsPath = createRequire(expoConfigPluginsPath).resolve(
+      "@expo/config-plugins",
+    );
+    const xcodeMod = createRequire(innerConfigPluginsPath)("xcode") as {
+      readonly project: (filePath: string) => {
+        hash: Record<string, unknown>;
+        writeSync: () => string;
+      };
+    };
+
+    const makeProjectFixture = () => {
+      const proj = xcodeMod.project("/tmp/fixture.pbxproj");
+      proj.hash = {
+        project: {
+          objects: {
+            PBXBuildFile: {},
+            PBXFileReference: {},
+            PBXFrameworksBuildPhase: {},
+            PBXGroup: {
+              ROOT1: {
+                isa: "PBXGroup",
+                children: [],
+                sourceTree: '"<group>"',
+              },
+            },
+            PBXNativeTarget: {
+              APP1: {
+                isa: "PBXNativeTarget",
+                name: "Almetia",
+                productName: "Almetia",
+                buildConfigurationList: "CFG1",
+                buildPhases: [],
+                buildRules: [],
+                dependencies: [],
+                productType: '"com.apple.product-type.application"',
+              },
+              APP1_comment: "Almetia",
+            },
+            PBXProject: {
+              PROJ1: {
+                isa: "PBXProject",
+                attributes: { TargetAttributes: {} },
+                buildConfigurationList: "PCFG1",
+                mainGroup: "ROOT1",
+                targets: [{ value: "APP1", comment: "Almetia" }],
+              },
+            },
+            PBXResourcesBuildPhase: {},
+            PBXSourcesBuildPhase: {},
+            XCBuildConfiguration: {
+              BC1: {
+                isa: "XCBuildConfiguration",
+                buildSettings: { PRODUCT_NAME: '"Almetia"' },
+                name: "Debug",
+              },
+            },
+            XCConfigurationList: {
+              CFG1: {
+                isa: "XCConfigurationList",
+                buildConfigurations: [{ value: "BC1", comment: "Debug" }],
+              },
+              PCFG1: {
+                isa: "XCConfigurationList",
+                buildConfigurations: [{ value: "BC1", comment: "Debug" }],
+              },
+            },
+          },
+          rootObject: "PROJ1",
+        },
+      };
+      return proj;
+    };
+
+    const proj = makeProjectFixture();
+    const resolved = plugin.resolveShareExtensionOptions(
+      {
+        ios: {
+          bundleIdentifier: "com.almetia.app",
+          appleTeamId: "2NXKTJVY86",
+        },
+      },
+      {},
+    );
+    plugin.applyShareExtensionXcodeTarget(
+      proj,
+      { version: "1.0.0", ios: { buildNumber: "1" } },
+      resolved,
+    );
+    plugin.applyShareExtensionXcodeTarget(
+      proj,
+      { version: "1.0.0", ios: { buildNumber: "1" } },
+      resolved,
+    );
+
+    const parsedHash = z
+      .object({
+        project: z.object({
+          objects: z.object({
+            PBXNativeTarget: z.record(z.string(), z.unknown()),
+            PBXProject: z.object({
+              PROJ1: z.object({
+                attributes: z.object({
+                  TargetAttributes: z.record(
+                    z.string(),
+                    z.record(z.string(), z.unknown()),
+                  ),
+                }),
+              }),
+            }),
+          }),
+        }),
+      })
+      .parse(proj.hash);
+
+    const shareTargets = Object.entries(
+      parsedHash.project.objects.PBXNativeTarget,
+    ).filter(([key, value]) => {
+      if (key.endsWith("_comment") || typeof value !== "object" || !value) {
+        return false;
+      }
+      const name = Reflect.get(value, "name");
+      return (
+        typeof name === "string" &&
+        name.replace(/^"|"$/g, "") === "ShareExtension"
+      );
+    });
+    expect(shareTargets.length).toBe(1);
+    const shareTargetUuid = shareTargets[0]?.[0];
+    expect(shareTargetUuid).toBeDefined();
+
+    const targetAttrs =
+      parsedHash.project.objects.PBXProject.PROJ1.attributes.TargetAttributes;
+    expect(targetAttrs.undefined).toBeUndefined();
+    expect(targetAttrs.APP1?.DevelopmentTeam).toBe("2NXKTJVY86");
+    if (shareTargetUuid !== undefined) {
+      expect(targetAttrs[shareTargetUuid]?.DevelopmentTeam).toBe("2NXKTJVY86");
+    }
+    expect(proj.writeSync()).not.toContain("undefined = {");
+  });
+
+  test("validates eas.json profiles and expo config --json extension metadata [criterion:B14-XCODE-1]", () => {
+    const easRaw = fs.readFileSync(path.join(MOBILE_ROOT, "eas.json"), "utf8");
+    const easJson = z
+      .object({
+        cli: z.object({
+          version: z.string().min(1),
+          appVersionSource: z.literal("remote"),
+        }),
+        build: z.object({
+          development: z.object({ developmentClient: z.literal(true) }),
+          "development-simulator": z.object({
+            developmentClient: z.literal(true),
+            ios: z.object({ simulator: z.literal(true) }),
+          }),
+          preview: z.object({ distribution: z.literal("internal") }),
+          production: z.object({
+            autoIncrement: z.literal(true),
+            channel: z.literal("production"),
+            env: z.object({
+              EXPO_PUBLIC_API_URL: z.literal("https://api.almetia.com"),
+            }),
+          }),
+        }),
+        submit: z.object({
+          production: z.object({
+            ios: z.object({
+              ascAppId: z.string().regex(/^\d+$/),
+            }),
+          }),
+        }),
+      })
+      .parse(JSON.parse(easRaw));
+    expect(easJson.submit.production.ios.ascAppId).toBe("6840770858");
+
+    const proc = spawnSync(
+      "bunx",
+      ["--no-install", "expo", "config", "--json"],
+      {
+        cwd: MOBILE_ROOT,
+        env: { ...process.env, EXPO_NO_TELEMETRY: "1" },
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    expect(proc.status).toBe(0);
+    const evaluated = z
+      .object({
+        ios: z.object({
+          bundleIdentifier: z.literal("com.almetia.app"),
+          appleTeamId: z.literal("2NXKTJVY86"),
+          usesAppleSignIn: z.literal(true),
+        }),
+        extra: z.object({
+          eas: z.object({
+            projectId: z.uuid(),
+            build: z.object({
+              experimental: z.object({
+                ios: z.object({
+                  appExtensions: z.array(
+                    z.object({
+                      targetName: z.string(),
+                      bundleIdentifier: z.string(),
+                    }),
+                  ),
+                }),
+              }),
+            }),
+          }),
+        }),
+      })
+      .parse(JSON.parse(proc.stdout));
+    const extNames = evaluated.extra.eas.build.experimental.ios.appExtensions
+      .map((entry) => entry.targetName)
+      .sort();
+    expect(extNames).toEqual(["ExpoWidgetsTarget", "ShareExtension"]);
   });
 });
