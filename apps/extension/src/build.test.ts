@@ -384,6 +384,23 @@ describe("extension multi-browser build and manifest contract [control:b10-multi
     expect(docsContent).toContain("/extension/connect");
     expect(docsContent).toContain("Capture page as seen");
     expect(docsContent).toContain("Sidepanel");
+    expect(docsContent).toContain("Privacy and store disclosures");
+    expect(docsContent).toContain(
+      "https://almetia.com/privacy#browser-extensions",
+    );
+    expect(docsContent).toContain("support@comonad.co.uk");
+    expect(docsContent).toContain("Permission justifications");
+    expect(docsContent).toContain("activeTab");
+    expect(docsContent).toContain("data_collection_permissions");
+    expect(docsContent).toContain("websiteContent");
+    expect(docsContent).toContain("browsingActivity");
+
+    const docsIndexPath = path.resolve(
+      EXTENSION_ROOT,
+      "../docs/content/docs/index.mdx",
+    );
+    const docsIndexContent = readFileSync(docsIndexPath, "utf8");
+    expect(docsIndexContent).toContain("Chrome, Edge & Firefox Web Clipper");
   });
 
   test("normalizes exact /almetia redirect URI and detects browser targets cleanly", () => {

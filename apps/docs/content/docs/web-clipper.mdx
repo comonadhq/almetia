@@ -35,3 +35,48 @@ bun run --filter=@almetia/extension build
 - `Command+Shift+H` (`Alt+Shift+H` on Windows/Linux): Save the active page and selected text immediately in the background.
 - `Command+Shift+S` (`Alt+Shift+S` on Windows/Linux): Open the Almetia sidepanel or Firefox sidebar.
 - Right-click any page or selection for **Save page to Almetia**, **Save highlight to Almetia**, **Save as Standalone Highlight**, or **Open Almetia Sidepanel**.
+
+## Store packaging
+
+Build and verify deterministic release archives for Chrome Web Store, Microsoft Edge Add-ons, and Firefox AMO (including the AMO source archive):
+
+```bash
+bun run --filter=@almetia/extension build
+bun run --filter=@almetia/extension package
+```
+
+Archives emit into `apps/extension/dist/packages/` (`chrome`, `edge`, `firefox`, and `firefox-source`).
+
+## Privacy and store disclosures
+
+The canonical Privacy Policy URL for Chrome Web Store, Microsoft Edge Add-ons, and Firefox AMO listings is [https://almetia.com/privacy#browser-extensions](https://almetia.com/privacy#browser-extensions) (support contact: `support@comonad.co.uk`).
+
+### Data handling summary
+
+- **Single purpose**: Save web pages, readable page images, highlights, notes, and visible YouTube transcript lines to the reader's personal Almetia Space on explicit user action.
+- **No background tracking**: The extension requests narrow `activeTab` permissions (zero `<all_urls>`, zero `https://*/*`, zero `tabs`, zero `offscreen`) and never collects passive browsing history.
+- **Data transmitted on user action**: Active tab URL and title, optional rendered DOM HTML (up to 5 MB UTF-8) and readable page images when `Capture page as seen` is enabled, selected Highlight text and notes, and visible YouTube transcript text. Data is sent exclusively to `https://api.almetia.com` (or a reader-configured self-hosted/local API URL).
+- **Local storage**: Compressed offline captures stay in browser-local IndexedDB and `storage.local` until synced; disconnecting removes queued captures and stored tokens immediately.
+- **Limited Use and zero data sale**: Almetia runs zero advertising trackers or third-party behavioral analytics and never sells or transfers user data to third parties or AI training pipelines.
+
+### Permission justifications
+
+| Permission                                 | Scope                         | Justification                                                                                                                                                                        |
+| ------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `activeTab`                                | Active tab on user gesture    | Reads the current tab URL, title, selection, and optional `page_as_seen` DOM only when the reader clicks Save, triggers a shortcut, uses a context menu, or refreshes the Sidepanel. |
+| `scripting`                                | Active tab on user gesture    | Extracts sanitized DOM HTML, readable in-tab images, visible YouTube transcript lines, and injects on-demand page Highlight marks and the Shadow DOM highlight toolbar.              |
+| `storage`                                  | Extension local storage       | Stores the Space connection settings, scoped revocable PAT, capture preferences, cached Project list, and offline queue metadata.                                                    |
+| `alarms`                                   | Background service worker     | Schedules exponential-backoff offline queue retries and clears temporary toolbar badges without keeping a persistent background page open.                                           |
+| `contextMenus`                             | Page and selection menus      | Adds right-click actions to save a page, save a Highlight, save a Standalone Highlight, or open the Sidepanel.                                                                       |
+| `identity`                                 | Exact `/almetia` redirect URI | Runs S256 PKCE sign-in through `/extension/connect` (`identity.launchWebAuthFlow`) to mint a scoped 180-day revocable PAT.                                                           |
+| `sidePanel` (Chrome/Edge)                  | Browser side panel            | Opens the Almetia Sidepanel displaying saved Highlights, notes, and offline queue status for the active tab (Firefox uses `sidebar_action`).                                         |
+| `https://api.almetia.com/*`                | Required host permission      | Submits captures, uploads verified page images to Document Media, queries existing Documents/Highlights, and manages Projects.                                                       |
+| `http://127.0.0.1/*`, `http://localhost/*` | Optional host permission      | Requested only on explicit click when a developer or self-hosted reader connects to a local API server.                                                                              |
+
+### Firefox AMO data collection permissions
+
+The Firefox manifest sets `browser_specific_settings.gecko.strict_min_version` to `"140.0"` and declares `data_collection_permissions.required: ["websiteContent", "browsingActivity"]`:
+
+- `websiteContent`: User-initiated clipping transmits rendered page text, HTML, images, and Highlights to the user's Space.
+- `browsingActivity`: User-initiated lookup and clipping transmit the active page URL to check saved status or save the Document.
+- `authenticationInfo` is intentionally omitted: the extension never reads, stores, or transmits third-party website passwords or credentials; it authenticates solely to the user's own Almetia API using Almetia's revocable scoped PAT.

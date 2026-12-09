@@ -260,6 +260,23 @@ describe("tooling/ci-workflow", () => {
       false,
     );
 
+    const buildSteps = parsed.jobs.build?.steps ?? [];
+    expect(
+      buildSteps.some((step) =>
+        step.run?.includes("bun run --filter=@almetia/extension package"),
+      ),
+    ).toBe(true);
+    const uploadZipsStep = buildSteps.find(
+      (step) =>
+        step.uses ===
+          "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" &&
+        step.with?.name === "extension-store-zips",
+    );
+    expect(uploadZipsStep?.with?.path).toBe(
+      "apps/extension/dist/packages/*.zip",
+    );
+    expect(uploadZipsStep?.with?.["if-no-files-found"]).toBe("error");
+
     const ipA = derivePerUserClientIp("Bearer user-token-a");
     const ipB = derivePerUserClientIp("Bearer user-token-b");
     expect(ipA).toMatch(/^10\.250\.\d+\.\d+$/);

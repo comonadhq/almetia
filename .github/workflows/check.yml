@@ -383,6 +383,15 @@ jobs:
           turbo-scope: build
       - name: Build all apps
         run: bun run build
+      - name: Package and verify browser extension store zips
+        run: bun run --filter=@almetia/extension package
+      - name: Upload browser extension store zips
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: extension-store-zips
+          path: apps/extension/dist/packages/*.zip
+          retention-days: 14
+          if-no-files-found: error
 
   proof:
     runs-on: ubuntu-24.04
