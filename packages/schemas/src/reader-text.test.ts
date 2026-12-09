@@ -669,6 +669,66 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     );
   });
 
+  test("[control:reader-u2028-u2029] parses headings, ordered lists, unordered lists, and code fences containing U+2028 or U+2029 without falling through or hanging [criterion:BUG-155-1]", () => {
+    const md = [
+      "# Title\u2028Line",
+      "- Unordered\u2029Item",
+      "1. _\u2028{",
+      "```ts\u2028extra",
+      "const x = 1;",
+      "```",
+    ].join("\n");
+
+    const projected = projectMarkdownToReaderText(md);
+    expect(
+      projected.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+        ordered: block.ordered,
+        level: block.level,
+        language: block.language,
+      })),
+    ).toEqual([
+      {
+        kind: "heading",
+        text: "Title\u2028Line",
+        ordered: undefined,
+        level: 1,
+        language: undefined,
+      },
+      {
+        kind: "list_item",
+        text: "Unordered\u2029Item",
+        ordered: false,
+        level: undefined,
+        language: undefined,
+      },
+      {
+        kind: "list_item",
+        text: "_\u2028{",
+        ordered: true,
+        level: undefined,
+        language: undefined,
+      },
+      {
+        kind: "code",
+        text: "const x = 1;",
+        ordered: undefined,
+        level: undefined,
+        language: "ts",
+      },
+    ]);
+
+    const repeated = Array.from(
+      { length: 200 },
+      (_, idx) => `${idx + 1}. _\u2028{${idx}}\u2029end`,
+    ).join("\n");
+    const bulk = projectMarkdownToReaderText(repeated);
+    expect(bulk.blocks.length).toBe(200);
+    expect(bulk.blocks[0]?.kind).toBe("list_item");
+    expect(bulk.blocks[199]?.text).toBe("_\u2028{199}\u2029end");
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({

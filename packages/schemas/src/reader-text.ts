@@ -1197,7 +1197,7 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    const fenceMatch = /^(`{3,}|~{3,})([\s\S]*)$/.exec(trimmed);
     if (fenceMatch !== null) {
       const fence = fenceMatch[1] ?? "```";
       const fenceChar = fence[0] ?? "`";
@@ -1255,7 +1255,7 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    const headingMatch = /^(#{1,6})\s+([\s\S]+)$/.exec(trimmed);
     if (headingMatch !== null) {
       const hashes = headingMatch[1] ?? "#";
       const rawHeading = (headingMatch[2] ?? "").replace(/(?:^|\s+)#+\s*$/, "");
@@ -1310,7 +1310,7 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const unorderedMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
+    const unorderedMatch = /^[-*+]\s+([\s\S]+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
       const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
       if (item.text.length > 0) {
@@ -1332,7 +1332,7 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const orderedMatch = /^(\d+)[.)]\s+(.+)$/.exec(trimmed);
+    const orderedMatch = /^(\d+)[.)]\s+([\s\S]+)$/.exec(trimmed);
     if (orderedMatch !== null) {
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
       const item = projectInlineMarkdown(orderedMatch[2] ?? "");
