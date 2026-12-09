@@ -34,7 +34,7 @@ function makeSignedInCookieHeader(): string {
   return `sb-127-auth-token=${encoded}`;
 }
 
-describe("portal auth proxy redirects (#152)", () => {
+describe("portal auth proxy redirects (issue 152)", () => {
   let server: ReturnType<typeof Bun.serve> | null = null;
 
   afterEach(() => {
