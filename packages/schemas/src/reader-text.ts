@@ -1416,10 +1416,14 @@ function consumeListItemIndentedCode(
   return null;
 }
 
-function listItemContentIndents(line: string): readonly number[] {
+function listItemContentIndents(line: string): {
+  readonly indents: readonly number[];
+  readonly endsWithBareMarker: boolean;
+} {
   const indents: number[] = [];
   let prefix = "";
   let remaining = line;
+  let endsWithBareMarker = false;
   for (let depth = 0; depth < 8; depth += 1) {
     const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
       remaining,
@@ -1428,6 +1432,7 @@ function listItemContentIndents(line: string): readonly number[] {
       const bareMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))[ \t]*$/.exec(remaining);
       if (bareMatch !== null) {
         indents.push(columnWidth(prefix + (bareMatch[1] ?? "")) + 1);
+        endsWithBareMarker = true;
       }
       break;
     }
@@ -1444,7 +1449,7 @@ function listItemContentIndents(line: string): readonly number[] {
     prefix += markerPart + gap;
     remaining = rest;
   }
-  return indents;
+  return { indents, endsWithBareMarker };
 }
 
 function findClosingDisplayMathIndex(
@@ -1520,20 +1525,53 @@ export function projectMarkdownToReaderText(
     }
   };
 
+  const startsParagraphInterrupt = (
+    rawLine: string,
+    trimmedLine: string,
+    lineIndex: number,
+  ): boolean => {
+    const indent = indentColumnWidth(rawLine);
+    const effectiveIndent = effectiveListIndentFor(indent);
+    return (
+      trimmedLine.length === 0 ||
+      isHorizontalRule(trimmedLine) ||
+      (indent <= effectiveIndent + 3 &&
+        (parseFenceOpener(trimmedLine) !== null ||
+          matchListItemFence(rawLine) !== null)) ||
+      (trimmedLine === "$$" &&
+        findClosingDisplayMathIndex(lines, lineIndex) !== -1) ||
+      /^\$\$[^\n$]+?\$\$$/.test(trimmedLine) ||
+      /^#{1,6}\s+/.test(trimmedLine) ||
+      trimmedLine.startsWith(">") ||
+      /^[-*+]\s+/.test(trimmedLine) ||
+      /^\d+[.)]\s+/.test(trimmedLine)
+    );
+  };
+
+  let openParagraph = false;
+
   while (index < lines.length) {
     const line = lines[index] ?? "";
     const trimmed = line.trim();
 
     if (trimmed.length === 0) {
+      openParagraph = false;
       index += 1;
       continue;
     }
 
     const lineIndent = indentColumnWidth(line);
-    popListIndentsAbove(lineIndent);
+    const isLazyContinuation =
+      openParagraph &&
+      lineIndent < activeListIndent() &&
+      !startsParagraphInterrupt(line, trimmed, index);
+    if (!isLazyContinuation) {
+      popListIndentsAbove(lineIndent);
+    }
     const currentListIndent = activeListIndent();
 
     if (isHorizontalRule(trimmed)) {
+      openParagraph = false;
       index += 1;
       continue;
     }
@@ -1555,6 +1593,7 @@ export function projectMarkdownToReaderText(
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);
       }
+      openParagraph = false;
       index = consumed.nextIndex;
       continue;
     }
@@ -1576,6 +1615,7 @@ export function projectMarkdownToReaderText(
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);
       }
+      openParagraph = false;
       index = consumed.nextIndex;
       continue;
     }
@@ -1594,6 +1634,7 @@ export function projectMarkdownToReaderText(
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);
       }
+      openParagraph = false;
       index = consumed.nextIndex;
       continue;
     }
@@ -1607,6 +1648,7 @@ export function projectMarkdownToReaderText(
       if (listIndentedCode.block !== null) {
         rawBlocks.push(listIndentedCode.block);
       }
+      openParagraph = false;
       index = listIndentedCode.nextIndex;
       continue;
     }
@@ -1618,6 +1660,7 @@ export function projectMarkdownToReaderText(
           .slice(index + 1, closingIdx)
           .join("\n")
           .trim();
+        openParagraph = false;
         index = closingIdx + 1;
         if (mathBody.length > 0) {
           rawBlocks.push({ kind: "math", text: mathBody });
@@ -1629,6 +1672,7 @@ export function projectMarkdownToReaderText(
     const singleLineMathMatch = /^\$\$([^\n$]+?)\$\$$/.exec(trimmed);
     if (singleLineMathMatch !== null) {
       const mathBody = (singleLineMathMatch[1] ?? "").trim();
+      openParagraph = false;
       index += 1;
       if (mathBody.length > 0) {
         rawBlocks.push({ kind: "math", text: mathBody });
@@ -1656,6 +1700,7 @@ export function projectMarkdownToReaderText(
       } else if (content.mediaAnchors.length > 0) {
         pushStandaloneMedia(content.mediaAnchors);
       }
+      openParagraph = false;
       index += 1;
       continue;
     }
@@ -1690,12 +1735,15 @@ export function projectMarkdownToReaderText(
       } else if (quote.mediaAnchors.length > 0) {
         pushStandaloneMedia(quote.mediaAnchors);
       }
+      openParagraph = false;
       continue;
     }
 
     const unorderedMatch = /^[-*+]\s+([\s\S]+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
-      pushListIndents(listItemContentIndents(line));
+      const listInfo = listItemContentIndents(line);
+      pushListIndents(listInfo.indents);
+      openParagraph = !listInfo.endsWithBareMarker;
       const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
       if (item.text.length > 0) {
         rawBlocks.push({
@@ -1718,7 +1766,9 @@ export function projectMarkdownToReaderText(
 
     const orderedMatch = /^(\d+)[.)]\s+([\s\S]+)$/.exec(trimmed);
     if (orderedMatch !== null) {
-      pushListIndents(listItemContentIndents(line));
+      const listInfo = listItemContentIndents(line);
+      pushListIndents(listInfo.indents);
+      openParagraph = !listInfo.endsWithBareMarker;
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
       const item = projectInlineMarkdown(orderedMatch[2] ?? "");
       if (item.text.length > 0) {
@@ -1742,47 +1792,39 @@ export function projectMarkdownToReaderText(
     }
 
     const paragraphLines: string[] = [];
-    let canPushBareMarker = true;
+    let hasParagraphContent = isLazyContinuation;
+    let canPushBareMarker = !isLazyContinuation;
     while (index < lines.length) {
       const rawCurrent = lines[index] ?? "";
       const current = rawCurrent.trim();
-      const startsClosedDisplayMath =
-        current === "$$" && findClosingDisplayMathIndex(lines, index) !== -1;
-      const currentIndent = indentColumnWidth(rawCurrent);
-      const effectiveIndent = effectiveListIndentFor(currentIndent);
-      if (
-        current.length === 0 ||
-        isHorizontalRule(current) ||
-        (currentIndent <= effectiveIndent + 3 &&
-          (parseFenceOpener(current) !== null ||
-            matchListItemFence(rawCurrent) !== null)) ||
-        startsClosedDisplayMath ||
-        /^\$\$[^\n$]+?\$\$$/.test(current) ||
-        /^#{1,6}\s+/.test(current) ||
-        current.startsWith(">") ||
-        /^[-*+]\s+/.test(current) ||
-        /^\d+[.)]\s+/.test(current)
-      ) {
+      if (startsParagraphInterrupt(rawCurrent, current, index)) {
         break;
       }
-      popListIndentsAbove(currentIndent);
+      const currentIndent = indentColumnWidth(rawCurrent);
+      if (!hasParagraphContent) {
+        popListIndentsAbove(currentIndent);
+      }
       if (canPushBareMarker && currentIndent <= activeListIndent() + 3) {
-        const bareIndents = listItemContentIndents(rawCurrent);
-        if (bareIndents.length > 0) {
-          pushListIndents(bareIndents);
+        const bareInfo = listItemContentIndents(rawCurrent);
+        if (bareInfo.indents.length > 0) {
+          pushListIndents(bareInfo.indents);
         } else {
           canPushBareMarker = false;
+          hasParagraphContent = true;
         }
       } else {
         canPushBareMarker = false;
+        hasParagraphContent = true;
       }
       paragraphLines.push(current);
       index += 1;
     }
     if (paragraphLines.length === 0) {
       paragraphLines.push(trimmed);
+      hasParagraphContent = true;
       index += 1;
     }
+    openParagraph = hasParagraphContent;
     const rawParagraph = paragraphLines.join(" ");
     const paragraph = projectInlineMarkdown(rawParagraph);
     if (paragraph.text.length > 0) {

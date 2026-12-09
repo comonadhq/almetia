@@ -1176,6 +1176,97 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("exact");
     }
 
+    const lazyContinuationBlankLineFence = projectMarkdownToReaderText(
+      [
+        "10. intro",
+        "lazy continuation",
+        "",
+        "    ~~~ts",
+        "    const value = 1;",
+        "    ~~~",
+      ].join("\n"),
+    );
+    expect(
+      lazyContinuationBlankLineFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "intro" },
+      { kind: "paragraph", language: undefined, text: "lazy continuation" },
+      { kind: "code", language: "ts", text: "    const value = 1;" },
+    ]);
+
+    const lazyContinuationImmediateFence = projectMarkdownToReaderText(
+      [
+        "10. intro",
+        "    continued",
+        "Outdent",
+        "    ~~~ts",
+        "    const x = 1;",
+        "    const y = 2;",
+        "    ~~~",
+      ].join("\n"),
+    );
+    expect(
+      lazyContinuationImmediateFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "intro" },
+      { kind: "paragraph", language: undefined, text: "continued Outdent" },
+      {
+        kind: "code",
+        language: "ts",
+        text: "    const x = 1;\n    const y = 2;",
+      },
+    ]);
+    const savedLazyFenceAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText:
+        "intro\n\ncontinued Outdent\n\n    const x = 1;\n    const y = 2;",
+      startOffset: "intro\n\ncontinued Outdent\n\n".length,
+      endOffset:
+        "intro\n\ncontinued Outdent\n\n    const x = 1;\n    const y = 2;"
+          .length,
+    });
+    expect(savedLazyFenceAnchor.ok).toBe(true);
+    if (savedLazyFenceAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          lazyContinuationImmediateFence.plainText,
+          savedLazyFenceAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("exact");
+    }
+
+    const postBlankOutdentExitsList = projectMarkdownToReaderText(
+      [
+        "10. intro",
+        "",
+        "Outdent",
+        "    - ~~~md",
+        "      Alpha  Beta",
+        "      ~~~",
+      ].join("\n"),
+    );
+    expect(
+      postBlankOutdentExitsList.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "intro" },
+      { kind: "paragraph", language: undefined, text: "Outdent" },
+      { kind: "list_item", language: undefined, text: "~~~md" },
+      { kind: "paragraph", language: undefined, text: "Alpha Beta" },
+    ]);
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );
