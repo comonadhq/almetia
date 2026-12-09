@@ -1,5 +1,5 @@
 import { parseMediaRef } from "@almetia/schemas";
-import type { PhrasingContent, Root, RootContent } from "mdast";
+import type { Nodes, PhrasingContent, Root, RootContent } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
@@ -291,37 +291,66 @@ export type ClozePlaceholderPart =
 
 const ASCII_PUNCTUATION_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
 
-function findClosingBackticks(
-  source: string,
-  from: number,
-  ticks: number,
-): number {
-  let pos = from;
-  while (pos < source.length) {
-    if (source[pos] === "\n") {
-      let next = pos + 1;
-      while (
-        next < source.length &&
-        (source[next] === " " || source[next] === "\t")
-      ) {
-        next += 1;
+interface MarkdownCodeRange {
+  readonly kind: "code" | "inlineCode";
+  readonly start: number;
+  readonly end: number;
+}
+
+function collectMarkdownCodeRanges(root: Root): readonly MarkdownCodeRange[] {
+  const ranges: MarkdownCodeRange[] = [];
+  const visit = (node: Nodes): void => {
+    if (node.type === "code" || node.type === "inlineCode") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined && end > start) {
+        ranges.push({ kind: node.type, start, end });
       }
-      if (next >= source.length || source[next] === "\n") {
+      return;
+    }
+    if ("children" in node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        visit(child);
+      }
+    }
+  };
+  visit(root);
+  ranges.sort((a, b) => a.start - b.start);
+  return ranges;
+}
+
+function findEnclosingCodeRange(
+  ranges: readonly MarkdownCodeRange[],
+  offset: number,
+): MarkdownCodeRange | null {
+  for (const range of ranges) {
+    if (offset < range.start) {
+      return null;
+    }
+    if (offset < range.end) {
+      return range;
+    }
+  }
+  return null;
+}
+
+function findClozeCloseOffset(
+  source: string,
+  bodyStart: number,
+  codeRanges: readonly MarkdownCodeRange[],
+): number {
+  let pos = bodyStart;
+  while (pos < source.length) {
+    const codeRange = findEnclosingCodeRange(codeRanges, pos);
+    if (codeRange !== null) {
+      if (codeRange.kind === "code") {
         return -1;
       }
-      pos += 1;
+      pos = codeRange.end;
       continue;
     }
-    if (source[pos] === "`") {
-      let run = 0;
-      while (pos + run < source.length && source[pos + run] === "`") {
-        run += 1;
-      }
-      if (run === ticks) {
-        return pos;
-      }
-      pos += run;
-      continue;
+    if (source[pos] === "}" && source[pos + 1] === "}") {
+      return pos;
     }
     pos += 1;
   }
@@ -338,77 +367,18 @@ export function extractClozePlaceholders(
   while (source.includes(prefix)) {
     prefix += "X";
   }
+  const codeRanges = collectMarkdownCodeRanges(parseMobileMarkdownAst(source));
   const tokens = new Map<string, ClozePlaceholder>();
   let out = "";
   let i = 0;
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  let previousLineBlank = true;
-  let inIndentedCode = false;
   let nextIdx = 0;
 
   while (i < source.length) {
-    const atLineStart = i === 0 || source[i - 1] === "\n";
-    if (atLineStart) {
-      const lineEnd = source.indexOf("\n", i);
-      const rawLine =
-        lineEnd === -1 ? source.slice(i) : source.slice(i, lineEnd);
-      const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
-
-      if (fenceChar !== null) {
-        const closeMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
-        if (
-          closeMatch !== null &&
-          closeMatch[1]?.[0] === fenceChar &&
-          closeMatch[1].length >= fenceLen &&
-          (closeMatch[2] ?? "").trim().length === 0
-        ) {
-          fenceChar = null;
-          fenceLen = 0;
-          previousLineBlank = false;
-        }
-        out += source.slice(i, nextPos);
-        i = nextPos;
-        continue;
-      }
-
-      if (/^[ \t]*$/.test(rawLine)) {
-        previousLineBlank = true;
-        out += source.slice(i, nextPos);
-        i = nextPos;
-        continue;
-      }
-
-      if (
-        (previousLineBlank || inIndentedCode) &&
-        /^(?: {4}|\t)/.test(rawLine)
-      ) {
-        inIndentedCode = true;
-        previousLineBlank = false;
-        out += source.slice(i, nextPos);
-        i = nextPos;
-        continue;
-      }
-
-      inIndentedCode = false;
-      previousLineBlank = false;
-
-      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
-      if (fenceMatch !== null) {
-        const marker = fenceMatch[1] ?? "";
-        const ch = marker[0];
-        const info = fenceMatch[2] ?? "";
-        if (
-          (ch === "~" || (ch === "`" && !info.includes("`"))) &&
-          marker.length >= 3
-        ) {
-          fenceChar = ch;
-          fenceLen = marker.length;
-          out += source.slice(i, nextPos);
-          i = nextPos;
-          continue;
-        }
-      }
+    const codeRange = findEnclosingCodeRange(codeRanges, i);
+    if (codeRange !== null) {
+      out += source.slice(i, codeRange.end);
+      i = codeRange.end;
+      continue;
     }
 
     if (
@@ -421,27 +391,11 @@ export function extractClozePlaceholders(
       continue;
     }
 
-    if (source[i] === "`") {
-      let ticks = 0;
-      while (i + ticks < source.length && source[i + ticks] === "`") {
-        ticks += 1;
-      }
-      const closeIdx = findClosingBackticks(source, i + ticks, ticks);
-      if (closeIdx !== -1) {
-        out += source.slice(i, closeIdx + ticks);
-        i = closeIdx + ticks;
-        continue;
-      }
-      out += source.slice(i, i + ticks);
-      i += ticks;
-      continue;
-    }
-
     if (source[i] === "{" && source[i + 1] === "{") {
       const openMatch = /^\{\{c\d+::/.exec(source.slice(i));
       if (openMatch !== null) {
         const bodyStart = i + openMatch[0].length;
-        const closeIdx = source.indexOf("}}", bodyStart);
+        const closeIdx = findClozeCloseOffset(source, bodyStart, codeRanges);
         if (closeIdx !== -1) {
           const inner = source.slice(bodyStart, closeIdx);
           const hintSep = inner.indexOf("::");

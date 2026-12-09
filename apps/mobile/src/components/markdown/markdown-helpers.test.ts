@@ -360,6 +360,28 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
     expect(indentedPrepared.tokens.size).toBe(0);
     expect(indentedPrepared.markdown).toBe(indentedCode);
 
+    const unorderedListContinuation = "- item\n\n    {{c1::listAnswer}}";
+    const unorderedPrepared = extractClozePlaceholders(
+      unorderedListContinuation,
+    );
+    expect(unorderedPrepared.tokens.size).toBe(1);
+    expect(unorderedPrepared.markdown).not.toContain("listAnswer");
+
+    const orderedListContinuation = "1. item\n\n    {{c1::orderedAnswer}}";
+    const orderedPrepared = extractClozePlaceholders(orderedListContinuation);
+    expect(orderedPrepared.tokens.size).toBe(1);
+    expect(orderedPrepared.markdown).not.toContain("orderedAnswer");
+
+    const listIndentedCode = "- item\n\n        {{c1::listCode}}";
+    const listCodePrepared = extractClozePlaceholders(listIndentedCode);
+    expect(listCodePrepared.tokens.size).toBe(0);
+    expect(listCodePrepared.markdown).toBe(listIndentedCode);
+
+    const inlineCodeInCloze = "Answer: {{c1::`foo}}`::code}}";
+    const inlineClozePrepared = extractClozePlaceholders(inlineCodeInCloze);
+    expect(inlineClozePrepared.tokens.size).toBe(1);
+    expect(inlineClozePrepared.markdown).not.toContain("foo}}");
+
     const altSource = `![{{c1::Diagram::figure}}](almetia-media:${MEDIA_UUID})`;
     const altPrepared = extractClozePlaceholders(altSource);
     const ast = parseMobileMarkdownAst(altPrepared.markdown);
