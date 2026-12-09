@@ -2457,7 +2457,9 @@ export function resolveHighlightAnchor(
     snapshotMatches &&
     anchor.startOffset >= 0 &&
     anchor.endOffset <= plainText.length &&
-    plainText.slice(anchor.startOffset, anchor.endOffset) === anchor.exact
+    plainText.slice(anchor.startOffset, anchor.endOffset) === anchor.exact &&
+    plainText.endsWith(anchor.prefix, anchor.startOffset) &&
+    plainText.startsWith(anchor.suffix, anchor.endOffset)
   ) {
     return {
       status: "exact",
@@ -2573,22 +2575,35 @@ export function resolveHighlightAnchor(
   const hasMigratedCandidate = candidates.some(
     (c) => c.migrationKind !== "none",
   );
-  const projectedPrefix = hasMigratedCandidate
+  const hasPerfectDirectCandidate =
+    (anchor.prefix.length > 0 || anchor.suffix.length > 0) &&
+    candidates.some(
+      (c) =>
+        c.migrationKind === "none" &&
+        c.caseExact &&
+        plainText.endsWith(anchor.prefix, c.start) &&
+        plainText.startsWith(anchor.suffix, c.end),
+    );
+  const needsLegacyContext =
+    hasMigratedCandidate ||
+    (!hasPerfectDirectCandidate &&
+      (anchor.prefix.length > 0 || anchor.suffix.length > 0));
+  const projectedPrefix = needsLegacyContext
     ? projectMarkdownToReaderText(anchor.prefix).plainText
     : "";
-  const strippedFencePrefixRaw = hasMigratedCandidate
+  const strippedFencePrefixRaw = needsLegacyContext
     ? stripLegacyFenceMarkers(anchor.prefix)
     : "";
-  const strippedFencePrefix = hasMigratedCandidate
+  const strippedFencePrefix = needsLegacyContext
     ? projectMarkdownToReaderText(strippedFencePrefixRaw).plainText
     : "";
-  const projectedSuffix = hasMigratedCandidate
+  const projectedSuffix = needsLegacyContext
     ? projectMarkdownToReaderText(anchor.suffix).plainText
     : "";
-  const strippedFenceSuffixRaw = hasMigratedCandidate
+  const strippedFenceSuffixRaw = needsLegacyContext
     ? stripLegacyFenceMarkers(anchor.suffix)
     : "";
-  const strippedFenceSuffix = hasMigratedCandidate
+  const strippedFenceSuffix = needsLegacyContext
     ? projectMarkdownToReaderText(strippedFenceSuffixRaw).plainText
     : "";
   const prefixEffectivelyEmpty =
@@ -2621,6 +2636,7 @@ export function resolveHighlightAnchor(
   let bestEnd = candidates[0]?.end ?? bestStart;
   let bestScore = -1;
   let bestMigrated = true;
+  let bestDirectContextScore = -1;
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const candidate of candidates) {
@@ -2629,7 +2645,10 @@ export function resolveHighlightAnchor(
     const beforeSlice = plainText.slice(
       Math.max(
         0,
-        start - (migrated ? maxPrefixContext * 2 + 16 : maxPrefixContext + 2),
+        start -
+          (needsLegacyContext
+            ? maxPrefixContext * 2 + 16
+            : maxPrefixContext + 2),
       ),
       start,
     );
@@ -2637,15 +2656,22 @@ export function resolveHighlightAnchor(
       end,
       Math.min(
         plainText.length,
-        end + (migrated ? maxSuffixContext * 2 + 16 : maxSuffixContext + 2),
+        end +
+          (needsLegacyContext
+            ? maxSuffixContext * 2 + 16
+            : maxSuffixContext + 2),
       ),
     );
-    let prefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
+    const directPrefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
+    let prefixScore = directPrefixScore;
     let matchedPrefix =
       prefixScore > 0
         ? beforeSlice.slice(beforeSlice.length - prefixScore)
         : "";
-    if (migrated) {
+    if (
+      migrated ||
+      (needsLegacyContext && directPrefixScore < anchor.prefix.length)
+    ) {
       for (const targetPrefix of [projectedPrefix, strippedFencePrefixRaw]) {
         if (targetPrefix.length === 0) continue;
         const directScore = commonSuffixLength(targetPrefix, beforeSlice);
@@ -2687,9 +2713,13 @@ export function resolveHighlightAnchor(
       }
     }
 
-    let suffixScore = commonPrefixLength(anchor.suffix, afterSlice);
+    const directSuffixScore = commonPrefixLength(anchor.suffix, afterSlice);
+    let suffixScore = directSuffixScore;
     let matchedSuffix = suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
-    if (migrated) {
+    if (
+      migrated ||
+      (needsLegacyContext && directSuffixScore < anchor.suffix.length)
+    ) {
       for (const targetSuffix of [projectedSuffix, strippedFenceSuffixRaw]) {
         if (targetSuffix.length === 0) continue;
         const directScore = commonPrefixLength(targetSuffix, afterSlice);
@@ -2775,6 +2805,7 @@ export function resolveHighlightAnchor(
 
     const contextScore = prefixScore + suffixScore;
     const score = contextScore + (caseExact ? 1 : 0);
+    const directContextScore = directPrefixScore + directSuffixScore;
     const distance = Math.abs(start - anchor.startOffset);
 
     if (
@@ -2783,9 +2814,14 @@ export function resolveHighlightAnchor(
       (score === bestScore && !migrated && bestMigrated) ||
       (score === bestScore &&
         migrated === bestMigrated &&
+        directContextScore > bestDirectContextScore) ||
+      (score === bestScore &&
+        migrated === bestMigrated &&
+        directContextScore === bestDirectContextScore &&
         distance < bestDistance) ||
       (score === bestScore &&
         migrated === bestMigrated &&
+        directContextScore === bestDirectContextScore &&
         distance === bestDistance &&
         start < bestStart)
     ) {
@@ -2794,6 +2830,7 @@ export function resolveHighlightAnchor(
       bestEnd = end;
       bestScore = score;
       bestMigrated = migrated;
+      bestDirectContextScore = directContextScore;
       bestDistance = distance;
     }
   }

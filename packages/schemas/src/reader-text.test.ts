@@ -1467,6 +1467,92 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const codeAndProseFoo = projectMarkdownToReaderText(
+      ["- ~~~ts", "  Foo", "  x", "  ~~~", "", "Foo"].join("\n"),
+    );
+    const legacyCodeAndProseFooPlain = "~~~ts\n\nFoo x\n\n\nFoo";
+    const legacyCodeFooAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyCodeAndProseFooPlain,
+      startOffset: 7,
+      endOffset: 10,
+    });
+    expect(legacyCodeFooAnchor.ok).toBe(true);
+    if (legacyCodeFooAnchor.ok) {
+      const resolvedCodeFoo = resolveHighlightAnchor(
+        codeAndProseFoo.plainText,
+        legacyCodeFooAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolvedCodeFoo.status).toBe("reanchored");
+      if (resolvedCodeFoo.status !== "unanchored") {
+        expect(resolvedCodeFoo.startOffset).toBe(0);
+        expect(resolvedCodeFoo.endOffset).toBe(3);
+      }
+    }
+    const legacyProseFooAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyCodeAndProseFooPlain,
+      startOffset: 15,
+      endOffset: 18,
+    });
+    expect(legacyProseFooAnchor.ok).toBe(true);
+    if (legacyProseFooAnchor.ok) {
+      const resolvedProseFoo = resolveHighlightAnchor(
+        codeAndProseFoo.plainText,
+        legacyProseFooAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolvedProseFoo.status).toBe("reanchored");
+      if (resolvedProseFoo.status !== "unanchored") {
+        expect(resolvedProseFoo.startOffset).toBe(7);
+        expect(resolvedProseFoo.endOffset).toBe(10);
+      }
+    }
+
+    const proseBeforeCodeFoo = projectMarkdownToReaderText(
+      ["Foo", "", "- ~~~ts", "  Foo", "  x", "  ~~~"].join("\n"),
+    );
+    const legacyProseBeforeCodeFooPlain = "Foo\n\n~~~ts\n\nFoo x";
+    const legacyLeadingProseFooAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyProseBeforeCodeFooPlain,
+      startOffset: 0,
+      endOffset: 3,
+    });
+    expect(legacyLeadingProseFooAnchor.ok).toBe(true);
+    if (legacyLeadingProseFooAnchor.ok) {
+      const resolvedLeading = resolveHighlightAnchor(
+        proseBeforeCodeFoo.plainText,
+        legacyLeadingProseFooAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolvedLeading.status).toBe("exact");
+      if (resolvedLeading.status !== "unanchored") {
+        expect(resolvedLeading.startOffset).toBe(0);
+        expect(resolvedLeading.endOffset).toBe(3);
+      }
+    }
+    const legacyTrailingCodeFooAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyProseBeforeCodeFooPlain,
+      startOffset: 12,
+      endOffset: 15,
+    });
+    expect(legacyTrailingCodeFooAnchor.ok).toBe(true);
+    if (legacyTrailingCodeFooAnchor.ok) {
+      const resolvedTrailing = resolveHighlightAnchor(
+        proseBeforeCodeFoo.plainText,
+        legacyTrailingCodeFooAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolvedTrailing.status).toBe("reanchored");
+      if (resolvedTrailing.status !== "unanchored") {
+        expect(resolvedTrailing.startOffset).toBe(5);
+        expect(resolvedTrailing.endOffset).toBe(8);
+      }
+    }
+
     const markerInlineIndented = projectMarkdownToReaderText(
       [
         "- ~~~ts",
