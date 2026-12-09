@@ -2527,6 +2527,109 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const nestedFenceWithDuplicateProseDoc = projectMarkdownToReaderText(
+      [
+        "- ~~~~md",
+        "  ```",
+        "  hello",
+        "  ~~~",
+        "  world",
+        "  ~~~",
+        "  ```",
+        "  ~~~~",
+        "- tail",
+        "",
+        "hello",
+        "",
+        "world",
+        "",
+        "other",
+      ].join("\n"),
+    );
+    const legacyNestedFenceDuplicatePlain =
+      "~~~~md\n\n  hello\n  ~~~\n  world\n  ~~~\n\n- tail\n\nhello\n\nworld\n\nother";
+    const nestedFenceWorldAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyNestedFenceDuplicatePlain,
+      startOffset: 24,
+      endOffset: 29,
+    });
+    expect(nestedFenceWorldAnchor.ok).toBe(true);
+    if (nestedFenceWorldAnchor.ok) {
+      for (const snap of [SNAPSHOT_V1, SNAPSHOT_V2] as const) {
+        const resolved = resolveHighlightAnchor(
+          nestedFenceWithDuplicateProseDoc.plainText,
+          nestedFenceWorldAnchor.value,
+          snap,
+        );
+        expect(resolved.status).toBe("reanchored");
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(14);
+          expect(resolved.endOffset).toBe(19);
+        }
+      }
+    }
+    const nestedFenceMultiAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyNestedFenceDuplicatePlain,
+      startOffset: legacyNestedFenceDuplicatePlain.indexOf(
+        "hello\n  ~~~\n  world",
+      ),
+      endOffset:
+        legacyNestedFenceDuplicatePlain.indexOf("hello\n  ~~~\n  world") +
+        "hello\n  ~~~\n  world".length,
+    });
+    expect(nestedFenceMultiAnchor.ok).toBe(true);
+    if (nestedFenceMultiAnchor.ok) {
+      for (const snap of [SNAPSHOT_V1, SNAPSHOT_V2] as const) {
+        const resolved = resolveHighlightAnchor(
+          nestedFenceWithDuplicateProseDoc.plainText,
+          nestedFenceMultiAnchor.value,
+          snap,
+        );
+        expect(resolved.status).toBe("reanchored");
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(4);
+          expect(resolved.endOffset).toBe(19);
+        }
+      }
+    }
+
+    const nestedListNoIntroDoc = projectMarkdownToReaderText(
+      [
+        "- -     hello",
+        "        world",
+        "- tail",
+        "",
+        "hello",
+        "",
+        "world",
+        "",
+        "other",
+      ].join("\n"),
+    );
+    const nestedListNoIntroAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "- hello\n\nworld\n\ntail\n\nhello\n\nworld\n\nother",
+      startOffset: "- ".length,
+      endOffset: "- hello\n\nworld".length,
+    });
+    expect(nestedListNoIntroAnchor.ok).toBe(true);
+    if (nestedListNoIntroAnchor.ok) {
+      for (const snap of [SNAPSHOT_V1, SNAPSHOT_V2] as const) {
+        const resolved = resolveHighlightAnchor(
+          nestedListNoIntroDoc.plainText,
+          nestedListNoIntroAnchor.value,
+          snap,
+        );
+        expect(resolved.status).toBe("reanchored");
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(0);
+          expect(resolved.endOffset).toBe("hello\nworld".length);
+        }
+      }
+    }
+
     const proseVsUnrelatedFenceAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Quick\n\nhello\n\nand slow.",

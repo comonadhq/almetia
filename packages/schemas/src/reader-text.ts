@@ -3368,6 +3368,46 @@ function stripLegacyFenceMarkers(text: string): string {
     .replace(/\n{3,}/g, "\n\n");
 }
 
+function normalizeLegacyFenceBoundaryPrefix(text: string): string {
+  const breakIdx = text.lastIndexOf("\n\n");
+  if (breakIdx === -1) {
+    return text;
+  }
+  const head = text.slice(0, breakIdx);
+  const tail = text.slice(breakIdx + 2);
+  const projectedHead =
+    head.length > 0 ? projectMarkdownToReaderText(head).plainText : "";
+  if (head.length > 0 && projectedHead.length === 0) {
+    return text;
+  }
+  const dedentedTail = dedentLines(tail);
+  return `${projectedHead}\n\n${dedentedTail}`;
+}
+
+function normalizeLegacyFenceBoundarySuffix(text: string): string {
+  const breakIdx = text.indexOf("\n\n");
+  if (breakIdx === -1) {
+    return text;
+  }
+  const head = text.slice(0, breakIdx);
+  const tail = text.slice(breakIdx + 2);
+  let dedentedHead = head;
+  if (head.startsWith("\n")) {
+    dedentedHead = dedentLines(head);
+  } else {
+    const firstNl = head.indexOf("\n");
+    if (firstNl !== -1) {
+      dedentedHead = `${head.slice(0, firstNl)}${dedentLines(head.slice(firstNl))}`;
+    }
+  }
+  const projectedTail =
+    tail.length > 0 ? projectMarkdownToReaderText(tail).plainText : "";
+  if (tail.length > 0 && projectedTail.length === 0) {
+    return text;
+  }
+  return `${dedentedHead}\n\n${projectedTail}`;
+}
+
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
@@ -3657,8 +3697,7 @@ export function resolveHighlightAnchor(
     anchor.prefix.length === 0 ||
     (strippedFencePrefix.length === 0 &&
       /^(?:~+|`+)[^\n]*\n\n[ \t]*$/.test(anchor.prefix)) ||
-    (snapshotMatches &&
-      /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/.test(anchor.prefix));
+    /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/.test(anchor.prefix);
   const suffixEffectivelyEmpty =
     anchor.suffix.length === 0 ||
     (strippedFenceSuffix.length === 0 &&
@@ -3674,10 +3713,18 @@ export function resolveHighlightAnchor(
   const dedentedStrippedPrefix = needsLegacyContext
     ? dedentLines(strippedFencePrefixRaw)
     : "";
+  const normalizedBoundaryPrefix =
+    needsLegacyContext && strippedFencePrefixRaw.includes("\n\n")
+      ? normalizeLegacyFenceBoundaryPrefix(strippedFencePrefixRaw)
+      : "";
   const dedentedSuffix = needsLegacyContext ? dedentLines(anchor.suffix) : "";
   const dedentedStrippedSuffix = needsLegacyContext
     ? dedentLines(strippedFenceSuffixRaw)
     : "";
+  const normalizedBoundarySuffix =
+    needsLegacyContext && strippedFenceSuffixRaw.includes("\n\n")
+      ? normalizeLegacyFenceBoundarySuffix(strippedFenceSuffixRaw)
+      : "";
   const trailingListMarkerPrefixRaw =
     needsLegacyContext &&
     /\n\n(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+$/.test(anchor.prefix)
@@ -3698,12 +3745,14 @@ export function resolveHighlightAnchor(
     projectedPrefix.length,
     strippedFencePrefixRaw.length,
     strippedFencePrefix.length,
+    normalizedBoundaryPrefix.length,
   );
   const maxSuffixContext = Math.max(
     anchor.suffix.length,
     projectedSuffix.length,
     strippedFenceSuffixRaw.length,
     strippedFenceSuffix.length,
+    normalizedBoundarySuffix.length,
   );
 
   const prefixMayBeTruncated =
@@ -3809,6 +3858,19 @@ export function resolveHighlightAnchor(
     ) {
       considerPrefix(projectedPrefix, beforeSlice);
       considerPrefix(strippedFencePrefixRaw, beforeSlice);
+      if (dedentedPrefix !== anchor.prefix) {
+        considerPrefix(dedentedPrefix, beforeSlice);
+      }
+      if (dedentedStrippedPrefix !== strippedFencePrefixRaw) {
+        considerPrefix(dedentedStrippedPrefix, beforeSlice);
+      }
+      if (
+        normalizedBoundaryPrefix.length > 0 &&
+        normalizedBoundaryPrefix !== strippedFencePrefixRaw &&
+        normalizedBoundaryPrefix !== dedentedStrippedPrefix
+      ) {
+        considerPrefix(normalizedBoundaryPrefix, beforeSlice);
+      }
       if (
         anchor.prefix.length > 0 &&
         (beforeSlice.includes("\n") || /[ \t]{2}/.test(beforeSlice))
@@ -3836,6 +3898,13 @@ export function resolveHighlightAnchor(
         }
         if (dedentedStrippedPrefix !== strippedFencePrefixRaw) {
           considerPrefix(dedentedStrippedPrefix, inlineBeforeSlice);
+        }
+        if (
+          normalizedBoundaryPrefix.length > 0 &&
+          normalizedBoundaryPrefix !== strippedFencePrefixRaw &&
+          normalizedBoundaryPrefix !== dedentedStrippedPrefix
+        ) {
+          considerPrefix(normalizedBoundaryPrefix, inlineBeforeSlice);
         }
         if (prefixEndsNewline && inlineBeforeSlice.endsWith("\n")) {
           const inlineBeforeTrimmed = inlineBeforeSlice.replace(/\n+$/, "");
@@ -3965,6 +4034,19 @@ export function resolveHighlightAnchor(
     ) {
       considerSuffix(projectedSuffix, afterSlice);
       considerSuffix(strippedFenceSuffixRaw, afterSlice);
+      if (dedentedSuffix !== anchor.suffix) {
+        considerSuffix(dedentedSuffix, afterSlice);
+      }
+      if (dedentedStrippedSuffix !== strippedFenceSuffixRaw) {
+        considerSuffix(dedentedStrippedSuffix, afterSlice);
+      }
+      if (
+        normalizedBoundarySuffix.length > 0 &&
+        normalizedBoundarySuffix !== strippedFenceSuffixRaw &&
+        normalizedBoundarySuffix !== dedentedStrippedSuffix
+      ) {
+        considerSuffix(normalizedBoundarySuffix, afterSlice);
+      }
       if (
         anchor.suffix.length > 0 &&
         (afterSlice.includes("\n") || /[ \t]{2}/.test(afterSlice))
@@ -3992,6 +4074,13 @@ export function resolveHighlightAnchor(
         }
         if (dedentedStrippedSuffix !== strippedFenceSuffixRaw) {
           considerSuffix(dedentedStrippedSuffix, inlineAfterSlice);
+        }
+        if (
+          normalizedBoundarySuffix.length > 0 &&
+          normalizedBoundarySuffix !== strippedFenceSuffixRaw &&
+          normalizedBoundarySuffix !== dedentedStrippedSuffix
+        ) {
+          considerSuffix(normalizedBoundarySuffix, inlineAfterSlice);
         }
         if (suffixStartsNewline && inlineAfterSlice.startsWith("\n")) {
           const inlineAfterTrimmed = inlineAfterSlice.replace(/^\n+/, "");
