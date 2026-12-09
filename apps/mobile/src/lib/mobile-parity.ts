@@ -28,6 +28,7 @@ import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
 } from "./failed-outbox";
+import { readVerifiedNotesView } from "./mobile-notes";
 import {
   readVerifiedMobileReviewSession,
   type VerifiedMobileReviewSession,
@@ -860,6 +861,20 @@ export function readVerifiedMobileProjectDetailView(
   };
 }
 
+function matchesSearchNeedle(
+  needle: string,
+  fields: readonly (string | null | undefined)[],
+): boolean {
+  for (const field of fields) {
+    if (field !== null && field !== undefined) {
+      if (field.toLowerCase().includes(needle)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function readVerifiedMobileSearchView(
   params: MobileAuthScopeParams & {
     readonly query: string;
@@ -878,42 +893,64 @@ export function readVerifiedMobileSearchView(
       projects: [],
     };
   }
-  const raw = store.searchLocalSpace(trimmed, params.limit ?? 25);
+  const limit = Math.max(1, params.limit ?? 25);
+  const needle = trimmed.toLowerCase();
   const docs = listOverlayDocuments(store, spaceId);
   const docsById = new Map(docs.map((doc) => [doc.id, doc]));
-  const matchedDocIds = new Set(raw.documents.map((doc) => doc.id));
-  const documents = docs.filter(
-    (doc) => matchedDocIds.has(doc.id) && doc.reading_status !== "discarded",
-  );
-  const highlights: MobileHighlightItem[] = raw.highlights.map((row) => ({
-    id: row.id,
-    documentId: row.document_id,
-    text: row.text,
-    note: row.note,
-    color: row.color,
-    provenance: row.provenance,
-    attributedTo: row.attributed_to,
-    attributedWork: row.attributed_work,
-    attributedUrl: row.attributed_url,
-    attributedLocator: row.attributed_locator,
-    sourceTitle: resolveHighlightSourceTitle(row, docsById),
-    isStandalone: row.document_id === null,
-    isLocalDraft: false,
-    pendingSync: false,
-    syncSeq: row.sync_seq,
-  }));
+  const documents = docs
+    .filter(
+      (doc) =>
+        doc.reading_status !== "discarded" &&
+        matchesSearchNeedle(needle, [doc.title, doc.author, doc.canonical_url]),
+    )
+    .slice(0, limit);
+  const highlights = listOverlayHighlights(store, spaceId, docsById)
+    .filter((hl) =>
+      matchesSearchNeedle(needle, [
+        hl.text,
+        hl.note,
+        hl.attributedWork,
+        hl.attributedTo,
+        hl.sourceTitle,
+      ]),
+    )
+    .slice(0, limit);
+  const notesView = readVerifiedNotesView({
+    sessionUserId: params.sessionUserId,
+    getStore: () => store,
+    ...(params.previousUserId !== undefined
+      ? { previousUserId: params.previousUserId }
+      : {}),
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+  });
+  const notes: LocalNoteRow[] = notesView.notes
+    .filter((note) =>
+      matchesSearchNeedle(needle, [note.title, note.slug, note.bodyMarkdown]),
+    )
+    .slice(0, limit)
+    .map((note) => ({
+      id: note.id,
+      title: note.title,
+      slug: note.slug,
+      body_markdown: note.bodyMarkdown,
+      updated_at: note.updatedAt,
+      sync_seq: note.syncSeq,
+    }));
   const { projects: allProjects } = listOverlayProjectsWithMemberships(
     store,
     spaceId,
   );
-  const matchedProjectIds = new Set(raw.projects.map((p) => p.id));
-  const projects = allProjects.filter((p) => matchedProjectIds.has(p.id));
+  const projects = allProjects
+    .filter((p) => matchesSearchNeedle(needle, [p.name, p.descriptionMarkdown]))
+    .slice(0, limit);
   return {
     authorized: true,
     query: trimmed,
     documents,
     highlights,
-    notes: raw.notes,
+    notes,
     projects,
   };
 }

@@ -336,6 +336,40 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
     expect(search.highlights.map((h) => h.id)).toEqual([HL_STANDALONE_ID]);
     expect(search.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
 
+    const draftHighlightSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "clarity",
+    });
+    expect(draftHighlightSearch.highlights.length).toBe(1);
+    expect(draftHighlightSearch.highlights[0]?.isLocalDraft).toBe(true);
+    expect(draftHighlightSearch.highlights[0]?.pendingSync).toBe(true);
+
+    const editedHighlightSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Updated standalone note",
+    });
+    expect(editedHighlightSearch.highlights.map((h) => h.id)).toEqual([
+      HL_STANDALONE_ID,
+    ]);
+    expect(editedHighlightSearch.highlights[0]?.note).toBe(
+      "Updated standalone note",
+    );
+    expect(editedHighlightSearch.highlights[0]?.pendingSync).toBe(true);
+    expect(editedHighlightSearch.highlights[0]?.isLocalDraft).toBe(false);
+
+    const draftProjectSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Local-First Craft",
+    });
+    expect(draftProjectSearch.projects.length).toBe(1);
+    expect(draftProjectSearch.projects[0]?.isLocalDraft).toBe(true);
+
+    const editedProjectSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "roadmap",
+    });
+    expect(editedProjectSearch.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
+
     const signedOut = readVerifiedMobileTodayView({
       sessionUserId: null,
       getStore: () => store,
