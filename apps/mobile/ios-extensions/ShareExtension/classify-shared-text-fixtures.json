@@ -278,5 +278,50 @@
       "url": "https://ja.wikipedia.org/wiki/東京",
       "title": null
     }
+  },
+  {
+    "name": "combining mark after leading hyphen in host is rejected identically",
+    "input": "https://-\u0301a.example/path",
+    "expected": {
+      "kind": "passage",
+      "text": "https://-\u0301a.example/path",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "combining mark after dot in host is rejected identically",
+    "input": "https://a.\u0301example/p",
+    "expected": {
+      "kind": "passage",
+      "text": "https://a.\u0301example/p",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "fullwidth slash U+FF0F in host is rejected identically",
+    "input": "See https://exam\uFF0Fple.com/article for details.",
+    "expected": {
+      "kind": "passage",
+      "text": "See https://exam\uFF0Fple.com/article for details.",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "zero-width joiner U+200D in host is rejected identically",
+    "input": "See https://a\u200Db.com/article for details.",
+    "expected": {
+      "kind": "passage",
+      "text": "See https://a\u200Db.com/article for details.",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "combining mark after newline splits lines identically on scalar boundaries",
+    "input": "Title\n\u0301https://example.com/a",
+    "expected": {
+      "kind": "passage",
+      "text": "Title\n\u0301https://example.com/a",
+      "sourceUrl": "https://example.com/a"
+    }
   }
 ]

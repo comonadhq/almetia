@@ -51,7 +51,7 @@ function isTokenStopScalar(cp: number): boolean {
 }
 
 function isForbiddenUrlScalar(cp: number): boolean {
-  return isTokenStopScalar(cp) || cp === 0x5c;
+  return isTokenStopScalar(cp) || cp === 0x5c || (cp >= 0xd800 && cp <= 0xdfff);
 }
 
 function isTrailingUrlPunctuationScalar(cp: number): boolean {
@@ -232,18 +232,14 @@ function isValidDomainOrIpv4Host(host: string): boolean {
     if (label.startsWith("-") || label.endsWith("-")) {
       return false;
     }
-    for (let i = 0; i < label.length;) {
-      const cp = label.codePointAt(i);
-      if (cp === undefined) return false;
-      const step = cp > 0xffff ? 2 : 1;
+    for (let i = 0; i < label.length; i += 1) {
+      const cp = label.charCodeAt(i);
       const allowed =
         (cp >= 0x61 && cp <= 0x7a) ||
         isAsciiDigit(cp) ||
         cp === 0x2d ||
-        cp === 0x5f ||
-        (cp >= 0xa0 && !isSharedWhitespaceScalar(cp));
+        cp === 0x5f;
       if (!allowed) return false;
-      i += step;
     }
   }
   return true;

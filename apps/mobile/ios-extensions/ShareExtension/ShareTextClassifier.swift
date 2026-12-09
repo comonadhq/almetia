@@ -56,6 +56,53 @@ private func isSentenceTerminatorScalar(_ cp: UInt32) -> Bool {
   cp == 0x2E || cp == 0x21 || cp == 0x3F
 }
 
+private func splitByScalar(_ scalars: [UnicodeScalar], _ separator: UInt32) -> [[UnicodeScalar]] {
+  var parts: [[UnicodeScalar]] = []
+  var start = 0
+  for i in 0..<scalars.count {
+    if scalars[i].value == separator {
+      parts.append(Array(scalars[start..<i]))
+      start = i + 1
+    }
+  }
+  parts.append(Array(scalars[start..<scalars.count]))
+  return parts
+}
+
+private func splitByDoubleColon(_ scalars: [UnicodeScalar]) -> [[UnicodeScalar]] {
+  var parts: [[UnicodeScalar]] = []
+  var start = 0
+  var i = 0
+  while i < scalars.count {
+    if i + 1 < scalars.count && scalars[i].value == 0x3A && scalars[i + 1].value == 0x3A {
+      parts.append(Array(scalars[start..<i]))
+      i += 2
+      start = i
+      continue
+    }
+    i += 1
+  }
+  parts.append(Array(scalars[start..<scalars.count]))
+  return parts
+}
+
+private func splitLinesCRLFOrLF(_ value: String) -> [String] {
+  let scalars = Array(value.unicodeScalars)
+  var lines: [String] = []
+  var start = 0
+  var i = 0
+  while i < scalars.count {
+    if scalars[i].value == 0x0A {
+      let lineEnd = (i > start && scalars[i - 1].value == 0x0D) ? i - 1 : i
+      lines.append(String(String.UnicodeScalarView(scalars[start..<lineEnd])))
+      start = i + 1
+    }
+    i += 1
+  }
+  lines.append(String(String.UnicodeScalarView(scalars[start..<scalars.count])))
+  return lines
+}
+
 private func trimSharedWhitespace(_ value: String) -> String {
   let scalars = value.unicodeScalars
   var start = scalars.startIndex
@@ -74,10 +121,10 @@ private func trimSharedWhitespace(_ value: String) -> String {
   return String(scalars[start..<end])
 }
 
-private func asciiLower(_ value: String) -> String {
-  var result = String.UnicodeScalarView()
-  result.reserveCapacity(value.unicodeScalars.count)
-  for scalar in value.unicodeScalars {
+private func asciiLower(_ scalars: [UnicodeScalar]) -> [UnicodeScalar] {
+  var result: [UnicodeScalar] = []
+  result.reserveCapacity(scalars.count)
+  for scalar in scalars {
     if scalar.value >= 0x41 && scalar.value <= 0x5A,
        let lowered = UnicodeScalar(scalar.value + 0x20) {
       result.append(lowered)
@@ -85,7 +132,7 @@ private func asciiLower(_ value: String) -> String {
       result.append(scalar)
     }
   }
-  return String(result)
+  return result
 }
 
 private func matchHttpSchemePrefixLength(_ scalars: [UnicodeScalar], at offset: Int) -> Int {
@@ -113,57 +160,58 @@ private func matchHttpSchemePrefixLength(_ scalars: [UnicodeScalar], at offset: 
   return 0
 }
 
-private func isAllAsciiDigits(_ value: String) -> Bool {
-  if value.isEmpty { return false }
-  return value.unicodeScalars.allSatisfy { isAsciiDigit($0.value) }
+private func isAllAsciiDigits(_ scalars: [UnicodeScalar]) -> Bool {
+  if scalars.isEmpty { return false }
+  return scalars.allSatisfy { isAsciiDigit($0.value) }
 }
 
-private func isValidPort(_ portText: String?) -> Bool {
-  guard let rawPort = portText, !rawPort.isEmpty else {
+private func isValidPort(_ portScalars: [UnicodeScalar]?) -> Bool {
+  guard let rawPort = portScalars, !rawPort.isEmpty else {
     return true
   }
   guard isAllAsciiDigits(rawPort) else {
     return false
   }
-  let stripped = String(rawPort.unicodeScalars.drop(while: { $0.value == 0x30 }))
+  let stripped = Array(rawPort.drop(while: { $0.value == 0x30 }))
   guard !stripped.isEmpty, stripped.count <= 5,
-        let port = Int(stripped),
+        let port = Int(String(String.UnicodeScalarView(stripped))),
         port >= 1 && port <= 65_535 else {
     return false
   }
   return true
 }
 
-private func isValidIpv4(_ host: String) -> Bool {
-  let parts = host.components(separatedBy: ".")
+private func isValidIpv4(_ hostScalars: [UnicodeScalar]) -> Bool {
+  let parts = splitByScalar(hostScalars, 0x2E)
   guard parts.count == 4 else { return false }
   for part in parts {
     if part.isEmpty || part.count > 3 || !isAllAsciiDigits(part) {
       return false
     }
-    if part.count > 1 && part.unicodeScalars.first?.value == 0x30 {
+    if part.count > 1 && part[0].value == 0x30 {
       return false
     }
-    guard let octet = Int(part), octet >= 0 && octet <= 255 else {
+    guard let octet = Int(String(String.UnicodeScalarView(part))),
+          octet >= 0 && octet <= 255 else {
       return false
     }
   }
   return true
 }
 
-private func countIpv6SideGroups(_ side: String, allowTrailingIpv4: Bool) -> Int? {
+private func countIpv6SideGroups(_ side: [UnicodeScalar], allowTrailingIpv4: Bool) -> Int? {
   if side.isEmpty { return 0 }
-  let segments = side.components(separatedBy: ":")
+  let segments = splitByScalar(side, 0x3A)
   var groups = 0
   for (index, segment) in segments.enumerated() {
     if segment.isEmpty { return nil }
-    if allowTrailingIpv4 && index == segments.count - 1 && segment.contains(".") {
+    if allowTrailingIpv4 && index == segments.count - 1 && segment.contains(where: { $0.value == 0x2E }) {
       guard isValidIpv4(segment) else { return nil }
       groups += 2
       continue
     }
-    if segment.unicodeScalars.count > 4 { return nil }
-    guard segment.unicodeScalars.allSatisfy({ isAsciiHex($0.value) }) else {
+    if segment.count > 4 { return nil }
+    guard segment.allSatisfy({ isAsciiHex($0.value) }) else {
       return nil
     }
     groups += 1
@@ -171,9 +219,9 @@ private func countIpv6SideGroups(_ side: String, allowTrailingIpv4: Bool) -> Int
   return groups
 }
 
-private func isValidIpv6(_ inner: String) -> Bool {
+private func isValidIpv6(_ inner: [UnicodeScalar]) -> Bool {
   if inner.isEmpty { return false }
-  let parts = inner.components(separatedBy: "::")
+  let parts = splitByDoubleColon(inner)
   if parts.count > 2 { return false }
   if parts.count == 2 {
     guard let left = countIpv6SideGroups(parts[0], allowTrailingIpv4: false),
@@ -185,12 +233,12 @@ private func isValidIpv6(_ inner: String) -> Bool {
   return countIpv6SideGroups(parts[0], allowTrailingIpv4: true) == 8
 }
 
-private func isValidDomainOrIpv4Host(_ host: String) -> Bool {
-  if host.isEmpty { return false }
-  let lower = asciiLower(host)
-  if lower == "localhost" { return true }
-  if lower.hasPrefix(".") || lower.hasSuffix(".") { return false }
-  let labels = lower.components(separatedBy: ".")
+private func isValidDomainOrIpv4Host(_ hostScalars: [UnicodeScalar]) -> Bool {
+  if hostScalars.isEmpty { return false }
+  let lower = asciiLower(hostScalars)
+  if String(String.UnicodeScalarView(lower)) == "localhost" { return true }
+  if lower.first?.value == 0x2E || lower.last?.value == 0x2E { return false }
+  let labels = splitByScalar(lower, 0x2E)
   if labels.count < 2 { return false }
   for label in labels {
     if label.isEmpty { return false }
@@ -199,17 +247,16 @@ private func isValidDomainOrIpv4Host(_ host: String) -> Bool {
     return isValidIpv4(lower)
   }
   for label in labels {
-    if label.hasPrefix("-") || label.hasSuffix("-") {
+    if label.first?.value == 0x2D || label.last?.value == 0x2D {
       return false
     }
-    for scalar in label.unicodeScalars {
+    for scalar in label {
       let cp = scalar.value
       let allowed =
         (cp >= 0x61 && cp <= 0x7A)
         || isAsciiDigit(cp)
         || cp == 0x2D
         || cp == 0x5F
-        || (cp >= 0xA0 && !isSharedWhitespaceScalar(cp))
       if !allowed { return false }
     }
   }
@@ -237,30 +284,31 @@ func parseBareHttpUrl(_ rawCandidate: String) -> String? {
   guard schemeLen > 0 else {
     return nil
   }
-  let rest = String(String.UnicodeScalarView(scalars[schemeLen...]))
-  let normalized = (schemeLen == 8 ? "https://" : "http://") + rest
+  let restScalars = Array(scalars[schemeLen...])
+  let normalized = (schemeLen == 8 ? "https://" : "http://")
+    + String(String.UnicodeScalarView(restScalars))
 
-  let authority: String
-  if let endIdx = rest.unicodeScalars.firstIndex(where: {
+  let authority: [UnicodeScalar]
+  if let endIdx = restScalars.firstIndex(where: {
     $0.value == 0x2F || $0.value == 0x3F || $0.value == 0x23
   }) {
-    authority = String(rest.unicodeScalars[..<endIdx])
+    authority = Array(restScalars[..<endIdx])
   } else {
-    authority = rest
+    authority = restScalars
   }
   if authority.isEmpty {
     return nil
   }
 
-  let hostPort: String
-  if let atIdx = authority.unicodeScalars.lastIndex(of: UnicodeScalar(0x40)) {
-    let userinfo = String(authority.unicodeScalars[..<atIdx])
-    if userinfo.unicodeScalars.contains(where: {
+  let hostPort: [UnicodeScalar]
+  if let atIdx = authority.lastIndex(where: { $0.value == 0x40 }) {
+    let userinfo = authority[..<atIdx]
+    if userinfo.contains(where: {
       $0.value == 0x40 || $0.value == 0x5B || $0.value == 0x5D
     }) {
       return nil
     }
-    hostPort = String(authority.unicodeScalars[authority.unicodeScalars.index(after: atIdx)...])
+    hostPort = Array(authority[(atIdx + 1)...])
   } else {
     hostPort = authority
   }
@@ -268,41 +316,40 @@ func parseBareHttpUrl(_ rawCandidate: String) -> String? {
     return nil
   }
 
-  if hostPort.unicodeScalars.first?.value == 0x5B {
-    guard let closeIdx = hostPort.unicodeScalars.firstIndex(of: UnicodeScalar(0x5D)) else {
+  if hostPort[0].value == 0x5B {
+    guard let closeIdx = hostPort.firstIndex(where: { $0.value == 0x5D }) else {
       return nil
     }
-    let startInner = hostPort.unicodeScalars.index(after: hostPort.unicodeScalars.startIndex)
-    let ipv6Inner = String(hostPort.unicodeScalars[startInner..<closeIdx])
+    let ipv6Inner = Array(hostPort[1..<closeIdx])
     guard isValidIpv6(ipv6Inner) else {
       return nil
     }
-    let afterBracket = hostPort.unicodeScalars.index(after: closeIdx)
-    if afterBracket < hostPort.unicodeScalars.endIndex {
-      guard hostPort.unicodeScalars[afterBracket].value == 0x3A else {
+    let afterBracket = closeIdx + 1
+    if afterBracket < hostPort.count {
+      guard hostPort[afterBracket].value == 0x3A else {
         return nil
       }
-      let portText = String(hostPort.unicodeScalars[hostPort.unicodeScalars.index(after: afterBracket)...])
-      guard isValidPort(portText) else {
+      let portScalars = Array(hostPort[(afterBracket + 1)...])
+      guard isValidPort(portScalars) else {
         return nil
       }
     }
     return normalized
   }
 
-  if hostPort.unicodeScalars.contains(where: { $0.value == 0x5B || $0.value == 0x5D }) {
+  if hostPort.contains(where: { $0.value == 0x5B || $0.value == 0x5D }) {
     return nil
   }
-  let host: String
-  let portText: String?
-  if let colonIdx = hostPort.unicodeScalars.firstIndex(of: UnicodeScalar(0x3A)) {
-    host = String(hostPort.unicodeScalars[..<colonIdx])
-    portText = String(hostPort.unicodeScalars[hostPort.unicodeScalars.index(after: colonIdx)...])
+  let host: [UnicodeScalar]
+  let portScalars: [UnicodeScalar]?
+  if let colonIdx = hostPort.firstIndex(where: { $0.value == 0x3A }) {
+    host = Array(hostPort[..<colonIdx])
+    portScalars = Array(hostPort[(colonIdx + 1)...])
   } else {
     host = hostPort
-    portText = nil
+    portScalars = nil
   }
-  guard isValidPort(portText), isValidDomainOrIpv4Host(host) else {
+  guard isValidPort(portScalars), isValidDomainOrIpv4Host(host) else {
     return nil
   }
   return normalized
@@ -370,9 +417,7 @@ func classifySharedText(_ rawText: String) -> SharedTextClassification {
     return .url(url: directUrl, title: nil)
   }
 
-  let normalizedLines = trimmed
-    .replacingOccurrences(of: "\r\n", with: "\n")
-    .components(separatedBy: "\n")
+  let normalizedLines = splitLinesCRLFOrLF(trimmed)
     .map { trimSharedWhitespace($0) }
     .filter { !$0.isEmpty }
 
