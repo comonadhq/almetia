@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { type SpacePlan, SpacePlanSchema } from "./billing";
 import { decodeTimestampIdCursor, encodeTimestampIdCursor } from "./cursor";
+import { HttpUrlSchema } from "./extension";
 import {
   type DocumentKind,
   DocumentKindSchema,
@@ -97,6 +98,7 @@ export const ListDocumentsInputSchema = z.strictObject({
   readingStatus: TriageStateSchema.optional(),
   brainStatus: BrainStateSchema.optional(),
   kind: DocumentKindSchema.optional(),
+  url: HttpUrlSchema.optional(),
   excludeDiscarded: QueryBooleanSchema.optional(),
   cursor: DocumentListCursorSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(25),

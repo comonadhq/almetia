@@ -91,8 +91,8 @@ Demo. A reader signs into the extension from the portal, clips a cookie-gated pa
 Proof. `bun run test:e2e:experience-m3`
 Depends on. M2.
 Blocks.
-- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Brief. B09.md. Ticket. 137.
-- B10 Ship Chrome, Edge, and Firefox WebExtensions with `page_as_seen` default ON, Project picker, offline queue, sidepanel, and page Highlights. Lane. d. Depends on. B09. Brief. stub. Ticket. 138.
+- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Brief. done. Ticket. 137.
+- B10 Ship Chrome, Edge, and Firefox WebExtensions with `page_as_seen` default ON, Project picker, offline queue, sidepanel, and page Highlights. Lane. d. Depends on. B09. Brief. B10.md. Ticket. 138.
 - B11 Add dark-toolbar icons, privacy disclosures, Playwright MV3 E2E, and store zip CI. Lane. d. Depends on. B10. Brief. stub. Ticket. 139.
 
 ### M4 iOS app matches Geist style in light and dark modes with core parity, images, WYSIWYG, and Share
@@ -109,7 +109,7 @@ Blocks.
 
 ## Not yet specified
 
-- M3 (`B10` to `B11`) and M4 (`B12` to `B14`) block briefs stay stubbed until their preceding blocks exit.
+- M3 (`B11`) and M4 (`B12` to `B14`) block briefs stay stubbed until their preceding blocks exit.
 - Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, and Apple TestFlight remain at owner gates.
 
 ## Premises

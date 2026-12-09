@@ -1,26 +1,37 @@
 ---
 title: Web Clipper Extension
-description: Save web pages, highlights, and notes directly from Chrome or Arc.
+description: Save web pages as seen, images, and highlights from Chrome, Edge, and Firefox.
 ---
 
-The Almetia Web Clipper (`apps/extension`) is a Manifest V3 browser extension that communicates directly with `https://api.almetia.com` using a Personal Access Token.
+The Almetia Web Clipper (`apps/extension`) builds Chrome, Edge, and Firefox Manifest V3 extensions from one codebase.
+Sign in through the portal `/extension/connect` PKCE S256 flow to mint a scoped 180-day Personal Access Token, or paste a token manually in Settings.
 
-## Install unpacked in Chrome or Arc
+## Build and install unpacked
 
-1. Build the extension from the repository root:
+1. Build all three browser targets from the repository root:
 
 ```bash
-bun run --cwd apps/extension build
+bun run --filter=@almetia/extension build
 ```
 
-2. Open `chrome://extensions` and enable **Developer mode**.
-3. Click **Load unpacked** and select `apps/extension/dist`.
-4. Open the Almetia popup and paste a Personal Access Token from [app.almetia.com/settings](https://app.almetia.com/settings).
+2. Load the target folder for your browser:
+
+- **Chrome / Arc / Brave**: Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `apps/extension/dist/chrome`.
+- **Microsoft Edge**: Open `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select `apps/extension/dist/edge`.
+- **Firefox**: Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `apps/extension/dist/firefox/manifest.json`.
+
+3. Open the Almetia popup and click **Sign in with Almetia** (or expand **Manual Personal Access Token** to paste a token from [app.almetia.com/settings](https://app.almetia.com/settings)).
+
+## Features
+
+- **Capture page as seen (default ON)**: Saves rendered DOM HTML (up to 5 MB UTF-8) and readable same-origin or CORS-enabled images directly to private Document Media, with automatic fallback to server-side rehosting or URL-only mode.
+- **Project picker**: Assign saves to Inbox or any active Project, or create a new Project inline.
+- **Offline queue**: Compresses queued HTML captures in IndexedDB and retries automatically with exponential backoff and stable idempotency keys. Expired sessions pause queued saves intact until you reconnect.
+- **Sidepanel and on-page Highlights**: Open the browser sidepanel (Chrome/Edge) or sidebar (Firefox) to view saved Highlights for the active URL, inject on-page Highlight marks on demand, or save Document and Standalone Highlights.
 
 ## Shortcuts and context menus
 
 - `Command+Shift+A` (`Alt+Shift+A` on Windows/Linux): Open the Almetia clipper popup with any selected text pre-filled.
-- `Command+Shift+H` (`Alt+Shift+H` on Windows/Linux): Immediately save the active page and selected text in the background.
-- Right-click any page or text selection for **Save page to Almetia** or **Save highlight to Almetia**.
-
-Repeated clips on the same page are idempotent and attach new highlights directly to the existing document.
+- `Command+Shift+H` (`Alt+Shift+H` on Windows/Linux): Save the active page and selected text immediately in the background.
+- `Command+Shift+S` (`Alt+Shift+S` on Windows/Linux): Open the Almetia sidepanel or Firefox sidebar.
+- Right-click any page or selection for **Save page to Almetia**, **Save highlight to Almetia**, **Save as Standalone Highlight**, or **Open Almetia Sidepanel**.

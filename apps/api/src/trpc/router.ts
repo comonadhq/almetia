@@ -1999,7 +1999,7 @@ export const appRouter = createTRPCRouter({
           tool: "documents_list",
           title: "List Documents",
           description:
-            "Lists Documents in the active Space, newest update first, filtered by readingStatus, brainStatus, and kind. Set excludeDiscarded to drop discarded Documents. Pass nextCursor back as cursor to read the next page.",
+            "Lists Documents in the active Space, newest update first, filtered by readingStatus, brainStatus, kind, and optional canonical url lookup. Set excludeDiscarded to drop discarded Documents. Pass nextCursor back as cursor to read the next page.",
           readOnly: true,
         },
         scope: "documents:read",
@@ -2018,14 +2018,33 @@ export const appRouter = createTRPCRouter({
             message: "Invalid Document list cursor",
           });
         }
+        const canonicalLookupUrl =
+          input.url !== undefined ? tryCanonicalizeUrl(input.url) : null;
+        if (input.url !== undefined && canonicalLookupUrl === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid URL",
+          });
+        }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-            Effect.promise(() => {
+            Effect.promise(async () => {
               const conditions = [
                 eq(documents.spaceId, ctx.principal.spaceId),
                 isNull(documents.deletedAt),
               ];
+              if (canonicalLookupUrl !== null) {
+                const matched = await findDocumentByCanonicalUrl(
+                  tx,
+                  ctx.principal.spaceId,
+                  canonicalLookupUrl,
+                );
+                if (matched === undefined) {
+                  return [];
+                }
+                conditions.push(eq(documents.id, matched.id));
+              }
               if (input.readingStatus !== undefined) {
                 conditions.push(
                   eq(documents.readingStatus, input.readingStatus),

@@ -1,0 +1,835 @@
+import { describe, expect, test } from "bun:test";
+import { JSDOM } from "jsdom";
+import {
+  captureTabDomAndMediaViaScripting,
+  createBackgroundController,
+} from "./background";
+import type { ExtensionConfig, FetchLike } from "./lib/clipper";
+import {
+  createMemoryPayloadStore,
+  OFFLINE_QUEUE_ALARM_NAME,
+  readOfflineQueue,
+} from "./lib/offline-queue";
+
+function createFakeBackgroundEnv(initialConfig?: ExtensionConfig) {
+  const storageMap = new Map<string, unknown>();
+  if (initialConfig !== undefined) {
+    storageMap.set("almetia_clipper_config_v1", initialConfig);
+  }
+  const storage: WebExtStorageArea = {
+    async get(keys) {
+      const out: Record<string, unknown> = {};
+      if (typeof keys === "string") {
+        if (storageMap.has(keys)) out[keys] = storageMap.get(keys);
+      } else if (Array.isArray(keys)) {
+        for (const k of keys) {
+          if (storageMap.has(k)) out[k] = storageMap.get(k);
+        }
+      }
+      return out;
+    },
+    async set(items) {
+      for (const [k, v] of Object.entries(items)) storageMap.set(k, v);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) storageMap.delete(k);
+    },
+  };
+
+  const alarmsCreated: string[] = [];
+  const alarmsCleared: string[] = [];
+  const badgeTexts: string[] = [];
+  const menusCreated: string[] = [];
+  const injectedFiles: string[] = [];
+  const tabMessages: unknown[] = [];
+  let sidepanelOpened = false;
+
+  const api: WebExtApi = {
+    storage: { local: storage },
+    tabs: {
+      query: async () => [
+        {
+          id: 7,
+          windowId: 3,
+          url: "https://example.invalid/post/",
+          title: "Post",
+        },
+      ],
+      sendMessage: async (_tabId, message) => {
+        tabMessages.push(message);
+        return { ok: true };
+      },
+    },
+    scripting: {
+      executeScript: async (injection) => {
+        if ("files" in injection) {
+          injectedFiles.push(...injection.files);
+          return [];
+        }
+        return [];
+      },
+    },
+    contextMenus: {
+      removeAll: async () => {},
+      create: (props) => {
+        menusCreated.push(props.id);
+      },
+      onClicked: { addListener: () => {} },
+    },
+    commands: { onCommand: { addListener: () => {} } },
+    action: {
+      setBadgeText: async (d) => {
+        badgeTexts.push(d.text);
+      },
+      setBadgeBackgroundColor: async () => {},
+    },
+    alarms: {
+      create: async (name) => {
+        alarmsCreated.push(name);
+      },
+      clear: async (name) => {
+        if (name !== undefined) alarmsCleared.push(name);
+        return true;
+      },
+      onAlarm: { addListener: () => {} },
+    },
+    sidePanel: {
+      open: async () => {
+        sidepanelOpened = true;
+      },
+    },
+    identity: {
+      getRedirectURL: (path?: string) =>
+        `https://ext-test.chromiumapp.org/${path ?? ""}`,
+      launchWebAuthFlow: async ({ url }) => {
+        const parsed = new URL(url);
+        const state = parsed.searchParams.get("state") ?? "";
+        const redirectUri =
+          parsed.searchParams.get("redirect_uri") ??
+          "https://ext-test.chromiumapp.org/almetia";
+        return `${redirectUri}?code=alm_ext_503reconnect00000000000000000000&state=${encodeURIComponent(state)}`;
+      },
+    },
+    runtime: {
+      onInstalled: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+  };
+
+  return {
+    api,
+    storage,
+    alarmsCreated,
+    alarmsCleared,
+    badgeTexts,
+    menusCreated,
+    injectedFiles,
+    tabMessages,
+    getSidepanelOpened: () => sidepanelOpened,
+  };
+}
+
+const VALID_CONFIG: ExtensionConfig = {
+  apiBaseUrl: "https://api.almetia.com",
+  token: "alm_pat_bg_test_token",
+  expiresAt: "2027-06-01T00:00:00.000Z",
+  authStatus: "valid",
+};
+
+describe("MV3 background controller [criterion:B10-QUEUE-1] [criterion:B10-HIGHLIGHT-1] [control:b10-background-controller]", () => {
+  test("queues page_as_seen offline on network failure, schedules alarms, and flushes cleanly on alarm wake", async () => {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const payloadStore = createMemoryPayloadStore();
+    let online = false;
+    let captureAttempts = 0;
+
+    const fakeFetch: FetchLike = async (url) => {
+      if (!online) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.endsWith("/v1/captures/page")) {
+        captureAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            captureEventId: "11111111-1111-4111-8111-111111111111",
+            documentId: "22222222-2222-4222-8222-222222222222",
+            uploadId: "33333333-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    let now = 1_700_000_000_000;
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      nowMs: () => now,
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Offline page body</p></article>",
+          htmlByteSize: 44,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    await controller.registerContextMenus();
+    expect(env.menusCreated).toEqual([
+      "almetia-save-page",
+      "almetia-save-highlight",
+      "almetia-save-standalone",
+      "almetia-open-sidepanel",
+    ]);
+
+    const offlineRes = await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://example.invalid/post/",
+      title: "Offline Post",
+      mode: "page_as_seen",
+    });
+    expect(offlineRes?.ok).toBe(true);
+    expect(offlineRes?.queuedOffline).toBe(true);
+    expect(env.badgeTexts).toContain("QUE");
+    expect(env.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
+    expect((await readOfflineQueue(env.storage)).length).toBe(1);
+
+    online = true;
+    now += 60_000;
+    await controller.handleAlarm({ name: OFFLINE_QUEUE_ALARM_NAME });
+    expect(captureAttempts).toBe(1);
+    expect((await readOfflineQueue(env.storage)).length).toBe(0);
+    expect(env.alarmsCleared).toContain(OFFLINE_QUEUE_ALARM_NAME);
+  });
+
+  test("auto-saves unsaved page with chained Highlight, looks up saved page with content script injection, and opens sidepanel", async () => {
+    const env = createFakeBackgroundEnv(VALID_CONFIG);
+    const payloadStore = createMemoryPayloadStore();
+    const docId = "44444444-4444-4444-8444-444444444444";
+
+    const fakeFetch: FetchLike = async (url) => {
+      if (url.includes("/v1/documents?url=")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                id: docId,
+                title: "Post",
+                canonicalUrl: "https://example.invalid/post",
+                readingStatus: "inbox",
+                fetchStatus: "ready",
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/documents/detail")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: docId,
+              title: "Post",
+              canonicalUrl: "https://example.invalid/post",
+              readingStatus: "inbox",
+              fetchStatus: "ready",
+            },
+            highlights: [
+              {
+                id: "hl-99",
+                text: "Key passage",
+                note: null,
+                color: "amber",
+                createdAt: "2026-12-08T20:00:00.000Z",
+              },
+            ],
+            assignedProjects: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "hl-new",
+              documentId: docId,
+              text: "Fresh quote",
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: fakeFetch,
+    });
+
+    const hlRes = await controller.handleMessage({
+      type: "almetia:create_highlight",
+      tabId: 7,
+      url: "https://example.invalid/post/",
+      text: "Fresh quote",
+    });
+    expect(hlRes).toMatchObject({
+      ok: true,
+      documentId: docId,
+      highlightId: "hl-new",
+    });
+
+    const lookup = await controller.handleMessage({
+      type: "almetia:lookup_page",
+      tabId: 7,
+      url: "https://example.invalid/post/",
+      injectHighlights: true,
+    });
+    expect(lookup?.ok).toBe(true);
+    expect(env.injectedFiles).toEqual(["content-highlights.js"]);
+    expect(env.tabMessages).toEqual([
+      {
+        type: "almetia:render_highlights",
+        highlights: [
+          { id: "hl-99", text: "Key passage", note: null, color: "amber" },
+        ],
+      },
+    ]);
+
+    await controller.handleCommand("open-sidepanel", { id: 7, windowId: 3 });
+    expect(env.getSidepanelOpened()).toBe(true);
+  });
+
+  test("derives portalUrl from resolved capture detail documentId and preserves captureEventId on post-submit highlight failure", async () => {
+    const captureId = "11111111-1111-4111-8111-111111111111";
+    const docId = "22222222-2222-4222-8222-222222222222";
+    const env = createFakeBackgroundEnv({
+      apiBaseUrl: "https://api.almetia.com",
+      portalBaseUrl: "https://app.almetia.com",
+      token: "alm_pat_bg_f13",
+    });
+    const payloadStore = createMemoryPayloadStore();
+
+    let failHighlight = false;
+    const fakeFetch: FetchLike = async (url) => {
+      if (url.endsWith("/v1/captures/page")) {
+        return new Response(
+          JSON.stringify({
+            captureEventId: captureId,
+            documentId: null,
+            uploadId: "33333333-3333-4333-8333-333333333333",
+            mode: "page_as_seen",
+            duplicate: false,
+            jobQueued: true,
+            resolvedToInbox: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/captures/detail")) {
+        return new Response(
+          JSON.stringify({
+            capture: {
+              id: captureId,
+              provider: "web_clip",
+              state: "completed",
+              resultDocumentId: docId,
+              errorCode: null,
+              errorMessage: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/highlights")) {
+        if (failHighlight) {
+          throw new TypeError("Failed to fetch");
+        }
+        return new Response(
+          JSON.stringify({
+            highlight: {
+              id: "hl-resolved",
+              documentId: docId,
+              text: "Quote",
+              note: null,
+            },
+            deduplicated: false,
+            recallCardCreated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected ${url}`);
+    };
+
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: fakeFetch,
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Body</p></article>",
+          htmlByteSize: 33,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    const okRes = await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://example.invalid/resolved/",
+      mode: "page_as_seen",
+      selectionText: "Quote",
+    });
+    expect(okRes).toMatchObject({
+      ok: true,
+      documentId: docId,
+      portalUrl: `https://app.almetia.com/documents/${docId}`,
+    });
+
+    failHighlight = true;
+    await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://example.invalid/resolved/",
+      mode: "page_as_seen",
+      selectionText: "Quote 2",
+    });
+    const queue = await readOfflineQueue(env.api.storage.local);
+    expect(queue.length).toBe(1);
+    expect(queue[0]?.captureEventId).toBe(captureId);
+    expect(queue[0]?.status).toBe("polling");
+    expect(queue[0]?.payloadBlobKey).toBeNull();
+  });
+
+  test("never flushes Space A queued captures into Space B after account switch", async () => {
+    const env = createFakeBackgroundEnv({
+      apiBaseUrl: "https://api.almetia.com",
+      token: "alm_pat_space_a",
+      spaceName: "Space A",
+    });
+    const payloadStore = createMemoryPayloadStore();
+
+    let captureAuthHeaders: string[] = [];
+    const controllerA = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Private to Space A</p></article>",
+          htmlByteSize: 43,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    await controllerA.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://private-a.example.invalid/doc",
+      mode: "page_as_seen",
+    });
+    const queuedByA = await readOfflineQueue(env.api.storage.local);
+    expect(queuedByA.length).toBe(1);
+
+    await env.api.storage.local.set({
+      almetia_clipper_config_v1: {
+        apiBaseUrl: "https://api.almetia.com",
+        token: "alm_pat_space_b",
+        spaceName: "Space B",
+        spaceId: "22222222-2222-4222-8222-222222222222",
+      },
+    });
+
+    const controllerB = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (url.endsWith("/v1/captures/page")) {
+          captureAuthHeaders.push(headers.get("Authorization") ?? "");
+          return new Response(
+            JSON.stringify({
+              captureEventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              documentId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+              uploadId: null,
+              mode: "page_as_seen",
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      },
+    });
+
+    await controllerB.handleFlushQueue(true);
+    expect(captureAuthHeaders).toEqual([]);
+  });
+
+  test("preserves Space A offline queue across PKCE reconnect 503 on /v1/space/me and flushes once Space resolves", async () => {
+    const spaceAId = "11111111-1111-4111-8111-111111111111";
+    const env = createFakeBackgroundEnv({
+      apiBaseUrl: "https://api.almetia.com",
+      portalBaseUrl: "https://app.almetia.com",
+      token: "alm_pat_space_a_expired",
+      spaceId: spaceAId,
+      spaceName: "Space A",
+    });
+    const payloadStore = createMemoryPayloadStore();
+
+    let phase: "offline" | "expired" | "space_503" | "space_ok" = "offline";
+    const captureAuthHeaders: string[] = [];
+
+    const controller = createBackgroundController({
+      api: env.api,
+      payloadStore,
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (url.endsWith("/v1/extension/token")) {
+          return new Response(
+            JSON.stringify({
+              token: "alm_pat_space_a_fresh",
+              tokenId: "aaaaaaaa-1111-4111-8111-111111111111",
+              expiresAt: "2027-06-01T00:00:00.000Z",
+              scopes: [
+                "capture:write",
+                "documents:read",
+                "documents:write",
+                "highlights:read",
+                "highlights:write",
+                "projects:read",
+                "projects:write",
+                "space:read",
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/space/me")) {
+          if (phase === "space_503") {
+            return new Response(
+              JSON.stringify({ error: { message: "Service unavailable" } }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              id: spaceAId,
+              name: "Space A",
+              inboxSlug: "abcdefghjk",
+              plan: "pro",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/projects")) {
+          return new Response(JSON.stringify({ projects: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/v1/captures/page")) {
+          if (phase === "offline") {
+            throw new TypeError("Failed to fetch");
+          }
+          if (phase === "expired") {
+            return new Response(
+              JSON.stringify({ error: { message: "Invalid token" } }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            );
+          }
+          captureAuthHeaders.push(headers.get("Authorization") ?? "");
+          return new Response(
+            JSON.stringify({
+              captureEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+              documentId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+              uploadId: null,
+              mode: "page_as_seen",
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      },
+      captureTabDomAndMedia: async () => ({
+        snapshot: {
+          mode: "page_as_seen",
+          html: "<article><p>Offline capture for Space A</p></article>",
+          htmlByteSize: 52,
+          candidateImageUrls: [],
+          truncatedToUrlOnly: false,
+        },
+        fetchedImages: [],
+      }),
+    });
+
+    await controller.handleMessage({
+      type: "almetia:clip_page",
+      tabId: 7,
+      url: "https://space-a.example.invalid/article",
+      mode: "page_as_seen",
+    });
+    const queued = await readOfflineQueue(env.api.storage.local);
+    expect(queued).toHaveLength(1);
+    const blobKey = queued[0]?.payloadBlobKey ?? null;
+    expect(blobKey).not.toBeNull();
+
+    phase = "expired";
+    await controller.handleFlushQueue(true);
+    expect((await readOfflineQueue(env.api.storage.local))[0]?.status).toBe(
+      "paused_auth",
+    );
+
+    phase = "space_503";
+    env.alarmsCreated.length = 0;
+    const authRes = await controller.handleMessage({
+      type: "almetia:authenticate",
+      apiBaseUrl: "https://api.almetia.com",
+      portalBaseUrl: "https://app.almetia.com",
+      browser: "chrome",
+    });
+    expect(authRes).toMatchObject({ ok: true });
+
+    const queueAfter503 = await readOfflineQueue(env.api.storage.local);
+    expect(queueAfter503).toHaveLength(1);
+    expect(queueAfter503[0]?.status).toBe("paused_auth");
+    expect(
+      blobKey !== null ? await payloadStore.get(blobKey) : null,
+    ).not.toBeNull();
+    expect(captureAuthHeaders).toEqual([]);
+    expect(env.alarmsCreated).toContain(OFFLINE_QUEUE_ALARM_NAME);
+
+    phase = "space_ok";
+    const recovered = await controller.handleFlushQueue(false);
+    expect(recovered.completed).toBe(1);
+    expect(recovered.remaining).toBe(0);
+    expect(captureAuthHeaders).toEqual(["Bearer alm_pat_space_a_fresh"]);
+  });
+
+  test("aborts stalled image headers and bodies within the DOM capture deadline and still returns captured HTML", async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body><article><p>Article text</p><img src="https://slow.example.invalid/hung-headers.png" /><img src="https://slow.example.invalid/hung-body.png" /><img src="https://fast.example.invalid/ok.png" /></article></body></html>`,
+      { url: "https://example.invalid/article" },
+    );
+    const prevDocument = Reflect.get(globalThis, "document");
+    const prevElement = Reflect.get(globalThis, "Element");
+    const prevFetch = globalThis.fetch;
+    let abortedSignals = 0;
+    const okBytes = new Uint8Array([137, 80, 78, 71]);
+
+    Reflect.set(globalThis, "document", dom.window.document);
+    Reflect.set(globalThis, "Element", dom.window.Element);
+    Reflect.set(globalThis, "fetch", (url: unknown, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/ok.png")) {
+        return Promise.resolve(new Response(okBytes, { status: 200 }));
+      }
+      if (target.endsWith("/hung-body.png")) {
+        if (init?.signal !== undefined && init.signal !== null) {
+          init.signal.addEventListener("abort", () => {
+            abortedSignals += 1;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          arrayBuffer: () => new Promise<ArrayBuffer>(() => {}),
+        });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        if (init?.signal !== undefined && init.signal !== null) {
+          init.signal.addEventListener("abort", () => {
+            abortedSignals += 1;
+            reject(new Error("Aborted"));
+          });
+        }
+      });
+    });
+
+    try {
+      const env = createFakeBackgroundEnv();
+      const apiWithEval: WebExtApi = {
+        ...env.api,
+        scripting: {
+          async executeScript(injection) {
+            if ("func" in injection && injection.args !== undefined) {
+              const res = await injection.func(...injection.args);
+              return [{ result: res }];
+            }
+            return [];
+          },
+        },
+      };
+
+      const outcome = await Promise.race([
+        captureTabDomAndMediaViaScripting(
+          apiWithEval,
+          7,
+          "https://example.invalid/article",
+          { imageFetchTimeoutMs: 40, imageCaptureBudgetMs: 120 },
+        ),
+        new Promise<"timed_out">((resolve) =>
+          setTimeout(() => resolve("timed_out"), 250),
+        ),
+      ]);
+
+      expect(abortedSignals).toBe(2);
+      expect(outcome).not.toBe("timed_out");
+      if (outcome !== "timed_out") {
+        expect(outcome).not.toBeNull();
+        expect(outcome?.snapshot.html).toContain("Article text");
+        expect(outcome?.snapshot.candidateImageUrls).toEqual([
+          "https://slow.example.invalid/hung-headers.png",
+          "https://slow.example.invalid/hung-body.png",
+          "https://fast.example.invalid/ok.png",
+        ]);
+        expect(outcome?.fetchedImages).toEqual([
+          {
+            sourceUrl: "https://fast.example.invalid/ok.png",
+            bytes: okBytes,
+          },
+        ]);
+      }
+    } finally {
+      Reflect.set(globalThis, "document", prevDocument);
+      Reflect.set(globalThis, "Element", prevElement);
+      Reflect.set(globalThis, "fetch", prevFetch);
+    }
+  });
+
+  test("falls back to url_only for Page A when the tab navigates to same-origin Page B before DOM capture runs", async () => {
+    const domPageB = new JSDOM(
+      `<!doctype html><html><body><article><p>Page B private content</p><img src="/secret.png" /></article></body></html>`,
+      { url: "https://example.invalid/page-b" },
+    );
+    const domPageAHash = new JSDOM(
+      `<!doctype html><html><body><article><p>Page A content</p></article></body></html>`,
+      { url: "https://example.invalid/page-a#section-2" },
+    );
+    const prevDocument = Reflect.get(globalThis, "document");
+    const prevElement = Reflect.get(globalThis, "Element");
+    const prevFetch = globalThis.fetch;
+    let imageFetchAttempts = 0;
+
+    Reflect.set(globalThis, "document", domPageB.window.document);
+    Reflect.set(globalThis, "Element", domPageB.window.Element);
+    Reflect.set(globalThis, "fetch", () => {
+      imageFetchAttempts += 1;
+      return Promise.reject(new Error("Should not fetch Page B images"));
+    });
+
+    try {
+      const env = createFakeBackgroundEnv({
+        apiBaseUrl: "https://api.almetia.com",
+        portalBaseUrl: "https://app.almetia.com",
+        token: "alm_pat_nav_check",
+      });
+      const apiWithEval: WebExtApi = {
+        ...env.api,
+        scripting: {
+          async executeScript(injection) {
+            if ("func" in injection && injection.args !== undefined) {
+              const res = await injection.func(...injection.args);
+              return [{ result: res }];
+            }
+            return [];
+          },
+        },
+      };
+
+      const capturedBodies: Record<string, unknown>[] = [];
+      const fakeFetch: FetchLike = async (url, init) => {
+        if (url.endsWith("/v1/captures/page")) {
+          const parsed: unknown = JSON.parse(String(init?.body ?? "{}"));
+          if (typeof parsed === "object" && parsed !== null) {
+            capturedBodies.push(Object.fromEntries(Object.entries(parsed)));
+          }
+          return new Response(
+            JSON.stringify({
+              captureEventId: "11111111-1111-4111-8111-111111111111",
+              documentId: "22222222-2222-4222-8222-222222222222",
+              uploadId: null,
+              mode: "url_only",
+              duplicate: false,
+              jobQueued: true,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected ${url}`);
+      };
+
+      const controller = createBackgroundController({
+        api: apiWithEval,
+        payloadStore: createMemoryPayloadStore(),
+        fetchImpl: fakeFetch,
+      });
+
+      const res = await controller.handleMessage({
+        type: "almetia:clip_page",
+        tabId: 7,
+        url: "https://example.invalid/page-a",
+        title: "Page A",
+        mode: "page_as_seen",
+      });
+
+      expect(res).toMatchObject({ ok: true, mode: "url_only" });
+      expect(capturedBodies).toHaveLength(1);
+      expect(capturedBodies[0]).toMatchObject({
+        url: "https://example.invalid/page-a",
+        title: "Page A",
+        mode: "url_only",
+      });
+      expect(capturedBodies[0]?.html).toBeUndefined();
+      expect(imageFetchAttempts).toBe(0);
+
+      Reflect.set(globalThis, "document", domPageAHash.window.document);
+      Reflect.set(globalThis, "Element", domPageAHash.window.Element);
+
+      const sameDoc = await captureTabDomAndMediaViaScripting(
+        apiWithEval,
+        7,
+        "https://example.invalid/page-a",
+      );
+      expect(sameDoc).not.toBeNull();
+      expect(sameDoc?.snapshot.html).toContain("Page A content");
+    } finally {
+      Reflect.set(globalThis, "document", prevDocument);
+      Reflect.set(globalThis, "Element", prevElement);
+      Reflect.set(globalThis, "fetch", prevFetch);
+    }
+  });
+});
