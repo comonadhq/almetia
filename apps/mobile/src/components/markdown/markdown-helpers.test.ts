@@ -6,6 +6,7 @@ import { GEIST_MOBILE_TOKENS } from "@/theme/geist-tokens.generated";
 import {
   buildMobileTiptapWebViewHtml,
   buildWebViewCommandScript,
+  collectMarkdownDefinitions,
   detectLossyMarkdown,
   extractClozePlaceholders,
   formatLossyMarkdownNotice,
@@ -293,5 +294,22 @@ describe("B13 mobile Markdown AST and WebView Tiptap helpers [control:b13-mobile
         ]);
       }
     }
+  });
+
+  test("collects Markdown link and image reference definitions including nested blocks [criterion:B13-MD-1]", () => {
+    const ast = parseMobileMarkdownAst(
+      [
+        "Read the [guide][ref] and ![chart][img] plus [bad][evil].",
+        "",
+        "[ref]: https://almetia.com/guide",
+        "[REF]: https://duplicate.example/ignored",
+        `[img]: almetia-media:${MEDIA_UUID}`,
+        "[evil]: javascript:alert(1)",
+      ].join("\n"),
+    );
+    const defs = collectMarkdownDefinitions(ast);
+    expect(defs.get("ref")).toBe("https://almetia.com/guide");
+    expect(defs.get("img")).toBe(`almetia-media:${MEDIA_UUID}`);
+    expect(transformMarkdownUrl(defs.get("evil") ?? "")).toBe("");
   });
 });

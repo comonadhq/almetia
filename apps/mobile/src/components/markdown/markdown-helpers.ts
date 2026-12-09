@@ -1,5 +1,5 @@
 import { parseMediaRef } from "@almetia/schemas";
-import type { PhrasingContent, Root } from "mdast";
+import type { PhrasingContent, Root, RootContent } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
@@ -455,6 +455,32 @@ export function parseMobileMarkdownAst(source: string): Root {
     extensions: [gfm()],
     mdastExtensions: [gfmFromMarkdown()],
   });
+}
+
+export function collectMarkdownDefinitions(
+  root: Root,
+): ReadonlyMap<string, string> {
+  const definitions = new Map<string, string>();
+  const visit = (nodes: readonly RootContent[]): void => {
+    for (const node of nodes) {
+      if (node.type === "definition") {
+        const key = node.identifier.toLowerCase();
+        if (!definitions.has(key)) {
+          definitions.set(key, node.url);
+        }
+      } else if (node.type === "blockquote") {
+        visit(node.children);
+      } else if (node.type === "list") {
+        for (const item of node.children) {
+          visit(item.children);
+        }
+      } else if (node.type === "footnoteDefinition") {
+        visit(node.children);
+      }
+    }
+  };
+  visit(root.children);
+  return definitions;
 }
 
 export function parseInlineMarkdownPhrasing(

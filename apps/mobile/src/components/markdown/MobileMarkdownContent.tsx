@@ -27,6 +27,7 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import { resolveVerifiedCachedMediaUri } from "@/lib/mobile-media";
 import { useMobileTheme } from "@/theme/theme-context";
 import {
+  collectMarkdownDefinitions,
   extractClozePlaceholders,
   type MobileAlmetiaLink,
   type MobileMarkdownClozeMode,
@@ -84,6 +85,8 @@ export function MobileMarkdownContent({
       ),
     [markdown, preparedCloze],
   );
+
+  const definitions = useMemo(() => collectMarkdownDefinitions(ast), [ast]);
 
   const handleLinkPress = useCallback(
     (rawUrl: string) => {
@@ -261,9 +264,42 @@ export function MobileMarkdownContent({
             </Text>
           );
         }
-        case "image": {
-          const imageNode: MdastImage = node;
-          const altLabel = imageNode.alt?.trim() || "Image";
+        case "linkReference": {
+          const rawUrl = definitions.get(node.identifier.toLowerCase()) ?? "";
+          const safe = transformMarkdownUrl(rawUrl);
+          if (safe.length === 0) {
+            return (
+              <Text key={key}>
+                {renderInline(node.children, key, allowCloze)}
+              </Text>
+            );
+          }
+          const isAlmetia = parseAlmetiaMarkdownUri(safe) !== null;
+          return (
+            <Text
+              key={key}
+              accessibilityRole="link"
+              onPress={() => handleLinkPress(safe)}
+              style={[
+                styles.link,
+                {
+                  color: tokens.colors.accent,
+                  ...(isAlmetia
+                    ? {
+                        backgroundColor: tokens.colors.surfaceRaised,
+                        fontWeight: "600" as const,
+                      }
+                    : {}),
+                },
+              ]}
+            >
+              {renderInline(node.children, key, allowCloze)}
+            </Text>
+          );
+        }
+        case "image":
+        case "imageReference": {
+          const altLabel = node.alt?.trim() || "Image";
           return (
             <Text
               key={key}
@@ -279,6 +315,15 @@ export function MobileMarkdownContent({
             </Text>
           );
         }
+        case "footnoteReference":
+          return (
+            <Text
+              key={key}
+              style={[styles.mediaInlineBadge, { color: tokens.colors.accent }]}
+            >
+              {`[${node.label ?? node.identifier}]`}
+            </Text>
+          );
         default: {
           if ("value" in node && typeof node.value === "string") {
             return <Text key={key}>{node.value}</Text>;
@@ -397,8 +442,23 @@ export function MobileMarkdownContent({
       }
       case "paragraph": {
         const p: Paragraph = node;
-        if (p.children.length === 1 && p.children[0]?.type === "image") {
-          return renderStandaloneImage(p.children[0], key);
+        const sole = p.children.length === 1 ? p.children[0] : undefined;
+        if (sole?.type === "image") {
+          return renderStandaloneImage(sole, key);
+        }
+        if (sole?.type === "imageReference") {
+          const resolvedUrl =
+            definitions.get(sole.identifier.toLowerCase()) ?? "";
+          if (resolvedUrl.length > 0) {
+            return renderStandaloneImage(
+              {
+                type: "image",
+                url: resolvedUrl,
+                alt: sole.alt ?? null,
+              },
+              key,
+            );
+          }
         }
         return (
           <Text
@@ -550,6 +610,28 @@ export function MobileMarkdownContent({
           </ScrollView>
         );
       }
+      case "footnoteDefinition":
+        return (
+          <View
+            key={key}
+            style={[
+              styles.blockquote,
+              { borderLeftColor: tokens.colors.border },
+            ]}
+          >
+            <Text
+              style={[
+                styles.imagePlaceholderSub,
+                { color: tokens.colors.textMuted },
+              ]}
+            >
+              {`[${node.label ?? node.identifier}]`}
+            </Text>
+            {node.children.map((child, idx) =>
+              renderBlock(child, `${key}-fn-${idx}`),
+            )}
+          </View>
+        );
       case "thematicBreak":
         return (
           <View
