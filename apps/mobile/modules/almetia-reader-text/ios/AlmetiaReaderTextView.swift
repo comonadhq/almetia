@@ -1,26 +1,26 @@
 import ExpoModulesCore
 import UIKit
 
-private struct ReaderBlockStyle {
+private struct ReaderBlockStyle: Equatable {
   let kind: String
   let level: Int
   let startOffset: Int
   let endOffset: Int
 }
 
-private struct ReaderHighlightSpan {
+private struct ReaderHighlightSpan: Equatable {
   let startOffset: Int
   let endOffset: Int
   let color: String
 }
 
-private struct ReaderMatchSpan {
+private struct ReaderMatchSpan: Equatable {
   let startOffset: Int
   let endOffset: Int
   let active: Bool
 }
 
-private struct ReaderMediaSlot {
+private struct ReaderMediaSlot: Equatable {
   let id: String
   let mediaId: String
   let anchorOffset: Int
@@ -123,7 +123,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   }
 
   func setBlocks(_ rawBlocks: [[String: Any]]) {
-    blocks = rawBlocks.compactMap { item in
+    let next: [ReaderBlockStyle] = rawBlocks.compactMap { item in
       guard
         let kind = item["kind"] as? String,
         let start = Self.intValue(item["startOffset"]),
@@ -132,11 +132,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       let level = Self.intValue(item["level"]) ?? 2
       return ReaderBlockStyle(kind: kind, level: level, startOffset: start, endOffset: end)
     }
+    if next == blocks { return }
+    blocks = next
     renderAttributedText(resetScroll: false)
   }
 
   func setHighlights(_ rawHighlights: [[String: Any]]) {
-    highlights = rawHighlights.compactMap { item in
+    let next: [ReaderHighlightSpan] = rawHighlights.compactMap { item in
       guard
         let start = Self.intValue(item["startOffset"]),
         let end = Self.intValue(item["endOffset"])
@@ -144,11 +146,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       let color = (item["color"] as? String) ?? "amber"
       return ReaderHighlightSpan(startOffset: start, endOffset: end, color: color)
     }
+    if next == highlights { return }
+    highlights = next
     renderAttributedText(resetScroll: false)
   }
 
   func setMatches(_ rawMatches: [[String: Any]]) {
-    matches = rawMatches.compactMap { item in
+    let next: [ReaderMatchSpan] = rawMatches.compactMap { item in
       guard
         let start = Self.intValue(item["startOffset"]),
         let end = Self.intValue(item["endOffset"])
@@ -156,11 +160,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       let active = (item["active"] as? Bool) ?? false
       return ReaderMatchSpan(startOffset: start, endOffset: end, active: active)
     }
+    if next == matches { return }
+    matches = next
     renderAttributedText(resetScroll: false)
   }
 
   func setMedia(_ rawMedia: [[String: Any]]) {
-    media = rawMedia.compactMap { item in
+    let next: [ReaderMediaSlot] = rawMedia.compactMap { item in
       guard
         let id = item["id"] as? String,
         let mediaId = item["mediaId"] as? String,
@@ -184,6 +190,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
         state: state
       )
     }
+    if next == media { return }
+    media = next
     renderAttributedText(resetScroll: false)
   }
 
@@ -393,7 +401,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     } else {
       let maxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
       textView.contentOffset = CGPoint(x: 0.0, y: min(previousOffset.y, maxOffsetY))
-      if previousSelection.location + previousSelection.length <= attributed.length {
+      if previousSelection.location != NSNotFound && previousSelection.location + previousSelection.length <= attributed.length {
         textView.selectedRange = previousSelection
       }
     }
@@ -566,8 +574,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private static func normalizeLocalFilePath(_ raw: String) -> String? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return nil }
-    if trimmed.hasPrefix("file://"), let url = URL(string: trimmed) {
-      return url.path
+    if trimmed.hasPrefix("file://") {
+      return URL(string: trimmed)?.path
     }
     return trimmed
   }

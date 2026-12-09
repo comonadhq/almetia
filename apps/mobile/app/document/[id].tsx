@@ -36,6 +36,7 @@ import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   buildNativeReaderMediaProps,
+  drainPendingMediaDeletes,
   ensureDocumentMediaCached,
 } from "@/lib/mobile-media";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
@@ -220,6 +221,9 @@ export default function MobileDocumentReaderScreen() {
     store.touchDocumentSnapshot(pinnedTarget);
     return () => {
       store.setPinnedDocumentId(null);
+      void drainPendingMediaDeletes(store, createExpoMediaFileBackend()).catch(
+        () => undefined,
+      );
     };
   }, [documentId, isFocused, view.authorized]);
 
@@ -253,6 +257,10 @@ export default function MobileDocumentReaderScreen() {
         switch (outcome.kind) {
           case "cached":
           case "fetched":
+            void drainPendingMediaDeletes(
+              getMobileSpaceStore(),
+              createExpoMediaFileBackend(),
+            ).catch(() => undefined);
             reloadView();
             break;
           case "auth_required":
@@ -312,12 +320,13 @@ export default function MobileDocumentReaderScreen() {
     view.snapshot,
   ]);
 
+  const snapshotMarkdown = view.snapshot?.markdown_content ?? null;
   const projection = useMemo(() => {
-    if (view.snapshot === null) return null;
-    return projectMarkdownToReaderText(view.snapshot.markdown_content);
-  }, [view.snapshot]);
+    if (snapshotMarkdown === null) return null;
+    return projectMarkdownToReaderText(snapshotMarkdown);
+  }, [snapshotMarkdown]);
 
-  const mediaSlots = projection?.media ?? [];
+  const mediaSlots = useMemo(() => projection?.media ?? [], [projection]);
   const nativeMedia = useMemo(
     () =>
       buildNativeReaderMediaProps(mediaSlots, view.media, {
@@ -377,6 +386,16 @@ export default function MobileDocumentReaderScreen() {
     if (projection === null || findQuery.trim().length === 0) return [];
     return findReaderMatches(projection.plainText, findQuery);
   }, [findQuery, projection]);
+
+  const matchSpans = useMemo(
+    () =>
+      matches.map((match, idx) => ({
+        startOffset: match.startOffset,
+        endOffset: match.endOffset,
+        active: idx === activeMatchIndex % Math.max(1, matches.length),
+      })),
+    [activeMatchIndex, matches],
+  );
 
   const resolvedHighlights = useMemo(() => {
     const items: ResolvedMobileHighlightItem[] = [];
@@ -529,7 +548,10 @@ export default function MobileDocumentReaderScreen() {
     [activeMatchIndex, jumpToOffset, matches],
   );
 
-  const downloadMeta = describeDownloadState(view.downloadState, scheme);
+  const downloadMeta = describeDownloadState(
+    view.downloadState,
+    palette.colorScheme,
+  );
   const progressPercent = Math.round(progressValue * 100);
 
   if (!view.authorized) {
@@ -765,11 +787,7 @@ export default function MobileDocumentReaderScreen() {
           media={nativeMedia}
           mediaSlots={projection.media}
           highlights={resolvedHighlights.spans}
-          matches={matches.map((match, idx) => ({
-            startOffset: match.startOffset,
-            endOffset: match.endOffset,
-            active: idx === activeMatchIndex % Math.max(1, matches.length),
-          }))}
+          matches={matchSpans}
           scrollRequest={scrollRequest}
           initialProgress={initialProgress}
           preferences={preferences}

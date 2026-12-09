@@ -146,18 +146,24 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     return map;
   }, [mediaById, mediaSlots]);
 
+  const nativeBlocks = useMemo(
+    () =>
+      blocks.map((block) => ({
+        kind: block.kind,
+        ...(block.level !== undefined ? { level: block.level } : {}),
+        startOffset: block.startOffset,
+        endOffset: block.endOffset,
+      })),
+    [blocks],
+  );
+
   const NativeView = getNativeReaderTextView();
   if (NativeView !== null) {
     return (
       <NativeView
         style={[styles.native, { backgroundColor: palette.background }]}
         plainText={plainText}
-        blocks={blocks.map((block) => ({
-          kind: block.kind,
-          ...(block.level !== undefined ? { level: block.level } : {}),
-          startOffset: block.startOffset,
-          endOffset: block.endOffset,
-        }))}
+        blocks={nativeBlocks}
         highlights={highlights}
         matches={matches}
         media={media}
