@@ -77,6 +77,18 @@ export function resolveTurboTestConcurrency(
   return Math.max(1, Math.floor(cpuCount));
 }
 
+export function buildUiAppTurboArgs(): readonly string[] {
+  return [
+    "bunx",
+    "--no-install",
+    "turbo",
+    "run",
+    "build",
+    "--filter=@almetia/app",
+    "--filter=@almetia/extension",
+  ];
+}
+
 export function buildTurboTestArgs(
   packages: readonly string[],
   concurrency: number = resolveTurboTestConcurrency(),
@@ -137,28 +149,18 @@ if (import.meta.main) {
     }
     case "build-ui-app": {
       const apiPort = process.env.ALMETIA_UI_SMOKE_API_PORT ?? "3602";
-      const proc = Bun.spawn(
-        [
-          "bunx",
-          "--no-install",
-          "turbo",
-          "run",
-          "build",
-          "--filter=@almetia/app",
-        ],
-        {
-          cwd: ROOT,
-          stdio: ["inherit", "inherit", "inherit"],
-          env: {
-            ...process.env,
-            NEXT_PUBLIC_SUPABASE_URL:
-              process.env.SUPABASE_URL ?? LOCAL_DEMO_SUPABASE_URL,
-            NEXT_PUBLIC_SUPABASE_ANON_KEY:
-              process.env.SUPABASE_ANON_KEY ?? LOCAL_DEMO_SUPABASE_ANON_KEY,
-            NEXT_PUBLIC_API_URL: `http://127.0.0.1:${apiPort}`,
-          },
+      const proc = Bun.spawn([...buildUiAppTurboArgs()], {
+        cwd: ROOT,
+        stdio: ["inherit", "inherit", "inherit"],
+        env: {
+          ...process.env,
+          NEXT_PUBLIC_SUPABASE_URL:
+            process.env.SUPABASE_URL ?? LOCAL_DEMO_SUPABASE_URL,
+          NEXT_PUBLIC_SUPABASE_ANON_KEY:
+            process.env.SUPABASE_ANON_KEY ?? LOCAL_DEMO_SUPABASE_ANON_KEY,
+          NEXT_PUBLIC_API_URL: `http://127.0.0.1:${apiPort}`,
         },
-      );
+      });
       process.exit(await proc.exited);
     }
     case "run-unit": {

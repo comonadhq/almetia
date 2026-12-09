@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "bun scripts/build.ts",
+    "icons:generate": "bun scripts/generate-icons.ts",
     "lint": "bunx --no-install oxlint --deny-warnings .",
+    "package": "bun scripts/package.ts",
     "test": "bun test src",
     "typecheck": "bun check --no-script"
   },
@@ -19,6 +21,7 @@
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",
+    "@resvg/resvg-wasm": "catalog:",
     "@tailwindcss/postcss": "catalog:",
     "@testing-library/dom": "catalog:",
     "@testing-library/react": "catalog:",

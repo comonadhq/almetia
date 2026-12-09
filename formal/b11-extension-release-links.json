@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "specs": ["formal/b11-extension-release-contract.md"],
+  "tests": [
+    "apps/extension/src/build.test.ts",
+    "apps/extension/src/package.test.ts",
+    "apps/web/src/app/legal.test.tsx",
+    "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+    "tooling/ci-workflow.test.ts",
+    "tooling/ci-shard.test.ts",
+    "tooling/ci-affected.test.ts",
+    "tooling/ui-controls.test.ts",
+    "tooling/ui-tokens.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B11-ICONS-1",
+      "controls": ["b11-extension-icons", "token-drift"]
+    },
+    {
+      "criterion": "B11-ICONS-2",
+      "controls": ["b11-extension-icons", "b10-multi-browser-build"]
+    },
+    {
+      "criterion": "B11-ICONS-3",
+      "controls": ["b11-extension-icons", "b10-multi-browser-build"]
+    },
+    {
+      "criterion": "B11-PRIVACY-1",
+      "controls": ["b11-privacy-disclosure", "b10-multi-browser-build"]
+    },
+    {
+      "criterion": "B11-PKG-1",
+      "controls": ["b11-store-packages"]
+    },
+    {
+      "criterion": "B11-PKG-2",
+      "controls": ["b11-store-packages"]
+    },
+    {
+      "criterion": "B11-PKG-3",
+      "controls": [
+        "ci-parallel-contract",
+        "ci-suite-partition",
+        "ci-shard-workflow",
+        "ci-affected-graph"
+      ]
+    },
+    {
+      "criterion": "B11-E2E-1",
+      "controls": ["b11-e2e-m3"]
+    },
+    {
+      "criterion": "B11-E2E-2",
+      "controls": ["b11-e2e-m3"]
+    },
+    {
+      "criterion": "B11-E2E-3",
+      "controls": ["b11-e2e-m3", "raw-controls", "token-drift"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ci-cache-contract",
+      "kind": "regression",
+      "reason": "Preserves existing CI cache and secret-exclusion checks in tooling/ci-workflow.test.ts."
+    },
+    {
+      "control": "ci-shard-balance",
+      "kind": "regression",
+      "reason": "Preserves existing shard balancer checks in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-shard-average",
+      "kind": "regression",
+      "reason": "Preserves existing Playwright timing extraction checks in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-shard-coverage",
+      "kind": "regression",
+      "reason": "Preserves existing shard report coverage checks in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-shard-timings-artifact",
+      "kind": "regression",
+      "reason": "Preserves existing timings artifact publication checks in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-affected-full-triggers",
+      "kind": "regression",
+      "reason": "Preserves existing full-suite trigger checks in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "ci-affected-guard",
+      "kind": "regression",
+      "reason": "Preserves existing fail-safe affected test guard checks in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "token-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing token CSS writer idempotency check in tooling/ui-tokens.test.ts."
+    }
+  ]
+}

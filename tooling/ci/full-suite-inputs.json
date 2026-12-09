@@ -157,6 +157,15 @@
       "apps/app/src/components/review/**",
       "apps/app/src/app/(portal)/documents/**",
       "apps/app/src/app/(portal)/notes/**"
+    ],
+    "tooling/e2e/ui-smoke-experience-m3.spec.ts": [
+      "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+      "apps/extension/**",
+      "apps/app/src/app/(portal)/extension/**",
+      "apps/app/src/components/settings/extension-connect-consent.tsx",
+      "packages/schemas/src/extension.ts",
+      "apps/api/src/services/extension-auth.ts",
+      "apps/docs/content/docs/web-clipper.mdx"
     ]
   },
   "pathTestMap": {
@@ -191,7 +200,10 @@
       "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
-    "apps/extension/scripts/**": ["apps/extension/src/build.test.ts"],
+    "apps/extension/scripts/**": [
+      "apps/extension/src/build.test.ts",
+      "apps/extension/src/package.test.ts"
+    ],
     "apps/extension/src/**/*.ts": [
       "apps/extension/src/build.test.ts",
       "tooling/ui-tokens.test.ts"
@@ -204,6 +216,7 @@
     ],
     "apps/extension/public/**": [
       "apps/extension/src/build.test.ts",
+      "apps/extension/src/package.test.ts",
       "tooling/ui-controls.test.ts",
       "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"

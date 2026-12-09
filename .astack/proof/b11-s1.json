@@ -1,0 +1,352 @@
+{
+  "version": 1,
+  "change": "b11-s1",
+  "base": "fd24f94be4f96d1b3010f4952448c32c21615042",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "apps/docs/content/docs/index.mdx",
+      "obligation": "B11-PRIVACY-1"
+    },
+    {
+      "path": "apps/docs/content/docs/web-clipper.mdx",
+      "obligation": "B11-PRIVACY-1"
+    },
+    {
+      "path": "apps/extension/package.json",
+      "obligation": "B11-ICONS-1"
+    },
+    {
+      "path": "apps/extension/public/icons/*",
+      "obligation": "B11-ICONS-1"
+    },
+    {
+      "path": "apps/extension/scripts/build.ts",
+      "obligation": "B11-ICONS-3"
+    },
+    {
+      "path": "apps/extension/scripts/generate-icons.ts",
+      "obligation": "B11-ICONS-1"
+    },
+    {
+      "path": "apps/extension/scripts/package.ts",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": "apps/extension/src/build.test.ts",
+      "obligation": "B11-ICONS-1"
+    },
+    {
+      "path": "apps/extension/src/lib/webext.ts",
+      "obligation": "B11-ICONS-2"
+    },
+    {
+      "path": "apps/extension/src/package.test.ts",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": "apps/extension/src/styles/extension.css",
+      "obligation": "B11-PKG-2"
+    },
+    {
+      "path": "apps/web/src/app/legal.test.tsx",
+      "obligation": "B11-PRIVACY-1"
+    },
+    {
+      "path": "apps/web/src/app/privacy/page.tsx",
+      "obligation": "B11-PRIVACY-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B11-ICONS-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "formal/B11ExtensionPackaging.tla",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": "formal/B11ExtensionPackaging.cfg",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": "formal/b11-extension-release-contract.md",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": "formal/b11-extension-release-links.json",
+      "obligation": "B11-PKG-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B11-E2E-1"
+    },
+    {
+      "path": "tooling/ci-affected.test.ts",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "tooling/ci-workflow.ts",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "B11-PKG-3"
+    },
+    {
+      "path": "tooling/e2e/playwright.config.ts",
+      "obligation": "B11-E2E-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-api.ts",
+      "obligation": "B11-E2E-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+      "obligation": "B11-E2E-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/extension/scripts/package.ts",
+      "symbol": "packageExtensionBundles"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Document Media",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Capture Event"
+    ],
+    "invariants": [
+      {
+        "name": "Production manifests for Chrome, Edge, and Firefox remain narrow and are never mutated by live MV3 E2E test runs",
+        "modelRef": "ProductionManifestStaysNarrow"
+      },
+      {
+        "name": "Binary extension store zips package only after dark and light toolbar icons and narrow manifests are built",
+        "modelRef": "PackageRequiresBuiltIcons"
+      },
+      {
+        "name": "Every store archive is verified only after deterministic DEFLATE packaging succeeds",
+        "modelRef": "VerifiedRequiresPackaged"
+      },
+      {
+        "name": "CI uploads browser extension store zip artifacts only after Chrome, Edge, Firefox, and Firefox AMO source archives are all packaged and verified",
+        "modelRef": "CiUploadRequiresAllVerified"
+      },
+      {
+        "name": "Live Chromium MV3 E2E runs against a built narrow Chrome bundle without modifying production dist outputs",
+        "modelRef": "E2ERequiresNarrowProductionBuild"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0012-permitted-ingestion-channels-and-exposure-only-digests.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b11-extension-release-links.json",
+      "criteria": [
+        "B11-ICONS-1",
+        "B11-ICONS-2",
+        "B11-ICONS-3",
+        "B11-PRIVACY-1",
+        "B11-PKG-1",
+        "B11-PKG-2",
+        "B11-PKG-3",
+        "B11-E2E-1",
+        "B11-E2E-2",
+        "B11-E2E-3"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ZipInputEntry",
+        "link": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "ZipInputEntry"
+        }
+      },
+      {
+        "name": "DecodedZipEntry",
+        "link": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "DecodedZipEntry"
+        }
+      },
+      {
+        "name": "ExtensionPackageSummary",
+        "link": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "ExtensionPackageSummary"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "encodeDeterministicDeflateZip",
+        "from": "ZipInputEntry",
+        "to": "DecodedZipEntry",
+        "link": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "encodeDeterministicDeflateZip"
+        },
+        "effects": []
+      },
+      {
+        "name": "readDeflateZipEntries",
+        "from": "DecodedZipEntry",
+        "to": "DecodedZipEntry",
+        "link": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "readDeflateZipEntries"
+        },
+        "effects": []
+      },
+      {
+        "name": "packageExtensionBundles",
+        "from": "DecodedZipEntry",
+        "to": "ExtensionPackageSummary",
+        "link": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "packageExtensionBundles"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Pure-TS deterministic DEFLATE PKZIP encoding with fixed 1980-01-01 DOS timestamps, sorted UTF-8 entry paths, and CRC-32 round-trip verification produces byte-identical store zips for Chrome, Edge, Firefox, and Firefox AMO source across repeated runs.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b11-store-packages"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b11-extension-icons"
+      }
+    ],
+    "typedWitness": "apps/extension/scripts/package.ts"
+  },
+  "abstraction": {
+    "hides": "Deterministic @resvg/resvg-wasm SVG-to-PNG icon rasterization, per-browser Firefox theme_icons and AMO data_collection_permissions manifest shaping, pure-TS PKZIP DEFLATE archive encoding and CRC-32 verification, AMO source workspace manifest narrowing, and temporary manifest patching for live headless Chromium MV3 E2E.",
+    "callersKnow": [
+      "Chrome, Edge, and Firefox icons remain legible on both light and dark toolbars (>= 3:1 contrast) without adding tabs, offscreen, or <all_urls> permissions, and Firefox declares action.theme_icons plus AMO data_collection_permissions with strict_min_version 140.0.",
+      "Web /privacy and web-clipper.mdx publish Web Clipper privacy disclosures and store permission justifications under the existing Pilot Draft notice.",
+      "bun run --filter=@almetia/extension package emits deterministic DEFLATE store zips (chrome, edge, firefox, firefox-source) verified and uploaded by check.yml build, and bun run test:e2e:experience-m3 runs live Chromium MV3 PKCE, cookie-gated image capture, Highlights, offline queue drain, and WCAG 2.1 AA axe checks."
+    ],
+    "deletionTest": "Removing deterministic zip verification or CI artifact upload leaves store submissions unverified for AMO 4 MB JS caps, root manifest placement, and clean source-archive builds; removing temporary manifest isolation in ui-smoke-experience-m3.spec.ts would leak localhost host_permissions into production dist/chrome.",
+    "alternatives": [
+      {
+        "name": "Shell out to OS zip or emit uncompressed STORE archives",
+        "rejectedBecause": "B11 Decision D4 avoids non-deterministic timestamps/UIDs across macOS and Ubuntu runners and shrinks store zips using pure-TS DEFLATE with CRC-32 round-trip verification."
+      },
+      {
+        "name": "Add http://127.0.0.1/* to production dist/chrome host_permissions for Playwright E2E",
+        "rejectedBecause": "B11 Decision D5 keeps production dist/chrome narrow and patches only an ephemeral temporary copy with the test RSA public key and http://127.0.0.1/*."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/extension/scripts/generate-icons.ts",
+          "symbol": "generateExtensionIcons"
+        },
+        "modelAction": "GenerateIcons"
+      },
+      {
+        "concrete": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "packageExtensionBundles"
+        },
+        "modelAction": "PackageTarget"
+      },
+      {
+        "concrete": {
+          "path": "apps/extension/scripts/package.ts",
+          "symbol": "readDeflateZipEntries"
+        },
+        "modelAction": "VerifyArchive"
+      },
+      {
+        "concrete": {
+          "path": "tooling/e2e/ui-smoke-experience-m3.spec.ts",
+          "symbol": "runM3ExtensionJourney"
+        },
+        "modelAction": "RunLiveMv3E2E"
+      }
+    ],
+    "omitted": [
+      "WCAG relative luminance RGB contrast arithmetic, browser-specific manifest schema validation, Web /privacy and docs MDX assertions, live Playwright Chromium MV3 PKCE/capture/Highlight/queue execution, and WCAG 2.1 AA axe checks are proved by committed unit, docs, CI workflow, and Playwright suites."
+    ]
+  },
+  "model": {
+    "module": "formal/B11ExtensionPackaging.tla",
+    "config": "formal/B11ExtensionPackaging.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B11 extension release packaging and verification state machine over 4 archive targets {chrome, edge, firefox, firefox_source}, binary icon/manifest prerequisites, temporary-copy E2E isolation without mutating production dist/chrome, archive verification, and CI artifact upload gating."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "ProductionManifestStaysNarrow",
+      "PackageRequiresBuiltIcons",
+      "VerifiedRequiresPackaged",
+      "CiUploadRequiresAllVerified",
+      "E2ERequiresNarrowProductionBuild"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B11ExtensionPackaging.tla",
+    "action": "UploadCiArtifacts",
+    "original": "  /\\ \\A t \\in Targets : packaged[t] /\\ verified[t]",
+    "replacement": "  /\\ \\A t \\in Targets : packaged[t]",
+    "defect": "Uploading store zip artifacts in CI as soon as archives are packaged without waiting for archive verification permits unverified zips (missing root manifest, oversized JS, or leaked dev files) to ship as CI release artifacts.",
+    "expect": {
+      "kind": "invariant",
+      "name": "CiUploadRequiresAllVerified"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model exhaustively verifies icon-before-build ordering, narrow production manifest preservation across live MV3 E2E runs, verify-after-package discipline, and CI upload gating across all 4 browser and AMO source targets.",
+    "Actual PNG contrast ratios, Firefox theme_icons polarity, AMO data_collection_permissions, deterministic SHA-256 DEFLATE zip bytes, privacy disclosures, CI shard/affected contracts, and live Chromium MV3 PKCE, cookie-gated capture, Highlights, offline queue, and axe checks are proved by committed unit, CI contract, and Playwright tests."
+  ]
+}

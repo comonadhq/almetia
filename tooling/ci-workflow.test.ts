@@ -17,6 +17,7 @@ import {
 import {
   buildTurboFilterArgs,
   buildTurboTestArgs,
+  buildUiAppTurboArgs,
   DB_TEST_PACKAGES,
   discoverTestableWorkspacePackages,
   partitionWorkspaceTestPackages,
@@ -128,9 +129,18 @@ describe("tooling/ci-workflow", () => {
       "--concurrency=2",
       "--filter=@almetia/domain-recall",
     ]);
+    expect(buildUiAppTurboArgs()).toEqual([
+      "bunx",
+      "--no-install",
+      "turbo",
+      "run",
+      "build",
+      "--filter=@almetia/app",
+      "--filter=@almetia/extension",
+    ]);
   });
 
-  test("[control:ci-parallel-contract] check workflow preserves required names, protects main and merge_group from cancellation, and runs independent checks in parallel", () => {
+  test("[control:ci-parallel-contract] [criterion:B11-PKG-3] check workflow preserves required names, protects main and merge_group from cancellation, and runs independent checks in parallel", () => {
     const raw = readFileSync(CHECK_WORKFLOW_PATH, "utf8");
     const parsed = CheckWorkflowSchema.parse(Bun.YAML.parse(raw));
 
@@ -259,6 +269,23 @@ describe("tooling/ci-workflow", () => {
     expect(proofSteps.some((step) => step.run?.includes("bun install"))).toBe(
       false,
     );
+
+    const buildSteps = parsed.jobs.build?.steps ?? [];
+    expect(
+      buildSteps.some((step) =>
+        step.run?.includes("bun run --filter=@almetia/extension package"),
+      ),
+    ).toBe(true);
+    const uploadZipsStep = buildSteps.find(
+      (step) =>
+        step.uses ===
+          "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" &&
+        step.with?.name === "extension-store-zips",
+    );
+    expect(uploadZipsStep?.with?.path).toBe(
+      "apps/extension/dist/packages/*.zip",
+    );
+    expect(uploadZipsStep?.with?.["if-no-files-found"]).toBe("error");
 
     const ipA = derivePerUserClientIp("Bearer user-token-a");
     const ipB = derivePerUserClientIp("Bearer user-token-b");

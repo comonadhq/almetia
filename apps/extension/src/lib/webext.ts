@@ -8,7 +8,10 @@ export const EXTENSION_BROWSERS: readonly ExtensionBrowser[] = [
 
 export const EXTENSION_REDIRECT_PATH = "almetia" as const;
 export const FIREFOX_GECKO_ID = "clipper@almetia.com" as const;
-export const FIREFOX_STRICT_MIN_VERSION = "121.0" as const;
+export const FIREFOX_STRICT_MIN_VERSION = "140.0" as const;
+export const FIREFOX_DATA_COLLECTION_PERMISSIONS = {
+  required: ["websiteContent", "browsingActivity"] as const,
+} as const;
 
 export const COMMON_PERMISSIONS = [
   "activeTab",
@@ -42,6 +45,24 @@ const ACTION_ICONS = {
   "32": "icons/icon-32.png",
   "48": "icons/icon-48.png",
 } as const;
+
+export const FIREFOX_ACTION_THEME_ICONS = [
+  {
+    size: 16,
+    dark: "icons/icon-dark-16.png",
+    light: "icons/icon-light-16.png",
+  },
+  {
+    size: 32,
+    dark: "icons/icon-dark-32.png",
+    light: "icons/icon-light-32.png",
+  },
+  {
+    size: 48,
+    dark: "icons/icon-dark-48.png",
+    light: "icons/icon-light-48.png",
+  },
+] as const;
 
 export interface ChromiumExtensionManifest {
   readonly manifest_version: 3;
@@ -97,6 +118,7 @@ export interface FirefoxExtensionManifest {
     readonly default_title: string;
     readonly default_popup: "popup.html";
     readonly default_icon: typeof ACTION_ICONS;
+    readonly theme_icons: typeof FIREFOX_ACTION_THEME_ICONS;
   };
   readonly sidebar_action: {
     readonly default_panel: "sidepanel.html";
@@ -107,6 +129,9 @@ export interface FirefoxExtensionManifest {
     readonly gecko: {
       readonly id: typeof FIREFOX_GECKO_ID;
       readonly strict_min_version: typeof FIREFOX_STRICT_MIN_VERSION;
+      readonly data_collection_permissions: {
+        readonly required: readonly ["websiteContent", "browsingActivity"];
+      };
     };
   };
   readonly commands: Readonly<
@@ -178,6 +203,10 @@ export function buildExtensionManifest(
       ...base,
       permissions: [...COMMON_PERMISSIONS],
       optional_permissions: [...OPTIONAL_HOST_PERMISSIONS],
+      action: {
+        ...base.action,
+        theme_icons: FIREFOX_ACTION_THEME_ICONS,
+      },
       background: {
         scripts: ["background.js"],
         type: "module",
@@ -191,6 +220,9 @@ export function buildExtensionManifest(
         gecko: {
           id: FIREFOX_GECKO_ID,
           strict_min_version: FIREFOX_STRICT_MIN_VERSION,
+          data_collection_permissions: {
+            required: [...FIREFOX_DATA_COLLECTION_PERMISSIONS.required],
+          },
         },
       },
     };

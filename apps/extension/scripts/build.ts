@@ -95,7 +95,14 @@ for (const browserTarget of EXTENSION_BROWSERS) {
     process.exit(1);
   }
 
-  await cp(publicDir, targetDir, { recursive: true });
+  await cp(publicDir, targetDir, {
+    recursive: true,
+    filter: (sourcePath) => {
+      if (browserTarget === "firefox") return true;
+      const base = path.basename(sourcePath);
+      return !base.startsWith("icon-dark-") && !base.startsWith("icon-light-");
+    },
+  });
   for (const asset of GEIST_FONT_ASSETS) {
     await copyFile(asset.source, path.join(targetFontsDir, asset.filename));
   }

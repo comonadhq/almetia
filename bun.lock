@@ -144,6 +144,7 @@
       },
       "devDependencies": {
         "@almetia/tsconfig": "workspace:*",
+        "@resvg/resvg-wasm": "catalog:",
         "@tailwindcss/postcss": "catalog:",
         "@testing-library/dom": "catalog:",
         "@testing-library/react": "catalog:",

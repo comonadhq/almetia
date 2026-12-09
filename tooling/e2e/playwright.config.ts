@@ -1,5 +1,26 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { defineConfig } from "@playwright/test";
+
+export const TEST_EXTENSION_MANIFEST_PUBLIC_KEY =
+  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtQIrz5ebKiyFrdQubITSB3ipsrIREO++jSmESYaXH64n/S9465/4T8oM5tnFjTZ665kT/v8y5kBYRSGLK3bVtY/gpD7InrifKZzbrH+/JtVzSEUmLS8u0i4D5QkRcaOF0SjiuCkvnXCpI1GiZIzVdPEXEuWDQ5t5RCq1cDfFQVplUTQSyw+U+XPzcGwSL7p2qskFa8cJ+h2IO3yZX/1gvhxFK0Or8szvXXX40Sh+QDeYKRCrkTvnQPKpjLkBT6/TeAxnaX9coBpH8F3RchtIt4lWXpS+H3ib71nbzV27C4tDhNGF7frrdOpgqvoBmfWOuGBmvDEXH7VkpcLawzyXNwIDAQAB";
+
+export function deriveChromiumExtensionId(spkiPublicKeyBase64: string): string {
+  const derBytes = Buffer.from(spkiPublicKeyBase64, "base64");
+  const digest = createHash("sha256").update(derBytes).digest();
+  let extensionId = "";
+  for (let i = 0; i < 16; i += 1) {
+    const byte = digest[i] ?? 0;
+    extensionId += String.fromCharCode(97 + ((byte >> 4) & 0xf));
+    extensionId += String.fromCharCode(97 + (byte & 0xf));
+  }
+  return extensionId;
+}
+
+export const TEST_EXTENSION_ID = deriveChromiumExtensionId(
+  TEST_EXTENSION_MANIFEST_PUBLIC_KEY,
+);
+export const TEST_EXTENSION_REDIRECT_URI = `https://${TEST_EXTENSION_ID}.chromiumapp.org/almetia`;
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const APP_PORT = Number(process.env.ALMETIA_UI_SMOKE_APP_PORT ?? 3601);
@@ -58,6 +79,8 @@ export default defineConfig({
         DATABASE_URL,
         SUPABASE_JWKS_URL: `${SUPABASE_URL}/auth/v1/.well-known/jwks.json`,
         CORS_ORIGINS: `http://127.0.0.1:${APP_PORT},http://localhost:${APP_PORT}`,
+        EXTENSION_REDIRECT_URIS:
+          process.env.EXTENSION_REDIRECT_URIS ?? TEST_EXTENSION_REDIRECT_URI,
       },
     },
     {

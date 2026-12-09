@@ -26,7 +26,8 @@ export default function PrivacyPage() {
           what data Almetia processes when you use{" "}
           <span className="font-mono text-sm">almetia.com</span>,{" "}
           <span className="font-mono text-sm">app.almetia.com</span>, the
-          desktop companion, the mobile app, and the API.
+          browser extensions (Chrome, Edge, and Firefox), the desktop companion,
+          the mobile app, and the API.
         </p>
         <p
           role="note"
@@ -137,9 +138,55 @@ export default function PrivacyPage() {
           </p>
         </section>
 
+        <section id="browser-extensions" className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            6. Browser Extensions (Web Clipper)
+          </h2>
+          <p>
+            The Almetia Web Clipper for Chrome, Microsoft Edge, and Firefox uses
+            narrow{" "}
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              activeTab
+            </code>{" "}
+            permissions with zero broad host permissions (
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              &lt;all_urls&gt;
+            </code>{" "}
+            or{" "}
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              https://*/*
+            </code>
+            ) and performs zero passive background browsing tracking.
+          </p>
+          <p>
+            Page data is read only when you explicitly invoke the extension
+            (clicking Save, highlighting a passage, or opening the Sidepanel).
+            Depending on your chosen mode, the extension transmits the active
+            tab URL, title, optional rendered page HTML and readable page
+            images, selected Highlights, and visible YouTube transcript text
+            directly to your isolated Almetia Space at{" "}
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              api.almetia.com
+            </code>{" "}
+            using your revocable 180-day scoped Personal Access Token.
+          </p>
+          <p>
+            When you are offline, pending captures are compressed locally in
+            extension IndexedDB and{" "}
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              storage.local
+            </code>{" "}
+            until delivered; disconnecting clears the local queue immediately.
+            The extension never collects third-party site passwords, runs zero
+            analytics or advertising trackers, and adheres to Chrome Web Store
+            Limited Use, Microsoft Edge Add-ons, and Mozilla AMO data-use
+            policies.
+          </p>
+        </section>
+
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            6. Portable Export, Account Deletion &amp; Contact
+            7. Portable Export, Account Deletion &amp; Contact
           </h2>
           <p>
             You own your library and can download a lossless ZIP and Markdown
