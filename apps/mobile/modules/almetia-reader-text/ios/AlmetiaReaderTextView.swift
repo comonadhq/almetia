@@ -68,7 +68,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private var mutedColor: UIColor = UIColor(red: 0.40, green: 0.40, blue: 0.40, alpha: 1.0)
   private var surfaceBackgroundColor: UIColor = .clear
   private var initialProgress: Double = 0.0
-  private var pendingInitialProgressRestore: Bool = false
+  private var pendingInitialProgressRestore: Bool = true
+  private var hasUserScrolled: Bool = false
   private var lastScrollRequestId: Int = -1
   private var lastReportedProgress: Double = -1.0
   private var isRenderingText: Bool = false
@@ -92,6 +93,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     if plainText == value { return }
     plainText = value
     pendingInitialProgressRestore = true
+    hasUserScrolled = false
     lastScrollRequestId = -1
     lastReportedProgress = initialProgress
     renderAttributedText(resetScroll: true)
@@ -102,7 +104,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     let clamped = max(0.0, min(1.0, value ?? 0.0))
     if abs(clamped - initialProgress) < 0.0005 { return }
     initialProgress = clamped
-    if pendingInitialProgressRestore {
+    if !hasUserScrolled {
+      pendingInitialProgressRestore = true
       lastReportedProgress = clamped
       applyPendingInitialProgressIfReady()
     }
@@ -191,8 +194,17 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       )
     }
     if next == media { return }
+    let previousMediaIds = media.map(\.mediaId)
+    let nextMediaIds = next.map(\.mediaId)
+    let switchedEmptyTextDocument = plainText.isEmpty && previousMediaIds != nextMediaIds
     media = next
-    renderAttributedText(resetScroll: false)
+    if switchedEmptyTextDocument {
+      pendingInitialProgressRestore = true
+      hasUserScrolled = false
+      lastScrollRequestId = -1
+      lastReportedProgress = initialProgress
+    }
+    renderAttributedText(resetScroll: switchedEmptyTextDocument)
     applyPendingInitialProgressIfReady()
   }
 
@@ -207,6 +219,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     let nativeLength = textView.attributedText.length
     guard nativeLength > 0 else { return }
     pendingInitialProgressRestore = false
+    hasUserScrolled = true
     let mappedOffset = attachmentMapper.plainOffsetToNative(offset)
     let safeOffset = max(0, min(mappedOffset, nativeLength - 1))
     let range = NSRange(location: safeOffset, length: 1)
@@ -538,6 +551,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     guard scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking else {
       return
     }
+    hasUserScrolled = true
     let scrollableHeight = scrollView.contentSize.height - scrollView.bounds.height
     let rawProgress: Double
     if scrollableHeight <= 1.0 {

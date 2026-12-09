@@ -1038,5 +1038,10 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     expect(appGroupModule).toContain("Self.pendingMediaDir");
     expect(readerTextView).toContain("textView.attributedText.length > 0");
     expect(readerTextView).toContain("fitImageAttachmentSize(");
+    expect(readerTextView).toContain(
+      "private var pendingInitialProgressRestore: Bool = true",
+    );
+    expect(readerTextView).toContain("switchedEmptyTextDocument");
+    expect(readerTextView).toContain("hasUserScrolled");
   });
 });
