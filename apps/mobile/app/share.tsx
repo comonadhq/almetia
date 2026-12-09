@@ -40,6 +40,10 @@ interface ShareStatusBanner {
   readonly text: string;
 }
 
+interface ScopedShareStatusBanner extends ShareStatusBanner {
+  readonly fingerprint: string | null;
+}
+
 type SubmittedShareDraft =
   | {
       readonly kind: "image";
@@ -231,6 +235,9 @@ export default function ShareExtensionScreen() {
 
   const [guard] = useState(() => createShareIntentGuard<SubmittedShareDraft>());
   const [draftFingerprint, setDraftFingerprint] = useState<string | null>(null);
+  const [pendingResetFingerprint, setPendingResetFingerprint] = useState<
+    string | null
+  >(null);
   const [rawText, setRawText] = useState(
     typeof params.url === "string" ? params.url : "",
   );
@@ -243,7 +250,7 @@ export default function ShareExtensionScreen() {
   );
   const [saving, setSaving] = useState(false);
   const [retryLocked, setRetryLocked] = useState(false);
-  const [status, setStatus] = useState<ShareStatusBanner | null>(null);
+  const [status, setStatus] = useState<ScopedShareStatusBanner | null>(null);
 
   const intentFingerprint = useMemo(
     () => (hasShareIntent ? buildShareIntentFingerprint(shareIntent) : null),
@@ -265,7 +272,19 @@ export default function ShareExtensionScreen() {
   );
 
   useEffect(() => {
-    if (!hasShareIntent || !guard.shouldHydrateDraft(intentFingerprint)) {
+    if (pendingResetFingerprint !== null) {
+      setPendingResetFingerprint(null);
+      if (hasShareIntent && intentFingerprint === pendingResetFingerprint) {
+        resetShareIntent();
+        setDraftFingerprint(null);
+        return;
+      }
+    }
+    if (!hasShareIntent) {
+      guard.shouldHydrateDraft(null);
+      return;
+    }
+    if (!guard.shouldHydrateDraft(intentFingerprint)) {
       return;
     }
     const draft = extractSharedIntentDraft(shareIntent);
@@ -299,6 +318,8 @@ export default function ShareExtensionScreen() {
     guard,
     hasShareIntent,
     intentFingerprint,
+    pendingResetFingerprint,
+    resetShareIntent,
     retryLocked,
     saving,
     shareIntent,
@@ -398,20 +419,21 @@ export default function ShareExtensionScreen() {
         classifySubmitOutcome(result),
         intentFingerprintRef.current,
       );
-      if (finished.shouldResetIntent) {
-        setDraftFingerprint(null);
-        if (hasShareIntentRef.current) {
-          resetShareIntent();
-        }
+      if (finished.shouldResetIntent && draftFingerprint !== null) {
+        setPendingResetFingerprint(draftFingerprint);
       }
       if (finished.appliesToCurrentIntent || guard.hasPendingRetry()) {
-        setStatus(formatSaveOutcome(result));
+        setStatus({
+          ...formatSaveOutcome(result),
+          fingerprint: draftFingerprint,
+        });
       }
     } catch (err) {
       guard.finishSubmit("failed_retryable", intentFingerprintRef.current);
       setStatus({
         tone: "error",
         text: err instanceof Error ? err.message : "Could not capture share",
+        fingerprint: draftFingerprint,
       });
     } finally {
       setRetryLocked(guard.hasPendingRetry());
@@ -429,6 +451,11 @@ export default function ShareExtensionScreen() {
     },
   ];
   const inputsLocked = saving || retryLocked;
+  const visibleStatus =
+    status !== null &&
+    (!hasShareIntent || intentFingerprint === status.fingerprint || retryLocked)
+      ? status
+      : null;
   const isPassage = textClassification?.kind === "passage";
   const modeHint =
     imageFile !== null
@@ -573,19 +600,19 @@ export default function ShareExtensionScreen() {
         </Pressable>
       </View>
 
-      {status !== null ? (
+      {visibleStatus !== null ? (
         <Text
           style={[
             styles.status,
             {
               color:
-                status.tone === "success"
+                visibleStatus.tone === "success"
                   ? tokens.colors.success
                   : tokens.colors.danger,
             },
           ]}
         >
-          {status.text}
+          {visibleStatus.text}
         </Text>
       ) : null}
     </ScrollView>

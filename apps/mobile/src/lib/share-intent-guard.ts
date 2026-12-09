@@ -202,7 +202,11 @@ export function createShareIntentGuard<
       if (inFlight || activeSubmit !== null) {
         return false;
       }
-      if (fingerprint === null || fingerprint === lastHydratedFingerprint) {
+      if (fingerprint === null) {
+        lastHydratedFingerprint = null;
+        return false;
+      }
+      if (fingerprint === lastHydratedFingerprint) {
         return false;
       }
       lastHydratedFingerprint = fingerprint;
@@ -251,7 +255,6 @@ export function createShareIntentGuard<
       switch (outcome) {
         case "succeeded":
           activeSubmit = null;
-          lastHydratedFingerprint = null;
           return {
             shouldResetIntent: appliesToCurrentIntent,
             appliesToCurrentIntent,

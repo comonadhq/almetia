@@ -233,7 +233,11 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     );
     expect(shareSource).toContain("guard.cacheActivePayload(");
     expect(shareSource).toContain("submitted.bytes ??");
-    expect(shareSource).toContain("intentFingerprintRef.current");
+    expect(shareSource).toContain("pendingResetFingerprint");
+    expect(shareSource).toContain(
+      "intentFingerprint === pendingResetFingerprint",
+    );
+    expect(shareSource).toContain("visibleStatus");
   });
 
   test("[criterion:B14-ANDROID-1] keeps in-flight and retry-pending submissions bound to their originating intent when a second Android share arrives", () => {
@@ -274,6 +278,7 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       shouldResetIntent: false,
       appliesToCurrentIntent: false,
     });
+    expect(guard.shouldHydrateDraft(fpA)).toBe(false);
     expect(guard.shouldHydrateDraft(fpB)).toBe(true);
 
     const startB = guard.beginSubmit(fpB, mintKey, {
@@ -314,6 +319,8 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(guard.hasPendingRetry()).toBe(false);
     expect(guard.shouldHydrateDraft(fpC)).toBe(true);
     expect(guard.cancelDraft(fpC)).toEqual({ shouldResetIntent: true });
+    expect(guard.shouldHydrateDraft(null)).toBe(false);
+    expect(guard.shouldHydrateDraft(fpC)).toBe(true);
   });
 
   test("[criterion:B14-ANDROID-1] saves passages with URLs via sync.push, queues offline on 503, and uploads images via media doors plus captures.image", async () => {
