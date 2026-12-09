@@ -1267,6 +1267,123 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "paragraph", language: undefined, text: "Alpha Beta" },
     ]);
 
+    const markerInlineMultiline = projectMarkdownToReaderText(
+      ["- ~~~ts", "  const x = 1;", "  const y = 2;", "  ~~~", "- tail"].join(
+        "\n",
+      ),
+    );
+    const legacyMarkerInlinePlain =
+      "~~~ts\n\nconst x = 1; const y = 2;\n\n- tail";
+    const legacyMarkerInlineAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyMarkerInlinePlain,
+      startOffset: "~~~ts\n\n".length,
+      endOffset: "~~~ts\n\nconst x = 1; const y = 2;".length,
+    });
+    expect(legacyMarkerInlineAnchor.ok).toBe(true);
+    if (legacyMarkerInlineAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        markerInlineMultiline.plainText,
+        legacyMarkerInlineAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe("const x = 1;\nconst y = 2;");
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe("const x = 1;\nconst y = 2;".length);
+      }
+    }
+
+    const markerInlineIndented = projectMarkdownToReaderText(
+      [
+        "- ~~~ts",
+        "  function f() {",
+        "    return 1;",
+        "  }",
+        "  ~~~",
+        "- tail",
+      ].join("\n"),
+    );
+    const legacyIndentedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~ts\n\nfunction f() { return 1; }\n\n- tail",
+      startOffset: "~~~ts\n\n".length,
+      endOffset: "~~~ts\n\nfunction f() { return 1; }".length,
+    });
+    expect(legacyIndentedAnchor.ok).toBe(true);
+    if (legacyIndentedAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        markerInlineIndented.plainText,
+        legacyIndentedAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe("function f() {\n  return 1;\n}");
+      }
+    }
+
+    const duplicateMarkerInline = projectMarkdownToReaderText(
+      [
+        "- first",
+        "- ~~~ts",
+        "  const x = 1;",
+        "  const y = 2;",
+        "  ~~~",
+        "- middle",
+        "- ~~~ts",
+        "  const x = 1;",
+        "  const y = 2;",
+        "  ~~~",
+        "- last",
+      ].join("\n"),
+    );
+    const legacyDupPlain =
+      "first\n\n~~~ts\n\nconst x = 1; const y = 2;\n\n- middle\n\n~~~ts\n\nconst x = 1; const y = 2;\n\n- last";
+    const secondDupStart = legacyDupPlain.lastIndexOf(
+      "const x = 1; const y = 2;",
+    );
+    const legacySecondDupAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyDupPlain,
+      startOffset: secondDupStart,
+      endOffset: secondDupStart + "const x = 1; const y = 2;".length,
+    });
+    expect(legacySecondDupAnchor.ok).toBe(true);
+    if (legacySecondDupAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        duplicateMarkerInline.plainText,
+        legacySecondDupAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        const expectedSecondStart = duplicateMarkerInline.plainText.lastIndexOf(
+          "const x = 1;\nconst y = 2;",
+        );
+        expect(resolved.startOffset).toBe(expectedSecondStart);
+        expect(resolved.exact).toBe("const x = 1;\nconst y = 2;");
+      }
+    }
+
+    const midWordFlattenedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "a b",
+      startOffset: 0,
+      endOffset: 3,
+    });
+    expect(midWordFlattenedAnchor.ok).toBe(true);
+    if (midWordFlattenedAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          "bar\nbaz",
+          midWordFlattenedAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );

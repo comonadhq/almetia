@@ -2291,6 +2291,58 @@ function isUnicodeWordCharBefore(text: string, index: number): boolean {
   return isUnicodeWordCharAt(text, pos);
 }
 
+function flattenSingleLineBreaksWithOffsets(input: string): {
+  readonly flattened: string;
+  readonly origStarts: readonly number[];
+  readonly origEnds: readonly number[];
+} {
+  const chars: string[] = [];
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i] ?? "";
+    if (ch === " " || ch === "\t" || ch === "\n") {
+      const runStart = i;
+      let newlineCount = 0;
+      while (i < input.length) {
+        const next = input[i] ?? "";
+        if (next === "\n") {
+          newlineCount += 1;
+          i += 1;
+        } else if (next === " " || next === "\t") {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      if (newlineCount <= 1) {
+        chars.push(" ");
+        origStarts.push(runStart);
+        origEnds.push(i);
+      } else {
+        for (let k = runStart; k < i; k += 1) {
+          chars.push(input[k] ?? "");
+          origStarts.push(k);
+          origEnds.push(k + 1);
+        }
+      }
+      continue;
+    }
+    chars.push(ch);
+    origStarts.push(i);
+    origEnds.push(i + 1);
+    i += 1;
+  }
+
+  return {
+    flattened: chars.join(""),
+    origStarts,
+    origEnds,
+  };
+}
+
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
@@ -2316,92 +2368,203 @@ export function resolveHighlightAnchor(
     };
   }
 
-  let candidateStarts = findAllOccurrences(plainText, anchor.exact);
+  let candidates: { readonly start: number; readonly end: number }[] =
+    findAllOccurrences(plainText, anchor.exact).map((start) => ({
+      start,
+      end: start + anchor.exact.length,
+    }));
   let caseExact = true;
 
-  if (candidateStarts.length === 0) {
+  if (candidates.length === 0) {
     const lowerPlain = plainText.toLowerCase();
     const lowerExact = anchor.exact.toLowerCase();
     if (
       lowerPlain.length === plainText.length &&
       lowerExact.length === anchor.exact.length
     ) {
-      candidateStarts = findAllOccurrences(lowerPlain, lowerExact);
+      candidates = findAllOccurrences(lowerPlain, lowerExact).map((start) => ({
+        start,
+        end: start + anchor.exact.length,
+      }));
       caseExact = false;
     }
   }
 
-  let needleLength = anchor.exact.length;
   let usedProjectedFallback = false;
+  let usedFlattenedFallback = false;
+  let projectedExact: string | null = null;
 
-  if (candidateStarts.length === 0) {
-    const projectedExact = projectMarkdownToReaderText(anchor.exact).plainText;
+  if (candidates.length === 0) {
+    projectedExact = projectMarkdownToReaderText(anchor.exact).plainText;
     if (projectedExact.length > 0 && projectedExact !== anchor.exact) {
-      const projectedCandidates = findAllOccurrences(plainText, projectedExact);
+      const projectedLen = projectedExact.length;
+      const projectedCandidates = findAllOccurrences(
+        plainText,
+        projectedExact,
+      ).map((start) => ({
+        start,
+        end: start + projectedLen,
+      }));
       if (projectedCandidates.length > 0) {
-        candidateStarts = projectedCandidates;
-        needleLength = projectedExact.length;
+        candidates = projectedCandidates;
         caseExact = true;
         usedProjectedFallback = true;
       }
     }
   }
 
-  if (candidateStarts.length === 0) {
+  if (
+    candidates.length === 0 &&
+    (plainText.includes("\n") || /[ \t]{2}/.test(plainText))
+  ) {
+    const flat = flattenSingleLineBreaksWithOffsets(plainText);
+    const mapFlattenedMatches = (
+      needle: string,
+    ): { readonly start: number; readonly end: number }[] => {
+      if (needle.length === 0 || !needle.includes(" ")) {
+        return [];
+      }
+      const mapped: { readonly start: number; readonly end: number }[] = [];
+      for (const flatStart of findAllOccurrences(flat.flattened, needle)) {
+        const origStart = flat.origStarts[flatStart];
+        const origEnd = flat.origEnds[flatStart + needle.length - 1];
+        if (origStart !== undefined && origEnd !== undefined) {
+          mapped.push({ start: origStart, end: origEnd });
+        }
+      }
+      return mapped;
+    };
+
+    if (/[\p{L}\p{N}]/u.test(anchor.exact)) {
+      const flatCandidates = mapFlattenedMatches(anchor.exact);
+      if (flatCandidates.length > 0) {
+        candidates = flatCandidates;
+        caseExact = true;
+        usedFlattenedFallback = true;
+      }
+    }
+
+    if (
+      candidates.length === 0 &&
+      projectedExact !== null &&
+      projectedExact.length > 0 &&
+      projectedExact !== anchor.exact &&
+      /[\p{L}\p{N}]/u.test(projectedExact)
+    ) {
+      const flatProjected = mapFlattenedMatches(projectedExact);
+      if (flatProjected.length > 0) {
+        candidates = flatProjected;
+        caseExact = true;
+        usedProjectedFallback = true;
+        usedFlattenedFallback = true;
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
     return { status: "unanchored", exact: anchor.exact };
   }
 
-  const projectedPrefix = usedProjectedFallback
+  const useMigratedContext = usedProjectedFallback || usedFlattenedFallback;
+  const projectedPrefix = useMigratedContext
     ? projectMarkdownToReaderText(anchor.prefix).plainText
     : "";
-  const projectedSuffix = usedProjectedFallback
+  const strippedFencePrefix = useMigratedContext
+    ? projectMarkdownToReaderText(
+        anchor.prefix.replace(/(?:^|\n\n)(?:~+|`+)[^\n]*\n\n$/, ""),
+      ).plainText
+    : "";
+  const projectedSuffix = useMigratedContext
     ? projectMarkdownToReaderText(anchor.suffix).plainText
     : "";
+  const maxPrefixContext = Math.max(
+    anchor.prefix.length,
+    projectedPrefix.length,
+    strippedFencePrefix.length,
+  );
+  const maxSuffixContext = Math.max(
+    anchor.suffix.length,
+    projectedSuffix.length,
+  );
 
   let foundCandidate = false;
-  let bestStart = candidateStarts[0] ?? 0;
+  let bestStart = candidates[0]?.start ?? 0;
+  let bestEnd = candidates[0]?.end ?? bestStart;
   let bestScore = -1;
   let bestDistance = Number.POSITIVE_INFINITY;
 
-  for (const start of candidateStarts) {
-    const end = start + needleLength;
+  for (const candidate of candidates) {
+    const { start, end } = candidate;
     const beforeSlice = plainText.slice(
-      Math.max(
-        0,
-        start - Math.max(anchor.prefix.length, projectedPrefix.length),
-      ),
+      Math.max(0, start - (maxPrefixContext + 2)),
       start,
     );
     const afterSlice = plainText.slice(
       end,
-      Math.min(
-        plainText.length,
-        end + Math.max(anchor.suffix.length, projectedSuffix.length),
-      ),
+      Math.min(plainText.length, end + maxSuffixContext + 2),
     );
-    const prefixScore = usedProjectedFallback
-      ? Math.max(
-          commonSuffixLength(anchor.prefix, beforeSlice),
-          commonSuffixLength(projectedPrefix, beforeSlice),
-        )
-      : commonSuffixLength(anchor.prefix, beforeSlice);
-    const suffixScore = usedProjectedFallback
-      ? Math.max(
-          commonPrefixLength(anchor.suffix, afterSlice),
-          commonPrefixLength(projectedSuffix, afterSlice),
-        )
-      : commonPrefixLength(anchor.suffix, afterSlice);
-    const matchedPrefix =
+    let prefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
+    let matchedPrefix =
       prefixScore > 0
         ? beforeSlice.slice(beforeSlice.length - prefixScore)
         : "";
-    const matchedSuffix =
-      suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
+    if (useMigratedContext) {
+      const directProjectedScore = commonSuffixLength(
+        projectedPrefix,
+        beforeSlice,
+      );
+      if (directProjectedScore > prefixScore) {
+        prefixScore = directProjectedScore;
+        matchedPrefix = beforeSlice.slice(beforeSlice.length - prefixScore);
+      }
+      if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
+        const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
+        for (const migratedPrefix of [projectedPrefix, strippedFencePrefix]) {
+          if (migratedPrefix.length === 0) continue;
+          const migratedScore = commonSuffixLength(
+            migratedPrefix,
+            beforeTrimmed,
+          );
+          if (migratedScore > prefixScore) {
+            prefixScore = migratedScore;
+            matchedPrefix = beforeTrimmed.slice(
+              beforeTrimmed.length - prefixScore,
+            );
+          }
+        }
+      }
+    }
+
+    let suffixScore = commonPrefixLength(anchor.suffix, afterSlice);
+    let matchedSuffix = suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
+    if (useMigratedContext) {
+      const directProjectedScore = commonPrefixLength(
+        projectedSuffix,
+        afterSlice,
+      );
+      if (directProjectedScore > suffixScore) {
+        suffixScore = directProjectedScore;
+        matchedSuffix = afterSlice.slice(0, suffixScore);
+      }
+      if (
+        projectedSuffix.length > 0 &&
+        anchor.suffix.startsWith("\n") &&
+        afterSlice.startsWith("\n")
+      ) {
+        const afterTrimmed = afterSlice.replace(/^\n+/, "");
+        const migratedScore = commonPrefixLength(projectedSuffix, afterTrimmed);
+        if (migratedScore > suffixScore) {
+          suffixScore = migratedScore;
+          matchedSuffix = afterTrimmed.slice(0, suffixScore);
+        }
+      }
+    }
+
     const contextHasWordChar =
       /[\p{L}\p{N}]/u.test(matchedPrefix) ||
       /[\p{L}\p{N}]/u.test(matchedSuffix);
 
-    if (usedProjectedFallback) {
+    if (useMigratedContext) {
       const splitsLeadingWord =
         prefixScore === 0 &&
         isUnicodeWordCharBefore(plainText, start) &&
@@ -2413,12 +2576,12 @@ export function resolveHighlightAnchor(
       if (splitsLeadingWord || splitsTrailingWord) {
         continue;
       }
-      if (!contextHasWordChar) {
+      if (usedProjectedFallback && !contextHasWordChar) {
         const matchesEntireSameSnapshot =
           snapshotMatches &&
           anchor.prefix.length === 0 &&
           anchor.suffix.length === 0 &&
-          candidateStarts.length === 1 &&
+          candidates.length === 1 &&
           start === 0 &&
           end === plainText.length;
         if (!matchesEntireSameSnapshot) {
@@ -2439,6 +2602,7 @@ export function resolveHighlightAnchor(
     ) {
       foundCandidate = true;
       bestStart = start;
+      bestEnd = end;
       bestScore = score;
       bestDistance = distance;
     }
@@ -2448,7 +2612,6 @@ export function resolveHighlightAnchor(
     return { status: "unanchored", exact: anchor.exact };
   }
 
-  const bestEnd = bestStart + needleLength;
   const resolvedExact = plainText.slice(bestStart, bestEnd);
 
   if (
