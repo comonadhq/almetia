@@ -223,7 +223,46 @@
     ],
     "apps/mobile/app/(tabs)/_layout.tsx": [
       "apps/mobile/src/theme/theme-preference.test.ts",
-      "apps/mobile/src/lib/auth/apple-auth.test.ts"
+      "apps/mobile/src/lib/auth/apple-auth.test.ts",
+      "apps/mobile/src/lib/navigation.test.ts"
+    ],
+    "apps/mobile/app/**": [
+      "apps/mobile/src/lib/navigation.test.ts",
+      "apps/mobile/src/lib/mobile-parity.test.ts",
+      "apps/mobile/src/lib/mobile-review.test.ts",
+      "apps/mobile/src/theme/theme-preference.test.ts",
+      "tooling/ui-tokens.test.ts",
+      "tooling/boundaries.test.ts"
+    ],
+    "apps/mobile/src/components/FailedSyncBanner.tsx": [
+      "apps/mobile/src/lib/failed-outbox.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/components/markdown/**": [
+      "apps/mobile/src/components/markdown/markdown-helpers.test.ts",
+      "tooling/mobile-editor-bundle.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/editor-webview/**": [
+      "tooling/mobile-editor-bundle.test.ts",
+      "apps/mobile/src/components/markdown/markdown-helpers.test.ts"
+    ],
+    "apps/mobile/src/components/reader/**": [
+      "apps/mobile/src/lib/mobile-media.test.ts",
+      "apps/mobile/src/lib/reader-anchors.test.ts",
+      "tooling/ui-tokens.test.ts",
+      "tooling/boundaries.test.ts"
+    ],
+    "apps/mobile/modules/almetia-reader-text/**": [
+      "apps/mobile/src/lib/mobile-media.test.ts",
+      "apps/mobile/src/lib/reader-anchors.test.ts"
+    ],
+    "apps/mobile/src/lib/mobile-media-fs.ts": [
+      "apps/mobile/src/lib/mobile-media.test.ts"
+    ],
+    "apps/mobile/src/lib/local-db.ts": [
+      "apps/mobile/src/lib/mobile-media.test.ts",
+      "apps/mobile/src/lib/auth/auth.test.ts"
     ],
     "apps/app/src/**/*.{tsx,jsx,html}": [
       "tooling/ui-controls.test.ts",

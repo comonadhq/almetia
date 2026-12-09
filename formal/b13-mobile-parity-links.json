@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "specs": ["formal/b13-mobile-parity-contract.md"],
+  "tests": [
+    "packages/sqlite-sync/src/store.test.ts",
+    "apps/mobile/src/lib/mobile-review.test.ts",
+    "apps/mobile/src/lib/mobile-parity.test.ts",
+    "apps/mobile/src/lib/navigation.test.ts",
+    "apps/mobile/src/lib/mobile-media.test.ts",
+    "apps/mobile/src/components/markdown/markdown-helpers.test.ts",
+    "tooling/mobile-editor-bundle.test.ts",
+    "tooling/ui-tokens.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B13-DATA-1",
+      "controls": ["b13-sqlite-search", "b13-mobile-parity"]
+    },
+    {
+      "criterion": "B13-REVIEW-1",
+      "controls": ["b13-mobile-review-parity", "b14-mobile-review"]
+    },
+    {
+      "criterion": "B13-NAV-1",
+      "controls": ["b13-mobile-nav", "token-drift"]
+    },
+    {
+      "criterion": "B13-THEME-1",
+      "controls": ["b13-mobile-nav", "b13-mobile-parity", "token-drift"]
+    },
+    {
+      "criterion": "B13-MEDIA-1",
+      "controls": ["b13-reader-media", "b08-sqlite-media-lru"]
+    },
+    {
+      "criterion": "B13-MEDIA-2",
+      "controls": ["b13-reader-media"]
+    },
+    {
+      "criterion": "B13-MD-1",
+      "controls": ["b13-mobile-markdown"]
+    },
+    {
+      "criterion": "B13-MD-2",
+      "controls": ["b13-mobile-markdown", "b13-mobile-editor-bundle"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite delta sync idempotency checks in packages/sqlite-sync/src/store.test.ts."
+    },
+    {
+      "control": "wipe-empty",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite wipe verification in packages/sqlite-sync/src/store.test.ts."
+    },
+    {
+      "control": "local-graded",
+      "kind": "regression",
+      "reason": "Preserves existing local recall grading checks in packages/sqlite-sync/src/store.test.ts."
+    },
+    {
+      "control": "token-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing Geist token CSS idempotency check in tooling/ui-tokens.test.ts."
+    },
+    {
+      "control": "b12-hsl-to-hex",
+      "kind": "regression",
+      "reason": "Preserves existing B12 HSL-to-hex conversion check in tooling/ui-tokens.test.ts."
+    },
+    {
+      "control": "b12-mobile-tokens",
+      "kind": "regression",
+      "reason": "Preserves existing B12 mobile TS and Swift token drift check in tooling/ui-tokens.test.ts."
+    }
+  ]
+}
