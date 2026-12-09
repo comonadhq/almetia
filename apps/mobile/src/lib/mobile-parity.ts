@@ -875,6 +875,19 @@ function matchesSearchNeedle(
   return false;
 }
 
+export function filterAvailableProjectDocuments(
+  documents: readonly LocalDocumentRow[],
+  query: string,
+): readonly LocalDocumentRow[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) {
+    return documents;
+  }
+  return documents.filter((doc) =>
+    matchesSearchNeedle(needle, [doc.title, doc.author, doc.canonical_url]),
+  );
+}
+
 export function readVerifiedMobileSearchView(
   params: MobileAuthScopeParams & {
     readonly query: string;

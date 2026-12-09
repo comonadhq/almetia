@@ -1,11 +1,12 @@
 import { Link, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
@@ -13,6 +14,7 @@ import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
+  filterAvailableProjectDocuments,
   type MobileProjectDetailView,
   queueMobileProjectItemsChange,
   queueMobileProjectLearningPause,
@@ -34,6 +36,7 @@ export default function MobileProjectDetailScreen() {
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
   const [showAddDoc, setShowAddDoc] = useState(false);
+  const [docFilter, setDocFilter] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -63,6 +66,11 @@ export default function MobileProjectDetailScreen() {
   }, [reload, sessionUserId]);
 
   const project = detail?.project ?? null;
+  const availableDocuments = detail?.availableDocuments;
+  const filteredAvailableDocuments = useMemo(
+    () => filterAvailableProjectDocuments(availableDocuments ?? [], docFilter),
+    [availableDocuments, docFilter],
+  );
 
   const handleTogglePause = useCallback(
     (paused: boolean) => {
@@ -257,7 +265,13 @@ export default function MobileProjectDetailScreen() {
             !project.isLocalDraft ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setShowAddDoc((prev) => !prev)}
+                onPress={() => {
+                  const nextOpen = !showAddDoc;
+                  setShowAddDoc(nextOpen);
+                  if (!nextOpen) {
+                    setDocFilter("");
+                  }
+                }}
               >
                 <Text
                   style={[styles.linkText, { color: tokens.colors.accent }]}
@@ -279,24 +293,50 @@ export default function MobileProjectDetailScreen() {
                 },
               ]}
             >
-              {(detail?.availableDocuments ?? []).slice(0, 8).map((doc) => (
-                <Pressable
-                  key={doc.id}
-                  accessibilityRole="button"
-                  onPress={() => handleAddDocument(doc.id)}
-                  style={[
-                    styles.pickRow,
-                    { borderBottomColor: tokens.colors.separator },
-                  ]}
+              <TextInput
+                value={docFilter}
+                onChangeText={setDocFilter}
+                placeholder="Filter available Documents..."
+                placeholderTextColor={tokens.colors.textFaint}
+                accessibilityLabel="Filter available Documents"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.filterInput,
+                  {
+                    color: tokens.colors.text,
+                    backgroundColor: tokens.colors.surfaceRaised,
+                    borderColor: tokens.colors.border,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              />
+              {filteredAvailableDocuments.length === 0 ? (
+                <Text
+                  style={[styles.muted, { color: tokens.colors.textMuted }]}
                 >
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.itemTitle, { color: tokens.colors.text }]}
+                  No matching Documents.
+                </Text>
+              ) : (
+                filteredAvailableDocuments.map((doc) => (
+                  <Pressable
+                    key={doc.id}
+                    accessibilityRole="button"
+                    onPress={() => handleAddDocument(doc.id)}
+                    style={[
+                      styles.pickRow,
+                      { borderBottomColor: tokens.colors.separator },
+                    ]}
                   >
-                    + {doc.title}
-                  </Text>
-                </Pressable>
-              ))}
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.itemTitle, { color: tokens.colors.text }]}
+                    >
+                      + {doc.title}
+                    </Text>
+                  </Pressable>
+                ))
+              )}
             </View>
           ) : null}
 
@@ -408,6 +448,12 @@ const styles = StyleSheet.create({
   pauseLabel: { fontSize: 14, fontWeight: "500" },
   notice: { fontSize: 12, fontWeight: "600" },
   sectionTitle: { fontSize: 15, fontWeight: "700", marginTop: 4 },
+  filterInput: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 14,
+  },
   pickRow: { paddingVertical: 8, borderBottomWidth: 1 },
   itemCard: { borderWidth: 1, padding: 12, gap: 6 },
   itemTitle: { fontSize: 14, fontWeight: "600" },

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import {
+  filterAvailableProjectDocuments,
   formatBrainStatusLabel,
   formatDocumentKindLabel,
   formatReadingStatusLabel,
@@ -369,6 +370,30 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
       query: "roadmap",
     });
     expect(editedProjectSearch.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
+
+    const twelveDocs = Array.from({ length: 12 }, (_, idx) => ({
+      id: `doc-${idx + 1}`,
+      title: `Essay ${idx + 1}`,
+      author: idx === 10 ? "Special Author" : "General Author",
+      canonical_url: null,
+      kind: "web",
+      reading_status: "later",
+      brain_status: "reference",
+      fetch_status: "ready",
+      reading_progress: 0,
+      download_state: "downloaded" as const,
+      updated_at: NOW_ISO,
+      sync_seq: idx + 1,
+    }));
+    expect(filterAvailableProjectDocuments(twelveDocs, "").length).toBe(12);
+    expect(
+      filterAvailableProjectDocuments(twelveDocs, "Essay 12").map((d) => d.id),
+    ).toEqual(["doc-12"]);
+    expect(
+      filterAvailableProjectDocuments(twelveDocs, "special author").map(
+        (d) => d.id,
+      ),
+    ).toEqual(["doc-11"]);
 
     const signedOut = readVerifiedMobileTodayView({
       sessionUserId: null,
