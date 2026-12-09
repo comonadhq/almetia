@@ -19,47 +19,49 @@ function getSpaceMediaDirectory(spaceId: string): Directory {
   );
 }
 
+const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
+  mediaFilePath(spaceId, contentHash, extension) {
+    const dir = getSpaceMediaDirectory(spaceId);
+    const safeName = `${sanitizePathSegment(contentHash.toLowerCase())}.${sanitizePathSegment(extension.toLowerCase())}`;
+    return new File(dir, safeName).uri;
+  },
+  async ensureSpaceMediaDir(spaceId) {
+    const dir = getSpaceMediaDirectory(spaceId);
+    if (!dir.exists) {
+      dir.create({ idempotent: true, intermediates: true });
+    }
+  },
+  async fileExists(path) {
+    try {
+      return new File(path).exists;
+    } catch {
+      return false;
+    }
+  },
+  async downloadToPath(url, targetPath) {
+    const target = new File(targetPath);
+    await File.downloadFileAsync(url, target, { idempotent: true });
+  },
+  async deleteFileIfExists(path) {
+    const file = new File(path);
+    if (file.exists) {
+      file.delete();
+    }
+  },
+  async purgeAllMedia() {
+    try {
+      const root = getRootMediaDirectory();
+      if (root.exists) {
+        root.delete();
+      }
+    } catch {
+      return;
+    }
+  },
+};
+
 export function createExpoMediaFileBackend(): MobileMediaFileBackend {
-  return {
-    mediaFilePath(spaceId, contentHash, extension) {
-      const dir = getSpaceMediaDirectory(spaceId);
-      const safeName = `${sanitizePathSegment(contentHash.toLowerCase())}.${sanitizePathSegment(extension.toLowerCase())}`;
-      return new File(dir, safeName).uri;
-    },
-    async ensureSpaceMediaDir(spaceId) {
-      const dir = getSpaceMediaDirectory(spaceId);
-      if (!dir.exists) {
-        dir.create({ idempotent: true, intermediates: true });
-      }
-    },
-    async fileExists(path) {
-      try {
-        return new File(path).exists;
-      } catch {
-        return false;
-      }
-    },
-    async downloadToPath(url, targetPath) {
-      const target = new File(targetPath);
-      await File.downloadFileAsync(url, target, { idempotent: true });
-    },
-    async deleteFileIfExists(path) {
-      const file = new File(path);
-      if (file.exists) {
-        file.delete();
-      }
-    },
-    async purgeAllMedia() {
-      try {
-        const root = getRootMediaDirectory();
-        if (root.exists) {
-          root.delete();
-        }
-      } catch {
-        return;
-      }
-    },
-  };
+  return EXPO_MEDIA_FILE_BACKEND;
 }
 
 export function purgeExpoMediaCacheSync(): void {
