@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildImageDocumentSnapshotMarkdown,
   CaptureListInputSchema,
   CaptureRetryInputSchema,
   CaptureUploadCreateInputSchema,
   canonicalizeCaptureValue,
+  DocumentKindSchema,
+  deriveImageDocumentTitle,
+  ImageCaptureInputSchema,
   ImportSummarySchema,
   MAX_CAPTURE_UPLOAD_BYTES,
+  projectMarkdownToReaderText,
   SaveUrlInputSchema,
 } from "./index";
 
@@ -90,5 +95,58 @@ describe("capture schemas", () => {
       recallCardsCreated: 0,
     });
     expect(summary.documentsMatched).toBe(2);
+  });
+
+  test("DocumentKindSchema accepts image and ImageCaptureInputSchema plus snapshot helpers preserve captions with brackets [criterion:B14-IMAGE-1]", () => {
+    const mediaId = "33333333-3333-4333-8333-333333333333";
+    expect(DocumentKindSchema.parse("image")).toBe("image");
+
+    const parsed = ImageCaptureInputSchema.parse({
+      mediaId,
+      caption: "Whiteboard [diagram]\nSecond line of caption.",
+      idempotencyKey: "  ios-img-1  ",
+    });
+    expect(parsed.provider).toBe("ios_share");
+    expect(parsed.readingStatus).toBe("inbox");
+    expect(parsed.fallbackToInbox).toBe(true);
+    expect(parsed.idempotencyKey).toBe("ios-img-1");
+
+    expect(deriveImageDocumentTitle(undefined, parsed.caption)).toBe(
+      "Whiteboard [diagram]",
+    );
+    expect(deriveImageDocumentTitle("  Custom Title  ", parsed.caption)).toBe(
+      "Custom Title",
+    );
+    expect(deriveImageDocumentTitle(undefined, "   ")).toBe("Shared Image");
+
+    const mdWithCaption = buildImageDocumentSnapshotMarkdown(
+      mediaId,
+      parsed.caption,
+    );
+    expect(mdWithCaption).toBe(
+      `![](almetia-media:${mediaId})\n\nWhiteboard [diagram]\nSecond line of caption.`,
+    );
+    const projected = projectMarkdownToReaderText(mdWithCaption);
+    expect(projected.media.length).toBe(1);
+    expect(projected.media[0]?.mediaId).toBe(mediaId);
+    expect(projected.media[0]?.anchorOffset).toBe(0);
+    expect(projected.plainText).toBe(
+      "Whiteboard [diagram] Second line of caption.",
+    );
+
+    const mdParagraphs = buildImageDocumentSnapshotMarkdown(
+      mediaId,
+      "Paragraph one.\n\nParagraph two [note].",
+    );
+    expect(projectMarkdownToReaderText(mdParagraphs).plainText).toBe(
+      "Paragraph one.\n\nParagraph two [note].",
+    );
+
+    const mdBare = buildImageDocumentSnapshotMarkdown(mediaId, "   ");
+    expect(mdBare).toBe(`![](almetia-media:${mediaId})`);
+    const projectedBare = projectMarkdownToReaderText(mdBare);
+    expect(projectedBare.plainText).toBe("");
+    expect(projectedBare.media.length).toBe(1);
+    expect(projectedBare.media[0]?.mediaId).toBe(mediaId);
   });
 });

@@ -44,6 +44,73 @@ export const DEFAULT_CAPTURE_LEASE_SECONDS = 300;
 export const DEFAULT_CAPTURE_PURGE_DAYS = 30;
 export const MAX_CAPTURE_UPLOAD_BYTES = 20 * 1024 * 1024;
 export const MAX_WEB_CLIP_UPLOAD_BYTES = 5 * 1024 * 1024;
+export const IMAGE_CAPTURE_TITLE_MAX_LENGTH = 500;
+export const IMAGE_CAPTURE_CAPTION_MAX_LENGTH = 20_000;
+
+export const ImageCaptureProviderSchema = z.enum(["ios_share", "api"]);
+export type ImageCaptureProvider = z.infer<typeof ImageCaptureProviderSchema>;
+
+export const ImageCaptureInputSchema = z.strictObject({
+  mediaId: z.uuid(),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(IMAGE_CAPTURE_TITLE_MAX_LENGTH)
+    .optional(),
+  caption: z.string().max(IMAGE_CAPTURE_CAPTION_MAX_LENGTH).optional(),
+  projectId: z.uuid().nullable().optional(),
+  fallbackToInbox: z.boolean().default(true),
+  readingStatus: z.enum(["inbox", "later"]).default("inbox"),
+  provider: ImageCaptureProviderSchema.default("ios_share"),
+  idempotencyKey: z.string().trim().min(1).max(200).optional(),
+});
+export type ImageCaptureInput = z.infer<typeof ImageCaptureInputSchema>;
+
+export const ImageCaptureResultSchema = z.strictObject({
+  captureEventId: z.uuid(),
+  documentId: z.uuid(),
+  snapshotId: z.uuid(),
+  mediaId: z.uuid(),
+  duplicate: z.boolean(),
+  resolvedToInbox: z.boolean(),
+});
+export type ImageCaptureResult = z.infer<typeof ImageCaptureResultSchema>;
+
+/** Builds Snapshot Markdown for a `kind = 'image'` Document keeping captions in a separate paragraph so brackets and newlines stay lossless. */
+export function buildImageDocumentSnapshotMarkdown(
+  mediaId: string,
+  caption?: string | null,
+): string {
+  const imageLine = `![](almetia-media:${mediaId.toLowerCase()})`;
+  const trimmedCaption = caption?.trim() ?? "";
+  return trimmedCaption.length > 0
+    ? `${imageLine}\n\n${trimmedCaption}`
+    : imageLine;
+}
+
+/** Derives a safe title for an image Document from explicit title, first caption line, or fallback. */
+export function deriveImageDocumentTitle(
+  title?: string | null,
+  caption?: string | null,
+): string {
+  const trimmedTitle = title?.trim() ?? "";
+  if (trimmedTitle.length > 0) {
+    return trimmedTitle.slice(0, IMAGE_CAPTURE_TITLE_MAX_LENGTH);
+  }
+  const trimmedCaption = caption?.trim() ?? "";
+  if (trimmedCaption.length > 0) {
+    const firstLine =
+      trimmedCaption
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? "";
+    if (firstLine.length > 0) {
+      return firstLine.slice(0, 120);
+    }
+  }
+  return "Shared Image";
+}
 
 export const CAPTURE_UPLOAD_PROVIDERS = [
   "web_clip",

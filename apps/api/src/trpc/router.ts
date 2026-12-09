@@ -131,6 +131,7 @@ import {
   NoteListInputSchema,
   NoteSlugSchema,
   NoteUpdateInputSchema,
+  ImageCaptureInputSchema,
   PageCaptureInputSchema,
   parseSpaceSettings,
   ProjectCreateInputSchema,
@@ -212,6 +213,7 @@ import {
   attachHighlightToProject,
   attachNoteToProject,
   computeCapturePayloadDigest,
+  captureImageDocument,
   createPageCapture,
   deriveCaptureIdempotencyKey,
   discardSpaceCaptureEvent,
@@ -7332,6 +7334,63 @@ export const appRouter = createTRPCRouter({
         const outcome = await createPageCapture(
           ctx.spaceDb,
           ctx.jobTransport,
+          ctx.principal,
+          input,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.result;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    image: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/captures/image" },
+        mcp: {
+          tool: "captures_image",
+          title: "Capture an uploaded image Document",
+          description:
+            "Persists an image Capture Event and creates one image Document and Snapshot linked to ready tenant Document Media in Inbox and an optional Project.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: ImageCaptureInputSchema,
+      })
+      .input(ImageCaptureInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          input.projectId !== null &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+        const outcome = await captureImageDocument(
+          ctx.spaceDb,
           ctx.principal,
           input,
         );

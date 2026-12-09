@@ -75,7 +75,7 @@ create table public.documents (
   constraint documents_space_id_id_key unique (space_id, id),
   constraint documents_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint documents_source_id_fkey foreign key (source_id) references public.sources (id) on delete set null,
-  constraint documents_kind_check check (kind in ('book', 'web', 'pdf', 'epub', 'newsletter', 'video', 'podcast')),
+  constraint documents_kind_check check (kind in ('book', 'web', 'pdf', 'epub', 'newsletter', 'video', 'podcast', 'image')),
   constraint documents_reading_status_check check (reading_status in ('inbox', 'later', 'archived', 'discarded')),
   constraint documents_brain_status_check check (brain_status in ('none', 'reference', 'evergreen')),
   constraint documents_fetch_status_check check (fetch_status in ('pending', 'fetching', 'ready', 'failed')),
