@@ -1,5 +1,6 @@
 import {
   buildHighlightAnchor,
+  createHighlightResolutionIndex,
   type HighlightAnchor,
   type ReaderBlock,
   type ReaderInlineStyleSpan,
@@ -72,6 +73,7 @@ export function resolveHighlightsAgainstProjection(
 } {
   const byHighlightId = new Map<string, ResolvedHighlightAnchor>();
   const spans: AnchoredHighlightSpan[] = [];
+  const resolutionIndex = createHighlightResolutionIndex(plainText);
 
   for (const highlight of highlights) {
     if (highlight.anchor === null) continue;
@@ -79,6 +81,7 @@ export function resolveHighlightsAgainstProjection(
       plainText,
       highlight.anchor,
       currentSnapshotId,
+      resolutionIndex,
     );
     byHighlightId.set(highlight.id, resolved);
     if (resolved.status === "exact" || resolved.status === "reanchored") {

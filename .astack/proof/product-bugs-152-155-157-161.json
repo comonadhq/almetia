@@ -40,6 +40,18 @@
       "obligation": "BUG-157-1"
     },
     {
+      "path": "apps/app/src/components/reader/reader-anchors.ts",
+      "obligation": "BUG-161-1"
+    },
+    {
+      "path": "apps/mobile/app/document/[id].tsx",
+      "obligation": "BUG-161-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/reader-anchors.ts",
+      "obligation": "BUG-161-1"
+    },
+    {
       "path": "apps/app/src/test/web-reader.test.tsx",
       "obligation": "BUG-157-1"
     },

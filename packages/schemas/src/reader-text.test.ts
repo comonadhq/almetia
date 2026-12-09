@@ -4,6 +4,7 @@ import {
   assertProjectionParity,
   buildAttachmentOffsetMap,
   buildHighlightAnchor,
+  createHighlightResolutionIndex,
   DocumentProgressUpdateInputSchema,
   findReaderMatches,
   projectMarkdownToReaderText,
@@ -2037,6 +2038,83 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
           SNAPSHOT_V1,
         ).status,
       ).toBe("unanchored");
+    }
+  });
+
+  test("reuses HighlightResolutionIndex across exact, migrated, and missing anchors with identical results", () => {
+    const markdown = [
+      "Intro paragraph before the fence.",
+      "",
+      "- ~~~sh",
+      "  echo **hello**",
+      "  echo _world_",
+      "  ~~~",
+      "- tail",
+    ].join("\n");
+    const projected = projectMarkdownToReaderText(markdown);
+    const index = createHighlightResolutionIndex(projected.plainText);
+    const legacyPlain =
+      "Intro paragraph before the fence.\n\n~~~sh\n\necho hello echo world\n\n- tail";
+
+    const anchors = [
+      buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: projected.plainText,
+        startOffset: 0,
+        endOffset: "Intro paragraph".length,
+      }),
+      buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: legacyPlain,
+        startOffset: "Intro paragraph before the fence.\n\n~~~sh\n\n".length,
+        endOffset:
+          "Intro paragraph before the fence.\n\n~~~sh\n\necho hello echo world"
+            .length,
+      }),
+    ];
+    for (const built of anchors) {
+      expect(built.ok).toBe(true);
+      if (!built.ok) continue;
+      expect(
+        resolveHighlightAnchor(
+          projected.plainText,
+          built.value,
+          SNAPSHOT_V2,
+          index,
+        ),
+      ).toEqual(
+        resolveHighlightAnchor(projected.plainText, built.value, SNAPSHOT_V2),
+      );
+    }
+
+    const missing = {
+      snapshotId: SNAPSHOT_V1,
+      exact: "absent sentence",
+      prefix: "Prior ",
+      suffix: " after.",
+      startOffset: 0,
+      endOffset: 15,
+    };
+    expect(
+      resolveHighlightAnchor(projected.plainText, missing, SNAPSHOT_V2, index),
+    ).toEqual({ status: "unanchored", exact: "absent sentence" });
+
+    const mismatchedIndex = createHighlightResolutionIndex("unrelated text");
+    if (anchors[1]?.ok) {
+      expect(
+        resolveHighlightAnchor(
+          projected.plainText,
+          anchors[1].value,
+          SNAPSHOT_V1,
+          mismatchedIndex,
+        ),
+      ).toEqual(
+        resolveHighlightAnchor(
+          projected.plainText,
+          anchors[1].value,
+          SNAPSHOT_V1,
+        ),
+      );
     }
   });
 

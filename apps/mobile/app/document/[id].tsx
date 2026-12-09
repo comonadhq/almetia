@@ -1,4 +1,5 @@
 import {
+  createHighlightResolutionIndex,
   findReaderMatches,
   HighlightAnchorSchema,
   projectMarkdownToReaderText,
@@ -402,6 +403,10 @@ export default function MobileDocumentReaderScreen() {
   const resolvedHighlights = useMemo(() => {
     const items: ResolvedMobileHighlightItem[] = [];
     const spans: NativeReaderHighlightSpanProp[] = [];
+    const resolutionIndex =
+      projection !== null
+        ? createHighlightResolutionIndex(projection.plainText)
+        : undefined;
 
     for (const hl of view.highlights) {
       let status: "exact" | "reanchored" | "unanchored" = "unanchored";
@@ -416,6 +421,7 @@ export default function MobileDocumentReaderScreen() {
               projection.plainText,
               parsedAnchor.data,
               view.snapshot?.id ?? null,
+              resolutionIndex,
             );
             status = resolved.status;
             if (

@@ -2567,6 +2567,41 @@ function flattenSingleLineBreaksWithOffsets(input: string): {
   };
 }
 
+function hasFlattenableWhitespace(text: string): boolean {
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 32 || code === 9 || code === 10) {
+      const runStart = i;
+      let newlines = 0;
+      let hasTab = false;
+      while (i < text.length) {
+        const next = text.charCodeAt(i);
+        if (next === 10) {
+          newlines += 1;
+          i += 1;
+        } else if (next === 9) {
+          hasTab = true;
+          i += 1;
+        } else if (next === 32) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      if (newlines === 1) {
+        return true;
+      }
+      if (newlines === 0 && (hasTab || i - runStart > 1)) {
+        return true;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
 const INLINE_MARKDOWN_TRIGGER_RE =
   /(?<!\\)`|\$|\\[\\`*_{}[\]()#+\-.!>~|]|\[[^\]]*\]\(|<\/?su[bp]>|\*\*|__|~~|\*[^*\s]|_[^_\s]/i;
 
@@ -2574,6 +2609,49 @@ interface TextOffsetMap {
   readonly text: string;
   readonly origStarts: readonly number[];
   readonly origEnds: readonly number[];
+}
+
+const HIGHLIGHT_INDEX_STATE = Symbol("almetia.highlightResolutionIndex");
+
+interface HighlightResolutionState {
+  lowerPlain: string | undefined;
+  flattenedComputed: boolean;
+  flattened: TextOffsetMap | null;
+  inlineComputed: boolean;
+  inlineMigrated: TextOffsetMap | null;
+}
+
+export interface HighlightResolutionIndex {
+  readonly plainText: string;
+  readonly [HIGHLIGHT_INDEX_STATE]: HighlightResolutionState;
+}
+
+/** Builds a lazy per-projection index shared across Highlight anchor resolutions for one plainText. */
+export function createHighlightResolutionIndex(
+  plainText: string,
+): HighlightResolutionIndex {
+  return {
+    plainText,
+    [HIGHLIGHT_INDEX_STATE]: {
+      lowerPlain: undefined,
+      flattenedComputed: false,
+      flattened: null,
+      inlineComputed: false,
+      inlineMigrated: null,
+    },
+  };
+}
+
+function buildFlattenedMap(plainText: string): TextOffsetMap | null {
+  if (!hasFlattenableWhitespace(plainText)) {
+    return null;
+  }
+  const flat = flattenSingleLineBreaksWithOffsets(plainText);
+  return {
+    text: flat.flattened,
+    origStarts: flat.origStarts,
+    origEnds: flat.origEnds,
+  };
 }
 
 function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
@@ -2591,10 +2669,22 @@ function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
   const appendSegment = (segStart: number, segEnd: number): void => {
     if (segStart >= segEnd) return;
     const segment = plainText.slice(segStart, segEnd);
+    const hasTrigger = INLINE_MARKDOWN_TRIGGER_RE.test(segment);
+    if (!hasTrigger && !hasFlattenableWhitespace(segment)) {
+      const trimStart = segment.length - segment.trimStart().length;
+      const trimEnd = Math.max(trimStart, segment.trimEnd().length);
+      parts.push(segment.slice(trimStart, trimEnd));
+      for (let i = trimStart; i < trimEnd; i += 1) {
+        const offset = segStart + i;
+        origStarts.push(offset);
+        origEnds.push(offset + 1);
+      }
+      return;
+    }
     const flat = flattenSingleLineBreaksWithOffsets(segment);
     const flatStarts = flat.origStarts.map((o) => segStart + o);
     const flatEnds = flat.origEnds.map((o) => segStart + o);
-    if (!INLINE_MARKDOWN_TRIGGER_RE.test(flat.flattened)) {
+    if (!hasTrigger && !INLINE_MARKDOWN_TRIGGER_RE.test(flat.flattened)) {
       const trimStart =
         flat.flattened.length - flat.flattened.trimStart().length;
       const trimEnd = Math.max(trimStart, flat.flattened.trimEnd().length);
@@ -2657,6 +2747,7 @@ export function resolveHighlightAnchor(
   plainText: string,
   anchor: HighlightAnchor,
   currentSnapshotId?: string | null,
+  resolutionIndex?: HighlightResolutionIndex,
 ): ResolvedHighlightAnchor {
   const snapshotMatches =
     currentSnapshotId === undefined ||
@@ -2678,6 +2769,43 @@ export function resolveHighlightAnchor(
       exact: anchor.exact,
     };
   }
+
+  const indexState =
+    resolutionIndex !== undefined && resolutionIndex.plainText === plainText
+      ? resolutionIndex[HIGHLIGHT_INDEX_STATE]
+      : null;
+
+  const getLowerPlain = (): string => {
+    if (indexState !== null) {
+      if (indexState.lowerPlain === undefined) {
+        indexState.lowerPlain = plainText.toLowerCase();
+      }
+      return indexState.lowerPlain;
+    }
+    return plainText.toLowerCase();
+  };
+
+  const getFlattenedMap = (): TextOffsetMap | null => {
+    if (indexState !== null) {
+      if (!indexState.flattenedComputed) {
+        indexState.flattened = buildFlattenedMap(plainText);
+        indexState.flattenedComputed = true;
+      }
+      return indexState.flattened;
+    }
+    return buildFlattenedMap(plainText);
+  };
+
+  const getInlineMigratedMap = (): TextOffsetMap | null => {
+    if (indexState !== null) {
+      if (!indexState.inlineComputed) {
+        indexState.inlineMigrated = buildInlineMigratedMap(plainText);
+        indexState.inlineComputed = true;
+      }
+      return indexState.inlineMigrated;
+    }
+    return buildInlineMigratedMap(plainText);
+  };
 
   type AnchorMigrationKind = "none" | "projected" | "flattened" | "inline";
   type AnchorCandidate = {
@@ -2717,8 +2845,18 @@ export function resolveHighlightAnchor(
     });
   }
 
+  const hasPerfectDirectCandidate =
+    (anchor.prefix.length > 0 || anchor.suffix.length > 0) &&
+    candidates.some(
+      (c) =>
+        c.migrationKind === "none" &&
+        c.caseExact &&
+        plainText.endsWith(anchor.prefix, c.start) &&
+        plainText.startsWith(anchor.suffix, c.end),
+    );
+
   if (candidates.length === 0) {
-    const lowerPlain = plainText.toLowerCase();
+    const lowerPlain = getLowerPlain();
     const lowerExact = anchor.exact.toLowerCase();
     if (
       lowerPlain.length === plainText.length &&
@@ -2751,7 +2889,8 @@ export function resolveHighlightAnchor(
     }
   }
 
-  if (plainText.includes("\n") || /[ \t]{2}/.test(plainText)) {
+  let inlineMigrated: TextOffsetMap | null = null;
+  if (!hasPerfectDirectCandidate) {
     const exactCanFlatten =
       anchor.exact.includes(" ") && /[\p{L}\p{N}]/u.test(anchor.exact);
     const projectedCanFlatten =
@@ -2762,67 +2901,71 @@ export function resolveHighlightAnchor(
       /[\p{L}\p{N}]/u.test(projectedExact);
 
     if (exactCanFlatten || projectedCanFlatten) {
-      const flat = flattenSingleLineBreaksWithOffsets(plainText);
-      const addFlattenedMatches = (needle: string): void => {
-        for (const flatStart of findAllOccurrences(flat.flattened, needle)) {
-          const origStart = flat.origStarts[flatStart];
-          const origEnd = flat.origEnds[flatStart + needle.length - 1];
-          if (origStart !== undefined && origEnd !== undefined) {
-            addCandidate({
-              start: origStart,
-              end: origEnd,
-              caseExact: true,
-              migrationKind: "flattened",
-            });
+      const flat = getFlattenedMap();
+      if (flat !== null) {
+        const addFlattenedMatches = (needle: string): void => {
+          for (const flatStart of findAllOccurrences(flat.text, needle)) {
+            const origStart = flat.origStarts[flatStart];
+            const origEnd = flat.origEnds[flatStart + needle.length - 1];
+            if (origStart !== undefined && origEnd !== undefined) {
+              addCandidate({
+                start: origStart,
+                end: origEnd,
+                caseExact: true,
+                migrationKind: "flattened",
+              });
+            }
           }
+        };
+
+        if (exactCanFlatten) {
+          addFlattenedMatches(anchor.exact);
         }
-      };
 
-      if (exactCanFlatten) {
-        addFlattenedMatches(anchor.exact);
-      }
-
-      if (projectedCanFlatten && projectedExact !== null) {
-        addFlattenedMatches(projectedExact);
+        if (projectedCanFlatten && projectedExact !== null) {
+          addFlattenedMatches(projectedExact);
+        }
       }
     }
-  }
 
-  let inlineMigrated: TextOffsetMap | null = null;
-  const exactCanInline = /[\p{L}\p{N}]/u.test(anchor.exact);
-  const projectedCanInline =
-    projectedExact !== null &&
-    projectedExact.length > 0 &&
-    projectedExact !== anchor.exact &&
-    /[\p{L}\p{N}]/u.test(projectedExact);
-  if (exactCanInline || projectedCanInline) {
-    inlineMigrated = buildInlineMigratedMap(plainText);
-    if (inlineMigrated !== null) {
-      const inlineMap = inlineMigrated;
-      const addInlineMatches = (needle: string): void => {
-        for (const inlineStart of findAllOccurrences(inlineMap.text, needle)) {
-          const inlineEnd = inlineStart + needle.length;
-          const origStart = inlineMap.origStarts[inlineStart];
-          const origEnd = inlineMap.origEnds[inlineEnd - 1];
-          if (origStart !== undefined && origEnd !== undefined) {
-            addCandidate({
-              start: origStart,
-              end: origEnd,
-              caseExact: true,
-              migrationKind: "inline",
-              inlineStart,
-              inlineEnd,
-            });
+    const exactCanInline = /[\p{L}\p{N}]/u.test(anchor.exact);
+    const projectedCanInline =
+      projectedExact !== null &&
+      projectedExact.length > 0 &&
+      projectedExact !== anchor.exact &&
+      /[\p{L}\p{N}]/u.test(projectedExact);
+    if (exactCanInline || projectedCanInline) {
+      inlineMigrated = getInlineMigratedMap();
+      if (inlineMigrated !== null) {
+        const inlineMap = inlineMigrated;
+        const addInlineMatches = (needle: string): void => {
+          for (const inlineStart of findAllOccurrences(
+            inlineMap.text,
+            needle,
+          )) {
+            const inlineEnd = inlineStart + needle.length;
+            const origStart = inlineMap.origStarts[inlineStart];
+            const origEnd = inlineMap.origEnds[inlineEnd - 1];
+            if (origStart !== undefined && origEnd !== undefined) {
+              addCandidate({
+                start: origStart,
+                end: origEnd,
+                caseExact: true,
+                migrationKind: "inline",
+                inlineStart,
+                inlineEnd,
+              });
+            }
           }
+        };
+
+        if (exactCanInline) {
+          addInlineMatches(anchor.exact);
         }
-      };
 
-      if (exactCanInline) {
-        addInlineMatches(anchor.exact);
-      }
-
-      if (projectedCanInline && projectedExact !== null) {
-        addInlineMatches(projectedExact);
+        if (projectedCanInline && projectedExact !== null) {
+          addInlineMatches(projectedExact);
+        }
       }
     }
   }
@@ -2834,15 +2977,6 @@ export function resolveHighlightAnchor(
   const hasMigratedCandidate = candidates.some(
     (c) => c.migrationKind !== "none",
   );
-  const hasPerfectDirectCandidate =
-    (anchor.prefix.length > 0 || anchor.suffix.length > 0) &&
-    candidates.some(
-      (c) =>
-        c.migrationKind === "none" &&
-        c.caseExact &&
-        plainText.endsWith(anchor.prefix, c.start) &&
-        plainText.startsWith(anchor.suffix, c.end),
-    );
   const needsLegacyContext =
     hasMigratedCandidate ||
     (!hasPerfectDirectCandidate &&
