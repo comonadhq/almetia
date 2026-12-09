@@ -19,6 +19,8 @@ const FORBIDDEN_CLIENT_IMPORTS = [
   /^@almetia\/db(?:\/|$)/,
 ] as const;
 
+const IOS_ONLY_SWIFT_UI_IMPORT = /^@expo\/ui\/swift-ui(?:\/|$)/;
+
 const IMPORT_RE =
   /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
 
@@ -76,6 +78,17 @@ export function checkBoundaries(rootDir: string = ROOT): {
               "Client apps and UI packages must not import effect, @almetia/runtime, or @almetia/db (ADR 0002)",
           });
         }
+      }
+      if (
+        IOS_ONLY_SWIFT_UI_IMPORT.test(specifier) &&
+        !rel.endsWith(".ios.tsx")
+      ) {
+        violations.push({
+          file: rel,
+          specifier,
+          reason:
+            "@expo/ui/swift-ui imports must stay strictly inside .ios.tsx adapters (ADR 0014 D4)",
+        });
       }
     }
   }
