@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import type { MobileColorScheme } from "@/theme/geist-tokens.generated";
 
 export interface NativeActionButtonProps {
@@ -42,5 +41,4 @@ export interface NativeContextMenuProps {
   readonly actions: readonly ContextMenuAction[];
   readonly colorScheme?: MobileColorScheme;
   readonly onAction: (id: string) => void;
-  readonly children?: ReactNode;
 }

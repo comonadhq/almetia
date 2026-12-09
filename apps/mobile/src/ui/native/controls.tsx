@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import type {
+  MobileColorScheme,
+  MobileThemeTokens,
+} from "@/theme/geist-tokens.generated";
 import { useMobileTheme } from "@/theme/theme-context";
+import { resolveMobileThemeTokens } from "@/theme/theme-preference";
 import type {
   NativeActionButtonProps,
   NativeContextMenuProps,
@@ -17,8 +22,17 @@ export type {
   SegmentedPickerProps,
 } from "./types";
 
-export function NativeActionButton(props: NativeActionButtonProps) {
+function useControlTokens(
+  colorScheme: MobileColorScheme | undefined,
+): MobileThemeTokens {
   const { tokens } = useMobileTheme();
+  return colorScheme !== undefined
+    ? resolveMobileThemeTokens(colorScheme)
+    : tokens;
+}
+
+export function NativeActionButton(props: NativeActionButtonProps) {
+  const tokens = useControlTokens(props.colorScheme);
   return (
     <Pressable
       onPress={props.onPress}
@@ -43,7 +57,7 @@ export function NativeActionButton(props: NativeActionButtonProps) {
 export function SegmentedPicker<Value extends string>(
   props: SegmentedPickerProps<Value>,
 ) {
-  const { tokens } = useMobileTheme();
+  const tokens = useControlTokens(props.colorScheme);
   return (
     <View
       accessibilityLabel={props.label}
@@ -91,7 +105,7 @@ export function SegmentedPicker<Value extends string>(
 }
 
 export function NativeStepper(props: NativeStepperProps) {
-  const { tokens } = useMobileTheme();
+  const tokens = useControlTokens(props.colorScheme);
   const step = props.step ?? 1;
   const decrement = () =>
     props.onChange(Math.max(props.min, props.value - step));
@@ -149,7 +163,7 @@ export function NativeStepper(props: NativeStepperProps) {
 }
 
 export function NativeContextMenu(props: NativeContextMenuProps) {
-  const { tokens } = useMobileTheme();
+  const tokens = useControlTokens(props.colorScheme);
   const [open, setOpen] = useState(false);
 
   return (
@@ -167,11 +181,9 @@ export function NativeContextMenu(props: NativeContextMenuProps) {
           },
         ]}
       >
-        {props.children ?? (
-          <Text style={[styles.chipText, { color: tokens.colors.text }]}>
-            {props.label}
-          </Text>
-        )}
+        <Text style={[styles.chipText, { color: tokens.colors.text }]}>
+          {props.label}
+        </Text>
       </Pressable>
       <Modal
         transparent

@@ -7,7 +7,11 @@ import {
   Stepper,
   Text as SwiftText,
 } from "@expo/ui/swift-ui";
-import { pickerStyle, tag } from "@expo/ui/swift-ui/modifiers";
+import {
+  accessibilityLabel,
+  pickerStyle,
+  tag,
+} from "@expo/ui/swift-ui/modifiers";
 import { useMobileTheme } from "@/theme/theme-context";
 import type {
   NativeActionButtonProps,
@@ -30,7 +34,15 @@ export function NativeActionButton(props: NativeActionButtonProps) {
   return (
     <Host matchContents colorScheme={props.colorScheme ?? scheme}>
       <HStack spacing={8}>
-        <Button label={props.label} onPress={props.onPress} />
+        <Button
+          label={props.label}
+          modifiers={
+            props.accessibilityLabel !== undefined
+              ? [accessibilityLabel(props.accessibilityLabel)]
+              : undefined
+          }
+          onPress={props.onPress}
+        />
       </HStack>
     </Host>
   );
