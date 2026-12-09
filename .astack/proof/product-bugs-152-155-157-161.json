@@ -12,6 +12,14 @@
       "obligation": "BUG-152-1"
     },
     {
+      "path": "apps/app/src/lib/auth/internal-path.ts",
+      "obligation": "BUG-152-1"
+    },
+    {
+      "path": "apps/app/src/lib/auth/auth.test.ts",
+      "obligation": "BUG-152-1"
+    },
+    {
       "path": "tooling/ci/test-timings.json",
       "obligation": "BUG-152-1"
     },

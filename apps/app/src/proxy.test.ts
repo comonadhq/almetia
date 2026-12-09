@@ -108,4 +108,36 @@ describe("portal auth proxy redirects (issue 152)", () => {
     expect(new URL(location ?? "").pathname).toBe("/");
     expect(new URL(location ?? "").search).toBe("");
   });
+
+  test("normalizes dot-segments before auth exclusions and preserves exact destination path from /login/", async () => {
+    startAuthStub();
+
+    for (const loopNext of ["/reader/../login", "/reader/../auth/confirm"]) {
+      const loopReq = new NextRequest(
+        `https://app.almetia.com/login?next=${encodeURIComponent(loopNext)}`,
+        {
+          headers: {
+            cookie: makeSignedInCookieHeader(),
+          },
+        },
+      );
+      const loopRes = await proxy(loopReq);
+      expect(loopRes.status).toBe(307);
+      expect(loopRes.headers.get("location")).toBe("https://app.almetia.com/");
+    }
+
+    const trailingSlashReq = new NextRequest(
+      "https://app.almetia.com/login/?next=%2Freview%3Fa%3D1%23frag",
+      {
+        headers: {
+          cookie: makeSignedInCookieHeader(),
+        },
+      },
+    );
+    const trailingSlashRes = await proxy(trailingSlashReq);
+    expect(trailingSlashRes.status).toBe(307);
+    expect(trailingSlashRes.headers.get("location")).toBe(
+      "https://app.almetia.com/review?a=1#frag",
+    );
+  });
 });

@@ -24,11 +24,26 @@ export function internalPath(raw: string | null | undefined): string {
 
 export function safePostAuthPath(raw: string | null | undefined): string {
   const safe = internalPath(raw);
-  const pathname = safe.split(/[?#]/)[0] ?? "/";
+  let parsed: URL;
+  try {
+    parsed = new URL(safe, "https://almetia.invalid");
+  } catch {
+    return "/";
+  }
+  if (
+    parsed.origin !== "https://almetia.invalid" ||
+    !parsed.pathname.startsWith("/") ||
+    parsed.pathname.startsWith("//")
+  ) {
+    return "/";
+  }
   for (const prefix of AUTH_LOOP_PREFIXES) {
-    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+    if (
+      parsed.pathname === prefix ||
+      parsed.pathname.startsWith(`${prefix}/`)
+    ) {
       return "/";
     }
   }
-  return safe;
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
