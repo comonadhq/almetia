@@ -1484,6 +1484,24 @@ export function projectMarkdownToReaderText(
   const listIndentStack: number[] = [];
   const activeListIndent = (): number =>
     listIndentStack[listIndentStack.length - 1] ?? 0;
+  const popListIndentsAbove = (indent: number): void => {
+    while (listIndentStack.length > 0 && indent < activeListIndent()) {
+      listIndentStack.pop();
+    }
+  };
+  const effectiveListIndentFor = (indent: number): number => {
+    for (
+      let stackIdx = listIndentStack.length - 1;
+      stackIdx >= 0;
+      stackIdx -= 1
+    ) {
+      const level = listIndentStack[stackIdx] ?? 0;
+      if (indent >= level) {
+        return level;
+      }
+    }
+    return 0;
+  };
   const pushListIndent = (indent: number): void => {
     while (
       listIndentStack.length > 0 &&
@@ -1512,9 +1530,7 @@ export function projectMarkdownToReaderText(
     }
 
     const lineIndent = indentColumnWidth(line);
-    while (listIndentStack.length > 0 && lineIndent < activeListIndent()) {
-      listIndentStack.pop();
-    }
+    popListIndentsAbove(lineIndent);
     const currentListIndent = activeListIndent();
 
     if (isHorizontalRule(trimmed)) {
@@ -1647,10 +1663,12 @@ export function projectMarkdownToReaderText(
     if (trimmed.startsWith(">")) {
       const quoteLines: string[] = [];
       while (index < lines.length) {
-        const current = (lines[index] ?? "").trim();
+        const rawCurrent = lines[index] ?? "";
+        const current = rawCurrent.trim();
         if (!current.startsWith(">")) {
           break;
         }
+        popListIndentsAbove(indentColumnWidth(rawCurrent));
         const stripped = current.replace(/^>+\s?/, "").trim();
         if (stripped.length > 0) {
           quoteLines.push(stripped);
@@ -1723,12 +1741,10 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    let paragraphListIndent = currentListIndent;
     if (lineIndent <= currentListIndent + 3) {
       const bareIndents = listItemContentIndents(line);
       if (bareIndents.length > 0) {
         pushListIndents(bareIndents);
-        paragraphListIndent = activeListIndent();
       }
     }
 
@@ -1739,10 +1755,11 @@ export function projectMarkdownToReaderText(
       const startsClosedDisplayMath =
         current === "$$" && findClosingDisplayMathIndex(lines, index) !== -1;
       const currentIndent = indentColumnWidth(rawCurrent);
+      const effectiveIndent = effectiveListIndentFor(currentIndent);
       if (
         current.length === 0 ||
         isHorizontalRule(current) ||
-        (currentIndent <= paragraphListIndent + 3 &&
+        (currentIndent <= effectiveIndent + 3 &&
           (parseFenceOpener(current) !== null ||
             matchListItemFence(rawCurrent) !== null)) ||
         startsClosedDisplayMath ||
@@ -1753,6 +1770,9 @@ export function projectMarkdownToReaderText(
         /^\d+[.)]\s+/.test(current)
       ) {
         break;
+      }
+      if (paragraphLines.length > 0) {
+        popListIndentsAbove(currentIndent);
       }
       paragraphLines.push(current);
       index += 1;

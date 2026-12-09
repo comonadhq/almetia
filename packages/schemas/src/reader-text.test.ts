@@ -1092,6 +1092,49 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "paragraph", language: undefined, text: "Tail" },
     ]);
 
+    const bareMarkerDedentedProse = projectMarkdownToReaderText(
+      [
+        "10.",
+        "Outdent",
+        "    - ~~~md",
+        "      Alpha  Beta",
+        "      Gamma  Delta",
+        "      ![photo](https://reader.example/outside.png)",
+        "      ~~~",
+      ].join("\n"),
+    );
+    expect(
+      bareMarkerDedentedProse.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "paragraph", language: undefined, text: "10. Outdent" },
+      { kind: "list_item", language: undefined, text: "~~~md" },
+      {
+        kind: "paragraph",
+        language: undefined,
+        text: "Alpha Beta Gamma Delta photo",
+      },
+    ]);
+    const savedDedentedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "10. Outdent\n\n~~~md\n\nAlpha Beta Gamma Delta photo",
+      startOffset: "10. Outdent\n\n~~~md\n\n".length,
+      endOffset: "10. Outdent\n\n~~~md\n\nAlpha Beta Gamma Delta".length,
+    });
+    expect(savedDedentedAnchor.ok).toBe(true);
+    if (savedDedentedAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          bareMarkerDedentedProse.plainText,
+          savedDedentedAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("exact");
+    }
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );
