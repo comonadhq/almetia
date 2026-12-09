@@ -1,0 +1,408 @@
+import {
+  extensionForMediaMime,
+  MAX_MEDIA_RESOLVE_IDS,
+  MediaResolveResultSchema,
+  type ReaderMediaSlot,
+} from "@almetia/schemas";
+import type {
+  LocalDocumentMediaRow,
+  LocalSpaceStore,
+  SyncFetch,
+} from "@almetia/sqlite-sync";
+import { notifyMobileSpaceViewChange } from "./mobile-space-view";
+import {
+  getMobileSyncEpoch,
+  isMobileSyncInvalidated,
+  isMobileSyncSignalInvalidated,
+  MobileSyncAbortedError,
+  raceMobileSyncWithAbort,
+  runWithMobileSyncAbort,
+} from "./sync-lifecycle";
+
+export const MOBILE_MEDIA_CACHE_DIR_NAME = "almetia-media";
+
+export type NativeReaderMediaState =
+  "cached" | "evicted" | "loading" | "missing";
+
+export interface NativeReaderMediaSlotProp {
+  readonly id: string;
+  readonly mediaId: string;
+  readonly anchorOffset: number;
+  readonly alt: string;
+  readonly placement: "block" | "inline";
+  readonly localPath: string | null;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly state: NativeReaderMediaState;
+}
+
+export interface MobileMediaFileBackend {
+  readonly mediaFilePath: (
+    spaceId: string,
+    contentHash: string,
+    extension: string,
+  ) => string;
+  readonly ensureSpaceMediaDir: (spaceId: string) => Promise<void>;
+  readonly fileExists: (path: string) => Promise<boolean>;
+  readonly downloadToPath: (url: string, targetPath: string) => Promise<void>;
+  readonly deleteFileIfExists: (path: string) => Promise<void>;
+  readonly purgeAllMedia: () => Promise<void>;
+}
+
+export interface EnsureDocumentMediaCachedOptions {
+  readonly apiBaseUrl: string;
+  readonly authToken: string;
+  readonly sessionUserId: string;
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly mediaSlots: readonly ReaderMediaSlot[];
+  readonly getStore: () => LocalSpaceStore;
+  readonly fileBackend: MobileMediaFileBackend;
+  readonly fetchFn?: SyncFetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly syncEpoch?: number | undefined;
+  readonly nowIso?: string | undefined;
+  readonly getCurrentSessionUserId?:
+    (() => Promise<string | null> | string | null) | undefined;
+}
+
+export type EnsureDocumentMediaCachedResult =
+  | {
+      readonly kind: "ok";
+      readonly cachedCount: number;
+      readonly downloadedCount: number;
+      readonly failedCount: number;
+      readonly deletedPaths: readonly string[];
+    }
+  | { readonly kind: "auth_required" }
+  | { readonly kind: "cancelled" };
+
+export async function drainPendingMediaDeletes(
+  store: LocalSpaceStore,
+  fileBackend: MobileMediaFileBackend,
+): Promise<readonly string[]> {
+  const pending = store.listPendingMediaDeletes();
+  if (pending.length === 0) {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const path of pending) {
+    try {
+      await fileBackend.deleteFileIfExists(path);
+      removed.push(path);
+    } catch {
+      continue;
+    }
+  }
+  if (removed.length > 0) {
+    store.acknowledgeMediaDeletes(removed);
+  }
+  return removed;
+}
+
+export async function purgeLocalMediaCache(
+  fileBackend: MobileMediaFileBackend,
+): Promise<void> {
+  await fileBackend.purgeAllMedia();
+}
+
+export async function ensureDocumentMediaCached(
+  options: EnsureDocumentMediaCachedOptions,
+): Promise<EnsureDocumentMediaCachedResult> {
+  const startEpoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+    return { kind: "cancelled" };
+  }
+
+  const uniqueMediaIds: string[] = [];
+  const seen = new Set<string>();
+  for (const slot of options.mediaSlots) {
+    const id = slot.mediaId.toLowerCase();
+    if (!seen.has(id)) {
+      seen.add(id);
+      uniqueMediaIds.push(id);
+    }
+  }
+  if (uniqueMediaIds.length === 0) {
+    const deletedPaths = await drainPendingMediaDeletes(
+      options.getStore(),
+      options.fileBackend,
+    );
+    return {
+      kind: "ok",
+      cachedCount: 0,
+      downloadedCount: 0,
+      failedCount: 0,
+      deletedPaths,
+    };
+  }
+
+  const store = options.getStore();
+  if (
+    store.getActiveSpaceId() !== options.spaceId ||
+    store.getVerifiedUserId() !== options.sessionUserId
+  ) {
+    return { kind: "cancelled" };
+  }
+
+  const existingByMediaId = new Map<string, LocalDocumentMediaRow>();
+  for (const row of store.listDocumentMedia(options.documentId)) {
+    existingByMediaId.set(row.media_id.toLowerCase(), row);
+  }
+
+  const missingIds: string[] = [];
+  let cachedCount = 0;
+  for (const mediaId of uniqueMediaIds) {
+    const row = existingByMediaId.get(mediaId);
+    if (
+      row !== undefined &&
+      row.local_path !== null &&
+      row.evicted_at === null &&
+      (await options.fileBackend.fileExists(row.local_path))
+    ) {
+      cachedCount += 1;
+    } else {
+      missingIds.push(mediaId);
+    }
+  }
+
+  if (missingIds.length === 0) {
+    const deletedPaths = await drainPendingMediaDeletes(
+      store,
+      options.fileBackend,
+    );
+    return {
+      kind: "ok",
+      cachedCount,
+      downloadedCount: 0,
+      failedCount: 0,
+      deletedPaths,
+    };
+  }
+
+  if (options.authToken.trim().length === 0) {
+    return { kind: "auth_required" };
+  }
+
+  const fetchFn: SyncFetch =
+    options.fetchFn ?? ((url, init) => fetch(url, init));
+  const base = options.apiBaseUrl.replace(/\/$/, "");
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  let downloadedCount = 0;
+  let failedCount = 0;
+
+  try {
+    return await runWithMobileSyncAbort(startEpoch, async (lifecycleSignal) => {
+      const checkValid = async (): Promise<boolean> => {
+        if (
+          options.signal?.aborted ||
+          isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+        ) {
+          return false;
+        }
+        if (options.getCurrentSessionUserId !== undefined) {
+          const currentUser = await options.getCurrentSessionUserId();
+          if (currentUser !== options.sessionUserId) {
+            return false;
+          }
+        }
+        const liveStore = options.getStore();
+        return (
+          liveStore.getActiveSpaceId() === options.spaceId &&
+          liveStore.getVerifiedUserId() === options.sessionUserId
+        );
+      };
+
+      await options.fileBackend.ensureSpaceMediaDir(options.spaceId);
+
+      for (
+        let offset = 0;
+        offset < missingIds.length;
+        offset += MAX_MEDIA_RESOLVE_IDS
+      ) {
+        if (!(await checkValid())) {
+          return { kind: "cancelled" };
+        }
+        const batch = missingIds.slice(offset, offset + MAX_MEDIA_RESOLVE_IDS);
+        const resp = await raceMobileSyncWithAbort(
+          fetchFn(`${base}/v1/media/resolve`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${options.authToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ mediaIds: batch }),
+            signal: options.signal ?? lifecycleSignal,
+          }),
+          options.signal ?? lifecycleSignal,
+        );
+        if (resp.status === 401 || resp.status === 403) {
+          return { kind: "auth_required" };
+        }
+        if (!resp.ok) {
+          failedCount += batch.length;
+          continue;
+        }
+        const raw: unknown = await raceMobileSyncWithAbort(
+          resp.json(),
+          options.signal ?? lifecycleSignal,
+        );
+        const parsed = MediaResolveResultSchema.safeParse(raw);
+        if (!parsed.success) {
+          failedCount += batch.length;
+          continue;
+        }
+
+        const resolvedIds = new Set<string>();
+        for (const item of parsed.data.items) {
+          resolvedIds.add(item.mediaId.toLowerCase());
+          if (!(await checkValid())) {
+            return { kind: "cancelled" };
+          }
+          const ext = extensionForMediaMime(item.mimeType);
+          const targetPath = options.fileBackend.mediaFilePath(
+            options.spaceId,
+            item.contentHash,
+            ext,
+          );
+          try {
+            const alreadyOnDisk =
+              await options.fileBackend.fileExists(targetPath);
+            if (!alreadyOnDisk) {
+              await options.fileBackend.downloadToPath(item.url, targetPath);
+            }
+            if (!(await checkValid())) {
+              if (!alreadyOnDisk) {
+                await options.fileBackend.deleteFileIfExists(targetPath);
+              }
+              return { kind: "cancelled" };
+            }
+            options.getStore().upsertDocumentMediaCache(
+              {
+                documentId: options.documentId,
+                mediaId: item.mediaId.toLowerCase(),
+                spaceId: options.spaceId,
+                localPath: targetPath,
+                mimeType: item.mimeType,
+                byteSize: item.byteSize,
+                width: item.width,
+                height: item.height,
+              },
+              { nowIso, pinDocument: true },
+            );
+            downloadedCount += 1;
+            cachedCount += 1;
+          } catch {
+            failedCount += 1;
+          }
+        }
+
+        for (const id of batch) {
+          if (!resolvedIds.has(id)) {
+            failedCount += 1;
+          }
+        }
+      }
+
+      const deletedPaths = await drainPendingMediaDeletes(
+        options.getStore(),
+        options.fileBackend,
+      );
+      if (downloadedCount > 0 || deletedPaths.length > 0) {
+        notifyMobileSpaceViewChange();
+      }
+      return {
+        kind: "ok",
+        cachedCount,
+        downloadedCount,
+        failedCount,
+        deletedPaths,
+      };
+    });
+  } catch (error) {
+    if (
+      error instanceof MobileSyncAbortedError ||
+      options.signal?.aborted === true ||
+      isMobileSyncInvalidated(startEpoch)
+    ) {
+      return { kind: "cancelled" };
+    }
+    throw error;
+  }
+}
+
+export function buildNativeReaderMediaProps(
+  slots: readonly ReaderMediaSlot[],
+  mediaRows: readonly LocalDocumentMediaRow[],
+  options?: { readonly loading?: boolean | undefined },
+): readonly NativeReaderMediaSlotProp[] {
+  const byMediaId = new Map<string, LocalDocumentMediaRow>();
+  for (const row of mediaRows) {
+    byMediaId.set(row.media_id.toLowerCase(), row);
+  }
+  const isLoading = options?.loading === true;
+  return slots.map((slot) => {
+    const row = byMediaId.get(slot.mediaId.toLowerCase());
+    if (
+      row !== undefined &&
+      row.local_path !== null &&
+      row.evicted_at === null
+    ) {
+      return {
+        id: slot.id,
+        mediaId: slot.mediaId,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: row.local_path,
+        width: row.width,
+        height: row.height,
+        state: "cached",
+      };
+    }
+    if (row !== undefined && row.evicted_at !== null) {
+      return {
+        id: slot.id,
+        mediaId: slot.mediaId,
+        anchorOffset: slot.anchorOffset,
+        alt: slot.alt,
+        placement: slot.placement,
+        localPath: null,
+        width: row.width,
+        height: row.height,
+        state: "evicted",
+      };
+    }
+    return {
+      id: slot.id,
+      mediaId: slot.mediaId,
+      anchorOffset: slot.anchorOffset,
+      alt: slot.alt,
+      placement: slot.placement,
+      localPath: null,
+      width: row?.width ?? null,
+      height: row?.height ?? null,
+      state: isLoading ? "loading" : "missing",
+    };
+  });
+}
+
+export function computeAspectPlaceholderHeight(
+  width: number | null,
+  height: number | null,
+  containerWidth: number,
+): number {
+  const safeWidth = Math.max(120, containerWidth);
+  if (
+    width !== null &&
+    height !== null &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  ) {
+    const raw = (safeWidth * height) / width;
+    return Math.round(Math.max(72, Math.min(360, raw)));
+  }
+  return Math.round(Math.max(72, Math.min(240, (safeWidth * 9) / 16)));
+}

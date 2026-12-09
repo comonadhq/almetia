@@ -20,6 +20,18 @@ private struct ReaderMatchSpan {
   let active: Bool
 }
 
+private struct ReaderMediaSlot {
+  let id: String
+  let mediaId: String
+  let anchorOffset: Int
+  let alt: String
+  let placement: String
+  let localPath: String?
+  let width: Double?
+  let height: Double?
+  let state: String
+}
+
 public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   let onSelectionChange = EventDispatcher()
   let onHighlightAction = EventDispatcher()
@@ -43,6 +55,12 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private var blocks: [ReaderBlockStyle] = []
   private var highlights: [ReaderHighlightSpan] = []
   private var matches: [ReaderMatchSpan] = []
+  private var media: [ReaderMediaSlot] = []
+  private var attachmentMapper = ReaderAttachmentOffsetMapper(
+    plainTextLength: 0,
+    attachmentPlainOffsets: []
+  )
+  private var lastLayoutWidth: CGFloat = 0.0
   private var fontSize: CGFloat = 17.0
   private var lineHeightMultiple: CGFloat = 1.65
   private var fontFamily: String = "serif"
@@ -64,6 +82,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   public override func layoutSubviews() {
     super.layoutSubviews()
     textView.frame = bounds
+    if !media.isEmpty && bounds.width > 40.0 && abs(bounds.width - lastLayoutWidth) > 1.0 {
+      renderAttributedText(resetScroll: false)
+    }
     applyPendingInitialProgressIfReady()
   }
 
@@ -138,6 +159,34 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     renderAttributedText(resetScroll: false)
   }
 
+  func setMedia(_ rawMedia: [[String: Any]]) {
+    media = rawMedia.compactMap { item in
+      guard
+        let id = item["id"] as? String,
+        let mediaId = item["mediaId"] as? String,
+        let anchorOffset = Self.intValue(item["anchorOffset"])
+      else { return nil }
+      let alt = (item["alt"] as? String) ?? ""
+      let placement = (item["placement"] as? String) ?? "block"
+      let localPath = item["localPath"] as? String
+      let width = Self.doubleValue(item["width"])
+      let height = Self.doubleValue(item["height"])
+      let state = (item["state"] as? String) ?? "missing"
+      return ReaderMediaSlot(
+        id: id,
+        mediaId: mediaId,
+        anchorOffset: anchorOffset,
+        alt: alt,
+        placement: placement,
+        localPath: localPath,
+        width: width,
+        height: height,
+        state: state
+      )
+    }
+    renderAttributedText(resetScroll: false)
+  }
+
   func setScrollRequest(_ raw: [String: Any]?) {
     guard
       let raw = raw,
@@ -146,10 +195,11 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     else { return }
     if requestId == lastScrollRequestId { return }
     lastScrollRequestId = requestId
-    let utf16Length = (plainText as NSString).length
-    guard utf16Length > 0 else { return }
+    let nativeLength = textView.attributedText.length
+    guard nativeLength > 0 else { return }
     pendingInitialProgressRestore = false
-    let safeOffset = max(0, min(offset, utf16Length - 1))
+    let mappedOffset = attachmentMapper.plainOffsetToNative(offset)
+    let safeOffset = max(0, min(mappedOffset, nativeLength - 1))
     let range = NSRange(location: safeOffset, length: 1)
     textView.scrollRangeToVisible(range)
   }
@@ -310,6 +360,32 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       attributed.addAttribute(.backgroundColor, value: matchColor, range: range)
     }
 
+    attachmentMapper = ReaderAttachmentOffsetMapper(
+      plainTextLength: totalLength,
+      attachmentPlainOffsets: media.map(\.anchorOffset)
+    )
+    let layoutWidth = bounds.width > 40.0 ? bounds.width : UIScreen.main.bounds.width
+    lastLayoutWidth = bounds.width
+    let availableWidth = max(120.0, layoutWidth - 40.0)
+    if !media.isEmpty {
+      let ordered = media.enumerated().sorted { lhs, rhs in
+        let leftOffset = max(0, min(lhs.element.anchorOffset, totalLength))
+        let rightOffset = max(0, min(rhs.element.anchorOffset, totalLength))
+        if leftOffset != rightOffset {
+          return leftOffset < rightOffset
+        }
+        return lhs.offset < rhs.offset
+      }
+      for entry in ordered.reversed() {
+        let clampedOffset = max(0, min(entry.element.anchorOffset, totalLength))
+        let attachment = makeTextAttachment(
+          for: entry.element,
+          availableWidth: availableWidth
+        )
+        attributed.insert(NSAttributedString(attachment: attachment), at: clampedOffset)
+      }
+    }
+
     isRenderingText = true
     textView.attributedText = attributed
     if resetScroll {
@@ -317,19 +393,91 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     } else {
       let maxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
       textView.contentOffset = CGPoint(x: 0.0, y: min(previousOffset.y, maxOffsetY))
-      if previousSelection.location + previousSelection.length <= totalLength {
+      if previousSelection.location + previousSelection.length <= attributed.length {
         textView.selectedRange = previousSelection
       }
     }
     isRenderingText = false
   }
 
+  private func makeTextAttachment(
+    for slot: ReaderMediaSlot,
+    availableWidth: CGFloat
+  ) -> NSTextAttachment {
+    let attachment = NSTextAttachment()
+    if
+      slot.state == "cached",
+      let rawPath = slot.localPath,
+      let filePath = Self.normalizeLocalFilePath(rawPath),
+      let image = UIImage(contentsOfFile: filePath)
+    {
+      let naturalWidth = image.size.width > 0 ? image.size.width : CGFloat(slot.width ?? Double(availableWidth))
+      let naturalHeight = image.size.height > 0 ? image.size.height : CGFloat(slot.height ?? Double(availableWidth * 9.0 / 16.0))
+      let displayWidth = min(availableWidth, max(48.0, naturalWidth))
+      let aspect = naturalWidth > 0 ? (naturalHeight / naturalWidth) : (9.0 / 16.0)
+      let displayHeight = max(48.0, min(440.0, displayWidth * aspect))
+      attachment.image = image
+      attachment.bounds = CGRect(x: 0, y: 0, width: displayWidth, height: displayHeight)
+      return attachment
+    }
+    let placeholderSize = Self.placeholderSize(
+      width: slot.width,
+      height: slot.height,
+      availableWidth: availableWidth
+    )
+    attachment.image = makePlaceholderImage(slot: slot, size: placeholderSize)
+    attachment.bounds = CGRect(origin: .zero, size: placeholderSize)
+    return attachment
+  }
+
+  private func makePlaceholderImage(slot: ReaderMediaSlot, size: CGSize) -> UIImage {
+    let renderer = UIGraphicsImageRenderer(size: size)
+    return renderer.image { context in
+      let rect = CGRect(origin: .zero, size: size)
+      let insetRect = rect.insetBy(dx: 1.0, dy: 1.0)
+      let path = UIBezierPath(roundedRect: insetRect, cornerRadius: 8.0)
+      textColor.withAlphaComponent(0.05).setFill()
+      path.fill()
+      mutedColor.withAlphaComponent(0.35).setStroke()
+      path.lineWidth = 1.0
+      path.stroke()
+
+      let title = slot.alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? "Image"
+        : slot.alt
+      let subtitle = slot.state == "loading"
+        ? "Downloading image..."
+        : "Image unavailable offline"
+      let paragraph = NSMutableParagraphStyle()
+      paragraph.alignment = .center
+      paragraph.lineBreakMode = .byTruncatingTail
+
+      let titleAttrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 13.0, weight: .semibold),
+        .foregroundColor: textColor,
+        .paragraphStyle: paragraph,
+      ]
+      let subAttrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 12.0, weight: .regular),
+        .foregroundColor: mutedColor,
+        .paragraphStyle: paragraph,
+      ]
+      let textWidth = max(40.0, size.width - 24.0)
+      let titleRect = CGRect(x: 12.0, y: max(12.0, size.height * 0.5 - 20.0), width: textWidth, height: 20.0)
+      let subRect = CGRect(x: 12.0, y: titleRect.maxY + 4.0, width: textWidth, height: 18.0)
+      (title as NSString).draw(in: titleRect, withAttributes: titleAttrs)
+      (subtitle as NSString).draw(in: subRect, withAttributes: subAttrs)
+      context.cgContext.flush()
+    }
+  }
+
   public func textViewDidChangeSelection(_ textView: UITextView) {
     if isRenderingText { return }
     let range = textView.selectedRange
-    let nsText = (textView.text ?? "") as NSString
-    let utf16Length = nsText.length
-    if range.location == NSNotFound || range.length == 0 || range.location + range.length > utf16Length {
+    guard let mapped = attachmentMapper.extractPlainRange(
+      plainText: plainText as NSString,
+      nativeRange: range
+    ) else {
       onSelectionChange([
         "startOffset": 0,
         "endOffset": 0,
@@ -337,11 +485,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
       ])
       return
     }
-    let exact = nsText.substring(with: range)
     onSelectionChange([
-      "startOffset": range.location,
-      "endOffset": range.location + range.length,
-      "exact": exact,
+      "startOffset": mapped.start,
+      "endOffset": mapped.end,
+      "exact": mapped.exact,
     ])
   }
 
@@ -350,13 +497,16 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     editMenuForTextIn range: NSRange,
     suggestedActions: [UIMenuElement]
   ) -> UIMenu? {
-    let nsText = (textView.text ?? "") as NSString
-    guard range.location != NSNotFound, range.length > 0, range.location + range.length <= nsText.length else {
+    guard let mapped = attachmentMapper.extractPlainRange(
+      plainText: plainText as NSString,
+      nativeRange: range
+    ) else {
       return UIMenu(children: suggestedActions)
     }
-    let exact = nsText.substring(with: range)
-    let startOffset = range.location
-    let endOffset = range.location + range.length
+    let startOffset = mapped.start
+    let endOffset = mapped.end
+    let exact = mapped.exact
+    let nativeCollapseEnd = range.location + range.length
     let highlightAction = UIAction(
       title: "Highlight",
       image: UIImage(systemName: "highlighter")
@@ -367,7 +517,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
         "endOffset": endOffset,
         "exact": exact,
       ])
-      textView.selectedRange = NSRange(location: endOffset, length: 0)
+      textView.selectedRange = NSRange(location: nativeCollapseEnd, length: 0)
     }
     return UIMenu(children: [highlightAction] + suggestedActions)
   }
@@ -404,6 +554,37 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     if let value = raw as? NSNumber { return value.intValue }
     if let value = raw as? Double { return Int(value) }
     return nil
+  }
+
+  private static func doubleValue(_ raw: Any?) -> Double? {
+    if let value = raw as? Double { return value }
+    if let value = raw as? NSNumber { return value.doubleValue }
+    if let value = raw as? Int { return Double(value) }
+    return nil
+  }
+
+  private static func normalizeLocalFilePath(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    if trimmed.hasPrefix("file://"), let url = URL(string: trimmed) {
+      return url.path
+    }
+    return trimmed
+  }
+
+  private static func placeholderSize(
+    width: Double?,
+    height: Double?,
+    availableWidth: CGFloat
+  ) -> CGSize {
+    if let w = width, let h = height, w > 0, h > 0 {
+      let rawHeight = availableWidth * CGFloat(h / w)
+      return CGSize(width: availableWidth, height: max(72.0, min(320.0, rawHeight)))
+    }
+    return CGSize(
+      width: availableWidth,
+      height: max(72.0, min(220.0, availableWidth * 9.0 / 16.0))
+    )
   }
 
   private static func highlightTintColor(_ name: String) -> UIColor {

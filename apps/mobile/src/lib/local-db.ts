@@ -4,6 +4,7 @@ import {
   wrapExpoSqlite,
 } from "@almetia/sqlite-sync/mobile";
 import { deleteDatabaseSync, openDatabaseSync } from "expo-sqlite";
+import { purgeExpoMediaCacheSync } from "./mobile-media-fs";
 import { notifyMobileLocalDataCleared } from "./sync-lifecycle";
 
 export const MOBILE_SQLITE_DB_NAME = "almetia-mobile.db";
@@ -31,6 +32,7 @@ export function deleteMobileSpaceDatabase(): void {
     singletonStore.close();
     singletonStore = null;
   }
+  purgeExpoMediaCacheSync();
   try {
     deleteDatabaseSync(MOBILE_SQLITE_DB_NAME);
   } catch (error) {

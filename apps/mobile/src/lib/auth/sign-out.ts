@@ -51,6 +51,7 @@ export interface MobileLocalWipeParams {
   readonly getStore?: () => LocalSpaceStore | null;
   readonly storage: MobileAuthStorage;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
+  readonly purgeLocalMedia?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
   readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
@@ -85,6 +86,7 @@ export async function performMobileLocalWipe(
         wipe(store);
       }
       await params.deleteLocalDatabaseFile?.();
+      await params.purgeLocalMedia?.();
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
     } finally {
@@ -254,6 +256,7 @@ export interface MobileSpaceSwitchParams {
   readonly nextSpaceId: string;
   readonly clearSessionKeys?: boolean;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
+  readonly purgeLocalMedia?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly resetWidget?: () => Promise<void> | void;
   readonly clearProjectsSnapshot?: () =>
@@ -381,6 +384,7 @@ export async function performMobileSpaceSwitch(
   try {
     wipe(params.store);
     await params.deleteLocalDatabaseFile?.();
+    await params.purgeLocalMedia?.();
     if (params.clearSessionKeys !== false) {
       await params.storage?.clearAll();
     }
