@@ -852,7 +852,8 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       })),
     ).toEqual([
       { kind: "code", language: "html", text: "<title>\n    ~~~" },
-      { kind: "code", language: "ts", text: "const x = 1;" },
+      { kind: "paragraph", language: undefined, text: "-" },
+      { kind: "code", language: "ts", text: "  const x = 1;" },
       { kind: "list_item", language: undefined, text: "tail" },
     ]);
 
@@ -1021,6 +1022,73 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     ).toEqual([
       { kind: "code", language: "ts", text: "x" },
       { kind: "code", language: "ts", text: "    y" },
+      { kind: "paragraph", language: undefined, text: "Tail" },
+    ]);
+
+    const bareMarkerBlankLineFence = projectMarkdownToReaderText(
+      [
+        "10.",
+        "",
+        "    ~~~ts",
+        "    const x = 1;",
+        "    const y = 2;",
+        "    ~~~",
+        "",
+        "Tail",
+      ].join("\n"),
+    );
+    expect(
+      bareMarkerBlankLineFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "paragraph", language: undefined, text: "10." },
+      {
+        kind: "code",
+        language: "ts",
+        text: "    const x = 1;\n    const y = 2;",
+      },
+      { kind: "paragraph", language: undefined, text: "Tail" },
+    ]);
+    const savedBareMarkerAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "10.\n\n    const x = 1;\n    const y = 2;\n\nTail",
+      startOffset: "10.\n\n".length,
+      endOffset: "10.\n\n    const x = 1;\n    const y = 2;".length,
+    });
+    expect(savedBareMarkerAnchor.ok).toBe(true);
+    if (savedBareMarkerAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          bareMarkerBlankLineFence.plainText,
+          savedBareMarkerAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("exact");
+    }
+
+    const bareMarkerTrailingSpacesAndIntro = projectMarkdownToReaderText(
+      [
+        "10.   ",
+        "    intro",
+        "    ~~~ts",
+        "    const x = 1;",
+        "    ~~~",
+        "",
+        "Tail",
+      ].join("\n"),
+    );
+    expect(
+      bareMarkerTrailingSpacesAndIntro.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "paragraph", language: undefined, text: "10. intro" },
+      { kind: "code", language: "ts", text: "    const x = 1;" },
       { kind: "paragraph", language: undefined, text: "Tail" },
     ]);
 

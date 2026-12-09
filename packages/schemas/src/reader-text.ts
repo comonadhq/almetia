@@ -1289,25 +1289,19 @@ function consumeFencedCodeBlock(
   };
 }
 
-function matchListItemFence(
-  lines: readonly string[],
-  index: number,
-): {
-  readonly fenceLineIndex: number;
+function matchListItemFence(line: string): {
   readonly opener: FenceOpener;
   readonly listContentIndent: number;
   readonly listContentIndents: readonly number[];
   readonly stripIndent: number;
 } | null {
-  const line = lines[index] ?? "";
   let prefix = "";
   let remaining = line;
   const listIndents: number[] = [];
 
   for (let depth = 0; depth < 8; depth += 1) {
-    const markerMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]+)$/.exec(
-      remaining,
-    );
+    const markerMatch =
+      /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(remaining);
     if (markerMatch !== null) {
       const markerPart = markerMatch[1] ?? "";
       const gap = markerMatch[2] ?? " ";
@@ -1322,7 +1316,6 @@ function matchListItemFence(
       const opener = parseFenceOpener(rest.trim());
       if (opener !== null) {
         return {
-          fenceLineIndex: index,
           opener,
           listContentIndent: afterGapCol,
           listContentIndents: listIndents,
@@ -1332,32 +1325,6 @@ function matchListItemFence(
       prefix += markerPart + gap;
       remaining = rest;
       continue;
-    }
-
-    const bareMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))[ \t]*$/.exec(remaining);
-    if (bareMatch !== null) {
-      const markerPart = bareMatch[1] ?? "";
-      const contentIndent = columnWidth(prefix + markerPart) + 1;
-      listIndents.push(contentIndent);
-      if (index + 1 < lines.length) {
-        const nextLine = lines[index + 1] ?? "";
-        const nextIndent = indentColumnWidth(nextLine);
-        if (nextIndent >= contentIndent && nextIndent <= contentIndent + 3) {
-          const opener = parseFenceOpener(
-            stripIndentColumns(nextLine, nextIndent).trim(),
-          );
-          if (opener !== null) {
-            return {
-              fenceLineIndex: index + 1,
-              opener,
-              listContentIndent: contentIndent,
-              listContentIndents: listIndents,
-              stripIndent: nextIndent,
-            };
-          }
-        }
-      }
-      return null;
     }
 
     if (listIndents.length > 0) {
@@ -1413,7 +1380,7 @@ function consumeListItemIndentedCode(
   const listIndents: number[] = [];
 
   for (let depth = 0; depth < 8; depth += 1) {
-    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]+)$/.exec(
+    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
       remaining,
     );
     if (match === null) {
@@ -1454,10 +1421,14 @@ function listItemContentIndents(line: string): readonly number[] {
   let prefix = "";
   let remaining = line;
   for (let depth = 0; depth < 8; depth += 1) {
-    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]*)$/.exec(
+    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
       remaining,
     );
     if (match === null) {
+      const bareMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))[ \t]*$/.exec(remaining);
+      if (bareMatch !== null) {
+        indents.push(columnWidth(prefix + (bareMatch[1] ?? "")) + 1);
+      }
       break;
     }
     const markerPart = match[1] ?? "";
@@ -1594,14 +1565,12 @@ export function projectMarkdownToReaderText(
     }
 
     const listFence =
-      lineIndent <= currentListIndent + 3
-        ? matchListItemFence(lines, index)
-        : null;
+      lineIndent <= currentListIndent + 3 ? matchListItemFence(line) : null;
     if (listFence !== null) {
       pushListIndents(listFence.listContentIndents);
       const consumed = consumeFencedCodeBlock(
         lines,
-        listFence.fenceLineIndex,
+        index,
         listFence.opener,
         listFence.listContentIndent,
         listFence.stripIndent,
@@ -1754,18 +1723,28 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
+    let paragraphListIndent = currentListIndent;
+    if (lineIndent <= currentListIndent + 3) {
+      const bareIndents = listItemContentIndents(line);
+      if (bareIndents.length > 0) {
+        pushListIndents(bareIndents);
+        paragraphListIndent = activeListIndent();
+      }
+    }
+
     const paragraphLines: string[] = [];
     while (index < lines.length) {
       const rawCurrent = lines[index] ?? "";
       const current = rawCurrent.trim();
       const startsClosedDisplayMath =
         current === "$$" && findClosingDisplayMathIndex(lines, index) !== -1;
+      const currentIndent = indentColumnWidth(rawCurrent);
       if (
         current.length === 0 ||
         isHorizontalRule(current) ||
-        (indentColumnWidth(rawCurrent) <= currentListIndent + 3 &&
-          parseFenceOpener(current) !== null) ||
-        matchListItemFence(lines, index) !== null ||
+        (currentIndent <= paragraphListIndent + 3 &&
+          (parseFenceOpener(current) !== null ||
+            matchListItemFence(rawCurrent) !== null)) ||
         startsClosedDisplayMath ||
         /^\$\$[^\n$]+?\$\$$/.test(current) ||
         /^#{1,6}\s+/.test(current) ||
