@@ -150,6 +150,8 @@ interface InlineCharMeta {
   readonly math: string | null;
   readonly mathId: number | null;
   readonly href: string | null;
+  readonly origStart?: number | undefined;
+  readonly origEnd?: number | undefined;
 }
 
 type PendingMediaRef =
@@ -308,7 +310,45 @@ function mergeMeta(
     math: base.math ?? patch.math ?? null,
     mathId: base.mathId ?? patch.mathId ?? null,
     href: base.href ?? patch.href ?? null,
+    ...(base.origStart !== undefined ? { origStart: base.origStart } : {}),
+    ...(base.origEnd !== undefined ? { origEnd: base.origEnd } : {}),
   };
+}
+
+function wrapMetaBounds(
+  slice: readonly InlineCharMeta[],
+  outerStart: number | undefined,
+  outerEnd: number | undefined,
+): InlineCharMeta[] {
+  if (
+    slice.length === 0 ||
+    (outerStart === undefined && outerEnd === undefined)
+  ) {
+    return [...slice];
+  }
+  const out = [...slice];
+  const first = out[0];
+  if (first !== undefined && outerStart !== undefined) {
+    out[0] = {
+      ...first,
+      origStart:
+        first.origStart === undefined
+          ? outerStart
+          : Math.min(first.origStart, outerStart),
+    };
+  }
+  const lastIndex = out.length - 1;
+  const last = out[lastIndex];
+  if (last !== undefined && outerEnd !== undefined) {
+    out[lastIndex] = {
+      ...last,
+      origEnd:
+        last.origEnd === undefined
+          ? outerEnd
+          : Math.max(last.origEnd, outerEnd),
+    };
+  }
+  return out;
 }
 
 function overlayMeta(
@@ -541,6 +581,8 @@ function protectInlineMathSpans(
   protect: (
     value: string,
     literalMeta: readonly InlineCharMeta[],
+    outerStart?: number,
+    outerEnd?: number,
   ) => { readonly text: string; readonly meta: readonly InlineCharMeta[] },
 ): InlineProjectionState {
   if (!state.text.includes("$")) {
@@ -738,11 +780,12 @@ function protectInlineMathSpans(
     mathCounter += 1;
     const token = protect(
       inner,
-      fillMeta(inner.length, {
-        ...EMPTY_INLINE_META,
+      overlayMeta(state.meta.slice(i + 1, closeIdx), {
         math: inner,
         mathId,
       }),
+      state.meta[i]?.origStart,
+      state.meta[closeIdx]?.origEnd,
     );
     textParts.push(token.text);
     for (const entry of token.meta) {
@@ -767,10 +810,18 @@ function protectInlineMathSpans(
   return { text: textParts.join(""), meta: outMeta, gaps: outGaps };
 }
 
-function projectInlineMarkdown(raw: string): {
+function projectInlineMarkdown(
+  raw: string,
+  initialOffsets?: {
+    readonly origStarts: readonly number[];
+    readonly origEnds: readonly number[];
+  },
+): {
   readonly text: string;
   readonly inlineSpans: readonly ReaderInlineStyleSpan[];
   readonly mediaAnchors: readonly RawLocalMediaAnchor[];
+  readonly origStarts?: readonly number[];
+  readonly origEnds?: readonly number[];
 } {
   const literals: {
     readonly text: string;
@@ -783,31 +834,65 @@ function projectInlineMarkdown(raw: string): {
   const protect = (
     value: string,
     literalMeta: readonly InlineCharMeta[],
+    outerStart?: number,
+    outerEnd?: number,
   ): { readonly text: string; readonly meta: readonly InlineCharMeta[] } => {
     const idx = literals.length;
-    literals.push({ text: value, meta: literalMeta });
+    literals.push({
+      text: value,
+      meta: wrapMetaBounds(literalMeta, outerStart, outerEnd),
+    });
     const token = `${marker}${idx}\uE001`;
-    return { text: token, meta: fillMeta(token.length, EMPTY_INLINE_META) };
+    const tokenMetaEntry: InlineCharMeta =
+      outerStart !== undefined || outerEnd !== undefined
+        ? { ...EMPTY_INLINE_META, origStart: outerStart, origEnd: outerEnd }
+        : EMPTY_INLINE_META;
+    return { text: token, meta: fillMeta(token.length, tokenMetaEntry) };
   };
 
   let state: InlineProjectionState = {
     text: raw,
-    meta: fillMeta(raw.length, EMPTY_INLINE_META),
+    meta:
+      initialOffsets === undefined
+        ? fillMeta(raw.length, EMPTY_INLINE_META)
+        : Array.from({ length: raw.length }, (_, idx) => ({
+            ...EMPTY_INLINE_META,
+            origStart: initialOffsets.origStarts[idx],
+            origEnd: initialOffsets.origEnds[idx],
+          })),
     gaps: emptyGaps(raw.length),
   };
 
-  state = applyRegexWithMeta(state, /(?<!\\)(`+)([^\n]+?)\1/g, (match) => {
-    const body = match[2] ?? "";
-    return protect(
-      body,
-      fillMeta(body.length, { ...EMPTY_INLINE_META, code: true }),
-    );
-  });
+  state = applyRegexWithMeta(
+    state,
+    /(?<!\\)(`+)([^\n]+?)\1/g,
+    (match, matchMeta) => {
+      const fenceLen = (match[1] ?? "`").length;
+      const body = match[2] ?? "";
+      return protect(
+        body,
+        overlayMeta(matchMeta.slice(fenceLen, fenceLen + body.length), {
+          code: true,
+        }),
+        matchMeta[0]?.origStart,
+        matchMeta[matchMeta.length - 1]?.origEnd,
+      );
+    },
+  );
   state = protectInlineMathSpans(state, marker, protect);
-  state = applyRegexWithMeta(state, /\\([\\`*_{}[\]()#+\-.!>~|])/g, (match) => {
-    const escaped = match[1] ?? "";
-    return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
-  });
+  state = applyRegexWithMeta(
+    state,
+    /\\([\\`*_{}[\]()#+\-.!>~|])/g,
+    (match, matchMeta) => {
+      const escaped = match[1] ?? "";
+      return protect(
+        escaped,
+        matchMeta.slice(1, 1 + escaped.length),
+        matchMeta[0]?.origStart,
+        matchMeta[matchMeta.length - 1]?.origEnd,
+      );
+    },
+  );
   let nextMediaTokenId = 1;
   state = applyRegexWithMeta(
     state,
@@ -835,7 +920,11 @@ function projectInlineMarkdown(raw: string): {
       }
       return {
         text: alt,
-        meta: matchMeta.slice(2, 2 + alt.length),
+        meta: wrapMetaBounds(
+          matchMeta.slice(2, 2 + alt.length),
+          matchMeta[0]?.origStart,
+          matchMeta[matchMeta.length - 1]?.origEnd,
+        ),
         gaps: altGaps,
       };
     },
@@ -868,8 +957,11 @@ function projectInlineMarkdown(raw: string): {
       labelGaps[label.length] = tailGap;
       return {
         text: label,
-        meta:
+        meta: wrapMetaBounds(
           safeHref !== null ? overlayMeta(slice, { href: safeHref }) : slice,
+          matchMeta[0]?.origStart,
+          matchMeta[matchMeta.length - 1]?.origEnd,
+        ),
         gaps: labelGaps,
       };
     },
@@ -882,9 +974,12 @@ function projectInlineMarkdown(raw: string): {
       const innerStart = 5;
       return {
         text: inner,
-        meta: overlayMeta(
-          matchMeta.slice(innerStart, innerStart + inner.length),
-          { sup: true },
+        meta: wrapMetaBounds(
+          overlayMeta(matchMeta.slice(innerStart, innerStart + inner.length), {
+            sup: true,
+          }),
+          matchMeta[0]?.origStart,
+          matchMeta[matchMeta.length - 1]?.origEnd,
         ),
         gaps: matchGaps.slice(innerStart, innerStart + inner.length + 1),
       };
@@ -898,9 +993,12 @@ function projectInlineMarkdown(raw: string): {
       const innerStart = 5;
       return {
         text: inner,
-        meta: overlayMeta(
-          matchMeta.slice(innerStart, innerStart + inner.length),
-          { sub: true },
+        meta: wrapMetaBounds(
+          overlayMeta(matchMeta.slice(innerStart, innerStart + inner.length), {
+            sub: true,
+          }),
+          matchMeta[0]?.origStart,
+          matchMeta[matchMeta.length - 1]?.origEnd,
         ),
         gaps: matchGaps.slice(innerStart, innerStart + inner.length + 1),
       };
@@ -913,7 +1011,11 @@ function projectInlineMarkdown(raw: string): {
       const inner = match[1] ?? "";
       return {
         text: inner,
-        meta: overlayMeta(matchMeta.slice(2, 2 + inner.length), { bold: true }),
+        meta: wrapMetaBounds(
+          overlayMeta(matchMeta.slice(2, 2 + inner.length), { bold: true }),
+          matchMeta[0]?.origStart,
+          matchMeta[matchMeta.length - 1]?.origEnd,
+        ),
         gaps: matchGaps.slice(2, 2 + inner.length + 1),
       };
     },
@@ -937,11 +1039,15 @@ function projectInlineMarkdown(raw: string): {
         text: `${lead}${inner}`,
         meta: [
           ...matchMeta.slice(0, lead.length),
-          ...overlayMeta(
-            matchMeta.slice(innerStart, innerStart + inner.length),
-            {
-              bold: true,
-            },
+          ...wrapMetaBounds(
+            overlayMeta(
+              matchMeta.slice(innerStart, innerStart + inner.length),
+              {
+                bold: true,
+              },
+            ),
+            matchMeta[lead.length]?.origStart,
+            matchMeta[matchMeta.length - 1]?.origEnd,
           ),
         ],
         gaps: mergedGaps,
@@ -955,9 +1061,13 @@ function projectInlineMarkdown(raw: string): {
       const inner = match[1] ?? "";
       return {
         text: inner,
-        meta: overlayMeta(matchMeta.slice(2, 2 + inner.length), {
-          strike: true,
-        }),
+        meta: wrapMetaBounds(
+          overlayMeta(matchMeta.slice(2, 2 + inner.length), {
+            strike: true,
+          }),
+          matchMeta[0]?.origStart,
+          matchMeta[matchMeta.length - 1]?.origEnd,
+        ),
         gaps: matchGaps.slice(2, 2 + inner.length + 1),
       };
     },
@@ -981,11 +1091,15 @@ function projectInlineMarkdown(raw: string): {
         text: `${lead}${inner}`,
         meta: [
           ...matchMeta.slice(0, lead.length),
-          ...overlayMeta(
-            matchMeta.slice(innerStart, innerStart + inner.length),
-            {
-              italic: true,
-            },
+          ...wrapMetaBounds(
+            overlayMeta(
+              matchMeta.slice(innerStart, innerStart + inner.length),
+              {
+                italic: true,
+              },
+            ),
+            matchMeta[lead.length]?.origStart,
+            matchMeta[matchMeta.length - 1]?.origEnd,
           ),
         ],
         gaps: mergedGaps,
@@ -1011,11 +1125,15 @@ function projectInlineMarkdown(raw: string): {
         text: `${lead}${inner}`,
         meta: [
           ...matchMeta.slice(0, lead.length),
-          ...overlayMeta(
-            matchMeta.slice(innerStart, innerStart + inner.length),
-            {
-              italic: true,
-            },
+          ...wrapMetaBounds(
+            overlayMeta(
+              matchMeta.slice(innerStart, innerStart + inner.length),
+              {
+                italic: true,
+              },
+            ),
+            matchMeta[lead.length]?.origStart,
+            matchMeta[matchMeta.length - 1]?.origEnd,
           ),
         ],
         gaps: mergedGaps,
@@ -1024,7 +1142,11 @@ function projectInlineMarkdown(raw: string): {
   );
   state = applyRegexWithMeta(state, /[ \t]+/g, (_match, matchMeta) => ({
     text: " ",
-    meta: [matchMeta[0] ?? EMPTY_INLINE_META],
+    meta: wrapMetaBounds(
+      [matchMeta[0] ?? EMPTY_INLINE_META],
+      matchMeta[0]?.origStart,
+      matchMeta[matchMeta.length - 1]?.origEnd,
+    ),
   }));
 
   if (literals.length > 0) {
@@ -1073,9 +1195,14 @@ function projectInlineMarkdown(raw: string): {
         appendGapItems(ensureGapAt(outMeta.length), state.gaps[g]);
       }
       const outer = state.meta[found] ?? EMPTY_INLINE_META;
+      const restoredMeta = wrapMetaBounds(
+        literal.meta.map((item) => mergeMeta(item, outer)),
+        state.meta[found]?.origStart,
+        state.meta[endMarker]?.origEnd,
+      );
       textParts.push(literal.text);
-      for (const item of literal.meta) {
-        outMeta.push(mergeMeta(item, outer));
+      for (const item of restoredMeta) {
+        outMeta.push(item);
         outGaps.push([]);
       }
       appendGapItems(ensureGapAt(outMeta.length), state.gaps[endMarker + 1]);
@@ -1139,6 +1266,12 @@ function projectInlineMarkdown(raw: string): {
     text: finalText,
     inlineSpans: buildLocalInlineSpans(finalMeta),
     mediaAnchors,
+    ...(initialOffsets !== undefined
+      ? {
+          origStarts: finalMeta.map((item) => item.origStart ?? 0),
+          origEnds: finalMeta.map((item) => item.origEnd ?? 0),
+        }
+      : {}),
   };
 }
 
@@ -2434,6 +2567,83 @@ function flattenSingleLineBreaksWithOffsets(input: string): {
   };
 }
 
+const INLINE_MARKDOWN_TRIGGER_RE =
+  /(?<!\\)`|\$|\\[\\`*_{}[\]()#+\-.!>~|]|\[[^\]]*\]\(|<\/?su[bp]>|\*\*|__|~~|\*[^*\s]|_[^_\s]/i;
+
+interface TextOffsetMap {
+  readonly text: string;
+  readonly origStarts: readonly number[];
+  readonly origEnds: readonly number[];
+}
+
+function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
+  if (!INLINE_MARKDOWN_TRIGGER_RE.test(plainText)) {
+    return null;
+  }
+  const parts: string[] = [];
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  let changedAny = false;
+
+  const separatorRe = /\n[ \t]*\n(?:[ \t]*\n)*/g;
+  let cursor = 0;
+
+  const appendSegment = (segStart: number, segEnd: number): void => {
+    if (segStart >= segEnd) return;
+    const segment = plainText.slice(segStart, segEnd);
+    const flat = flattenSingleLineBreaksWithOffsets(segment);
+    const flatStarts = flat.origStarts.map((o) => segStart + o);
+    const flatEnds = flat.origEnds.map((o) => segStart + o);
+    if (!INLINE_MARKDOWN_TRIGGER_RE.test(flat.flattened)) {
+      const trimStart =
+        flat.flattened.length - flat.flattened.trimStart().length;
+      const trimEnd = Math.max(trimStart, flat.flattened.trimEnd().length);
+      parts.push(flat.flattened.slice(trimStart, trimEnd));
+      for (let i = trimStart; i < trimEnd; i += 1) {
+        origStarts.push(flatStarts[i] ?? segStart);
+        origEnds.push(flatEnds[i] ?? segEnd);
+      }
+      return;
+    }
+    const projected = projectInlineMarkdown(flat.flattened, {
+      origStarts: flatStarts,
+      origEnds: flatEnds,
+    });
+    if (projected.text !== flat.flattened) {
+      changedAny = true;
+    }
+    parts.push(projected.text);
+    const pStarts = projected.origStarts ?? flatStarts;
+    const pEnds = projected.origEnds ?? flatEnds;
+    for (let i = 0; i < projected.text.length; i += 1) {
+      origStarts.push(pStarts[i] ?? segStart);
+      origEnds.push(pEnds[i] ?? segEnd);
+    }
+  };
+
+  let sepMatch = separatorRe.exec(plainText);
+  while (sepMatch !== null) {
+    appendSegment(cursor, sepMatch.index);
+    const sepStart = sepMatch.index;
+    const sepEnd = sepStart + sepMatch[0].length;
+    parts.push("\n\n");
+    origStarts.push(sepStart, sepStart + 1);
+    origEnds.push(sepStart + 1, sepEnd);
+    cursor = sepEnd;
+    sepMatch = separatorRe.exec(plainText);
+  }
+  appendSegment(cursor, plainText.length);
+
+  if (!changedAny) {
+    return null;
+  }
+  return {
+    text: parts.join(""),
+    origStarts,
+    origEnds,
+  };
+}
+
 function stripLegacyFenceMarkers(text: string): string {
   return text
     .replace(/(?:^|\n\n)(?:~+|`+)[^\n]*(?:\n\n|$)/g, (match) =>
@@ -2469,22 +2679,32 @@ export function resolveHighlightAnchor(
     };
   }
 
-  type AnchorMigrationKind = "none" | "projected" | "flattened";
+  type AnchorMigrationKind = "none" | "projected" | "flattened" | "inline";
   type AnchorCandidate = {
     readonly start: number;
     readonly end: number;
     readonly caseExact: boolean;
     readonly migrationKind: AnchorMigrationKind;
+    inlineStart?: number | undefined;
+    inlineEnd?: number | undefined;
   };
 
   const candidates: AnchorCandidate[] = [];
-  const seenCandidates = new Set<string>();
+  const seenCandidates = new Map<string, AnchorCandidate>();
   const addCandidate = (candidate: AnchorCandidate): void => {
     const key = `${candidate.start}:${candidate.end}`;
-    if (seenCandidates.has(key)) {
+    const existing = seenCandidates.get(key);
+    if (existing !== undefined) {
+      if (
+        existing.inlineStart === undefined &&
+        candidate.inlineStart !== undefined
+      ) {
+        existing.inlineStart = candidate.inlineStart;
+        existing.inlineEnd = candidate.inlineEnd;
+      }
       return;
     }
-    seenCandidates.add(key);
+    seenCandidates.set(key, candidate);
     candidates.push(candidate);
   };
 
@@ -2568,6 +2788,45 @@ export function resolveHighlightAnchor(
     }
   }
 
+  let inlineMigrated: TextOffsetMap | null = null;
+  const exactCanInline = /[\p{L}\p{N}]/u.test(anchor.exact);
+  const projectedCanInline =
+    projectedExact !== null &&
+    projectedExact.length > 0 &&
+    projectedExact !== anchor.exact &&
+    /[\p{L}\p{N}]/u.test(projectedExact);
+  if (exactCanInline || projectedCanInline) {
+    inlineMigrated = buildInlineMigratedMap(plainText);
+    if (inlineMigrated !== null) {
+      const inlineMap = inlineMigrated;
+      const addInlineMatches = (needle: string): void => {
+        for (const inlineStart of findAllOccurrences(inlineMap.text, needle)) {
+          const inlineEnd = inlineStart + needle.length;
+          const origStart = inlineMap.origStarts[inlineStart];
+          const origEnd = inlineMap.origEnds[inlineEnd - 1];
+          if (origStart !== undefined && origEnd !== undefined) {
+            addCandidate({
+              start: origStart,
+              end: origEnd,
+              caseExact: true,
+              migrationKind: "inline",
+              inlineStart,
+              inlineEnd,
+            });
+          }
+        }
+      };
+
+      if (exactCanInline) {
+        addInlineMatches(anchor.exact);
+      }
+
+      if (projectedCanInline && projectedExact !== null) {
+        addInlineMatches(projectedExact);
+      }
+    }
+  }
+
   if (candidates.length === 0) {
     return { status: "unanchored", exact: anchor.exact };
   }
@@ -2640,7 +2899,8 @@ export function resolveHighlightAnchor(
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const candidate of candidates) {
-    const { start, end, caseExact, migrationKind } = candidate;
+    const { start, end, caseExact, migrationKind, inlineStart, inlineEnd } =
+      candidate;
     const migrated = migrationKind !== "none";
     const beforeSlice = plainText.slice(
       Math.max(
@@ -2695,6 +2955,45 @@ export function resolveHighlightAnchor(
           }
         }
       }
+      if (inlineMigrated !== null && inlineStart !== undefined) {
+        const inlineBefore = inlineMigrated.text.slice(
+          Math.max(0, inlineStart - (maxPrefixContext * 2 + 16)),
+          inlineStart,
+        );
+        for (const targetPrefix of [
+          anchor.prefix,
+          projectedPrefix,
+          strippedFencePrefixRaw,
+        ]) {
+          if (targetPrefix.length === 0) continue;
+          const inlinePrefixScore = commonSuffixLength(
+            targetPrefix,
+            inlineBefore,
+          );
+          if (inlinePrefixScore > prefixScore) {
+            prefixScore = inlinePrefixScore;
+            matchedPrefix = inlineBefore.slice(
+              inlineBefore.length - prefixScore,
+            );
+          }
+        }
+        if (anchor.prefix.endsWith("\n") && inlineBefore.endsWith("\n")) {
+          const inlineBeforeTrimmed = inlineBefore.replace(/\n+$/, "");
+          for (const migratedPrefix of [projectedPrefix, strippedFencePrefix]) {
+            if (migratedPrefix.length === 0) continue;
+            const migratedScore = commonSuffixLength(
+              migratedPrefix,
+              inlineBeforeTrimmed,
+            );
+            if (migratedScore > prefixScore) {
+              prefixScore = migratedScore;
+              matchedPrefix = inlineBeforeTrimmed.slice(
+                inlineBeforeTrimmed.length - prefixScore,
+              );
+            }
+          }
+        }
+      }
       if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
         const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
         for (const migratedPrefix of [projectedPrefix, strippedFencePrefix]) {
@@ -2743,6 +3042,44 @@ export function resolveHighlightAnchor(
           }
         }
       }
+      if (inlineMigrated !== null && inlineEnd !== undefined) {
+        const inlineAfter = inlineMigrated.text.slice(
+          inlineEnd,
+          Math.min(
+            inlineMigrated.text.length,
+            inlineEnd + (maxSuffixContext * 2 + 16),
+          ),
+        );
+        for (const targetSuffix of [
+          anchor.suffix,
+          projectedSuffix,
+          strippedFenceSuffixRaw,
+        ]) {
+          if (targetSuffix.length === 0) continue;
+          const inlineSuffixScore = commonPrefixLength(
+            targetSuffix,
+            inlineAfter,
+          );
+          if (inlineSuffixScore > suffixScore) {
+            suffixScore = inlineSuffixScore;
+            matchedSuffix = inlineAfter.slice(0, suffixScore);
+          }
+        }
+        if (anchor.suffix.startsWith("\n") && inlineAfter.startsWith("\n")) {
+          const inlineAfterTrimmed = inlineAfter.replace(/^\n+/, "");
+          for (const migratedSuffix of [projectedSuffix, strippedFenceSuffix]) {
+            if (migratedSuffix.length === 0) continue;
+            const migratedScore = commonPrefixLength(
+              migratedSuffix,
+              inlineAfterTrimmed,
+            );
+            if (migratedScore > suffixScore) {
+              suffixScore = migratedScore;
+              matchedSuffix = inlineAfterTrimmed.slice(0, suffixScore);
+            }
+          }
+        }
+      }
       if (anchor.suffix.startsWith("\n") && afterSlice.startsWith("\n")) {
         const afterTrimmed = afterSlice.replace(/^\n+/, "");
         for (const migratedSuffix of [projectedSuffix, strippedFenceSuffix]) {
@@ -2775,7 +3112,7 @@ export function resolveHighlightAnchor(
       if (splitsLeadingWord || splitsTrailingWord) {
         continue;
       }
-      if (migrationKind === "flattened") {
+      if (migrationKind === "flattened" || migrationKind === "inline") {
         if (
           (prefixExpectedWord && !prefixMatchedWord) ||
           (suffixExpectedWord && !suffixMatchedWord) ||
@@ -2795,8 +3132,8 @@ export function resolveHighlightAnchor(
           prefixEffectivelyEmpty &&
           suffixEffectivelyEmpty &&
           candidates.length === 1 &&
-          start === 0 &&
-          end === plainText.length;
+          plainText.slice(0, start).trim().length === 0 &&
+          plainText.slice(end).trim().length === 0;
         if (!matchesEntireSameSnapshot) {
           continue;
         }

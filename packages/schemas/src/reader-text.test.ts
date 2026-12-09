@@ -1553,6 +1553,146 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const inlineFormattedFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  echo **hello**", "  ~~~", "- tail"].join("\n"),
+    );
+    const legacyInlineFormattedPlain = "~~~sh\n\necho hello\n\n- tail";
+    const legacyInlineFormattedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyInlineFormattedPlain,
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\necho hello".length,
+    });
+    expect(legacyInlineFormattedAnchor.ok).toBe(true);
+    if (legacyInlineFormattedAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        inlineFormattedFence.plainText,
+        legacyInlineFormattedAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe("echo **hello**".length);
+        expect(resolved.exact).toBe("echo **hello**");
+      }
+    }
+
+    const richInlineFence = projectMarkdownToReaderText(
+      [
+        "- ~~~sh",
+        "  echo **hello**",
+        "  echo _world_ and `cmd` [link](https://example.com)",
+        "  ~~~",
+        "- tail",
+      ].join("\n"),
+    );
+    const legacyRichInlinePlain =
+      "~~~sh\n\necho hello echo world and cmd link\n\n- tail";
+    const legacyRichWholeAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyRichInlinePlain,
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\necho hello echo world and cmd link".length,
+    });
+    expect(legacyRichWholeAnchor.ok).toBe(true);
+    if (legacyRichWholeAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        richInlineFence.plainText,
+        legacyRichWholeAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe(
+          "echo **hello**\necho _world_ and `cmd` [link](https://example.com)",
+        );
+      }
+    }
+    const legacyRichPartialAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyRichInlinePlain,
+      startOffset: "~~~sh\n\necho ".length,
+      endOffset: "~~~sh\n\necho hello echo world".length,
+    });
+    expect(legacyRichPartialAnchor.ok).toBe(true);
+    if (legacyRichPartialAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        richInlineFence.plainText,
+        legacyRichPartialAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe("**hello**\necho _world_");
+      }
+    }
+
+    const soleInlineFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  echo \\*hello\\*", "  ~~~"].join("\n"),
+    );
+    const legacySoleInlineAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\necho *hello*",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\necho *hello*".length,
+    });
+    expect(legacySoleInlineAnchor.ok).toBe(true);
+    if (legacySoleInlineAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleInlineFence.plainText,
+        legacySoleInlineAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe("echo \\*hello\\*");
+      }
+    }
+
+    const inlineCodeVsProseHello = projectMarkdownToReaderText(
+      ["- ~~~sh", "  echo **hello**", "  ~~~", "", "hello"].join("\n"),
+    );
+    const legacyCodeHelloAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\necho hello\n\n\nhello",
+      startOffset: "~~~sh\n\necho ".length,
+      endOffset: "~~~sh\n\necho hello".length,
+    });
+    expect(legacyCodeHelloAnchor.ok).toBe(true);
+    if (legacyCodeHelloAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        inlineCodeVsProseHello.plainText,
+        legacyCodeHelloAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBeLessThan(14);
+        expect(resolved.endOffset).toBeLessThanOrEqual(14);
+      }
+    }
+
+    const deletedInlineProseAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior echo hello after.",
+      startOffset: 6,
+      endOffset: 16,
+    });
+    expect(deletedInlineProseAnchor.ok).toBe(true);
+    if (deletedInlineProseAnchor.ok) {
+      const unrelatedFormattedCode = projectMarkdownToReaderText(
+        "~~~\nSome echo **hello** after.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedFormattedCode.plainText,
+          deletedInlineProseAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const markerInlineIndented = projectMarkdownToReaderText(
       [
         "- ~~~ts",
