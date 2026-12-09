@@ -11,6 +11,7 @@ import {
   startForegroundShareDrainBootstrap,
 } from "@/lib/share-capture";
 import { syncActiveMobileSpace } from "@/lib/sync-active-space";
+import { MobileThemeProvider, useMobileTheme } from "@/theme/theme-context";
 
 export async function bootstrap(isSignedIn: boolean): Promise<boolean> {
   return bootstrapBackgroundSync({
@@ -50,43 +51,60 @@ function BackgroundSyncBootstrap() {
   return null;
 }
 
+function RootStackShell() {
+  const { scheme, tokens } = useMobileTheme();
+
+  return (
+    <ShareIntentProvider
+      options={{ scheme: "almetia", resetOnBackground: true }}
+    >
+      <StatusBar style={scheme === "dark" ? "light" : "dark"} />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          headerStyle: { backgroundColor: tokens.colors.surface },
+          headerTintColor: tokens.colors.text,
+          contentStyle: { backgroundColor: tokens.colors.background },
+        }}
+      >
+        <Stack.Screen name="(tabs)" />
+        <Stack.Screen
+          name="document/[id]"
+          options={{ headerShown: true, title: "Reader" }}
+        />
+        <Stack.Screen
+          name="notes/[id]"
+          options={{ headerShown: true, title: "Note" }}
+        />
+        <Stack.Screen
+          name="share"
+          options={{
+            presentation: "modal",
+            headerShown: true,
+            title: "Save to Almetia",
+          }}
+        />
+        <Stack.Screen
+          name="login"
+          options={{
+            presentation: "modal",
+            headerShown: true,
+            title: "Account",
+          }}
+        />
+        <Stack.Screen name="auth/callback" />
+      </Stack>
+    </ShareIntentProvider>
+  );
+}
+
 export default function RootLayout() {
   return (
-    <MobileAuthProvider>
-      <BackgroundSyncBootstrap />
-      <ShareIntentProvider
-        options={{ scheme: "almetia", resetOnBackground: true }}
-      >
-        <StatusBar style="auto" />
-        <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="(tabs)" />
-          <Stack.Screen
-            name="document/[id]"
-            options={{ headerShown: true, title: "Reader" }}
-          />
-          <Stack.Screen
-            name="notes/[id]"
-            options={{ headerShown: true, title: "Note" }}
-          />
-          <Stack.Screen
-            name="share"
-            options={{
-              presentation: "modal",
-              headerShown: true,
-              title: "Save to Almetia",
-            }}
-          />
-          <Stack.Screen
-            name="login"
-            options={{
-              presentation: "modal",
-              headerShown: true,
-              title: "Account",
-            }}
-          />
-          <Stack.Screen name="auth/callback" />
-        </Stack>
-      </ShareIntentProvider>
-    </MobileAuthProvider>
+    <MobileThemeProvider>
+      <MobileAuthProvider>
+        <BackgroundSyncBootstrap />
+        <RootStackShell />
+      </MobileAuthProvider>
+    </MobileThemeProvider>
   );
 }

@@ -3,9 +3,11 @@ import { useRouter } from "expo-router";
 import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { exchangeMobileAuthCallbackUrl } from "@/lib/auth/supabase";
+import { useMobileTheme } from "@/theme/theme-context";
 
 export default function MobileAuthCallbackScreen() {
   const router = useRouter();
+  const { tokens } = useMobileTheme();
   const incomingUrl = Linking.useURL();
   const [message, setMessage] = useState("Completing sign-in...");
 
@@ -29,8 +31,12 @@ export default function MobileAuthCallbackScreen() {
   }, [incomingUrl, router]);
 
   return (
-    <View style={styles.container}>
-      <Text style={styles.text}>{message}</Text>
+    <View
+      style={[styles.container, { backgroundColor: tokens.colors.background }]}
+    >
+      <Text style={[styles.text, { color: tokens.colors.text }]}>
+        {message}
+      </Text>
     </View>
   );
 }
@@ -38,10 +44,9 @@ export default function MobileAuthCallbackScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#faf8f4",
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
   },
-  text: { fontSize: 15, color: "#1a1c1e", textAlign: "center" },
+  text: { fontSize: 15, textAlign: "center" },
 });
