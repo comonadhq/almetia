@@ -1,5 +1,16 @@
-import { type SyncPushOp, SyncPushOpSchema } from "@almetia/schemas";
-import type { LocalSpaceStore } from "@almetia/sqlite-sync";
+import {
+  type ImageCaptureProvider,
+  type ImageCaptureResult,
+  ImageCaptureResultSchema,
+  inspectImageBytes,
+  MAX_MEDIA_BYTES,
+  MediaCreateUploadResultSchema,
+  MediaFinalizeResultSchema,
+  MediaMimeSchema,
+  type SyncPushOp,
+  SyncPushOpSchema,
+} from "@almetia/schemas";
+import type { LocalSpaceStore, SyncFetch } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
   ALMETIA_APP_GROUP_ID,
@@ -17,7 +28,101 @@ export const PROJECTS_SNAPSHOT_FILE = "projects-snapshot.json";
 export const RECENT_PROJECTS_FILE = "recent-projects.json";
 export const MAX_RECENT_PROJECTS = 4;
 export const PENDING_CAPTURES_DIR = "pending-captures";
+export const PENDING_MEDIA_DIR = "pending-media";
 export const QUARANTINE_DIR = "quarantine";
+
+const BASE64_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  let out = "";
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i] ?? 0;
+    const b1 = i + 1 < len ? (bytes[i + 1] ?? 0) : 0;
+    const b2 = i + 2 < len ? (bytes[i + 2] ?? 0) : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    out += BASE64_ALPHABET[(triplet >>> 18) & 0x3f] ?? "";
+    out += BASE64_ALPHABET[(triplet >>> 12) & 0x3f] ?? "";
+    out += i + 1 < len ? (BASE64_ALPHABET[(triplet >>> 6) & 0x3f] ?? "") : "=";
+    out += i + 2 < len ? (BASE64_ALPHABET[triplet & 0x3f] ?? "") : "=";
+  }
+  return out;
+}
+
+export function decodeBase64ToBytes(raw: string): Uint8Array | null {
+  const cleaned = raw.replace(/\s+/g, "");
+  if (cleaned.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (cleaned.length % 4 !== 0) {
+    return null;
+  }
+  let padding = 0;
+  if (cleaned.endsWith("==")) {
+    padding = 2;
+  } else if (cleaned.endsWith("=")) {
+    padding = 1;
+  }
+  const outputLength = (cleaned.length / 4) * 3 - padding;
+  const output = new Uint8Array(outputLength);
+  let outOffset = 0;
+  for (let i = 0; i < cleaned.length; i += 4) {
+    const c0 = cleaned.charCodeAt(i);
+    const c1 = cleaned.charCodeAt(i + 1);
+    const c2 = cleaned.charCodeAt(i + 2);
+    const c3 = cleaned.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? (BASE64_LOOKUP[c0] ?? -1) : -1;
+    const v1 = c1 < 128 ? (BASE64_LOOKUP[c1] ?? -1) : -1;
+    const isPad2 = c2 === 61 && i + 4 === cleaned.length && c3 === 61;
+    const isPad3 = c3 === 61 && i + 4 === cleaned.length;
+    const v2 = isPad2 ? 0 : c2 < 128 ? (BASE64_LOOKUP[c2] ?? -1) : -1;
+    const v3 = isPad3 ? 0 : c3 < 128 ? (BASE64_LOOKUP[c3] ?? -1) : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+      return null;
+    }
+    const triplet = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (outOffset < outputLength) {
+      output[outOffset] = (triplet >>> 16) & 0xff;
+      outOffset += 1;
+    }
+    if (outOffset < outputLength) {
+      output[outOffset] = (triplet >>> 8) & 0xff;
+      outOffset += 1;
+    }
+    if (outOffset < outputLength) {
+      output[outOffset] = triplet & 0xff;
+      outOffset += 1;
+    }
+  }
+  return output;
+}
+
+async function computeOptionalSha256Hex(
+  bytes: Uint8Array,
+): Promise<string | undefined> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === undefined || typeof subtle.digest !== "function") {
+    return undefined;
+  }
+  try {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await subtle.digest("SHA-256", copy.buffer);
+    return Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+  } catch {
+    return undefined;
+  }
+}
 
 const SafeHttpUrlSchema = z
   .string()
@@ -258,11 +363,61 @@ export const AppGroupPassageShareItemSchema = z.strictObject({
   sourceTitle: z.string().max(512).nullable().optional(),
 });
 
+const SafePendingMediaFileNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(255)
+  .regex(
+    /^[a-zA-Z0-9._-]+$/,
+    "Media file name must not contain path separators",
+  )
+  .refine(
+    (name) => !name.startsWith(".") && !name.includes(".."),
+    "Media file name must not use relative segments",
+  );
+
+export const AppGroupImageShareItemSchema = z.strictObject({
+  ...BaseShareFields,
+  kind: z.literal("image"),
+  mediaFileName: SafePendingMediaFileNameSchema,
+  mimeType: MediaMimeSchema,
+  byteSize: z.number().int().min(1).max(MAX_MEDIA_BYTES),
+  width: z.number().int().positive().max(65_535).nullable().optional(),
+  height: z.number().int().positive().max(65_535).nullable().optional(),
+  title: z.string().max(500).nullable().optional(),
+  caption: z.string().max(20_000).nullable().optional(),
+});
+export type AppGroupImageShareItem = z.infer<
+  typeof AppGroupImageShareItemSchema
+>;
+
 export const AppGroupShareItemSchema = z.discriminatedUnion("kind", [
   AppGroupUrlShareItemSchema,
   AppGroupPassageShareItemSchema,
+  AppGroupImageShareItemSchema,
 ]);
 export type AppGroupShareItem = z.infer<typeof AppGroupShareItemSchema>;
+
+function extractSafeMediaFileNameFromRawJson(rawJson: string): string | null {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (
+    typeof decoded !== "object" ||
+    decoded === null ||
+    !("mediaFileName" in decoded)
+  ) {
+    return null;
+  }
+  const parsed = SafePendingMediaFileNameSchema.safeParse(
+    decoded.mediaFileName,
+  );
+  return parsed.success ? parsed.data : null;
+}
 
 export type ParseAppGroupCaptureResult =
   | { readonly ok: true; readonly item: AppGroupShareItem }
@@ -339,6 +494,12 @@ export function buildSyncOpFromShareItem(
           : {}),
       };
       break;
+    }
+    case "image": {
+      return {
+        ok: false,
+        reason: "image_requires_online_upload",
+      };
     }
     default: {
       const exhaustive: never = item;
@@ -530,6 +691,11 @@ export type DrainShareItemResult =
       readonly createdAt: string;
     }
   | {
+      readonly status: "deferred_image";
+      readonly fileName: string;
+      readonly captureId: string;
+    }
+  | {
       readonly status: "duplicate";
       readonly fileName: string;
       readonly captureId: string;
@@ -583,6 +749,12 @@ export async function drainShareItem(
     if (!moved) {
       return { status: "already_acked", fileName: options.fileName };
     }
+    const orphanMediaFile = extractSafeMediaFileNameFromRawJson(raw);
+    if (orphanMediaFile !== null) {
+      await options.backend.deleteFile(
+        `${PENDING_MEDIA_DIR}/${orphanMediaFile}`,
+      );
+    }
     return {
       status: "quarantined",
       fileName: options.fileName,
@@ -611,11 +783,24 @@ export async function drainShareItem(
     if (!moved) {
       return { status: "already_acked", fileName: options.fileName };
     }
+    if (item.kind === "image") {
+      await options.backend.deleteFile(
+        `${PENDING_MEDIA_DIR}/${item.mediaFileName}`,
+      );
+    }
     return {
       status: "rejected_foreign_space",
       fileName: options.fileName,
       captureId: item.captureId,
       itemSpaceId: item.spaceId,
+    };
+  }
+
+  if (item.kind === "image") {
+    return {
+      status: "deferred_image",
+      fileName: options.fileName,
+      captureId: item.captureId,
     };
   }
 
@@ -697,6 +882,7 @@ export interface DrainAppGroupShareQueueOptions {
 
 export interface ShareDrainResult {
   readonly enqueuedCount: number;
+  readonly deferredImageCount: number;
   readonly duplicateCount: number;
   readonly quarantinedCount: number;
   readonly rejectedForeignCount: number;
@@ -712,6 +898,7 @@ export async function drainAppGroupShareQueue(
   if (backend === null || options.signal?.aborted) {
     return {
       enqueuedCount: 0,
+      deferredImageCount: 0,
       duplicateCount: 0,
       quarantinedCount: 0,
       rejectedForeignCount: 0,
@@ -728,6 +915,7 @@ export async function drainAppGroupShareQueue(
 
   const items: DrainShareItemResult[] = [];
   let enqueuedCount = 0;
+  let deferredImageCount = 0;
   let duplicateCount = 0;
   let quarantinedCount = 0;
   let rejectedForeignCount = 0;
@@ -758,6 +946,9 @@ export async function drainAppGroupShareQueue(
             createdAt: result.createdAt,
           });
         }
+        break;
+      case "deferred_image":
+        deferredImageCount += 1;
         break;
       case "duplicate":
         duplicateCount += 1;
@@ -794,10 +985,588 @@ export async function drainAppGroupShareQueue(
 
   return {
     enqueuedCount,
+    deferredImageCount,
     duplicateCount,
     quarantinedCount,
     rejectedForeignCount,
     alreadyAckedCount,
+    aborted,
+    items,
+  };
+}
+
+export interface UploadImageCaptureOptions {
+  readonly apiBaseUrl: string;
+  readonly authToken: string;
+  readonly provider: ImageCaptureProvider;
+  readonly bytes: Uint8Array;
+  readonly idempotencyKey: string;
+  readonly title?: string | null;
+  readonly caption?: string | null;
+  readonly projectId?: string | null;
+  readonly fetchFn?: SyncFetch;
+  readonly signal?: AbortSignal;
+}
+
+export type UploadImageCaptureOutcome =
+  | { readonly status: "uploaded"; readonly result: ImageCaptureResult }
+  | { readonly status: "auth_required"; readonly reason: string }
+  | { readonly status: "billing_required"; readonly reason: string }
+  | { readonly status: "invalid_media"; readonly reason: string }
+  | { readonly status: "permanent_failure"; readonly reason: string }
+  | { readonly status: "transient_failure"; readonly reason: string }
+  | { readonly status: "aborted" };
+
+async function readErrorMessage(resp: Response): Promise<string> {
+  try {
+    const raw: unknown = await resp.json();
+    if (typeof raw === "object" && raw !== null) {
+      if ("message" in raw && typeof raw.message === "string") {
+        return raw.message;
+      }
+      if ("error" in raw && typeof raw.error === "string") {
+        return raw.error;
+      }
+    }
+  } catch {
+    return `HTTP ${resp.status}`;
+  }
+  return `HTTP ${resp.status}`;
+}
+
+function classifyApiHttpFailure(
+  status: number,
+  reason: string,
+): Exclude<
+  UploadImageCaptureOutcome,
+  { readonly status: "uploaded" | "invalid_media" | "aborted" }
+> {
+  if (status === 401 || status === 403) {
+    return { status: "auth_required", reason };
+  }
+  if (status === 402) {
+    return { status: "billing_required", reason };
+  }
+  if (
+    status === 400 ||
+    status === 409 ||
+    status === 413 ||
+    status === 415 ||
+    status === 422
+  ) {
+    return { status: "permanent_failure", reason };
+  }
+  return { status: "transient_failure", reason };
+}
+
+export async function uploadImageCapture(
+  options: UploadImageCaptureOptions,
+): Promise<UploadImageCaptureOutcome> {
+  if (options.signal?.aborted) {
+    return { status: "aborted" };
+  }
+  const inspected = inspectImageBytes(options.bytes);
+  if (!inspected.ok) {
+    return { status: "invalid_media", reason: inspected.message };
+  }
+  if (options.authToken.trim().length === 0) {
+    return { status: "auth_required", reason: "Sign in required" };
+  }
+
+  const fetchFn: SyncFetch =
+    options.fetchFn ?? ((url, init) => fetch(url, init));
+  const base = options.apiBaseUrl.replace(/\/$/, "");
+  const authHeaders = {
+    "content-type": "application/json",
+    authorization: `Bearer ${options.authToken}`,
+  };
+
+  try {
+    const reserveResp = await fetchFn(`${base}/v1/media/uploads`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        mimeType: inspected.mimeType,
+        byteSize: inspected.byteSize,
+        origin: "share",
+      }),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    if (!reserveResp.ok) {
+      return classifyApiHttpFailure(
+        reserveResp.status,
+        await readErrorMessage(reserveResp),
+      );
+    }
+    const reservedParsed = MediaCreateUploadResultSchema.safeParse(
+      await reserveResp.json(),
+    );
+    if (!reservedParsed.success) {
+      return {
+        status: "transient_failure",
+        reason: "Invalid media upload reservation response",
+      };
+    }
+
+    const uploadCopy = new Uint8Array(options.bytes.byteLength);
+    uploadCopy.set(options.bytes);
+    const putResp = await fetchFn(reservedParsed.data.uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": inspected.mimeType },
+      body: uploadCopy.buffer,
+      credentials: "omit",
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    if (!putResp.ok) {
+      return {
+        status: "transient_failure",
+        reason: `Storage upload failed (${putResp.status})`,
+      };
+    }
+
+    const expectedSha256 = await computeOptionalSha256Hex(options.bytes);
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    const finalizeResp = await fetchFn(`${base}/v1/media/finalize`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        mediaId: reservedParsed.data.mediaId,
+        ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+      }),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    if (!finalizeResp.ok) {
+      return classifyApiHttpFailure(
+        finalizeResp.status,
+        await readErrorMessage(finalizeResp),
+      );
+    }
+    const finalizedParsed = MediaFinalizeResultSchema.safeParse(
+      await finalizeResp.json(),
+    );
+    if (!finalizedParsed.success) {
+      return {
+        status: "transient_failure",
+        reason: "Invalid media finalize response",
+      };
+    }
+
+    const trimmedTitle = options.title?.trim() ?? "";
+    const trimmedCaption = options.caption?.trim() ?? "";
+    const captureResp = await fetchFn(`${base}/v1/captures/image`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider: options.provider,
+        mediaId: finalizedParsed.data.media.id,
+        ...(trimmedTitle.length > 0
+          ? { title: trimmedTitle.slice(0, 500) }
+          : {}),
+        ...(trimmedCaption.length > 0
+          ? { caption: trimmedCaption.slice(0, 20_000) }
+          : {}),
+        ...(options.projectId !== undefined && options.projectId !== null
+          ? { projectId: options.projectId }
+          : {}),
+        fallbackToInbox: true,
+        idempotencyKey: options.idempotencyKey,
+      }),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    if (!captureResp.ok) {
+      return classifyApiHttpFailure(
+        captureResp.status,
+        await readErrorMessage(captureResp),
+      );
+    }
+    const captureParsed = ImageCaptureResultSchema.safeParse(
+      await captureResp.json(),
+    );
+    if (!captureParsed.success) {
+      return {
+        status: "transient_failure",
+        reason: "Invalid image capture response",
+      };
+    }
+    return { status: "uploaded", result: captureParsed.data };
+  } catch (error) {
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    return {
+      status: "transient_failure",
+      reason:
+        error instanceof Error ? error.message : "Image upload network error",
+    };
+  }
+}
+
+export interface DrainPendingImageSharesOptions {
+  readonly authorizedSpaceId: string;
+  readonly apiBaseUrl: string;
+  readonly authToken: string;
+  readonly backend?: AppGroupFileBackend | null;
+  readonly fetchFn?: SyncFetch;
+  readonly verifyAuthorizedSpace?: () => string | null;
+  readonly signal?: AbortSignal;
+}
+
+export type DrainImageShareItemResult =
+  | {
+      readonly status: "uploaded";
+      readonly fileName: string;
+      readonly captureId: string;
+      readonly documentId: string;
+      readonly mediaId: string;
+      readonly projectId?: string;
+      readonly createdAt: string;
+    }
+  | {
+      readonly status: "deferred";
+      readonly fileName: string;
+      readonly captureId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly status: "quarantined";
+      readonly fileName: string;
+      readonly reason: string;
+    }
+  | {
+      readonly status: "rejected_foreign_space";
+      readonly fileName: string;
+      readonly captureId: string;
+      readonly itemSpaceId: string;
+    }
+  | { readonly status: "already_acked"; readonly fileName: string }
+  | { readonly status: "aborted"; readonly fileName: string };
+
+export interface ImageShareDrainResult {
+  readonly uploadedCount: number;
+  readonly deferredCount: number;
+  readonly quarantinedCount: number;
+  readonly rejectedForeignCount: number;
+  readonly requiresSignIn: boolean;
+  readonly billingRequired: boolean;
+  readonly aborted: boolean;
+  readonly items: readonly DrainImageShareItemResult[];
+}
+
+export async function drainPendingImageShares(
+  options: DrainPendingImageSharesOptions,
+): Promise<ImageShareDrainResult> {
+  const backend = resolveAppGroupBackend(options.backend);
+  if (backend === null || options.signal?.aborted) {
+    return {
+      uploadedCount: 0,
+      deferredCount: 0,
+      quarantinedCount: 0,
+      rejectedForeignCount: 0,
+      requiresSignIn: false,
+      billingRequired: false,
+      aborted: Boolean(options.signal?.aborted),
+      items: [],
+    };
+  }
+
+  const allFiles = await backend.listFiles(PENDING_CAPTURES_DIR);
+  const eligibleFiles = [...allFiles]
+    .filter((fileName) => isEligibleCaptureFileName(fileName))
+    .sort((left, right) => left.localeCompare(right));
+
+  if (eligibleFiles.length === 0) {
+    return {
+      uploadedCount: 0,
+      deferredCount: 0,
+      quarantinedCount: 0,
+      rejectedForeignCount: 0,
+      requiresSignIn: false,
+      billingRequired: false,
+      aborted: false,
+      items: [],
+    };
+  }
+
+  const items: DrainImageShareItemResult[] = [];
+  const drainedSelections: DrainedProjectSelection[] = [];
+  let uploadedCount = 0;
+  let deferredCount = 0;
+  let quarantinedCount = 0;
+  let rejectedForeignCount = 0;
+  let requiresSignIn = false;
+  let billingRequired = false;
+  let aborted = false;
+
+  const isAuthorized = (): boolean => {
+    if (options.signal?.aborted) {
+      return false;
+    }
+    const currentSpace =
+      options.verifyAuthorizedSpace !== undefined
+        ? options.verifyAuthorizedSpace()
+        : options.authorizedSpaceId;
+    return currentSpace !== null && currentSpace === options.authorizedSpaceId;
+  };
+
+  for (const fileName of eligibleFiles) {
+    if (!isAuthorized()) {
+      aborted = true;
+      items.push({ status: "aborted", fileName });
+      break;
+    }
+
+    const pendingPath = `${PENDING_CAPTURES_DIR}/${fileName}`;
+    const raw = await backend.readFile(pendingPath);
+    if (raw === null) {
+      items.push({ status: "already_acked", fileName });
+      continue;
+    }
+    if (!isAuthorized()) {
+      aborted = true;
+      items.push({ status: "aborted", fileName });
+      break;
+    }
+
+    const parsed = parseAppGroupCapture(raw);
+    if (!parsed.ok) {
+      const moved = await backend.moveFileAtomic(
+        pendingPath,
+        `${QUARANTINE_DIR}/${fileName}`,
+      );
+      if (moved) {
+        const orphanMedia = extractSafeMediaFileNameFromRawJson(raw);
+        if (orphanMedia !== null) {
+          await backend.deleteFile(`${PENDING_MEDIA_DIR}/${orphanMedia}`);
+        }
+        quarantinedCount += 1;
+        items.push({ status: "quarantined", fileName, reason: parsed.reason });
+      } else {
+        items.push({ status: "already_acked", fileName });
+      }
+      continue;
+    }
+
+    const { item } = parsed;
+    if (item.kind !== "image") {
+      continue;
+    }
+
+    if (item.spaceId !== options.authorizedSpaceId) {
+      const moved = await backend.moveFileAtomic(
+        pendingPath,
+        `${QUARANTINE_DIR}/foreign-${fileName}`,
+      );
+      if (moved) {
+        await backend.deleteFile(`${PENDING_MEDIA_DIR}/${item.mediaFileName}`);
+        rejectedForeignCount += 1;
+        items.push({
+          status: "rejected_foreign_space",
+          fileName,
+          captureId: item.captureId,
+          itemSpaceId: item.spaceId,
+        });
+      } else {
+        items.push({ status: "already_acked", fileName });
+      }
+      continue;
+    }
+
+    if (options.authToken.trim().length === 0) {
+      requiresSignIn = true;
+      deferredCount += 1;
+      items.push({
+        status: "deferred",
+        fileName,
+        captureId: item.captureId,
+        reason: "Sign in required",
+      });
+      break;
+    }
+
+    const mediaPath = `${PENDING_MEDIA_DIR}/${item.mediaFileName}`;
+    const rawBase64 = await backend.readFileBase64(mediaPath);
+    if (rawBase64 === null) {
+      const stillPending = await backend.readFile(pendingPath);
+      if (stillPending === null) {
+        items.push({ status: "already_acked", fileName });
+      } else {
+        const moved = await backend.moveFileAtomic(
+          pendingPath,
+          `${QUARANTINE_DIR}/${fileName}`,
+        );
+        if (moved) {
+          quarantinedCount += 1;
+          items.push({
+            status: "quarantined",
+            fileName,
+            reason: "missing_media_file",
+          });
+        } else {
+          items.push({ status: "already_acked", fileName });
+        }
+      }
+      continue;
+    }
+
+    const bytes = decodeBase64ToBytes(rawBase64);
+    if (bytes === null) {
+      const moved = await backend.moveFileAtomic(
+        pendingPath,
+        `${QUARANTINE_DIR}/${fileName}`,
+      );
+      if (moved) {
+        await backend.deleteFile(mediaPath);
+        quarantinedCount += 1;
+        items.push({
+          status: "quarantined",
+          fileName,
+          reason: "corrupt_media_encoding",
+        });
+      } else {
+        items.push({ status: "already_acked", fileName });
+      }
+      continue;
+    }
+
+    const uploaded = await uploadImageCapture({
+      apiBaseUrl: options.apiBaseUrl,
+      authToken: options.authToken,
+      provider: "ios_share",
+      bytes,
+      idempotencyKey: item.captureId,
+      ...(item.title !== undefined ? { title: item.title } : {}),
+      ...(item.caption !== undefined ? { caption: item.caption } : {}),
+      ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
+      ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+
+    switch (uploaded.status) {
+      case "uploaded": {
+        if (!isAuthorized()) {
+          aborted = true;
+          items.push({ status: "aborted", fileName });
+          break;
+        }
+        await backend.deleteFile(pendingPath);
+        await backend.deleteFile(mediaPath);
+        uploadedCount += 1;
+        if (item.projectId !== undefined && item.projectId !== null) {
+          drainedSelections.push({
+            captureId: item.captureId,
+            projectId: item.projectId,
+            createdAt: item.createdAt,
+          });
+        }
+        items.push({
+          status: "uploaded",
+          fileName,
+          captureId: item.captureId,
+          documentId: uploaded.result.documentId,
+          mediaId: uploaded.result.mediaId,
+          ...(item.projectId !== undefined && item.projectId !== null
+            ? { projectId: item.projectId }
+            : {}),
+          createdAt: item.createdAt,
+        });
+        break;
+      }
+      case "auth_required": {
+        requiresSignIn = true;
+        deferredCount += 1;
+        items.push({
+          status: "deferred",
+          fileName,
+          captureId: item.captureId,
+          reason: uploaded.reason,
+        });
+        break;
+      }
+      case "billing_required": {
+        billingRequired = true;
+        deferredCount += 1;
+        items.push({
+          status: "deferred",
+          fileName,
+          captureId: item.captureId,
+          reason: uploaded.reason,
+        });
+        break;
+      }
+      case "transient_failure": {
+        deferredCount += 1;
+        items.push({
+          status: "deferred",
+          fileName,
+          captureId: item.captureId,
+          reason: uploaded.reason,
+        });
+        break;
+      }
+      case "invalid_media":
+      case "permanent_failure": {
+        const moved = await backend.moveFileAtomic(
+          pendingPath,
+          `${QUARANTINE_DIR}/${fileName}`,
+        );
+        if (moved) {
+          await backend.deleteFile(mediaPath);
+          quarantinedCount += 1;
+          items.push({
+            status: "quarantined",
+            fileName,
+            reason: uploaded.reason,
+          });
+        } else {
+          items.push({ status: "already_acked", fileName });
+        }
+        break;
+      }
+      case "aborted": {
+        aborted = true;
+        items.push({ status: "aborted", fileName });
+        break;
+      }
+      default: {
+        const exhaustive: never = uploaded;
+        return exhaustive;
+      }
+    }
+
+    if (aborted || requiresSignIn || billingRequired) {
+      break;
+    }
+  }
+
+  if (drainedSelections.length > 0 && !aborted && isAuthorized()) {
+    await reconcileRecentProjectsFromDrained({
+      spaceId: options.authorizedSpaceId,
+      selections: drainedSelections,
+      backend,
+    });
+  }
+
+  return {
+    uploadedCount,
+    deferredCount,
+    quarantinedCount,
+    rejectedForeignCount,
+    requiresSignIn,
+    billingRequired,
     aborted,
     items,
   };
@@ -865,15 +1634,26 @@ export async function wipeAppGroupQueue(
 
 export interface InMemoryAppGroupBackend extends AppGroupFileBackend {
   readonly files: Map<string, string>;
+  readonly binaryFiles: Map<string, Uint8Array>;
+  readonly writeBinaryFile: (relativePath: string, bytes: Uint8Array) => void;
 }
 
 export function createInMemoryAppGroupBackend(): InMemoryAppGroupBackend {
   const files = new Map<string, string>();
+  const binaryFiles = new Map<string, Uint8Array>();
   const normalize = (relativePath: string): string =>
     relativePath.replace(/^\/+/, "").replace(/\/+$/, "");
 
   return {
     files,
+    binaryFiles,
+    writeBinaryFile(relativePath, bytes) {
+      const key = normalize(relativePath);
+      if (key.includes("..")) {
+        throw new Error(`Invalid App Group path: ${relativePath}`);
+      }
+      binaryFiles.set(key, new Uint8Array(bytes));
+    },
     async writeFileAtomic(relativePath, contents) {
       const key = normalize(relativePath);
       if (key.includes("..")) {
@@ -886,32 +1666,62 @@ export function createInMemoryAppGroupBackend(): InMemoryAppGroupBackend {
       const key = normalize(relativePath);
       return files.get(key) ?? null;
     },
+    async readFileBase64(relativePath) {
+      const key = normalize(relativePath);
+      if (key.includes("..")) {
+        return null;
+      }
+      const binary = binaryFiles.get(key);
+      if (binary !== undefined) {
+        return encodeBytesToBase64(binary);
+      }
+      const text = files.get(key);
+      if (text !== undefined) {
+        return encodeBytesToBase64(new TextEncoder().encode(text));
+      }
+      return null;
+    },
     async listFiles(relativeDir) {
       const prefix = `${normalize(relativeDir)}/`;
-      const results: string[] = [];
+      const results = new Set<string>();
       for (const key of files.keys()) {
         if (!key.startsWith(prefix)) continue;
         const remainder = key.slice(prefix.length);
         if (!remainder.includes("/")) {
-          results.push(remainder);
+          results.add(remainder);
         }
       }
-      return results.sort();
+      for (const key of binaryFiles.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const remainder = key.slice(prefix.length);
+        if (!remainder.includes("/")) {
+          results.add(remainder);
+        }
+      }
+      return [...results].sort();
     },
     async deleteFile(relativePath) {
-      files.delete(normalize(relativePath));
+      const key = normalize(relativePath);
+      files.delete(key);
+      binaryFiles.delete(key);
       return true;
     },
     async moveFileAtomic(fromRelativePath, toRelativePath) {
       const fromKey = normalize(fromRelativePath);
       const toKey = normalize(toRelativePath);
       const value = files.get(fromKey);
-      if (value === undefined) {
-        return false;
+      if (value !== undefined) {
+        files.delete(fromKey);
+        files.set(toKey, value);
+        return true;
       }
-      files.delete(fromKey);
-      files.set(toKey, value);
-      return true;
+      const binaryValue = binaryFiles.get(fromKey);
+      if (binaryValue !== undefined) {
+        binaryFiles.delete(fromKey);
+        binaryFiles.set(toKey, binaryValue);
+        return true;
+      }
+      return false;
     },
     async wipeQueue() {
       files.delete(PROJECTS_SNAPSHOT_FILE);
@@ -919,9 +1729,19 @@ export function createInMemoryAppGroupBackend(): InMemoryAppGroupBackend {
       for (const key of files.keys()) {
         if (
           key.startsWith(`${PENDING_CAPTURES_DIR}/`) ||
+          key.startsWith(`${PENDING_MEDIA_DIR}/`) ||
           key.startsWith(`${QUARANTINE_DIR}/`)
         ) {
           files.delete(key);
+        }
+      }
+      for (const key of binaryFiles.keys()) {
+        if (
+          key.startsWith(`${PENDING_CAPTURES_DIR}/`) ||
+          key.startsWith(`${PENDING_MEDIA_DIR}/`) ||
+          key.startsWith(`${QUARANTINE_DIR}/`)
+        ) {
+          binaryFiles.delete(key);
         }
       }
       return true;

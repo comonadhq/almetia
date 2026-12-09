@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SwiftUI
+import UIKit
 
 struct ShareProjectOption: Identifiable, Codable, Hashable {
   let id: String
@@ -21,9 +22,32 @@ struct ShareRecentProjectsRecord: Codable {
   let projectIds: [String]
 }
 
+struct SharedImageDraft: Equatable {
+  let tempFileUrl: URL
+  let fileExtension: String
+  let mimeType: String
+  let byteSize: Int
+  let width: Int?
+  let height: Int?
+  let suggestedTitle: String
+  let previewImage: UIImage?
+
+  static func == (lhs: SharedImageDraft, rhs: SharedImageDraft) -> Bool {
+    lhs.tempFileUrl == rhs.tempFileUrl &&
+      lhs.fileExtension == rhs.fileExtension &&
+      lhs.mimeType == rhs.mimeType &&
+      lhs.byteSize == rhs.byteSize &&
+      lhs.width == rhs.width &&
+      lhs.height == rhs.height &&
+      lhs.suggestedTitle == rhs.suggestedTitle
+  }
+}
+
 enum SharedDraftPayload: Equatable {
   case url(url: String, title: String)
-  case passage(text: String, sourceTitle: String)
+  case passage(text: String, sourceTitle: String, sourceUrl: String?)
+  case image(SharedImageDraft)
+  case unsupported(message: String)
   case empty
 }
 
@@ -46,6 +70,23 @@ struct PendingPassageCaptureRecord: Encodable {
   let text: String
   let note: String?
   let sourceTitle: String?
+  let sourceUrl: String?
+  let projectId: String?
+  let createdAt: String
+}
+
+struct PendingImageCaptureRecord: Encodable {
+  let version: Int = 1
+  let captureId: String
+  let spaceId: String
+  let kind: String = "image"
+  let mediaFileName: String
+  let mimeType: String
+  let byteSize: Int
+  let width: Int?
+  let height: Int?
+  let title: String?
+  let caption: String?
   let projectId: String?
   let createdAt: String
 }
@@ -56,6 +97,8 @@ enum ShareAppGroupStore {
   static let recentProjectsFile = "recent-projects.json"
   static let maxRecentProjects = 4
   static let pendingCapturesDir = "pending-captures"
+  static let pendingMediaDir = "pending-media"
+  static let maxMediaBytes = 10_485_760
 
   static func containerUrl() -> URL? {
     FileManager.default.containerURL(
@@ -176,6 +219,7 @@ enum ShareAppGroupStore {
     text: String,
     note: String?,
     sourceTitle: String?,
+    sourceUrl: String? = nil,
     projectId: String? = nil
   ) throws {
     let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -189,16 +233,103 @@ enum ShareAppGroupStore {
       )
     }
     let captureId = UUID().uuidString.lowercased()
+    let normalizedSourceUrl = sourceUrl.flatMap { parseBareHttpUrl($0) }
     let record = PendingPassageCaptureRecord(
       captureId: captureId,
       spaceId: spaceId,
       text: boundedText,
       note: normalizedOptional(note, maxUtf16Units: 20_000),
       sourceTitle: normalizedOptional(sourceTitle, maxUtf16Units: 512),
+      sourceUrl: normalizedSourceUrl,
       projectId: projectId,
       createdAt: isoNow()
     )
     try writeCaptureAtomically(captureId: captureId, record: record)
+  }
+
+  static func enqueueImageCapture(
+    spaceId: String,
+    draft: SharedImageDraft,
+    title: String?,
+    caption: String?,
+    projectId: String?
+  ) throws {
+    guard let root = containerUrl() else {
+      throw NSError(
+        domain: "com.almetia.app.share-extension",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "App Group container unavailable."]
+      )
+    }
+    let allowedExtensions: Set<String> = ["jpg", "png", "webp", "gif", "avif"]
+    guard allowedExtensions.contains(draft.fileExtension),
+          draft.byteSize > 0,
+          draft.byteSize <= maxMediaBytes else {
+      throw NSError(
+        domain: "com.almetia.app.share-extension",
+        code: 3,
+        userInfo: [NSLocalizedDescriptionKey: "Unsupported or oversized image."]
+      )
+    }
+
+    let captureId = UUID().uuidString.lowercased()
+    let mediaFileName = "\(captureId).\(draft.fileExtension)"
+    let mediaDir = root.appendingPathComponent(pendingMediaDir, isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: mediaDir,
+      withIntermediateDirectories: true,
+      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+    )
+    let finalMediaUrl = mediaDir.appendingPathComponent(mediaFileName, isDirectory: false)
+    let tmpMediaUrl = mediaDir.appendingPathComponent(
+      "\(mediaFileName).\(UUID().uuidString).tmp",
+      isDirectory: false
+    )
+
+    let imageData = try Data(contentsOf: draft.tempFileUrl, options: [.mappedIfSafe])
+    guard imageData.count > 0, imageData.count <= maxMediaBytes else {
+      throw NSError(
+        domain: "com.almetia.app.share-extension",
+        code: 3,
+        userInfo: [NSLocalizedDescriptionKey: "Image exceeds the 10 MB upload limit."]
+      )
+    }
+
+    do {
+      try imageData.write(to: tmpMediaUrl, options: [.completeFileProtectionUntilFirstUserAuthentication])
+    } catch {
+      try? FileManager.default.removeItem(at: tmpMediaUrl)
+      throw error
+    }
+
+    if Darwin.rename(tmpMediaUrl.path, finalMediaUrl.path) != 0 {
+      try? FileManager.default.removeItem(at: tmpMediaUrl)
+      throw NSError(
+        domain: NSPOSIXErrorDomain,
+        code: Int(errno),
+        userInfo: [NSLocalizedDescriptionKey: "Could not commit image file atomically."]
+      )
+    }
+
+    let record = PendingImageCaptureRecord(
+      captureId: captureId,
+      spaceId: spaceId,
+      mediaFileName: mediaFileName,
+      mimeType: draft.mimeType,
+      byteSize: imageData.count,
+      width: draft.width,
+      height: draft.height,
+      title: normalizedOptional(title, maxUtf16Units: 500),
+      caption: normalizedOptional(caption, maxUtf16Units: 20_000),
+      projectId: projectId,
+      createdAt: isoNow()
+    )
+    do {
+      try writeCaptureAtomically(captureId: captureId, record: record)
+    } catch {
+      try? FileManager.default.removeItem(at: finalMediaUrl)
+      throw error
+    }
   }
 
   private static func writeCaptureAtomically<T: Encodable>(
@@ -300,6 +431,7 @@ struct ShareExtensionView: View {
 
   @State private var editableTitle: String
   @State private var passageNote: String = ""
+  @State private var imageCaption: String = ""
   @State private var selectedProjectId: String? = nil
   @State private var errorMessage: String? = nil
   @State private var isSaving: Bool = false
@@ -329,9 +461,11 @@ struct ShareExtensionView: View {
     switch payload {
     case .url(_, let title):
       _editableTitle = State(initialValue: title)
-    case .passage(_, let sourceTitle):
+    case .passage(_, let sourceTitle, _):
       _editableTitle = State(initialValue: sourceTitle)
-    case .empty:
+    case .image(let draft):
+      _editableTitle = State(initialValue: draft.suggestedTitle)
+    case .unsupported, .empty:
       _editableTitle = State(initialValue: "")
     }
   }
@@ -369,9 +503,9 @@ struct ShareExtensionView: View {
 
   private var canSavePayload: Bool {
     switch payload {
-    case .url, .passage:
+    case .url, .passage, .image:
       return true
-    case .empty:
+    case .unsupported, .empty:
       return false
     }
   }
@@ -450,11 +584,17 @@ struct ShareExtensionView: View {
         }
         destinationSection(snapshot: snapshot)
 
-      case .passage(let text, _):
+      case .passage(let text, _, let sourceUrl):
         Section("Passage") {
           Text(text)
             .font(.body)
             .lineLimit(8)
+          if let urlText = sourceUrl, !urlText.isEmpty {
+            Text(urlText)
+              .font(.caption)
+              .foregroundStyle(GeistTokens.textMuted)
+              .lineLimit(2)
+          }
           Text("Saves as Standalone Highlight (unverified)")
             .font(.caption)
             .foregroundStyle(GeistTokens.textMuted)
@@ -465,6 +605,32 @@ struct ShareExtensionView: View {
             .lineLimit(2...4)
         }
         destinationSection(snapshot: snapshot)
+
+      case .image(let draft):
+        Section("Image") {
+          if let preview = draft.previewImage {
+            Image(uiImage: preview)
+              .resizable()
+              .scaledToFit()
+              .frame(maxWidth: .infinity, maxHeight: 200)
+              .clipShape(RoundedRectangle(cornerRadius: 8))
+          }
+          Text(Self.describeImageDraft(draft))
+            .font(.caption)
+            .foregroundStyle(GeistTokens.textMuted)
+        }
+        Section("Details") {
+          TextField("Title (optional)", text: $editableTitle)
+          TextField("Caption (optional)", text: $imageCaption, axis: .vertical)
+            .lineLimit(2...4)
+        }
+        destinationSection(snapshot: snapshot)
+
+      case .unsupported(let message):
+        Section {
+          Text(message)
+            .foregroundStyle(GeistTokens.danger)
+        }
 
       case .empty:
         Section {
@@ -497,15 +663,24 @@ struct ShareExtensionView: View {
           title: editableTitle,
           projectId: selectedProjectId
         )
-      case .passage(let text, _):
+      case .passage(let text, _, let sourceUrl):
         try ShareAppGroupStore.enqueuePassageCapture(
           spaceId: snapshot.spaceId,
           text: text,
           note: passageNote,
           sourceTitle: editableTitle,
+          sourceUrl: sourceUrl,
           projectId: selectedProjectId
         )
-      case .empty:
+      case .image(let draft):
+        try ShareAppGroupStore.enqueueImageCapture(
+          spaceId: snapshot.spaceId,
+          draft: draft,
+          title: editableTitle,
+          caption: imageCaption,
+          projectId: selectedProjectId
+        )
+      case .unsupported, .empty:
         isSaving = false
         return
       }
@@ -520,5 +695,16 @@ struct ShareExtensionView: View {
       isSaving = false
       errorMessage = error.localizedDescription
     }
+  }
+
+  private static func describeImageDraft(_ draft: SharedImageDraft) -> String {
+    let kb = max(1, draft.byteSize / 1024)
+    let sizeText = kb >= 1024
+      ? String(format: "%.1f MB", Double(draft.byteSize) / 1_048_576.0)
+      : "\(kb) KB"
+    if let w = draft.width, let h = draft.height {
+      return "\(w) × \(h) · \(sizeText) · Uploads when Almetia syncs"
+    }
+    return "\(sizeText) · Uploads when Almetia syncs"
   }
 }

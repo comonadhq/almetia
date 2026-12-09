@@ -109,7 +109,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   }
 
   private func applyPendingInitialProgressIfReady() {
-    guard pendingInitialProgressRestore, bounds.height > 1.0, !plainText.isEmpty else {
+    guard pendingInitialProgressRestore, bounds.height > 1.0, textView.attributedText.length > 0 else {
       return
     }
     isRenderingText = true
@@ -193,6 +193,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     if next == media { return }
     media = next
     renderAttributedText(resetScroll: false)
+    applyPendingInitialProgressIfReady()
   }
 
   func setScrollRequest(_ raw: [String: Any]?) {
@@ -421,11 +422,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     {
       let naturalWidth = image.size.width > 0 ? image.size.width : CGFloat(slot.width ?? Double(availableWidth))
       let naturalHeight = image.size.height > 0 ? image.size.height : CGFloat(slot.height ?? Double(availableWidth * 9.0 / 16.0))
-      let displayWidth = min(availableWidth, max(48.0, naturalWidth))
-      let aspect = naturalWidth > 0 ? (naturalHeight / naturalWidth) : (9.0 / 16.0)
-      let displayHeight = max(48.0, min(440.0, displayWidth * aspect))
+      let fittedSize = Self.fitImageAttachmentSize(
+        naturalWidth: naturalWidth,
+        naturalHeight: naturalHeight,
+        availableWidth: availableWidth
+      )
       attachment.image = image
-      attachment.bounds = CGRect(x: 0, y: 0, width: displayWidth, height: displayHeight)
+      attachment.bounds = CGRect(origin: .zero, size: fittedSize)
       return attachment
     }
     let placeholderSize = Self.placeholderSize(
@@ -538,7 +541,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     let scrollableHeight = scrollView.contentSize.height - scrollView.bounds.height
     let rawProgress: Double
     if scrollableHeight <= 1.0 {
-      rawProgress = (plainText as NSString).length > 0 ? 1.0 : 0.0
+      rawProgress = textView.attributedText.length > 0 ? 1.0 : 0.0
     } else {
       rawProgress = max(0.0, min(1.0, Double(scrollView.contentOffset.y / scrollableHeight)))
     }
@@ -580,14 +583,46 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     return trimmed
   }
 
+  private static func fitImageAttachmentSize(
+    naturalWidth: CGFloat,
+    naturalHeight: CGFloat,
+    availableWidth: CGFloat,
+    maxHeight: CGFloat = 440.0
+  ) -> CGSize {
+    let safeWidth = max(1.0, naturalWidth)
+    let safeHeight = max(1.0, naturalHeight)
+    let scale = min(
+      1.0,
+      availableWidth / safeWidth,
+      maxHeight / safeHeight
+    )
+    var width = safeWidth * scale
+    var height = safeHeight * scale
+    if width < 48.0 && height < 48.0 {
+      let upscale = min(
+        availableWidth / safeWidth,
+        maxHeight / safeHeight,
+        48.0 / max(safeWidth, safeHeight)
+      )
+      width = safeWidth * upscale
+      height = safeHeight * upscale
+    }
+    return CGSize(width: max(1.0, width), height: max(1.0, height))
+  }
+
   private static func placeholderSize(
     width: Double?,
     height: Double?,
     availableWidth: CGFloat
   ) -> CGSize {
     if let w = width, let h = height, w > 0, h > 0 {
-      let rawHeight = availableWidth * CGFloat(h / w)
-      return CGSize(width: availableWidth, height: max(72.0, min(320.0, rawHeight)))
+      let aspect = CGFloat(h / w)
+      let maxHeight: CGFloat = 320.0
+      let rawHeight = availableWidth * aspect
+      if rawHeight > maxHeight {
+        return CGSize(width: max(120.0, maxHeight / aspect), height: maxHeight)
+      }
+      return CGSize(width: availableWidth, height: max(72.0, rawHeight))
     }
     return CGSize(
       width: availableWidth,

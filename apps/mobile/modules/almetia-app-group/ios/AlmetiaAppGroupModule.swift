@@ -7,6 +7,7 @@ public final class AlmetiaAppGroupModule: Module {
   private static let projectsSnapshotFile = "projects-snapshot.json"
   private static let recentProjectsFile = "recent-projects.json"
   private static let pendingCapturesDir = "pending-captures"
+  private static let pendingMediaDir = "pending-media"
   private static let quarantineDir = "quarantine"
 
   public func definition() -> ModuleDefinition {
@@ -39,6 +40,20 @@ public final class AlmetiaAppGroupModule: Module {
         return nil
       }
       return try? String(contentsOf: fileUrl, encoding: .utf8)
+    }
+
+    AsyncFunction("readFileBase64") {
+      (appGroupId: String?, relativePath: String) -> String? in
+      guard let fileUrl = Self.resolveSafeUrl(
+        appGroupId: appGroupId,
+        relativePath: relativePath
+      ) else {
+        return nil
+      }
+      guard let data = try? Data(contentsOf: fileUrl) else {
+        return nil
+      }
+      return data.base64EncodedString()
     }
 
     AsyncFunction("listFiles") {
@@ -115,6 +130,7 @@ public final class AlmetiaAppGroupModule: Module {
         rootUrl.appendingPathComponent(Self.projectsSnapshotFile, isDirectory: false),
         rootUrl.appendingPathComponent(Self.recentProjectsFile, isDirectory: false),
         rootUrl.appendingPathComponent(Self.pendingCapturesDir, isDirectory: true),
+        rootUrl.appendingPathComponent(Self.pendingMediaDir, isDirectory: true),
         rootUrl.appendingPathComponent(Self.quarantineDir, isDirectory: true),
       ]
       var allCleared = true

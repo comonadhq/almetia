@@ -35,6 +35,8 @@ import {
   type AppGroupFileBackend,
   clearProjectsSnapshot,
   drainAppGroupShareQueue,
+  drainPendingImageShares,
+  type ImageShareDrainResult,
   resolveAppGroupBackend,
   type ShareDrainResult,
   syncProjectsSnapshot,
@@ -1155,6 +1157,7 @@ async function pullMobileDeltaPrepared(
 
 const EMPTY_SHARE_DRAIN_RESULT: ShareDrainResult = {
   enqueuedCount: 0,
+  deferredImageCount: 0,
   duplicateCount: 0,
   quarantinedCount: 0,
   rejectedForeignCount: 0,
@@ -1177,6 +1180,47 @@ async function drainPreparedAppGroupShares(
     ...(options.appGroupBackend !== undefined
       ? { backend: options.appGroupBackend }
       : {}),
+    signal,
+    verifyAuthorizedSpace: () => {
+      if (isMobileSyncSignalInvalidated(signal, epoch)) {
+        return null;
+      }
+      if (store.getActiveSpaceId() !== spaceId) {
+        return null;
+      }
+      if (
+        options.userId !== undefined &&
+        options.userId.length > 0 &&
+        store.getVerifiedUserId() !== options.userId
+      ) {
+        return null;
+      }
+      return spaceId;
+    },
+  });
+  assertSyncValid(epoch, signal);
+  return drained;
+}
+
+async function drainPreparedAppGroupImageShares(
+  options: Pick<
+    MobileSyncOptions,
+    "apiBaseUrl" | "authToken" | "appGroupBackend" | "fetchFn" | "userId"
+  >,
+  store: LocalSpaceStore,
+  spaceId: string,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<ImageShareDrainResult> {
+  assertSyncValid(epoch, signal);
+  const drained = await drainPendingImageShares({
+    authorizedSpaceId: spaceId,
+    apiBaseUrl: options.apiBaseUrl,
+    authToken: options.authToken,
+    ...(options.appGroupBackend !== undefined
+      ? { backend: options.appGroupBackend }
+      : {}),
+    ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
     signal,
     verifyAuthorizedSpace: () => {
       if (isMobileSyncSignalInvalidated(signal, epoch)) {
@@ -1392,6 +1436,29 @@ async function syncMobileSpaceUnlocked(
     recordMobileSyncResultEpoch(result, authEpoch);
     return result;
   }
+  const imageDrain = await drainPreparedAppGroupImageShares(
+    options,
+    prepared.store,
+    prepared.spaceId,
+    epoch,
+    signal,
+  );
+  if (imageDrain.requiresSignIn) {
+    revokeStoreOwnerForSpace(prepared.store, prepared.spaceId, options.userId);
+    const authEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+    await resetAuthExposedSurfaces(options);
+    const result: MobileSyncResult = {
+      flushedCount: flushed.flushedCount + imageDrain.uploadedCount,
+      failedCount: flushed.failedCount,
+      queuedCount: flushed.queuedCount + imageDrain.deferredCount,
+      requiresSignIn: true,
+      ...(options.userId !== undefined ? { userId: options.userId } : {}),
+      stats: prepared.store.getStats(),
+      widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+    };
+    recordMobileSyncResultEpoch(result, authEpoch);
+    return result;
+  }
   const pulled = await pullMobileDeltaPrepared(
     options,
     prepared.store,
@@ -1414,9 +1481,9 @@ async function syncMobileSpaceUnlocked(
     );
   }
   const result: MobileSyncResult = {
-    flushedCount: flushed.flushedCount,
+    flushedCount: flushed.flushedCount + imageDrain.uploadedCount,
     failedCount: flushed.failedCount,
-    queuedCount: flushed.queuedCount,
+    queuedCount: flushed.queuedCount + imageDrain.deferredCount,
     requiresSignIn: pulled.requiresSignIn,
     ...(!pulled.requiresSignIn ? { spaceId: prepared.spaceId } : {}),
     ...(options.userId !== undefined ? { userId: options.userId } : {}),

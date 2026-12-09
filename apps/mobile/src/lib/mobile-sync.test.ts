@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { crc32 } from "node:zlib";
 import {
   projectMarkdownToReaderText,
   resolveHighlightAnchor,
@@ -43,6 +44,7 @@ import {
 import {
   createInMemoryAppGroupBackend,
   PENDING_CAPTURES_DIR,
+  PENDING_MEDIA_DIR,
   PROJECTS_SNAPSHOT_FILE,
   ProjectsSnapshotSchema,
   writePendingCaptureAtomic,
@@ -1657,6 +1659,173 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     });
     expect(bgDrainCalls).toBe(0);
     stopBg();
+
+    store.close();
+  });
+
+  test("uploads staged App Group image captures during syncMobileSpace before pulling delta and deletes staged files after ack", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-image-sync";
+    const captureId = "55555555-5555-4555-8555-555555555551";
+    const mediaId = "66666666-6666-4666-8666-666666666661";
+
+    const u32BE = (n: number): number[] => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const pngChunk = (type: string, data: readonly number[]): number[] => {
+      const typeAndData = [
+        ...Array.from(type, (ch) => ch.charCodeAt(0)),
+        ...data,
+      ];
+      return [
+        ...u32BE(data.length),
+        ...typeAndData,
+        ...u32BE(crc32(Uint8Array.from(typeAndData)) >>> 0),
+      ];
+    };
+    const pngBytes = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 2, 0, 0, 0]),
+      ...pngChunk(
+        "IDAT",
+        [0x78, 0x9c, 0x63, 0x02, 0x00, 0x00, 0x02, 0x00, 0x01],
+      ),
+      ...pngChunk("IEND", []),
+    ]);
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+
+    const appGroup = createInMemoryAppGroupBackend();
+    appGroup.writeBinaryFile(`${PENDING_MEDIA_DIR}/${captureId}.png`, pngBytes);
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId,
+      spaceId,
+      kind: "image",
+      mediaFileName: `${captureId}.png`,
+      mimeType: "image/png",
+      byteSize: pngBytes.byteLength,
+      width: 4,
+      height: 4,
+      title: "Page Photo",
+      caption: "Margin diagram",
+      createdAt: "2026-12-09T11:00:00.000Z",
+    });
+
+    const order: string[] = [];
+    const result = await syncMobileSpace({
+      store,
+      userId,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-valid",
+      appGroupBackend: appGroup,
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        order.push(`${init?.method ?? "GET"} ${url}`);
+        if (url === "http://api.local/v1/space/me") {
+          return new Response(JSON.stringify({ id: spaceId }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url === "http://api.local/v1/media/uploads") {
+          return new Response(
+            JSON.stringify({
+              mediaId,
+              storageKey: `${spaceId}/${mediaId}`,
+              uploadUrl: "http://storage.local/upload/img-1",
+              token: "tok",
+              expiresAt: "2026-12-09T12:00:00.000Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "http://storage.local/upload/img-1") {
+          return new Response(null, { status: 200 });
+        }
+        if (url === "http://api.local/v1/media/finalize") {
+          return new Response(
+            JSON.stringify({
+              media: {
+                id: mediaId,
+                spaceId,
+                storageKey: `${spaceId}/${mediaId}`,
+                contentHash: "b".repeat(64),
+                mimeType: "image/png",
+                byteSize: pngBytes.byteLength,
+                width: 4,
+                height: 4,
+                origin: "share",
+                sourceUrl: null,
+                status: "ready",
+                expiresAt: null,
+                createdAt: "2026-12-09T11:00:00.000Z",
+                updatedAt: "2026-12-09T11:00:00.000Z",
+              },
+              deduplicated: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "http://api.local/v1/captures/image") {
+          return new Response(
+            JSON.stringify({
+              captureEventId: "77777777-7777-4777-8777-777777777771",
+              documentId: "77777777-7777-4777-8777-777777777772",
+              snapshotId: "77777777-7777-4777-8777-777777777773",
+              mediaId,
+              duplicate: false,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.startsWith("http://api.local/v1/sync/pull")) {
+          return new Response(
+            JSON.stringify({
+              cursorXid: 1,
+              cursorSeq: 1,
+              hasMore: false,
+              documents: [],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+              projects: [],
+              projectItems: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    expect(result.requiresSignIn).toBe(false);
+    expect(result.flushedCount).toBe(1);
+    expect(order).toEqual([
+      "GET http://api.local/v1/space/me",
+      "POST http://api.local/v1/media/uploads",
+      "PUT http://storage.local/upload/img-1",
+      "POST http://api.local/v1/media/finalize",
+      "POST http://api.local/v1/captures/image",
+      "GET http://api.local/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=200",
+    ]);
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+    expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
 
     store.close();
   });

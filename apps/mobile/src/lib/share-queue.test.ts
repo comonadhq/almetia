@@ -1,16 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { crc32 } from "node:zlib";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import {
   buildSyncOpFromShareItem,
   clearProjectsSnapshot,
+  countPendingAppGroupCaptures,
   createInMemoryAppGroupBackend,
   drainAppGroupShareQueue,
+  drainPendingImageShares,
   drainShareItem,
   MAX_RECENT_PROJECTS,
   mergeRecentProjectIds,
   PENDING_CAPTURES_DIR,
+  PENDING_MEDIA_DIR,
   PROJECTS_SNAPSHOT_FILE,
   ProjectsSnapshotSchema,
   parseAppGroupCapture,
@@ -650,5 +654,389 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
       'private static let recentProjectsFile = "recent-projects.json"',
     );
     expect(appGroupModule).toContain("Self.recentProjectsFile");
+  });
+
+  test("[control:b14-share-queue] [criterion:B14-SHARE-1] validates version 1 image items, preserves staged images offline, uploads online with dedup mediaId, cleans up on ack or quarantine, and wipes pending-media", async () => {
+    const u32BE = (n: number): number[] => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const pngChunk = (type: string, data: readonly number[]): number[] => {
+      const typeAndData = [
+        ...Array.from(type, (ch) => ch.charCodeAt(0)),
+        ...data,
+      ];
+      return [
+        ...u32BE(data.length),
+        ...typeAndData,
+        ...u32BE(crc32(Uint8Array.from(typeAndData)) >>> 0),
+      ];
+    };
+    const validPngWithCleanCrc = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...pngChunk("IHDR", [...u32BE(2), ...u32BE(2), 8, 2, 0, 0, 0]),
+      ...pngChunk(
+        "IDAT",
+        [0x78, 0x9c, 0x63, 0x01, 0x00, 0x00, 0x02, 0x00, 0x01],
+      ),
+      ...pngChunk("IEND", []),
+    ]);
+
+    const badTraversal = parseAppGroupCapture(
+      JSON.stringify({
+        version: 1,
+        captureId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01",
+        spaceId: SPACE_A,
+        kind: "image",
+        mediaFileName: "../escape.jpg",
+        mimeType: "image/jpeg",
+        byteSize: 120,
+        createdAt: "2026-12-09T10:00:00.000Z",
+      }),
+    );
+    expect(badTraversal.ok).toBe(false);
+
+    const badHeic = parseAppGroupCapture(
+      JSON.stringify({
+        version: 1,
+        captureId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee02",
+        spaceId: SPACE_A,
+        kind: "image",
+        mediaFileName: "photo.heic",
+        mimeType: "image/heic",
+        byteSize: 120,
+        createdAt: "2026-12-09T10:00:00.000Z",
+      }),
+    );
+    expect(badHeic.ok).toBe(false);
+
+    const imageCaptureId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee10";
+    const foreignImageId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee11";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_A);
+
+    const backend = createInMemoryAppGroupBackend();
+    backend.writeBinaryFile(
+      `${PENDING_MEDIA_DIR}/${imageCaptureId}.png`,
+      validPngWithCleanCrc,
+    );
+    await writePendingCaptureAtomic(backend, {
+      version: 1,
+      captureId: imageCaptureId,
+      spaceId: SPACE_A,
+      kind: "image",
+      mediaFileName: `${imageCaptureId}.png`,
+      mimeType: "image/png",
+      byteSize: validPngWithCleanCrc.byteLength,
+      width: 2,
+      height: 2,
+      title: "Whiteboard Notes",
+      caption: "Key diagram from chapter 3",
+      projectId: PROJECT_ACTIVE_1,
+      createdAt: "2026-12-09T10:05:00.000Z",
+    });
+
+    backend.writeBinaryFile(
+      `${PENDING_MEDIA_DIR}/${foreignImageId}.png`,
+      validPngWithCleanCrc,
+    );
+    await writePendingCaptureAtomic(backend, {
+      version: 1,
+      captureId: foreignImageId,
+      spaceId: SPACE_B,
+      kind: "image",
+      mediaFileName: `${foreignImageId}.png`,
+      mimeType: "image/png",
+      byteSize: validPngWithCleanCrc.byteLength,
+      createdAt: "2026-12-09T10:06:00.000Z",
+    });
+
+    expect(await countPendingAppGroupCaptures(backend)).toBe(2);
+
+    const offlineDrain = await drainAppGroupShareQueue({
+      store,
+      authorizedSpaceId: SPACE_A,
+      backend,
+    });
+    expect(offlineDrain.enqueuedCount).toBe(0);
+    expect(offlineDrain.deferredImageCount).toBe(1);
+    expect(offlineDrain.rejectedForeignCount).toBe(1);
+    expect(
+      await backend.readFile(`${PENDING_CAPTURES_DIR}/${imageCaptureId}.json`),
+    ).not.toBeNull();
+    expect(
+      await backend.readFileBase64(
+        `${PENDING_MEDIA_DIR}/${imageCaptureId}.png`,
+      ),
+    ).not.toBeNull();
+    expect(
+      await backend.readFileBase64(
+        `${PENDING_MEDIA_DIR}/${foreignImageId}.png`,
+      ),
+    ).toBeNull();
+
+    const transientFail = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token-valid",
+      backend,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    expect(transientFail.uploadedCount).toBe(0);
+    expect(transientFail.deferredCount).toBe(1);
+    expect(transientFail.requiresSignIn).toBe(false);
+    expect(
+      await backend.readFile(`${PENDING_CAPTURES_DIR}/${imageCaptureId}.json`),
+    ).not.toBeNull();
+    expect(
+      await backend.readFileBase64(
+        `${PENDING_MEDIA_DIR}/${imageCaptureId}.png`,
+      ),
+    ).not.toBeNull();
+
+    const unauthFail = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token-expired",
+      backend,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    expect(unauthFail.requiresSignIn).toBe(true);
+    expect(
+      await backend.readFile(`${PENDING_CAPTURES_DIR}/${imageCaptureId}.json`),
+    ).not.toBeNull();
+
+    const reservedMediaId = "99999999-9999-4999-8999-999999999991";
+    const deduplicatedMediaId = "99999999-9999-4999-8999-999999999992";
+    const calls: string[] = [];
+    let putCredentials: RequestCredentials | undefined;
+    const capturePayloads: Record<string, unknown>[] = [];
+
+    const onlineDrain = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token-valid",
+      backend,
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url === "https://api.almetia.test/v1/media/uploads") {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          expect(body).toEqual({
+            mimeType: "image/png",
+            byteSize: validPngWithCleanCrc.byteLength,
+            origin: "share",
+          });
+          return new Response(
+            JSON.stringify({
+              mediaId: reservedMediaId,
+              storageKey: `${SPACE_A}/${reservedMediaId}`,
+              uploadUrl: "https://storage.almetia.test/upload/1",
+              token: "signed-token",
+              expiresAt: "2026-12-09T11:00:00.000Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://storage.almetia.test/upload/1") {
+          putCredentials = init?.credentials;
+          return new Response(null, { status: 200 });
+        }
+        if (url === "https://api.almetia.test/v1/media/finalize") {
+          return new Response(
+            JSON.stringify({
+              media: {
+                id: deduplicatedMediaId,
+                spaceId: SPACE_A,
+                storageKey: `${SPACE_A}/${deduplicatedMediaId}`,
+                contentHash: "a".repeat(64),
+                mimeType: "image/png",
+                byteSize: validPngWithCleanCrc.byteLength,
+                width: 2,
+                height: 2,
+                origin: "share",
+                sourceUrl: null,
+                status: "ready",
+                expiresAt: null,
+                createdAt: "2026-12-09T10:05:00.000Z",
+                updatedAt: "2026-12-09T10:05:00.000Z",
+              },
+              deduplicated: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://api.almetia.test/v1/captures/image") {
+          capturePayloads.push(JSON.parse(String(init?.body ?? "{}")));
+          return new Response(
+            JSON.stringify({
+              captureEventId: "88888888-8888-4888-8888-888888888881",
+              documentId: "88888888-8888-4888-8888-888888888882",
+              snapshotId: "88888888-8888-4888-8888-888888888883",
+              mediaId: deduplicatedMediaId,
+              duplicate: false,
+              resolvedToInbox: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    expect(onlineDrain.uploadedCount).toBe(1);
+    expect(onlineDrain.deferredCount).toBe(0);
+    expect(onlineDrain.requiresSignIn).toBe(false);
+    expect(putCredentials).toBe("omit");
+    expect(calls).toEqual([
+      "POST https://api.almetia.test/v1/media/uploads",
+      "PUT https://storage.almetia.test/upload/1",
+      "POST https://api.almetia.test/v1/media/finalize",
+      "POST https://api.almetia.test/v1/captures/image",
+    ]);
+    expect(capturePayloads).toEqual([
+      {
+        provider: "ios_share",
+        mediaId: deduplicatedMediaId,
+        title: "Whiteboard Notes",
+        caption: "Key diagram from chapter 3",
+        projectId: PROJECT_ACTIVE_1,
+        fallbackToInbox: true,
+        idempotencyKey: imageCaptureId,
+      },
+    ]);
+    expect(
+      await backend.readFile(`${PENDING_CAPTURES_DIR}/${imageCaptureId}.json`),
+    ).toBeNull();
+    expect(
+      await backend.readFileBase64(
+        `${PENDING_MEDIA_DIR}/${imageCaptureId}.png`,
+      ),
+    ).toBeNull();
+    expect(await readRecentProjects(SPACE_A, backend)).toEqual([
+      PROJECT_ACTIVE_1,
+    ]);
+
+    backend.writeBinaryFile(
+      `${PENDING_MEDIA_DIR}/orphan.jpg`,
+      validPngWithCleanCrc,
+    );
+    expect(await backend.listFiles(PENDING_MEDIA_DIR)).toEqual(["orphan.jpg"]);
+    await wipeAppGroupQueue(backend);
+    expect(await backend.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
+
+    const corruptCaptureId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee20";
+    backend.writeBinaryFile(
+      `${PENDING_MEDIA_DIR}/${corruptCaptureId}.png`,
+      new TextEncoder().encode("<svg><script>alert(1)</script></svg>"),
+    );
+    await writePendingCaptureAtomic(backend, {
+      version: 1,
+      captureId: corruptCaptureId,
+      spaceId: SPACE_A,
+      kind: "image",
+      mediaFileName: `${corruptCaptureId}.png`,
+      mimeType: "image/png",
+      byteSize: 36,
+      createdAt: "2026-12-09T10:15:00.000Z",
+    });
+    const quarantinedSvg = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token-valid",
+      backend,
+      fetchFn: async () => {
+        throw new Error("Should not call network for invalid SVG bytes");
+      },
+    });
+    expect(quarantinedSvg.quarantinedCount).toBe(1);
+    expect(
+      await backend.readFile(`${QUARANTINE_DIR}/${corruptCaptureId}.json`),
+    ).not.toBeNull();
+    expect(
+      await backend.readFileBase64(
+        `${PENDING_MEDIA_DIR}/${corruptCaptureId}.png`,
+      ),
+    ).toBeNull();
+  });
+
+  test("[criterion:B14-SHARE-1] iOS Share Extension, App Group module, and Reader text view enforce image activation, ImageIO HEIC transcoding, shared text classifier, pending-media wipe, and portrait Reader layout", () => {
+    const infoPlist = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../ios-extensions/ShareExtension/Info.plist",
+      ),
+      "utf8",
+    );
+    const shareController = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../ios-extensions/ShareExtension/ShareViewController.swift",
+      ),
+      "utf8",
+    );
+    const shareView = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../ios-extensions/ShareExtension/ShareExtensionView.swift",
+      ),
+      "utf8",
+    );
+    const appGroupModule = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-app-group/ios/AlmetiaAppGroupModule.swift",
+      ),
+      "utf8",
+    );
+    const readerTextView = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-reader-text/ios/AlmetiaReaderTextView.swift",
+      ),
+      "utf8",
+    );
+
+    expect(infoPlist).toContain(
+      "NSExtensionActivationSupportsImageWithMaxCount",
+    );
+    expect(shareController).toContain("import ImageIO");
+    expect(shareController).toContain("CGImageSourceCreateThumbnailAtIndex");
+    expect(shareController).toContain(
+      "kCGImageSourceCreateThumbnailWithTransform",
+    );
+    expect(shareController).toContain("classifySharedText(");
+    expect(shareController).not.toContain("UIImage(contentsOfFile:");
+    expect(shareView).toContain('static let pendingMediaDir = "pending-media"');
+    expect(shareView).toContain("struct PendingImageCaptureRecord: Encodable");
+    expect(shareView).toMatch(
+      /struct PendingPassageCaptureRecord: Encodable[\s\S]*?let sourceUrl: String\?/,
+    );
+    expect(appGroupModule).toContain(
+      'private static let pendingMediaDir = "pending-media"',
+    );
+    expect(appGroupModule).toContain('AsyncFunction("readFileBase64")');
+    expect(appGroupModule).toContain("Self.pendingMediaDir");
+    expect(readerTextView).toContain("textView.attributedText.length > 0");
+    expect(readerTextView).toContain("fitImageAttachmentSize(");
   });
 });

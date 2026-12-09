@@ -6,6 +6,7 @@ import {
   createInMemoryAppGroupBackend,
   drainAppGroupShareQueue,
   PENDING_CAPTURES_DIR,
+  PENDING_MEDIA_DIR,
   PROJECTS_SNAPSHOT_FILE,
   QUARANTINE_DIR,
   setDefaultAppGroupBackendForTests,
@@ -1013,8 +1014,13 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
         `${QUARANTINE_DIR}/corrupt.json`,
         "{broken",
       );
+      appGroup.writeBinaryFile(
+        `${PENDING_MEDIA_DIR}/${captureId}.jpg`,
+        new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      );
       expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).not.toBeNull();
       expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toHaveLength(1);
+      expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toHaveLength(1);
       expect(await appGroup.listFiles(QUARANTINE_DIR)).toHaveLength(1);
     };
 
@@ -1023,6 +1029,7 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       await performMobileLocalWipe({ store, storage });
       expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
       expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
       expect(await appGroup.listFiles(QUARANTINE_DIR)).toEqual([]);
 
       await seedAppGroup();
@@ -1038,6 +1045,7 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       expect(signedOut.status).toBe("signed_out");
       expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
       expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
       expect(await appGroup.listFiles(QUARANTINE_DIR)).toEqual([]);
 
       await seedAppGroup();
@@ -1056,6 +1064,7 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       expect(cancelledSwitch.status).toBe("cancelled");
       expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
       expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toHaveLength(1);
+      expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toHaveLength(1);
 
       const confirmedSwitch = await performMobileSpaceSwitch({
         store,
@@ -1066,6 +1075,7 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       expect(confirmedSwitch.status).toBe("switched");
       expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
       expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
       expect(await appGroup.listFiles(QUARANTINE_DIR)).toEqual([]);
     } finally {
       setDefaultAppGroupBackendForTests(undefined);
@@ -1191,6 +1201,7 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     const racingAppGroup: AppGroupFileBackend = {
       writeFileAtomic: (p, c) => baseAppGroup.writeFileAtomic(p, c),
       readFile: (p) => baseAppGroup.readFile(p),
+      readFileBase64: (p) => baseAppGroup.readFileBase64(p),
       deleteFile: (p) => baseAppGroup.deleteFile(p),
       moveFileAtomic: (f, t) => baseAppGroup.moveFileAtomic(f, t),
       wipeQueue: () => baseAppGroup.wipeQueue(),
