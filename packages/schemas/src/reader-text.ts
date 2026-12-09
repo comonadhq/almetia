@@ -3815,6 +3815,44 @@ export function resolveHighlightAnchor(
     }
   }
 
+  const legacyExactVariants: string[] = [];
+  if (
+    !hasPerfectDirectCandidate &&
+    (anchor.exact.includes("~") || anchor.exact.includes("`"))
+  ) {
+    const pushVariant = (value: string): void => {
+      if (
+        value.trim().length > 0 &&
+        value !== anchor.exact &&
+        value !== projectedExact &&
+        !legacyExactVariants.includes(value)
+      ) {
+        legacyExactVariants.push(value);
+      }
+    };
+    const strippedExact = stripLegacyFenceMarkers(anchor.exact);
+    if (strippedExact !== anchor.exact) {
+      pushVariant(strippedExact);
+      pushVariant(dedentLines(strippedExact));
+      if (strippedExact.includes("\n\n")) {
+        pushVariant(normalizeLegacyFenceBoundaryPrefix(strippedExact));
+      }
+      if (strippedExact.trim().length > 0) {
+        pushVariant(projectMarkdownToReaderText(strippedExact).plainText);
+      }
+    }
+    for (const variant of legacyExactVariants) {
+      for (const start of findAllOccurrences(plainText, variant)) {
+        addCandidate({
+          start,
+          end: start + variant.length,
+          caseExact: true,
+          migrationKind: "projected",
+        });
+      }
+    }
+  }
+
   if (!hasPerfectDirectCandidate) {
     const exactCanFlatten =
       (anchor.exact.includes(" ") || anchor.exact.includes("\n\n")) &&
@@ -3824,8 +3862,15 @@ export function resolveHighlightAnchor(
       projectedExact.trim().length > 0 &&
       projectedExact !== anchor.exact &&
       (projectedExact.includes(" ") || projectedExact.includes("\n\n"));
+    const flattenableLegacyVariants = legacyExactVariants.filter(
+      (variant) => variant.includes(" ") || variant.includes("\n\n"),
+    );
 
-    if (exactCanFlatten || projectedCanFlatten) {
+    if (
+      exactCanFlatten ||
+      projectedCanFlatten ||
+      flattenableLegacyVariants.length > 0
+    ) {
       const flat = getFlattenedMap();
       if (flat !== null) {
         const addFlattenedMatches = (needle: string): void => {
@@ -3849,6 +3894,10 @@ export function resolveHighlightAnchor(
 
         if (projectedCanFlatten && projectedExact !== null) {
           addFlattenedMatches(projectedExact);
+        }
+
+        for (const variant of flattenableLegacyVariants) {
+          addFlattenedMatches(variant);
         }
       }
     }
@@ -3899,8 +3948,15 @@ export function resolveHighlightAnchor(
       if (projectedCanInline && projectedExact !== null) {
         addMappedMatches(map, inlineMapKind, projectedExact);
       }
+      for (const variant of legacyExactVariants) {
+        addMappedMatches(map, inlineMapKind, variant);
+      }
     };
-    if (exactCanInline || projectedCanInline) {
+    if (
+      exactCanInline ||
+      projectedCanInline ||
+      legacyExactVariants.length > 0
+    ) {
       const inlineMigrated = getInlineMigratedMap();
       if (inlineMigrated !== null) {
         searchOffsetMap(inlineMigrated, "inline");

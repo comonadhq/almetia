@@ -2766,6 +2766,109 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    for (const openerSpanCase of [
+      {
+        markdown: [
+          "- intro",
+          "- ~~~sh",
+          "  echo hello",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "intro\n\n~~~sh\n\necho hello\n\ntail",
+        selection: "intro\n\n~~~sh\n\necho hello",
+        expectedExact: "intro\n\necho hello",
+      },
+      {
+        markdown: [
+          "- intro",
+          "- ~~~ts",
+          "  const x = 1;",
+          "  const y = 2;",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "intro\n\n~~~ts\n\nconst x = 1; const y = 2;\n\ntail",
+        selection: "intro\n\n~~~ts\n\nconst x = 1; const y = 2;",
+        expectedExact: "intro\n\nconst x = 1;\nconst y = 2;",
+      },
+      {
+        markdown: [
+          "- intro",
+          "- ~~~sh",
+          "  echo **hello**",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "intro\n\n~~~sh\n\necho hello\n\ntail",
+        selection: "intro\n\n~~~sh\n\necho hello",
+        expectedExact: "intro\n\necho **hello**",
+      },
+      {
+        markdown: [
+          "- intro",
+          "- - ~~~sh",
+          "    echo hello",
+          "    ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "intro\n\n- ~~~sh\n\necho hello\n\ntail",
+        selection: "intro\n\n- ~~~sh\n\necho hello",
+        expectedExact: "intro\n\necho hello",
+      },
+      {
+        markdown: ["- ~~~sh", "  echo hello", "  ~~~", "- tail"].join("\n"),
+        legacyPlain: "~~~sh\n\necho hello\n\ntail",
+        selection: "~~~sh\n\necho hello",
+        expectedExact: "echo hello",
+      },
+    ]) {
+      const projected = projectMarkdownToReaderText(openerSpanCase.markdown);
+      const start = openerSpanCase.legacyPlain.indexOf(
+        openerSpanCase.selection,
+      );
+      const anchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: openerSpanCase.legacyPlain,
+        startOffset: start,
+        endOffset: start + openerSpanCase.selection.length,
+      });
+      expect(anchor.ok).toBe(true);
+      if (anchor.ok) {
+        for (const snap of [SNAPSHOT_V1, SNAPSHOT_V2] as const) {
+          const resolved = resolveHighlightAnchor(
+            projected.plainText,
+            anchor.value,
+            snap,
+          );
+          expect(resolved.status).toBe("reanchored");
+          if (resolved.status !== "unanchored") {
+            expect(resolved.exact).toBe(openerSpanCase.expectedExact);
+          }
+        }
+      }
+    }
+
+    const deletedOpenerSpanAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior notes\n\nintro\n\n~~~sh\n\necho hello\n\nOther tail.",
+      startOffset: "Prior notes\n\n".length,
+      endOffset: "Prior notes\n\nintro\n\n~~~sh\n\necho hello".length,
+    });
+    expect(deletedOpenerSpanAnchor.ok).toBe(true);
+    if (deletedOpenerSpanAnchor.ok) {
+      const unrelatedDoc = projectMarkdownToReaderText(
+        "Different notes\n\nintro\n\necho hello\n\nOther tail.",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedDoc.plainText,
+          deletedOpenerSpanAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const nestedListNoIntroDoc = projectMarkdownToReaderText(
       [
         "- -     hello",
