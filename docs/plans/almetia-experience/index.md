@@ -85,32 +85,26 @@ Demo. A saved web Document, newsletter, feed entry, and EPUB each display rehost
 
 ### M3 Chrome, Edge, and Firefox extensions sign in cleanly and clip pages with images and Highlights
 
-State. now
+State. exited
 Ticket. 11
 Demo. A reader signs into the extension from the portal, clips a cookie-gated page with images into a Project, and highlights text.
-Proof. `bun run test:e2e:experience-m3`
-Depends on. M2.
-Blocks.
-- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Brief. done. Ticket. 137.
-- B10 Ship Chrome, Edge, and Firefox WebExtensions with `page_as_seen` default ON, Project picker, offline queue, sidepanel, and page Highlights. Lane. d. Depends on. B09. Brief. done. Ticket. 138.
-- B11 Add dark-toolbar icons, privacy disclosures, Playwright MV3 E2E, and store zip CI. Lane. d. Depends on. B10. Brief. B11.md. Ticket. 139.
 
 ### M4 iOS app matches Geist style in light and dark modes with core parity, images, WYSIWYG, and Share
 
-State. later
+State. now
 Ticket. 12
 Demo. A reader signs in with Apple or Google, uses Geist themes across 5 tabs, edits WYSIWYG Markdown, reads offline images, and shares into a Project.
+Proof. `bun tooling/ui-tokens.ts --check && bun run boundaries:check && bun run --filter=@almetia/mobile test`
 Depends on. M2.
-Fog. Physical iPhone Xcode signing credentials, Apple Sign-In service ID, and TestFlight release keys wait on owner accounts.
 Blocks.
-- B12 Generate mobile Geist light and dark tokens (`TS` and `Swift`), isolate `@expo/ui/swift-ui` to `.ios.tsx`, and add Sign in with Apple. Lane. e. Brief. stub. Ticket. 140.
+- B12 Generate mobile Geist light and dark tokens (`TS` and `Swift`), isolate `@expo/ui/swift-ui` to `.ios.tsx`, and add Sign in with Apple. Lane. e. Brief. B12.md. Ticket. 140.
 - B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B12. Brief. stub. Ticket. 141.
 - B14 Fix iOS Share target UUID, shared `classifySharedText`, `kind = 'image'` Document plus HEIC-to-JPEG Share, Android intent duplicates, and EAS checks. Lane. e. Depends on. B12. Brief. stub. Ticket. 142.
 
 ## Not yet specified
 
-- M4 (`B12` to `B14`) block briefs stay stubbed until their preceding blocks exit.
-- Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, and Apple TestFlight remain at owner gates.
+- M4 (`B13` and `B14`) block briefs stay stubbed until their preceding blocks exit.
+- Store publishing credentials for Chrome Web Store, Firefox AMO, Edge Add-ons, Apple Sign-In service ID, physical iPhone signing, and Apple TestFlight remain at owner gates.
 
 ## Premises
 
