@@ -999,6 +999,31 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "paragraph", text: "Tail" },
     ]);
 
+    const compactNestedListParentFence = projectMarkdownToReaderText(
+      [
+        "10. - ~~~ts",
+        "      x",
+        "      ~~~",
+        "",
+        "    ~~~ts",
+        "    y",
+        "    ~~~",
+        "",
+        "Tail",
+      ].join("\n"),
+    );
+    expect(
+      compactNestedListParentFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "code", language: "ts", text: "x" },
+      { kind: "code", language: "ts", text: "    y" },
+      { kind: "paragraph", language: undefined, text: "Tail" },
+    ]);
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );

@@ -1296,13 +1296,13 @@ function matchListItemFence(
   readonly fenceLineIndex: number;
   readonly opener: FenceOpener;
   readonly listContentIndent: number;
+  readonly listContentIndents: readonly number[];
   readonly stripIndent: number;
 } | null {
   const line = lines[index] ?? "";
   let prefix = "";
   let remaining = line;
-  let lastMarkerEndCol = 0;
-  let matchedMarker = false;
+  const listIndents: number[] = [];
 
   for (let depth = 0; depth < 8; depth += 1) {
     const markerMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]+)$/.exec(
@@ -1318,19 +1318,19 @@ function matchListItemFence(
       if (gapWidth >= 5) {
         return null;
       }
+      listIndents.push(afterGapCol);
       const opener = parseFenceOpener(rest.trim());
       if (opener !== null) {
         return {
           fenceLineIndex: index,
           opener,
           listContentIndent: afterGapCol,
+          listContentIndents: listIndents,
           stripIndent: afterGapCol,
         };
       }
       prefix += markerPart + gap;
-      lastMarkerEndCol = afterGapCol;
       remaining = rest;
-      matchedMarker = true;
       continue;
     }
 
@@ -1338,6 +1338,7 @@ function matchListItemFence(
     if (bareMatch !== null) {
       const markerPart = bareMatch[1] ?? "";
       const contentIndent = columnWidth(prefix + markerPart) + 1;
+      listIndents.push(contentIndent);
       if (index + 1 < lines.length) {
         const nextLine = lines[index + 1] ?? "";
         const nextIndent = indentColumnWidth(nextLine);
@@ -1350,6 +1351,7 @@ function matchListItemFence(
               fenceLineIndex: index + 1,
               opener,
               listContentIndent: contentIndent,
+              listContentIndents: listIndents,
               stripIndent: nextIndent,
             };
           }
@@ -1358,7 +1360,7 @@ function matchListItemFence(
       return null;
     }
 
-    if (matchedMarker && lastMarkerEndCol > 0) {
+    if (listIndents.length > 0) {
       return null;
     }
     break;
@@ -1403,11 +1405,12 @@ function consumeListItemIndentedCode(
 ): {
   readonly nextIndex: number;
   readonly block: RawBlock | null;
-  readonly listContentIndent: number;
+  readonly listContentIndents: readonly number[];
 } | null {
   const line = lines[index] ?? "";
   let prefix = "";
   let remaining = line;
+  const listIndents: number[] = [];
 
   for (let depth = 0; depth < 8; depth += 1) {
     const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]+)$/.exec(
@@ -1424,6 +1427,7 @@ function consumeListItemIndentedCode(
     const gapWidth = afterGapCol - markerEndCol;
     if (gapWidth >= 5) {
       const listContentIndent = markerEndCol + 1;
+      listIndents.push(listContentIndent);
       const codeIndent = listContentIndent + 4;
       const firstLine = `${" ".repeat(gapWidth - 5)}${rest}`;
       const consumed = consumeIndentedCodeLines(
@@ -1435,25 +1439,41 @@ function consumeListItemIndentedCode(
       return {
         nextIndex: consumed.nextIndex,
         block: consumed.block,
-        listContentIndent,
+        listContentIndents: listIndents,
       };
     }
+    listIndents.push(afterGapCol);
     prefix += markerPart + gap;
     remaining = rest;
   }
   return null;
 }
 
-function listItemContentIndent(line: string): number {
-  const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)/.exec(line);
-  if (match === null) {
-    return 0;
+function listItemContentIndents(line: string): readonly number[] {
+  const indents: number[] = [];
+  let prefix = "";
+  let remaining = line;
+  for (let depth = 0; depth < 8; depth += 1) {
+    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([\s\S]*)$/.exec(
+      remaining,
+    );
+    if (match === null) {
+      break;
+    }
+    const markerPart = match[1] ?? "";
+    const gap = match[2] ?? "";
+    const rest = match[3] ?? "";
+    const markerEndCol = columnWidth(prefix + markerPart);
+    const afterGapCol = columnWidth(prefix + markerPart + gap);
+    if (afterGapCol - markerEndCol >= 5) {
+      indents.push(markerEndCol + 1);
+      break;
+    }
+    indents.push(afterGapCol);
+    prefix += markerPart + gap;
+    remaining = rest;
   }
-  const markerPart = match[1] ?? "";
-  const gap = match[2] ?? "";
-  const markerEndCol = columnWidth(markerPart);
-  const afterGapCol = columnWidth(markerPart + gap);
-  return afterGapCol - markerEndCol >= 5 ? markerEndCol + 1 : afterGapCol;
+  return indents;
 }
 
 function findClosingDisplayMathIndex(
@@ -1502,6 +1522,12 @@ export function projectMarkdownToReaderText(
     }
     if (indent > 0) {
       listIndentStack.push(indent);
+    }
+  };
+
+  const pushListIndents = (indents: readonly number[]): void => {
+    for (const indent of indents) {
+      pushListIndent(indent);
     }
   };
 
@@ -1572,7 +1598,7 @@ export function projectMarkdownToReaderText(
         ? matchListItemFence(lines, index)
         : null;
     if (listFence !== null) {
-      pushListIndent(listFence.listContentIndent);
+      pushListIndents(listFence.listContentIndents);
       const consumed = consumeFencedCodeBlock(
         lines,
         listFence.fenceLineIndex,
@@ -1592,7 +1618,7 @@ export function projectMarkdownToReaderText(
         ? consumeListItemIndentedCode(lines, index)
         : null;
     if (listIndentedCode !== null) {
-      pushListIndent(listIndentedCode.listContentIndent);
+      pushListIndents(listIndentedCode.listContentIndents);
       if (listIndentedCode.block !== null) {
         rawBlocks.push(listIndentedCode.block);
       }
@@ -1682,7 +1708,7 @@ export function projectMarkdownToReaderText(
 
     const unorderedMatch = /^[-*+]\s+([\s\S]+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
-      pushListIndent(listItemContentIndent(line));
+      pushListIndents(listItemContentIndents(line));
       const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
       if (item.text.length > 0) {
         rawBlocks.push({
@@ -1705,7 +1731,7 @@ export function projectMarkdownToReaderText(
 
     const orderedMatch = /^(\d+)[.)]\s+([\s\S]+)$/.exec(trimmed);
     if (orderedMatch !== null) {
-      pushListIndent(listItemContentIndent(line));
+      pushListIndents(listItemContentIndents(line));
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
       const item = projectInlineMarkdown(orderedMatch[2] ?? "");
       if (item.text.length > 0) {
