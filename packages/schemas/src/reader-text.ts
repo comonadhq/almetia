@@ -1287,8 +1287,227 @@ function isHorizontalRule(trimmed: string): boolean {
   return /^(?:[-*_]\s*){3,}$/.test(trimmed);
 }
 
-function isThematicBreak(trimmed: string): boolean {
-  return /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(trimmed);
+interface LineCursor {
+  readonly line: string;
+  readonly trimEnd: number;
+  pos: number;
+  col: number;
+  pendingSpaces: number;
+}
+
+interface ScannedListMarker {
+  readonly markerEndPos: number;
+  readonly markerEndCol: number;
+  readonly afterGapPos: number;
+  readonly afterGapCol: number;
+  readonly gapWidth: number;
+  readonly isOrdered: boolean;
+  readonly isOne: boolean;
+  readonly isBare: boolean;
+}
+
+function peekLeadingIndent(
+  cursor: LineCursor,
+  stopAtWidth?: number,
+): { readonly width: number; readonly pos: number; readonly endCol: number } {
+  let col = cursor.col + cursor.pendingSpaces;
+  let pos = cursor.pos;
+  const limitCol =
+    stopAtWidth !== undefined
+      ? cursor.col + stopAtWidth
+      : Number.POSITIVE_INFINITY;
+  while (pos < cursor.line.length && col < limitCol) {
+    const code = cursor.line.charCodeAt(pos);
+    if (code === 32) {
+      col += 1;
+      pos += 1;
+    } else if (code === 9) {
+      col += 4 - (col % 4);
+      pos += 1;
+    } else {
+      break;
+    }
+  }
+  return { width: col - cursor.col, pos, endCol: col };
+}
+
+function consumeIndentColumnsIfAtLeast(
+  cursor: LineCursor,
+  needed: number,
+): boolean {
+  if (needed <= 0) {
+    return true;
+  }
+  let remaining = needed;
+  let pos = cursor.pos;
+  let col = cursor.col;
+  let pendingSpaces = cursor.pendingSpaces;
+  if (pendingSpaces > 0) {
+    const take = Math.min(pendingSpaces, remaining);
+    pendingSpaces -= take;
+    col += take;
+    remaining -= take;
+  }
+  while (remaining > 0 && pos < cursor.line.length) {
+    const code = cursor.line.charCodeAt(pos);
+    if (code === 32) {
+      pos += 1;
+      col += 1;
+      remaining -= 1;
+    } else if (code === 9) {
+      const tabWidth = 4 - (col % 4);
+      pos += 1;
+      if (tabWidth > remaining) {
+        col += remaining;
+        pendingSpaces = tabWidth - remaining;
+        remaining = 0;
+        break;
+      }
+      col += tabWidth;
+      remaining -= tabWidth;
+    } else {
+      return false;
+    }
+  }
+  if (remaining > 0) {
+    return false;
+  }
+  cursor.pos = pos;
+  cursor.col = col;
+  cursor.pendingSpaces = pendingSpaces;
+  return true;
+}
+
+function consumeQuotePrefix(cursor: LineCursor): boolean {
+  const lead = peekLeadingIndent(cursor, 4);
+  if (lead.width >= 4 || cursor.line.charCodeAt(lead.pos) !== 62) {
+    return false;
+  }
+  cursor.pos = lead.pos + 1;
+  cursor.col = lead.endCol + 1;
+  cursor.pendingSpaces = 0;
+  const nextCode = cursor.line.charCodeAt(cursor.pos);
+  if (nextCode === 32) {
+    cursor.pos += 1;
+    cursor.col += 1;
+  } else if (nextCode === 9) {
+    const tabWidth = 4 - (cursor.col % 4);
+    cursor.pos += 1;
+    cursor.col += 1;
+    cursor.pendingSpaces = tabWidth - 1;
+  }
+  return true;
+}
+
+function scanListMarkerAt(
+  line: string,
+  startPos: number,
+  startCol: number,
+  trimEnd: number,
+): ScannedListMarker | null {
+  if (startPos >= trimEnd) {
+    return null;
+  }
+  const ch = line.charCodeAt(startPos);
+  let markerEndPos = startPos;
+  let isOrdered = false;
+  let isOne = false;
+  if (ch === 45 || ch === 42 || ch === 43) {
+    markerEndPos = startPos + 1;
+  } else if (ch >= 48 && ch <= 57) {
+    let digitEnd = startPos + 1;
+    while (digitEnd < trimEnd && digitEnd - startPos < 9) {
+      const d = line.charCodeAt(digitEnd);
+      if (d < 48 || d > 57) {
+        break;
+      }
+      digitEnd += 1;
+    }
+    if (digitEnd >= trimEnd) {
+      return null;
+    }
+    const delim = line.charCodeAt(digitEnd);
+    if (delim !== 46 && delim !== 41) {
+      return null;
+    }
+    markerEndPos = digitEnd + 1;
+    isOrdered = true;
+    isOne = digitEnd - startPos === 1 && ch === 49;
+  } else {
+    return null;
+  }
+
+  const markerEndCol = startCol + (markerEndPos - startPos);
+  let gapEndPos = markerEndPos;
+  let afterGapCol = markerEndCol;
+  while (gapEndPos < line.length) {
+    const g = line.charCodeAt(gapEndPos);
+    if (g === 32) {
+      afterGapCol += 1;
+      gapEndPos += 1;
+    } else if (g === 9) {
+      afterGapCol += 4 - (afterGapCol % 4);
+      gapEndPos += 1;
+    } else {
+      break;
+    }
+  }
+  if (gapEndPos === markerEndPos && gapEndPos < trimEnd) {
+    return null;
+  }
+  const isBare = gapEndPos >= trimEnd;
+  return {
+    markerEndPos,
+    markerEndCol,
+    afterGapPos: gapEndPos,
+    afterGapCol,
+    gapWidth: afterGapCol - markerEndCol,
+    isOrdered,
+    isOne,
+    isBare,
+  };
+}
+
+function isFenceCloserSlice(
+  line: string,
+  startPos: number,
+  trimEnd: number,
+  fenceChar: "`" | "~",
+  fenceLen: number,
+): boolean {
+  const targetCode = fenceChar.charCodeAt(0);
+  if (trimEnd - startPos < fenceLen) {
+    return false;
+  }
+  for (let i = startPos; i < trimEnd; i += 1) {
+    if (line.charCodeAt(i) !== targetCode) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isAtxHeadingAt(
+  line: string,
+  startPos: number,
+  trimEnd: number,
+): boolean {
+  let hashEnd = startPos;
+  while (
+    hashEnd < trimEnd &&
+    hashEnd - startPos < 6 &&
+    line.charCodeAt(hashEnd) === 35
+  ) {
+    hashEnd += 1;
+  }
+  if (hashEnd === startPos) {
+    return false;
+  }
+  if (hashEnd >= trimEnd) {
+    return true;
+  }
+  const next = line.charCodeAt(hashEnd);
+  return next === 32 || next === 9;
 }
 
 interface FenceOpener {
@@ -1326,18 +1545,6 @@ function isFenceCloser(
     run += 1;
   }
   return run >= fenceLen && run === closeTrimmed.length;
-}
-
-function advanceColumns(startCol: number, text: string): number {
-  let col = startCol;
-  for (let i = 0; i < text.length; i += 1) {
-    col += text[i] === "\t" ? 4 - (col % 4) : 1;
-  }
-  return col;
-}
-
-function columnWidth(text: string): number {
-  return advanceColumns(0, text);
 }
 
 function leadingIndentColumns(
@@ -1462,51 +1669,44 @@ function matchListItemFence(
   readonly listContentIndents: readonly number[];
   readonly stripIndent: number;
 } | null {
-  let prefix = "";
-  let remaining = line;
+  const trimEnd = line.trimEnd().length;
+  const cursor: LineCursor = {
+    line,
+    trimEnd,
+    pos: 0,
+    col: 0,
+    pendingSpaces: 0,
+  };
   const listIndents: number[] = [];
 
-  while (remaining.length > 0) {
-    const markerMatch =
-      /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(remaining);
-    if (markerMatch !== null) {
-      const markerPart = markerMatch[1] ?? "";
-      const marker = markerPart.trimStart();
-      if (
-        interruptingParagraph &&
-        marker.length >= 2 &&
-        marker !== "1." &&
-        marker !== "1)"
-      ) {
-        return null;
-      }
-      const gap = markerMatch[2] ?? " ";
-      const rest = markerMatch[3] ?? "";
-      const markerEndCol = columnWidth(prefix + markerPart);
-      const afterGapCol = columnWidth(prefix + markerPart + gap);
-      const gapWidth = afterGapCol - markerEndCol;
-      if (gapWidth >= 5) {
-        return null;
-      }
-      listIndents.push(afterGapCol);
-      const opener = parseFenceOpener(rest.trim());
+  while (cursor.pos < trimEnd) {
+    const lead = peekLeadingIndent(cursor);
+    const marker = scanListMarkerAt(line, lead.pos, lead.endCol, trimEnd);
+    if (marker === null || marker.isBare) {
+      return null;
+    }
+    if (interruptingParagraph && marker.isOrdered && !marker.isOne) {
+      return null;
+    }
+    if (marker.gapWidth >= 5) {
+      return null;
+    }
+    listIndents.push(marker.afterGapCol);
+    const nextCode = line.charCodeAt(marker.afterGapPos);
+    if (nextCode === 96 || nextCode === 126) {
+      const opener = parseFenceOpener(line.slice(marker.afterGapPos, trimEnd));
       if (opener !== null) {
         return {
           opener,
-          listContentIndent: afterGapCol,
+          listContentIndent: marker.afterGapCol,
           listContentIndents: listIndents,
-          stripIndent: afterGapCol,
+          stripIndent: marker.afterGapCol,
         };
       }
-      prefix += markerPart + gap;
-      remaining = rest;
-      continue;
     }
-
-    if (listIndents.length > 0) {
-      return null;
-    }
-    break;
+    cursor.pos = marker.afterGapPos;
+    cursor.col = marker.afterGapCol;
+    cursor.pendingSpaces = 0;
   }
   return null;
 }
@@ -1552,37 +1752,30 @@ function consumeListItemIndentedCode(
   readonly listContentIndents: readonly number[];
 } | null {
   const line = lines[index] ?? "";
-  let prefix = "";
-  let remaining = line;
+  const trimEnd = line.trimEnd().length;
+  const cursor: LineCursor = {
+    line,
+    trimEnd,
+    pos: 0,
+    col: 0,
+    pendingSpaces: 0,
+  };
   const listIndents: number[] = [];
 
-  while (remaining.length > 0) {
-    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
-      remaining,
-    );
-    if (match === null) {
+  while (cursor.pos < trimEnd) {
+    const lead = peekLeadingIndent(cursor);
+    const marker = scanListMarkerAt(line, lead.pos, lead.endCol, trimEnd);
+    if (marker === null || marker.isBare) {
       return null;
     }
-    const markerPart = match[1] ?? "";
-    const marker = markerPart.trimStart();
-    if (
-      interruptingParagraph &&
-      marker.length >= 2 &&
-      marker !== "1." &&
-      marker !== "1)"
-    ) {
+    if (interruptingParagraph && marker.isOrdered && !marker.isOne) {
       return null;
     }
-    const gap = match[2] ?? "";
-    const rest = match[3] ?? "";
-    const markerEndCol = columnWidth(prefix + markerPart);
-    const afterGapCol = columnWidth(prefix + markerPart + gap);
-    const gapWidth = afterGapCol - markerEndCol;
-    if (gapWidth >= 5) {
-      const listContentIndent = markerEndCol + 1;
+    if (marker.gapWidth >= 5) {
+      const listContentIndent = marker.markerEndCol + 1;
       listIndents.push(listContentIndent);
       const codeIndent = listContentIndent + 4;
-      const firstLine = `${" ".repeat(gapWidth - 5)}${rest}`;
+      const firstLine = `${" ".repeat(marker.gapWidth - 5)}${line.slice(marker.afterGapPos)}`;
       const consumed = consumeIndentedCodeLines(
         lines,
         index,
@@ -1595,9 +1788,10 @@ function consumeListItemIndentedCode(
         listContentIndents: listIndents,
       };
     }
-    listIndents.push(afterGapCol);
-    prefix += markerPart + gap;
-    remaining = rest;
+    listIndents.push(marker.afterGapCol);
+    cursor.pos = marker.afterGapPos;
+    cursor.col = marker.afterGapCol;
+    cursor.pendingSpaces = 0;
   }
   return null;
 }
@@ -1624,33 +1818,6 @@ type ContainerLeaf =
 interface CommonMarkContainerState {
   readonly containers: ContainerFrame[];
   leaf: ContainerLeaf;
-}
-
-function stripSingleQuotePrefix(
-  text: string,
-  startCol: number,
-): { readonly inner: string; readonly col: number } | null {
-  const lead = leadingIndentColumns(text, startCol);
-  if (lead.width >= 4) {
-    return null;
-  }
-  const content = text.slice(lead.index);
-  if (content[0] !== ">") {
-    return null;
-  }
-  const nextCol = startCol + lead.width + 1;
-  const afterQuote = content.slice(1);
-  if (afterQuote[0] === " ") {
-    return { inner: afterQuote.slice(1), col: nextCol + 1 };
-  }
-  if (afterQuote[0] === "\t") {
-    const tabWidth = 4 - (nextCol % 4);
-    return {
-      inner: `${" ".repeat(tabWidth - 1)}${afterQuote.slice(1)}`,
-      col: nextCol + 1,
-    };
-  }
-  return { inner: afterQuote, col: nextCol };
 }
 
 function leadingMatchedListIndent(
@@ -1696,38 +1863,39 @@ function advanceContainerState(
   rawLine: string,
   forceListStart = false,
 ): void {
-  let rest = rawLine;
-  let col = 0;
+  const trimEnd = rawLine.trimEnd().length;
+  const cursor: LineCursor = {
+    line: rawLine,
+    trimEnd,
+    pos: 0,
+    col: 0,
+    pendingSpaces: 0,
+  };
   let matchedContainers = 0;
 
   for (let i = 0; i < state.containers.length; i += 1) {
     const frame = state.containers[i];
     if (frame === undefined) break;
     if (frame.kind === "quote") {
-      const stripped = stripSingleQuotePrefix(rest, col);
-      if (stripped === null) {
+      if (!consumeQuotePrefix(cursor)) {
         break;
       }
-      rest = stripped.inner;
-      col = stripped.col;
       matchedContainers = i + 1;
       continue;
     }
-    if (rest.trim().length === 0) {
+    if (cursor.pos >= trimEnd) {
       if (!frame.hadContent && frame.sawBlank) {
         break;
       }
       frame.sawBlank = true;
-      rest = "";
-      col += frame.indent;
+      cursor.pos = trimEnd;
+      cursor.pendingSpaces = 0;
+      cursor.col += frame.indent;
       matchedContainers = i + 1;
       continue;
     }
-    const lead = leadingIndentColumns(rest, col);
-    if (lead.width >= frame.indent) {
+    if (consumeIndentColumnsIfAtLeast(cursor, frame.indent)) {
       frame.hadContent = true;
-      rest = stripIndentColumnsFrom(rest, col, frame.indent);
-      col += frame.indent;
       matchedContainers = i + 1;
       continue;
     }
@@ -1738,7 +1906,17 @@ function advanceContainerState(
 
   if (state.leaf.kind === "fence") {
     if (allContainersMatched) {
-      if (isFenceCloser(rest, state.leaf.fenceChar, state.leaf.fenceLen)) {
+      const lead = peekLeadingIndent(cursor, 4);
+      if (
+        lead.width <= 3 &&
+        isFenceCloserSlice(
+          rawLine,
+          lead.pos,
+          trimEnd,
+          state.leaf.fenceChar,
+          state.leaf.fenceLen,
+        )
+      ) {
         state.leaf = { kind: "none" };
       }
       return;
@@ -1747,8 +1925,7 @@ function advanceContainerState(
     state.leaf = { kind: "none" };
   } else if (state.leaf.kind === "indented_code") {
     if (allContainersMatched) {
-      const lead = leadingIndentColumns(rest, col);
-      if (rest.trim().length === 0 || lead.width >= 4) {
+      if (cursor.pos >= trimEnd || peekLeadingIndent(cursor, 4).width >= 4) {
         return;
       }
       state.leaf = { kind: "none" };
@@ -1758,22 +1935,21 @@ function advanceContainerState(
     }
   }
 
-  if (rest.trim().length === 0) {
+  if (cursor.pos >= trimEnd) {
     state.containers.length = matchedContainers;
     state.leaf = { kind: "none" };
     return;
   }
 
-  const initialLead = leadingIndentColumns(rest, col);
-  const initialTrimmed = rest.slice(initialLead.index).trim();
-  if (
-    allContainersMatched &&
-    state.leaf.kind === "paragraph" &&
-    initialLead.width <= 3 &&
-    isSetextHeadingUnderline(initialTrimmed)
-  ) {
-    state.leaf = { kind: "none" };
-    return;
+  if (allContainersMatched && state.leaf.kind === "paragraph") {
+    const initialLead = peekLeadingIndent(cursor, 4);
+    if (
+      initialLead.width <= 3 &&
+      isSetextHeadingUnderline(rawLine.slice(initialLead.pos, trimEnd))
+    ) {
+      state.leaf = { kind: "none" };
+      return;
+    }
   }
 
   let closedUnmatched = false;
@@ -1790,11 +1966,44 @@ function advanceContainerState(
     closeUnmatched();
   }
 
+  let thematicChar = 0;
+  let thematicStart = trimEnd;
+  let thematicThirdFromEnd = -1;
+  if (trimEnd > cursor.pos) {
+    const lastCode = rawLine.charCodeAt(trimEnd - 1);
+    if (lastCode === 45 || lastCode === 42 || lastCode === 95) {
+      thematicChar = lastCode;
+      let count = 0;
+      let scan = trimEnd - 1;
+      while (scan >= cursor.pos) {
+        const ch = rawLine.charCodeAt(scan);
+        if (ch === thematicChar) {
+          count += 1;
+          if (count === 3) {
+            thematicThirdFromEnd = scan;
+          }
+          scan -= 1;
+        } else if (ch === 32 || ch === 9) {
+          scan -= 1;
+        } else {
+          break;
+        }
+      }
+      thematicStart = scan + 1;
+    }
+  }
+
   for (let depth = 0; depth <= rawLine.length; depth += 1) {
-    const lead = leadingIndentColumns(rest, col);
-    const content = rest.slice(lead.index);
-    const trimmed = content.trim();
-    if (trimmed.length === 0) {
+    if (cursor.pos >= trimEnd) {
+      closeUnmatched();
+      state.leaf = { kind: "none" };
+      return;
+    }
+    const lead = peekLeadingIndent(
+      cursor,
+      forceListStart && depth === 0 ? undefined : 4,
+    );
+    if (lead.pos >= trimEnd) {
       closeUnmatched();
       state.leaf = { kind: "none" };
       return;
@@ -1807,58 +2016,55 @@ function advanceContainerState(
       state.leaf = { kind: "indented_code" };
       return;
     }
-    if (content[0] === ">") {
+    const firstCode = rawLine.charCodeAt(lead.pos);
+    if (firstCode === 62) {
       closeUnmatched();
-      const stripped = stripSingleQuotePrefix(rest, col);
-      if (stripped === null) {
+      if (!consumeQuotePrefix(cursor)) {
         state.leaf = { kind: "paragraph" };
         return;
       }
       state.containers.push({ kind: "quote" });
       matchedContainers = state.containers.length;
-      rest = stripped.inner;
-      col = stripped.col;
       continue;
     }
-    if (isThematicBreak(trimmed)) {
+    if (
+      thematicChar !== 0 &&
+      firstCode === thematicChar &&
+      lead.pos >= thematicStart &&
+      lead.pos <= thematicThirdFromEnd
+    ) {
       closeUnmatched();
       state.leaf = { kind: "none" };
       return;
     }
-    if (/^#{1,6}(?:[ \t]|$)/.test(trimmed)) {
+    if (firstCode === 35 && isAtxHeadingAt(rawLine, lead.pos, trimEnd)) {
       closeUnmatched();
       state.leaf = { kind: "none" };
       return;
     }
-    const opener = parseFenceOpener(trimmed);
-    if (opener !== null) {
-      closeUnmatched();
-      state.leaf = {
-        kind: "fence",
-        fenceChar: opener.fenceChar,
-        fenceLen: opener.fenceLen,
-      };
-      return;
+    if (firstCode === 96 || firstCode === 126) {
+      const opener = parseFenceOpener(rawLine.slice(lead.pos, trimEnd));
+      if (opener !== null) {
+        closeUnmatched();
+        state.leaf = {
+          kind: "fence",
+          fenceChar: opener.fenceChar,
+          fenceLen: opener.fenceLen,
+        };
+        return;
+      }
     }
-    const listMatch = /^([-*+]|\d{1,9}[.)])(?:([ \t]+)([\s\S]*)|[ \t]*)$/.exec(
-      content,
-    );
-    if (listMatch !== null) {
-      const marker = listMatch[1] ?? "";
-      const gap = listMatch[2] ?? "";
-      const afterGapRaw = listMatch[3] ?? "";
-      const isBare = gap.length === 0 || afterGapRaw.trim().length === 0;
-      const isOrdered = marker.length >= 2;
+    const marker = scanListMarkerAt(rawLine, lead.pos, lead.endCol, trimEnd);
+    if (marker !== null) {
       const canInterrupt =
         !lineInterruptsParagraph ||
-        (!isBare && (!isOrdered || marker === "1." || marker === "1)"));
+        (!marker.isBare && (!marker.isOrdered || marker.isOne));
       if (canInterrupt) {
         closeUnmatched();
-        const markerEndCol = advanceColumns(col + lead.width, marker);
-        if (isBare) {
+        if (marker.isBare) {
           state.containers.push({
             kind: "list",
-            indent: markerEndCol - col + 1,
+            indent: marker.markerEndCol - cursor.col + 1,
             hadContent: false,
             sawBlank: false,
           });
@@ -1866,12 +2072,10 @@ function advanceContainerState(
           state.leaf = { kind: "none" };
           return;
         }
-        const afterGapCol = advanceColumns(markerEndCol, gap);
-        const gapWidth = afterGapCol - markerEndCol;
-        if (gapWidth >= 5) {
+        if (marker.gapWidth >= 5) {
           state.containers.push({
             kind: "list",
-            indent: markerEndCol - col + 1,
+            indent: marker.markerEndCol - cursor.col + 1,
             hadContent: true,
             sawBlank: false,
           });
@@ -1881,13 +2085,14 @@ function advanceContainerState(
         }
         state.containers.push({
           kind: "list",
-          indent: afterGapCol - col,
+          indent: marker.afterGapCol - cursor.col,
           hadContent: true,
           sawBlank: false,
         });
         matchedContainers = state.containers.length;
-        rest = afterGapRaw;
-        col = afterGapCol;
+        cursor.pos = marker.afterGapPos;
+        cursor.col = marker.afterGapCol;
+        cursor.pendingSpaces = 0;
         continue;
       }
     }

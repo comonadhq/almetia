@@ -415,6 +415,46 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     }
   });
 
+  test("projects deeply nested lists, fences, and indented code in linear time", () => {
+    const depth = 4_096;
+    const deepPlain = projectMarkdownToReaderText(`${"- ".repeat(depth)}x`);
+    expect(deepPlain.blocks).toHaveLength(1);
+    expect(deepPlain.blocks[0]?.kind).toBe("list_item");
+
+    const deepFence = projectMarkdownToReaderText(
+      [
+        `${"- ".repeat(depth)}~~~ts`,
+        `${"  ".repeat(depth)}const value = 1;`,
+        `${"  ".repeat(depth)}~~~`,
+      ].join("\n"),
+    );
+    expect(deepFence.blocks).toEqual([
+      expect.objectContaining({
+        kind: "code",
+        language: "ts",
+        text: "const value = 1;",
+      }),
+    ]);
+
+    const deepIndented = projectMarkdownToReaderText(
+      [
+        `${"- ".repeat(depth)}    const a = 1;`,
+        `${"  ".repeat(depth)}    const b = 2;`,
+      ].join("\n"),
+    );
+    expect(deepIndented.blocks).toEqual([
+      expect.objectContaining({
+        kind: "code",
+        text: "const a = 1;\nconst b = 2;",
+      }),
+    ]);
+
+    const deepMixed = projectMarkdownToReaderText(
+      `${"- > ".repeat(depth / 2)}x\n${"  ".repeat(depth / 2)}y`,
+    );
+    expect(deepMixed.blocks).toHaveLength(2);
+  });
+
   test("emits zero-drift side-channel ReaderProjection.media and passes assertProjectionParity across external-to-media rewrites [criterion:B08-PROJ-1] [prop:b08-zero-drift-projection] [control:b08-zero-drift-projection]", () => {
     const mediaA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const mediaB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
