@@ -1453,10 +1453,7 @@ function consumeFencedCodeBlock(
   };
 }
 
-function matchListItemFenceFrom(
-  line: string,
-  startCol: number,
-): {
+function matchListItemFence(line: string): {
   readonly opener: FenceOpener;
   readonly listContentIndent: number;
   readonly listContentIndents: readonly number[];
@@ -1473,21 +1470,20 @@ function matchListItemFenceFrom(
       const markerPart = markerMatch[1] ?? "";
       const gap = markerMatch[2] ?? " ";
       const rest = markerMatch[3] ?? "";
-      const markerEndCol = advanceColumns(startCol, prefix + markerPart);
-      const afterGapCol = advanceColumns(startCol, prefix + markerPart + gap);
+      const markerEndCol = columnWidth(prefix + markerPart);
+      const afterGapCol = columnWidth(prefix + markerPart + gap);
       const gapWidth = afterGapCol - markerEndCol;
       if (gapWidth >= 5) {
         return null;
       }
-      const relativeAfterGap = afterGapCol - startCol;
-      listIndents.push(relativeAfterGap);
+      listIndents.push(afterGapCol);
       const opener = parseFenceOpener(rest.trim());
       if (opener !== null) {
         return {
           opener,
-          listContentIndent: relativeAfterGap,
+          listContentIndent: afterGapCol,
           listContentIndents: listIndents,
-          stripIndent: relativeAfterGap,
+          stripIndent: afterGapCol,
         };
       }
       prefix += markerPart + gap;
@@ -1501,15 +1497,6 @@ function matchListItemFenceFrom(
     break;
   }
   return null;
-}
-
-function matchListItemFence(line: string): {
-  readonly opener: FenceOpener;
-  readonly listContentIndent: number;
-  readonly listContentIndents: readonly number[];
-  readonly stripIndent: number;
-} | null {
-  return matchListItemFenceFrom(line, 0);
 }
 
 function consumeIndentedCodeLines(
@@ -1593,166 +1580,288 @@ function consumeListItemIndentedCode(
   return null;
 }
 
-function stripBlockquotePrefixes(
-  rawBody: string,
-  startCol: number,
-): {
-  readonly inner: string;
-  readonly col: number;
-  readonly quoteDepth: number;
-} {
-  let inner = rawBody;
-  let col = startCol;
-  let quoteDepth = 0;
-  for (let depth = 0; depth < 16; depth += 1) {
-    const lead = leadingIndentColumns(inner, col);
-    if (lead.width >= 4) {
-      break;
+type ContainerFrame =
+  | { readonly kind: "quote" }
+  | {
+      readonly kind: "list";
+      readonly indent: number;
+      hadContent: boolean;
+      sawBlank: boolean;
+    };
+
+type ContainerLeaf =
+  | { readonly kind: "none" }
+  | { readonly kind: "paragraph" }
+  | {
+      readonly kind: "fence";
+      readonly fenceChar: "`" | "~";
+      readonly fenceLen: number;
     }
-    const content = inner.slice(lead.index);
-    const contentCol = col + lead.width;
-    if (content[0] !== ">") {
-      break;
-    }
-    quoteDepth += 1;
-    const nextCol = contentCol + 1;
-    const afterQuote = content.slice(1);
-    if (afterQuote[0] === " ") {
-      inner = afterQuote.slice(1);
-      col = nextCol + 1;
-    } else if (afterQuote[0] === "\t") {
-      const tabWidth = 4 - (nextCol % 4);
-      inner = `${" ".repeat(tabWidth - 1)}${afterQuote.slice(1)}`;
-      col = nextCol + 1;
-    } else {
-      inner = afterQuote;
-      col = nextCol;
-    }
-  }
-  return { inner, col, quoteDepth };
+  | { readonly kind: "indented_code" };
+
+interface CommonMarkContainerState {
+  readonly containers: ContainerFrame[];
+  leaf: ContainerLeaf;
 }
 
-function containerBodyOpensParagraph(
-  rawBody: string,
+function stripSingleQuotePrefix(
+  text: string,
   startCol: number,
-): boolean {
-  let inner = rawBody;
-  let col = startCol;
-  for (let depth = 0; depth < 16; depth += 1) {
-    const lead = leadingIndentColumns(inner, col);
-    if (lead.width >= 4) {
-      return false;
+): { readonly inner: string; readonly col: number } | null {
+  const lead = leadingIndentColumns(text, startCol);
+  if (lead.width >= 4) {
+    return null;
+  }
+  const content = text.slice(lead.index);
+  if (content[0] !== ">") {
+    return null;
+  }
+  const nextCol = startCol + lead.width + 1;
+  const afterQuote = content.slice(1);
+  if (afterQuote[0] === " ") {
+    return { inner: afterQuote.slice(1), col: nextCol + 1 };
+  }
+  if (afterQuote[0] === "\t") {
+    const tabWidth = 4 - (nextCol % 4);
+    return {
+      inner: `${" ".repeat(tabWidth - 1)}${afterQuote.slice(1)}`,
+      col: nextCol + 1,
+    };
+  }
+  return { inner: afterQuote, col: nextCol };
+}
+
+function leadingMatchedListIndent(
+  state: CommonMarkContainerState,
+  lineIndent: number,
+): number {
+  let total = 0;
+  for (const frame of state.containers) {
+    if (frame.kind !== "list") {
+      break;
     }
-    const content = inner.slice(lead.index);
-    const contentCol = col + lead.width;
-    const trimmedInner = content.trim();
-    if (trimmedInner.length === 0 || isThematicBreak(trimmedInner)) {
-      return false;
+    if (total + frame.indent <= lineIndent) {
+      total += frame.indent;
+    } else {
+      break;
+    }
+  }
+  return total;
+}
+
+function advanceContainerState(
+  state: CommonMarkContainerState,
+  rawLine: string,
+  forceListStart = false,
+): void {
+  let rest = rawLine;
+  let col = 0;
+  let matchedContainers = 0;
+
+  for (let i = 0; i < state.containers.length; i += 1) {
+    const frame = state.containers[i];
+    if (frame === undefined) break;
+    if (frame.kind === "quote") {
+      const stripped = stripSingleQuotePrefix(rest, col);
+      if (stripped === null) {
+        break;
+      }
+      rest = stripped.inner;
+      col = stripped.col;
+      matchedContainers = i + 1;
+      continue;
+    }
+    if (rest.trim().length === 0) {
+      if (!frame.hadContent && frame.sawBlank) {
+        break;
+      }
+      frame.sawBlank = true;
+      rest = "";
+      col += frame.indent;
+      matchedContainers = i + 1;
+      continue;
+    }
+    const lead = leadingIndentColumns(rest, col);
+    if (lead.width >= frame.indent) {
+      frame.hadContent = true;
+      rest = stripIndentColumnsFrom(rest, col, frame.indent);
+      col += frame.indent;
+      matchedContainers = i + 1;
+      continue;
+    }
+    break;
+  }
+
+  const allContainersMatched = matchedContainers === state.containers.length;
+
+  if (state.leaf.kind === "fence") {
+    if (allContainersMatched) {
+      if (isFenceCloser(rest, state.leaf.fenceChar, state.leaf.fenceLen)) {
+        state.leaf = { kind: "none" };
+      }
+      return;
+    }
+    state.containers.length = matchedContainers;
+    state.leaf = { kind: "none" };
+  } else if (state.leaf.kind === "indented_code") {
+    if (allContainersMatched) {
+      const lead = leadingIndentColumns(rest, col);
+      if (rest.trim().length === 0 || lead.width >= 4) {
+        return;
+      }
+      state.leaf = { kind: "none" };
+    } else {
+      state.containers.length = matchedContainers;
+      state.leaf = { kind: "none" };
+    }
+  }
+
+  if (rest.trim().length === 0) {
+    state.containers.length = matchedContainers;
+    state.leaf = { kind: "none" };
+    return;
+  }
+
+  const initialLead = leadingIndentColumns(rest, col);
+  const initialTrimmed = rest.slice(initialLead.index).trim();
+  if (
+    allContainersMatched &&
+    state.leaf.kind === "paragraph" &&
+    initialLead.width <= 3 &&
+    isSetextHeadingUnderline(initialTrimmed)
+  ) {
+    state.leaf = { kind: "none" };
+    return;
+  }
+
+  let closedUnmatched = false;
+  const closeUnmatched = (): void => {
+    if (!closedUnmatched) {
+      state.containers.length = matchedContainers;
+      state.leaf = { kind: "none" };
+      closedUnmatched = true;
+    }
+  };
+  if (state.leaf.kind !== "paragraph") {
+    closeUnmatched();
+  }
+
+  for (let depth = 0; depth < 16; depth += 1) {
+    const lead = leadingIndentColumns(rest, col);
+    const content = rest.slice(lead.index);
+    const trimmed = content.trim();
+    if (trimmed.length === 0) {
+      closeUnmatched();
+      state.leaf = { kind: "none" };
+      return;
+    }
+    if (lead.width >= 4 && !(forceListStart && depth === 0)) {
+      if (state.leaf.kind === "paragraph") {
+        return;
+      }
+      closeUnmatched();
+      state.leaf = { kind: "indented_code" };
+      return;
     }
     if (content[0] === ">") {
-      const nextCol = contentCol + 1;
-      const afterQuote = content.slice(1);
-      if (afterQuote[0] === " ") {
-        inner = afterQuote.slice(1);
-        col = nextCol + 1;
-      } else if (afterQuote[0] === "\t") {
-        const tabWidth = 4 - (nextCol % 4);
-        inner = `${" ".repeat(tabWidth - 1)}${afterQuote.slice(1)}`;
-        col = nextCol + 1;
-      } else {
-        inner = afterQuote;
-        col = nextCol;
+      closeUnmatched();
+      const stripped = stripSingleQuotePrefix(rest, col);
+      if (stripped === null) {
+        state.leaf = { kind: "paragraph" };
+        return;
       }
+      state.containers.push({ kind: "quote" });
+      matchedContainers = state.containers.length;
+      rest = stripped.inner;
+      col = stripped.col;
       continue;
     }
-    const listMarker = /^([-*+]|\d{1,9}[.)])([ \t]+)([^ \t][\s\S]*)$/.exec(
+    if (isThematicBreak(trimmed)) {
+      closeUnmatched();
+      state.leaf = { kind: "none" };
+      return;
+    }
+    if (/^#{1,6}(?:[ \t]|$)/.test(trimmed)) {
+      closeUnmatched();
+      state.leaf = { kind: "none" };
+      return;
+    }
+    const opener = parseFenceOpener(trimmed);
+    if (opener !== null) {
+      closeUnmatched();
+      state.leaf = {
+        kind: "fence",
+        fenceChar: opener.fenceChar,
+        fenceLen: opener.fenceLen,
+      };
+      return;
+    }
+    const listMatch = /^([-*+]|\d{1,9}[.)])(?:([ \t]+)([\s\S]*)|[ \t]*)$/.exec(
       content,
     );
-    if (listMarker !== null) {
-      const markerPart = listMarker[1] ?? "";
-      const gap = listMarker[2] ?? "";
-      const rest = listMarker[3] ?? "";
-      const markerEnd = advanceColumns(contentCol, markerPart);
-      const afterGap = advanceColumns(markerEnd, gap);
-      if (afterGap - markerEnd >= 5) {
-        return false;
+    if (listMatch !== null) {
+      const marker = listMatch[1] ?? "";
+      const gap = listMatch[2] ?? "";
+      const afterGapRaw = listMatch[3] ?? "";
+      const isBare = gap.length === 0 || afterGapRaw.trim().length === 0;
+      const isOrdered = marker.length >= 2;
+      const orderNum = isOrdered ? Number.parseInt(marker.slice(0, -1), 10) : 0;
+      const unmatchedFrame = state.containers[matchedContainers];
+      const matchesSiblingList =
+        !closedUnmatched &&
+        unmatchedFrame !== undefined &&
+        unmatchedFrame.kind === "list";
+      const canInterrupt =
+        (forceListStart && depth === 0) ||
+        state.leaf.kind !== "paragraph" ||
+        (!isBare && (!isOrdered || orderNum === 1 || matchesSiblingList));
+      if (canInterrupt) {
+        closeUnmatched();
+        const markerEndCol = advanceColumns(col + lead.width, marker);
+        if (isBare) {
+          state.containers.push({
+            kind: "list",
+            indent: markerEndCol - col + 1,
+            hadContent: false,
+            sawBlank: false,
+          });
+          matchedContainers = state.containers.length;
+          state.leaf = { kind: "none" };
+          return;
+        }
+        const afterGapCol = advanceColumns(markerEndCol, gap);
+        const gapWidth = afterGapCol - markerEndCol;
+        if (gapWidth >= 5) {
+          state.containers.push({
+            kind: "list",
+            indent: markerEndCol - col + 1,
+            hadContent: true,
+            sawBlank: false,
+          });
+          matchedContainers = state.containers.length;
+          state.leaf = { kind: "indented_code" };
+          return;
+        }
+        state.containers.push({
+          kind: "list",
+          indent: afterGapCol - col,
+          hadContent: true,
+          sawBlank: false,
+        });
+        matchedContainers = state.containers.length;
+        rest = afterGapRaw;
+        col = afterGapCol;
+        continue;
       }
-      inner = rest;
-      col = afterGap;
-      continue;
     }
-    if (/^(?:[-*+]|\d{1,9}[.)])[ \t]*$/.test(content)) {
-      return false;
+    if (state.leaf.kind === "paragraph") {
+      return;
     }
-    return (
-      !/^#{1,6}(?:[ \t]|$)/.test(trimmedInner) &&
-      parseFenceOpener(trimmedInner) === null
-    );
+    closeUnmatched();
+    state.leaf = { kind: "paragraph" };
+    return;
   }
-  const trimmed = inner.trim();
-  return (
-    trimmed.length > 0 &&
-    !isThematicBreak(trimmed) &&
-    !/^#{1,6}(?:[ \t]|$)/.test(trimmed) &&
-    parseFenceOpener(trimmed) === null
-  );
-}
-
-function listItemContentIndentsFrom(
-  line: string,
-  startCol: number,
-): {
-  readonly indents: readonly number[];
-  readonly opensParagraph: boolean;
-} {
-  const indents: number[] = [];
-  let prefix = "";
-  let remaining = line;
-  let opensParagraph = false;
-  for (let depth = 0; depth < 8; depth += 1) {
-    if (indents.length > 0 && isThematicBreak(remaining.trim())) {
-      break;
-    }
-    const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
-      remaining,
-    );
-    if (match === null) {
-      const bareMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))[ \t]*$/.exec(remaining);
-      if (bareMatch !== null) {
-        indents.push(
-          advanceColumns(startCol, prefix + (bareMatch[1] ?? "")) -
-            startCol +
-            1,
-        );
-      } else if (indents.length > 0) {
-        opensParagraph = containerBodyOpensParagraph(
-          remaining,
-          advanceColumns(startCol, prefix),
-        );
-      }
-      break;
-    }
-    const markerPart = match[1] ?? "";
-    const gap = match[2] ?? "";
-    const rest = match[3] ?? "";
-    const markerEndCol = advanceColumns(startCol, prefix + markerPart);
-    const afterGapCol = advanceColumns(startCol, prefix + markerPart + gap);
-    if (afterGapCol - markerEndCol >= 5) {
-      indents.push(markerEndCol - startCol + 1);
-      break;
-    }
-    indents.push(afterGapCol - startCol);
-    prefix += markerPart + gap;
-    remaining = rest;
-  }
-  return { indents, opensParagraph };
-}
-
-function listItemContentIndents(line: string): {
-  readonly indents: readonly number[];
-  readonly opensParagraph: boolean;
-} {
-  return listItemContentIndentsFrom(line, 0);
+  state.leaf = { kind: "paragraph" };
 }
 
 function findClosingDisplayMathIndex(
@@ -1789,42 +1898,13 @@ export function projectMarkdownToReaderText(
   };
 
   let index = 0;
-  const listIndentStack: number[] = [];
-  const activeListIndent = (): number =>
-    listIndentStack[listIndentStack.length - 1] ?? 0;
-  const popListIndentsAbove = (indent: number): void => {
-    while (listIndentStack.length > 0 && indent < activeListIndent()) {
-      listIndentStack.pop();
-    }
+  const containerState: CommonMarkContainerState = {
+    containers: [],
+    leaf: { kind: "none" },
   };
-  const effectiveListIndentFor = (indent: number): number => {
-    for (
-      let stackIdx = listIndentStack.length - 1;
-      stackIdx >= 0;
-      stackIdx -= 1
-    ) {
-      const level = listIndentStack[stackIdx] ?? 0;
-      if (indent >= level) {
-        return level;
-      }
-    }
-    return 0;
-  };
-  const pushListIndent = (indent: number): void => {
-    while (
-      listIndentStack.length > 0 &&
-      (listIndentStack[listIndentStack.length - 1] ?? 0) >= indent
-    ) {
-      listIndentStack.pop();
-    }
-    if (indent > 0) {
-      listIndentStack.push(indent);
-    }
-  };
-
-  const pushListIndents = (indents: readonly number[]): void => {
-    for (const indent of indents) {
-      pushListIndent(indent);
+  const advanceLines = (from: number, toExclusive: number): void => {
+    for (let k = from; k < toExclusive; k += 1) {
+      advanceContainerState(containerState, lines[k] ?? "");
     }
   };
 
@@ -1834,7 +1914,7 @@ export function projectMarkdownToReaderText(
     lineIndex: number,
   ): boolean => {
     const indent = indentColumnWidth(rawLine);
-    const effectiveIndent = effectiveListIndentFor(indent);
+    const effectiveIndent = leadingMatchedListIndent(containerState, indent);
     return (
       trimmedLine.length === 0 ||
       isHorizontalRule(trimmedLine) ||
@@ -1851,30 +1931,24 @@ export function projectMarkdownToReaderText(
     );
   };
 
-  let openParagraph = false;
-
   while (index < lines.length) {
     const line = lines[index] ?? "";
     const trimmed = line.trim();
 
     if (trimmed.length === 0) {
-      openParagraph = false;
+      advanceContainerState(containerState, line);
       index += 1;
       continue;
     }
 
     const lineIndent = indentColumnWidth(line);
-    const isLazyContinuation =
-      openParagraph &&
-      lineIndent < activeListIndent() &&
-      !startsParagraphInterrupt(line, trimmed, index);
-    if (!isLazyContinuation) {
-      popListIndentsAbove(lineIndent);
-    }
-    const currentListIndent = activeListIndent();
+    const currentListIndent = leadingMatchedListIndent(
+      containerState,
+      lineIndent,
+    );
 
     if (isHorizontalRule(trimmed)) {
-      openParagraph = false;
+      advanceContainerState(containerState, line);
       index += 1;
       continue;
     }
@@ -1896,7 +1970,7 @@ export function projectMarkdownToReaderText(
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);
       }
-      openParagraph = false;
+      advanceLines(index, consumed.nextIndex);
       index = consumed.nextIndex;
       continue;
     }
@@ -1918,7 +1992,7 @@ export function projectMarkdownToReaderText(
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);
       }
-      openParagraph = false;
+      advanceLines(index, consumed.nextIndex);
       index = consumed.nextIndex;
       continue;
     }
@@ -1926,7 +2000,6 @@ export function projectMarkdownToReaderText(
     const listFence =
       lineIndent <= currentListIndent + 3 ? matchListItemFence(line) : null;
     if (listFence !== null) {
-      pushListIndents(listFence.listContentIndents);
       const consumed = consumeFencedCodeBlock(
         lines,
         index,
@@ -1937,7 +2010,7 @@ export function projectMarkdownToReaderText(
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);
       }
-      openParagraph = false;
+      advanceLines(index, consumed.nextIndex);
       index = consumed.nextIndex;
       continue;
     }
@@ -1947,11 +2020,10 @@ export function projectMarkdownToReaderText(
         ? consumeListItemIndentedCode(lines, index)
         : null;
     if (listIndentedCode !== null) {
-      pushListIndents(listIndentedCode.listContentIndents);
       if (listIndentedCode.block !== null) {
         rawBlocks.push(listIndentedCode.block);
       }
-      openParagraph = false;
+      advanceLines(index, listIndentedCode.nextIndex);
       index = listIndentedCode.nextIndex;
       continue;
     }
@@ -1963,7 +2035,7 @@ export function projectMarkdownToReaderText(
           .slice(index + 1, closingIdx)
           .join("\n")
           .trim();
-        openParagraph = false;
+        advanceLines(index, closingIdx + 1);
         index = closingIdx + 1;
         if (mathBody.length > 0) {
           rawBlocks.push({ kind: "math", text: mathBody });
@@ -1975,7 +2047,7 @@ export function projectMarkdownToReaderText(
     const singleLineMathMatch = /^\$\$([^\n$]+?)\$\$$/.exec(trimmed);
     if (singleLineMathMatch !== null) {
       const mathBody = (singleLineMathMatch[1] ?? "").trim();
-      openParagraph = false;
+      advanceContainerState(containerState, line);
       index += 1;
       if (mathBody.length > 0) {
         rawBlocks.push({ kind: "math", text: mathBody });
@@ -2003,263 +2075,20 @@ export function projectMarkdownToReaderText(
       } else if (content.mediaAnchors.length > 0) {
         pushStandaloneMedia(content.mediaAnchors);
       }
-      openParagraph = false;
+      advanceContainerState(containerState, line);
       index += 1;
       continue;
     }
 
     if (trimmed.startsWith(">")) {
       const quoteLines: string[] = [];
-      let quoteOpenParagraph = false;
-      let quoteParagraphDepth = 0;
-      let quoteFence: FenceOpener | null = null;
-      let quoteFenceDepth = 0;
-      let quoteFenceListIndent = 0;
-      const quoteListStack: {
-        readonly depth: number;
-        readonly indent: number;
-      }[] = [];
-      const activeQuoteListIndent = (depth: number): number => {
-        for (let i = quoteListStack.length - 1; i >= 0; i -= 1) {
-          const entry = quoteListStack[i];
-          if (entry !== undefined && entry.depth === depth) {
-            return entry.indent;
-          }
-        }
-        return 0;
-      };
-      const popQuoteLists = (depth: number, indent: number): void => {
-        while (quoteListStack.length > 0) {
-          const top = quoteListStack[quoteListStack.length - 1];
-          if (
-            top !== undefined &&
-            (top.depth > depth || (top.depth === depth && indent < top.indent))
-          ) {
-            quoteListStack.pop();
-          } else {
-            break;
-          }
-        }
-      };
-      const pushQuoteListIndents = (
-        depth: number,
-        indents: readonly number[],
-      ): void => {
-        for (const indent of indents) {
-          while (quoteListStack.length > 0) {
-            const top = quoteListStack[quoteListStack.length - 1];
-            if (
-              top !== undefined &&
-              top.depth === depth &&
-              top.indent >= indent
-            ) {
-              quoteListStack.pop();
-            } else {
-              break;
-            }
-          }
-          if (indent > 0) {
-            quoteListStack.push({ depth, indent });
-          }
-        }
-      };
       while (index < lines.length) {
         const rawCurrent = lines[index] ?? "";
         const current = rawCurrent.trim();
         if (!current.startsWith(">")) {
           break;
         }
-        const currentIndent = indentColumnWidth(rawCurrent);
-        popListIndentsAbove(currentIndent);
-        const startCol = Math.min(activeListIndent(), currentIndent);
-        const strippedList = stripIndentColumns(rawCurrent, startCol);
-        const unwrapped = stripBlockquotePrefixes(strippedList, startCol);
-        const innerLead = leadingIndentColumns(unwrapped.inner, unwrapped.col);
-        const innerContent = unwrapped.inner.slice(innerLead.index).trim();
-        while (
-          quoteListStack.length > 0 &&
-          (quoteListStack[quoteListStack.length - 1]?.depth ?? 0) >
-            unwrapped.quoteDepth
-        ) {
-          quoteListStack.pop();
-        }
-        const staysInQuoteFence =
-          quoteFence !== null &&
-          unwrapped.quoteDepth >= quoteFenceDepth &&
-          (quoteFenceListIndent === 0 ||
-            innerContent.length === 0 ||
-            innerLead.width >= quoteFenceListIndent);
-        if (staysInQuoteFence && quoteFence !== null) {
-          const closerTarget =
-            quoteFenceListIndent > 0
-              ? stripIndentColumnsFrom(
-                  unwrapped.inner,
-                  unwrapped.col,
-                  quoteFenceListIndent,
-                )
-              : unwrapped.inner;
-          if (
-            isFenceCloser(
-              closerTarget,
-              quoteFence.fenceChar,
-              quoteFence.fenceLen,
-            )
-          ) {
-            quoteFence = null;
-            quoteFenceListIndent = 0;
-          }
-          quoteOpenParagraph = false;
-          quoteParagraphDepth = 0;
-        } else {
-          quoteFence = null;
-          quoteFenceListIndent = 0;
-          if (innerContent.length === 0) {
-            quoteOpenParagraph = false;
-            quoteParagraphDepth = 0;
-          } else {
-            const preQuoteListIndent = activeQuoteListIndent(
-              unwrapped.quoteDepth,
-            );
-            const preStripped =
-              preQuoteListIndent > 0 && innerLead.width >= preQuoteListIndent
-                ? stripIndentColumnsFrom(
-                    unwrapped.inner,
-                    unwrapped.col,
-                    preQuoteListIndent,
-                  )
-                : unwrapped.inner;
-            const preStrippedCol =
-              preQuoteListIndent > 0 && innerLead.width >= preQuoteListIndent
-                ? unwrapped.col + preQuoteListIndent
-                : unwrapped.col;
-            const preNestedQuote = stripBlockquotePrefixes(
-              preStripped,
-              preStrippedCol,
-            );
-            const preTotalDepth =
-              unwrapped.quoteDepth + preNestedQuote.quoteDepth;
-            const preSetextLead =
-              preNestedQuote.quoteDepth > 0
-                ? leadingIndentColumns(preNestedQuote.inner, preNestedQuote.col)
-                : innerLead;
-            const preSetextContent =
-              preNestedQuote.quoteDepth > 0
-                ? preNestedQuote.inner.slice(preSetextLead.index).trim()
-                : innerContent;
-            const closesQuoteSetext =
-              quoteOpenParagraph &&
-              preTotalDepth === quoteParagraphDepth &&
-              (preNestedQuote.quoteDepth > 0
-                ? preSetextLead.width <= 3
-                : innerLead.width >= preQuoteListIndent &&
-                  innerLead.width <= preQuoteListIndent + 3) &&
-              isSetextHeadingUnderline(preSetextContent);
-            if (closesQuoteSetext) {
-              quoteOpenParagraph = false;
-              quoteParagraphDepth = 0;
-            } else {
-              const effIndentBeforePop = (() => {
-                for (let i = quoteListStack.length - 1; i >= 0; i -= 1) {
-                  const entry = quoteListStack[i];
-                  if (
-                    entry !== undefined &&
-                    entry.depth === unwrapped.quoteDepth &&
-                    innerLead.width >= entry.indent
-                  ) {
-                    return entry.indent;
-                  }
-                }
-                return 0;
-              })();
-              const innerInterrupts =
-                isThematicBreak(innerContent) ||
-                /^#{1,6}(?:[ \t]|$)/.test(innerContent) ||
-                /^[-*+][ \t]+/.test(innerContent) ||
-                /^\d{1,9}[.)][ \t]+/.test(innerContent) ||
-                (innerLead.width <= effIndentBeforePop + 3 &&
-                  (parseFenceOpener(innerContent) !== null ||
-                    matchListItemFenceFrom(unwrapped.inner, unwrapped.col) !==
-                      null));
-              const isInnerLazy =
-                quoteOpenParagraph &&
-                unwrapped.quoteDepth === quoteParagraphDepth &&
-                innerLead.width < preQuoteListIndent &&
-                !innerInterrupts;
-              if (!isInnerLazy) {
-                popQuoteLists(unwrapped.quoteDepth, innerLead.width);
-              }
-              const quoteListIndent = activeQuoteListIndent(
-                unwrapped.quoteDepth,
-              );
-              const directFence =
-                innerLead.width <= quoteListIndent + 3
-                  ? parseFenceOpener(innerContent)
-                  : null;
-              const quotedListFence =
-                directFence === null && innerLead.width <= quoteListIndent + 3
-                  ? matchListItemFenceFrom(unwrapped.inner, unwrapped.col)
-                  : null;
-              if (directFence !== null) {
-                quoteFence = directFence;
-                quoteFenceDepth = unwrapped.quoteDepth;
-                quoteFenceListIndent = quoteListIndent;
-                quoteOpenParagraph = false;
-                quoteParagraphDepth = 0;
-              } else if (quotedListFence !== null) {
-                pushQuoteListIndents(
-                  unwrapped.quoteDepth,
-                  quotedListFence.listContentIndents,
-                );
-                quoteFence = quotedListFence.opener;
-                quoteFenceDepth = unwrapped.quoteDepth;
-                quoteFenceListIndent = quotedListFence.listContentIndent;
-                quoteOpenParagraph = false;
-                quoteParagraphDepth = 0;
-              } else if (innerLead.width <= quoteListIndent + 3) {
-                const quoteListInfo = listItemContentIndentsFrom(
-                  unwrapped.inner,
-                  unwrapped.col,
-                );
-                if (quoteListInfo.indents.length > 0) {
-                  pushQuoteListIndents(
-                    unwrapped.quoteDepth,
-                    quoteListInfo.indents,
-                  );
-                  quoteOpenParagraph = quoteListInfo.opensParagraph;
-                  quoteParagraphDepth = quoteOpenParagraph
-                    ? unwrapped.quoteDepth
-                    : 0;
-                } else {
-                  const strippedBody = stripIndentColumnsFrom(
-                    unwrapped.inner,
-                    unwrapped.col,
-                    quoteListIndent,
-                  );
-                  const strippedBodyCol = unwrapped.col + quoteListIndent;
-                  const nestedQuote = stripBlockquotePrefixes(
-                    strippedBody,
-                    strippedBodyCol,
-                  );
-                  quoteOpenParagraph = containerBodyOpensParagraph(
-                    strippedBody,
-                    strippedBodyCol,
-                  );
-                  quoteParagraphDepth = quoteOpenParagraph
-                    ? unwrapped.quoteDepth + nestedQuote.quoteDepth
-                    : 0;
-                }
-              } else if (
-                quoteOpenParagraph &&
-                unwrapped.quoteDepth === quoteParagraphDepth
-              ) {
-                quoteOpenParagraph = true;
-              } else {
-                quoteOpenParagraph = false;
-                quoteParagraphDepth = 0;
-              }
-            }
-          }
-        }
+        advanceContainerState(containerState, rawCurrent);
         const stripped = current.replace(/^>+\s?/, "").trim();
         if (stripped.length > 0) {
           quoteLines.push(stripped);
@@ -2281,15 +2110,12 @@ export function projectMarkdownToReaderText(
       } else if (quote.mediaAnchors.length > 0) {
         pushStandaloneMedia(quote.mediaAnchors);
       }
-      openParagraph = quoteOpenParagraph;
       continue;
     }
 
     const unorderedMatch = /^[-*+]\s+([\s\S]+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
-      const listInfo = listItemContentIndents(line);
-      pushListIndents(listInfo.indents);
-      openParagraph = listInfo.opensParagraph;
+      advanceContainerState(containerState, line, true);
       const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
       if (item.text.length > 0) {
         rawBlocks.push({
@@ -2312,9 +2138,7 @@ export function projectMarkdownToReaderText(
 
     const orderedMatch = /^(\d+)[.)]\s+([\s\S]+)$/.exec(trimmed);
     if (orderedMatch !== null) {
-      const listInfo = listItemContentIndents(line);
-      pushListIndents(listInfo.indents);
-      openParagraph = listInfo.opensParagraph;
+      advanceContainerState(containerState, line, true);
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
       const item = projectInlineMarkdown(orderedMatch[2] ?? "");
       if (item.text.length > 0) {
@@ -2338,62 +2162,21 @@ export function projectMarkdownToReaderText(
     }
 
     const paragraphLines: string[] = [];
-    let hasParagraphContent = isLazyContinuation;
-    let canPushBareMarker = !isLazyContinuation;
-    let canSetext = openParagraph && !isLazyContinuation;
-    let closedBySetext = false;
     while (index < lines.length) {
       const rawCurrent = lines[index] ?? "";
       const current = rawCurrent.trim();
       if (startsParagraphInterrupt(rawCurrent, current, index)) {
         break;
       }
-      const currentIndent = indentColumnWidth(rawCurrent);
-      if (
-        canSetext &&
-        currentIndent >= activeListIndent() &&
-        currentIndent <= activeListIndent() + 3 &&
-        isSetextHeadingUnderline(current)
-      ) {
-        hasParagraphContent = false;
-        canSetext = false;
-        closedBySetext = true;
-        canPushBareMarker = true;
-        paragraphLines.push(current);
-        index += 1;
-        continue;
-      }
-      if (!hasParagraphContent) {
-        popListIndentsAbove(currentIndent);
-      }
-      if (canPushBareMarker && currentIndent <= activeListIndent() + 3) {
-        const bareInfo = listItemContentIndents(rawCurrent);
-        if (bareInfo.indents.length > 0) {
-          pushListIndents(bareInfo.indents);
-          canSetext = false;
-          closedBySetext = false;
-        } else {
-          canPushBareMarker = false;
-          hasParagraphContent = true;
-          canSetext = true;
-          closedBySetext = false;
-        }
-      } else {
-        canPushBareMarker = false;
-        hasParagraphContent = true;
-        canSetext = true;
-        closedBySetext = false;
-      }
+      advanceContainerState(containerState, rawCurrent);
       paragraphLines.push(current);
       index += 1;
     }
     if (paragraphLines.length === 0) {
+      advanceContainerState(containerState, line);
       paragraphLines.push(trimmed);
-      hasParagraphContent = true;
-      closedBySetext = false;
       index += 1;
     }
-    openParagraph = hasParagraphContent && !closedBySetext;
     const rawParagraph = paragraphLines.join(" ");
     const paragraph = projectInlineMarkdown(rawParagraph);
     if (paragraph.text.length > 0) {

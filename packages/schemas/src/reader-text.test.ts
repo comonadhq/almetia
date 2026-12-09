@@ -1427,6 +1427,10 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ["    > > Heading", "    > > ======="],
       ["    > 10. Heading", "    >     ======="],
       ["    > 10. intro", "    >     > nested quote", "    >     > ======="],
+      ["    > 10. > nested heading", "    >     > ======="],
+      ["    > 10. > > deep heading", "    >     > > ======="],
+      ["    > 10. - > nested heading", "    >       > ======="],
+      ["    > 10. > - heading", "    >     >   ======="],
       ["    > 10. intro", "    >     ~~~ts", "    >     code", "    >     ~~~"],
       ["    Heading", "    ======="],
     ] as const) {
@@ -1446,19 +1450,24 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       expect(nonParagraphQuoteOutdent.blocks.at(-1)?.kind).toBe("paragraph");
     }
 
-    const listMarkerSetextOutdent = projectMarkdownToReaderText(
-      [
-        "10. Heading",
-        "    =======",
-        "Outdent",
-        "    - ~~~md",
-        "      Alpha  Beta",
-        "      ![photo](https://reader.example/outside.png)",
-        "      ~~~",
-      ].join("\n"),
-    );
-    expect(listMarkerSetextOutdent.blocks.at(-2)?.kind).toBe("list_item");
-    expect(listMarkerSetextOutdent.blocks.at(-1)?.kind).toBe("paragraph");
+    for (const topLevelListLines of [
+      ["10. Heading", "    ======="],
+      ["10. > nested heading", "    > ======="],
+      ["10. > ~~~ts", "    > code"],
+    ] as const) {
+      const listMarkerSetextOutdent = projectMarkdownToReaderText(
+        [
+          ...topLevelListLines,
+          "Outdent",
+          "    - ~~~md",
+          "      Alpha  Beta",
+          "      ![photo](https://reader.example/outside.png)",
+          "      ~~~",
+        ].join("\n"),
+      );
+      expect(listMarkerSetextOutdent.blocks.at(-2)?.kind).toBe("list_item");
+      expect(listMarkerSetextOutdent.blocks.at(-1)?.kind).toBe("paragraph");
+    }
 
     for (const openQuoteBody of [
       ["    > Heading", "    >     ======="],
@@ -1467,6 +1476,7 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ["    > Heading", "    > =======", "    > Body"],
       ["    > 10. intro", "    >", "    >     para"],
       ["    > 10. intro", "    >     > nested quote"],
+      ["    > 10. > nested para"],
     ] as const) {
       const stillOpenQuoteLazy = projectMarkdownToReaderText(
         [
