@@ -188,6 +188,7 @@
     "tooling/e2e/ui-smoke-routes-tools.spec.ts": 23572,
     "tooling/e2e/ui-smoke-web-reader.spec.ts": 14065,
     "tooling/e2e/ui-smoke.spec.ts": 15137,
+    "tooling/experience-close.test.ts": 10,
     "tooling/gates.test.ts": 3,
     "tooling/parity/doors.test.ts": 2,
     "tooling/pilot-close.test.ts": 10,
