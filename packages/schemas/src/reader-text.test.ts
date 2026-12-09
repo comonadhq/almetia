@@ -1452,6 +1452,45 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const proseAndFenceSameText = projectMarkdownToReaderText(
+      [
+        "const x = 1; const y = 2;",
+        "",
+        "- spacer",
+        "",
+        "- ~~~ts",
+        "  const x = 1;",
+        "  const y = 2;",
+        "  ~~~",
+        "- end",
+      ].join("\n"),
+    );
+    const legacyProseAndFencePlain =
+      "const x = 1; const y = 2;\n\nspacer\n\n~~~ts\n\nconst x = 1; const y = 2;\n\n- end";
+    const legacyFenceOccStart = legacyProseAndFencePlain.lastIndexOf(
+      "const x = 1; const y = 2;",
+    );
+    const legacyFenceOccAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: legacyProseAndFencePlain,
+      startOffset: legacyFenceOccStart,
+      endOffset: legacyFenceOccStart + "const x = 1; const y = 2;".length,
+    });
+    expect(legacyFenceOccAnchor.ok).toBe(true);
+    if (legacyFenceOccAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        proseAndFenceSameText.plainText,
+        legacyFenceOccAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(35);
+        expect(resolved.endOffset).toBe(60);
+        expect(resolved.exact).toBe("const x = 1;\nconst y = 2;");
+      }
+    }
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );
