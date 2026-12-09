@@ -70,43 +70,46 @@ export function extractSharedIntentDraft(
   }
 
   const rawWebUrl = intent.webUrl?.trim() ?? "";
-  if (rawWebUrl.length > 0) {
-    const parsedUrl = parseBareHttpUrl(rawWebUrl);
-    if (parsedUrl !== null) {
-      return {
-        kind: "url",
-        url: parsedUrl,
-        title: metaTitle,
-      };
+  const parsedWebUrl =
+    rawWebUrl.length > 0 ? parseBareHttpUrl(rawWebUrl) : null;
+  const rawText = intent.text?.trim() ?? "";
+  if (rawText.length > 0) {
+    const classified = classifySharedText(rawText);
+    switch (classified.kind) {
+      case "empty":
+        break;
+      case "url":
+        return {
+          kind: "url",
+          url: classified.url,
+          title:
+            classified.title !== null && classified.title.length > 0
+              ? classified.title
+              : metaTitle,
+        };
+      case "passage":
+        return {
+          kind: "passage",
+          text: classified.text,
+          sourceTitle: metaTitle,
+          sourceUrl: classified.sourceUrl ?? parsedWebUrl,
+        };
+      default: {
+        const exhaustive: never = classified;
+        return exhaustive;
+      }
     }
   }
 
-  const rawText = intent.text?.trim() ?? "";
-  const classified = classifySharedText(rawText);
-  switch (classified.kind) {
-    case "empty":
-      return { kind: "empty" };
-    case "url":
-      return {
-        kind: "url",
-        url: classified.url,
-        title:
-          classified.title !== null && classified.title.length > 0
-            ? classified.title
-            : metaTitle,
-      };
-    case "passage":
-      return {
-        kind: "passage",
-        text: classified.text,
-        sourceTitle: metaTitle,
-        sourceUrl: classified.sourceUrl,
-      };
-    default: {
-      const exhaustive: never = classified;
-      return exhaustive;
-    }
+  if (parsedWebUrl !== null) {
+    return {
+      kind: "url",
+      url: parsedWebUrl,
+      title: metaTitle,
+    };
   }
+
+  return { kind: "empty" };
 }
 
 export function buildShareIntentFingerprint(

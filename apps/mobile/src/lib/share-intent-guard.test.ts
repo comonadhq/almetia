@@ -61,6 +61,28 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       sourceUrl: "https://example.com/essay",
     });
 
+    const androidExtractedWebUrlPassage = {
+      type: "weburl" as const,
+      text: "Full first passage: see https://example.com/article.\nSecond paragraph.",
+      webUrl: "https://example.com/article",
+      meta: { title: "Article Excerpt" },
+    };
+    expect(extractSharedIntentDraft(androidExtractedWebUrlPassage)).toEqual({
+      kind: "passage",
+      text: "Full first passage: see https://example.com/article.\nSecond paragraph.",
+      sourceTitle: "Article Excerpt",
+      sourceUrl: "https://example.com/article",
+    });
+    const androidDifferentPassageSameUrl = {
+      type: "weburl" as const,
+      text: "Different quote referencing https://example.com/article.\nAnother note.",
+      webUrl: "https://example.com/article",
+      meta: { title: "Article Excerpt" },
+    };
+    expect(buildShareIntentFingerprint(androidExtractedWebUrlPassage)).not.toBe(
+      buildShareIntentFingerprint(androidDifferentPassageSameUrl),
+    );
+
     const urlIntent = {
       type: "text" as const,
       text: "Local-First Software\nhttps://inkandswitch.com/local-first/",
