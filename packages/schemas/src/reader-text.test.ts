@@ -1431,6 +1431,7 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ["    > 10. > > deep heading", "    >     > > ======="],
       ["    > 10. - > nested heading", "    >       > ======="],
       ["    > 10. > - heading", "    >     >   ======="],
+      [`    ${"> ".repeat(17)}nested heading`, `    ${"> ".repeat(17)}=======`],
       ["    > 10. intro", "    >     ~~~ts", "    >     code", "    >     ~~~"],
       ["    Heading", "    ======="],
     ] as const) {

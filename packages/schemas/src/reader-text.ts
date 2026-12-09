@@ -1463,7 +1463,7 @@ function matchListItemFence(line: string): {
   let remaining = line;
   const listIndents: number[] = [];
 
-  for (let depth = 0; depth < 8; depth += 1) {
+  while (remaining.length > 0) {
     const markerMatch =
       /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(remaining);
     if (markerMatch !== null) {
@@ -1543,7 +1543,7 @@ function consumeListItemIndentedCode(
   let remaining = line;
   const listIndents: number[] = [];
 
-  for (let depth = 0; depth < 8; depth += 1) {
+  while (remaining.length > 0) {
     const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
       remaining,
     );
@@ -1746,7 +1746,7 @@ function advanceContainerState(
     closeUnmatched();
   }
 
-  for (let depth = 0; depth < 16; depth += 1) {
+  for (let depth = 0; depth <= rawLine.length; depth += 1) {
     const lead = leadingIndentColumns(rest, col);
     const content = rest.slice(lead.index);
     const trimmed = content.trim();
