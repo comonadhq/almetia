@@ -9,6 +9,7 @@ import {
   openAutoSqlite,
   type SyncDeltaPayload,
 } from "@almetia/sqlite-sync";
+import { queueMobileProjectItemsChange } from "./mobile-parity";
 import {
   advanceMobileReviewSession,
   appendMobileReflectCitation,
@@ -1984,6 +1985,63 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       subjectKind: "highlight",
       subjectId: sourceHighlightId,
     });
+
+    store.close();
+  });
+
+  test("applies queued offline Project membership additions and removals to Project-scoped Review sessions [criterion:B13-REVIEW-1]", async () => {
+    const store = await seedMobileStore();
+
+    const emptyBefore = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      projectId: PROJECT_ACTIVE_ID,
+      nowIso: NOW_ISO,
+      seed: 20261209,
+    });
+    expect(emptyBefore.authorized).toBe(true);
+    expect(emptyBefore.items).toHaveLength(0);
+
+    expect(
+      queueMobileProjectItemsChange({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        projectId: PROJECT_ACTIVE_ID,
+        action: "add",
+        items: [{ kind: "document", documentId: DOC_ID }],
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+
+    const afterAdd = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      projectId: PROJECT_ACTIVE_ID,
+      nowIso: NOW_ISO,
+      seed: 20261209,
+    });
+    expect(afterAdd.recall.map((item) => item.cardId)).toContain(CARD_ID);
+    expect(afterAdd.items.length).toBeGreaterThan(0);
+
+    expect(
+      queueMobileProjectItemsChange({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        projectId: PROJECT_ACTIVE_ID,
+        action: "remove",
+        items: [{ kind: "document", documentId: DOC_ID }],
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+
+    const afterRemove = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      projectId: PROJECT_ACTIVE_ID,
+      nowIso: NOW_ISO,
+      seed: 20261209,
+    });
+    expect(afterRemove.items).toHaveLength(0);
 
     store.close();
   });

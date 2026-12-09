@@ -18,6 +18,8 @@ import {
   type LearningEnrolmentStatus,
   type LearningSubject,
   parseNoteReferences,
+  ProjectItemsAddSyncOpSchema,
+  ProjectItemsRemoveSyncOpSchema,
   ProjectLearningPauseSetSyncOpSchema,
   type RecallMode,
   resolveProjectHighlights,
@@ -171,7 +173,29 @@ interface PendingReviewOverlay {
   readonly queuedLastReflectedBySubject: ReadonlyMap<string, Date>;
   readonly enrolmentMutations: readonly PendingEnrolmentMutation[];
   readonly projectPauseOverrides: ReadonlyMap<string, boolean>;
+  readonly projectItemMutations: readonly PendingProjectItemMutation[];
   readonly pendingReviewEventCount: number;
+}
+
+interface PendingProjectItemMutation {
+  readonly kind: "add" | "remove";
+  readonly projectId: string;
+  readonly items: readonly ItemSubject[];
+}
+
+function itemSubjectKey(subject: ItemSubject): string {
+  switch (subject.kind) {
+    case "document":
+      return `document:${subject.documentId}`;
+    case "highlight":
+      return `highlight:${subject.highlightId}`;
+    case "note":
+      return `note:${subject.noteId}`;
+    default: {
+      const unhandled: never = subject;
+      return unhandled;
+    }
+  }
 }
 
 function readPendingReviewOverlay(
@@ -187,6 +211,7 @@ function readPendingReviewOverlay(
   const queuedLastReflectedBySubject = new Map<string, Date>();
   const enrolmentMutations: PendingEnrolmentMutation[] = [];
   const projectPauseOverrides = new Map<string, boolean>();
+  const projectItemMutations: PendingProjectItemMutation[] = [];
   let pendingReviewEventCount = 0;
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -291,6 +316,28 @@ function readPendingReviewOverlay(
       continue;
     }
 
+    if (item.kind === "project.items.add") {
+      const parsed = ProjectItemsAddSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      projectItemMutations.push({
+        kind: "add",
+        projectId: parsed.data.projectId,
+        items: parsed.data.items,
+      });
+      continue;
+    }
+
+    if (item.kind === "project.items.remove") {
+      const parsed = ProjectItemsRemoveSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      projectItemMutations.push({
+        kind: "remove",
+        projectId: parsed.data.projectId,
+        items: parsed.data.items,
+      });
+      continue;
+    }
+
     if (item.kind === "learning.enrolment.bulk_pause") {
       const parsed = LearningEnrolmentBulkPauseSyncOpSchema.safeParse(raw);
       if (!parsed.success) continue;
@@ -311,6 +358,7 @@ function readPendingReviewOverlay(
     queuedLastReflectedBySubject,
     enrolmentMutations,
     projectPauseOverrides,
+    projectItemMutations,
     pendingReviewEventCount,
   };
 }
@@ -632,7 +680,7 @@ export function readVerifiedMobileReviewSession(params: {
     allProjects.map((project) => [project.id, project]),
   );
 
-  const itemsByProject = new Map<string, ItemSubject[]>();
+  const itemsMapByProject = new Map<string, Map<string, ItemSubject>>();
   for (const item of projectItems) {
     const parsed = fromSubjectColumns({
       documentId: item.document_id,
@@ -640,9 +688,25 @@ export function readVerifiedMobileReviewSession(params: {
       noteId: item.note_id,
     });
     if (!parsed.ok) continue;
-    const list = itemsByProject.get(item.project_id) ?? [];
-    list.push(parsed.value);
-    itemsByProject.set(item.project_id, list);
+    const map = itemsMapByProject.get(item.project_id) ?? new Map();
+    map.set(itemSubjectKey(parsed.value), parsed.value);
+    itemsMapByProject.set(item.project_id, map);
+  }
+  for (const mutation of overlay.projectItemMutations) {
+    const map = itemsMapByProject.get(mutation.projectId) ?? new Map();
+    for (const subject of mutation.items) {
+      const key = itemSubjectKey(subject);
+      if (mutation.kind === "add") {
+        map.set(key, subject);
+      } else {
+        map.delete(key);
+      }
+    }
+    itemsMapByProject.set(mutation.projectId, map);
+  }
+  const itemsByProject = new Map<string, ItemSubject[]>();
+  for (const [pid, map] of itemsMapByProject.entries()) {
+    itemsByProject.set(pid, [...map.values()]);
   }
 
   const activeHighlightRefs = highlights.map((hl) => ({
