@@ -2156,6 +2156,62 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
         ).status,
       ).toBe("unanchored");
     }
+
+    const surrogateEdgeBase = "\u{10400}bar echo hello bar\u{10400}.";
+    const surrogateEdgeAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: surrogateEdgeBase,
+      startOffset: "\u{10400}bar ".length,
+      endOffset: "\u{10400}bar echo hello".length,
+    });
+    expect(surrogateEdgeAnchor.ok).toBe(true);
+    if (surrogateEdgeAnchor.ok) {
+      const surrogateEdgeCode = projectMarkdownToReaderText(
+        "~~~\n\u{1D400}bar echo **hello** bar\u{10401}.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          surrogateEdgeCode.plainText,
+          surrogateEdgeAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          surrogateEdgeCode.plainText,
+          surrogateEdgeAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const longTokenPrefixBase = `${"x".repeat(47)} echo hello after.`;
+    const longTokenPrefixAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: longTokenPrefixBase,
+      startOffset: 48,
+      endOffset: 58,
+    });
+    expect(longTokenPrefixAnchor.ok).toBe(true);
+    if (longTokenPrefixAnchor.ok) {
+      const mismatchedLongTokenCode = projectMarkdownToReaderText(
+        `~~~\ny${"x".repeat(47)} echo **hello** after.\n~~~`,
+      );
+      expect(
+        resolveHighlightAnchor(
+          mismatchedLongTokenCode.plainText,
+          longTokenPrefixAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          mismatchedLongTokenCode.plainText,
+          longTokenPrefixAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
   });
 
   test("reuses HighlightResolutionIndex across exact, migrated, and missing anchors with identical results", () => {

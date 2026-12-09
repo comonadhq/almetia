@@ -2739,24 +2739,24 @@ function hasWholeWordInPrefixMatch(
   actual: string,
   matchedLen: number,
 ): boolean {
-  if (matchedLen <= 0) {
+  let effectiveLen = matchedLen;
+  while (
+    effectiveLen > 0 &&
+    isLowSurrogate(actual.charCodeAt(actual.length - effectiveLen))
+  ) {
+    effectiveLen -= 1;
+  }
+  if (effectiveLen <= 0) {
     return false;
   }
-  let matched = actual.slice(actual.length - matchedLen);
-  const targetStart = target.length - matchedLen;
-  const actualStart = actual.length - matchedLen;
+  let matched = actual.slice(actual.length - effectiveLen);
+  const targetStart = target.length - effectiveLen;
+  const actualStart = actual.length - effectiveLen;
   const cutTarget =
     targetStart > 0 && isUnicodeWordCharBefore(target, targetStart);
   const cutActual =
     actualStart > 0 && isUnicodeWordCharBefore(actual, actualStart);
-  if (
-    (cutTarget ||
-      (cutActual &&
-        !(
-          targetStart === 0 && target.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH
-        ))) &&
-    isUnicodeWordCharAt(matched, 0)
-  ) {
+  if ((cutTarget || cutActual) && isUnicodeWordCharAt(matched, 0)) {
     matched = matched.replace(/^[\p{L}\p{N}\p{M}_]+/u, "");
   }
   return /[\p{L}\p{N}]/u.test(matched);
@@ -2767,21 +2767,23 @@ function hasWholeWordInSuffixMatch(
   actual: string,
   matchedLen: number,
 ): boolean {
-  if (matchedLen <= 0) {
+  let effectiveLen = matchedLen;
+  while (
+    effectiveLen > 0 &&
+    isHighSurrogate(actual.charCodeAt(effectiveLen - 1))
+  ) {
+    effectiveLen -= 1;
+  }
+  if (effectiveLen <= 0) {
     return false;
   }
-  let matched = actual.slice(0, matchedLen);
+  let matched = actual.slice(0, effectiveLen);
   const cutTarget =
-    matchedLen < target.length && isUnicodeWordCharAt(target, matchedLen);
+    effectiveLen < target.length && isUnicodeWordCharAt(target, effectiveLen);
   const cutActual =
-    matchedLen < actual.length && isUnicodeWordCharAt(actual, matchedLen);
+    effectiveLen < actual.length && isUnicodeWordCharAt(actual, effectiveLen);
   if (
-    (cutTarget ||
-      (cutActual &&
-        !(
-          matchedLen === target.length &&
-          target.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH
-        ))) &&
+    (cutTarget || cutActual) &&
     isUnicodeWordCharBefore(matched, matched.length)
   ) {
     matched = matched.replace(/[\p{L}\p{N}\p{M}_]+$/u, "");
