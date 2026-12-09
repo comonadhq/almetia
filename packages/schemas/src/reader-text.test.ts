@@ -901,9 +901,38 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       })),
     ).toEqual([
       { kind: "list_item", language: undefined, text: "intro" },
-      { kind: "code", language: "html", text: "<title>" },
+      { kind: "code", language: "html", text: "    <title>" },
       { kind: "paragraph", language: undefined, text: "After" },
     ]);
+
+    const listContinuationMultiline = projectMarkdownToReaderText(
+      ["- intro", "", "  ```", "  foo", "  bar", "  ```"].join("\n"),
+    );
+    expect(
+      listContinuationMultiline.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", text: "intro" },
+      { kind: "code", text: "  foo\n  bar" },
+    ]);
+    const savedListContAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "intro\n\n  foo\n  bar",
+      startOffset: "intro\n\n".length,
+      endOffset: "intro\n\n  foo\n  bar".length,
+    });
+    expect(savedListContAnchor.ok).toBe(true);
+    if (savedListContAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          listContinuationMultiline.plainText,
+          savedListContAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("exact");
+    }
 
     const indentedTopLevelFence = projectMarkdownToReaderText(
       ["  ```", "  foo", "  bar", "  ```"].join("\n"),
@@ -953,7 +982,7 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     ).toEqual([
       { kind: "list_item", language: undefined, text: "parent" },
       { kind: "list_item", language: undefined, text: "child" },
-      { kind: "code", language: "ts", text: "const value = 1;" },
+      { kind: "code", language: "ts", text: "    const value = 1;" },
       { kind: "paragraph", language: undefined, text: "Tail" },
     ]);
 
