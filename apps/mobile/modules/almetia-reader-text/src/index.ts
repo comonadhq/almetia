@@ -50,6 +50,7 @@ export interface NativeScrollJumpRequest {
 }
 
 export interface AlmetiaReaderTextViewProps {
+  readonly documentKey?: string | undefined;
   readonly plainText: string;
   readonly blocks?: readonly NativeReaderBlockProp[] | undefined;
   readonly highlights?: readonly NativeReaderHighlightSpanProp[] | undefined;

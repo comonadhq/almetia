@@ -47,6 +47,7 @@ export const DocumentKindSchema = z.enum([
   "newsletter",
   "video",
   "podcast",
+  "image",
 ]);
 export type DocumentKind = z.infer<typeof DocumentKindSchema>;
 

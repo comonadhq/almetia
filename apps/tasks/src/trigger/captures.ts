@@ -89,10 +89,12 @@ import {
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
 import {
+  buildImageDocumentSnapshotMarkdown,
   type CaptureProvider,
   CaptureProviderSchema,
   collectUniqueNoteLinks,
   DEFAULT_CAPTURE_PURGE_DAYS,
+  deriveImageDocumentTitle,
   formatMediaRef,
   HighlightAnchorSchema,
   MAX_MEDIA_PER_DOCUMENT,
@@ -1511,6 +1513,193 @@ async function executePageAsSeenCaptureReplay(
   };
 }
 
+const ImageCaptureReplayPayloadSchema = z.object({
+  kind: z.literal("image_capture"),
+  mediaId: z.uuid(),
+  title: z.string().nullable().optional(),
+  caption: z.string().nullable().optional(),
+  readingStatus: z.enum(["inbox", "later"]).default("inbox"),
+  requestedProjectId: z.uuid().nullable().optional(),
+  fallbackToInbox: z.boolean().default(true),
+});
+
+async function executeImageCaptureReplay(
+  payload: CaptureReplayPayload,
+  loaded: typeof captureEvents.$inferSelect,
+  ownerId: string,
+  deps: CaptureReplayDeps,
+): Promise<CaptureReplayResult> {
+  if (loaded.payload === null) {
+    throw new CaptureReplayRejectedError(
+      "payload_purged",
+      "Capture payload is no longer available for replay",
+    );
+  }
+  const parsed = ImageCaptureReplayPayloadSchema.parse(loaded.payload);
+  const mediaId = parsed.mediaId.toLowerCase();
+  const normalizedCaption =
+    parsed.caption !== undefined &&
+    parsed.caption !== null &&
+    parsed.caption.trim().length > 0
+      ? parsed.caption.trim()
+      : null;
+  const resolvedTitle = deriveImageDocumentTitle(
+    parsed.title,
+    normalizedCaption,
+  );
+  const completed = await withSpaceTransaction(
+    deps.spaceDb,
+    { userId: ownerId, role: "authenticated" },
+    async (tx) => {
+      const requestedProjectId =
+        loaded.destinationProjectId ?? parsed.requestedProjectId ?? null;
+      let activeProjectId: string | null = null;
+      let resolvedToInbox = loaded.resolvedToInbox;
+      if (requestedProjectId !== null) {
+        const projRows = await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(
+            and(
+              eq(projects.spaceId, payload.spaceId),
+              eq(projects.id, requestedProjectId),
+              isNull(projects.deletedAt),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (projRows[0] !== undefined) {
+          activeProjectId = projRows[0].id;
+        } else if (parsed.fallbackToInbox || loaded.fallbackToInbox) {
+          resolvedToInbox = true;
+        } else {
+          throw new Error("Destination Project not found");
+        }
+      }
+
+      const readyMediaRows = await tx
+        .select({ id: documentMedia.id })
+        .from(documentMedia)
+        .where(
+          and(
+            eq(documentMedia.spaceId, payload.spaceId),
+            eq(documentMedia.id, mediaId),
+            eq(documentMedia.status, "ready"),
+            isNull(documentMedia.deletedAt),
+            or(
+              isNull(documentMedia.expiresAt),
+              sql`${documentMedia.expiresAt} > now()`,
+            ),
+          ),
+        )
+        .limit(1);
+      if (readyMediaRows[0] === undefined) {
+        throw new Error("Referenced Document Media is invalid or unavailable");
+      }
+
+      let documentId = loaded.resultDocumentId;
+      if (documentId === null) {
+        const [createdDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId: payload.spaceId,
+            kind: "image",
+            title: resolvedTitle,
+            canonicalUrl: null,
+            readingStatus: parsed.readingStatus,
+            brainStatus: "none",
+            fetchStatus: "ready",
+            metadata: { mediaId },
+          })
+          .returning({ id: documents.id });
+        if (createdDoc === undefined) {
+          throw new Error("Failed to create image Document during replay");
+        }
+        documentId = createdDoc.id;
+      }
+
+      const markdownContent = buildImageDocumentSnapshotMarkdown(
+        mediaId,
+        normalizedCaption,
+      );
+      const contentHash = createHash("sha256")
+        .update(markdownContent)
+        .digest("hex");
+      const existingSnap = await tx
+        .select({ id: documentSnapshots.id })
+        .from(documentSnapshots)
+        .where(
+          and(
+            eq(documentSnapshots.spaceId, payload.spaceId),
+            eq(documentSnapshots.documentId, documentId),
+            eq(documentSnapshots.contentHash, contentHash),
+            isNull(documentSnapshots.deletedAt),
+          ),
+        )
+        .limit(1);
+      let snapshotId = existingSnap[0]?.id ?? null;
+      if (snapshotId === null) {
+        const [createdSnap] = await tx
+          .insert(documentSnapshots)
+          .values({
+            spaceId: payload.spaceId,
+            documentId,
+            markdownContent,
+            sanitizedHtml: null,
+            extractedWith: "image_capture",
+            contentHash,
+          })
+          .returning({ id: documentSnapshots.id });
+        if (createdSnap === undefined) {
+          throw new Error("Failed to create image Snapshot during replay");
+        }
+        snapshotId = createdSnap.id;
+      }
+
+      await tx
+        .insert(documentMediaLinks)
+        .values({
+          spaceId: payload.spaceId,
+          mediaId,
+          documentId,
+          snapshotId,
+        })
+        .onConflictDoNothing();
+
+      if (activeProjectId !== null) {
+        await tx
+          .insert(projectItems)
+          .values({
+            spaceId: payload.spaceId,
+            projectId: activeProjectId,
+            documentId,
+          })
+          .onConflictDoNothing();
+      }
+
+      const finished = await finishCaptureComplete(tx, {
+        spaceId: payload.spaceId,
+        eventId: payload.captureEventId,
+        claimToken: payload.claimToken,
+        resultDocumentId: documentId,
+        resolvedToInbox,
+        clearDestinationProject:
+          activeProjectId === null && loaded.destinationProjectId !== null,
+        resultSummary: { documentId, snapshotId, mediaId },
+      });
+      if (!finished) {
+        throw new CaptureFencedOutError();
+      }
+      return { documentId };
+    },
+  );
+  return {
+    outcome: "completed",
+    captureEventId: payload.captureEventId,
+    resultDocumentId: completed.documentId,
+  };
+}
+
 export async function executeCaptureReplay(
   payload: CaptureReplayPayload,
   deps: CaptureReplayDeps,
@@ -1601,6 +1790,13 @@ export async function executeCaptureReplay(
         ownerId,
         deps,
       );
+    }
+
+    if (
+      (provider === "ios_share" || provider === "api") &&
+      loaded.payload.kind === "image_capture"
+    ) {
+      return await executeImageCaptureReplay(payload, loaded, ownerId, deps);
     }
 
     if (

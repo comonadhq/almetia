@@ -1,0 +1,103 @@
+import Foundation
+
+public struct ReaderScrollRestoreState: Equatable {
+  public private(set) var documentKey: String? = nil
+  public private(set) var initialProgress: Double = 0.0
+  public private(set) var pendingInitialProgressRestore: Bool = true
+  public private(set) var hasUserScrolled: Bool = false
+  public private(set) var lastScrollRequestId: Int = -1
+  public private(set) var lastReportedProgress: Double = -1.0
+
+  public init() {}
+
+  public mutating func setDocumentKey(_ value: String?) -> Bool {
+    if documentKey == value { return false }
+    documentKey = value
+    resetForDocumentSwitch()
+    return true
+  }
+
+  public mutating func onPlainTextChanged() {
+    resetForDocumentSwitch()
+  }
+
+  public mutating func onMediaChanged(switchedEmptyTextDocument: Bool) {
+    if switchedEmptyTextDocument {
+      resetForDocumentSwitch()
+    } else if !hasUserScrolled {
+      pendingInitialProgressRestore = true
+    }
+  }
+
+  public mutating func onLayoutAffectingPropChanged() {
+    if !hasUserScrolled {
+      pendingInitialProgressRestore = true
+    }
+  }
+
+  public mutating func setInitialProgress(_ value: Double?) -> Bool {
+    let clamped = max(0.0, min(1.0, value ?? 0.0))
+    if clamped == initialProgress { return false }
+    initialProgress = clamped
+    if !hasUserScrolled {
+      pendingInitialProgressRestore = true
+      lastReportedProgress = clamped
+      return true
+    }
+    return false
+  }
+
+  public mutating func computePendingTargetY(
+    boundsHeight: Double,
+    attributedLength: Int,
+    contentHeight: Double
+  ) -> Double? {
+    guard pendingInitialProgressRestore, boundsHeight > 1.0, attributedLength > 0 else {
+      return nil
+    }
+    let scrollableHeight = max(0.0, contentHeight - boundsHeight)
+    let targetY = scrollableHeight * initialProgress
+    lastReportedProgress = initialProgress
+    pendingInitialProgressRestore = false
+    return targetY
+  }
+
+  public mutating func markScrollRequestHandled(requestId: Int, hasContent: Bool) -> Bool {
+    if requestId == lastScrollRequestId { return false }
+    lastScrollRequestId = requestId
+    guard hasContent else { return false }
+    pendingInitialProgressRestore = false
+    hasUserScrolled = true
+    return true
+  }
+
+  public mutating func recordUserScroll(
+    contentOffsetY: Double,
+    contentHeight: Double,
+    boundsHeight: Double,
+    attributedLength: Int
+  ) -> Double? {
+    if pendingInitialProgressRestore { return nil }
+    hasUserScrolled = true
+    let scrollableHeight = contentHeight - boundsHeight
+    let rawProgress: Double
+    if scrollableHeight <= 1.0 {
+      rawProgress = attributedLength > 0 ? 1.0 : 0.0
+    } else {
+      rawProgress = max(0.0, min(1.0, contentOffsetY / scrollableHeight))
+    }
+    let rounded = (rawProgress * 1000.0).rounded() / 1000.0
+    if lastReportedProgress < 0 || abs(rounded - lastReportedProgress) >= 0.01 || rounded == 0.0 || rounded == 1.0 {
+      lastReportedProgress = rounded
+      return rounded
+    }
+    return nil
+  }
+
+  private mutating func resetForDocumentSwitch() {
+    pendingInitialProgressRestore = true
+    hasUserScrolled = false
+    lastScrollRequestId = -1
+    lastReportedProgress = initialProgress
+  }
+}

@@ -1,8 +1,8 @@
-import { Stack } from "expo-router";
-import { ShareIntentProvider } from "expo-share-intent";
+import { Stack, usePathname, useRouter } from "expo-router";
+import { ShareIntentProvider, useShareIntentContext } from "expo-share-intent";
 import { StatusBar } from "expo-status-bar";
-import { useEffect } from "react";
-import { AppState } from "react-native";
+import { useEffect, useState } from "react";
+import { AppState, Platform } from "react-native";
 import { MobileAuthProvider, useMobileAuth } from "@/lib/auth/auth-context";
 import { bootstrapBackgroundSync, register } from "@/lib/background-sync";
 import { getMobileSpaceStore } from "@/lib/local-db";
@@ -10,6 +10,10 @@ import {
   drainForegroundSharedCaptures,
   startForegroundShareDrainBootstrap,
 } from "@/lib/share-capture";
+import {
+  buildShareIntentFingerprint,
+  createShareIntentGuard,
+} from "@/lib/share-intent-guard";
 import { syncActiveMobileSpace } from "@/lib/sync-active-space";
 import { MobileThemeProvider, useMobileTheme } from "@/theme/theme-context";
 
@@ -51,13 +55,37 @@ function BackgroundSyncBootstrap() {
   return null;
 }
 
+function AndroidShareIntentRouter() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const { hasShareIntent, shareIntent } = useShareIntentContext();
+  const [guard] = useState(createShareIntentGuard);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") {
+      return;
+    }
+    if (!hasShareIntent) {
+      guard.clearNavigation();
+      return;
+    }
+    const fingerprint = buildShareIntentFingerprint(shareIntent);
+    if (guard.shouldNavigateToShare(fingerprint, pathname)) {
+      router.push("/share");
+    }
+  }, [guard, hasShareIntent, pathname, router, shareIntent]);
+
+  return null;
+}
+
 function RootStackShell() {
   const { scheme, tokens } = useMobileTheme();
 
   return (
     <ShareIntentProvider
-      options={{ scheme: "almetia", resetOnBackground: true }}
+      options={{ scheme: "almetia", resetOnBackground: false }}
     >
+      <AndroidShareIntentRouter />
       <StatusBar style={scheme === "dark" ? "light" : "dark"} />
       <Stack
         screenOptions={{

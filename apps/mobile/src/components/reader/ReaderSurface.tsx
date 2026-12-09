@@ -17,6 +17,7 @@ import {
 import type { GeistMobilePalette, ReaderPreferences } from "./geist-theme";
 
 export interface ReaderSurfaceProps {
+  readonly documentKey?: string | undefined;
   readonly plainText: string;
   readonly blocks: readonly ReaderBlock[];
   readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
@@ -104,6 +105,7 @@ function FallbackMediaCard({
 
 export function ReaderSurface(props: ReaderSurfaceProps) {
   const {
+    documentKey,
     plainText,
     blocks,
     media = [],
@@ -130,7 +132,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
   useEffect(() => {
     fallbackRestoredRef.current = false;
     fallbackUserScrollingRef.current = false;
-  }, [plainText]);
+  }, [documentKey, plainText]);
 
   const mediaById = useMemo(() => {
     const map = new Map<string, NativeReaderMediaSlotProp>();
@@ -169,6 +171,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     return (
       <NativeView
         style={[styles.native, { backgroundColor: palette.background }]}
+        documentKey={documentKey}
         plainText={plainText}
         blocks={nativeBlocks}
         highlights={highlights}

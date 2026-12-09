@@ -6,6 +6,7 @@ export interface AppGroupFileBackend {
     contents: string,
   ) => Promise<boolean>;
   readonly readFile: (relativePath: string) => Promise<string | null>;
+  readonly readFileBase64: (relativePath: string) => Promise<string | null>;
   readonly listFiles: (relativeDir: string) => Promise<readonly string[]>;
   readonly deleteFile: (relativePath: string) => Promise<boolean>;
   readonly moveFileAtomic: (
@@ -23,6 +24,10 @@ interface NativeAlmetiaAppGroupModule {
     contents: string,
   ) => Promise<boolean>;
   readonly readFile: (
+    appGroupId: string,
+    relativePath: string,
+  ) => Promise<string | null>;
+  readonly readFileBase64: (
     appGroupId: string,
     relativePath: string,
   ) => Promise<string | null>;
@@ -56,6 +61,7 @@ function isNativeAppGroupModule(
     typeof value.getContainerPath === "function" &&
     typeof value.writeFileAtomic === "function" &&
     typeof value.readFile === "function" &&
+    typeof value.readFileBase64 === "function" &&
     typeof value.listFiles === "function" &&
     typeof value.deleteFile === "function" &&
     typeof value.moveFileAtomic === "function" &&
@@ -105,6 +111,8 @@ export function createNativeAppGroupBackend(
     writeFileAtomic: (relativePath, contents) =>
       nativeModule.writeFileAtomic(appGroupId, relativePath, contents),
     readFile: (relativePath) => nativeModule.readFile(appGroupId, relativePath),
+    readFileBase64: (relativePath) =>
+      nativeModule.readFileBase64(appGroupId, relativePath),
     listFiles: (relativeDir) => nativeModule.listFiles(appGroupId, relativeDir),
     deleteFile: (relativePath) =>
       nativeModule.deleteFile(appGroupId, relativePath),

@@ -181,12 +181,26 @@
     "apps/mobile/app.json": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
       "apps/mobile/src/lib/auth/apple-auth.test.ts",
+      "apps/mobile/src/lib/share-intent-guard.test.ts",
       "tooling/e2e/pilot-m3/share-flow.test.ts"
+    ],
+    "apps/mobile/eas.json": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts"
+    ],
+    "apps/mobile/plugins/dedupe-entitlements.cjs": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts"
     ],
     "apps/mobile/ios-extensions/**": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      "apps/mobile/src/lib/share-classify.test.ts",
+      "apps/mobile/src/lib/share-queue.test.ts",
       "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m3/share-flow.test.ts"
+    ],
+    "apps/mobile/modules/almetia-app-group/**": [
+      "apps/mobile/src/lib/share-queue.test.ts",
+      "apps/mobile/src/lib/auth/auth.test.ts",
+      "apps/mobile/src/lib/mobile-sync.test.ts"
     ],
     "apps/mobile/src/theme/**": [
       "apps/mobile/src/theme/theme-preference.test.ts",
@@ -214,8 +228,17 @@
     ],
     "apps/mobile/app/{_layout,login}.tsx": [
       "apps/mobile/src/lib/auth/apple-auth.test.ts",
+      "apps/mobile/src/lib/share-intent-guard.test.ts",
       "apps/mobile/src/theme/theme-preference.test.ts",
       "tooling/boundaries.test.ts"
+    ],
+    "apps/mobile/app/share.tsx": [
+      "apps/mobile/src/lib/share-intent-guard.test.ts",
+      "apps/mobile/src/lib/share-classify.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/app/+native-intent.ts": [
+      "apps/mobile/src/lib/navigation.test.ts"
     ],
     "apps/mobile/app/auth/callback.tsx": [
       "apps/mobile/src/lib/auth/auth.test.ts",
@@ -255,7 +278,8 @@
     ],
     "apps/mobile/modules/almetia-reader-text/**": [
       "apps/mobile/src/lib/mobile-media.test.ts",
-      "apps/mobile/src/lib/reader-anchors.test.ts"
+      "apps/mobile/src/lib/reader-anchors.test.ts",
+      "apps/mobile/src/lib/share-queue.test.ts"
     ],
     "apps/mobile/src/lib/mobile-media-fs.ts": [
       "apps/mobile/src/lib/mobile-media.test.ts"

@@ -169,6 +169,7 @@ const SOURCE_LABELS = {
   epub: "EPUB",
   video: "Video",
   podcast: "Podcast",
+  image: "Image",
   manual: "Standalone",
   standalone_highlight: "Standalone",
   highlight: "Highlight",

@@ -83,6 +83,7 @@ const LIBRARY_KIND_OPTIONS: readonly {
   { value: "newsletter", label: "Newsletter" },
   { value: "video", label: "Video" },
   { value: "podcast", label: "Podcast" },
+  { value: "image", label: "Image" },
 ];
 
 const LIBRARY_PAGE_SIZE = 50;
@@ -284,7 +285,8 @@ function LibraryFilterCard({
                   value === "epub" ||
                   value === "newsletter" ||
                   value === "video" ||
-                  value === "podcast"
+                  value === "podcast" ||
+                  value === "image"
                 ) {
                   onKindChange(value);
                 }

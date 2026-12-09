@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "specs": ["formal/b14-share-image-contract.md"],
+  "tests": [
+    "apps/api/src/services/captures-image.test.ts",
+    "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+    "apps/mobile/src/lib/share-classify.test.ts",
+    "apps/mobile/src/lib/share-queue.test.ts",
+    "apps/mobile/src/lib/share-intent-guard.test.ts",
+    "apps/mobile/src/lib/auth/auth.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B14-IMAGE-1",
+      "controls": ["b14-image-capture"]
+    },
+    {
+      "criterion": "B14-XCODE-1",
+      "controls": ["b14-xcode-plugin"]
+    },
+    {
+      "criterion": "B14-CLASSIFY-1",
+      "controls": ["b14-classify-parity"]
+    },
+    {
+      "criterion": "B14-SHARE-1",
+      "controls": ["b14-share-queue", "b12-signout-wipe"]
+    },
+    {
+      "criterion": "B14-ANDROID-1",
+      "controls": ["b14-android-share"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b12-no-host-launch",
+      "kind": "regression",
+      "reason": "Preserves existing B12 ShareExtension no-openURL check in apps/mobile/plugins/with-almetia-share-extension.test.ts."
+    },
+    {
+      "control": "b12-projects-snapshot",
+      "kind": "regression",
+      "reason": "Preserves existing B12 projects-snapshot.json check in apps/mobile/src/lib/share-queue.test.ts."
+    },
+    {
+      "control": "b12-queue-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing B12 App Group URL and passage drain check in apps/mobile/src/lib/share-queue.test.ts."
+    },
+    {
+      "control": "b29-recent-projects-bounds",
+      "kind": "regression",
+      "reason": "Preserves existing recent-projects MRU cap check in apps/mobile/src/lib/share-queue.test.ts."
+    },
+    {
+      "control": "b29-passage-project-drain",
+      "kind": "regression",
+      "reason": "Preserves existing passage projectId forwarding check in apps/mobile/src/lib/share-queue.test.ts."
+    },
+    {
+      "control": "b29-app-group-atomic-io",
+      "kind": "regression",
+      "reason": "Preserves existing Share Extension and App Group atomic I/O source checks in apps/mobile/src/lib/share-queue.test.ts."
+    }
+  ]
+}

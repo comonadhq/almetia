@@ -169,6 +169,15 @@ describe("parity:doors [control:parity-doors]", () => {
       method: "POST",
       path: "/captures/page",
     });
+    expect(byPath.get("captures.image")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("captures.image")?.lapsedAccess).toBe("block");
+    expect(byPath.get("captures.image")?.mcp.tool).toBe("captures_image");
+    expect(byPath.get("captures.image")?.rest).toEqual({
+      method: "POST",
+      path: "/captures/image",
+    });
   });
 
   test("every portalOnly procedure declares non-empty reason, owner_only policy, and valid lapsedAccess [criterion:B09-PARITY-1]", () => {
