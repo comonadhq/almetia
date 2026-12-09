@@ -289,6 +289,7 @@ export default function ShareExtensionScreen() {
     }
     const draft = extractSharedIntentDraft(shareIntent);
     setDraftFingerprint(intentFingerprint);
+    setSelectedProjectId(null);
     setStatus(null);
     setRetryLocked(false);
     if (draft.kind === "image") {
@@ -332,7 +333,9 @@ export default function ShareExtensionScreen() {
     const { shouldResetIntent } = guard.cancelDraft(
       intentFingerprintRef.current,
     );
+    setPendingResetFingerprint(null);
     setDraftFingerprint(null);
+    setSelectedProjectId(null);
     setRetryLocked(false);
     if (!shouldResetIntent) {
       return;

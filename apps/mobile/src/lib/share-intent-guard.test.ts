@@ -238,6 +238,7 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       "intentFingerprint === pendingResetFingerprint",
     );
     expect(shareSource).toContain("visibleStatus");
+    expect(shareSource).toContain("setSelectedProjectId(null)");
   });
 
   test("[criterion:B14-ANDROID-1] keeps in-flight and retry-pending submissions bound to their originating intent when a second Android share arrives", () => {
