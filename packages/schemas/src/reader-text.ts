@@ -1495,7 +1495,7 @@ export function projectMarkdownToReaderText(
         index,
         fenceOpener,
         fenceListIndent,
-        lineIndent,
+        fenceListIndent > 0 ? lineIndent : 0,
       );
       if (consumed.block !== null) {
         rawBlocks.push(consumed.block);

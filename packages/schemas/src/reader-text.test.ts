@@ -905,6 +905,32 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "paragraph", language: undefined, text: "After" },
     ]);
 
+    const indentedTopLevelFence = projectMarkdownToReaderText(
+      ["  ```", "  foo", "  bar", "  ```"].join("\n"),
+    );
+    expect(
+      indentedTopLevelFence.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+      })),
+    ).toEqual([{ kind: "code", text: "  foo\n  bar" }]);
+    const savedTopLevelAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "  foo\n  bar",
+      startOffset: 0,
+      endOffset: "  foo\n  bar".length,
+    });
+    expect(savedTopLevelAnchor.ok).toBe(true);
+    if (savedTopLevelAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          indentedTopLevelFence.plainText,
+          savedTopLevelAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("exact");
+    }
+
     const legacyPlainText7397a2a =
       "first\n\n~~~html\n\n<title>\n\n- last\n\nSee ![A](https://example.com/feed.png).";
     for (const [passage, expectedText] of [
