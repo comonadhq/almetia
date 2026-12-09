@@ -1462,7 +1462,17 @@ export async function drainPendingImageShares(
           items.push({ status: "aborted", fileName });
           break;
         }
-        await backend.deleteFile(pendingPath);
+        const deletedPending = await backend.deleteFile(pendingPath);
+        if (!deletedPending) {
+          deferredCount += 1;
+          items.push({
+            status: "deferred",
+            fileName,
+            captureId: item.captureId,
+            reason: "pending_record_delete_failed",
+          });
+          break;
+        }
         await backend.deleteFile(mediaPath);
         uploadedCount += 1;
         if (item.projectId !== undefined && item.projectId !== null) {

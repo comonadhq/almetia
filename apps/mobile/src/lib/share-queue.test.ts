@@ -979,6 +979,165 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     ).toBeNull();
   });
 
+  test("keeps staged media intact and defers cleanup when deleting the pending capture record returns false after server ack", async () => {
+    const u32BE = (n: number): number[] => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const pngChunk = (type: string, data: readonly number[]): number[] => {
+      const typeAndData = [
+        ...Array.from(type, (ch) => ch.charCodeAt(0)),
+        ...data,
+      ];
+      return [
+        ...u32BE(data.length),
+        ...typeAndData,
+        ...u32BE(crc32(Uint8Array.from(typeAndData)) >>> 0),
+      ];
+    };
+    const validPng = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...pngChunk("IHDR", [...u32BE(4), ...u32BE(4), 8, 2, 0, 0, 0]),
+      ...pngChunk(
+        "IDAT",
+        [0x78, 0x9c, 0x63, 0x05, 0x00, 0x00, 0x02, 0x00, 0x01],
+      ),
+      ...pngChunk("IEND", []),
+    ]);
+
+    const captureId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee30";
+    const mediaId = "99999999-9999-4999-8999-999999999930";
+    const baseBackend = createInMemoryAppGroupBackend();
+    baseBackend.writeBinaryFile(
+      `${PENDING_MEDIA_DIR}/${captureId}.png`,
+      validPng,
+    );
+    await writePendingCaptureAtomic(baseBackend, {
+      version: 1,
+      captureId,
+      spaceId: SPACE_A,
+      kind: "image",
+      mediaFileName: `${captureId}.png`,
+      mimeType: "image/png",
+      byteSize: validPng.byteLength,
+      createdAt: "2026-12-09T12:00:00.000Z",
+    });
+
+    let failJsonDelete = true;
+    const flakyBackend = {
+      ...baseBackend,
+      async deleteFile(relativePath: string) {
+        if (
+          failJsonDelete &&
+          relativePath === `${PENDING_CAPTURES_DIR}/${captureId}.json`
+        ) {
+          return false;
+        }
+        return baseBackend.deleteFile(relativePath);
+      },
+    };
+
+    const okFetch = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/v1/media/uploads")) {
+        return new Response(
+          JSON.stringify({
+            mediaId,
+            storageKey: `${SPACE_A}/${mediaId}`,
+            uploadUrl: "https://storage.almetia.test/put/flaky-1",
+            token: "tok",
+            expiresAt: "2026-12-09T13:00:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://storage.almetia.test/put/flaky-1") {
+        return new Response(null, { status: 200 });
+      }
+      if (url.endsWith("/v1/media/finalize")) {
+        return new Response(
+          JSON.stringify({
+            media: {
+              id: mediaId,
+              spaceId: SPACE_A,
+              storageKey: `${SPACE_A}/${mediaId}`,
+              contentHash: "d".repeat(64),
+              mimeType: "image/png",
+              byteSize: validPng.byteLength,
+              width: 4,
+              height: 4,
+              origin: "share",
+              sourceUrl: null,
+              status: "ready",
+              expiresAt: null,
+              createdAt: "2026-12-09T12:00:00.000Z",
+              updatedAt: "2026-12-09T12:00:00.000Z",
+            },
+            deduplicated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/captures/image")) {
+        return new Response(
+          JSON.stringify({
+            captureEventId: "88888888-8888-4888-8888-888888888830",
+            documentId: "88888888-8888-4888-8888-888888888831",
+            snapshotId: "88888888-8888-4888-8888-888888888832",
+            mediaId,
+            duplicate: false,
+            resolvedToInbox: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const firstDrain = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token-valid",
+      backend: flakyBackend,
+      fetchFn: okFetch,
+    });
+    expect(firstDrain.uploadedCount).toBe(0);
+    expect(firstDrain.deferredCount).toBe(1);
+    expect(firstDrain.quarantinedCount).toBe(0);
+    expect(
+      await baseBackend.readFile(`${PENDING_CAPTURES_DIR}/${captureId}.json`),
+    ).not.toBeNull();
+    expect(
+      await baseBackend.readFileBase64(`${PENDING_MEDIA_DIR}/${captureId}.png`),
+    ).not.toBeNull();
+
+    failJsonDelete = false;
+    const retryDrain = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token-valid",
+      backend: flakyBackend,
+      fetchFn: okFetch,
+    });
+    expect(retryDrain.uploadedCount).toBe(1);
+    expect(retryDrain.quarantinedCount).toBe(0);
+    expect(
+      await baseBackend.readFile(`${PENDING_CAPTURES_DIR}/${captureId}.json`),
+    ).toBeNull();
+    expect(
+      await baseBackend.readFileBase64(`${PENDING_MEDIA_DIR}/${captureId}.png`),
+    ).toBeNull();
+  });
+
   test("[criterion:B14-SHARE-1] iOS Share Extension, App Group module, and Reader text view enforce image activation, ImageIO HEIC transcoding, shared text classifier, pending-media wipe, and portrait Reader layout", () => {
     const infoPlist = readFileSync(
       path.resolve(
