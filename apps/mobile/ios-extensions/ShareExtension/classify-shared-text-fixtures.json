@@ -188,5 +188,95 @@
       "text": "https://example.com:0/path",
       "sourceUrl": null
     }
+  },
+  {
+    "name": "leading-zero valid port 000080 is accepted identically in TS and Swift",
+    "input": "http://example.com:000080/path",
+    "expected": {
+      "kind": "url",
+      "url": "http://example.com:000080/path",
+      "title": null
+    }
+  },
+  {
+    "name": "zero-width space U+200B prefixed bare url trims identically in TS and Swift",
+    "input": "\u200Bhttps://example.com/zwsp",
+    "expected": {
+      "kind": "url",
+      "url": "https://example.com/zwsp",
+      "title": null
+    }
+  },
+  {
+    "name": "zero-width space U+200B inside url stays passage with prefix sourceUrl",
+    "input": "https://example.com/a\u200Bb",
+    "expected": {
+      "kind": "passage",
+      "text": "https://example.com/a\u200Bb",
+      "sourceUrl": "https://example.com/a"
+    }
+  },
+  {
+    "name": "invalid IPv4 host 999.12.34.56 is rejected identically in TS and Swift",
+    "input": "http://999.12.34.56/x",
+    "expected": {
+      "kind": "passage",
+      "text": "http://999.12.34.56/x",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "valid IPv4 host 127.0.0.1 is accepted identically in TS and Swift",
+    "input": "http://127.0.0.1:54922/health",
+    "expected": {
+      "kind": "url",
+      "url": "http://127.0.0.1:54922/health",
+      "title": null
+    }
+  },
+  {
+    "name": "invalid IPv6 host [g::1] is rejected identically in TS and Swift",
+    "input": "http://[g::1]:8080/p",
+    "expected": {
+      "kind": "passage",
+      "text": "http://[g::1]:8080/p",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "valid IPv6 host [::1] with port is accepted identically in TS and Swift",
+    "input": "http://[::1]:8080/p",
+    "expected": {
+      "kind": "url",
+      "url": "http://[::1]:8080/p",
+      "title": null
+    }
+  },
+  {
+    "name": "triple-slash empty authority https:///example.com/a is rejected identically",
+    "input": "https:///example.com/a",
+    "expected": {
+      "kind": "passage",
+      "text": "https:///example.com/a",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "backslash in url path is rejected identically in TS and Swift",
+    "input": "https://example.com/a\\b",
+    "expected": {
+      "kind": "passage",
+      "text": "https://example.com/a\\b",
+      "sourceUrl": null
+    }
+  },
+  {
+    "name": "non-ASCII Unicode path is accepted identically in TS and Swift",
+    "input": "https://ja.wikipedia.org/wiki/東京",
+    "expected": {
+      "kind": "url",
+      "url": "https://ja.wikipedia.org/wiki/東京",
+      "title": null
+    }
   }
 ]
