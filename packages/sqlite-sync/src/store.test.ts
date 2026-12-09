@@ -5302,6 +5302,12 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getCachedMediaPathById(mediaId.toUpperCase())).toBe(
       "file:///cache/live.png",
     );
+    expect(store.hasLiveMediaPathReference("file:///cache/live.png")).toBe(
+      true,
+    );
+    expect(store.hasLiveMediaPathReference("file:///cache/missing.png")).toBe(
+      false,
+    );
     expect(store.getCachedMediaPathById("missing-media-id")).toBeNull();
 
     store.close();

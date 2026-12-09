@@ -541,4 +541,174 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
 
     store.close();
   });
+
+  test("preserves a shared cached media file when a cancelled download finishes after another document cached it [criterion:B13-MEDIA-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Doc 1",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: DOC_NEW,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Doc 2",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    for (const [snapId, docId] of [
+      ["40000000-0000-4000-8000-000000000101", DOC_OLD],
+      ["40000000-0000-4000-8000-000000000102", DOC_NEW],
+    ] as const) {
+      store.upsertDocumentSnapshot(
+        {
+          id: snapId,
+          spaceId: SPACE_A,
+          documentId: docId,
+          markdownContent: `![Shared](almetia-media:${MEDIA_1})`,
+          extractedWith: "defuddle",
+          contentHash: `snap-${docId}`,
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+    }
+
+    const fs = createMemoryMediaFs();
+    const sharedPath = fs.backend.mediaFilePath(SPACE_A, HASH_1, "png");
+    let releaseFirstDownload: (() => void) | null = null;
+    let downloadCalls = 0;
+    const racingBackend: MobileMediaFileBackend = {
+      ...fs.backend,
+      async downloadToPath(url, targetPath) {
+        downloadCalls += 1;
+        if (downloadCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstDownload = resolve;
+          });
+        }
+        await fs.backend.downloadToPath(url, targetPath);
+      },
+    };
+    const fetchFn = async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              mediaId: MEDIA_1,
+              url: "https://storage.example/shared.png",
+              mimeType: "image/png",
+              byteSize: 128,
+              width: 400,
+              height: 200,
+              contentHash: HASH_1,
+              expiresAt: "2026-12-09T13:00:00.000Z",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const slot = {
+      id: "slot-shared",
+      mediaId: MEDIA_1,
+      anchorOffset: 0,
+      alt: "Shared",
+      placement: "block" as const,
+      blockId: "b0",
+      afterBlockIndex: 0,
+    };
+
+    const ctrl1 = new AbortController();
+    const op1Promise = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: [slot],
+      getStore: () => store,
+      fileBackend: racingBackend,
+      fetchFn,
+      signal: ctrl1.signal,
+      nowIso: NOW_ISO,
+    });
+
+    while (releaseFirstDownload === null) {
+      await Promise.resolve();
+    }
+
+    ctrl1.abort();
+
+    const op2Outcome = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_NEW,
+      mediaSlots: [slot],
+      getStore: () => store,
+      fileBackend: fs.backend,
+      fetchFn,
+      nowIso: NOW_ISO,
+    });
+    expect(op2Outcome).toEqual({
+      kind: "ok",
+      cachedCount: 1,
+      downloadedCount: 1,
+      failedCount: 0,
+      deletedPaths: [],
+    });
+    expect(fs.files.has(sharedPath)).toBe(true);
+
+    const release: () => void = releaseFirstDownload;
+    release();
+    expect(await op1Promise).toEqual({ kind: "cancelled" });
+    expect(fs.files.has(sharedPath)).toBe(true);
+    expect(store.getCachedMediaPathById(MEDIA_1)).toBe(sharedPath);
+
+    store.close();
+  });
 });

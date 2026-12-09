@@ -24,6 +24,66 @@ import {
 
 export const MOBILE_MEDIA_CACHE_DIR_NAME = "almetia-media";
 
+interface InFlightMediaDownload {
+  readonly promise: Promise<void>;
+  owners: number;
+}
+
+const inFlightDownloadsByBackend = new WeakMap<
+  MobileMediaFileBackend,
+  Map<string, InFlightMediaDownload>
+>();
+
+function getInFlightDownloadMap(
+  backend: MobileMediaFileBackend,
+): Map<string, InFlightMediaDownload> {
+  let map = inFlightDownloadsByBackend.get(backend);
+  if (map === undefined) {
+    map = new Map();
+    inFlightDownloadsByBackend.set(backend, map);
+  }
+  return map;
+}
+
+async function downloadMediaPathShared(
+  backend: MobileMediaFileBackend,
+  url: string,
+  targetPath: string,
+): Promise<{
+  readonly hasOtherOwners: () => boolean;
+  readonly release: () => void;
+}> {
+  const map = getInFlightDownloadMap(backend);
+  let entry = map.get(targetPath);
+  if (entry === undefined) {
+    const promise = backend.downloadToPath(url, targetPath);
+    entry = { promise, owners: 1 };
+    map.set(targetPath, entry);
+  } else {
+    entry.owners += 1;
+  }
+  const activeEntry = entry;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeEntry.owners -= 1;
+    if (activeEntry.owners <= 0 && map.get(targetPath) === activeEntry) {
+      map.delete(targetPath);
+    }
+  };
+  try {
+    await activeEntry.promise;
+    return {
+      hasOtherOwners: () => activeEntry.owners > 1,
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export type NativeReaderMediaState =
   "cached" | "evicted" | "loading" | "missing";
 
@@ -324,28 +384,43 @@ export async function ensureDocumentMediaCached(
             try {
               const alreadyOnDisk =
                 await options.fileBackend.fileExists(targetPath);
-              if (!alreadyOnDisk) {
-                await options.fileBackend.downloadToPath(item.url, targetPath);
-              }
-              if (!(await checkValid())) {
-                if (!alreadyOnDisk) {
-                  await options.fileBackend.deleteFileIfExists(targetPath);
+              const lease = alreadyOnDisk
+                ? null
+                : await downloadMediaPathShared(
+                    options.fileBackend,
+                    item.url,
+                    targetPath,
+                  );
+              try {
+                if (!(await checkValid())) {
+                  if (lease !== null && !lease.hasOtherOwners()) {
+                    const liveStore = options.getStore();
+                    const stillReferencedInSpace =
+                      liveStore.getActiveSpaceId() === options.spaceId &&
+                      liveStore.getVerifiedUserId() === options.sessionUserId &&
+                      liveStore.hasLiveMediaPathReference(targetPath);
+                    if (!stillReferencedInSpace) {
+                      await options.fileBackend.deleteFileIfExists(targetPath);
+                    }
+                  }
+                  return { kind: "cancelled" };
                 }
-                return { kind: "cancelled" };
+                options.getStore().upsertDocumentMediaCache(
+                  {
+                    documentId: options.documentId,
+                    mediaId: item.mediaId.toLowerCase(),
+                    spaceId: options.spaceId,
+                    localPath: targetPath,
+                    mimeType: item.mimeType,
+                    byteSize: item.byteSize,
+                    width: item.width,
+                    height: item.height,
+                  },
+                  { nowIso, pinDocument: true },
+                );
+              } finally {
+                lease?.release();
               }
-              options.getStore().upsertDocumentMediaCache(
-                {
-                  documentId: options.documentId,
-                  mediaId: item.mediaId.toLowerCase(),
-                  spaceId: options.spaceId,
-                  localPath: targetPath,
-                  mimeType: item.mimeType,
-                  byteSize: item.byteSize,
-                  width: item.width,
-                  height: item.height,
-                },
-                { nowIso, pinDocument: true },
-              );
               downloadedCount += 1;
               cachedCount += 1;
             } catch {

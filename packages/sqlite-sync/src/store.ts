@@ -744,6 +744,7 @@ export interface LocalSpaceStore {
     documentId: string,
   ) => readonly LocalDocumentMediaRow[];
   readonly getCachedMediaPathById: (mediaId: string) => string | null;
+  readonly hasLiveMediaPathReference: (localPath: string) => boolean;
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
   readonly listHighlights: (
@@ -3622,6 +3623,18 @@ export function createLocalSpaceStore(
         return null;
       }
       return PendingMediaDeleteRowSchema.parse(first).local_path;
+    },
+    hasLiveMediaPathReference(localPath) {
+      if (localPath.length === 0) return false;
+      const rows = driver.all(
+        `select count(*) as count
+         from document_media_cache
+         where local_path = ?
+           and evicted_at is null`,
+        [localPath],
+      );
+      const first = rows[0];
+      return first !== undefined && CountRowSchema.parse(first).count > 0;
     },
     listPendingMediaDeletes,
     acknowledgeMediaDeletes,
