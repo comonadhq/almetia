@@ -22,6 +22,9 @@ import {
   Text,
   View,
 } from "react-native";
+import { useMobileAuth } from "@/lib/auth/auth-context";
+import { getMobileSpaceStore } from "@/lib/local-db";
+import { resolveVerifiedCachedMediaUri } from "@/lib/mobile-media";
 import type { MobileThemeTokens } from "@/theme/geist-tokens.generated";
 import { useMobileTheme } from "@/theme/theme-context";
 import {
@@ -80,20 +83,6 @@ function renderClozeOrPlainText(
   });
 }
 
-function extractNodePlainText(nodes: readonly PhrasingContent[]): string {
-  let out = "";
-  for (const child of nodes) {
-    if ("value" in child && typeof child.value === "string") {
-      out += child.value;
-    } else if ("children" in child && Array.isArray(child.children)) {
-      out += extractNodePlainText(child.children);
-    } else if (child.type === "image") {
-      out += child.alt ?? "";
-    }
-  }
-  return out;
-}
-
 export function MobileMarkdownContent({
   markdown,
   clozeMode,
@@ -102,7 +91,23 @@ export function MobileMarkdownContent({
   compact = false,
 }: MobileMarkdownContentProps) {
   const { tokens } = useMobileTheme();
+  const { session, userEmail } = useMobileAuth();
+  const sessionUserId = session?.user.id ?? userEmail ?? null;
   const router = useRouter();
+
+  const effectiveResolveMediaUri = useCallback(
+    (mediaId: string): string | null => {
+      if (resolveMediaUri !== undefined) {
+        return resolveMediaUri(mediaId);
+      }
+      return resolveVerifiedCachedMediaUri({
+        sessionUserId,
+        getStore: getMobileSpaceStore,
+        mediaId,
+      });
+    },
+    [resolveMediaUri, sessionUserId],
+  );
 
   const ast = useMemo(() => parseMobileMarkdownAst(markdown), [markdown]);
 
@@ -187,9 +192,10 @@ export function MobileMarkdownContent({
         case "link": {
           const linkNode: MdastLink = node;
           const safe = transformMarkdownUrl(linkNode.url);
-          const label = extractNodePlainText(linkNode.children) || safe;
           if (safe.length === 0) {
-            return <Text key={key}>{label}</Text>;
+            return (
+              <Text key={key}>{renderInline(linkNode.children, key)}</Text>
+            );
           }
           const isAlmetia = parseAlmetiaMarkdownUri(safe) !== null;
           return (
@@ -244,9 +250,7 @@ export function MobileMarkdownContent({
   const renderStandaloneImage = (node: MdastImage, key: string) => {
     const mediaId = parseMobileMediaUri(node.url);
     const localUri =
-      mediaId !== null && resolveMediaUri !== undefined
-        ? resolveMediaUri(mediaId)
-        : null;
+      mediaId !== null ? effectiveResolveMediaUri(mediaId) : null;
     const alt = node.alt?.trim() || "Image";
     if (localUri !== null && localUri.length > 0) {
       return (

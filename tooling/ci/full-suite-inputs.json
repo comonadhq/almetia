@@ -264,6 +264,10 @@
       "apps/mobile/src/lib/mobile-media.test.ts",
       "apps/mobile/src/lib/auth/auth.test.ts"
     ],
+    "apps/mobile/src/lib/sync-active-space.ts": [
+      "apps/mobile/src/lib/mobile-media.test.ts",
+      "apps/mobile/src/lib/mobile-sync.test.ts"
+    ],
     "apps/app/src/**/*.{tsx,jsx,html}": [
       "tooling/ui-controls.test.ts",
       "tooling/ui-tokens.test.ts",

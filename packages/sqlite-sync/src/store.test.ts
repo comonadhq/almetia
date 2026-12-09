@@ -5266,6 +5266,44 @@ describe("@almetia/sqlite-sync", () => {
       notes: [],
       projects: [],
     });
+
+    const mediaId = "99999999-9999-4999-8999-999999999999";
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-live-1",
+        spaceId,
+        documentId: "doc-live",
+        markdownContent: `![Diagram](almetia-media:${mediaId})`,
+        extractedWith: "defuddle",
+        contentHash: "snap-hash-live-1",
+        syncSeq: 6,
+        syncXid: 1,
+        capturedAt: t1,
+        deletedAt: null,
+      },
+      { nowIso: t1, pinDocument: true },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: "doc-live",
+        mediaId,
+        spaceId,
+        localPath: "file:///cache/live.png",
+        mimeType: "image/png",
+        byteSize: 120,
+        width: 100,
+        height: 80,
+      },
+      { nowIso: t1, pinDocument: true },
+    );
+    expect(store.getCachedMediaPathById(mediaId)).toBe(
+      "file:///cache/live.png",
+    );
+    expect(store.getCachedMediaPathById(mediaId.toUpperCase())).toBe(
+      "file:///cache/live.png",
+    );
+    expect(store.getCachedMediaPathById("missing-media-id")).toBeNull();
+
     store.close();
   });
 });

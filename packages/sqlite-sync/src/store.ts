@@ -743,6 +743,7 @@ export interface LocalSpaceStore {
   readonly listDocumentMedia: (
     documentId: string,
   ) => readonly LocalDocumentMediaRow[];
+  readonly getCachedMediaPathById: (mediaId: string) => string | null;
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
   readonly listHighlights: (
@@ -3603,6 +3604,25 @@ export function createLocalSpaceStore(
     upsertDocumentSnapshot,
     upsertDocumentMediaCache,
     listDocumentMedia,
+    getCachedMediaPathById(mediaId) {
+      const normalized = mediaId.trim().toLowerCase();
+      if (normalized.length === 0) return null;
+      const rows = driver.all(
+        `select local_path
+         from document_media_cache
+         where lower(media_id) = ?
+           and local_path is not null
+           and evicted_at is null
+         order by last_accessed_at desc
+         limit 1`,
+        [normalized],
+      );
+      const first = rows[0];
+      if (first === undefined) {
+        return null;
+      }
+      return PendingMediaDeleteRowSchema.parse(first).local_path;
+    },
     listPendingMediaDeletes,
     acknowledgeMediaDeletes,
     listHighlights(documentId) {

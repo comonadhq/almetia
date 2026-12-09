@@ -17,9 +17,11 @@ import {
   ensureDocumentMediaCached,
   type MobileMediaFileBackend,
   purgeLocalMediaCache,
+  resolveVerifiedCachedMediaUri,
 } from "./mobile-media";
 import { resetMobileSpaceVerificationState } from "./mobile-space-view";
 import { mapNativeSelection } from "./reader-anchors";
+import { invalidateMobileSyncForAuth } from "./sync-lifecycle";
 
 const USER_ID = "user-b13-media";
 const SPACE_A = "10000000-0000-4000-8000-000000000010";
@@ -351,6 +353,191 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
     expect(switched.status).toBe("switched");
     expect(fs.files.size).toBe(0);
     expect(fs.getPurgeCalls()).toBe(2);
+
+    store.close();
+  });
+
+  test("resolves cached media only for verified user, retries failed deletes, and aborts on lifecycle invalidation with caller signal [criterion:B13-MEDIA-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 350 });
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Doc A",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: DOC_NEW,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Doc B",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    const fs = createMemoryMediaFs();
+    const path1 = fs.backend.mediaFilePath(SPACE_A, HASH_1, "png");
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000091",
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        markdownContent: `![Diagram](almetia-media:${MEDIA_1})`,
+        extractedWith: "defuddle",
+        contentHash: "snap-hash-old-91",
+        syncSeq: 3,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: path1,
+        mimeType: "image/png",
+        byteSize: 200,
+        width: 400,
+        height: 200,
+      },
+      { nowIso: NOW_ISO, pinDocument: false },
+    );
+
+    expect(
+      resolveVerifiedCachedMediaUri({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        mediaId: MEDIA_1,
+      }),
+    ).toBe(path1);
+    expect(
+      resolveVerifiedCachedMediaUri({
+        sessionUserId: "other-user",
+        getStore: () => store,
+        mediaId: MEDIA_1,
+      }),
+    ).toBeNull();
+
+    store.setPinnedDocumentId(DOC_NEW);
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000092",
+        spaceId: SPACE_A,
+        documentId: DOC_NEW,
+        markdownContent: `![Diagram 2](almetia-media:${MEDIA_2})`,
+        extractedWith: "defuddle",
+        contentHash: "snap-hash-new-92",
+        syncSeq: 4,
+        syncXid: 1,
+        capturedAt: "2026-12-09T12:05:00.000Z",
+        deletedAt: null,
+      },
+      { nowIso: "2026-12-09T12:05:00.000Z", pinDocument: true },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        documentId: DOC_NEW,
+        mediaId: MEDIA_2,
+        spaceId: SPACE_A,
+        localPath: fs.backend.mediaFilePath(SPACE_A, HASH_2, "png"),
+        mimeType: "image/png",
+        byteSize: 200,
+        width: 400,
+        height: 200,
+      },
+      { nowIso: "2026-12-09T12:05:00.000Z", pinDocument: true },
+    );
+    expect(store.listPendingMediaDeletes()).toEqual([path1]);
+
+    let failDelete = true;
+    const flakyBackend: MobileMediaFileBackend = {
+      ...fs.backend,
+      async deleteFileIfExists(path) {
+        if (failDelete) {
+          throw new Error("disk busy");
+        }
+        await fs.backend.deleteFileIfExists(path);
+      },
+    };
+    expect(await drainPendingMediaDeletes(store, flakyBackend)).toEqual([]);
+    expect(store.listPendingMediaDeletes()).toEqual([path1]);
+
+    failDelete = false;
+    expect(await drainPendingMediaDeletes(store, flakyBackend)).toEqual([
+      path1,
+    ]);
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+
+    const callerController = new AbortController();
+    const pendingOutcome = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: [
+        {
+          id: "slot-1",
+          mediaId: MEDIA_1,
+          anchorOffset: 0,
+          alt: "Diagram",
+          placement: "block",
+          blockId: "block-0",
+          afterBlockIndex: 0,
+        },
+      ],
+      getStore: () => store,
+      fileBackend: fs.backend,
+      signal: callerController.signal,
+      fetchFn: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new Error("aborted"));
+          });
+          invalidateMobileSyncForAuth();
+        }),
+      nowIso: NOW_ISO,
+    });
+    expect(await pendingOutcome).toEqual({ kind: "cancelled" });
 
     store.close();
   });

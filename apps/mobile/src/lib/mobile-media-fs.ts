@@ -44,13 +44,9 @@ export function createExpoMediaFileBackend(): MobileMediaFileBackend {
       await File.downloadFileAsync(url, target, { idempotent: true });
     },
     async deleteFileIfExists(path) {
-      try {
-        const file = new File(path);
-        if (file.exists) {
-          file.delete();
-        }
-      } catch {
-        return;
+      const file = new File(path);
+      if (file.exists) {
+        file.delete();
       }
     },
     async purgeAllMedia() {

@@ -9,6 +9,8 @@ import {
   switchMobileSpace,
 } from "./auth/supabase";
 import { getMobileSpaceStore, getOpenMobileSpaceStore } from "./local-db";
+import { drainPendingMediaDeletes } from "./mobile-media";
+import { createExpoMediaFileBackend } from "./mobile-media-fs";
 import { executeActiveMobileSpaceSync } from "./mobile-space-view";
 import type {
   ActiveMobileSpaceSyncOptions,
@@ -45,7 +47,7 @@ export function confirmPendingSpaceSwitchChanges(
 export async function syncActiveMobileSpace(
   options?: ActiveMobileSpaceSyncOptions,
 ): Promise<ActiveMobileSpaceSyncOutcome> {
-  return executeActiveMobileSpaceSync(
+  const outcome = await executeActiveMobileSpaceSync(
     {
       getSession: getMobileSession,
       getStore: getMobileSpaceStore,
@@ -71,4 +73,12 @@ export async function syncActiveMobileSpace(
     },
     options,
   );
+  const openStore = getOpenMobileSpaceStore();
+  if (openStore !== null) {
+    await drainPendingMediaDeletes(
+      openStore,
+      createExpoMediaFileBackend(),
+    ).catch(() => undefined);
+  }
+  return outcome;
 }

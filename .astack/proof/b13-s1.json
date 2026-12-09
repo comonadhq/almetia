@@ -50,6 +50,10 @@
       "obligation": "B13-MEDIA-1"
     },
     { "path": "apps/mobile/src/lib/navigation*", "obligation": "B13-NAV-1" },
+    {
+      "path": "apps/mobile/src/lib/sync-active-space.ts",
+      "obligation": "B13-MEDIA-1"
+    },
     { "path": "bun.lock", "obligation": "B13-MEDIA-1" },
     { "path": "docs/plans/almetia-experience/*", "obligation": "B13-DATA-1" },
     { "path": "formal/B13MobileParity*", "obligation": "B13-MEDIA-1" },
