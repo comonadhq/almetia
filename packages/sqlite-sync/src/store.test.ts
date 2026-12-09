@@ -2090,6 +2090,7 @@ describe("@almetia/sqlite-sync", () => {
         status: "active",
         learning_paused: 0,
         sync_seq: 9,
+        updated_at: "2026-11-30T01:00:00.000Z",
       },
     ]);
     expect(store.listProjectItems("proj-1")).toEqual([
@@ -5141,6 +5142,130 @@ describe("@almetia/sqlite-sync", () => {
       { nowIso: t2 },
     );
     expect(store.listPendingMediaDeletes()).toEqual([]);
+    store.close();
+  });
+
+  test("returns document metadata fields and searches local Space safely excluding discarded docs [control:b13-sqlite-search] [criterion:B13-DATA-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const spaceId = "space-search-1";
+    const t1 = "2026-12-09T10:00:00.000Z";
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-live",
+          spaceId,
+          kind: "newsletter",
+          title: "100% Pure Functions",
+          author: "Ada",
+          canonicalUrl: "https://example.com/pure",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.2,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+        {
+          id: "doc-discarded",
+          spaceId,
+          kind: "web",
+          title: "100% Discarded Draft",
+          author: "Ada",
+          canonicalUrl: "https://example.com/discarded",
+          readingStatus: "discarded",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-1",
+          spaceId,
+          documentId: "doc-live",
+          text: "Keep 100% pure core logic.",
+          note: "Great insight",
+          color: "amber",
+          locationStart: "0",
+          contentHash: "hash-hl-1",
+          provenance: "document",
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          syncSeq: 3,
+          syncXid: 1,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [
+        {
+          id: "note-1",
+          spaceId,
+          title: "Functional Core",
+          slug: "functional-core",
+          bodyMarkdown: "100% pure boundaries.",
+          syncSeq: 4,
+          syncXid: 1,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+      ],
+      projects: [
+        {
+          id: "proj-1",
+          spaceId,
+          name: "100% Offline",
+          descriptionMarkdown: "Local SQLite parity",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 5,
+          syncXid: 1,
+          updatedAt: t1,
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    const doc = store.getDocumentById("doc-live");
+    expect(doc?.kind).toBe("newsletter");
+    expect(doc?.canonical_url).toBe("https://example.com/pure");
+    expect(doc?.fetch_status).toBe("ready");
+    expect(store.listProjects()[0]?.updated_at).toBe(t1);
+
+    const percentHits = store.searchLocalSpace("100%");
+    expect(percentHits.documents.map((d) => d.id)).toEqual(["doc-live"]);
+    expect(percentHits.highlights.map((h) => h.id)).toEqual(["hl-1"]);
+    expect(percentHits.notes.map((n) => n.id)).toEqual(["note-1"]);
+    expect(percentHits.projects.map((p) => p.id)).toEqual(["proj-1"]);
+
+    expect(store.searchLocalSpace("   ")).toEqual({
+      documents: [],
+      highlights: [],
+      notes: [],
+      projects: [],
+    });
     store.close();
   });
 });

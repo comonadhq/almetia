@@ -65,6 +65,7 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   document: null,
   snapshot: null,
   highlights: [],
+  media: [],
   downloadState: "not_downloaded",
   autoCachePaused: false,
 };

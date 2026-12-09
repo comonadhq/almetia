@@ -17,6 +17,7 @@ import {
   LearningEnrolmentSetSyncOpSchema,
   type LearningEnrolmentStatus,
   type LearningSubject,
+  parseNoteReferences,
   ProjectLearningPauseSetSyncOpSchema,
   type RecallMode,
   resolveProjectHighlights,
@@ -26,6 +27,7 @@ import {
   type ReviewRating,
   ReviewRatingSchema,
   serializeNoteReference,
+  TODAY_REVIEW_LIMITS,
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
 import {
@@ -991,8 +993,21 @@ export function readVerifiedMobileReviewSession(params: {
     }
   }
 
-  const requestedRecallLimit = params.limits?.recall ?? 10;
-  const requestedReflectLimit = params.limits?.reflect ?? 3;
+  const requestedRecallLimit =
+    params.limits?.recall ?? TODAY_REVIEW_LIMITS.recallLimit;
+  const requestedReflectLimit =
+    params.limits?.reflect ?? TODAY_REVIEW_LIMITS.reflectLimit;
+  const totalDueRecall = recallCandidates.filter(
+    (entry) =>
+      entry.enrolled &&
+      entry.pausedByProject !== true &&
+      !isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ) &&
+      !entry.card.muted &&
+      entry.card.dueAt.getTime() <= now.getTime(),
+  ).length;
   const eligibleNonRecallCount = rediscoverCandidates.filter(
     (entry) =>
       entry.enrolled &&
@@ -1015,8 +1030,11 @@ export function readVerifiedMobileReviewSession(params: {
   ).length;
   const defaultRediscoverLimit =
     requestedReflectLimit > 0 && eligibleNonRecallCount >= 2
-      ? Math.min(10, Math.max(1, eligibleNonRecallCount - 1))
-      : 10;
+      ? Math.min(
+          TODAY_REVIEW_LIMITS.rediscoverLimit,
+          Math.max(1, eligibleNonRecallCount - 1),
+        )
+      : TODAY_REVIEW_LIMITS.rediscoverLimit;
   const plan = planDailyReview({
     recall: recallCandidates,
     rediscover: rediscoverCandidates,
@@ -1072,7 +1090,7 @@ export function readVerifiedMobileReviewSession(params: {
     projectId: targetProjectId,
     projectPaused: false,
     projects,
-    totalDueRecall: recall.length,
+    totalDueRecall,
     rediscover,
     recall,
     reflect,
@@ -1174,6 +1192,56 @@ export type SaveMobileReflectNoteOutcome =
   | { readonly kind: "unauthorized" }
   | { readonly kind: "invalid"; readonly message: string };
 
+export function ensureMobileReflectSourceCitation(
+  bodyMarkdown: string,
+  subject: LearningSubject,
+): string {
+  const sourceTarget: {
+    readonly toType: "highlight" | "note";
+    readonly toId: string;
+  } = (() => {
+    switch (subject.kind) {
+      case "highlight":
+        return {
+          toType: "highlight",
+          toId: subject.highlightId.toLowerCase(),
+        };
+      case "note":
+        return {
+          toType: "note",
+          toId: subject.noteId.toLowerCase(),
+        };
+      default: {
+        const unhandled: never = subject;
+        return unhandled;
+      }
+    }
+  })();
+  const existingRefs = parseNoteReferences(bodyMarkdown);
+  if (
+    existingRefs.some(
+      (ref) =>
+        ref.toType === sourceTarget.toType && ref.toId === sourceTarget.toId,
+    )
+  ) {
+    return bodyMarkdown;
+  }
+  const citation = serializeNoteReference({
+    label: "Source",
+    toType: sourceTarget.toType,
+    toId: sourceTarget.toId,
+    relation: "supports",
+  });
+  const trimmedEnd = bodyMarkdown.trimEnd();
+  const appended =
+    trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${citation}` : citation;
+  const appendedParsed = parseNoteReferences(appended).some(
+    (ref) =>
+      ref.toType === sourceTarget.toType && ref.toId === sourceTarget.toId,
+  );
+  return appendedParsed ? appended : `${citation}\n\n${bodyMarkdown}`;
+}
+
 export function saveMobileReflectNote(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -1190,11 +1258,15 @@ export function saveMobileReflectNote(params: {
     return { kind: "invalid", message: "Write a reflection before saving." };
   }
   const reviewedAtIso = params.reviewedAtIso ?? new Date().toISOString();
+  const linkedBodyMarkdown = ensureMobileReflectSourceCitation(
+    params.bodyMarkdown,
+    params.subject,
+  );
   const draftOutcome = saveMobileNoteDraft({
     sessionUserId: params.sessionUserId,
     getStore: params.getStore,
     title: params.title,
-    bodyMarkdown: params.bodyMarkdown,
+    bodyMarkdown: linkedBodyMarkdown,
     createdAtIso: reviewedAtIso,
     ...(params.verification !== undefined
       ? { verification: params.verification }
@@ -1443,11 +1515,14 @@ export function parseWidgetExposureDeepLink(
   }
   const normalizedHost = parsed.hostname.toLowerCase();
   const normalizedPath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
-  const targetsRecall =
+  const targetsReview =
     normalizedHost === "recall" ||
+    normalizedHost === "review" ||
     normalizedPath === "/recall" ||
-    normalizedPath.endsWith("/recall");
-  if (!targetsRecall) {
+    normalizedPath === "/review" ||
+    normalizedPath.endsWith("/recall") ||
+    normalizedPath.endsWith("/review");
+  if (!targetsReview) {
     return null;
   }
   const source = parsed.searchParams.get("source");

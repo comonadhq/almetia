@@ -59,10 +59,13 @@ export interface SnapshotEvictionReport {
 
 const LocalDocRowSchema = z.object({
   id: z.string(),
+  kind: z.string(),
   title: z.string(),
   author: z.string().nullable(),
+  canonical_url: z.string().nullable(),
   reading_status: z.string(),
   brain_status: z.string(),
+  fetch_status: z.string(),
   reading_progress: z.number(),
   sync_seq: z.number(),
   updated_at: z.string(),
@@ -85,6 +88,7 @@ const LocalHighlightRowSchema = z.object({
   anchor_json: z.string().nullable(),
   sync_seq: z.number(),
 });
+export type LocalHighlightRow = z.infer<typeof LocalHighlightRowSchema>;
 
 const LocalNoteRowSchema = z.object({
   id: z.string(),
@@ -147,7 +151,9 @@ const LocalProjectRowSchema = z.object({
   status: z.string(),
   learning_paused: z.number(),
   sync_seq: z.number(),
+  updated_at: z.string(),
 });
+export type LocalProjectRow = z.infer<typeof LocalProjectRowSchema>;
 
 const LocalProjectItemRowSchema = z.object({
   id: z.string(),
@@ -157,6 +163,14 @@ const LocalProjectItemRowSchema = z.object({
   note_id: z.string().nullable(),
   sync_seq: z.number(),
 });
+export type LocalProjectItemRow = z.infer<typeof LocalProjectItemRowSchema>;
+
+export interface LocalSearchResult {
+  readonly documents: readonly LocalDocumentRow[];
+  readonly highlights: readonly LocalHighlightRow[];
+  readonly notes: readonly LocalNoteRow[];
+  readonly projects: readonly LocalProjectRow[];
+}
 
 const LocalSnapshotRowSchema = z.object({
   id: z.string(),
@@ -746,10 +760,14 @@ export interface LocalSpaceStore {
   readonly enqueueNoteDraft: (
     input: EnqueueNoteDraftInput,
   ) => EnqueuedNoteDraft;
-  readonly listProjects: () => readonly z.infer<typeof LocalProjectRowSchema>[];
+  readonly listProjects: () => readonly LocalProjectRow[];
   readonly listProjectItems: (
     projectId?: string,
-  ) => readonly z.infer<typeof LocalProjectItemRowSchema>[];
+  ) => readonly LocalProjectItemRow[];
+  readonly searchLocalSpace: (
+    query: string,
+    limit?: number,
+  ) => LocalSearchResult;
   readonly listCaptureEvents: (
     state?: string,
   ) => readonly LocalCaptureEventRow[];
@@ -3509,7 +3527,8 @@ export function createLocalSpaceStore(
       return driver
         .all(
           `select
-             d.id, d.title, d.author, d.reading_status, d.brain_status,
+             d.id, d.kind, d.title, d.author, d.canonical_url,
+             d.reading_status, d.brain_status, d.fetch_status,
              d.reading_progress, d.sync_seq, d.updated_at,
              case
                when exists (
@@ -3531,7 +3550,8 @@ export function createLocalSpaceStore(
     getDocumentById(documentId) {
       const rows = driver.all(
         `select
-           d.id, d.title, d.author, d.reading_status, d.brain_status,
+           d.id, d.kind, d.title, d.author, d.canonical_url,
+           d.reading_status, d.brain_status, d.fetch_status,
            d.reading_progress, d.sync_seq, d.updated_at,
            case
              when exists (
@@ -3923,10 +3943,101 @@ export function createLocalSpaceStore(
     listProjects() {
       return driver
         .all(
-          `select id, name, description_markdown, status, learning_paused, sync_seq
+          `select id, name, description_markdown, status, learning_paused, sync_seq, updated_at
            from projects where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalProjectRowSchema.parse(row));
+    },
+    searchLocalSpace(rawQuery, limit = 25) {
+      const trimmed = rawQuery.trim();
+      if (trimmed.length === 0 || limit <= 0) {
+        return { documents: [], highlights: [], notes: [], projects: [] };
+      }
+      const escaped = trimmed
+        .replaceAll("\\", "\\\\")
+        .replaceAll("%", "\\%")
+        .replaceAll("_", "\\_");
+      const pattern = `%${escaped}%`;
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const documents = driver
+        .all(
+          `select
+             d.id, d.kind, d.title, d.author, d.canonical_url,
+             d.reading_status, d.brain_status, d.fetch_status,
+             d.reading_progress, d.sync_seq, d.updated_at,
+             case
+               when exists (
+                 select 1 from document_snapshots ds
+                 where ds.document_id = d.id and ds.deleted_at is null
+               ) then 'downloaded'
+               when exists (
+                 select 1 from evicted_snapshots es
+                 where es.document_id = d.id
+               ) then 'evicted'
+               else 'not_downloaded'
+             end as download_state
+           from documents d
+           where d.deleted_at is null
+             and d.reading_status <> 'discarded'
+             and (
+               d.title like ? escape '\\'
+               or coalesce(d.author, '') like ? escape '\\'
+               or coalesce(d.canonical_url, '') like ? escape '\\'
+             )
+           order by d.updated_at desc
+           limit ?`,
+          [pattern, pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalDocRowSchema.parse(row));
+      const highlights = driver
+        .all(
+          `select
+             id, document_id, text, note, color, provenance,
+             attributed_to, attributed_work, attributed_url,
+             attributed_locator, converted_from_document_id,
+             anchor_json, sync_seq
+           from highlights
+           where deleted_at is null
+             and (
+               text like ? escape '\\'
+               or coalesce(note, '') like ? escape '\\'
+               or coalesce(attributed_to, '') like ? escape '\\'
+               or coalesce(attributed_work, '') like ? escape '\\'
+             )
+           order by updated_at desc
+           limit ?`,
+          [pattern, pattern, pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalHighlightRowSchema.parse(row));
+      const notes = driver
+        .all(
+          `select id, title, slug, body_markdown, sync_seq, updated_at
+           from notes
+           where deleted_at is null
+             and (
+               title like ? escape '\\'
+               or body_markdown like ? escape '\\'
+             )
+           order by updated_at desc
+           limit ?`,
+          [pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalNoteRowSchema.parse(row));
+      const projects = driver
+        .all(
+          `select id, name, description_markdown, status, learning_paused, sync_seq, updated_at
+           from projects
+           where deleted_at is null
+             and (
+               name like ? escape '\\'
+               or description_markdown like ? escape '\\'
+             )
+           order by updated_at desc
+           limit ?`,
+          [pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalProjectRowSchema.parse(row));
+      return { documents, highlights, notes, projects };
     },
     listLearningEnrolments(status) {
       const rows =

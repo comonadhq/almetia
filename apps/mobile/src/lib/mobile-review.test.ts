@@ -17,6 +17,7 @@ import {
   EMPTY_MOBILE_REFLECT_DRAFT,
   EMPTY_MOBILE_REFLECT_DRAFT_ENTRY,
   EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
+  ensureMobileReflectSourceCitation,
   formatMobileClozePrompt,
   mobileReviewOwnerKey,
   parseWidgetExposureDeepLink,
@@ -1795,6 +1796,194 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     expect(afterQueuedExposure.rediscover.map((item) => item.key)).toEqual(
       baselineOrder,
     );
+
+    store.close();
+  });
+
+  test("caps Review to TODAY_REVIEW_LIMITS, preserves uncapped totalDueRecall, auto-links Reflect source, and parses /review widget links [control:b13-mobile-review-parity] [criterion:B13-REVIEW-1]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    const extraHighlights = Array.from({ length: 12 }, (_, idx) => {
+      const hex = (idx + 1).toString(16).padStart(12, "0");
+      return {
+        id: `10000000-0000-4000-8000-${hex}`,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: `Due highlight ${idx + 1}`,
+        note: null,
+        color: "amber",
+        locationStart: `${idx * 10}`,
+        contentHash: `hash-due-${idx}`,
+        provenance: "document" as const,
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+        convertedFromDocumentId: null,
+        anchor: null,
+        syncSeq: 100 + idx,
+        syncXid: 10,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      };
+    });
+    const extraRediscoverHighlights = Array.from({ length: 8 }, (_, idx) => {
+      const hex = (idx + 50).toString(16).padStart(12, "0");
+      return {
+        id: `20000000-0000-4000-8000-${hex}`,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: `Rediscover highlight ${idx + 1}`,
+        note: null,
+        color: "blue",
+        locationStart: `${200 + idx * 10}`,
+        contentHash: `hash-rediscover-${idx}`,
+        provenance: "document" as const,
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+        convertedFromDocumentId: null,
+        anchor: null,
+        syncSeq: 200 + idx,
+        syncXid: 10,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      };
+    });
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 400,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Parity Essay",
+          author: "Ada",
+          canonicalUrl: "https://example.com/parity",
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [...extraHighlights, ...extraRediscoverHighlights],
+      recallCards: extraHighlights.map((hl, idx) => ({
+        id: `30000000-0000-4000-8000-${(idx + 1).toString(16).padStart(12, "0")}`,
+        spaceId: SPACE_ID,
+        highlightId: hl.id,
+        noteId: null,
+        mode: "qa",
+        front: `Question ${idx + 1}?`,
+        back: `Answer ${idx + 1}`,
+        dueAt: "2026-12-01T00:00:00.000Z",
+        stability: 1,
+        difficulty: 5,
+        elapsedDays: 1,
+        scheduledDays: 1,
+        reps: 1,
+        lapses: 0,
+        state: 2,
+        lastReviewAt: "2026-11-30T00:00:00.000Z",
+        muted: false,
+        syncSeq: 300 + idx,
+        syncXid: 10,
+        createdAt: "2026-11-29T00:00:00.000Z",
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      })),
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [
+        ...extraHighlights,
+        ...extraRediscoverHighlights,
+      ].map((hl, idx) => ({
+        id: `40000000-0000-4000-8000-${(idx + 1).toString(16).padStart(12, "0")}`,
+        spaceId: SPACE_ID,
+        highlightId: hl.id,
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-11-29T00:00:00.000Z",
+        syncSeq: 350 + idx,
+        syncXid: 10,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      })),
+      reviewEvents: [],
+    });
+
+    const session = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261209,
+    });
+    expect(session.authorized).toBe(true);
+    expect(session.recall.length).toBe(10);
+    expect(session.totalDueRecall).toBe(12);
+    expect(session.rediscover.length).toBe(5);
+    expect(session.reflect.length).toBe(3);
+
+    const sourceHighlightId = extraRediscoverHighlights[0]?.id ?? "";
+    const linked = ensureMobileReflectSourceCitation("My reflection.", {
+      kind: "highlight",
+      highlightId: sourceHighlightId,
+    });
+    expect(linked).toContain(
+      `almetia://highlight/${sourceHighlightId}?rel=supports`,
+    );
+    expect(
+      ensureMobileReflectSourceCitation(linked, {
+        kind: "highlight",
+        highlightId: sourceHighlightId,
+      }),
+    ).toBe(linked);
+
+    const saved = saveMobileReflectNote({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      subject: { kind: "highlight", highlightId: sourceHighlightId },
+      title: "Parity Reflect",
+      bodyMarkdown: "Fresh synthesis without manual link.",
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(saved.kind).toBe("ok");
+    if (saved.kind === "ok") {
+      expect(saved.draft.bodyMarkdown).toContain(
+        `almetia://highlight/${sourceHighlightId}?rel=supports`,
+      );
+    }
+
+    expect(
+      parseWidgetExposureDeepLink(
+        `almetia://review?source=widget&subjectKind=highlight&subjectId=${sourceHighlightId}`,
+      ),
+    ).toEqual({
+      source: "widget",
+      subjectKind: "highlight",
+      subjectId: sourceHighlightId,
+    });
+    expect(
+      parseWidgetExposureDeepLink(
+        `almetia://recall?source=widget&subjectKind=highlight&subjectId=${sourceHighlightId}`,
+      ),
+    ).toEqual({
+      source: "widget",
+      subjectKind: "highlight",
+      subjectId: sourceHighlightId,
+    });
 
     store.close();
   });
