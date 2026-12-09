@@ -2039,6 +2039,164 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    for (const blockCase of [
+      {
+        markdown: ["- ~~~md", "  # heading", "  body", "  ~~~", "- tail"].join(
+          "\n",
+        ),
+        legacyPlain: "~~~md\n\nheading\n\nbody\n\n- tail",
+        selection: "heading\n\nbody",
+        expectedExact: "heading\nbody",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  # **heading**",
+          "  _body_",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\nheading\n\nbody\n\n- tail",
+        selection: "heading\n\nbody",
+        expectedExact: "**heading**\n_body_",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  > quote one",
+          "  > quote two",
+          "  body",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\nquote one quote two\n\nbody\n\n- tail",
+        selection: "quote one quote two\n\nbody",
+        expectedExact: "quote one\n> quote two\nbody",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  - first item",
+          "  - second item",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\nfirst item\n\nsecond item\n\n- tail",
+        selection: "first item\n\nsecond item",
+        expectedExact: "first item\n- second item",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  1. first item",
+          "  2. second item",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\nfirst item\n\nsecond item\n\n- tail",
+        selection: "first item\n\nsecond item",
+        expectedExact: "first item\n2. second item",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  first",
+          "  ---",
+          "  second",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\nfirst\n\nsecond\n\n- tail",
+        selection: "first\n\nsecond",
+        expectedExact: "first\n---\nsecond",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  $$",
+          "  x + 1",
+          "  $$",
+          "  after",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\nx + 1\n\nafter\n\n- tail",
+        selection: "x + 1\n\nafter",
+        expectedExact: "x + 1\n$$\nafter",
+      },
+      {
+        markdown: [
+          "- ~~~md",
+          "  ```ts",
+          "  const a = 1;",
+          "  ```",
+          "  after",
+          "  ~~~",
+          "- tail",
+        ].join("\n"),
+        legacyPlain: "~~~md\n\n  const a = 1;\n\nafter\n\n- tail",
+        selection: "  const a = 1;\n\nafter",
+        expectedExact: "const a = 1;\n```\nafter",
+      },
+      {
+        markdown: ["- ~~~md", "  # heading", "  body", "  ~~~"].join("\n"),
+        legacyPlain: "~~~md\n\nheading\n\nbody",
+        selection: "heading\n\nbody",
+        expectedExact: "heading\nbody",
+      },
+    ]) {
+      const projected = projectMarkdownToReaderText(blockCase.markdown);
+      const start = blockCase.legacyPlain.indexOf(blockCase.selection);
+      const legacyAnchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: blockCase.legacyPlain,
+        startOffset: start,
+        endOffset: start + blockCase.selection.length,
+      });
+      expect(legacyAnchor.ok).toBe(true);
+      if (legacyAnchor.ok) {
+        const resolved = resolveHighlightAnchor(
+          projected.plainText,
+          legacyAnchor.value,
+          SNAPSHOT_V1,
+        );
+        expect(resolved.status).toBe("reanchored");
+        if (resolved.status !== "unanchored") {
+          expect(resolved.exact).toBe(blockCase.expectedExact);
+          expect(
+            projected.plainText.slice(resolved.startOffset, resolved.endOffset),
+          ).toBe(blockCase.expectedExact);
+        }
+      }
+    }
+
+    const deletedBlockProseAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior heading\n\nbody after.",
+      startOffset: "Prior ".length,
+      endOffset: "Prior heading\n\nbody".length,
+    });
+    expect(deletedBlockProseAnchor.ok).toBe(true);
+    if (deletedBlockProseAnchor.ok) {
+      const unrelatedBlockCode = projectMarkdownToReaderText(
+        ["~~~md", "Other", "# heading", "body", "aside.", "~~~"].join("\n"),
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedBlockCode.plainText,
+          deletedBlockProseAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          unrelatedBlockCode.plainText,
+          deletedBlockProseAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const truncatedPrefixToken = "x".repeat(48);
     const truncatedPrefixFence = projectMarkdownToReaderText(
       ["- ~~~sh", `  ${truncatedPrefixToken} echo **hello**`, "  ~~~"].join(

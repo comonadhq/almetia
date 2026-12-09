@@ -2951,6 +2951,9 @@ function hasFlattenableWhitespace(text: string): boolean {
 const INLINE_MARKDOWN_TRIGGER_RE =
   /(?<!\\)`|\$|\\[\\`*_{}[\]()#+\-.!>~|]|\[[^\]]*\]\(|<\/?su[bp]>|\*\*|__|~~|\*[^*\s]|_[^_\s]/i;
 
+const LEGACY_BLOCK_MARKDOWN_TRIGGER_RE =
+  /(?:^|\n)[^\S\n]*(?:#{1,6}[^\S\n]+\S|>|[-*+][^\S\n]+\S|\d+[.)][^\S\n]+\S|(?:`{3,}|~{3,})|[-*_][^\S\n]*[-*_][^\S\n]*[-*_]|\$\$)/;
+
 interface TextOffsetMap {
   readonly text: string;
   readonly origStarts: readonly number[];
@@ -3000,81 +3003,411 @@ function buildFlattenedMap(plainText: string): TextOffsetMap | null {
   };
 }
 
+interface OffsetLineEntry {
+  readonly raw: string;
+  readonly start: number;
+  readonly trimmed: string;
+  readonly trimStart: number;
+}
+
+function splitLinesWithOffsets(text: string): {
+  readonly entries: readonly OffsetLineEntry[];
+  readonly rawLines: readonly string[];
+} {
+  const entries: OffsetLineEntry[] = [];
+  const rawLines: string[] = [];
+  let lineStart = 0;
+  while (lineStart <= text.length) {
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const raw = text.slice(lineStart, lineEnd);
+    const trimStart = raw.length - raw.trimStart().length;
+    const trimmed = raw.trim();
+    entries.push({ raw, start: lineStart, trimmed, trimStart });
+    rawLines.push(raw);
+    if (nl === -1) {
+      break;
+    }
+    lineStart = nl + 1;
+  }
+  return { entries, rawLines };
+}
+
 function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
-  if (!INLINE_MARKDOWN_TRIGGER_RE.test(plainText)) {
+  if (
+    !INLINE_MARKDOWN_TRIGGER_RE.test(plainText) &&
+    !LEGACY_BLOCK_MARKDOWN_TRIGGER_RE.test(plainText)
+  ) {
     return null;
   }
+  const { entries: lines, rawLines } = splitLinesWithOffsets(plainText);
   const parts: string[] = [];
   const origStarts: number[] = [];
   const origEnds: number[] = [];
+  let hasEmittedBlock = false;
+  let prevBlockOrigEnd = 0;
   let changedAny = false;
 
-  const separatorRe = /\n[ \t]*\n(?:[ \t]*\n)*/g;
-  let cursor = 0;
-
-  const appendSegment = (segStart: number, segEnd: number): void => {
-    if (segStart >= segEnd) return;
-    const segment = plainText.slice(segStart, segEnd);
-    const hasTrigger = INLINE_MARKDOWN_TRIGGER_RE.test(segment);
-    if (!hasTrigger && !hasFlattenableWhitespace(segment)) {
-      const trimStart = segment.length - segment.trimStart().length;
-      const trimEnd = Math.max(trimStart, segment.trimEnd().length);
-      parts.push(segment.slice(trimStart, trimEnd));
-      for (let i = trimStart; i < trimEnd; i += 1) {
-        const offset = segStart + i;
-        origStarts.push(offset);
-        origEnds.push(offset + 1);
-      }
-      return;
+  const appendBlock = (
+    text: string,
+    starts: readonly number[],
+    ends: readonly number[],
+    fallbackStart: number,
+    fallbackEnd: number,
+  ): void => {
+    if (text.length === 0) return;
+    const firstStart = starts[0] ?? fallbackStart;
+    if (hasEmittedBlock) {
+      const sepStart = prevBlockOrigEnd;
+      const sepEnd = Math.max(sepStart, firstStart);
+      const sepMid = Math.min(sepStart + 1, sepEnd);
+      parts.push("\n\n");
+      origStarts.push(sepStart, sepMid);
+      origEnds.push(sepMid, sepEnd);
     }
-    const flat = flattenSingleLineBreaksWithOffsets(segment);
-    const flatStarts = flat.origStarts.map((o) => segStart + o);
-    const flatEnds = flat.origEnds.map((o) => segStart + o);
-    if (!hasTrigger && !INLINE_MARKDOWN_TRIGGER_RE.test(flat.flattened)) {
-      const trimStart =
-        flat.flattened.length - flat.flattened.trimStart().length;
-      const trimEnd = Math.max(trimStart, flat.flattened.trimEnd().length);
-      parts.push(flat.flattened.slice(trimStart, trimEnd));
-      for (let i = trimStart; i < trimEnd; i += 1) {
-        origStarts.push(flatStarts[i] ?? segStart);
-        origEnds.push(flatEnds[i] ?? segEnd);
-      }
-      return;
+    parts.push(text);
+    for (let i = 0; i < text.length; i += 1) {
+      origStarts.push(starts[i] ?? fallbackStart);
+      origEnds.push(ends[i] ?? fallbackEnd);
     }
-    const projected = projectInlineMarkdown(flat.flattened, {
-      origStarts: flatStarts,
-      origEnds: flatEnds,
-    });
-    if (projected.text !== flat.flattened) {
-      changedAny = true;
-    }
-    parts.push(projected.text);
-    const pStarts = projected.origStarts ?? flatStarts;
-    const pEnds = projected.origEnds ?? flatEnds;
-    for (let i = 0; i < projected.text.length; i += 1) {
-      origStarts.push(pStarts[i] ?? segStart);
-      origEnds.push(pEnds[i] ?? segEnd);
-    }
+    hasEmittedBlock = true;
+    prevBlockOrigEnd = ends[text.length - 1] ?? fallbackEnd;
   };
 
-  let sepMatch = separatorRe.exec(plainText);
-  while (sepMatch !== null) {
-    appendSegment(cursor, sepMatch.index);
-    const sepStart = sepMatch.index;
-    const sepEnd = sepStart + sepMatch[0].length;
-    parts.push("\n\n");
-    origStarts.push(sepStart, sepStart + 1);
-    origEnds.push(sepStart + 1, sepEnd);
-    cursor = sepEnd;
-    sepMatch = separatorRe.exec(plainText);
+  const appendInlineItems = (
+    items: readonly { readonly text: string; readonly start: number }[],
+    blockFallbackStart: number,
+    blockFallbackEnd: number,
+  ): void => {
+    if (items.length === 0) return;
+    if (items.length === 1) {
+      const only = items[0];
+      if (only === undefined || only.text.length === 0) return;
+      if (
+        !INLINE_MARKDOWN_TRIGGER_RE.test(only.text) &&
+        !hasFlattenableWhitespace(only.text)
+      ) {
+        const trimStart = only.text.length - only.text.trimStart().length;
+        const trimEnd = Math.max(trimStart, only.text.trimEnd().length);
+        const sliced = only.text.slice(trimStart, trimEnd);
+        if (sliced.length === 0) return;
+        const starts: number[] = [];
+        const ends: number[] = [];
+        const base = only.start + trimStart;
+        for (let i = 0; i < sliced.length; i += 1) {
+          starts.push(base + i);
+          ends.push(base + i + 1);
+        }
+        appendBlock(sliced, starts, ends, base, base + sliced.length);
+        return;
+      }
+    }
+    const joinedParts: string[] = [];
+    const joinedStarts: number[] = [];
+    const joinedEnds: number[] = [];
+    for (let idx = 0; idx < items.length; idx += 1) {
+      const item = items[idx];
+      if (item === undefined) continue;
+      if (idx > 0) {
+        const prev = items[idx - 1];
+        const gapStart =
+          prev !== undefined ? prev.start + prev.text.length : item.start;
+        joinedParts.push(" ");
+        joinedStarts.push(gapStart);
+        joinedEnds.push(Math.max(gapStart, item.start));
+      }
+      joinedParts.push(item.text);
+      for (let i = 0; i < item.text.length; i += 1) {
+        joinedStarts.push(item.start + i);
+        joinedEnds.push(item.start + i + 1);
+      }
+    }
+    const joined = joinedParts.join("");
+    if (
+      !INLINE_MARKDOWN_TRIGGER_RE.test(joined) &&
+      !hasFlattenableWhitespace(joined)
+    ) {
+      const trimStart = joined.length - joined.trimStart().length;
+      const trimEnd = Math.max(trimStart, joined.trimEnd().length);
+      const sliced = joined.slice(trimStart, trimEnd);
+      appendBlock(
+        sliced,
+        joinedStarts.slice(trimStart, trimEnd),
+        joinedEnds.slice(trimStart, trimEnd),
+        blockFallbackStart,
+        blockFallbackEnd,
+      );
+      return;
+    }
+    const projected = projectInlineMarkdown(joined, {
+      origStarts: joinedStarts,
+      origEnds: joinedEnds,
+    });
+    if (projected.text !== joined) {
+      changedAny = true;
+    }
+    appendBlock(
+      projected.text,
+      projected.origStarts ?? joinedStarts,
+      projected.origEnds ?? joinedEnds,
+      blockFallbackStart,
+      blockFallbackEnd,
+    );
+  };
+
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (line === undefined) break;
+    const { trimmed } = line;
+
+    if (trimmed.length === 0) {
+      index += 1;
+      continue;
+    }
+
+    if (isHorizontalRule(trimmed)) {
+      changedAny = true;
+      index += 1;
+      continue;
+    }
+
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (fenceMatch !== null) {
+      changedAny = true;
+      const fence = fenceMatch[1] ?? "```";
+      const fenceChar = fence[0] ?? "`";
+      const fenceLen = fence.length;
+      const fencePrefix = fenceChar.repeat(fenceLen);
+      const codeChars: string[] = [];
+      const codeStarts: number[] = [];
+      const codeEnds: number[] = [];
+      let prevLineEnd = line.start + line.raw.length;
+      let hasCodeLine = false;
+      index += 1;
+      while (index < lines.length) {
+        const candidate = lines[index];
+        if (candidate === undefined) break;
+        const closeTrimmed = candidate.trimmed;
+        if (
+          closeTrimmed.startsWith(fencePrefix) &&
+          closeTrimmed.replaceAll(fenceChar, "").trim().length === 0
+        ) {
+          index += 1;
+          break;
+        }
+        if (hasCodeLine) {
+          codeChars.push("\n");
+          codeStarts.push(prevLineEnd);
+          codeEnds.push(candidate.start);
+        }
+        for (let i = 0; i < candidate.raw.length; i += 1) {
+          codeChars.push(candidate.raw[i] ?? "");
+          codeStarts.push(candidate.start + i);
+          codeEnds.push(candidate.start + i + 1);
+        }
+        prevLineEnd = candidate.start + candidate.raw.length;
+        hasCodeLine = true;
+        index += 1;
+      }
+      const rawCode = codeChars.join("");
+      const codeText = rawCode.trimEnd();
+      if (codeText.length > 0) {
+        appendBlock(
+          codeText,
+          codeStarts.slice(0, codeText.length),
+          codeEnds.slice(0, codeText.length),
+          line.start,
+          prevLineEnd,
+        );
+      }
+      continue;
+    }
+
+    if (trimmed === "$$") {
+      const closingIdx = findClosingDisplayMathIndex(rawLines, index);
+      if (closingIdx !== -1) {
+        changedAny = true;
+        const mathChars: string[] = [];
+        const mathStarts: number[] = [];
+        const mathEnds: number[] = [];
+        let prevEnd = line.start + line.raw.length;
+        for (let scan = index + 1; scan < closingIdx; scan += 1) {
+          const entry = lines[scan];
+          if (entry === undefined) continue;
+          if (scan > index + 1) {
+            mathChars.push("\n");
+            mathStarts.push(prevEnd);
+            mathEnds.push(entry.start);
+          }
+          for (let i = 0; i < entry.raw.length; i += 1) {
+            mathChars.push(entry.raw[i] ?? "");
+            mathStarts.push(entry.start + i);
+            mathEnds.push(entry.start + i + 1);
+          }
+          prevEnd = entry.start + entry.raw.length;
+        }
+        const joinedMath = mathChars.join("");
+        const mStart = joinedMath.length - joinedMath.trimStart().length;
+        const mEnd = Math.max(mStart, joinedMath.trimEnd().length);
+        const mathBody = joinedMath.slice(mStart, mEnd);
+        index = closingIdx + 1;
+        if (mathBody.length > 0) {
+          appendBlock(
+            mathBody,
+            mathStarts.slice(mStart, mEnd),
+            mathEnds.slice(mStart, mEnd),
+            line.start,
+            prevEnd,
+          );
+        }
+        continue;
+      }
+    }
+
+    const singleLineMathMatch = /^\$\$([^\n$]+?)\$\$$/.exec(trimmed);
+    if (singleLineMathMatch !== null) {
+      changedAny = true;
+      const innerRaw = singleLineMathMatch[1] ?? "";
+      const mStart = innerRaw.length - innerRaw.trimStart().length;
+      const mEnd = Math.max(mStart, innerRaw.trimEnd().length);
+      const mathBody = innerRaw.slice(mStart, mEnd);
+      const base = line.start + line.trimStart + 2 + mStart;
+      index += 1;
+      if (mathBody.length > 0) {
+        const starts: number[] = [];
+        const ends: number[] = [];
+        for (let i = 0; i < mathBody.length; i += 1) {
+          starts.push(base + i);
+          ends.push(base + i + 1);
+        }
+        appendBlock(mathBody, starts, ends, base, base + mathBody.length);
+      }
+      continue;
+    }
+
+    const headingMatch = /^(#{1,6}\s+)([\s\S]+)$/.exec(trimmed);
+    if (headingMatch !== null) {
+      changedAny = true;
+      const prefixLen = (headingMatch[1] ?? "# ").length;
+      const rawHeading = (headingMatch[2] ?? "").replace(/(?:^|\s+)#+\s*$/, "");
+      const bodyStart = line.start + line.trimStart + prefixLen;
+      appendInlineItems(
+        [{ text: rawHeading, start: bodyStart }],
+        bodyStart,
+        line.start + line.raw.length,
+      );
+      index += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith(">")) {
+      changedAny = true;
+      const quoteItems: { readonly text: string; readonly start: number }[] =
+        [];
+      const blockStart = line.start;
+      let blockEnd = line.start + line.raw.length;
+      while (index < lines.length) {
+        const entry = lines[index];
+        if (entry === undefined || !entry.trimmed.startsWith(">")) {
+          break;
+        }
+        const markerMatch = /^>+\s?/.exec(entry.trimmed);
+        const markerLen = markerMatch !== null ? markerMatch[0].length : 1;
+        const afterMarker = entry.trimmed.slice(markerLen);
+        const innerLead = afterMarker.length - afterMarker.trimStart().length;
+        const stripped = afterMarker.trim();
+        if (stripped.length > 0) {
+          quoteItems.push({
+            text: stripped,
+            start: entry.start + entry.trimStart + markerLen + innerLead,
+          });
+        }
+        blockEnd = entry.start + entry.raw.length;
+        index += 1;
+      }
+      appendInlineItems(quoteItems, blockStart, blockEnd);
+      continue;
+    }
+
+    const unorderedMatch = /^([-*+]\s+)([\s\S]+)$/.exec(trimmed);
+    if (unorderedMatch !== null) {
+      changedAny = true;
+      const prefixLen = (unorderedMatch[1] ?? "- ").length;
+      const bodyStart = line.start + line.trimStart + prefixLen;
+      appendInlineItems(
+        [{ text: unorderedMatch[2] ?? "", start: bodyStart }],
+        bodyStart,
+        line.start + line.raw.length,
+      );
+      index += 1;
+      continue;
+    }
+
+    const orderedMatch = /^(\d+[.)]\s+)([\s\S]+)$/.exec(trimmed);
+    if (orderedMatch !== null) {
+      changedAny = true;
+      const prefixLen = (orderedMatch[1] ?? "1. ").length;
+      const bodyStart = line.start + line.trimStart + prefixLen;
+      appendInlineItems(
+        [{ text: orderedMatch[2] ?? "", start: bodyStart }],
+        bodyStart,
+        line.start + line.raw.length,
+      );
+      index += 1;
+      continue;
+    }
+
+    const paragraphItems: { readonly text: string; readonly start: number }[] =
+      [];
+    const blockStart = line.start;
+    let blockEnd = line.start + line.raw.length;
+    while (index < lines.length) {
+      const entry = lines[index];
+      if (entry === undefined) break;
+      const current = entry.trimmed;
+      const startsClosedDisplayMath =
+        current === "$$" && findClosingDisplayMathIndex(rawLines, index) !== -1;
+      if (
+        current.length === 0 ||
+        isHorizontalRule(current) ||
+        /^(`{3,}|~{3,})/.test(current) ||
+        startsClosedDisplayMath ||
+        /^\$\$[^\n$]+?\$\$$/.test(current) ||
+        /^#{1,6}\s+/.test(current) ||
+        current.startsWith(">") ||
+        /^[-*+]\s+/.test(current) ||
+        /^\d+[.)]\s+/.test(current)
+      ) {
+        break;
+      }
+      paragraphItems.push({
+        text: current,
+        start: entry.start + entry.trimStart,
+      });
+      blockEnd = entry.start + entry.raw.length;
+      index += 1;
+    }
+    if (paragraphItems.length === 0) {
+      paragraphItems.push({
+        text: trimmed,
+        start: line.start + line.trimStart,
+      });
+      blockEnd = line.start + line.raw.length;
+      index += 1;
+    }
+    appendInlineItems(paragraphItems, blockStart, blockEnd);
   }
-  appendSegment(cursor, plainText.length);
 
   if (!changedAny) {
     return null;
   }
+  const migratedText = parts.join("");
+  if (migratedText === plainText) {
+    return null;
+  }
   return {
-    text: parts.join(""),
+    text: migratedText,
     origStarts,
     origEnds,
   };
