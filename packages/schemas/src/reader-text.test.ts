@@ -931,6 +931,59 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("exact");
     }
 
+    const parentListAfterNestedChild = projectMarkdownToReaderText(
+      [
+        "10. parent",
+        "",
+        "    - child",
+        "",
+        "    ~~~ts",
+        "    const value = 1;",
+        "    ~~~",
+        "",
+        "Tail",
+      ].join("\n"),
+    );
+    expect(
+      parentListAfterNestedChild.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "parent" },
+      { kind: "list_item", language: undefined, text: "child" },
+      { kind: "code", language: "ts", text: "const value = 1;" },
+      { kind: "paragraph", language: undefined, text: "Tail" },
+    ]);
+
+    const nestedMarkerIndentedCode = projectMarkdownToReaderText(
+      ["- -     ~~~", "        code", "        ~~~", "", "Tail"].join("\n"),
+    );
+    expect(
+      nestedMarkerIndentedCode.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "code", text: "~~~\ncode\n~~~" },
+      { kind: "paragraph", text: "Tail" },
+    ]);
+
+    const listIndentedCodeContinuation = projectMarkdownToReaderText(
+      ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
+    );
+    expect(
+      listIndentedCodeContinuation.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", text: "intro" },
+      { kind: "code", text: "code\n~~~" },
+      { kind: "paragraph", text: "Tail" },
+    ]);
+
     const legacyPlainText7397a2a =
       "first\n\n~~~html\n\n<title>\n\n- last\n\nSee ![A](https://example.com/feed.png).";
     for (const [passage, expectedText] of [
