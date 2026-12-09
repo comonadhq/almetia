@@ -317,6 +317,67 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       },
     ]);
 
+    const invalidSourceOps: unknown[] = [];
+    for (const [idx, rawText] of [
+      "Note mentioning https://exam\uFF0Fple.com/article in prose.",
+      "Note mentioning https://a\u200Db.com/article in prose.",
+      "Note mentioning https://xn--a.example.com/a in prose.",
+    ].entries()) {
+      const opId = `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa1${idx}`;
+      const res = await saveSharedContent({
+        payload: {
+          kind: "text",
+          rawText,
+        },
+        idempotencyKey: opId,
+        store,
+        apiBaseUrl: "https://api.almetia.test",
+        authToken: "jwt-ok",
+        userId: "user-android",
+        spaceId: SPACE_A,
+        fetchFn: async (_input, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          invalidSourceOps.push(...body.ops);
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  clientOpId: opId,
+                  kind: "highlight.standalone.create",
+                  status: "applied",
+                  replayed: false,
+                  entityId: `99999999-9999-4999-8999-99999999991${idx}`,
+                },
+              ],
+              serverTime: "2026-12-09T12:00:00.000Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      expect(res.mode).toBe("uploaded");
+    }
+    expect(invalidSourceOps).toEqual([
+      {
+        clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10",
+        kind: "highlight.standalone.create",
+        text: "Note mentioning https://exam\uFF0Fple.com/article in prose.",
+        provenance: "unverified",
+      },
+      {
+        clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11",
+        kind: "highlight.standalone.create",
+        text: "Note mentioning https://a\u200Db.com/article in prose.",
+        provenance: "unverified",
+      },
+      {
+        clientOpId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12",
+        kind: "highlight.standalone.create",
+        text: "Note mentioning https://xn--a.example.com/a in prose.",
+        provenance: "unverified",
+      },
+    ]);
+
     const shareScreenSource = readFileSync(
       path.resolve(import.meta.dir, "../../app/share.tsx"),
       "utf8",

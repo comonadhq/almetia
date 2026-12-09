@@ -511,7 +511,11 @@ export async function saveSharedContent(
       options.payload.sourceUrl.trim().length > 0
         ? parseBareHttpUrl(options.payload.sourceUrl)
         : null;
-    const attributedUrl = classified.sourceUrl ?? fallbackSourceUrl;
+    const rawAttributedUrl = classified.sourceUrl ?? fallbackSourceUrl;
+    const attributedUrl =
+      rawAttributedUrl !== null && z.url().safeParse(rawAttributedUrl).success
+        ? rawAttributedUrl
+        : null;
     candidateOp = {
       clientOpId: opId,
       kind: "highlight.standalone.create",
