@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { saveMobileNoteDraft } from "./mobile-notes";
 import {
   filterAvailableProjectDocuments,
   formatBrainStatusLabel,
@@ -370,6 +371,28 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
       query: "roadmap",
     });
     expect(editedProjectSearch.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
+
+    const discardedSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Discarded",
+    });
+    expect(discardedSearch.documents).toEqual([]);
+
+    const savedNote = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Offline Synthesis Draft",
+      bodyMarkdown: "Unique synthesis note keyword.",
+      createdAtIso: NOW_ISO,
+    });
+    expect(savedNote.kind).toBe("ok");
+    const noteSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "synthesis note keyword",
+    });
+    expect(noteSearch.notes.map((n) => n.title)).toEqual([
+      "Offline Synthesis Draft",
+    ]);
 
     const twelveDocs = Array.from({ length: 12 }, (_, idx) => ({
       id: `doc-${idx + 1}`,

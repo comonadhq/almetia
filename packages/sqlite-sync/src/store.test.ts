@@ -5260,6 +5260,12 @@ describe("@almetia/sqlite-sync", () => {
     expect(percentHits.notes.map((n) => n.id)).toEqual(["note-1"]);
     expect(percentHits.projects.map((p) => p.id)).toEqual(["proj-1"]);
 
+    const underscoreHits = store.searchLocalSpace("100_");
+    expect(underscoreHits.documents).toEqual([]);
+    expect(underscoreHits.highlights).toEqual([]);
+    expect(underscoreHits.notes).toEqual([]);
+    expect(underscoreHits.projects).toEqual([]);
+
     expect(store.searchLocalSpace("   ")).toEqual({
       documents: [],
       highlights: [],
