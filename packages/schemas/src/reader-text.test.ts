@@ -1775,6 +1775,91 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const multiBlankFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  foo", "", "", "  bar", "  ~~~", "- tail"].join("\n"),
+    );
+    const legacyMultiBlankAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\nfoo\n\nbar\n\n- tail",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\nfoo\n\nbar".length,
+    });
+    expect(legacyMultiBlankAnchor.ok).toBe(true);
+    if (legacyMultiBlankAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        multiBlankFence.plainText,
+        legacyMultiBlankAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe("foo\n\n\nbar".length);
+        expect(resolved.exact).toBe("foo\n\n\nbar");
+      }
+    }
+
+    const indentedBlankFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  foo", "", "    bar", "  ~~~", "- tail"].join("\n"),
+    );
+    if (legacyMultiBlankAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        indentedBlankFence.plainText,
+        legacyMultiBlankAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe("foo\n\n  bar".length);
+        expect(resolved.exact).toBe("foo\n\n  bar");
+      }
+    }
+
+    const soleMultiBlankFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  foo", "", "", "  bar", "  ~~~"].join("\n"),
+    );
+    const legacySoleMultiBlankAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\nfoo\n\nbar",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\nfoo\n\nbar".length,
+    });
+    expect(legacySoleMultiBlankAnchor.ok).toBe(true);
+    if (legacySoleMultiBlankAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        soleMultiBlankFence.plainText,
+        legacySoleMultiBlankAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe("foo\n\n\nbar".length);
+        expect(resolved.exact).toBe("foo\n\n\nbar");
+      }
+    }
+
+    const deletedMultiBlankAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior foo\n\nbar after.",
+      startOffset: 6,
+      endOffset: 14,
+    });
+    expect(deletedMultiBlankAnchor.ok).toBe(true);
+    if (deletedMultiBlankAnchor.ok) {
+      const unrelatedMultiBlank = projectMarkdownToReaderText(
+        "~~~\nOther foo\n\n\nbar aside.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedMultiBlank.plainText,
+          deletedMultiBlankAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const inlineCodeVsProseHello = projectMarkdownToReaderText(
       ["- ~~~sh", "  echo **hello**", "  ~~~", "", "hello"].join("\n"),
     );

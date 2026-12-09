@@ -2546,11 +2546,9 @@ function flattenSingleLineBreaksWithOffsets(input: string): {
         origStarts.push(runStart);
         origEnds.push(i);
       } else {
-        for (let k = runStart; k < i; k += 1) {
-          chars.push(input[k] ?? "");
-          origStarts.push(k);
-          origEnds.push(k + 1);
-        }
+        chars.push("\n", "\n");
+        origStarts.push(runStart, runStart + 1);
+        origEnds.push(runStart + 1, i);
       }
       continue;
     }
@@ -2593,6 +2591,9 @@ function hasFlattenableWhitespace(text: string): boolean {
         return true;
       }
       if (newlines === 0 && (hasTab || i - runStart > 1)) {
+        return true;
+      }
+      if (newlines >= 2 && (newlines > 2 || i - runStart > 2)) {
         return true;
       }
       continue;
@@ -2949,12 +2950,13 @@ export function resolveHighlightAnchor(
   let inlineMigrated: TextOffsetMap | null = null;
   if (!hasPerfectDirectCandidate) {
     const exactCanFlatten =
-      anchor.exact.includes(" ") && /[\p{L}\p{N}]/u.test(anchor.exact);
+      (anchor.exact.includes(" ") || anchor.exact.includes("\n\n")) &&
+      /[\p{L}\p{N}]/u.test(anchor.exact);
     const projectedCanFlatten =
       projectedExact !== null &&
       projectedExact.length > 0 &&
       projectedExact !== anchor.exact &&
-      projectedExact.includes(" ") &&
+      (projectedExact.includes(" ") || projectedExact.includes("\n\n")) &&
       /[\p{L}\p{N}]/u.test(projectedExact);
 
     if (exactCanFlatten || projectedCanFlatten) {
