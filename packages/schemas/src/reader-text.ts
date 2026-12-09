@@ -2585,7 +2585,7 @@ export function resolveHighlightAnchor(
       if (splitsLeadingWord || splitsTrailingWord) {
         continue;
       }
-      if (usedProjectedFallback && !contextHasWordChar) {
+      if (!contextHasWordChar) {
         const prefixEffectivelyEmpty =
           anchor.prefix.length === 0 ||
           (strippedFencePrefix.length === 0 &&

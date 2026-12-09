@@ -1428,6 +1428,30 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const deletedProseFlattenedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: projectMarkdownToReaderText("- removed words").plainText,
+      startOffset: 0,
+      endOffset: "removed words".length,
+    });
+    expect(deletedProseFlattenedAnchor.ok).toBe(true);
+    if (deletedProseFlattenedAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          "Some removed\nwords remain.",
+          deletedProseFlattenedAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          "Some removed  words remain.",
+          deletedProseFlattenedAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const listIndentedCodeContinuation = projectMarkdownToReaderText(
       ["- intro", "", "      code", "      ~~~", "", "Tail"].join("\n"),
     );
