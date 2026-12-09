@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "specs": ["formal/experience-close-contract.md"],
+  "tests": ["tooling/experience-close.test.ts"],
+  "links": [
+    {
+      "criterion": "EXPERIENCE-CLOSE-1",
+      "controls": ["experience-plan-closed"]
+    }
+  ]
+}
