@@ -156,6 +156,11 @@ export type BeginShareSubmitResult<TPayload> =
 export type ShareSubmitOutcome =
   "succeeded" | "failed_retryable" | "failed_terminal";
 
+export interface FinishShareSubmitResult {
+  readonly shouldResetIntent: boolean;
+  readonly appliesToCurrentIntent: boolean;
+}
+
 export interface ShareIntentGuard<TPayload = unknown> {
   readonly shouldHydrateDraft: (fingerprint: string | null) => boolean;
   readonly shouldNavigateToShare: (
@@ -169,10 +174,13 @@ export interface ShareIntentGuard<TPayload = unknown> {
     payload: TPayload,
   ) => BeginShareSubmitResult<TPayload>;
   readonly cacheActivePayload: (payload: TPayload) => void;
-  readonly finishSubmit: (outcome: ShareSubmitOutcome) => {
+  readonly finishSubmit: (
+    outcome: ShareSubmitOutcome,
+    currentIntentFingerprint?: string | null,
+  ) => FinishShareSubmitResult;
+  readonly cancelDraft: (currentIntentFingerprint?: string | null) => {
     readonly shouldResetIntent: boolean;
   };
-  readonly cancelDraft: () => { readonly shouldResetIntent: boolean };
   readonly isInFlight: () => boolean;
   readonly hasPendingRetry: () => boolean;
 }
@@ -191,13 +199,13 @@ export function createShareIntentGuard<
 
   return {
     shouldHydrateDraft(fingerprint) {
+      if (inFlight || activeSubmit !== null) {
+        return false;
+      }
       if (fingerprint === null || fingerprint === lastHydratedFingerprint) {
         return false;
       }
       lastHydratedFingerprint = fingerprint;
-      if (activeSubmit !== null && activeSubmit.fingerprint !== fingerprint) {
-        activeSubmit = null;
-      }
       return true;
     },
     shouldNavigateToShare(fingerprint, currentPathname) {
@@ -234,29 +242,42 @@ export function createShareIntentGuard<
         payload,
       };
     },
-    finishSubmit(outcome) {
+    finishSubmit(outcome, currentIntentFingerprint) {
+      const submittedFingerprint = activeSubmit?.fingerprint ?? null;
+      const appliesToCurrentIntent =
+        currentIntentFingerprint === undefined ||
+        currentIntentFingerprint === submittedFingerprint;
       inFlight = false;
       switch (outcome) {
         case "succeeded":
           activeSubmit = null;
           lastHydratedFingerprint = null;
-          return { shouldResetIntent: true };
+          return {
+            shouldResetIntent: appliesToCurrentIntent,
+            appliesToCurrentIntent,
+          };
         case "failed_retryable":
-          return { shouldResetIntent: false };
+          return { shouldResetIntent: false, appliesToCurrentIntent };
         case "failed_terminal":
           activeSubmit = null;
-          return { shouldResetIntent: false };
+          return { shouldResetIntent: false, appliesToCurrentIntent };
         default: {
           const exhaustive: never = outcome;
           return exhaustive;
         }
       }
     },
-    cancelDraft() {
+    cancelDraft(currentIntentFingerprint) {
+      const activeFingerprint =
+        activeSubmit?.fingerprint ?? lastHydratedFingerprint;
+      const shouldResetIntent =
+        currentIntentFingerprint === undefined ||
+        currentIntentFingerprint === null ||
+        currentIntentFingerprint === activeFingerprint;
       inFlight = false;
       activeSubmit = null;
       lastHydratedFingerprint = null;
-      return { shouldResetIntent: true };
+      return { shouldResetIntent };
     },
     isInFlight() {
       return inFlight;

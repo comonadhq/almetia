@@ -194,7 +194,10 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(minted).toBe(1);
 
     const retryFinish = guard.finishSubmit("failed_retryable");
-    expect(retryFinish).toEqual({ shouldResetIntent: false });
+    expect(retryFinish).toEqual({
+      shouldResetIntent: false,
+      appliesToCurrentIntent: true,
+    });
     expect(guard.hasPendingRetry()).toBe(true);
 
     const retryAttempt = guard.beginSubmit(fp, mintKey, editedPayload);
@@ -206,7 +209,10 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(minted).toBe(1);
 
     const successFinish = guard.finishSubmit("succeeded");
-    expect(successFinish).toEqual({ shouldResetIntent: true });
+    expect(successFinish).toEqual({
+      shouldResetIntent: true,
+      appliesToCurrentIntent: true,
+    });
     expect(guard.hasPendingRetry()).toBe(false);
 
     guard.clearNavigation();
@@ -227,6 +233,87 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     );
     expect(shareSource).toContain("guard.cacheActivePayload(");
     expect(shareSource).toContain("submitted.bytes ??");
+    expect(shareSource).toContain("intentFingerprintRef.current");
+  });
+
+  test("[criterion:B14-ANDROID-1] keeps in-flight and retry-pending submissions bound to their originating intent when a second Android share arrives", () => {
+    const guard = createShareIntentGuard<{
+      readonly label: string;
+      readonly bytes: Uint8Array | null;
+    }>();
+    const fpA = buildShareIntentFingerprint({
+      type: "weburl",
+      webUrl: "https://example.com/share-a",
+    });
+    const fpB = buildShareIntentFingerprint({
+      type: "weburl",
+      webUrl: "https://example.com/share-b",
+    });
+    const fpC = buildShareIntentFingerprint({
+      type: "weburl",
+      webUrl: "https://example.com/share-c",
+    });
+
+    let seq = 0;
+    const mintKey = () => `key-${++seq}`;
+    const bytesA = makeValidPng(4, 4);
+    const bytesB = makeValidPng(6, 6);
+
+    expect(guard.shouldHydrateDraft(fpA)).toBe(true);
+    const startA = guard.beginSubmit(fpA, mintKey, {
+      label: "A",
+      bytes: null,
+    });
+    expect(startA.ok).toBe(true);
+    guard.cacheActivePayload({ label: "A", bytes: bytesA });
+
+    expect(guard.shouldHydrateDraft(fpB)).toBe(false);
+
+    const doneA = guard.finishSubmit("succeeded", fpB);
+    expect(doneA).toEqual({
+      shouldResetIntent: false,
+      appliesToCurrentIntent: false,
+    });
+    expect(guard.shouldHydrateDraft(fpB)).toBe(true);
+
+    const startB = guard.beginSubmit(fpB, mintKey, {
+      label: "B",
+      bytes: null,
+    });
+    expect(startB).toEqual({
+      ok: true,
+      idempotencyKey: "key-2",
+      payload: { label: "B", bytes: null },
+    });
+    guard.cacheActivePayload({ label: "B", bytes: bytesB });
+
+    expect(guard.shouldHydrateDraft(fpC)).toBe(false);
+    const failB = guard.finishSubmit("failed_retryable", fpC);
+    expect(failB).toEqual({
+      shouldResetIntent: false,
+      appliesToCurrentIntent: false,
+    });
+    expect(guard.hasPendingRetry()).toBe(true);
+    expect(guard.shouldHydrateDraft(fpC)).toBe(false);
+
+    const retryB = guard.beginSubmit(fpB, mintKey, {
+      label: "Mutated",
+      bytes: null,
+    });
+    expect(retryB).toEqual({
+      ok: true,
+      idempotencyKey: "key-2",
+      payload: { label: "B", bytes: bytesB },
+    });
+    expect(guard.finishSubmit("failed_retryable", fpC)).toEqual({
+      shouldResetIntent: false,
+      appliesToCurrentIntent: false,
+    });
+
+    expect(guard.cancelDraft(fpC)).toEqual({ shouldResetIntent: false });
+    expect(guard.hasPendingRetry()).toBe(false);
+    expect(guard.shouldHydrateDraft(fpC)).toBe(true);
+    expect(guard.cancelDraft(fpC)).toEqual({ shouldResetIntent: true });
   });
 
   test("[criterion:B14-ANDROID-1] saves passages with URLs via sync.push, queues offline on 503, and uploads images via media doors plus captures.image", async () => {

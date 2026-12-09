@@ -2,7 +2,7 @@ import { createClientOpId } from "@almetia/sqlite-sync";
 import { File } from "expo-file-system";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useShareIntentContext } from "expo-share-intent";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   Pressable,
@@ -230,6 +230,7 @@ export default function ShareExtensionScreen() {
     useShareIntentContext();
 
   const [guard] = useState(() => createShareIntentGuard<SubmittedShareDraft>());
+  const [draftFingerprint, setDraftFingerprint] = useState<string | null>(null);
   const [rawText, setRawText] = useState(
     typeof params.url === "string" ? params.url : "",
   );
@@ -248,6 +249,12 @@ export default function ShareExtensionScreen() {
     () => (hasShareIntent ? buildShareIntentFingerprint(shareIntent) : null),
     [hasShareIntent, shareIntent],
   );
+  const intentFingerprintRef = useRef<string | null>(intentFingerprint);
+  const hasShareIntentRef = useRef<boolean>(hasShareIntent);
+  useLayoutEffect(() => {
+    intentFingerprintRef.current = intentFingerprint;
+    hasShareIntentRef.current = hasShareIntent;
+  }, [hasShareIntent, intentFingerprint]);
   const activeProjects = useMemo(
     () => readTrustedActiveProjects(session?.user.id ?? null),
     [session?.user.id],
@@ -262,6 +269,7 @@ export default function ShareExtensionScreen() {
       return;
     }
     const draft = extractSharedIntentDraft(shareIntent);
+    setDraftFingerprint(intentFingerprint);
     setStatus(null);
     setRetryLocked(false);
     if (draft.kind === "image") {
@@ -287,15 +295,28 @@ export default function ShareExtensionScreen() {
       setNoteOrCaption("");
       setSourceUrl(draft.sourceUrl);
     }
-  }, [guard, hasShareIntent, intentFingerprint, shareIntent]);
+  }, [
+    guard,
+    hasShareIntent,
+    intentFingerprint,
+    retryLocked,
+    saving,
+    shareIntent,
+  ]);
 
   function handleCancel() {
     if (saving) {
       return;
     }
-    const { shouldResetIntent } = guard.cancelDraft();
+    const { shouldResetIntent } = guard.cancelDraft(
+      intentFingerprintRef.current,
+    );
+    setDraftFingerprint(null);
     setRetryLocked(false);
-    if (shouldResetIntent && hasShareIntent) {
+    if (!shouldResetIntent) {
+      return;
+    }
+    if (hasShareIntentRef.current) {
       resetShareIntent();
     }
     if (router.canGoBack()) {
@@ -325,7 +346,7 @@ export default function ShareExtensionScreen() {
             projectId: selectedProjectId,
           };
     const started = guard.beginSubmit(
-      intentFingerprint,
+      draftFingerprint,
       createClientOpId,
       currentDraft,
     );
@@ -373,15 +394,21 @@ export default function ShareExtensionScreen() {
         userId: currentSession?.user.id ?? null,
       });
 
-      const { shouldResetIntent } = guard.finishSubmit(
+      const finished = guard.finishSubmit(
         classifySubmitOutcome(result),
+        intentFingerprintRef.current,
       );
-      if (shouldResetIntent && hasShareIntent) {
-        resetShareIntent();
+      if (finished.shouldResetIntent) {
+        setDraftFingerprint(null);
+        if (hasShareIntentRef.current) {
+          resetShareIntent();
+        }
       }
-      setStatus(formatSaveOutcome(result));
+      if (finished.appliesToCurrentIntent || guard.hasPendingRetry()) {
+        setStatus(formatSaveOutcome(result));
+      }
     } catch (err) {
-      guard.finishSubmit("failed_retryable");
+      guard.finishSubmit("failed_retryable", intentFingerprintRef.current);
       setStatus({
         tone: "error",
         text: err instanceof Error ? err.message : "Could not capture share",
