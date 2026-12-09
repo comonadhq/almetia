@@ -1,0 +1,291 @@
+{
+  "version": 1,
+  "change": "b13-s1",
+  "base": "47f74b183a529167e446880539f81f6a5bdb1084",
+  "scope": [
+    { "path": ".astack/proof/*", "obligation": "B13-DATA-1" },
+    { "path": "apps/mobile/app/*", "obligation": "B13-NAV-1" },
+    { "path": "apps/mobile/app/(tabs)/*", "obligation": "B13-NAV-1" },
+    { "path": "apps/mobile/app/document/*", "obligation": "B13-MEDIA-2" },
+    { "path": "apps/mobile/app/notes/*", "obligation": "B13-MD-2" },
+    { "path": "apps/mobile/app/projects/*", "obligation": "B13-NAV-1" },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/ios/*",
+      "obligation": "B13-MEDIA-2"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/src/*",
+      "obligation": "B13-MEDIA-2"
+    },
+    { "path": "apps/mobile/package.json", "obligation": "B13-THEME-1" },
+    {
+      "path": "apps/mobile/src/components/FailedSyncBanner.tsx",
+      "obligation": "B13-THEME-1"
+    },
+    {
+      "path": "apps/mobile/src/components/markdown/*",
+      "obligation": "B13-MD-1"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/*",
+      "obligation": "B13-MEDIA-2"
+    },
+    { "path": "apps/mobile/src/editor-webview/*", "obligation": "B13-MD-2" },
+    { "path": "apps/mobile/src/lib/auth/*", "obligation": "B13-MEDIA-1" },
+    { "path": "apps/mobile/src/lib/local-db.ts", "obligation": "B13-MEDIA-1" },
+    {
+      "path": "apps/mobile/src/lib/mobile-media*",
+      "obligation": "B13-MEDIA-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity*",
+      "obligation": "B13-DATA-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-review*",
+      "obligation": "B13-REVIEW-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-space-view.ts",
+      "obligation": "B13-MEDIA-1"
+    },
+    { "path": "apps/mobile/src/lib/navigation*", "obligation": "B13-NAV-1" },
+    {
+      "path": "apps/mobile/src/lib/sync-active-space.ts",
+      "obligation": "B13-MEDIA-1"
+    },
+    { "path": "bun.lock", "obligation": "B13-MEDIA-1" },
+    { "path": "docs/plans/almetia-experience/*", "obligation": "B13-DATA-1" },
+    { "path": "formal/B13MobileParity*", "obligation": "B13-MEDIA-1" },
+    { "path": "formal/b13-mobile-parity*", "obligation": "B13-MEDIA-1" },
+    { "path": "package.json", "obligation": "B13-THEME-1" },
+    { "path": "packages/sqlite-sync/src/*", "obligation": "B13-DATA-1" },
+    { "path": "tooling/ci/*", "obligation": "B13-NAV-1" },
+    { "path": "tooling/mobile-editor-bundle*", "obligation": "B13-MD-2" },
+    { "path": "tooling/ui-tokens.test.ts", "obligation": "B13-THEME-1" }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/mobile/src/lib/mobile-media.ts",
+      "symbol": "ensureDocumentMediaCached"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Document Media",
+      "Highlight",
+      "Project",
+      "Evergreen Note",
+      "Review Event"
+    ],
+    "invariants": [
+      {
+        "name": "Local cached media files on disk belong strictly to the active Space and are purged completely on sign-out or Space switch",
+        "modelRef": "TenantMediaIsolation"
+      },
+      {
+        "name": "Native Reader Highlights anchor only after mapping UITextView NSTextAttachment UTF-16 ranges back to plainText offsets",
+        "modelRef": "HighlightOffsetsRequireAttachmentMapping"
+      },
+      {
+        "name": "Offline WebView Tiptap WYSIWYG editor mounts only from a deterministic drift-checked local bundle with zero network loads",
+        "modelRef": "OfflineEditorRequiresVerifiedBundle"
+      },
+      {
+        "name": "Saving a mobile Reflect note always inserts or preserves a canonical source citation link to the source Highlight or Note",
+        "modelRef": "ReflectSaveRequiresSourceLink"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D4"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D5"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b13-mobile-parity-links.json",
+      "criteria": [
+        "B13-DATA-1",
+        "B13-REVIEW-1",
+        "B13-NAV-1",
+        "B13-THEME-1",
+        "B13-MEDIA-1",
+        "B13-MEDIA-2",
+        "B13-MD-1",
+        "B13-MD-2"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "NativeReaderMediaSlotProp",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-media.ts",
+          "symbol": "NativeReaderMediaSlotProp"
+        }
+      },
+      {
+        "name": "EnsureDocumentMediaCachedResult",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-media.ts",
+          "symbol": "EnsureDocumentMediaCachedResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "buildNativeReaderMediaProps",
+        "from": "NativeReaderMediaSlotProp",
+        "to": "NativeReaderMediaSlotProp",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-media.ts",
+          "symbol": "buildNativeReaderMediaProps"
+        },
+        "effects": []
+      },
+      {
+        "name": "computeAspectPlaceholderHeight",
+        "from": "NativeReaderMediaSlotProp",
+        "to": "NativeReaderMediaSlotProp",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-media.ts",
+          "symbol": "computeAspectPlaceholderHeight"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Side-channel Reader media props and ReaderAttachmentOffsetMapper keep every Highlight UTF-16 offset byte-identical to plainText across cached and evicted image states while purging all tenant media files on wipe or Space switch.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b13-reader-media"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b13-mobile-markdown"
+      }
+    ],
+    "typedWitness": "apps/mobile/src/lib/mobile-media.ts"
+  },
+  "abstraction": {
+    "hides": "Expo FileSystem path management, signed URL batch resolution, content-hash file deduplication, UITextView NSTextAttachment insertion ordering, MDAST GFM tree traversal, and offline WebView Tiptap v3 message serialization.",
+    "callersKnow": [
+      "ensureDocumentMediaCached resolves /v1/media/resolve in batches of 100, persists files into document_media_cache, drains pending_media_deletes, and purges all files on sign-out or Space switch.",
+      "AlmetiaReaderTextView inserts U+FFFC NSTextAttachments at slot.anchorOffset without mutating plainText and converts every selection back via ReaderAttachmentOffsetMapper.",
+      "Mobile screens use 5 Geist light/dark tabs with zero hardcoded non-sepia hex colors, hide brain_status=none pills, preserve almetia://recall widget links, and pass lint:react-doctor.",
+      "MobileMarkdownContent renders GFM, Cloze, almetia://, and almetia-media: natively, and MobileMarkdownEditor boots a drift-checked offline Tiptap v3 WebView bundle with Raw toggle and lossy guards."
+    ],
+    "deletionTest": "Removing ReaderAttachmentOffsetMapper shifts Highlight offsets by 1 UTF-16 code unit per image and breaks mapNativeSelection; removing purgeLocalMedia leaves Tenant A images on disk after Space switch; removing mobile-editor-bundle --check allows WebView Tiptap edits to drift from entry.ts.",
+    "alternatives": [
+      {
+        "name": "Replace image alt text inside UITextView with U+FFFC instead of pure insertion",
+        "rejectedBecause": "Replacing alt characters breaks buildAttachmentOffsetMap parity and shifts Highlight offsets relative to Web plainText."
+      },
+      {
+        "name": "Load Tiptap from a CDN inside WebView or keep plain TextInput as default",
+        "rejectedBecause": "ADR 0014 D5 requires offline local WebView Tiptap WYSIWYG default with zero network loads and a Raw Markdown source toggle."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-media.ts",
+          "symbol": "ensureDocumentMediaCached"
+        },
+        "modelAction": "CacheDocumentMedia"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-media.ts",
+          "symbol": "drainPendingMediaDeletes"
+        },
+        "modelAction": "EvictDocumentMedia"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/auth/sign-out.ts",
+          "symbol": "performMobileSpaceSwitch"
+        },
+        "modelAction": "SwitchSpace"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/auth/sign-out.ts",
+          "symbol": "performMobileLocalWipe"
+        },
+        "modelAction": "SignOut"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-review.ts",
+          "symbol": "saveMobileReflectNote"
+        },
+        "modelAction": "SaveReflectNote"
+      },
+      {
+        "concrete": {
+          "path": "tooling/mobile-editor-bundle.ts",
+          "symbol": "checkMobileEditorBundleDrift"
+        },
+        "modelAction": "VerifyOfflineEditorBundle"
+      }
+    ],
+    "omitted": [
+      "Exact Swift UIKit UIGraphicsImageRenderer drawing, Expo Router screen rendering, and GFM MDAST node layout are proved by unit tests, xcrun swiftc typecheck, Swift mapper parity harness, and lint:react-doctor."
+    ]
+  },
+  "model": {
+    "module": "formal/B13MobileParity.tla",
+    "config": "formal/B13MobileParity.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B13 mobile parity state machine over Space lifecycle {none, spaceA, spaceB}, offline media caching and eviction, NSTextAttachment offset mapping before Highlight anchoring, offline editor bundle verification, and Reflect source auto-linking."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "TenantMediaIsolation",
+      "HighlightOffsetsRequireAttachmentMapping",
+      "OfflineEditorRequiresVerifiedBundle",
+      "ReflectSaveRequiresSourceLink"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B13MobileParity.tla",
+    "action": "SwitchSpace",
+    "original": "  /\\ activeSpace' = nextSpace\n  /\\ cachedMediaSpace' = \"none\"",
+    "replacement": "  /\\ activeSpace' = nextSpace\n  /\\ cachedMediaSpace' = cachedMediaSpace",
+    "defect": "Switching Spaces without purging local cached media files leaves Tenant A images readable on disk after Tenant B signs in.",
+    "expect": {
+      "kind": "invariant",
+      "name": "TenantMediaIsolation"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model exhaustively verifies tenant media purge on Space switch and sign-out, offset mapping prerequisite before Highlight anchoring, verified offline editor bundle gating, and Reflect source citation.",
+    "Actual SQLite search escaping, Review caps, MDAST parsing, Tiptap round-tripping, Swift UIKit compilation, and zero-hex theme scans are proved by unit tests, xcrun swiftc, and repo gates."
+  ]
+}

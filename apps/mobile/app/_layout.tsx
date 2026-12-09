@@ -73,9 +73,34 @@ function RootStackShell() {
           options={{ headerShown: true, title: "Reader" }}
         />
         <Stack.Screen
+          name="notes/index"
+          options={{ headerShown: true, title: "Notes" }}
+        />
+        <Stack.Screen
           name="notes/[id]"
           options={{ headerShown: true, title: "Note" }}
         />
+        <Stack.Screen
+          name="highlights"
+          options={{ headerShown: true, title: "Highlights" }}
+        />
+        <Stack.Screen
+          name="projects/index"
+          options={{ headerShown: true, title: "Projects" }}
+        />
+        <Stack.Screen
+          name="projects/[id]"
+          options={{ headerShown: true, title: "Project" }}
+        />
+        <Stack.Screen
+          name="search"
+          options={{ headerShown: true, title: "Search" }}
+        />
+        <Stack.Screen
+          name="settings"
+          options={{ headerShown: true, title: "Settings" }}
+        />
+        <Stack.Screen name="recall" />
         <Stack.Screen
           name="share"
           options={{

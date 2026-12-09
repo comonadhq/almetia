@@ -4,6 +4,7 @@ import {
   LearningEnrolmentBulkPauseSyncOpSchema,
   LearningEnrolmentSetSyncOpSchema,
   LearningEnrolmentStatusSchema,
+  ProjectCreateSyncOpSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpKind,
@@ -600,6 +601,16 @@ const CreatedHighlightServerRecordSchema = z.object({
   updatedAt: z.string().optional(),
 });
 
+const CreatedProjectServerRecordSchema = z.object({
+  name: z.string().optional(),
+  descriptionMarkdown: z.string().optional(),
+  status: z.string().optional(),
+  learningPaused: z.boolean().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().optional(),
+});
+
 const AcknowledgedEnrolmentServerRecordSchema = z.object({
   id: z.string().min(1).optional(),
   highlightId: z.string().nullable().optional(),
@@ -670,6 +681,35 @@ function finalizeSucceededOutboxItem(params: {
             ? JSON.stringify(resolvedAnchor)
             : null,
         contentHash: record?.contentHash ?? `ack:${params.entityId}`,
+        syncSeq: record?.syncSeq ?? 0,
+        syncXid: record?.syncXid ?? 0,
+        updatedAt: record?.updatedAt ?? params.nowIso,
+      });
+      return null;
+    }
+  }
+  if (
+    params.op?.kind === "project.create" &&
+    params.entityId !== undefined &&
+    params.entityId.length > 0
+  ) {
+    const parsedOp = ProjectCreateSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      const parsedRecord =
+        params.serverRecord !== undefined
+          ? CreatedProjectServerRecordSchema.safeParse(params.serverRecord)
+          : null;
+      const record = parsedRecord?.success ? parsedRecord.data : undefined;
+      params.store.acknowledgeCreatedProjectOutboxItem({
+        outboxId: params.item.id,
+        clientOpId: params.item.client_op_id ?? parsedOp.data.clientOpId,
+        spaceId,
+        entityId: params.entityId,
+        name: record?.name ?? parsedOp.data.name,
+        descriptionMarkdown:
+          record?.descriptionMarkdown ?? parsedOp.data.descriptionMarkdown,
+        status: record?.status ?? "active",
+        learningPaused: record?.learningPaused ?? false,
         syncSeq: record?.syncSeq ?? 0,
         syncXid: record?.syncXid ?? 0,
         updatedAt: record?.updatedAt ?? params.nowIso,

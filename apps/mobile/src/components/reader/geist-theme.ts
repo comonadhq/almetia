@@ -1,5 +1,8 @@
 import type { DocumentDownloadState } from "@almetia/sqlite-sync";
-import { GEIST_MOBILE_TOKENS } from "../../theme/geist-tokens.generated";
+import {
+  GEIST_MOBILE_TOKENS,
+  type MobileColorScheme,
+} from "../../theme/geist-tokens.generated";
 
 export type ReaderFontFamily = "serif" | "sans" | "mono";
 export type ReaderThemeMode = "light" | "sepia" | "dark";
@@ -77,33 +80,35 @@ export interface DownloadLabelDescriptor {
 
 export function describeDownloadState(
   state: DocumentDownloadState,
+  scheme: MobileColorScheme = "light",
 ): DownloadLabelDescriptor {
+  const colors = GEIST_MOBILE_TOKENS[scheme].colors;
   switch (state) {
     case "downloaded":
       return {
         label: "Offline",
         detail: "Cached locally for offline reading.",
-        backgroundColor: "#eaf7ee",
-        textColor: "#246632",
-        borderColor: "#c4e6cd",
+        backgroundColor: colors.surfaceRaised,
+        textColor: colors.success,
+        borderColor: colors.border,
       };
     case "evicted":
       return {
         label: "Evicted",
         detail:
           "Removed from local cache to stay under the 500 MB cap. Highlights stay on device; open online to re-download.",
-        backgroundColor: "#fff4e0",
-        textColor: "#8f4a00",
-        borderColor: "#f5d7a3",
+        backgroundColor: colors.surfaceRaised,
+        textColor: colors.warning,
+        borderColor: colors.border,
       };
     case "not_downloaded":
       return {
         label: "Not downloaded",
         detail:
           "Article body has not synced to this device yet. Connect online to download.",
-        backgroundColor: "#f2f2f2",
-        textColor: "#4d4d4d",
-        borderColor: "#dedede",
+        backgroundColor: colors.surfaceRaised,
+        textColor: colors.textMuted,
+        borderColor: colors.border,
       };
     default: {
       const unhandled: never = state;

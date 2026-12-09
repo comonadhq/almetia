@@ -1,4 +1,5 @@
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import type { GeistMobilePalette } from "./geist-theme";
 
 export interface ResolvedMobileHighlightItem {
@@ -96,9 +97,9 @@ export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
                   {item.text}
                 </Text>
                 {item.note !== null && item.note.length > 0 ? (
-                  <Text style={[styles.note, { color: palette.textMuted }]}>
-                    {item.note}
-                  </Text>
+                  <View style={styles.noteWrap}>
+                    <MobileMarkdownContent markdown={item.note} compact />
+                  </View>
                 ) : null}
               </Pressable>
             );
@@ -168,8 +169,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
   },
-  note: {
-    fontSize: 12,
-    lineHeight: 17,
+  noteWrap: {
+    marginTop: 2,
   },
 });

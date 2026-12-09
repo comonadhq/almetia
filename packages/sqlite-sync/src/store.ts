@@ -59,10 +59,13 @@ export interface SnapshotEvictionReport {
 
 const LocalDocRowSchema = z.object({
   id: z.string(),
+  kind: z.string(),
   title: z.string(),
   author: z.string().nullable(),
+  canonical_url: z.string().nullable(),
   reading_status: z.string(),
   brain_status: z.string(),
+  fetch_status: z.string(),
   reading_progress: z.number(),
   sync_seq: z.number(),
   updated_at: z.string(),
@@ -85,6 +88,7 @@ const LocalHighlightRowSchema = z.object({
   anchor_json: z.string().nullable(),
   sync_seq: z.number(),
 });
+export type LocalHighlightRow = z.infer<typeof LocalHighlightRowSchema>;
 
 const LocalNoteRowSchema = z.object({
   id: z.string(),
@@ -147,7 +151,9 @@ const LocalProjectRowSchema = z.object({
   status: z.string(),
   learning_paused: z.number(),
   sync_seq: z.number(),
+  updated_at: z.string(),
 });
+export type LocalProjectRow = z.infer<typeof LocalProjectRowSchema>;
 
 const LocalProjectItemRowSchema = z.object({
   id: z.string(),
@@ -157,6 +163,14 @@ const LocalProjectItemRowSchema = z.object({
   note_id: z.string().nullable(),
   sync_seq: z.number(),
 });
+export type LocalProjectItemRow = z.infer<typeof LocalProjectItemRowSchema>;
+
+export interface LocalSearchResult {
+  readonly documents: readonly LocalDocumentRow[];
+  readonly highlights: readonly LocalHighlightRow[];
+  readonly notes: readonly LocalNoteRow[];
+  readonly projects: readonly LocalProjectRow[];
+}
 
 const LocalSnapshotRowSchema = z.object({
   id: z.string(),
@@ -664,6 +678,20 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly updatedAt: string;
 }
 
+export interface AcknowledgeCreatedProjectOutboxItemParams {
+  readonly outboxId: string;
+  readonly clientOpId?: string | undefined;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly name: string;
+  readonly descriptionMarkdown: string;
+  readonly status: string;
+  readonly learningPaused: boolean;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+}
+
 export interface AcknowledgeLearningEnrolmentOutboxItemParams {
   readonly outboxId: string;
   readonly spaceId: string;
@@ -729,6 +757,13 @@ export interface LocalSpaceStore {
   readonly listDocumentMedia: (
     documentId: string,
   ) => readonly LocalDocumentMediaRow[];
+  readonly getCachedMediaPathById: (mediaId: string) => string | null;
+  readonly hasLiveMediaPathReference: (localPath: string) => boolean;
+  readonly markDocumentMediaMissingOnDisk: (
+    documentId: string,
+    mediaIds: readonly string[],
+    nowIso?: string | undefined,
+  ) => void;
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly acknowledgeMediaDeletes: (paths: readonly string[]) => void;
   readonly listHighlights: (
@@ -746,10 +781,18 @@ export interface LocalSpaceStore {
   readonly enqueueNoteDraft: (
     input: EnqueueNoteDraftInput,
   ) => EnqueuedNoteDraft;
-  readonly listProjects: () => readonly z.infer<typeof LocalProjectRowSchema>[];
+  readonly listProjects: () => readonly LocalProjectRow[];
+  readonly resolveCreatedProjectId: (
+    spaceId: string,
+    draftId: string,
+  ) => string | null;
   readonly listProjectItems: (
     projectId?: string,
-  ) => readonly z.infer<typeof LocalProjectItemRowSchema>[];
+  ) => readonly LocalProjectItemRow[];
+  readonly searchLocalSpace: (
+    query: string,
+    limit?: number,
+  ) => LocalSearchResult;
   readonly listCaptureEvents: (
     state?: string,
   ) => readonly LocalCaptureEventRow[];
@@ -806,6 +849,9 @@ export interface LocalSpaceStore {
   ) => AcknowledgedEntityRevision | null;
   readonly acknowledgeCreatedHighlightOutboxItem: (
     params: AcknowledgeCreatedHighlightOutboxItemParams,
+  ) => void;
+  readonly acknowledgeCreatedProjectOutboxItem: (
+    params: AcknowledgeCreatedProjectOutboxItemParams,
   ) => void;
   readonly acknowledgeLearningEnrolmentOutboxItem: (
     params: AcknowledgeLearningEnrolmentOutboxItemParams,
@@ -3509,7 +3555,8 @@ export function createLocalSpaceStore(
       return driver
         .all(
           `select
-             d.id, d.title, d.author, d.reading_status, d.brain_status,
+             d.id, d.kind, d.title, d.author, d.canonical_url,
+             d.reading_status, d.brain_status, d.fetch_status,
              d.reading_progress, d.sync_seq, d.updated_at,
              case
                when exists (
@@ -3531,7 +3578,8 @@ export function createLocalSpaceStore(
     getDocumentById(documentId) {
       const rows = driver.all(
         `select
-           d.id, d.title, d.author, d.reading_status, d.brain_status,
+           d.id, d.kind, d.title, d.author, d.canonical_url,
+           d.reading_status, d.brain_status, d.fetch_status,
            d.reading_progress, d.sync_seq, d.updated_at,
            case
              when exists (
@@ -3583,6 +3631,59 @@ export function createLocalSpaceStore(
     upsertDocumentSnapshot,
     upsertDocumentMediaCache,
     listDocumentMedia,
+    getCachedMediaPathById(mediaId) {
+      const normalized = mediaId.trim().toLowerCase();
+      if (normalized.length === 0) return null;
+      const rows = driver.all(
+        `select local_path
+         from document_media_cache
+         where lower(media_id) = ?
+           and local_path is not null
+           and evicted_at is null
+         order by last_accessed_at desc
+         limit 1`,
+        [normalized],
+      );
+      const first = rows[0];
+      if (first === undefined) {
+        return null;
+      }
+      return PendingMediaDeleteRowSchema.parse(first).local_path;
+    },
+    hasLiveMediaPathReference(localPath) {
+      if (localPath.length === 0) return false;
+      const rows = driver.all(
+        `select count(*) as count
+         from document_media_cache
+         where local_path = ?
+           and evicted_at is null`,
+        [localPath],
+      );
+      const first = rows[0];
+      return first !== undefined && CountRowSchema.parse(first).count > 0;
+    },
+    markDocumentMediaMissingOnDisk(documentId, mediaIds, nowIso) {
+      const normalized = [
+        ...new Set(
+          mediaIds
+            .map((id) => id.trim().toLowerCase())
+            .filter((id) => id.length > 0),
+        ),
+      ];
+      if (normalized.length === 0) return;
+      const evictedAt = nowIso ?? new Date().toISOString();
+      const placeholders = normalized.map(() => "?").join(", ");
+      driver.run(
+        `update document_media_cache
+         set local_path = null,
+             byte_size = 0,
+             evicted_at = coalesce(evicted_at, ?)
+         where document_id = ?
+           and lower(media_id) in (${placeholders})
+           and local_path is not null`,
+        [evictedAt, documentId, ...normalized],
+      );
+    },
     listPendingMediaDeletes,
     acknowledgeMediaDeletes,
     listHighlights(documentId) {
@@ -3923,10 +4024,114 @@ export function createLocalSpaceStore(
     listProjects() {
       return driver
         .all(
-          `select id, name, description_markdown, status, learning_paused, sync_seq
+          `select id, name, description_markdown, status, learning_paused, sync_seq, updated_at
            from projects where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalProjectRowSchema.parse(row));
+    },
+    resolveCreatedProjectId(spaceId, draftId) {
+      if (spaceId.length === 0 || draftId.length === 0) {
+        return null;
+      }
+      const rows = driver.all(
+        "select value from sync_meta where key = ? limit 1",
+        [`created_project_alias:${spaceId}:${draftId}`],
+      );
+      const first = rows[0];
+      if (first === undefined) return null;
+      const value = MetaRowSchema.parse(first).value;
+      return value.length > 0 ? value : null;
+    },
+    searchLocalSpace(rawQuery, limit = 25) {
+      const trimmed = rawQuery.trim();
+      if (trimmed.length === 0 || limit <= 0) {
+        return { documents: [], highlights: [], notes: [], projects: [] };
+      }
+      const escaped = trimmed
+        .replaceAll("\\", "\\\\")
+        .replaceAll("%", "\\%")
+        .replaceAll("_", "\\_");
+      const pattern = `%${escaped}%`;
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const documents = driver
+        .all(
+          `select
+             d.id, d.kind, d.title, d.author, d.canonical_url,
+             d.reading_status, d.brain_status, d.fetch_status,
+             d.reading_progress, d.sync_seq, d.updated_at,
+             case
+               when exists (
+                 select 1 from document_snapshots ds
+                 where ds.document_id = d.id and ds.deleted_at is null
+               ) then 'downloaded'
+               when exists (
+                 select 1 from evicted_snapshots es
+                 where es.document_id = d.id
+               ) then 'evicted'
+               else 'not_downloaded'
+             end as download_state
+           from documents d
+           where d.deleted_at is null
+             and d.reading_status <> 'discarded'
+             and (
+               d.title like ? escape '\\'
+               or coalesce(d.author, '') like ? escape '\\'
+               or coalesce(d.canonical_url, '') like ? escape '\\'
+             )
+           order by d.updated_at desc
+           limit ?`,
+          [pattern, pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalDocRowSchema.parse(row));
+      const highlights = driver
+        .all(
+          `select
+             id, document_id, text, note, color, provenance,
+             attributed_to, attributed_work, attributed_url,
+             attributed_locator, converted_from_document_id,
+             anchor_json, sync_seq
+           from highlights
+           where deleted_at is null
+             and (
+               text like ? escape '\\'
+               or coalesce(note, '') like ? escape '\\'
+               or coalesce(attributed_to, '') like ? escape '\\'
+               or coalesce(attributed_work, '') like ? escape '\\'
+             )
+           order by updated_at desc
+           limit ?`,
+          [pattern, pattern, pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalHighlightRowSchema.parse(row));
+      const notes = driver
+        .all(
+          `select id, title, slug, body_markdown, sync_seq, updated_at
+           from notes
+           where deleted_at is null
+             and (
+               title like ? escape '\\'
+               or body_markdown like ? escape '\\'
+             )
+           order by updated_at desc
+           limit ?`,
+          [pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalNoteRowSchema.parse(row));
+      const projects = driver
+        .all(
+          `select id, name, description_markdown, status, learning_paused, sync_seq, updated_at
+           from projects
+           where deleted_at is null
+             and (
+               name like ? escape '\\'
+               or description_markdown like ? escape '\\'
+             )
+           order by updated_at desc
+           limit ?`,
+          [pattern, pattern, safeLimit],
+        )
+        .map((row) => LocalProjectRowSchema.parse(row));
+      return { documents, highlights, notes, projects };
     },
     listLearningEnrolments(status) {
       const rows =
@@ -4468,6 +4673,55 @@ export function createLocalSpaceStore(
             params.updatedAt,
           ],
         );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeCreatedProjectOutboxItem(params) {
+      driver.transaction(() => {
+        driver.run(
+          `insert into projects (
+             id, space_id, name, description_markdown, status, learning_paused,
+             sync_seq, sync_xid, updated_at, deleted_at
+           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null)
+           on conflict(id) do update set
+             name = excluded.name,
+             description_markdown = excluded.description_markdown,
+             status = excluded.status,
+             learning_paused = excluded.learning_paused,
+             sync_seq = excluded.sync_seq,
+             sync_xid = excluded.sync_xid,
+             updated_at = excluded.updated_at,
+             deleted_at = excluded.deleted_at
+           where excluded.sync_xid > projects.sync_xid
+              or (excluded.sync_xid = projects.sync_xid and excluded.sync_seq >= projects.sync_seq)`,
+          [
+            params.entityId,
+            params.spaceId,
+            params.name,
+            params.descriptionMarkdown,
+            params.status,
+            params.learningPaused ? 1 : 0,
+            params.syncSeq,
+            params.syncXid,
+            params.updatedAt,
+          ],
+        );
+        if (params.spaceId.length > 0 && params.outboxId.length > 0) {
+          writeMeta(
+            `created_project_alias:${params.spaceId}:${params.outboxId}`,
+            params.entityId,
+          );
+          if (
+            params.clientOpId !== undefined &&
+            params.clientOpId.length > 0 &&
+            params.clientOpId !== params.outboxId
+          ) {
+            writeMeta(
+              `created_project_alias:${params.spaceId}:${params.clientOpId}`,
+              params.entityId,
+            );
+          }
+        }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },

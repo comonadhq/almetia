@@ -4,6 +4,7 @@ import {
 } from "@almetia/schemas";
 import type {
   DocumentDownloadState,
+  LocalDocumentMediaRow,
   LocalDocumentRow,
   LocalSnapshotRow,
   LocalSpaceStore,
@@ -74,6 +75,7 @@ export interface VerifiedDocumentReaderView {
   readonly document: LocalDocumentRow | null;
   readonly snapshot: LocalSnapshotRow | null;
   readonly highlights: readonly DocumentReaderHighlightRow[];
+  readonly media: readonly LocalDocumentMediaRow[];
   readonly downloadState: DocumentDownloadState;
   readonly autoCachePaused: boolean;
 }
@@ -98,6 +100,10 @@ function emitMobileSpaceViewChange(): void {
   for (const listener of viewListeners) {
     listener();
   }
+}
+
+export function notifyMobileSpaceViewChange(): void {
+  emitMobileSpaceViewChange();
 }
 
 subscribeMobileSyncInvalidation((reason) => {
@@ -345,6 +351,7 @@ export function readVerifiedDocumentReaderView(params: {
       document: null,
       snapshot: null,
       highlights: [],
+      media: [],
       downloadState: "not_downloaded",
       autoCachePaused: false,
     };
@@ -374,6 +381,7 @@ export function readVerifiedDocumentReaderView(params: {
       document: null,
       snapshot: null,
       highlights: [],
+      media: [],
       downloadState: "not_downloaded",
       autoCachePaused: false,
     };
@@ -416,6 +424,7 @@ export function readVerifiedDocumentReaderView(params: {
     }
   }
   const highlights = [...pendingHighlights, ...syncedHighlights];
+  const media = store.listDocumentMedia(params.documentId);
   const downloadState =
     document?.download_state ??
     store.getDocumentDownloadState(params.documentId);
@@ -426,6 +435,7 @@ export function readVerifiedDocumentReaderView(params: {
     document,
     snapshot,
     highlights,
+    media,
     downloadState,
     autoCachePaused,
   };

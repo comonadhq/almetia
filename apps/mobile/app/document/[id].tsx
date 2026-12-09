@@ -13,9 +13,9 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
+import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import {
   DEFAULT_READER_PREFERENCES,
   describeDownloadState,
@@ -34,6 +34,12 @@ import { ReaderSurface } from "@/components/reader/ReaderSurface";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  buildNativeReaderMediaProps,
+  drainPendingMediaDeletes,
+  ensureDocumentMediaCached,
+} from "@/lib/mobile-media";
+import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
   readVerifiedDocumentReaderView,
   resolveAuthorizedMobileSpaceId,
@@ -54,6 +60,7 @@ import {
   resolveFocusedPinDocumentId,
   type ScrollJumpRequest,
 } from "@/lib/reader-anchors";
+import { useMobileTheme } from "@/theme/theme-context";
 import type {
   NativeReaderHighlightSpanProp,
   NativeSelectionPayload,
@@ -65,6 +72,7 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   document: null,
   snapshot: null,
   highlights: [],
+  media: [],
   downloadState: "not_downloaded",
   autoCachePaused: false,
 };
@@ -73,16 +81,18 @@ export default function MobileDocumentReaderScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const documentId = typeof id === "string" && id.length > 0 ? id : null;
   const { session, userEmail } = useMobileAuth();
+  const { scheme, tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
-  sessionUserIdRef.current = sessionUserId;
   const authToken = session?.access_token ?? "";
 
   const [view, setView] =
     useState<VerifiedDocumentReaderView>(EMPTY_READER_VIEW);
-  const [preferences, setPreferences] = useState<ReaderPreferences>(
-    DEFAULT_READER_PREFERENCES,
-  );
+  const [preferences, setPreferences] = useState<ReaderPreferences>(() => ({
+    ...DEFAULT_READER_PREFERENCES,
+    theme: scheme,
+  }));
+  const [mediaLoading, setMediaLoading] = useState(false);
   const [showPrefs, setShowPrefs] = useState(false);
   const [showFind, setShowFind] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
@@ -107,10 +117,18 @@ export default function MobileDocumentReaderScreen() {
   const lastQueuedProgressRef = useRef<number>(-1);
   const initializedProgressDocRef = useRef<string | null>(null);
   const activeDocumentIdRef = useRef<string | null>(documentId);
-  activeDocumentIdRef.current = documentId;
   const progressDebouncerRef = useRef<ReadingProgressDebouncer | null>(null);
-  if (progressDebouncerRef.current === null) {
-    progressDebouncerRef.current = createReadingProgressDebouncer({
+
+  useEffect(() => {
+    sessionUserIdRef.current = sessionUserId;
+  }, [sessionUserId]);
+
+  useEffect(() => {
+    activeDocumentIdRef.current = documentId;
+  }, [documentId]);
+
+  useEffect(() => {
+    const debouncer = createReadingProgressDebouncer({
       delayMs: 450,
       onCommit: (nextProgress) => {
         const activeDocId = activeDocumentIdRef.current;
@@ -134,7 +152,13 @@ export default function MobileDocumentReaderScreen() {
         }
       },
     });
-  }
+    progressDebouncerRef.current = debouncer;
+    return () => {
+      debouncer.cancel();
+      progressDebouncerRef.current = null;
+    };
+  }, []);
+
   const palette = GEIST_MOBILE_PALETTES[preferences.theme];
 
   const reloadView = useCallback(() => {
@@ -197,6 +221,9 @@ export default function MobileDocumentReaderScreen() {
     store.touchDocumentSnapshot(pinnedTarget);
     return () => {
       store.setPinnedDocumentId(null);
+      void drainPendingMediaDeletes(store, createExpoMediaFileBackend()).catch(
+        () => undefined,
+      );
     };
   }, [documentId, isFocused, view.authorized]);
 
@@ -230,6 +257,10 @@ export default function MobileDocumentReaderScreen() {
         switch (outcome.kind) {
           case "cached":
           case "fetched":
+            void drainPendingMediaDeletes(
+              getMobileSpaceStore(),
+              createExpoMediaFileBackend(),
+            ).catch(() => undefined);
             reloadView();
             break;
           case "auth_required":
@@ -289,15 +320,82 @@ export default function MobileDocumentReaderScreen() {
     view.snapshot,
   ]);
 
+  const snapshotMarkdown = view.snapshot?.markdown_content ?? null;
   const projection = useMemo(() => {
-    if (view.snapshot === null) return null;
-    return projectMarkdownToReaderText(view.snapshot.markdown_content);
-  }, [view.snapshot]);
+    if (snapshotMarkdown === null) return null;
+    return projectMarkdownToReaderText(snapshotMarkdown);
+  }, [snapshotMarkdown]);
+
+  const mediaSlots = useMemo(() => projection?.media ?? [], [projection]);
+  const nativeMedia = useMemo(
+    () =>
+      buildNativeReaderMediaProps(mediaSlots, view.media, {
+        loading: mediaLoading,
+      }),
+    [mediaLoading, mediaSlots, view.media],
+  );
+
+  useEffect(() => {
+    if (
+      !isFocused ||
+      !view.authorized ||
+      view.spaceId === null ||
+      documentId === null ||
+      sessionUserId === null ||
+      mediaSlots.length === 0
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setMediaLoading(true);
+    void ensureDocumentMediaCached({
+      apiBaseUrl: DEFAULT_MOBILE_API_URL,
+      authToken,
+      sessionUserId,
+      spaceId: view.spaceId,
+      documentId,
+      mediaSlots,
+      getStore: getMobileSpaceStore,
+      fileBackend: createExpoMediaFileBackend(),
+      signal: controller.signal,
+      syncEpoch: getMobileSyncEpoch(),
+      getCurrentSessionUserId: () => sessionUserIdRef.current,
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) {
+          setMediaLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    authToken,
+    documentId,
+    isFocused,
+    mediaSlots,
+    sessionUserId,
+    view.authorized,
+    view.spaceId,
+  ]);
 
   const matches = useMemo(() => {
     if (projection === null || findQuery.trim().length === 0) return [];
     return findReaderMatches(projection.plainText, findQuery);
   }, [findQuery, projection]);
+
+  const matchSpans = useMemo(
+    () =>
+      matches.map((match, idx) => ({
+        startOffset: match.startOffset,
+        endOffset: match.endOffset,
+        active: idx === activeMatchIndex % Math.max(1, matches.length),
+      })),
+    [activeMatchIndex, matches],
+  );
 
   const resolvedHighlights = useMemo(() => {
     const items: ResolvedMobileHighlightItem[] = [];
@@ -450,7 +548,10 @@ export default function MobileDocumentReaderScreen() {
     [activeMatchIndex, jumpToOffset, matches],
   );
 
-  const downloadMeta = describeDownloadState(view.downloadState);
+  const downloadMeta = describeDownloadState(
+    view.downloadState,
+    palette.colorScheme,
+  );
   const progressPercent = Math.round(progressValue * 100);
 
   if (!view.authorized) {
@@ -683,12 +784,10 @@ export default function MobileDocumentReaderScreen() {
         <ReaderSurface
           plainText={projection.plainText}
           blocks={projection.blocks}
+          media={nativeMedia}
+          mediaSlots={projection.media}
           highlights={resolvedHighlights.spans}
-          matches={matches.map((match, idx) => ({
-            startOffset: match.startOffset,
-            endOffset: match.endOffset,
-            active: idx === activeMatchIndex % Math.max(1, matches.length),
-          }))}
+          matches={matchSpans}
           scrollRequest={scrollRequest}
           initialProgress={initialProgress}
           preferences={preferences}
@@ -728,7 +827,9 @@ export default function MobileDocumentReaderScreen() {
               {downloadMeta.detail}
             </Text>
             {refetchError !== null ? (
-              <Text style={styles.errorText}>{refetchError}</Text>
+              <Text style={[styles.errorText, { color: tokens.colors.danger }]}>
+                {refetchError}
+              </Text>
             ) : null}
             <Pressable
               accessibilityLabel="Download article body"
@@ -797,21 +898,6 @@ export default function MobileDocumentReaderScreen() {
                 />
               );
             })}
-            <TextInput
-              value={noteDraft}
-              onChangeText={setNoteDraft}
-              placeholder="Optional note..."
-              placeholderTextColor={palette.textMuted}
-              accessibilityLabel="Highlight note"
-              style={[
-                styles.noteInput,
-                {
-                  color: palette.text,
-                  backgroundColor: palette.surfaceSubtle,
-                  borderColor: palette.border,
-                },
-              ]}
-            />
             <Pressable
               accessibilityLabel="Save Highlight"
               onPress={() =>
@@ -829,6 +915,15 @@ export default function MobileDocumentReaderScreen() {
               </Text>
             </Pressable>
           </View>
+          <MobileMarkdownEditor
+            value={noteDraft}
+            onChange={setNoteDraft}
+            documentKey={`reader-hl:${documentId ?? "none"}:${selection.startOffset}:${selection.endOffset}`}
+            placeholder="Optional Highlight note..."
+            variant="compact"
+            minHeight={88}
+            accessibilityLabel="Highlight note editor"
+          />
         </View>
       ) : null}
     </View>
@@ -927,7 +1022,6 @@ const styles = StyleSheet.create({
   },
   errorText: {
     fontSize: 13,
-    color: "#cb2a2f",
   },
   primaryButton: {
     borderRadius: 8,

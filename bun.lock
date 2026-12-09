@@ -175,6 +175,7 @@
         "expo-constants": "catalog:",
         "expo-crypto": "catalog:",
         "expo-dev-client": "catalog:",
+        "expo-file-system": "catalog:",
         "expo-linking": "catalog:",
         "expo-router": "catalog:",
         "expo-secure-store": "catalog:",
@@ -185,16 +186,27 @@
         "expo-updates": "catalog:",
         "expo-web-browser": "catalog:",
         "expo-widgets": "catalog:",
+        "mdast-util-from-markdown": "catalog:",
+        "mdast-util-gfm": "catalog:",
+        "micromark-extension-gfm": "catalog:",
         "react": "catalog:",
         "react-native": "catalog:",
         "react-native-safe-area-context": "catalog:",
         "react-native-screens": "catalog:",
+        "react-native-webview": "catalog:",
         "zod": "catalog:",
       },
       "devDependencies": {
         "@almetia/tsconfig": "workspace:*",
+        "@tiptap/core": "catalog:",
+        "@tiptap/extension-table": "catalog:",
+        "@tiptap/markdown": "catalog:",
+        "@tiptap/pm": "catalog:",
+        "@tiptap/starter-kit": "catalog:",
         "@types/bun": "catalog:",
+        "@types/mdast": "catalog:",
         "@types/react": "catalog:",
+        "react-doctor": "catalog:",
         "typescript": "catalog:",
       },
     },
@@ -512,6 +524,7 @@
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@testing-library/user-event": "14.6.13",
+    "@tiptap/core": "3.35.2",
     "@tiptap/extension-table": "3.35.2",
     "@tiptap/markdown": "3.35.2",
     "@tiptap/pm": "3.35.2",
@@ -523,6 +536,7 @@
     "@types/bun": "1.4.4",
     "@types/jsdom": "30.0.0",
     "@types/katex": "0.16.8",
+    "@types/mdast": "4.0.4",
     "@types/mdx": "2.0.14",
     "@types/node": "25.9.9",
     "@types/papaparse": "5.5.2",
@@ -546,6 +560,7 @@
     "expo-constants": "58.0.16",
     "expo-crypto": "58.0.9",
     "expo-dev-client": "58.0.22",
+    "expo-file-system": "58.0.17",
     "expo-linking": "58.0.17",
     "expo-router": "58.0.32",
     "expo-secure-store": "58.0.3",
@@ -570,7 +585,10 @@
     "lefthook": "2.2.2",
     "linkedom": "0.18.15",
     "lucide-react": "1.16.0",
+    "mdast-util-from-markdown": "2.1.0",
+    "mdast-util-gfm": "3.1.0",
     "micromark": "4.0.3",
+    "micromark-extension-gfm": "3.0.0",
     "next": "16.2.6",
     "oxlint": "1.94.0",
     "papaparse": "5.7.1",
@@ -583,6 +601,7 @@
     "react-native": "0.88.1",
     "react-native-safe-area-context": "5.11.1",
     "react-native-screens": "4.30.1",
+    "react-native-webview": "14.0.1",
     "rehype-katex": "7.0.1",
     "remark-gfm": "4.0.1",
     "remark-math": "6.0.0",
@@ -2062,7 +2081,7 @@
 
     "expo-eas-client": ["expo-eas-client@58.0.2", "", {}, "sha512-mhRYnE35MzGxR1Xnl9FAg7/yHaocy4xoVzgsDmS9cbK+1wM6l74/I/73/E4Kr6wChdVZfeS6S+Tv4I1qYbGY2g=="],
 
-    "expo-file-system": ["expo-file-system@58.0.15", "", { "peerDependencies": { "expo": "*", "react-native": "*" } }, "sha512-Mu+JF5xV7NovtTHpQSA59felqhODUDI5BvzsS3KK1Kj3W/kZw3LHrXCB9NuhqnzUWyhIFminifrtQlSDQiMyIA=="],
+    "expo-file-system": ["expo-file-system@58.0.17", "", { "peerDependencies": { "expo": "*", "react-native": "*" } }, "sha512-mNZxnkn/8EtzbjspqUU1zv8Vsdr7xWr2QBF+KkzGdzAk+G6vpaP34qKHluNG/fEqTCoW1duDMUgf16WhYUon8g=="],
 
     "expo-font": ["expo-font@58.0.12", "", { "peerDependencies": { "expo": "*", "react": "*", "react-native": "*" } }, "sha512-5m8TJrQ27DT1815P066HBtcHINgD8yuIqH4ca2ZyYwCsPa4QZ8UzOBDtrHnAMWMAlAgol+PGVj9aKeoYov70JA=="],
 
@@ -2878,6 +2897,8 @@
 
     "react-native-screens": ["react-native-screens@4.30.1", "", { "dependencies": { "react-freeze": "^1.0.0", "warn-once": "^0.1.0" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-wLzZSQpvMx3FxIlDnb6raDJjsv2x45tFLGFz8RFUvxHzsKU9dWOkZYv9fy2siWtFf3eWGcRh66hL+o+dHhRJLQ=="],
 
+    "react-native-webview": ["react-native-webview@14.0.1", "", { "dependencies": { "escape-string-regexp": "^4.0.0", "invariant": "2.2.4" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-lBUuvFk459Mo+5vUNqwzGvn+I8rDJE6zvOulG2hWWudeEOJfWTsQwOfuYnRu+27djUIXrESFfC+EQE3PGu+FWA=="],
+
     "react-native-worklets": ["react-native-worklets@0.14.0", "", { "dependencies": { "@babel/generator": "^7.27.1", "@babel/plugin-transform-arrow-functions": "^7.27.1", "@babel/plugin-transform-class-properties": "^7.28.6", "@babel/plugin-transform-classes": "^7.28.6", "@babel/plugin-transform-nullish-coalescing-operator": "^7.28.6", "@babel/plugin-transform-optional-chaining": "^7.28.6", "@babel/plugin-transform-shorthand-properties": "^7.27.1", "@babel/plugin-transform-template-literals": "^7.27.1", "@babel/plugin-transform-unicode-regex": "^7.27.1", "@babel/preset-typescript": "^7.28.5", "@babel/traverse": "^7.27.1", "@babel/types": "^7.27.1", "@jridgewell/remapping": "^2.3.5", "convert-source-map": "^2.0.0", "semver": "^7.7.4", "whatwg-fetch": "^3.6.20" }, "peerDependencies": { "@babel/core": "*", "@react-native/metro-config": "*", "react": "*", "react-native": "0.87 - 0.89" } }, "sha512-FAMNVHF8ClJmC61V+2jDOCUDjaZPnda+PBK5QqMkGtn13D3itDkkJxrFb0pCSnIfRTuIS/muE338usqEcRbuSg=="],
 
     "react-refresh": ["react-refresh@0.14.2", "", {}, "sha512-jCvmsr+1IUSMUyzOkRcvnVbX3ZYC6g9TDrDbFuFmRDq7PD4yaGbLKNQL6k2jnArV8hjYxh7hVhAZB6s9HDGpZA=="],
@@ -3441,6 +3462,8 @@
     "enhanced-resolve/graceful-fs": ["graceful-fs@4.2.10", "", {}, "sha512-9ByhssR2fPVsNZj478qUUbKfmL0+t5BDVyjShtyZZLiK7ZDAArFFfopyOTj0M05wE2tJPisA4iTnnXl2YoPvOA=="],
 
     "eslint/ajv": ["ajv@6.15.0", "", { "dependencies": { "fast-deep-equal": "^3.1.1", "fast-json-stable-stringify": "^2.0.0", "json-schema-traverse": "^0.4.1", "uri-js": "^4.2.2" } }, "sha512-fgFx7Hfoq60ytK2c7DhnF8jIvzYgOMxfugjLOSMHjLIPgenqa7S7oaagATUq99mV6IYvN2tRmC0wnTYX6iPbMw=="],
+
+    "expo/expo-file-system": ["expo-file-system@58.0.15", "", { "peerDependencies": { "expo": "*", "react-native": "*" } }, "sha512-Mu+JF5xV7NovtTHpQSA59felqhODUDI5BvzsS3KK1Kj3W/kZw3LHrXCB9NuhqnzUWyhIFminifrtQlSDQiMyIA=="],
 
     "expo/pretty-format": ["pretty-format@29.7.0", "", { "dependencies": { "@jest/schemas": "^29.6.3", "ansi-styles": "^5.0.0", "react-is": "^18.0.0" } }, "sha512-Pdlw/oPxN+aXdmM9R00JVC9WVFoCLTKJvDVLgmJ+qAffBMxsV85l/Lu7sNx4zSzPyoL2euImuEwHhOXdEgNFZQ=="],
 

@@ -1,0 +1,12 @@
+# B13 mobile 5-tab parity, offline Reader images, and Markdown contract
+
+## Criteria
+
+- [criterion:B13-DATA-1] `packages/sqlite-sync` exposes `kind`, `canonical_url`, and `fetch_status` on `LocalDocumentRow`, `updated_at` on `LocalProjectRow`, and `searchLocalSpace`; `mobile-parity.ts` overlays offline triage, Project, and standalone Highlight ops immediately while hiding discarded Documents from default Library.
+- [criterion:B13-REVIEW-1] `readVerifiedMobileReviewSession` uses `TODAY_REVIEW_LIMITS` (`10/5/3`), reports uncapped `totalDueRecall`, auto-links the source Highlight or Note in `saveMobileReflectNote`, and accepts both `/recall` and `/review` widget exposure deep links.
+- [criterion:B13-NAV-1] Mobile ships 5 Geist light/dark tabs (`Today`, `Inbox`, `Library`, `Review`, `More`) plus stack screens (`Notes`, `Highlights`, `Projects`, `Search`, `Settings` with System/Light/Dark toggle) styled via `useMobileTheme()` with zero non-sepia/non-swatch hex literals.
+- [criterion:B13-THEME-1] Mobile hides `brain_status = none` pills (filter label `"Unsorted"`), rewrites `almetia://recall` deep links to `/review` preserving query params, clears all 8 `react-doctor` errors, and passes `bun run lint:react-doctor` including `apps/mobile`.
+- [criterion:B13-MEDIA-1] `ensureDocumentMediaCached` resolves and caches `almetia-media:<uuid>` images offline via `document_media_cache`, drains `pending_media_deletes`, and purges local cached media files on sign-out and Space switch.
+- [criterion:B13-MEDIA-2] `AlmetiaReaderTextView.swift`, `ReaderAttachmentOffsetMapper.swift`, and `ReaderSurface.tsx` render cached images or aspect-ratio alt-text placeholders when evicted while keeping native UTF-16 selection offsets byte-identical to `plainText`.
+- [criterion:B13-MD-1] `<MobileMarkdownContent>` parses read-only Markdown natively via CommonMark + GFM MDAST styled with generated Geist tokens, supporting `almetia://` links, `almetia-media:<uuid>` images, GFM tables, lists, code, blockquotes, and Cloze masking/revealing while keeping verbatim Highlight passages plain text.
+- [criterion:B13-MD-2] `tooling/mobile-editor-bundle.ts` deterministically bundles Tiptap v3 offline into `tiptap-webview-bundle.generated.ts` with SHA-256 `--check`, zero external network loads, CSP `default-src 'none'`, lossy Markdown guards, and Raw toggle wired across Notes, Reflect, Projects, and Highlight notes.

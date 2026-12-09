@@ -1,0 +1,572 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+import {
+  createLocalSpaceStore,
+  flushOutbox,
+  openAutoSqlite,
+} from "@almetia/sqlite-sync";
+import { saveMobileNoteDraft } from "./mobile-notes";
+import {
+  filterAvailableProjectDocuments,
+  formatBrainStatusLabel,
+  formatDocumentKindLabel,
+  formatReadingStatusLabel,
+  queueMobileDocumentTriage,
+  queueMobileProjectCreate,
+  queueMobileProjectItemsChange,
+  queueMobileProjectLearningPause,
+  queueMobileProjectUpdate,
+  queueMobileStandaloneHighlight,
+  queueMobileStandaloneHighlightUpdate,
+  readVerifiedMobileHighlightsView,
+  readVerifiedMobileInboxView,
+  readVerifiedMobileLibraryView,
+  readVerifiedMobileProjectDetailView,
+  readVerifiedMobileProjectsView,
+  readVerifiedMobileSearchView,
+  readVerifiedMobileTodayView,
+  reloadVerifiedMobileProjectDetailView,
+} from "./mobile-parity";
+import { resetMobileSpaceVerificationState } from "./mobile-space-view";
+
+const USER_ID = "user-b13-parity";
+const SPACE_ID = "10000000-0000-4000-8000-000000000001";
+const DOC_INBOX_ID = "20000000-0000-4000-8000-000000000001";
+const DOC_LATER_ID = "20000000-0000-4000-8000-000000000002";
+const DOC_DISCARDED_ID = "20000000-0000-4000-8000-000000000003";
+const HL_STANDALONE_ID = "30000000-0000-4000-8000-000000000001";
+const PROJECT_ID = "40000000-0000-4000-8000-000000000001";
+const NOTE_ID = "50000000-0000-4000-8000-000000000001";
+const NOW_ISO = "2026-12-09T12:00:00.000Z";
+
+async function seedParityStore() {
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  store.applyDelta({
+    cursorXid: 1,
+    cursorSeq: 10,
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_INBOX_ID,
+        spaceId: SPACE_ID,
+        kind: "web",
+        title: "Offline Architecture Essay",
+        author: "M. Kleppmann",
+        canonicalUrl: "https://example.com/local-first",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+        readingProgress: 0,
+        syncSeq: 1,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      {
+        id: DOC_LATER_ID,
+        spaceId: SPACE_ID,
+        kind: "epub",
+        title: "Thinking in Systems",
+        author: "Donella Meadows",
+        canonicalUrl: null,
+        readingStatus: "later",
+        brainStatus: "evergreen",
+        fetchStatus: "ready",
+        readingProgress: 0.45,
+        syncSeq: 2,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      {
+        id: DOC_DISCARDED_ID,
+        spaceId: SPACE_ID,
+        kind: "web",
+        title: "Discarded Link",
+        author: null,
+        canonicalUrl: "https://example.com/old",
+        readingStatus: "discarded",
+        brainStatus: "none",
+        fetchStatus: "ready",
+        readingProgress: 0,
+        syncSeq: 3,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+    ],
+    snapshots: [],
+    highlights: [
+      {
+        id: HL_STANDALONE_ID,
+        spaceId: SPACE_ID,
+        documentId: null,
+        text: "A system is more than the sum of its parts.",
+        note: "Initial note",
+        color: "amber",
+        locationStart: "0",
+        contentHash: "hash-standalone-1",
+        provenance: "unverified",
+        attributedTo: "Donella Meadows",
+        attributedWork: "Thinking in Systems",
+        attributedUrl: null,
+        attributedLocator: "ch. 1",
+        convertedFromDocumentId: null,
+        anchor: null,
+        syncSeq: 4,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+    ],
+    recallCards: [],
+    notes: [
+      {
+        id: NOTE_ID,
+        spaceId: SPACE_ID,
+        title: "Feedback Loops",
+        slug: "feedback-loops",
+        bodyMarkdown: "Balancing loops stabilize stock levels.",
+        syncSeq: 5,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+    ],
+    projects: [
+      {
+        id: PROJECT_ID,
+        spaceId: SPACE_ID,
+        name: "Systems Study",
+        descriptionMarkdown: "Core reading list on **systems**.",
+        status: "active",
+        learningPaused: false,
+        syncSeq: 6,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+    ],
+    projectItems: [
+      {
+        id: "60000000-0000-4000-8000-000000000001",
+        spaceId: SPACE_ID,
+        projectId: PROJECT_ID,
+        documentId: DOC_LATER_ID,
+        highlightId: null,
+        noteId: null,
+        syncSeq: 7,
+        syncXid: 1,
+        updatedAt: NOW_ISO,
+        deletedAt: null,
+      },
+    ],
+    captureEvents: [],
+    learningEnrolments: [],
+    reviewEvents: [],
+  });
+  return store;
+}
+
+describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () => {
+  beforeEach(() => {
+    resetMobileSpaceVerificationState();
+  });
+
+  test("hides raw brain_status=none labels and formats reading/kind labels cleanly [criterion:B13-THEME-1]", () => {
+    expect(formatBrainStatusLabel("none")).toBeNull();
+    expect(formatBrainStatusLabel("reference")).toBe("Reference");
+    expect(formatBrainStatusLabel("evergreen")).toBe("Evergreen");
+    expect(formatReadingStatusLabel("inbox")).toBe("Inbox");
+    expect(formatReadingStatusLabel("later")).toBe("Later");
+    expect(formatDocumentKindLabel("epub")).toBe("EPUB");
+    expect(formatDocumentKindLabel("youtube")).toBe("YouTube");
+  });
+
+  test("Today, Inbox, and Library respect D14 filters and update immediately via offline triage outbox overlay [criterion:B13-DATA-1]", async () => {
+    const store = await seedParityStore();
+    const scope = { sessionUserId: USER_ID, getStore: () => store };
+
+    const today = readVerifiedMobileTodayView({ ...scope, nowIso: NOW_ISO });
+    expect(today.authorized).toBe(true);
+    expect(today.inboxCount).toBe(1);
+    expect(today.continueReading.map((d) => d.id)).toEqual([DOC_LATER_ID]);
+    expect(today.recentHighlights.length).toBe(1);
+    expect(today.activeProjects[0]?.documentCount).toBe(1);
+
+    const defaultLibrary = readVerifiedMobileLibraryView(scope);
+    expect(defaultLibrary.items.map((d) => d.id)).toEqual([
+      DOC_INBOX_ID,
+      DOC_LATER_ID,
+    ]);
+    expect(
+      readVerifiedMobileLibraryView({
+        ...scope,
+        brainFilter: "unsorted",
+      }).items.map((d) => d.id),
+    ).toEqual([DOC_INBOX_ID]);
+    expect(
+      readVerifiedMobileLibraryView({
+        ...scope,
+        readingFilter: "discarded",
+      }).items.map((d) => d.id),
+    ).toEqual([DOC_DISCARDED_ID]);
+
+    const triaged = queueMobileDocumentTriage({
+      ...scope,
+      documentId: DOC_INBOX_ID,
+      readingStatus: "later",
+      brainStatus: "reference",
+      nowIso: NOW_ISO,
+    });
+    expect(triaged.kind).toBe("ok");
+
+    expect(readVerifiedMobileInboxView(scope).items).toEqual([]);
+    expect(
+      readVerifiedMobileLibraryView({
+        ...scope,
+        brainFilter: "reference",
+      }).items.map((d) => d.id),
+    ).toEqual([DOC_INBOX_ID]);
+
+    store.close();
+  });
+
+  test("Projects, Standalone Highlights, and Search reflect queued offline mutations immediately [criterion:B13-DATA-1]", async () => {
+    const store = await seedParityStore();
+    const scope = { sessionUserId: USER_ID, getStore: () => store };
+
+    expect(
+      queueMobileStandaloneHighlight({
+        ...scope,
+        text: "Offline quote about clarity.",
+        note: "Remember **this**.",
+        attributedWork: "Notes on Design",
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+
+    expect(
+      queueMobileStandaloneHighlightUpdate({
+        ...scope,
+        highlightId: HL_STANDALONE_ID,
+        note: "Updated standalone note",
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+
+    const highlights = readVerifiedMobileHighlightsView({
+      ...scope,
+      filter: "standalone",
+    });
+    expect(highlights.items.length).toBe(2);
+    const localDraftHighlight = highlights.items.find(
+      (h) => h.id !== HL_STANDALONE_ID,
+    );
+    const syncedEditedHighlight = highlights.items.find(
+      (h) => h.id === HL_STANDALONE_ID,
+    );
+    expect(localDraftHighlight?.pendingSync).toBe(true);
+    expect(localDraftHighlight?.isLocalDraft).toBe(true);
+    expect(syncedEditedHighlight?.pendingSync).toBe(true);
+    expect(syncedEditedHighlight?.isLocalDraft).toBe(false);
+    expect(syncedEditedHighlight?.note).toBe("Updated standalone note");
+
+    expect(
+      queueMobileProjectCreate({
+        ...scope,
+        name: "Local-First Craft",
+        descriptionMarkdown: "Notes on offline sync.",
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+    expect(
+      queueMobileProjectUpdate({
+        ...scope,
+        projectId: PROJECT_ID,
+        descriptionMarkdown: "Updated **systems** roadmap.",
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+    expect(
+      queueMobileProjectLearningPause({
+        ...scope,
+        projectId: PROJECT_ID,
+        learningPaused: true,
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+    expect(
+      queueMobileProjectItemsChange({
+        ...scope,
+        projectId: PROJECT_ID,
+        action: "add",
+        items: [{ kind: "document", documentId: DOC_INBOX_ID }],
+        nowIso: NOW_ISO,
+      }).kind,
+    ).toBe("ok");
+
+    const projects = readVerifiedMobileProjectsView(scope);
+    expect(projects.projects.length).toBe(2);
+    const localDraftProject = projects.projects.find(
+      (p) => p.id !== PROJECT_ID,
+    );
+    const syncedEditedProject = projects.projects.find(
+      (p) => p.id === PROJECT_ID,
+    );
+    expect(localDraftProject?.pendingSync).toBe(true);
+    expect(localDraftProject?.isLocalDraft).toBe(true);
+    expect(syncedEditedProject?.pendingSync).toBe(true);
+    expect(syncedEditedProject?.isLocalDraft).toBe(false);
+    const detail = readVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: PROJECT_ID,
+    });
+    expect(detail.project?.isLocalDraft).toBe(false);
+    expect(detail.project?.pendingSync).toBe(true);
+    expect(detail.project?.learningPaused).toBe(true);
+    expect(detail.project?.descriptionMarkdown).toBe(
+      "Updated **systems** roadmap.",
+    );
+    expect(detail.documents.map((d) => d.id).sort()).toEqual(
+      [DOC_INBOX_ID, DOC_LATER_ID].sort(),
+    );
+
+    const search = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Systems",
+    });
+    expect(search.authorized).toBe(true);
+    expect(search.documents.map((d) => d.id)).toEqual([DOC_LATER_ID]);
+    expect(search.highlights.map((h) => h.id)).toEqual([HL_STANDALONE_ID]);
+    expect(search.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
+
+    const draftHighlightSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "clarity",
+    });
+    expect(draftHighlightSearch.highlights.length).toBe(1);
+    expect(draftHighlightSearch.highlights[0]?.isLocalDraft).toBe(true);
+    expect(draftHighlightSearch.highlights[0]?.pendingSync).toBe(true);
+
+    const editedHighlightSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Updated standalone note",
+    });
+    expect(editedHighlightSearch.highlights.map((h) => h.id)).toEqual([
+      HL_STANDALONE_ID,
+    ]);
+    expect(editedHighlightSearch.highlights[0]?.note).toBe(
+      "Updated standalone note",
+    );
+    expect(editedHighlightSearch.highlights[0]?.pendingSync).toBe(true);
+    expect(editedHighlightSearch.highlights[0]?.isLocalDraft).toBe(false);
+
+    const draftProjectSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Local-First Craft",
+    });
+    expect(draftProjectSearch.projects.length).toBe(1);
+    expect(draftProjectSearch.projects[0]?.isLocalDraft).toBe(true);
+
+    const editedProjectSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "roadmap",
+    });
+    expect(editedProjectSearch.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
+
+    const discardedSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "Discarded",
+    });
+    expect(discardedSearch.documents).toEqual([]);
+
+    const savedNote = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Offline Synthesis Draft",
+      bodyMarkdown: "Unique synthesis note keyword.",
+      createdAtIso: NOW_ISO,
+    });
+    expect(savedNote.kind).toBe("ok");
+    const noteSearch = readVerifiedMobileSearchView({
+      ...scope,
+      query: "synthesis note keyword",
+    });
+    expect(noteSearch.notes.map((n) => n.title)).toEqual([
+      "Offline Synthesis Draft",
+    ]);
+
+    const twelveDocs = Array.from({ length: 12 }, (_, idx) => ({
+      id: `doc-${idx + 1}`,
+      title: `Essay ${idx + 1}`,
+      author: idx === 10 ? "Special Author" : "General Author",
+      canonical_url: null,
+      kind: "web",
+      reading_status: "later",
+      brain_status: "reference",
+      fetch_status: "ready",
+      reading_progress: 0,
+      download_state: "downloaded" as const,
+      updated_at: NOW_ISO,
+      sync_seq: idx + 1,
+    }));
+    expect(filterAvailableProjectDocuments(twelveDocs, "").length).toBe(12);
+    expect(
+      filterAvailableProjectDocuments(twelveDocs, "Essay 12").map((d) => d.id),
+    ).toEqual(["doc-12"]);
+    expect(
+      filterAvailableProjectDocuments(twelveDocs, "special author").map(
+        (d) => d.id,
+      ),
+    ).toEqual(["doc-11"]);
+
+    const signedOut = readVerifiedMobileTodayView({
+      sessionUserId: null,
+      getStore: () => store,
+    });
+    expect(signedOut.authorized).toBe(false);
+    expect(signedOut.inboxCount).toBe(0);
+
+    store.close();
+  });
+
+  test("remaps open draft Project routes to the server Project ID after creation syncs and clears aliases on wipe [criterion:B13-DATA-1]", async () => {
+    const store = await seedParityStore();
+    const scope = { sessionUserId: USER_ID, getStore: () => store };
+    const serverProjectId = "40000000-0000-4000-8000-000000000099";
+
+    const created = queueMobileProjectCreate({
+      ...scope,
+      name: "Offline Research",
+      descriptionMarkdown: "Draft description before sync.",
+      nowIso: NOW_ISO,
+    });
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") {
+      throw new Error("Expected project.create to enqueue");
+    }
+    const draftId = created.clientOpId;
+
+    const beforeSync = reloadVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: draftId,
+    });
+    expect(beforeSync.replacedRoute).toBe(false);
+    expect(beforeSync.projectId).toBe(draftId);
+    expect(beforeSync.detail.project?.isLocalDraft).toBe(true);
+    expect(beforeSync.detail.project?.name).toBe("Offline Research");
+
+    const flush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      nowIso: "2026-12-09T12:05:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            serverTime: "2026-12-09T12:05:00.000Z",
+            results: [
+              {
+                clientOpId: draftId,
+                kind: "project.create",
+                status: "applied",
+                replayed: false,
+                entityId: serverProjectId,
+                serverRecord: {
+                  id: serverProjectId,
+                  name: "Offline Research",
+                  descriptionMarkdown: "Draft description before sync.",
+                  status: "active",
+                  learningPaused: false,
+                  syncSeq: 12,
+                  syncXid: 2,
+                  updatedAt: "2026-12-09T12:05:00.000Z",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(flush.flushedCount).toBe(1);
+    expect(flush.failedCount).toBe(0);
+
+    const replacedRoutes: string[] = [];
+    const afterSync = reloadVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: draftId,
+      trackedDraftName: "Offline Research",
+      onReplaceRoute: (nextId) => replacedRoutes.push(nextId),
+    });
+    expect(afterSync.replacedRoute).toBe(true);
+    expect(afterSync.projectId).toBe(serverProjectId);
+    expect(replacedRoutes).toEqual([serverProjectId]);
+    expect(afterSync.detail.project?.id).toBe(serverProjectId);
+    expect(afterSync.detail.project?.isLocalDraft).toBe(false);
+    expect(afterSync.detail.project?.pendingSync).toBe(false);
+    expect(afterSync.detail.project?.name).toBe("Offline Research");
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 15,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: serverProjectId,
+          spaceId: SPACE_ID,
+          name: "Renamed on Web",
+          descriptionMarkdown: "Updated remotely.",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 15,
+          syncXid: 2,
+          updatedAt: "2026-12-09T12:10:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    const afterRename = reloadVerifiedMobileProjectDetailView({
+      ...scope,
+      projectId: draftId,
+      trackedDraftName: "Offline Research",
+    });
+    expect(afterRename.replacedRoute).toBe(true);
+    expect(afterRename.projectId).toBe(serverProjectId);
+    expect(afterRename.detail.project?.name).toBe("Renamed on Web");
+
+    const duplicate = queueMobileProjectCreate({
+      ...scope,
+      name: "Systems Study",
+      nowIso: "2026-12-09T12:11:00.000Z",
+    });
+    expect(duplicate.kind).toBe("ok");
+    if (duplicate.kind === "ok") {
+      store.markFailed(duplicate.clientOpId, "duplicate_name: already exists");
+      const failedReload = reloadVerifiedMobileProjectDetailView({
+        ...scope,
+        projectId: duplicate.clientOpId,
+        trackedDraftName: "Systems Study",
+      });
+      expect(failedReload.replacedRoute).toBe(false);
+      expect(failedReload.detail.project).toBeNull();
+    }
+
+    store.wipe();
+    expect(store.resolveCreatedProjectId(SPACE_ID, draftId)).toBeNull();
+
+    store.close();
+  });
+});

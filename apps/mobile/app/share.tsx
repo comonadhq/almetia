@@ -11,8 +11,10 @@ import {
 import { DEFAULT_MOBILE_API_URL, getMobileSession } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { captureSharedLink, extractShareIntentText } from "@/lib/share-capture";
+import { useMobileTheme } from "@/theme/theme-context";
 
 export default function ShareExtensionScreen() {
+  const { tokens } = useMobileTheme();
   const params = useLocalSearchParams<{ url?: string }>();
   const { hasShareIntent, shareIntent, resetShareIntent } =
     useShareIntentContext();
@@ -72,44 +74,67 @@ export default function ShareExtensionScreen() {
 
   return (
     <ScrollView
-      style={styles.screen}
+      style={[styles.screen, { backgroundColor: tokens.colors.background }]}
       contentInsetAdjustmentBehavior="automatic"
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
-      <Text style={styles.label}>Shared link from Safari or app</Text>
+      <Text style={[styles.label, { color: tokens.colors.text }]}>
+        Shared link from Safari or app
+      </Text>
       <TextInput
         value={text}
         onChangeText={setText}
         placeholder="https://example.com/article"
+        placeholderTextColor={tokens.colors.textFaint}
         autoCapitalize="none"
-        style={styles.input}
+        accessibilityLabel="Shared URL"
+        style={[
+          styles.input,
+          {
+            borderColor: tokens.colors.border,
+            backgroundColor: tokens.colors.surface,
+            color: tokens.colors.text,
+            borderRadius: tokens.radii.small,
+          },
+        ]}
       />
-      <Pressable style={styles.button} onPress={() => void handleSave()}>
-        <Text style={styles.buttonText}>Save to Almetia</Text>
+      <Pressable
+        accessibilityRole="button"
+        style={[
+          styles.button,
+          {
+            backgroundColor: tokens.colors.accent,
+            borderRadius: tokens.radii.small,
+          },
+        ]}
+        onPress={() => void handleSave()}
+      >
+        <Text style={[styles.buttonText, { color: tokens.colors.onAccent }]}>
+          Save to Almetia
+        </Text>
       </Pressable>
-      {status ? <Text style={styles.status}>{status}</Text> : null}
+      {status ? (
+        <Text style={[styles.status, { color: tokens.colors.success }]}>
+          {status}
+        </Text>
+      ) : null}
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: "#faf8f4" },
+  screen: { flex: 1 },
   container: { padding: 18, gap: 12 },
-  label: { fontSize: 14, fontWeight: "600", color: "#1a1c1e" },
+  label: { fontSize: 14, fontWeight: "600" },
   input: {
     borderWidth: 1,
-    borderColor: "#e4ded2",
-    borderRadius: 8,
-    backgroundColor: "#ffffff",
     padding: 12,
   },
   button: {
-    backgroundColor: "#1d5b79",
-    borderRadius: 8,
     paddingVertical: 12,
     alignItems: "center",
   },
-  buttonText: { color: "#ffffff", fontWeight: "600" },
-  status: { fontSize: 13, color: "#2d6a4f" },
+  buttonText: { fontWeight: "600" },
+  status: { fontSize: 13 },
 });

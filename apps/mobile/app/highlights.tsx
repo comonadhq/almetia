@@ -1,0 +1,483 @@
+import { Link, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  FlatList,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
+import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
+import { useMobileAuth } from "@/lib/auth/auth-context";
+import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  type MobileHighlightItem,
+  type MobileHighlightsView,
+  queueMobileStandaloneHighlight,
+  queueMobileStandaloneHighlightUpdate,
+  readVerifiedMobileHighlightsView,
+} from "@/lib/mobile-parity";
+import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
+import { useMobileTheme } from "@/theme/theme-context";
+
+type HighlightFilter = "all" | "document" | "standalone";
+
+export default function MobileHighlightsScreen() {
+  const { session, userEmail } = useMobileAuth();
+  const { tokens } = useMobileTheme();
+  const sessionUserId = session?.user.id ?? userEmail ?? null;
+  const sessionUserIdRef = useRef<string | null>(sessionUserId);
+
+  const [filter, setFilter] = useState<HighlightFilter>("all");
+  const [query, setQuery] = useState("");
+  const [view, setView] = useState<MobileHighlightsView>({
+    authorized: false,
+    spaceId: null,
+    items: [],
+    failedItems: [],
+  });
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [quoteText, setQuoteText] = useState("");
+  const [workTitle, setWorkTitle] = useState("");
+  const [noteDraft, setNoteDraft] = useState("");
+  const [composerKey, setComposerKey] = useState(0);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editNoteDraft, setEditNoteDraft] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    sessionUserIdRef.current = sessionUserId;
+  }, [sessionUserId]);
+
+  const reload = useCallback(() => {
+    setView(
+      readVerifiedMobileHighlightsView({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+        filter,
+        query,
+      }),
+    );
+  }, [filter, query]);
+
+  useEffect(() => subscribeMobileSpaceView(reload), [reload]);
+
+  useFocusEffect(
+    useCallback(() => {
+      reload();
+    }, [reload]),
+  );
+
+  useEffect(() => {
+    reload();
+  }, [reload, sessionUserId]);
+
+  const handleCreateStandalone = useCallback(() => {
+    const outcome = queueMobileStandaloneHighlight({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: getMobileSpaceStore,
+      text: quoteText,
+      attributedWork: workTitle || null,
+      note: noteDraft.trim().length > 0 ? noteDraft : null,
+    });
+    if (outcome.kind === "ok") {
+      setQuoteText("");
+      setWorkTitle("");
+      setNoteDraft("");
+      setComposerKey((prev) => prev + 1);
+      setComposerOpen(false);
+      setNotice("Saved standalone Highlight offline.");
+      reload();
+    } else if (outcome.kind === "invalid") {
+      setNotice(outcome.message);
+    }
+  }, [noteDraft, quoteText, reload, workTitle]);
+
+  const handleSaveNoteEdit = useCallback(
+    (item: MobileHighlightItem) => {
+      const outcome = queueMobileStandaloneHighlightUpdate({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+        highlightId: item.id,
+        note: editNoteDraft.trim().length > 0 ? editNoteDraft : null,
+      });
+      if (outcome.kind === "ok") {
+        setEditingId(null);
+        setEditNoteDraft("");
+        setNotice("Updated Highlight note offline.");
+        reload();
+      }
+    },
+    [editNoteDraft, reload],
+  );
+
+  return (
+    <View
+      style={[styles.screen, { backgroundColor: tokens.colors.background }]}
+    >
+      <FlatList
+        data={view.items}
+        keyExtractor={(item) => item.id}
+        contentContainerStyle={styles.listContent}
+        ListHeaderComponent={
+          <View style={styles.headerBlock}>
+            <View style={styles.headerRow}>
+              <Text style={[styles.heading, { color: tokens.colors.text }]}>
+                Highlights ({String(view.items.length)})
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setComposerOpen((open) => !open)}
+                style={[
+                  styles.primaryButton,
+                  {
+                    backgroundColor: tokens.colors.accent,
+                    borderRadius: tokens.radii.small,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.primaryLabel,
+                    { color: tokens.colors.onAccent },
+                  ]}
+                >
+                  {composerOpen ? "Cancel" : "Add Quote"}
+                </Text>
+              </Pressable>
+            </View>
+
+            <TextInput
+              value={query}
+              onChangeText={setQuery}
+              placeholder="Filter Highlights..."
+              placeholderTextColor={tokens.colors.textFaint}
+              accessibilityLabel="Filter Highlights"
+              style={[
+                styles.input,
+                {
+                  borderColor: tokens.colors.border,
+                  backgroundColor: tokens.colors.surface,
+                  color: tokens.colors.text,
+                  borderRadius: tokens.radii.small,
+                },
+              ]}
+            />
+
+            <View style={styles.filterRow}>
+              {(["all", "document", "standalone"] as const).map((entry) => {
+                const active = filter === entry;
+                return (
+                  <Pressable
+                    key={entry}
+                    accessibilityRole="button"
+                    onPress={() => setFilter(entry)}
+                    style={[
+                      styles.chip,
+                      {
+                        borderColor: active
+                          ? tokens.colors.accent
+                          : tokens.colors.border,
+                        backgroundColor: active
+                          ? tokens.colors.accent
+                          : tokens.colors.surface,
+                        borderRadius: tokens.radii.small,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.chipLabel,
+                        {
+                          color: active
+                            ? tokens.colors.onAccent
+                            : tokens.colors.text,
+                        },
+                      ]}
+                    >
+                      {entry === "all"
+                        ? "All"
+                        : entry === "document"
+                          ? "Documents"
+                          : "Standalone"}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {notice !== null ? (
+              <Text style={[styles.notice, { color: tokens.colors.accent }]}>
+                {notice}
+              </Text>
+            ) : null}
+
+            {composerOpen ? (
+              <View
+                style={[
+                  styles.composerCard,
+                  {
+                    backgroundColor: tokens.colors.surface,
+                    borderColor: tokens.colors.border,
+                    borderRadius: tokens.radii.medium,
+                  },
+                ]}
+              >
+                <TextInput
+                  value={quoteText}
+                  onChangeText={setQuoteText}
+                  placeholder="Verbatim passage or quote..."
+                  placeholderTextColor={tokens.colors.textFaint}
+                  multiline
+                  accessibilityLabel="Standalone highlight text"
+                  style={[
+                    styles.input,
+                    styles.quoteInput,
+                    {
+                      borderColor: tokens.colors.border,
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      color: tokens.colors.text,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                />
+                <TextInput
+                  value={workTitle}
+                  onChangeText={setWorkTitle}
+                  placeholder="Book or source title (optional)"
+                  placeholderTextColor={tokens.colors.textFaint}
+                  accessibilityLabel="Source title"
+                  style={[
+                    styles.input,
+                    {
+                      borderColor: tokens.colors.border,
+                      backgroundColor: tokens.colors.surfaceRaised,
+                      color: tokens.colors.text,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                />
+                <MobileMarkdownEditor
+                  value={noteDraft}
+                  onChange={setNoteDraft}
+                  documentKey={`standalone-hl-${composerKey}`}
+                  placeholder="Optional Markdown note..."
+                  variant="compact"
+                  minHeight={96}
+                  accessibilityLabel="Standalone highlight note editor"
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={handleCreateStandalone}
+                  style={[
+                    styles.primaryButton,
+                    {
+                      backgroundColor: tokens.colors.accent,
+                      borderRadius: tokens.radii.small,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.primaryLabel,
+                      { color: tokens.colors.onAccent },
+                    ]}
+                  >
+                    Save Highlight Offline
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        }
+        ListEmptyComponent={
+          <View
+            style={[
+              styles.card,
+              {
+                backgroundColor: tokens.colors.surface,
+                borderColor: tokens.colors.border,
+                borderRadius: tokens.radii.medium,
+              },
+            ]}
+          >
+            <Text style={[styles.emptyTitle, { color: tokens.colors.text }]}>
+              {view.authorized
+                ? "No matching Highlights"
+                : "Sign in to view Highlights"}
+            </Text>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const isEditing = editingId === item.id;
+          return (
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: tokens.colors.surface,
+                  borderColor: tokens.colors.border,
+                  borderRadius: tokens.radii.medium,
+                },
+              ]}
+            >
+              <Text style={[styles.quote, { color: tokens.colors.text }]}>
+                {item.text}
+              </Text>
+              {!isEditing &&
+              item.note !== null &&
+              item.note.trim().length > 0 ? (
+                <MobileMarkdownContent markdown={item.note} compact />
+              ) : null}
+              {isEditing ? (
+                <View style={styles.editBlock}>
+                  <MobileMarkdownEditor
+                    value={editNoteDraft}
+                    onChange={setEditNoteDraft}
+                    documentKey={`edit-hl:${item.id}`}
+                    placeholder="Highlight note..."
+                    variant="compact"
+                    minHeight={96}
+                    accessibilityLabel="Edit Highlight note"
+                  />
+                  <View style={styles.filterRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => handleSaveNoteEdit(item)}
+                      style={[
+                        styles.primaryButton,
+                        {
+                          backgroundColor: tokens.colors.accent,
+                          borderRadius: tokens.radii.small,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.primaryLabel,
+                          { color: tokens.colors.onAccent },
+                        ]}
+                      >
+                        Save Note
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setEditingId(null)}
+                      style={[
+                        styles.chip,
+                        {
+                          borderColor: tokens.colors.border,
+                          backgroundColor: tokens.colors.surfaceRaised,
+                          borderRadius: tokens.radii.small,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.chipLabel,
+                          { color: tokens.colors.text },
+                        ]}
+                      >
+                        Cancel
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
+              <View style={styles.footerRow}>
+                {item.documentId !== null ? (
+                  <Link href={`/document/${item.documentId}`} asChild>
+                    <Pressable>
+                      <Text
+                        style={[
+                          styles.sourceLink,
+                          { color: tokens.colors.accent },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {item.sourceTitle}
+                      </Text>
+                    </Pressable>
+                  </Link>
+                ) : (
+                  <Text
+                    style={[
+                      styles.sourceText,
+                      { color: tokens.colors.textMuted },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {item.sourceTitle}
+                  </Text>
+                )}
+                {item.isStandalone && !item.isLocalDraft && !isEditing ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setEditingId(item.id);
+                      setEditNoteDraft(item.note ?? "");
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.sourceLink,
+                        { color: tokens.colors.accent },
+                      ]}
+                    >
+                      Edit note
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          );
+        }}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1 },
+  listContent: { padding: 16, gap: 10, paddingBottom: 32 },
+  headerBlock: { gap: 10, marginBottom: 4 },
+  headerRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  heading: { fontSize: 22, fontWeight: "700" },
+  input: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 14,
+  },
+  quoteInput: { minHeight: 72, textAlignVertical: "top" },
+  filterRow: { flexDirection: "row", gap: 6 },
+  chip: { borderWidth: 1, paddingHorizontal: 12, paddingVertical: 6 },
+  chipLabel: { fontSize: 12, fontWeight: "600" },
+  notice: { fontSize: 12, fontWeight: "600" },
+  composerCard: { borderWidth: 1, padding: 12, gap: 10 },
+  primaryButton: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    alignItems: "center",
+  },
+  primaryLabel: { fontSize: 13, fontWeight: "600" },
+  card: { borderWidth: 1, padding: 12, gap: 8 },
+  emptyTitle: { fontSize: 15, fontWeight: "600" },
+  quote: { fontSize: 15, lineHeight: 22 },
+  editBlock: { gap: 8 },
+  footerRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 10,
+  },
+  sourceLink: { fontSize: 12, fontWeight: "600" },
+  sourceText: { fontSize: 12 },
+});

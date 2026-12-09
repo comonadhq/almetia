@@ -1,10 +1,16 @@
-import type { ReaderBlock } from "@almetia/schemas";
-import { type ComponentRef, useEffect, useRef } from "react";
-import { ScrollView, StyleSheet, Text } from "react-native";
+import {
+  type ReaderBlock,
+  type ReaderMediaSlot,
+  segmentReaderBlock,
+} from "@almetia/schemas";
+import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
+import { Image, ScrollView, StyleSheet, Text, View } from "react-native";
+import { computeAspectPlaceholderHeight } from "@/lib/mobile-media";
 import {
   getNativeReaderTextView,
   type NativeReaderHighlightSpanProp,
   type NativeReaderMatchSpanProp,
+  type NativeReaderMediaSlotProp,
   type NativeScrollJumpRequest,
   type NativeSelectionPayload,
 } from "../../../modules/almetia-reader-text/src";
@@ -13,6 +19,8 @@ import type { GeistMobilePalette, ReaderPreferences } from "./geist-theme";
 export interface ReaderSurfaceProps {
   readonly plainText: string;
   readonly blocks: readonly ReaderBlock[];
+  readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
+  readonly mediaSlots?: readonly ReaderMediaSlot[] | undefined;
   readonly highlights: readonly NativeReaderHighlightSpanProp[];
   readonly matches: readonly NativeReaderMatchSpanProp[];
   readonly scrollRequest: NativeScrollJumpRequest | null;
@@ -24,10 +32,82 @@ export interface ReaderSurfaceProps {
   readonly onScrollProgress: (progress: number) => void;
 }
 
+function FallbackMediaCard({
+  item,
+  containerWidth,
+  palette,
+}: {
+  readonly item: NativeReaderMediaSlotProp;
+  readonly containerWidth: number;
+  readonly palette: GeistMobilePalette;
+}) {
+  const [failedUri, setFailedUri] = useState<string | null>(null);
+  const height = computeAspectPlaceholderHeight(
+    item.width,
+    item.height,
+    containerWidth,
+  );
+  if (
+    item.state === "cached" &&
+    item.localPath !== null &&
+    failedUri !== item.localPath
+  ) {
+    const imageUri = item.localPath;
+    return (
+      <View
+        style={[
+          styles.mediaCard,
+          {
+            borderColor: palette.border,
+            backgroundColor: palette.surface,
+          },
+        ]}
+      >
+        <Image
+          source={{ uri: imageUri }}
+          accessibilityLabel={item.alt || "Article image"}
+          resizeMode="contain"
+          onError={() => setFailedUri(imageUri)}
+          style={{ width: "100%", height }}
+        />
+        {item.alt.trim().length > 0 ? (
+          <Text style={[styles.mediaCaption, { color: palette.textMuted }]}>
+            {item.alt}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
+  return (
+    <View
+      style={[
+        styles.mediaPlaceholder,
+        {
+          height,
+          borderColor: palette.border,
+          backgroundColor: palette.surface,
+        },
+      ]}
+    >
+      <Text style={[styles.mediaPlaceholderTitle, { color: palette.text }]}>
+        {item.alt.trim() || "Image"}
+      </Text>
+      <Text style={[styles.mediaPlaceholderSub, { color: palette.textMuted }]}>
+        {item.state === "loading"
+          ? "Downloading image..."
+          : "Image unavailable offline"}
+      </Text>
+    </View>
+  );
+}
+
 export function ReaderSurface(props: ReaderSurfaceProps) {
   const {
     plainText,
     blocks,
+    media = [],
+    mediaSlots = [],
     highlights,
     matches,
     scrollRequest,
@@ -45,11 +125,44 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
   const fallbackRestoredRef = useRef(false);
   const fallbackViewportHeightRef = useRef(0);
   const fallbackUserScrollingRef = useRef(false);
+  const [fallbackWidth, setFallbackWidth] = useState(320);
 
   useEffect(() => {
     fallbackRestoredRef.current = false;
     fallbackUserScrollingRef.current = false;
   }, [plainText]);
+
+  const mediaById = useMemo(() => {
+    const map = new Map<string, NativeReaderMediaSlotProp>();
+    for (const item of media) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [media]);
+
+  const detachedMediaByBlockIndex = useMemo(() => {
+    const map = new Map<number, NativeReaderMediaSlotProp[]>();
+    for (const slot of mediaSlots) {
+      if (slot.blockId !== null) continue;
+      const item = mediaById.get(slot.id);
+      if (item === undefined) continue;
+      const list = map.get(slot.afterBlockIndex) ?? [];
+      list.push(item);
+      map.set(slot.afterBlockIndex, list);
+    }
+    return map;
+  }, [mediaById, mediaSlots]);
+
+  const nativeBlocks = useMemo(
+    () =>
+      blocks.map((block) => ({
+        kind: block.kind,
+        ...(block.level !== undefined ? { level: block.level } : {}),
+        startOffset: block.startOffset,
+        endOffset: block.endOffset,
+      })),
+    [blocks],
+  );
 
   const NativeView = getNativeReaderTextView();
   if (NativeView !== null) {
@@ -57,14 +170,10 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       <NativeView
         style={[styles.native, { backgroundColor: palette.background }]}
         plainText={plainText}
-        blocks={blocks.map((block) => ({
-          kind: block.kind,
-          ...(block.level !== undefined ? { level: block.level } : {}),
-          startOffset: block.startOffset,
-          endOffset: block.endOffset,
-        }))}
+        blocks={nativeBlocks}
         highlights={highlights}
         matches={matches}
+        media={media}
         scrollRequest={scrollRequest}
         initialProgress={initialProgress}
         fontSize={preferences.fontSize}
@@ -82,6 +191,17 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     );
   }
 
+  const fontFamily =
+    preferences.fontFamily === "mono"
+      ? "Menlo"
+      : preferences.fontFamily === "serif"
+        ? "Georgia"
+        : undefined;
+  const lineHeight = Math.round(
+    preferences.fontSize * preferences.lineHeightMultiple,
+  );
+  const contentWidth = Math.max(160, fallbackWidth - 40);
+
   return (
     <ScrollView
       ref={fallbackScrollRef}
@@ -89,6 +209,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       contentContainerStyle={styles.fallbackContent}
       onLayout={(event) => {
         fallbackViewportHeightRef.current = event.nativeEvent.layout.height;
+        setFallbackWidth(event.nativeEvent.layout.width);
       }}
       onContentSizeChange={(_width, contentHeight) => {
         if (fallbackRestoredRef.current) return;
@@ -121,24 +242,81 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       }}
       scrollEventThrottle={120}
     >
-      <Text
-        selectable
-        style={{
-          color: palette.text,
-          fontSize: preferences.fontSize,
-          lineHeight: Math.round(
-            preferences.fontSize * preferences.lineHeightMultiple,
-          ),
-          fontFamily:
-            preferences.fontFamily === "mono"
-              ? "Menlo"
-              : preferences.fontFamily === "serif"
-                ? "Georgia"
-                : undefined,
-        }}
-      >
-        {plainText}
-      </Text>
+      {(detachedMediaByBlockIndex.get(-1) ?? []).map((item) => (
+        <FallbackMediaCard
+          key={item.id}
+          item={item}
+          containerWidth={contentWidth}
+          palette={palette}
+        />
+      ))}
+
+      {blocks.length > 0 ? (
+        blocks.map((block, blockIndex) => {
+          const segments = segmentReaderBlock(block, mediaSlots);
+          const trailingDetached =
+            detachedMediaByBlockIndex.get(blockIndex) ?? [];
+          return (
+            <View key={block.id} style={styles.fallbackBlock}>
+              {segments.map((segment, segIdx) => {
+                if (segment.kind === "media") {
+                  const mediaItem = mediaById.get(segment.slot.id);
+                  if (mediaItem === undefined) return null;
+                  return (
+                    <FallbackMediaCard
+                      key={`${block.id}-m-${segIdx}`}
+                      item={mediaItem}
+                      containerWidth={contentWidth}
+                      palette={palette}
+                    />
+                  );
+                }
+                return (
+                  <Text
+                    key={`${block.id}-t-${segIdx}`}
+                    selectable
+                    style={{
+                      color:
+                        block.kind === "blockquote"
+                          ? palette.textMuted
+                          : palette.text,
+                      fontSize:
+                        block.kind === "heading"
+                          ? Math.round(preferences.fontSize * 1.25)
+                          : preferences.fontSize,
+                      fontWeight: block.kind === "heading" ? "700" : "400",
+                      lineHeight,
+                      fontFamily: block.kind === "code" ? "Menlo" : fontFamily,
+                    }}
+                  >
+                    {segment.text}
+                  </Text>
+                );
+              })}
+              {trailingDetached.map((item) => (
+                <FallbackMediaCard
+                  key={item.id}
+                  item={item}
+                  containerWidth={contentWidth}
+                  palette={palette}
+                />
+              ))}
+            </View>
+          );
+        })
+      ) : (
+        <Text
+          selectable
+          style={{
+            color: palette.text,
+            fontSize: preferences.fontSize,
+            lineHeight,
+            fontFamily,
+          }}
+        >
+          {plainText}
+        </Text>
+      )}
     </ScrollView>
   );
 }
@@ -154,5 +332,36 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 16,
     paddingBottom: 120,
+    gap: 12,
+  },
+  fallbackBlock: {
+    gap: 8,
+  },
+  mediaCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 8,
+    gap: 6,
+  },
+  mediaCaption: {
+    fontSize: 12,
+    textAlign: "center",
+  },
+  mediaPlaceholder: {
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+  },
+  mediaPlaceholderTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+    textAlign: "center",
+  },
+  mediaPlaceholderSub: {
+    fontSize: 12,
+    textAlign: "center",
   },
 });

@@ -3,7 +3,6 @@ import {
   type DailyRediscoverCandidate,
   type DailyReflectCandidate,
   foldRecallCard,
-  isUnreadNoneDocument,
   planDailyReview,
   type RecallCardState,
   type RecallEvent,
@@ -17,6 +16,9 @@ import {
   LearningEnrolmentSetSyncOpSchema,
   type LearningEnrolmentStatus,
   type LearningSubject,
+  parseNoteReferences,
+  ProjectItemsAddSyncOpSchema,
+  ProjectItemsRemoveSyncOpSchema,
   ProjectLearningPauseSetSyncOpSchema,
   type RecallMode,
   resolveProjectHighlights,
@@ -26,6 +28,7 @@ import {
   type ReviewRating,
   ReviewRatingSchema,
   serializeNoteReference,
+  TODAY_REVIEW_LIMITS,
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
 import {
@@ -169,7 +172,29 @@ interface PendingReviewOverlay {
   readonly queuedLastReflectedBySubject: ReadonlyMap<string, Date>;
   readonly enrolmentMutations: readonly PendingEnrolmentMutation[];
   readonly projectPauseOverrides: ReadonlyMap<string, boolean>;
+  readonly projectItemMutations: readonly PendingProjectItemMutation[];
   readonly pendingReviewEventCount: number;
+}
+
+interface PendingProjectItemMutation {
+  readonly kind: "add" | "remove";
+  readonly projectId: string;
+  readonly items: readonly ItemSubject[];
+}
+
+function itemSubjectKey(subject: ItemSubject): string {
+  switch (subject.kind) {
+    case "document":
+      return `document:${subject.documentId}`;
+    case "highlight":
+      return `highlight:${subject.highlightId}`;
+    case "note":
+      return `note:${subject.noteId}`;
+    default: {
+      const unhandled: never = subject;
+      return unhandled;
+    }
+  }
 }
 
 function readPendingReviewOverlay(
@@ -185,6 +210,7 @@ function readPendingReviewOverlay(
   const queuedLastReflectedBySubject = new Map<string, Date>();
   const enrolmentMutations: PendingEnrolmentMutation[] = [];
   const projectPauseOverrides = new Map<string, boolean>();
+  const projectItemMutations: PendingProjectItemMutation[] = [];
   let pendingReviewEventCount = 0;
 
   for (const item of store.listOutbox({ spaceId, status: "queued" })) {
@@ -289,6 +315,28 @@ function readPendingReviewOverlay(
       continue;
     }
 
+    if (item.kind === "project.items.add") {
+      const parsed = ProjectItemsAddSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      projectItemMutations.push({
+        kind: "add",
+        projectId: parsed.data.projectId,
+        items: parsed.data.items,
+      });
+      continue;
+    }
+
+    if (item.kind === "project.items.remove") {
+      const parsed = ProjectItemsRemoveSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      projectItemMutations.push({
+        kind: "remove",
+        projectId: parsed.data.projectId,
+        items: parsed.data.items,
+      });
+      continue;
+    }
+
     if (item.kind === "learning.enrolment.bulk_pause") {
       const parsed = LearningEnrolmentBulkPauseSyncOpSchema.safeParse(raw);
       if (!parsed.success) continue;
@@ -309,6 +357,7 @@ function readPendingReviewOverlay(
     queuedLastReflectedBySubject,
     enrolmentMutations,
     projectPauseOverrides,
+    projectItemMutations,
     pendingReviewEventCount,
   };
 }
@@ -630,7 +679,7 @@ export function readVerifiedMobileReviewSession(params: {
     allProjects.map((project) => [project.id, project]),
   );
 
-  const itemsByProject = new Map<string, ItemSubject[]>();
+  const itemsMapByProject = new Map<string, Map<string, ItemSubject>>();
   for (const item of projectItems) {
     const parsed = fromSubjectColumns({
       documentId: item.document_id,
@@ -638,9 +687,25 @@ export function readVerifiedMobileReviewSession(params: {
       noteId: item.note_id,
     });
     if (!parsed.ok) continue;
-    const list = itemsByProject.get(item.project_id) ?? [];
-    list.push(parsed.value);
-    itemsByProject.set(item.project_id, list);
+    const map = itemsMapByProject.get(item.project_id) ?? new Map();
+    map.set(itemSubjectKey(parsed.value), parsed.value);
+    itemsMapByProject.set(item.project_id, map);
+  }
+  for (const mutation of overlay.projectItemMutations) {
+    const map = itemsMapByProject.get(mutation.projectId) ?? new Map();
+    for (const subject of mutation.items) {
+      const key = itemSubjectKey(subject);
+      if (mutation.kind === "add") {
+        map.set(key, subject);
+      } else {
+        map.delete(key);
+      }
+    }
+    itemsMapByProject.set(mutation.projectId, map);
+  }
+  const itemsByProject = new Map<string, ItemSubject[]>();
+  for (const [pid, map] of itemsMapByProject.entries()) {
+    itemsByProject.set(pid, [...map.values()]);
   }
 
   const activeHighlightRefs = highlights.map((hl) => ({
@@ -991,32 +1056,20 @@ export function readVerifiedMobileReviewSession(params: {
     }
   }
 
-  const requestedRecallLimit = params.limits?.recall ?? 10;
-  const requestedReflectLimit = params.limits?.reflect ?? 3;
-  const eligibleNonRecallCount = rediscoverCandidates.filter(
-    (entry) =>
-      entry.enrolled &&
-      entry.pausedByProject !== true &&
-      !isUnreadNoneDocument(
-        entry.documentReadingStatus,
-        entry.documentBrainStatus,
-      ) &&
-      !recallCandidates.some(
-        (rc) =>
-          rc.subjectKey === entry.subjectKey &&
-          rc.enrolled &&
-          rc.pausedByProject !== true &&
-          !isUnreadNoneDocument(
-            rc.documentReadingStatus,
-            rc.documentBrainStatus,
-          ) &&
-          rc.card.dueAt.getTime() <= now.getTime(),
-      ),
-  ).length;
-  const defaultRediscoverLimit =
-    requestedReflectLimit > 0 && eligibleNonRecallCount >= 2
-      ? Math.min(10, Math.max(1, eligibleNonRecallCount - 1))
-      : 10;
+  const requestedRecallLimit =
+    params.limits?.recall ?? TODAY_REVIEW_LIMITS.recallLimit;
+  const requestedRediscoverLimit =
+    params.limits?.rediscover ?? TODAY_REVIEW_LIMITS.rediscoverLimit;
+  const requestedReflectLimit =
+    params.limits?.reflect ?? TODAY_REVIEW_LIMITS.reflectLimit;
+  const totalDueRecall = planDailyReview({
+    recall: recallCandidates,
+    rediscover: [],
+    reflect: [],
+    now,
+    limits: { recall: recallCandidates.length, rediscover: 0, reflect: 0 },
+    seed,
+  }).recall.length;
   const plan = planDailyReview({
     recall: recallCandidates,
     rediscover: rediscoverCandidates,
@@ -1024,7 +1077,7 @@ export function readVerifiedMobileReviewSession(params: {
     now,
     limits: {
       recall: requestedRecallLimit,
-      rediscover: params.limits?.rediscover ?? defaultRediscoverLimit,
+      rediscover: requestedRediscoverLimit,
       reflect: requestedReflectLimit,
     },
     seed,
@@ -1072,7 +1125,7 @@ export function readVerifiedMobileReviewSession(params: {
     projectId: targetProjectId,
     projectPaused: false,
     projects,
-    totalDueRecall: recall.length,
+    totalDueRecall,
     rediscover,
     recall,
     reflect,
@@ -1174,6 +1227,56 @@ export type SaveMobileReflectNoteOutcome =
   | { readonly kind: "unauthorized" }
   | { readonly kind: "invalid"; readonly message: string };
 
+export function ensureMobileReflectSourceCitation(
+  bodyMarkdown: string,
+  subject: LearningSubject,
+): string {
+  const sourceTarget: {
+    readonly toType: "highlight" | "note";
+    readonly toId: string;
+  } = (() => {
+    switch (subject.kind) {
+      case "highlight":
+        return {
+          toType: "highlight",
+          toId: subject.highlightId.toLowerCase(),
+        };
+      case "note":
+        return {
+          toType: "note",
+          toId: subject.noteId.toLowerCase(),
+        };
+      default: {
+        const unhandled: never = subject;
+        return unhandled;
+      }
+    }
+  })();
+  const existingRefs = parseNoteReferences(bodyMarkdown);
+  if (
+    existingRefs.some(
+      (ref) =>
+        ref.toType === sourceTarget.toType && ref.toId === sourceTarget.toId,
+    )
+  ) {
+    return bodyMarkdown;
+  }
+  const citation = serializeNoteReference({
+    label: "Source",
+    toType: sourceTarget.toType,
+    toId: sourceTarget.toId,
+    relation: "supports",
+  });
+  const trimmedEnd = bodyMarkdown.trimEnd();
+  const appended =
+    trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${citation}` : citation;
+  const appendedParsed = parseNoteReferences(appended).some(
+    (ref) =>
+      ref.toType === sourceTarget.toType && ref.toId === sourceTarget.toId,
+  );
+  return appendedParsed ? appended : `${citation}\n\n${bodyMarkdown}`;
+}
+
 export function saveMobileReflectNote(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -1190,11 +1293,15 @@ export function saveMobileReflectNote(params: {
     return { kind: "invalid", message: "Write a reflection before saving." };
   }
   const reviewedAtIso = params.reviewedAtIso ?? new Date().toISOString();
+  const linkedBodyMarkdown = ensureMobileReflectSourceCitation(
+    params.bodyMarkdown,
+    params.subject,
+  );
   const draftOutcome = saveMobileNoteDraft({
     sessionUserId: params.sessionUserId,
     getStore: params.getStore,
     title: params.title,
-    bodyMarkdown: params.bodyMarkdown,
+    bodyMarkdown: linkedBodyMarkdown,
     createdAtIso: reviewedAtIso,
     ...(params.verification !== undefined
       ? { verification: params.verification }
@@ -1443,11 +1550,14 @@ export function parseWidgetExposureDeepLink(
   }
   const normalizedHost = parsed.hostname.toLowerCase();
   const normalizedPath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
-  const targetsRecall =
+  const targetsReview =
     normalizedHost === "recall" ||
+    normalizedHost === "review" ||
     normalizedPath === "/recall" ||
-    normalizedPath.endsWith("/recall");
-  if (!targetsRecall) {
+    normalizedPath === "/review" ||
+    normalizedPath.endsWith("/recall") ||
+    normalizedPath.endsWith("/review");
+  if (!targetsReview) {
     return null;
   }
   const source = parsed.searchParams.get("source");

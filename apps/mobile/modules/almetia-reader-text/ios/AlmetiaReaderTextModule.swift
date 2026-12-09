@@ -54,6 +54,10 @@ public final class AlmetiaReaderTextModule: Module {
         view.setMatches(value)
       }
 
+      Prop("media") { (view: AlmetiaReaderTextView, value: [[String: Any]]) in
+        view.setMedia(value)
+      }
+
       Prop("scrollRequest") { (view: AlmetiaReaderTextView, value: [String: Any]?) in
         view.setScrollRequest(value)
       }

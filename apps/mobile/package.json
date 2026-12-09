@@ -35,6 +35,7 @@
     "expo-constants": "catalog:",
     "expo-crypto": "catalog:",
     "expo-dev-client": "catalog:",
+    "expo-file-system": "catalog:",
     "expo-linking": "catalog:",
     "expo-router": "catalog:",
     "expo-secure-store": "catalog:",
@@ -45,16 +46,27 @@
     "expo-updates": "catalog:",
     "expo-web-browser": "catalog:",
     "expo-widgets": "catalog:",
+    "mdast-util-from-markdown": "catalog:",
+    "mdast-util-gfm": "catalog:",
+    "micromark-extension-gfm": "catalog:",
     "react": "catalog:",
     "react-native": "catalog:",
     "react-native-safe-area-context": "catalog:",
     "react-native-screens": "catalog:",
+    "react-native-webview": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",
+    "@tiptap/core": "catalog:",
+    "@tiptap/extension-table": "catalog:",
+    "@tiptap/markdown": "catalog:",
+    "@tiptap/pm": "catalog:",
+    "@tiptap/starter-kit": "catalog:",
     "@types/bun": "catalog:",
+    "@types/mdast": "catalog:",
     "@types/react": "catalog:",
+    "react-doctor": "catalog:",
     "typescript": "catalog:"
   }
 }

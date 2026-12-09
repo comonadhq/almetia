@@ -22,6 +22,18 @@ export interface NativeReaderMatchSpanProp {
   readonly active: boolean;
 }
 
+export interface NativeReaderMediaSlotProp {
+  readonly id: string;
+  readonly mediaId: string;
+  readonly anchorOffset: number;
+  readonly alt: string;
+  readonly placement: "block" | "inline";
+  readonly localPath: string | null;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly state: "cached" | "evicted" | "loading" | "missing";
+}
+
 export interface NativeSelectionPayload {
   readonly startOffset: number;
   readonly endOffset: number;
@@ -42,6 +54,7 @@ export interface AlmetiaReaderTextViewProps {
   readonly blocks?: readonly NativeReaderBlockProp[] | undefined;
   readonly highlights?: readonly NativeReaderHighlightSpanProp[] | undefined;
   readonly matches?: readonly NativeReaderMatchSpanProp[] | undefined;
+  readonly media?: readonly NativeReaderMediaSlotProp[] | undefined;
   readonly scrollRequest?: NativeScrollJumpRequest | null | undefined;
   readonly initialProgress?: number | undefined;
   readonly fontSize?: number | undefined;

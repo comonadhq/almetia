@@ -15,6 +15,7 @@ import {
   getMobileSpaceStore,
   getOpenMobileSpaceStore,
 } from "../local-db";
+import { purgeExpoMediaCacheSync } from "../mobile-media-fs";
 import {
   countPendingOutboxAndAppGroup,
   wipeAppGroupQueue,
@@ -275,6 +276,7 @@ export async function wipeMobileLocalData(): Promise<void> {
     getStore: getOpenMobileSpaceStore,
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    purgeLocalMedia: purgeExpoMediaCacheSync,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
     resetWidget: resetDailyRecallWidget,
     wipeAppGroup: wipeAppGroupQueue,
@@ -291,6 +293,7 @@ export async function signOutMobile(
     getStore: getOpenMobileSpaceStore,
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    purgeLocalMedia: purgeExpoMediaCacheSync,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
     resetWidget: resetDailyRecallWidget,
     wipeAppGroup: wipeAppGroupQueue,
@@ -315,6 +318,7 @@ export async function switchMobileSpace(
     storage: getMobileAuthStorage(),
     nextSpaceId,
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    purgeLocalMedia: purgeExpoMediaCacheSync,
     reopenStore: getMobileSpaceStore,
     resetWidget: resetDailyRecallWidget,
     wipeAppGroup: wipeAppGroupQueue,
