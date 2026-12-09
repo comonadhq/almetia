@@ -1134,6 +1134,52 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       SNAPSHOT_V2,
     );
     expect(punctuationOnlyReplacedSnapshot.status).toBe("unanchored");
+
+    const astralWordReplacedSnapshot = resolveHighlightAnchor(
+      "𐐀removed foo",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 0,
+        endOffset: 9,
+        exact: "- removed",
+        prefix: "",
+        suffix: " foo",
+      },
+      SNAPSHOT_V2,
+    );
+    expect(astralWordReplacedSnapshot.status).toBe("unanchored");
+
+    const combiningMarkWordReplacedSnapshot = resolveHighlightAnchor(
+      "cafe\u0301removed foo",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 0,
+        endOffset: 9,
+        exact: "- removed",
+        prefix: "",
+        suffix: " foo",
+      },
+      SNAPSHOT_V2,
+    );
+    expect(combiningMarkWordReplacedSnapshot.status).toBe("unanchored");
+
+    const validCandidateBeatsInvalidHigherScore = resolveHighlightAnchor(
+      "Old removed. Changed.\n\nunremoved. Context remains.",
+      {
+        snapshotId: SNAPSHOT_V1,
+        startOffset: 4,
+        endOffset: 13,
+        exact: "- removed",
+        prefix: "Old ",
+        suffix: ". Context remains.",
+      },
+      SNAPSHOT_V2,
+    );
+    expect(validCandidateBeatsInvalidHigherScore.status).toBe("reanchored");
+    if (validCandidateBeatsInvalidHigherScore.status === "reanchored") {
+      expect(validCandidateBeatsInvalidHigherScore.startOffset).toBe(4);
+      expect(validCandidateBeatsInvalidHigherScore.endOffset).toBe(11);
+    }
   });
 
   test("rejects non-finite and out-of-range Document progress payloads", () => {

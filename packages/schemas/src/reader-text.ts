@@ -2223,6 +2223,31 @@ function findAllOccurrences(
   return starts;
 }
 
+function isUnicodeWordCharAt(text: string, index: number): boolean {
+  if (index < 0 || index >= text.length) {
+    return false;
+  }
+  const cp = text.codePointAt(index);
+  return (
+    cp !== undefined && /[\p{L}\p{N}\p{M}_]/u.test(String.fromCodePoint(cp))
+  );
+}
+
+function isUnicodeWordCharBefore(text: string, index: number): boolean {
+  if (index <= 0 || index > text.length) {
+    return false;
+  }
+  let pos = index - 1;
+  const cu = text.charCodeAt(pos);
+  if (pos > 0 && cu >= 0xdc00 && cu <= 0xdfff) {
+    const prevCu = text.charCodeAt(pos - 1);
+    if (prevCu >= 0xd800 && prevCu <= 0xdbff) {
+      pos -= 1;
+    }
+  }
+  return isUnicodeWordCharAt(text, pos);
+}
+
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
@@ -2290,11 +2315,9 @@ export function resolveHighlightAnchor(
     ? projectMarkdownToReaderText(anchor.suffix).plainText
     : "";
 
+  let foundCandidate = false;
   let bestStart = candidateStarts[0] ?? 0;
   let bestScore = -1;
-  let bestPrefixScore = 0;
-  let bestSuffixScore = 0;
-  let bestContextHasWordChar = false;
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const start of candidateStarts) {
@@ -2334,54 +2357,56 @@ export function resolveHighlightAnchor(
     const contextHasWordChar =
       /[\p{L}\p{N}]/u.test(matchedPrefix) ||
       /[\p{L}\p{N}]/u.test(matchedSuffix);
+
+    if (usedProjectedFallback) {
+      const splitsLeadingWord =
+        prefixScore === 0 &&
+        isUnicodeWordCharBefore(plainText, start) &&
+        isUnicodeWordCharAt(plainText, start);
+      const splitsTrailingWord =
+        suffixScore === 0 &&
+        isUnicodeWordCharBefore(plainText, end) &&
+        isUnicodeWordCharAt(plainText, end);
+      if (splitsLeadingWord || splitsTrailingWord) {
+        continue;
+      }
+      if (!contextHasWordChar) {
+        const matchesEntireSameSnapshot =
+          snapshotMatches &&
+          anchor.prefix.length === 0 &&
+          anchor.suffix.length === 0 &&
+          candidateStarts.length === 1 &&
+          start === 0 &&
+          end === plainText.length;
+        if (!matchesEntireSameSnapshot) {
+          continue;
+        }
+      }
+    }
+
     const contextScore = prefixScore + suffixScore;
     const score = contextScore + (caseExact ? 1 : 0);
     const distance = Math.abs(start - anchor.startOffset);
 
     if (
+      !foundCandidate ||
       score > bestScore ||
       (score === bestScore && distance < bestDistance) ||
       (score === bestScore && distance === bestDistance && start < bestStart)
     ) {
+      foundCandidate = true;
       bestStart = start;
       bestScore = score;
-      bestPrefixScore = prefixScore;
-      bestSuffixScore = suffixScore;
-      bestContextHasWordChar = contextHasWordChar;
       bestDistance = distance;
     }
   }
 
+  if (!foundCandidate) {
+    return { status: "unanchored", exact: anchor.exact };
+  }
+
   const bestEnd = bestStart + needleLength;
   const resolvedExact = plainText.slice(bestStart, bestEnd);
-
-  if (usedProjectedFallback) {
-    const splitsLeadingWord =
-      bestStart > 0 &&
-      bestPrefixScore === 0 &&
-      /[\p{L}\p{N}_]/u.test(plainText[bestStart - 1] ?? "") &&
-      /[\p{L}\p{N}_]/u.test(resolvedExact[0] ?? "");
-    const splitsTrailingWord =
-      bestEnd < plainText.length &&
-      bestSuffixScore === 0 &&
-      /[\p{L}\p{N}_]/u.test(resolvedExact[resolvedExact.length - 1] ?? "") &&
-      /[\p{L}\p{N}_]/u.test(plainText[bestEnd] ?? "");
-    if (splitsLeadingWord || splitsTrailingWord) {
-      return { status: "unanchored", exact: anchor.exact };
-    }
-    if (!bestContextHasWordChar) {
-      const matchesEntireSameSnapshot =
-        snapshotMatches &&
-        anchor.prefix.length === 0 &&
-        anchor.suffix.length === 0 &&
-        candidateStarts.length === 1 &&
-        bestStart === 0 &&
-        bestEnd === plainText.length;
-      if (!matchesEntireSameSnapshot) {
-        return { status: "unanchored", exact: anchor.exact };
-      }
-    }
-  }
 
   if (
     snapshotMatches &&
