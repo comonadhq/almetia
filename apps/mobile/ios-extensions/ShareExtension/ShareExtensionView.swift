@@ -381,18 +381,20 @@ struct ShareExtensionView: View {
       Spacer()
       Image(systemName: "person.crop.circle.badge.exclamationmark")
         .font(.system(size: 40))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(GeistTokens.textMuted)
       Text("Sign in to Almetia first")
         .font(.headline)
+        .foregroundStyle(GeistTokens.text)
       Text("Open Almetia and sign in to your Space before saving links or passages from the Share Sheet.")
         .font(.subheadline)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(GeistTokens.textMuted)
         .multilineTextAlignment(.center)
         .padding(.horizontal, 24)
       Button("Done") {
         onCancel()
       }
       .buttonStyle(.borderedProminent)
+      .tint(GeistTokens.accent)
       .padding(.top, 8)
       Spacer()
     }
@@ -415,7 +417,7 @@ struct ShareExtensionView: View {
                   .lineLimit(1)
               }
               .buttonStyle(.bordered)
-              .tint(isSelected ? .accentColor : .secondary)
+              .tint(isSelected ? GeistTokens.accent : GeistTokens.textMuted)
               .accessibilityLabel("Save to \(project.name)")
             }
           }
@@ -442,7 +444,7 @@ struct ShareExtensionView: View {
         Section("Link") {
           Text(urlString)
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(GeistTokens.textMuted)
             .lineLimit(3)
           TextField("Title (optional)", text: $editableTitle)
         }
@@ -455,7 +457,7 @@ struct ShareExtensionView: View {
             .lineLimit(8)
           Text("Saves as Standalone Highlight (unverified)")
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(GeistTokens.textMuted)
         }
         Section("Details") {
           TextField("Source title (optional)", text: $editableTitle)
@@ -467,7 +469,7 @@ struct ShareExtensionView: View {
       case .empty:
         Section {
           Text("Nothing supported to save from this share item.")
-            .foregroundStyle(.secondary)
+            .foregroundStyle(GeistTokens.textMuted)
         }
       }
 
@@ -475,7 +477,7 @@ struct ShareExtensionView: View {
         Section {
           Text(message)
             .font(.footnote)
-            .foregroundStyle(.red)
+            .foregroundStyle(GeistTokens.danger)
         }
       }
     }

@@ -12,7 +12,11 @@ const DEFAULT_APP_GROUP_IDENTIFIER = "group.com.almetia.shared";
 const DEFAULT_DEPLOYMENT_TARGET = "16.0";
 const DEFAULT_APPLE_TEAM_ID = "2NXKTJVY86";
 
-const SOURCE_FILES = ["ShareViewController.swift", "ShareExtensionView.swift"];
+const SOURCE_FILES = [
+  "GeistTokens.generated.swift",
+  "ShareViewController.swift",
+  "ShareExtensionView.swift",
+];
 const RESOURCE_FILES = ["PrivacyInfo.xcprivacy"];
 const CONFIG_FILES = ["Info.plist", "ShareExtension.entitlements"];
 

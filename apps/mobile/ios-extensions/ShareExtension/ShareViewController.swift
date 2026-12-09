@@ -8,7 +8,7 @@ final class ShareViewController: UIViewController {
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    view.backgroundColor = .systemBackground
+    view.backgroundColor = GeistTokens.uiBackground
 
     let snapshot = ShareAppGroupStore.loadSnapshot()
     extractSharedPayload { [weak self] payload in
