@@ -856,6 +856,55 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "list_item", language: undefined, text: "tail" },
     ]);
 
+    const indentedCodeInListItem = projectMarkdownToReaderText(
+      ["-     ~~~", "      code", "      ~~~", "", "Tail"].join("\n"),
+    );
+    expect(
+      indentedCodeInListItem.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "code", text: "~~~\ncode\n~~~" },
+      { kind: "paragraph", text: "Tail" },
+    ]);
+
+    const spacedTildesInsideFence = projectMarkdownToReaderText(
+      ["- ~~~", "  ~~~ ~~~", "  still code", "  ~~~", "- after"].join("\n"),
+    );
+    expect(
+      spacedTildesInsideFence.blocks.map((block) => ({
+        kind: block.kind,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "code", text: "~~~ ~~~\nstill code" },
+      { kind: "list_item", text: "after" },
+    ]);
+
+    const orderedListContinuationFence = projectMarkdownToReaderText(
+      [
+        "10. intro",
+        "",
+        "    ~~~html",
+        "    <title>",
+        "    ~~~",
+        "",
+        "After",
+      ].join("\n"),
+    );
+    expect(
+      orderedListContinuationFence.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "intro" },
+      { kind: "code", language: "html", text: "<title>" },
+      { kind: "paragraph", language: undefined, text: "After" },
+    ]);
+
     const legacyPlainText7397a2a =
       "first\n\n~~~html\n\n<title>\n\n- last\n\nSee ![A](https://example.com/feed.png).";
     for (const [passage, expectedText] of [
