@@ -1267,6 +1267,29 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { kind: "paragraph", language: undefined, text: "Alpha Beta" },
     ]);
 
+    const listHeadingOutdentExitsList = projectMarkdownToReaderText(
+      [
+        "10. # Heading",
+        "Outdent",
+        "    - ~~~md",
+        "      Alpha  Beta",
+        "      ![photo](https://reader.example/outside.png)",
+        "      ~~~",
+      ].join("\n"),
+    );
+    expect(
+      listHeadingOutdentExitsList.blocks.map((block) => ({
+        kind: block.kind,
+        language: block.language,
+        text: block.text,
+      })),
+    ).toEqual([
+      { kind: "list_item", language: undefined, text: "# Heading" },
+      { kind: "paragraph", language: undefined, text: "Outdent" },
+      { kind: "list_item", language: undefined, text: "~~~md" },
+      { kind: "paragraph", language: undefined, text: "Alpha Beta photo" },
+    ]);
+
     const markerInlineMultiline = projectMarkdownToReaderText(
       ["- ~~~ts", "  const x = 1;", "  const y = 2;", "  ~~~", "- tail"].join(
         "\n",

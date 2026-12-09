@@ -1418,12 +1418,12 @@ function consumeListItemIndentedCode(
 
 function listItemContentIndents(line: string): {
   readonly indents: readonly number[];
-  readonly endsWithBareMarker: boolean;
+  readonly opensParagraph: boolean;
 } {
   const indents: number[] = [];
   let prefix = "";
   let remaining = line;
-  let endsWithBareMarker = false;
+  let opensParagraph = false;
   for (let depth = 0; depth < 8; depth += 1) {
     const match = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))([ \t]+)([^ \t][\s\S]*)$/.exec(
       remaining,
@@ -1432,7 +1432,16 @@ function listItemContentIndents(line: string): {
       const bareMatch = /^([ \t]*(?:[-*+]|\d{1,9}[.)]))[ \t]*$/.exec(remaining);
       if (bareMatch !== null) {
         indents.push(columnWidth(prefix + (bareMatch[1] ?? "")) + 1);
-        endsWithBareMarker = true;
+      } else if (indents.length > 0) {
+        const bodyTrimmed = remaining.trim();
+        opensParagraph =
+          bodyTrimmed.length > 0 &&
+          !isHorizontalRule(bodyTrimmed) &&
+          !/^#{1,6}(?:[ \t]|$)/.test(bodyTrimmed) &&
+          !bodyTrimmed.startsWith(">") &&
+          bodyTrimmed !== "$$" &&
+          !/^\$\$[^\n$]+?\$\$$/.test(bodyTrimmed) &&
+          parseFenceOpener(bodyTrimmed) === null;
       }
       break;
     }
@@ -1449,7 +1458,7 @@ function listItemContentIndents(line: string): {
     prefix += markerPart + gap;
     remaining = rest;
   }
-  return { indents, endsWithBareMarker };
+  return { indents, opensParagraph };
 }
 
 function findClosingDisplayMathIndex(
@@ -1743,7 +1752,7 @@ export function projectMarkdownToReaderText(
     if (unorderedMatch !== null) {
       const listInfo = listItemContentIndents(line);
       pushListIndents(listInfo.indents);
-      openParagraph = !listInfo.endsWithBareMarker;
+      openParagraph = listInfo.opensParagraph;
       const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
       if (item.text.length > 0) {
         rawBlocks.push({
@@ -1768,7 +1777,7 @@ export function projectMarkdownToReaderText(
     if (orderedMatch !== null) {
       const listInfo = listItemContentIndents(line);
       pushListIndents(listInfo.indents);
-      openParagraph = !listInfo.endsWithBareMarker;
+      openParagraph = listInfo.opensParagraph;
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
       const item = projectInlineMarkdown(orderedMatch[2] ?? "");
       if (item.text.length > 0) {
