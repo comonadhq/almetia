@@ -48,7 +48,7 @@
     },
     { "path": "apps/mobile/src/lib/share-queue*", "obligation": "B14-SHARE-1" },
     {
-      "path": "apps/tasks/src/trigger/captures.ts",
+      "path": "apps/tasks/src/trigger/captures*",
       "obligation": "B14-IMAGE-1"
     },
     { "path": "docs/plans/almetia-experience/*", "obligation": "B14-SHARE-1" },

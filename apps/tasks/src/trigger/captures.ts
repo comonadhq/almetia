@@ -1683,15 +1683,16 @@ async function executeImageCaptureReplay(
         claimToken: payload.claimToken,
         resultDocumentId: documentId,
         resolvedToInbox,
-        clearDestinationProject: resolvedToInbox,
+        clearDestinationProject:
+          activeProjectId === null && loaded.destinationProjectId !== null,
         resultSummary: { documentId, snapshotId, mediaId },
       });
-      return { finished, documentId };
+      if (!finished) {
+        throw new CaptureFencedOutError();
+      }
+      return { documentId };
     },
   );
-  if (!completed.finished) {
-    return { outcome: "fenced_out", captureEventId: payload.captureEventId };
-  }
   return {
     outcome: "completed",
     captureEventId: payload.captureEventId,

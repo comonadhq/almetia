@@ -8,6 +8,7 @@ import {
   captureEvents,
   captureUploads,
   chunks,
+  documentMedia,
   documentMediaLinks,
   documentSnapshots,
   documents,
@@ -5102,5 +5103,134 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(snap?.sanitizedHtml).toContain(
       `data-almetia-retry-url="${pageUrl}remote.png"`,
     );
+  });
+
+  test("rolls back image capture replay writes when a Capture Event is discarded before completion commits", async () => {
+    const uniq = Date.now();
+    const claimToken = randomUUID();
+    const mediaId = randomUUID();
+    const fencedTitle = `Fenced Image Replay ${uniq}`;
+
+    await spaceDb.db.insert(documentMedia).values({
+      id: mediaId,
+      spaceId,
+      storageKey: `${spaceId}/${mediaId}`,
+      contentHash: createHash("sha256")
+        .update(`fenced-img-${uniq}`)
+        .digest("hex"),
+      mimeType: "image/png",
+      byteSize: 128,
+      width: 4,
+      height: 4,
+      origin: "share",
+      status: "ready",
+    });
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `Fenced Image Project ${uniq}`,
+          })
+          .returning({ id: projects.id });
+        if (proj === undefined) throw new Error("Failed to seed project");
+
+        const payload = {
+          kind: "image_capture",
+          mediaId,
+          title: fencedTitle,
+          caption: "Must roll back when discarded",
+          readingStatus: "inbox",
+          requestedProjectId: proj.id,
+          fallbackToInbox: true,
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, destination_project_id)
+          values (${spaceId}::uuid, 'ios_share', ${`fence-img-${uniq}`}, ${`dfenceimg-${uniq}`}, ${JSON.stringify(payload)}::jsonb, ${proj.id}::uuid)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { projectId: proj.id, eventId };
+      },
+    );
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseHold = Promise.withResolvers<void>();
+    const lockerPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.projects where id = ${seeded.projectId}::uuid for update`;
+      holdStarted.resolve();
+      await releaseHold.promise;
+    });
+
+    await holdStarted.promise;
+
+    const replayPromise = executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const blocked = await spaceDb.client<{ readonly count: string }[]>`
+        select count(*)::text as count
+        from pg_locks l
+        where l.locktype = 'transactionid' and not l.granted
+      `;
+      if (Number(blocked[0]?.count ?? "0") > 0) break;
+      await Bun.sleep(15);
+    }
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.discard_capture_event(${spaceId}::uuid, ${seeded.eventId}::uuid)
+        `);
+      },
+    );
+
+    releaseHold.resolve();
+    await lockerPromise;
+    const replayResult = await replayPromise;
+
+    expect(replayResult.outcome).toBe("fenced_out");
+
+    const leakedDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(eq(documents.spaceId, spaceId), eq(documents.title, fencedTitle)),
+      );
+    expect(leakedDocs).toHaveLength(0);
+
+    const leakedMediaLinks = await spaceDb.db
+      .select({ id: documentMediaLinks.id })
+      .from(documentMediaLinks)
+      .where(
+        and(
+          eq(documentMediaLinks.spaceId, spaceId),
+          eq(documentMediaLinks.mediaId, mediaId),
+        ),
+      );
+    expect(leakedMediaLinks).toHaveLength(0);
+
+    const leakedProjectItems = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(
+        and(
+          eq(projectItems.spaceId, spaceId),
+          eq(projectItems.projectId, seeded.projectId),
+        ),
+      );
+    expect(leakedProjectItems).toHaveLength(0);
   });
 });
