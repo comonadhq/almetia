@@ -18,6 +18,7 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import { isTrustedOfflineCache } from "@/lib/mobile-space-view";
 import {
   type SaveSharedContentResult,
+  type SharedContentPayload,
   saveSharedContent,
 } from "@/lib/share-capture";
 import { classifySharedText } from "@/lib/share-classify";
@@ -43,6 +44,7 @@ type SubmittedShareDraft =
   | {
       readonly kind: "image";
       readonly imagePath: string;
+      readonly bytes: Uint8Array | null;
       readonly title: string;
       readonly caption: string;
       readonly projectId: string | null;
@@ -309,6 +311,7 @@ export default function ShareExtensionScreen() {
         ? {
             kind: "image",
             imagePath: imageFile.path,
+            bytes: null,
             title,
             caption: noteOrCaption,
             projectId: selectedProjectId,
@@ -335,25 +338,31 @@ export default function ShareExtensionScreen() {
     try {
       const currentSession = await getMobileSession();
       const submitted = started.payload;
-      const payload =
-        submitted.kind === "image"
-          ? {
-              kind: "image" as const,
-              bytes: await new File(
-                normalizeLocalFileUri(submitted.imagePath),
-              ).bytes(),
-              title: submitted.title,
-              caption: submitted.caption,
-              projectId: submitted.projectId,
-            }
-          : {
-              kind: "text" as const,
-              rawText: submitted.rawText,
-              title: submitted.title,
-              note: submitted.note,
-              sourceUrl: submitted.sourceUrl,
-              projectId: submitted.projectId,
-            };
+      let payload: SharedContentPayload;
+      if (submitted.kind === "image") {
+        const bytes =
+          submitted.bytes ??
+          (await new File(normalizeLocalFileUri(submitted.imagePath)).bytes());
+        if (submitted.bytes === null) {
+          guard.cacheActivePayload({ ...submitted, bytes });
+        }
+        payload = {
+          kind: "image",
+          bytes,
+          title: submitted.title,
+          caption: submitted.caption,
+          projectId: submitted.projectId,
+        };
+      } else {
+        payload = {
+          kind: "text",
+          rawText: submitted.rawText,
+          title: submitted.title,
+          note: submitted.note,
+          sourceUrl: submitted.sourceUrl,
+          projectId: submitted.projectId,
+        };
+      }
 
       const result = await saveSharedContent({
         payload,

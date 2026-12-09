@@ -132,11 +132,12 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(fpEmpty).toBeNull();
   });
 
-  test("[criterion:B14-ANDROID-1] deduplicates hydration and navigation across AppState refreshes, locks double-tap saves, and preserves intent + key + submitted payload across transient retries", () => {
+  test("[criterion:B14-ANDROID-1] deduplicates hydration and navigation across AppState refreshes, locks double-tap saves, and preserves intent + key + submitted payload and bytes across transient retries", () => {
     const guard = createShareIntentGuard<{
       readonly title: string;
       readonly caption: string;
       readonly projectId: string | null;
+      readonly bytes: Uint8Array | null;
     }>();
     const fp = buildShareIntentFingerprint({
       type: "media",
@@ -163,15 +164,19 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       return `op-key-${minted}`;
     };
 
+    const originalBytes = makeValidPng(8, 8);
+    const overwrittenBytes = makeValidPng(16, 16);
     const initialPayload = {
       title: "Original Title",
       caption: "Original Caption",
       projectId: null,
+      bytes: null,
     };
     const editedPayload = {
       title: "Edited Title",
       caption: "Edited Caption",
       projectId: PROJECT_A,
+      bytes: overwrittenBytes,
     };
 
     const first = guard.beginSubmit(fp, mintKey, initialPayload);
@@ -180,6 +185,9 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
       idempotencyKey: "op-key-1",
       payload: initialPayload,
     });
+    if (first.ok) {
+      guard.cacheActivePayload({ ...first.payload, bytes: originalBytes });
+    }
 
     const doubleTap = guard.beginSubmit(fp, mintKey, editedPayload);
     expect(doubleTap).toEqual({ ok: false, reason: "in_flight" });
@@ -193,7 +201,7 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(retryAttempt).toEqual({
       ok: true,
       idempotencyKey: "op-key-1",
-      payload: initialPayload,
+      payload: { ...initialPayload, bytes: originalBytes },
     });
     expect(minted).toBe(1);
 
@@ -212,6 +220,13 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     });
     expect(guard.cancelDraft()).toEqual({ shouldResetIntent: true });
     expect(guard.hasPendingRetry()).toBe(false);
+
+    const shareSource = readFileSync(
+      path.resolve(import.meta.dir, "../../app/share.tsx"),
+      "utf8",
+    );
+    expect(shareSource).toContain("guard.cacheActivePayload(");
+    expect(shareSource).toContain("submitted.bytes ??");
   });
 
   test("[criterion:B14-ANDROID-1] saves passages with URLs via sync.push, queues offline on 503, and uploads images via media doors plus captures.image", async () => {

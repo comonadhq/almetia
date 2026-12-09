@@ -168,6 +168,7 @@ export interface ShareIntentGuard<TPayload = unknown> {
     mintKey: () => string,
     payload: TPayload,
   ) => BeginShareSubmitResult<TPayload>;
+  readonly cacheActivePayload: (payload: TPayload) => void;
   readonly finishSubmit: (outcome: ShareSubmitOutcome) => {
     readonly shouldResetIntent: boolean;
   };
@@ -221,6 +222,16 @@ export function createShareIntentGuard<
         ok: true,
         idempotencyKey: activeSubmit.key,
         payload: activeSubmit.payload,
+      };
+    },
+    cacheActivePayload(payload) {
+      if (!inFlight || activeSubmit === null) {
+        return;
+      }
+      activeSubmit = {
+        fingerprint: activeSubmit.fingerprint,
+        key: activeSubmit.key,
+        payload,
       };
     },
     finishSubmit(outcome) {
