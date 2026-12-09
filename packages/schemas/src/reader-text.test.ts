@@ -2030,6 +2030,74 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const punctuationMultilineFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  ()", "  {}", "  ~~~", "- tail"].join("\n"),
+    );
+    const legacyPunctuationFenceAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\n() {}\n\n- tail",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\n() {}".length,
+    });
+    expect(legacyPunctuationFenceAnchor.ok).toBe(true);
+    if (legacyPunctuationFenceAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        punctuationMultilineFence.plainText,
+        legacyPunctuationFenceAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(5);
+        expect(resolved.exact).toBe("()\n{}");
+      }
+    }
+
+    const punctuationEscapedFence = projectMarkdownToReaderText(
+      ["- ~~~sh", "  \\*\\*", "  ~~~", "- tail"].join("\n"),
+    );
+    const legacyPunctuationEscapedAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "~~~sh\n\n**\n\n- tail",
+      startOffset: "~~~sh\n\n".length,
+      endOffset: "~~~sh\n\n**".length,
+    });
+    expect(legacyPunctuationEscapedAnchor.ok).toBe(true);
+    if (legacyPunctuationEscapedAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        punctuationEscapedFence.plainText,
+        legacyPunctuationEscapedAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(4);
+        expect(resolved.exact).toBe("\\*\\*");
+      }
+    }
+
+    const deletedPunctuationAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior () {} after.",
+      startOffset: 6,
+      endOffset: 11,
+    });
+    expect(deletedPunctuationAnchor.ok).toBe(true);
+    if (deletedPunctuationAnchor.ok) {
+      const unrelatedPunctuationCode = projectMarkdownToReaderText(
+        "~~~\nOther ()\n{} aside.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          unrelatedPunctuationCode.plainText,
+          deletedPunctuationAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const markerInlineIndented = projectMarkdownToReaderText(
       [
         "- ~~~ts",

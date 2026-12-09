@@ -3043,13 +3043,12 @@ export function resolveHighlightAnchor(
   if (!hasPerfectDirectCandidate) {
     const exactCanFlatten =
       (anchor.exact.includes(" ") || anchor.exact.includes("\n\n")) &&
-      /[\p{L}\p{N}]/u.test(anchor.exact);
+      anchor.exact.trim().length > 0;
     const projectedCanFlatten =
       projectedExact !== null &&
-      projectedExact.length > 0 &&
+      projectedExact.trim().length > 0 &&
       projectedExact !== anchor.exact &&
-      (projectedExact.includes(" ") || projectedExact.includes("\n\n")) &&
-      /[\p{L}\p{N}]/u.test(projectedExact);
+      (projectedExact.includes(" ") || projectedExact.includes("\n\n"));
 
     if (exactCanFlatten || projectedCanFlatten) {
       const flat = getFlattenedMap();
@@ -3079,12 +3078,11 @@ export function resolveHighlightAnchor(
       }
     }
 
-    const exactCanInline = /[\p{L}\p{N}]/u.test(anchor.exact);
+    const exactCanInline = anchor.exact.trim().length > 0;
     const projectedCanInline =
       projectedExact !== null &&
-      projectedExact.length > 0 &&
-      projectedExact !== anchor.exact &&
-      /[\p{L}\p{N}]/u.test(projectedExact);
+      projectedExact.trim().length > 0 &&
+      projectedExact !== anchor.exact;
     if (exactCanInline || projectedCanInline) {
       inlineMigrated = getInlineMigratedMap();
       if (inlineMigrated !== null) {
