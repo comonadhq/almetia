@@ -2038,6 +2038,50 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
           SNAPSHOT_V1,
         ).status,
       ).toBe("unanchored");
+      const sharedEdgeLetterCode = projectMarkdownToReaderText(
+        "~~~\nOther removed\nwords aside.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          sharedEdgeLetterCode.plainText,
+          deletedProseAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          sharedEdgeLetterCode.plainText,
+          deletedProseAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const deletedEchoHelloAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior echo hello after.",
+      startOffset: 6,
+      endOffset: 16,
+    });
+    expect(deletedEchoHelloAnchor.ok).toBe(true);
+    if (deletedEchoHelloAnchor.ok) {
+      const sharedEdgeLetterInlineCode = projectMarkdownToReaderText(
+        "~~~\nOther echo **hello** aside.\n~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          sharedEdgeLetterInlineCode.plainText,
+          deletedEchoHelloAnchor.value,
+          SNAPSHOT_V1,
+        ).status,
+      ).toBe("unanchored");
+      expect(
+        resolveHighlightAnchor(
+          sharedEdgeLetterInlineCode.plainText,
+          deletedEchoHelloAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
     }
   });
 

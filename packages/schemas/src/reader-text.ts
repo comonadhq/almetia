@@ -2734,6 +2734,61 @@ function buildInlineMigratedMap(plainText: string): TextOffsetMap | null {
   };
 }
 
+function hasWholeWordInPrefixMatch(
+  target: string,
+  actual: string,
+  matchedLen: number,
+): boolean {
+  if (matchedLen <= 0) {
+    return false;
+  }
+  let matched = actual.slice(actual.length - matchedLen);
+  const targetStart = target.length - matchedLen;
+  const actualStart = actual.length - matchedLen;
+  const cutTarget =
+    targetStart > 0 && isUnicodeWordCharBefore(target, targetStart);
+  const cutActual =
+    actualStart > 0 && isUnicodeWordCharBefore(actual, actualStart);
+  if (
+    (cutTarget ||
+      (cutActual &&
+        !(
+          targetStart === 0 && target.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH
+        ))) &&
+    isUnicodeWordCharAt(matched, 0)
+  ) {
+    matched = matched.replace(/^[\p{L}\p{N}\p{M}_]+/u, "");
+  }
+  return /[\p{L}\p{N}]/u.test(matched);
+}
+
+function hasWholeWordInSuffixMatch(
+  target: string,
+  actual: string,
+  matchedLen: number,
+): boolean {
+  if (matchedLen <= 0) {
+    return false;
+  }
+  let matched = actual.slice(0, matchedLen);
+  const cutTarget =
+    matchedLen < target.length && isUnicodeWordCharAt(target, matchedLen);
+  const cutActual =
+    matchedLen < actual.length && isUnicodeWordCharAt(actual, matchedLen);
+  if (
+    (cutTarget ||
+      (cutActual &&
+        !(
+          matchedLen === target.length &&
+          target.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH
+        ))) &&
+    isUnicodeWordCharBefore(matched, matched.length)
+  ) {
+    matched = matched.replace(/[\p{L}\p{N}\p{M}_]+$/u, "");
+  }
+  return /[\p{L}\p{N}]/u.test(matched);
+}
+
 function stripLegacyFenceMarkers(text: string): string {
   return text
     .replace(/(?:^|\n\n)(?:~+|`+)[^\n]*(?:\n\n|$)/g, (match) =>
@@ -3058,123 +3113,88 @@ export function resolveHighlightAnchor(
     );
     const directPrefixScore = commonSuffixLength(anchor.prefix, beforeSlice);
     let prefixScore = directPrefixScore;
-    let matchedPrefix =
-      prefixScore > 0
-        ? beforeSlice.slice(beforeSlice.length - prefixScore)
-        : "";
+    let prefixMatchedWord = hasWholeWordInPrefixMatch(
+      anchor.prefix,
+      beforeSlice,
+      directPrefixScore,
+    );
+    const considerPrefix = (target: string, actual: string): void => {
+      if (target.length === 0) return;
+      const len = commonSuffixLength(target, actual);
+      if (hasWholeWordInPrefixMatch(target, actual, len)) {
+        prefixMatchedWord = true;
+      }
+      if (len > prefixScore) {
+        prefixScore = len;
+      }
+    };
     if (
       migrated ||
       (needsLegacyContext && directPrefixScore < anchor.prefix.length)
     ) {
-      for (const targetPrefix of [projectedPrefix, strippedFencePrefixRaw]) {
-        if (targetPrefix.length === 0) continue;
-        const directScore = commonSuffixLength(targetPrefix, beforeSlice);
-        if (directScore > prefixScore) {
-          prefixScore = directScore;
-          matchedPrefix = beforeSlice.slice(beforeSlice.length - prefixScore);
-        }
-      }
+      considerPrefix(projectedPrefix, beforeSlice);
+      considerPrefix(strippedFencePrefixRaw, beforeSlice);
       if (
         anchor.prefix.length > 0 &&
         (beforeSlice.includes("\n") || /[ \t]{2}/.test(beforeSlice))
       ) {
         const flatBefore =
           flattenSingleLineBreaksWithOffsets(beforeSlice).flattened;
-        for (const targetPrefix of [anchor.prefix, strippedFencePrefixRaw]) {
-          if (targetPrefix.length === 0) continue;
-          const flatPrefixScore = commonSuffixLength(targetPrefix, flatBefore);
-          if (flatPrefixScore > prefixScore) {
-            prefixScore = flatPrefixScore;
-            matchedPrefix = flatBefore.slice(flatBefore.length - prefixScore);
-          }
-        }
+        considerPrefix(anchor.prefix, flatBefore);
+        considerPrefix(strippedFencePrefixRaw, flatBefore);
       }
       if (inlineMigrated !== null && inlineStart !== undefined) {
         const inlineBefore = inlineMigrated.text.slice(
           Math.max(0, inlineStart - (maxPrefixContext * 2 + 16)),
           inlineStart,
         );
-        for (const targetPrefix of [
-          anchor.prefix,
-          projectedPrefix,
-          strippedFencePrefixRaw,
-        ]) {
-          if (targetPrefix.length === 0) continue;
-          const inlinePrefixScore = commonSuffixLength(
-            targetPrefix,
-            inlineBefore,
-          );
-          if (inlinePrefixScore > prefixScore) {
-            prefixScore = inlinePrefixScore;
-            matchedPrefix = inlineBefore.slice(
-              inlineBefore.length - prefixScore,
-            );
-          }
-        }
+        considerPrefix(anchor.prefix, inlineBefore);
+        considerPrefix(projectedPrefix, inlineBefore);
+        considerPrefix(strippedFencePrefixRaw, inlineBefore);
         if (anchor.prefix.endsWith("\n") && inlineBefore.endsWith("\n")) {
           const inlineBeforeTrimmed = inlineBefore.replace(/\n+$/, "");
-          for (const migratedPrefix of [projectedPrefix, strippedFencePrefix]) {
-            if (migratedPrefix.length === 0) continue;
-            const migratedScore = commonSuffixLength(
-              migratedPrefix,
-              inlineBeforeTrimmed,
-            );
-            if (migratedScore > prefixScore) {
-              prefixScore = migratedScore;
-              matchedPrefix = inlineBeforeTrimmed.slice(
-                inlineBeforeTrimmed.length - prefixScore,
-              );
-            }
-          }
+          considerPrefix(projectedPrefix, inlineBeforeTrimmed);
+          considerPrefix(strippedFencePrefix, inlineBeforeTrimmed);
         }
       }
       if (anchor.prefix.endsWith("\n") && beforeSlice.endsWith("\n")) {
         const beforeTrimmed = beforeSlice.replace(/\n+$/, "");
-        for (const migratedPrefix of [projectedPrefix, strippedFencePrefix]) {
-          if (migratedPrefix.length === 0) continue;
-          const migratedScore = commonSuffixLength(
-            migratedPrefix,
-            beforeTrimmed,
-          );
-          if (migratedScore > prefixScore) {
-            prefixScore = migratedScore;
-            matchedPrefix = beforeTrimmed.slice(
-              beforeTrimmed.length - prefixScore,
-            );
-          }
-        }
+        considerPrefix(projectedPrefix, beforeTrimmed);
+        considerPrefix(strippedFencePrefix, beforeTrimmed);
       }
     }
 
     const directSuffixScore = commonPrefixLength(anchor.suffix, afterSlice);
     let suffixScore = directSuffixScore;
-    let matchedSuffix = suffixScore > 0 ? afterSlice.slice(0, suffixScore) : "";
+    let suffixMatchedWord = hasWholeWordInSuffixMatch(
+      anchor.suffix,
+      afterSlice,
+      directSuffixScore,
+    );
+    const considerSuffix = (target: string, actual: string): void => {
+      if (target.length === 0) return;
+      const len = commonPrefixLength(target, actual);
+      if (hasWholeWordInSuffixMatch(target, actual, len)) {
+        suffixMatchedWord = true;
+      }
+      if (len > suffixScore) {
+        suffixScore = len;
+      }
+    };
     if (
       migrated ||
       (needsLegacyContext && directSuffixScore < anchor.suffix.length)
     ) {
-      for (const targetSuffix of [projectedSuffix, strippedFenceSuffixRaw]) {
-        if (targetSuffix.length === 0) continue;
-        const directScore = commonPrefixLength(targetSuffix, afterSlice);
-        if (directScore > suffixScore) {
-          suffixScore = directScore;
-          matchedSuffix = afterSlice.slice(0, suffixScore);
-        }
-      }
+      considerSuffix(projectedSuffix, afterSlice);
+      considerSuffix(strippedFenceSuffixRaw, afterSlice);
       if (
         anchor.suffix.length > 0 &&
         (afterSlice.includes("\n") || /[ \t]{2}/.test(afterSlice))
       ) {
         const flatAfter =
           flattenSingleLineBreaksWithOffsets(afterSlice).flattened;
-        for (const targetSuffix of [anchor.suffix, strippedFenceSuffixRaw]) {
-          if (targetSuffix.length === 0) continue;
-          const flatSuffixScore = commonPrefixLength(targetSuffix, flatAfter);
-          if (flatSuffixScore > suffixScore) {
-            suffixScore = flatSuffixScore;
-            matchedSuffix = flatAfter.slice(0, suffixScore);
-          }
-        }
+        considerSuffix(anchor.suffix, flatAfter);
+        considerSuffix(strippedFenceSuffixRaw, flatAfter);
       }
       if (inlineMigrated !== null && inlineEnd !== undefined) {
         const inlineAfter = inlineMigrated.text.slice(
@@ -3184,54 +3204,22 @@ export function resolveHighlightAnchor(
             inlineEnd + (maxSuffixContext * 2 + 16),
           ),
         );
-        for (const targetSuffix of [
-          anchor.suffix,
-          projectedSuffix,
-          strippedFenceSuffixRaw,
-        ]) {
-          if (targetSuffix.length === 0) continue;
-          const inlineSuffixScore = commonPrefixLength(
-            targetSuffix,
-            inlineAfter,
-          );
-          if (inlineSuffixScore > suffixScore) {
-            suffixScore = inlineSuffixScore;
-            matchedSuffix = inlineAfter.slice(0, suffixScore);
-          }
-        }
+        considerSuffix(anchor.suffix, inlineAfter);
+        considerSuffix(projectedSuffix, inlineAfter);
+        considerSuffix(strippedFenceSuffixRaw, inlineAfter);
         if (anchor.suffix.startsWith("\n") && inlineAfter.startsWith("\n")) {
           const inlineAfterTrimmed = inlineAfter.replace(/^\n+/, "");
-          for (const migratedSuffix of [projectedSuffix, strippedFenceSuffix]) {
-            if (migratedSuffix.length === 0) continue;
-            const migratedScore = commonPrefixLength(
-              migratedSuffix,
-              inlineAfterTrimmed,
-            );
-            if (migratedScore > suffixScore) {
-              suffixScore = migratedScore;
-              matchedSuffix = inlineAfterTrimmed.slice(0, suffixScore);
-            }
-          }
+          considerSuffix(projectedSuffix, inlineAfterTrimmed);
+          considerSuffix(strippedFenceSuffix, inlineAfterTrimmed);
         }
       }
       if (anchor.suffix.startsWith("\n") && afterSlice.startsWith("\n")) {
         const afterTrimmed = afterSlice.replace(/^\n+/, "");
-        for (const migratedSuffix of [projectedSuffix, strippedFenceSuffix]) {
-          if (migratedSuffix.length === 0) continue;
-          const migratedScore = commonPrefixLength(
-            migratedSuffix,
-            afterTrimmed,
-          );
-          if (migratedScore > suffixScore) {
-            suffixScore = migratedScore;
-            matchedSuffix = afterTrimmed.slice(0, suffixScore);
-          }
-        }
+        considerSuffix(projectedSuffix, afterTrimmed);
+        considerSuffix(strippedFenceSuffix, afterTrimmed);
       }
     }
 
-    const prefixMatchedWord = /[\p{L}\p{N}]/u.test(matchedPrefix);
-    const suffixMatchedWord = /[\p{L}\p{N}]/u.test(matchedSuffix);
     const contextHasWordChar = prefixMatchedWord || suffixMatchedWord;
 
     if (migrated) {
