@@ -32,6 +32,12 @@ const RESOLVE_CANDIDATES = [
   "",
   ".ts",
   ".tsx",
+  ".ios.ts",
+  ".ios.tsx",
+  ".android.ts",
+  ".android.tsx",
+  ".native.ts",
+  ".native.tsx",
   ".mts",
   ".cts",
   ".js",
@@ -40,6 +46,10 @@ const RESOLVE_CANDIDATES = [
   ".cjs",
   "/index.ts",
   "/index.tsx",
+  "/index.ios.ts",
+  "/index.ios.tsx",
+  "/index.android.ts",
+  "/index.android.tsx",
   "/index.js",
   "/index.mjs",
   "/index.cjs",
@@ -284,23 +294,28 @@ function hasCodeExtension(name: string): boolean {
   return false;
 }
 
-function resolveImportTarget(
+function resolveImportTargets(
   importerRel: string,
   specifier: string,
   knownFiles: ReadonlySet<string>,
   workspaceExports: ReadonlyMap<string, string>,
   workspacePkgDirs: ReadonlyMap<string, string>,
-): string | undefined {
-  const tryBase = (baseRel: string): string | undefined => {
+): readonly string[] {
+  const tryBase = (baseRel: string): readonly string[] => {
     const cleaned = toPosixPath(normalize(baseRel)).replace(/^\.\//, "");
     const stripped = cleaned.replace(/\.(js|jsx|mjs|cjs)$/, "");
+    const matches: string[] = [];
+    const seen = new Set<string>();
     for (const base of stripped === cleaned ? [cleaned] : [cleaned, stripped]) {
       for (const suffix of RESOLVE_CANDIDATES) {
         const candidate = `${base}${suffix}`;
-        if (knownFiles.has(candidate)) return candidate;
+        if (knownFiles.has(candidate) && !seen.has(candidate)) {
+          seen.add(candidate);
+          matches.push(candidate);
+        }
       }
     }
-    return undefined;
+    return matches;
   };
 
   if (specifier.startsWith(".")) {
@@ -321,20 +336,20 @@ function resolveImportTarget(
   const directExport = workspaceExports.get(specifier);
   if (directExport !== undefined) {
     const resolved = tryBase(directExport);
-    if (resolved !== undefined) return resolved;
+    if (resolved.length > 0) return resolved;
   }
 
   for (const [pkgName, pkgDir] of workspacePkgDirs.entries()) {
     if (specifier.startsWith(`${pkgName}/`)) {
       const rest = specifier.slice(pkgName.length + 1);
       const fromRoot = tryBase(`${pkgDir}/${rest}`);
-      if (fromRoot !== undefined) return fromRoot;
+      if (fromRoot.length > 0) return fromRoot;
       const fromSrc = tryBase(`${pkgDir}/src/${rest}`);
-      if (fromSrc !== undefined) return fromSrc;
+      if (fromSrc.length > 0) return fromSrc;
     }
   }
 
-  return undefined;
+  return [];
 }
 
 export function buildReverseImportGraph(rootDir: string = ROOT): {
@@ -424,20 +439,22 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
           : transpilers.ts;
     const imports = transpiler.scanImports(source);
     for (const entry of imports) {
-      const target = resolveImportTarget(
+      const targets = resolveImportTargets(
         fileRel,
         entry.path,
         knownFiles,
         workspaceExports,
         workspacePkgDirs,
       );
-      if (target === undefined || target === fileRel) continue;
-      let importers = reverse.get(target);
-      if (importers === undefined) {
-        importers = new Set<string>();
-        reverse.set(target, importers);
+      for (const target of targets) {
+        if (target === fileRel) continue;
+        let importers = reverse.get(target);
+        if (importers === undefined) {
+          importers = new Set<string>();
+          reverse.set(target, importers);
+        }
+        importers.add(fileRel);
       }
-      importers.add(fileRel);
     }
   }
 

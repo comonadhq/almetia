@@ -3,6 +3,8 @@ import {
   type Session,
   type SupabaseClient,
 } from "@supabase/supabase-js";
+import * as AppleAuthentication from "expo-apple-authentication";
+import * as Crypto from "expo-crypto";
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
@@ -17,6 +19,7 @@ import {
   countPendingOutboxAndAppGroup,
   wipeAppGroupQueue,
 } from "../share-queue";
+import { signInWithAppleToken } from "./apple-auth";
 import {
   createChunkedSecureStorage,
   deriveSupabaseAuthKeys,
@@ -224,6 +227,38 @@ export async function signInWithMobileGoogle(): Promise<Session | null> {
     return null;
   }
   return exchangeMobileAuthCallbackUrl(result.url);
+}
+
+export async function signInWithMobileApple(): Promise<Session | null> {
+  const client = getMobileSupabaseClient();
+  if (client === null) {
+    throw new Error("Mobile Supabase environment is not configured");
+  }
+  return signInWithAppleToken<Session>({
+    isAvailable: () => AppleAuthentication.isAvailableAsync(),
+    getRandomBytes: (byteLength) => Crypto.getRandomBytesAsync(byteLength),
+    sha256Hex: (rawNonce) =>
+      Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, rawNonce),
+    requestCredential: ({ nonce }) =>
+      AppleAuthentication.signInAsync({
+        requestedScopes: [
+          AppleAuthentication.AppleAuthenticationScope.FULL_NAME,
+          AppleAuthentication.AppleAuthenticationScope.EMAIL,
+        ],
+        nonce,
+      }),
+    signInWithIdToken: async ({ provider, token, nonce }) => {
+      const { data, error } = await client.auth.signInWithIdToken({
+        provider,
+        token,
+        nonce,
+      });
+      return {
+        session: data.session,
+        errorMessage: error?.message ?? null,
+      };
+    },
+  });
 }
 
 export interface SignOutMobileOptions {

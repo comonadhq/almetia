@@ -20,6 +20,7 @@
     "platforms": ["ios", "android"],
     "ios": {
       "supportsTablet": true,
+      "usesAppleSignIn": true,
       "bundleIdentifier": "com.almetia.app",
       "appleTeamId": "2NXKTJVY86",
       "associatedDomains": ["applinks:app.almetia.com"],
@@ -73,6 +74,7 @@
     },
     "plugins": [
       "./plugins/dedupe-entitlements.cjs",
+      "expo-apple-authentication",
       "expo-router",
       "expo-sqlite",
       "expo-background-task",

@@ -9,11 +9,14 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { AppleSignInButton } from "@/components/auth/AppleSignInButton";
+import { formatSignedInAccountLabel } from "@/lib/auth/apple-auth";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { sanitizeMobileOtpCode } from "@/lib/auth/secure-storage";
 import {
   DEFAULT_MOBILE_API_URL,
   sendMobileEmailOtp,
+  signInWithMobileApple,
   signInWithMobileGoogle,
   verifyMobileEmailOtp,
 } from "@/lib/auth/supabase";
@@ -21,10 +24,12 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
+import { useMobileTheme } from "@/theme/theme-context";
 
 export default function MobileLoginScreen() {
   const router = useRouter();
-  const { userEmail, configured, signOut } = useMobileAuth();
+  const { session, userEmail, configured, signOut } = useMobileAuth();
+  const { tokens } = useMobileTheme();
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [awaitingCode, setAwaitingCode] = useState(false);
@@ -38,24 +43,41 @@ export default function MobileLoginScreen() {
     });
   }
 
+  async function completeSyncAfterSignIn() {
+    const outcome = await runInitialSync();
+    if (!outcome.ok && outcome.reason === "pending_space_switch_confirmation") {
+      setError(
+        `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+      );
+      return;
+    }
+    router.back();
+  }
+
+  async function handleApple() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const nextSession = await signInWithMobileApple();
+      if (nextSession !== null) {
+        await completeSyncAfterSignIn();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Apple sign-in failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleGoogle() {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const session = await signInWithMobileGoogle();
-      if (session !== null) {
-        const outcome = await runInitialSync();
-        if (
-          !outcome.ok &&
-          outcome.reason === "pending_space_switch_confirmation"
-        ) {
-          setError(
-            `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
-          );
-          return;
-        }
-        router.back();
+      const nextSession = await signInWithMobileGoogle();
+      if (nextSession !== null) {
+        await completeSyncAfterSignIn();
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Google sign-in failed");
@@ -85,17 +107,7 @@ export default function MobileLoginScreen() {
     setNotice(null);
     try {
       await verifyMobileEmailOtp(email, code);
-      const outcome = await runInitialSync();
-      if (
-        !outcome.ok &&
-        outcome.reason === "pending_space_switch_confirmation"
-      ) {
-        setError(
-          `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
-        );
-        return;
-      }
-      router.back();
+      await completeSyncAfterSignIn();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Invalid code");
     } finally {
@@ -173,33 +185,84 @@ export default function MobileLoginScreen() {
     }
   }
 
-  if (userEmail !== null) {
+  const cardStyle = [
+    styles.card,
+    {
+      backgroundColor: tokens.colors.surface,
+      borderColor: tokens.colors.border,
+      borderRadius: tokens.radii.medium,
+    },
+  ];
+  const primaryButtonStyle = [
+    styles.primaryButton,
+    {
+      backgroundColor: tokens.colors.accent,
+      borderRadius: tokens.radii.small,
+      minHeight: Math.max(44, tokens.controlHeight.lg),
+    },
+  ];
+  const secondaryButtonStyle = [
+    styles.secondaryButton,
+    {
+      backgroundColor: tokens.colors.surfaceRaised,
+      borderColor: tokens.colors.border,
+      borderRadius: tokens.radii.small,
+      minHeight: Math.max(44, tokens.controlHeight.lg),
+    },
+  ];
+  const inputStyle = [
+    styles.input,
+    {
+      backgroundColor: tokens.colors.background,
+      borderColor: tokens.colors.border,
+      borderRadius: tokens.radii.small,
+      color: tokens.colors.text,
+    },
+  ];
+
+  if (session !== null) {
     return (
       <ScrollView
-        style={styles.screen}
+        style={[styles.screen, { backgroundColor: tokens.colors.background }]}
         contentInsetAdjustmentBehavior="automatic"
         contentContainerStyle={styles.container}
       >
-        <View style={styles.card}>
-          <Text style={styles.heading}>Signed in</Text>
-          <Text style={styles.subtitle}>{userEmail}</Text>
-          {notice ? <Text style={styles.notice}>{notice}</Text> : null}
-          {error ? <Text style={styles.error}>{error}</Text> : null}
+        <View style={cardStyle}>
+          <Text style={[styles.heading, { color: tokens.colors.text }]}>
+            Signed in
+          </Text>
+          <Text style={[styles.subtitle, { color: tokens.colors.textMuted }]}>
+            {formatSignedInAccountLabel(userEmail)}
+          </Text>
+          {notice ? (
+            <Text style={[styles.notice, { color: tokens.colors.success }]}>
+              {notice}
+            </Text>
+          ) : null}
+          {error ? (
+            <Text style={[styles.error, { color: tokens.colors.danger }]}>
+              {error}
+            </Text>
+          ) : null}
           <Pressable
-            style={styles.primaryButton}
+            style={primaryButtonStyle}
             disabled={busy}
             onPress={() => void handleSyncNow()}
           >
-            <Text style={styles.primaryText}>
+            <Text
+              style={[styles.primaryText, { color: tokens.colors.onAccent }]}
+            >
               {busy ? "Syncing..." : "Sync Space now"}
             </Text>
           </Pressable>
           <Pressable
-            style={styles.secondaryButton}
+            style={secondaryButtonStyle}
             disabled={busy}
             onPress={() => void handleSignOut()}
           >
-            <Text style={styles.secondaryText}>Sign out</Text>
+            <Text style={[styles.secondaryText, { color: tokens.colors.text }]}>
+              Sign out
+            </Text>
           </Pressable>
         </View>
       </ScrollView>
@@ -208,46 +271,66 @@ export default function MobileLoginScreen() {
 
   return (
     <ScrollView
-      style={styles.screen}
+      style={[styles.screen, { backgroundColor: tokens.colors.background }]}
       contentInsetAdjustmentBehavior="automatic"
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
-      <View style={styles.card}>
-        <Text style={styles.heading}>Sign in to Almetia</Text>
-        <Text style={styles.subtitle}>
+      <View style={cardStyle}>
+        <Text style={[styles.heading, { color: tokens.colors.text }]}>
+          Sign in to Almetia
+        </Text>
+        <Text style={[styles.subtitle, { color: tokens.colors.textMuted }]}>
           Sync your offline Library, Safari shares, and Daily Recall cards with{" "}
           {DEFAULT_MOBILE_API_URL.replace(/^https?:\/\//, "")}.
         </Text>
 
         {!configured ? (
-          <Text style={styles.error}>
+          <Text style={[styles.error, { color: tokens.colors.danger }]}>
             Set EXPO_PUBLIC_SUPABASE_URL and
             EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY to sign in.
           </Text>
         ) : null}
-        {notice ? <Text style={styles.notice}>{notice}</Text> : null}
-        {error ? <Text style={styles.error}>{error}</Text> : null}
+        {notice ? (
+          <Text style={[styles.notice, { color: tokens.colors.success }]}>
+            {notice}
+          </Text>
+        ) : null}
+        {error ? (
+          <Text style={[styles.error, { color: tokens.colors.danger }]}>
+            {error}
+          </Text>
+        ) : null}
+
+        <AppleSignInButton
+          disabled={busy || !configured}
+          onPress={() => void handleApple()}
+        />
 
         <Pressable
-          style={styles.secondaryButton}
+          style={secondaryButtonStyle}
           disabled={busy || !configured}
           onPress={() => void handleGoogle()}
         >
-          <Text style={styles.secondaryText}>Continue with Google</Text>
+          <Text style={[styles.secondaryText, { color: tokens.colors.text }]}>
+            Continue with Google
+          </Text>
         </Pressable>
 
-        <Text style={styles.divider}>or continue with email</Text>
+        <Text style={[styles.divider, { color: tokens.colors.textFaint }]}>
+          or continue with email
+        </Text>
 
         <TextInput
           value={email}
           onChangeText={setEmail}
           placeholder="you@domain.com"
+          placeholderTextColor={tokens.colors.textFaint}
           autoCapitalize="none"
           autoCorrect={false}
           keyboardType="email-address"
           editable={!busy && !awaitingCode}
-          style={styles.input}
+          style={inputStyle}
         />
 
         {awaitingCode ? (
@@ -256,17 +339,20 @@ export default function MobileLoginScreen() {
               value={code}
               onChangeText={(value) => setCode(sanitizeMobileOtpCode(value))}
               placeholder="6-digit code"
+              placeholderTextColor={tokens.colors.textFaint}
               keyboardType="number-pad"
               maxLength={6}
               editable={!busy}
-              style={[styles.input, styles.codeInput]}
+              style={[inputStyle, styles.codeInput]}
             />
             <Pressable
-              style={styles.primaryButton}
+              style={primaryButtonStyle}
               disabled={busy || code.length !== 6}
               onPress={() => void handleVerifyCode()}
             >
-              <Text style={styles.primaryText}>
+              <Text
+                style={[styles.primaryText, { color: tokens.colors.onAccent }]}
+              >
                 {busy ? "Verifying..." : "Verify & sign in"}
               </Text>
             </Pressable>
@@ -279,16 +365,20 @@ export default function MobileLoginScreen() {
                 setNotice(null);
               }}
             >
-              <Text style={styles.ghostText}>Use a different email</Text>
+              <Text style={[styles.ghostText, { color: tokens.colors.accent }]}>
+                Use a different email
+              </Text>
             </Pressable>
           </>
         ) : (
           <Pressable
-            style={styles.primaryButton}
+            style={primaryButtonStyle}
             disabled={busy || !configured || email.trim().length === 0}
             onPress={() => void handleSendCode()}
           >
-            <Text style={styles.primaryText}>
+            <Text
+              style={[styles.primaryText, { color: tokens.colors.onAccent }]}
+            >
               {busy ? "Sending..." : "Send 6-digit sign-in code"}
             </Text>
           </Pressable>
@@ -299,33 +389,25 @@ export default function MobileLoginScreen() {
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: "#faf8f4" },
+  screen: { flex: 1 },
   container: { padding: 18 },
   card: {
-    backgroundColor: "#ffffff",
-    borderRadius: 14,
     borderWidth: 1,
-    borderColor: "#e4ded2",
     padding: 20,
     gap: 12,
   },
-  heading: { fontSize: 20, fontWeight: "600", color: "#1a1c1e" },
-  subtitle: { fontSize: 14, lineHeight: 20, color: "#5f6368" },
+  heading: { fontSize: 20, fontWeight: "600" },
+  subtitle: { fontSize: 14, lineHeight: 20 },
   divider: {
     textAlign: "center",
     fontSize: 12,
-    color: "#5f6368",
     marginVertical: 4,
   },
   input: {
     borderWidth: 1,
-    borderColor: "#e4ded2",
-    borderRadius: 8,
-    backgroundColor: "#faf8f4",
     paddingHorizontal: 12,
     paddingVertical: 11,
     fontSize: 15,
-    color: "#1a1c1e",
   },
   codeInput: {
     textAlign: "center",
@@ -334,23 +416,20 @@ const styles = StyleSheet.create({
     letterSpacing: 6,
   },
   primaryButton: {
-    backgroundColor: "#1d5b79",
-    borderRadius: 8,
     paddingVertical: 12,
     alignItems: "center",
+    justifyContent: "center",
   },
-  primaryText: { color: "#ffffff", fontWeight: "600", fontSize: 15 },
+  primaryText: { fontWeight: "600", fontSize: 15 },
   secondaryButton: {
-    backgroundColor: "#faf8f4",
     borderWidth: 1,
-    borderColor: "#e4ded2",
-    borderRadius: 8,
     paddingVertical: 12,
     alignItems: "center",
+    justifyContent: "center",
   },
-  secondaryText: { color: "#1a1c1e", fontWeight: "600", fontSize: 15 },
+  secondaryText: { fontWeight: "600", fontSize: 15 },
   ghostButton: { paddingVertical: 8, alignItems: "center" },
-  ghostText: { color: "#1d5b79", fontSize: 13, fontWeight: "500" },
-  notice: { fontSize: 13, color: "#2d6a4f" },
-  error: { fontSize: 13, color: "#b91c1c" },
+  ghostText: { fontSize: 13, fontWeight: "500" },
+  notice: { fontSize: 13 },
+  error: { fontSize: 13 },
 });

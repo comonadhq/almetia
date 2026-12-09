@@ -20,7 +20,7 @@
     "dev:ios": "expo start --ios",
     "lint": "bunx --no-install oxlint --deny-warnings .",
     "start": "expo start",
-    "test": "bun test src",
+    "test": "bun test src plugins",
     "typecheck": "bun check --no-script"
   },
   "dependencies": {
@@ -30,8 +30,10 @@
     "@expo/ui": "catalog:",
     "@supabase/supabase-js": "catalog:",
     "expo": "catalog:",
+    "expo-apple-authentication": "catalog:",
     "expo-background-task": "catalog:",
     "expo-constants": "catalog:",
+    "expo-crypto": "catalog:",
     "expo-dev-client": "catalog:",
     "expo-linking": "catalog:",
     "expo-router": "catalog:",
