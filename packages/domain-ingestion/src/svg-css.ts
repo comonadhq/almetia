@@ -389,6 +389,7 @@ export interface ParsedSvgStylesheet {
   readonly ancestorRules: readonly ParsedCssRule[];
   readonly nextOrder: number;
   readonly layerTree: LayerTreeNode;
+  readonly parsedStyleElements: ReadonlySet<CssDomElement>;
 }
 
 interface CssParseState {
@@ -1484,9 +1485,10 @@ function parseCssBlock(
   }
 }
 
-function parseStylesheetText(
-  cssText: string,
+function parseStylesheetChunks(
+  chunks: readonly string[],
   startOrder: number,
+  parsedStyleElements: ReadonlySet<CssDomElement>,
   initialLayerTree?: LayerTreeNode,
 ): ParsedSvgStylesheet {
   const layerTree =
@@ -1499,15 +1501,19 @@ function parseStylesheetText(
     layerTree,
     nextAnonLayerId: 0,
   };
-  const stripped = stripCssCommentsPreservingStrings(
-    cssText.slice(0, MAX_CSS_INPUT_CHARS),
-  );
-  parseCssBlock(stripped, state, null, [], 0);
+  for (const chunk of chunks) {
+    if (state.rules.length >= MAX_CSS_RULES) break;
+    const stripped = stripCssCommentsPreservingStrings(
+      chunk.slice(0, MAX_CSS_INPUT_CHARS),
+    );
+    parseCssBlock(stripped, state, null, [], 0);
+  }
   return {
     rules: state.rules,
     ancestorRules: state.rules.filter((rule) => rule.hasAncestorRelevantProp),
     nextOrder: state.nextOrder,
     layerTree: state.layerTree,
+    parsedStyleElements,
   };
 }
 
@@ -1544,17 +1550,6 @@ export interface CssDomDocument {
   getElementById(id: string): { readonly textContent: string | null } | null;
 }
 
-function hasSvgAncestor(el: CssDomElement): boolean {
-  let parent = el.parentElement;
-  while (parent !== null) {
-    if (parent.tagName.toLowerCase() === "svg") {
-      return true;
-    }
-    parent = parent.parentElement;
-  }
-  return false;
-}
-
 function isStyleElementApplicable(styleEl: CssDomElement): boolean {
   const mediaAttr = (styleEl.getAttribute("media") ?? "").trim();
   if (mediaAttr.length > 0 && !shouldIncludeMediaQuery(mediaAttr)) {
@@ -1567,13 +1562,20 @@ export function parsePageSvgStylesheets(
   document: CssDomDocument,
 ): ParsedSvgStylesheet {
   const chunks: string[] = [];
+  const parsedStyleElements = new Set<CssDomElement>();
   let remaining = MAX_CSS_INPUT_CHARS;
   for (const styleEl of document.querySelectorAll("style")) {
-    if (remaining <= 0) break;
-    if (hasSvgAncestor(styleEl)) continue;
-    if (!isStyleElementApplicable(styleEl)) continue;
+    if (!isStyleElementApplicable(styleEl)) {
+      parsedStyleElements.add(styleEl);
+      continue;
+    }
     const text = styleEl.textContent ?? "";
-    if (text.length === 0) continue;
+    if (text.length === 0) {
+      parsedStyleElements.add(styleEl);
+      continue;
+    }
+    if (remaining <= 0) break;
+    parsedStyleElements.add(styleEl);
     const slice = text.slice(0, remaining);
     chunks.push(slice);
     remaining -= slice.length;
@@ -1584,9 +1586,10 @@ export function parsePageSvgStylesheets(
       ancestorRules: [],
       nextOrder: 0,
       layerTree: createLayerTreeRoot(),
+      parsedStyleElements,
     };
   }
-  return parseStylesheetText(chunks.join("\n"), 0);
+  return parseStylesheetChunks(chunks, 0, parsedStyleElements);
 }
 
 function resolveVarFunctions(
@@ -2996,6 +2999,7 @@ export function resolveInlineSvgMarkupInDocument(
   let localRemaining = MAX_CSS_INPUT_CHARS;
   for (const styleEl of svg.querySelectorAll("style")) {
     if (localRemaining <= 0) break;
+    if (pageStylesheet.parsedStyleElements.has(styleEl)) continue;
     if (!isStyleElementApplicable(styleEl)) continue;
     const text = styleEl.textContent ?? "";
     if (text.length === 0) continue;
@@ -3005,9 +3009,10 @@ export function resolveInlineSvgMarkupInDocument(
   }
   const localSheet =
     localCssChunks.length > 0
-      ? parseStylesheetText(
-          localCssChunks.join("\n"),
+      ? parseStylesheetChunks(
+          localCssChunks,
           pageStylesheet.nextOrder,
+          pageStylesheet.parsedStyleElements,
           pageStylesheet.layerTree,
         )
       : {
@@ -3015,6 +3020,7 @@ export function resolveInlineSvgMarkupInDocument(
           ancestorRules: [],
           nextOrder: pageStylesheet.nextOrder,
           layerTree: pageStylesheet.layerTree,
+          parsedStyleElements: pageStylesheet.parsedStyleElements,
         };
 
   const combinedRules =

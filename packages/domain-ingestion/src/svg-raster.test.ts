@@ -607,4 +607,36 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       expect(readPixelRgb(decoded, 380, 10)).toEqual([0x65, 0x43, 0x21]);
     }
   });
+
+  test("preserves document order across page and inline SVG style elements", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const { document } = parseHTML(`<!doctype html><html><head>
+      <style>.early { fill: #ef4444; } .broken { fill: #000</style>
+    </head><body>
+      <svg id="s1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">
+        <style>
+          .late-override { fill: #ef4444; }
+          .early { fill: #16a34a; }
+        </style>
+        <rect class="late-override" x="0" y="0" width="100" height="100" />
+        <rect class="early" x="100" y="0" width="100" height="100" />
+      </svg>
+      <style>.late-override { fill: #2563eb; }</style>
+    </body></html>`);
+    const svg = document.querySelector("#s1");
+    expect(svg).not.toBeNull();
+    if (svg === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svg,
+      parsePageSvgStylesheets(document),
+    );
+    const result = await rasterizeInlineSvgToPng(resolved);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([22, 163, 74]);
+  });
 });
