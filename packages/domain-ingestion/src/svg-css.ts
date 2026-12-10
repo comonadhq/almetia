@@ -1880,6 +1880,50 @@ function hasUsableColorAttr(value: string | null): boolean {
   return value !== null && value.trim().length > 0;
 }
 
+function computeElementCustomProperties(
+  parentVars: ReadonlyMap<string, string>,
+  ownRawProps: ReadonlyMap<string, string>,
+): Map<string, string> {
+  if (ownRawProps.size === 0) {
+    return new Map(parentVars);
+  }
+  const combinedLookup = new Map(parentVars);
+  for (const [name, rawVal] of ownRawProps.entries()) {
+    const trimmed = rawVal.trim().toLowerCase();
+    if (trimmed === "inherit") {
+      continue;
+    }
+    if (trimmed.length === 0 || trimmed === "initial") {
+      combinedLookup.delete(name);
+      continue;
+    }
+    combinedLookup.set(name, rawVal);
+  }
+  const computed = new Map(parentVars);
+  for (const [name, rawVal] of ownRawProps.entries()) {
+    const trimmed = rawVal.trim().toLowerCase();
+    if (trimmed === "inherit") {
+      continue;
+    }
+    if (trimmed.length === 0 || trimmed === "initial") {
+      computed.delete(name);
+      continue;
+    }
+    const resolved = resolveVarFunctions(
+      rawVal,
+      combinedLookup,
+      0,
+      new Set([name]),
+    );
+    if (resolved.unresolvedVarName !== null) {
+      computed.delete(name);
+      continue;
+    }
+    computed.set(name, resolved.value);
+  }
+  return computed;
+}
+
 function resolveSvgTreeRecursive(
   origEl: CssDomElement,
   cloneEl: CssDomElement,
@@ -1897,10 +1941,10 @@ function resolveSvgTreeRecursive(
   }
 
   const cascaded = cascadeElementDeclarations(origEl, rules, false);
-  const elVars = new Map(parentVars);
-  for (const [name, val] of cascaded.customProps.entries()) {
-    elVars.set(name, val);
-  }
+  const elVars = computeElementCustomProperties(
+    parentVars,
+    cascaded.customProps,
+  );
 
   const resolvedSvgProps = new Map<string, string>();
   for (const [propName, rawVal] of cascaded.svgProps.entries()) {
@@ -2089,13 +2133,11 @@ export function resolveInlineSvgMarkupInDocument(
   }
   ancestors.reverse();
 
-  const vars = new Map<string, string>();
+  let vars = new Map<string, string>();
   let inheritedColor: string | null = null;
   for (const anc of ancestors) {
     const cascaded = cascadeElementDeclarations(anc, ancestorRules, true);
-    for (const [name, val] of cascaded.customProps.entries()) {
-      vars.set(name, val);
-    }
+    vars = computeElementCustomProperties(vars, cascaded.customProps);
     const rawColor = cascaded.svgProps.get("color");
     if (rawColor !== undefined) {
       const resolved = resolvePropertyValue(

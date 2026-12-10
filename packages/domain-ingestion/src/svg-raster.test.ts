@@ -395,4 +395,39 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 200, 100)).toEqual([37, 99, 235]);
     expect(readPixelRgb(decoded, 40, 40)).toEqual([239, 68, 68]);
   });
+
+  test("resolves custom-property aliases at their defining element before inheriting to descendants", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const { document } = parseHTML(`<!doctype html><html><head><style>
+      html { --brand: #ef4444; --ancestor-ink: var(--brand); }
+      svg { --local-brand: #16a34a; --local-ink: var(--local-brand); }
+      .a { fill: var(--ancestor-ink); }
+      .b { fill: var(--local-ink); }
+      .c { fill: var(--local-brand); }
+    </style></head><body>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" width="300" height="100" style="--brand: #2563eb">
+        <g style="--local-brand: #2563eb">
+          <rect class="a" x="0" y="0" width="100" height="100" />
+          <rect class="b" x="100" y="0" width="100" height="100" />
+          <rect class="c" x="200" y="0" width="100" height="100" />
+        </g>
+      </svg>
+    </body></html>`);
+    const svg = document.querySelector("svg");
+    expect(svg).not.toBeNull();
+    if (svg === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svg,
+      parsePageSvgStylesheets(document),
+    );
+    const result = await rasterizeInlineSvgToPng(resolved);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([239, 68, 68]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([37, 99, 235]);
+  });
 });
