@@ -5573,6 +5573,29 @@ async function normalizeHtmlImagesForDefuddle(
   }
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
+  const preResolvedSvgs = new Map<
+    unknown,
+    { readonly resolvedSvgMarkup: string; readonly altText: string }
+  >();
+  const initialSvgs = [...document.querySelectorAll("svg")];
+  if (initialSvgs.length > 0) {
+    const pageSvgStylesheet = parsePageSvgStylesheets(document);
+    for (const svg of initialSvgs) {
+      if (hasNonContentSvgAncestor(svg)) continue;
+      const titleEl = svg.querySelector("title");
+      if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
+        continue;
+      }
+      if (!isEligibleInlineSvgElement(svg)) continue;
+      preResolvedSvgs.set(svg, {
+        resolvedSvgMarkup: resolveInlineSvgMarkupInDocument(
+          svg,
+          pageSvgStylesheet,
+        ),
+        altText: humanizeSvgAltText(extractSvgAccessibleName(svg, document)),
+      });
+    }
+  }
   let changed = false;
   if (
     stripUntrustedInternalMedia &&
@@ -5759,8 +5782,6 @@ async function normalizeHtmlImagesForDefuddle(
   }
 
   const svgs = [...document.querySelectorAll("svg")];
-  const pageSvgStylesheet =
-    svgs.length > 0 ? parsePageSvgStylesheets(document) : null;
   const pendingSvgReplacements: {
     readonly svg: (typeof svgs)[number];
     readonly placeholderUri: string;
@@ -5771,21 +5792,13 @@ async function normalizeHtmlImagesForDefuddle(
     if (embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA) {
       break;
     }
-    if (hasNonContentSvgAncestor(svg)) {
+    const snapshot = preResolvedSvgs.get(svg);
+    if (snapshot === undefined) {
       continue;
     }
-    const titleEl = svg.querySelector("title");
-    if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
-      continue;
-    }
-    if (!isEligibleInlineSvgElement(svg)) {
-      continue;
-    }
-    const resolvedSvgMarkup =
-      pageSvgStylesheet !== null
-        ? resolveInlineSvgMarkupInDocument(svg, pageSvgStylesheet)
-        : svg.outerHTML;
-    const rasterized = await rasterizeInlineSvgToPng(resolvedSvgMarkup);
+    const rasterized = await rasterizeInlineSvgToPng(
+      snapshot.resolvedSvgMarkup,
+    );
     if (rasterized === null) {
       continue;
     }
@@ -5805,7 +5818,7 @@ async function normalizeHtmlImagesForDefuddle(
     pendingSvgReplacements.push({
       svg,
       placeholderUri,
-      altText: humanizeSvgAltText(extractSvgAccessibleName(svg, document)),
+      altText: snapshot.altText,
     });
   }
 

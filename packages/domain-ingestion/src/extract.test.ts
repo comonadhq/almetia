@@ -6033,4 +6033,49 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Category");
     expect(doc.markdown).toContain("Persistent connection failures");
   });
+
+  test("resolves inline SVG styles before canvas overlay cleanup mutates adjacent sibling selectors [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Sibling SVG Style Order</title>
+          <style>canvas + svg rect { display: none; }</style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Sibling SVG Style Order</h1>
+            <p>First article paragraph describing a live chart next to a decorative canvas header.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:absolute">Overlay</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+                <title>Chart legend</title>
+                <rect width="160" height="100" fill="red" />
+              </svg>
+            </div>
+            <p>Closing paragraph confirming the legend chart keeps its original non-adjacent styling.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/canvas-sibling-svg",
+      html,
+    });
+    expect(doc.markdown).not.toContain("Overlay");
+    expect(doc.markdown).toContain("Chart legend");
+    expect(doc.embeddedMedia?.length).toBe(1);
+    const pngBytes = doc.embeddedMedia?.[0]?.bytes;
+    expect(pngBytes).toBeDefined();
+    if (pngBytes === undefined) return;
+    const { rasterizeInlineSvgToPng } = await import("./svg-raster");
+    const redControl = await rasterizeInlineSvgToPng(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><title>Chart legend</title><rect width="160" height="100" fill="red" /></svg>`,
+    );
+    expect(redControl).not.toBeNull();
+    if (redControl === null) return;
+    expect(Buffer.from(pngBytes).equals(Buffer.from(redControl.bytes))).toBe(
+      true,
+    );
+  });
 });
