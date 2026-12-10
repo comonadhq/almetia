@@ -1225,4 +1225,49 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       Buffer.from(control12.bytes).equals(Buffer.from(control32.bytes)),
     ).toBe(false);
   });
+
+  test("converts scientific-notation rem lengths and root font sizes without corrupting exponents", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:1e-1rem;letter-spacing:-2.5e-1rem">Hello</text><text x="10" y="90" style="font-size:.5e+1rem">Big</text></svg>`;
+    const { document } = parseHTML(
+      `<!doctype html><html><body>${svg}</body></html>`,
+    );
+    const svgEl = document.querySelector("svg");
+    expect(svgEl).not.toBeNull();
+    if (svgEl === null) return;
+    const styled = resolveInlineSvgMarkupInDocument(
+      svgEl,
+      parsePageSvgStylesheets(document),
+    );
+    expect(styled).toContain("font-size: 1.6px");
+    expect(styled).not.toContain("1e-16px");
+    expect(styled).toContain("letter-spacing: -4px");
+    expect(styled).toContain("font-size: 80px");
+
+    const customRootHtml = `<!doctype html><html><head><style>html { font-size: 2e1px; }</style></head><body><svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:1e-1rem">Hello</text></svg></body></html>`;
+    const parsedCustom = parseHTML(customRootHtml);
+    const customSvgEl = parsedCustom.document.querySelector("svg");
+    expect(customSvgEl).not.toBeNull();
+    if (customSvgEl === null) return;
+    const styledCustom = resolveInlineSvgMarkupInDocument(
+      customSvgEl,
+      parsePageSvgStylesheets(parsedCustom.document),
+    );
+    expect(styledCustom).toContain("font-size: 2px");
+
+    const scientificSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:1e-1rem">Hello</text></svg>`;
+    const explicitControlSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:1.6px">Hello</text></svg>`;
+    const [scientificPng, controlPng] = await Promise.all([
+      rasterizeInlineSvgToPng(scientificSvg),
+      rasterizeInlineSvgToPng(explicitControlSvg),
+    ]);
+    expect(scientificPng).not.toBeNull();
+    expect(controlPng).not.toBeNull();
+    if (scientificPng === null || controlPng === null) return;
+    expect(
+      Buffer.from(scientificPng.bytes).equals(Buffer.from(controlPng.bytes)),
+    ).toBe(true);
+  });
 });

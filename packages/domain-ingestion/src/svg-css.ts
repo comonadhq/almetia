@@ -718,7 +718,7 @@ function splitTopLevelCssList(input: string, delimiter: string): string[] {
 
 function parseMediaLengthPx(raw: string): number | null {
   const match =
-    /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|rem|em|pt|pc|cm|mm|in|q)?$/i.exec(
+    /^(\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(px|rem|em|pt|pc|cm|mm|in|q)?$/i.exec(
       raw.trim(),
     );
   if (match === null) return null;
@@ -905,8 +905,9 @@ function combineCssConditionOr(
 }
 
 const MEDIA_RATIO_RE =
-  /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:\s*\/\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+))?$/;
-const MEDIA_RESOLUTION_RE = /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(dpi|dpcm|dppx|x)$/;
+  /^((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(?:\s*\/\s*((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?))?$/i;
+const MEDIA_RESOLUTION_RE =
+  /^((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(dpi|dpcm|dppx|x)$/i;
 
 function parseMediaFeatureNumericValue(
   baseFeat: string,
@@ -1533,10 +1534,10 @@ const FONT_SIZE_KEYWORDS = new Set([
 ]);
 
 const FONT_LENGTH_OR_PCT_RE =
-  /^(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i;
+  /^(?:\+?0|\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i;
 
 const FONT_OBLIQUE_ANGLE_RE =
-  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:deg|rad|grad|turn)$/i;
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:deg|rad|grad|turn)$/i;
 
 interface FontShorthandToken {
   readonly text: string;
@@ -1890,7 +1891,9 @@ function expandFontShorthand(
       idx += 1;
       continue;
     }
-    if (/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(tok.text)) {
+    if (
+      /^\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i.test(tok.text)
+    ) {
       const weightNum = parseStrictCssNumber(tok.text);
       if (weightNum !== null && weightNum >= 1 && weightNum <= 1000) {
         if (fontWeight !== null) return null;
@@ -2053,7 +2056,9 @@ function evaluateSupportsLeaf(expr: string): boolean {
     return isSupportedCssColorValue(rawVal);
   }
   if (SUPPORTS_OPACITY_PROPERTIES.has(prop)) {
-    if (/^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%?$/.test(rawVal)) {
+    if (
+      /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?%?$/i.test(rawVal)
+    ) {
       return true;
     }
     const mathType = parseCssMathFunctionType(rawVal);
@@ -2062,7 +2067,7 @@ function evaluateSupportsLeaf(expr: string): boolean {
   if (prop === "stroke-width") {
     return (
       FONT_LENGTH_OR_PCT_RE.test(rawVal) ||
-      (/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(rawVal) &&
+      (/^\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i.test(rawVal) &&
         parseStrictCssNumber(rawVal) !== null) ||
       parseCssMathFunctionType(rawVal) !== null
     );
@@ -2107,7 +2112,7 @@ function evaluateSupportsLeaf(expr: string): boolean {
   if (prop === "letter-spacing" || prop === "word-spacing") {
     return (
       lowerVal === "normal" ||
-      /^[+-]?(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i.test(
+      /^[+-]?(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i.test(
         rawVal,
       ) ||
       isValidCssLengthMathFunction(rawVal)
@@ -3146,7 +3151,7 @@ function parseHueDegrees(raw: string): number | null {
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "none") return 0;
   const match =
-    /^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(deg|rad|grad|turn)?$/.exec(
+    /^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(deg|rad|grad|turn)?$/i.exec(
       trimmed,
     );
   if (match === null) return null;
@@ -3710,7 +3715,7 @@ function normalizeCssColorsForResvg(
 
 function parseRootFontSizePx(raw: string): number | null {
   const match =
-    /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|pt|pc|in|cm|mm|%|em|rem)$/i.exec(
+    /^(\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(px|pt|pc|in|cm|mm|%|em|rem)$/i.exec(
       raw.trim(),
     );
   if (match === null) return null;
@@ -3731,12 +3736,12 @@ function parseRootFontSizePx(raw: string): number | null {
 
 function normalizeRemLength(value: string, rootFontSizePx: number): string {
   return value.replace(
-    /(?<![A-Za-z0-9_.])([0-9]+(?:\.[0-9]+)?|\.[0-9]+)rem(?![A-Za-z0-9_-])/gi,
+    /(?<![A-Za-z0-9_.-])([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)rem(?![A-Za-z0-9_-])/gi,
     (_match, rawNum: string) => {
       const num = Number.parseFloat(rawNum);
       if (!Number.isFinite(num)) return _match;
-      const px = Math.round(num * rootFontSizePx * 100) / 100;
-      return `${String(px)}px`;
+      const px = Math.round(num * rootFontSizePx * 10_000) / 10_000;
+      return `${String(px === 0 ? 0 : px)}px`;
     },
   );
 }
