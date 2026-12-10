@@ -3728,7 +3728,8 @@ interface LegacyOpenerStrippedAnchor {
 
 function stripLegacyFenceOpenersFromAnchor(
   anchor: HighlightAnchor,
-): LegacyOpenerStrippedAnchor | null {
+  plainText: string,
+): readonly LegacyOpenerStrippedAnchor[] {
   if (
     !anchor.prefix.includes("~") &&
     !anchor.prefix.includes("`") &&
@@ -3737,7 +3738,7 @@ function stripLegacyFenceOpenersFromAnchor(
     !anchor.suffix.includes("~") &&
     !anchor.suffix.includes("`")
   ) {
-    return null;
+    return [];
   }
   const windowText = `${anchor.prefix}${anchor.exact}${anchor.suffix}`;
   const exactStart = anchor.prefix.length;
@@ -3773,82 +3774,167 @@ function stripLegacyFenceOpenersFromAnchor(
     pos = sep + 2;
   }
 
-  const openerTouchesExact = blocks.some((block, blockIdx) => {
-    if (!block.isOpener) {
-      return false;
-    }
-    const touchStart = blockIdx > 0 ? block.start - 2 : block.start;
-    const touchEnd = blockIdx + 1 < blocks.length ? block.end + 2 : block.end;
-    return touchStart < exactEnd && touchEnd > exactStart;
-  });
-  if (!openerTouchesExact) {
-    return null;
-  }
-
-  const keptBlocks = blocks.filter((block) => !block.isOpener);
-  if (keptBlocks.length === 0) {
-    return null;
-  }
-
-  let newWindow = "";
-  let newExactStart = Number.POSITIVE_INFINITY;
-  let newExactEnd = -1;
-  for (let i = 0; i < keptBlocks.length; i += 1) {
-    const block = keptBlocks[i];
-    if (block === undefined) {
+  const openerIndices: number[] = [];
+  const touchingOpenerSet = new Set<number>();
+  for (let blockIdx = 0; blockIdx < blocks.length; blockIdx += 1) {
+    const block = blocks[blockIdx];
+    if (block === undefined || !block.isOpener) {
       continue;
     }
-    if (i > 0) {
-      newWindow += "\n\n";
-    }
-    const outStart = newWindow.length;
-    newWindow += block.text;
-    const overlapStart = Math.max(block.start, exactStart);
-    const overlapEnd = Math.min(block.end, exactEnd);
-    if (overlapStart < overlapEnd) {
-      const mappedStart = outStart + (overlapStart - block.start);
-      const mappedEnd = outStart + (overlapEnd - block.start);
-      if (mappedStart < newExactStart) {
-        newExactStart = mappedStart;
-      }
-      if (mappedEnd > newExactEnd) {
-        newExactEnd = mappedEnd;
-      }
+    openerIndices.push(blockIdx);
+    const touchStart = blockIdx > 0 ? block.start - 2 : block.start;
+    const touchEnd = blockIdx + 1 < blocks.length ? block.end + 2 : block.end;
+    if (touchStart < exactEnd && touchEnd > exactStart) {
+      touchingOpenerSet.add(blockIdx);
     }
   }
-
-  if (newExactEnd <= newExactStart) {
-    return null;
+  if (touchingOpenerSet.size === 0) {
+    return [];
   }
 
-  const newPrefix = newWindow.slice(0, newExactStart);
-  const newExact = newWindow.slice(newExactStart, newExactEnd);
-  const newSuffix = newWindow.slice(newExactEnd);
-  if (newExact.trim().length === 0) {
-    return null;
-  }
+  const prefixMayBeTruncated =
+    anchor.startOffset > anchor.prefix.length &&
+    anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
+  const suffixMayBeTruncated =
+    anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
 
-  const prefixDelta = anchor.prefix.length - newPrefix.length;
-  const adjustedStartOffset =
-    anchor.startOffset === anchor.prefix.length
-      ? newPrefix.length
-      : Math.max(newPrefix.length, anchor.startOffset - prefixDelta);
+  const buildVariant = (
+    dropped: ReadonlySet<number>,
+  ): LegacyOpenerStrippedAnchor | null => {
+    const keptBlocks: WindowBlock[] = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
+      if (block !== undefined && !dropped.has(i)) {
+        keptBlocks.push(block);
+      }
+    }
+    if (keptBlocks.length === 0) {
+      return null;
+    }
 
-  return {
-    anchor: {
-      snapshotId: anchor.snapshotId,
-      startOffset: adjustedStartOffset,
-      endOffset: adjustedStartOffset + newExact.length,
-      exact: newExact,
-      prefix: newPrefix,
-      suffix: newSuffix,
-    },
-    prefixMayBeTruncated:
-      anchor.startOffset > anchor.prefix.length &&
-      anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1,
-    suffixMayBeTruncated:
-      anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1,
+    let newWindow = "";
+    let newExactStart = Number.POSITIVE_INFINITY;
+    let newExactEnd = -1;
+    for (let i = 0; i < keptBlocks.length; i += 1) {
+      const block = keptBlocks[i];
+      if (block === undefined) {
+        continue;
+      }
+      if (i > 0) {
+        newWindow += "\n\n";
+      }
+      const outStart = newWindow.length;
+      newWindow += block.text;
+      const overlapStart = Math.max(block.start, exactStart);
+      const overlapEnd = Math.min(block.end, exactEnd);
+      if (overlapStart < overlapEnd) {
+        const mappedStart = outStart + (overlapStart - block.start);
+        const mappedEnd = outStart + (overlapEnd - block.start);
+        if (mappedStart < newExactStart) {
+          newExactStart = mappedStart;
+        }
+        if (mappedEnd > newExactEnd) {
+          newExactEnd = mappedEnd;
+        }
+      }
+    }
+
+    if (newExactEnd <= newExactStart) {
+      return null;
+    }
+
+    const newPrefix = newWindow.slice(0, newExactStart);
+    const newExact = newWindow.slice(newExactStart, newExactEnd);
+    const newSuffix = newWindow.slice(newExactEnd);
+    if (newExact.trim().length === 0) {
+      return null;
+    }
+
+    const prefixDelta = anchor.prefix.length - newPrefix.length;
+    const adjustedStartOffset =
+      anchor.startOffset === anchor.prefix.length
+        ? newPrefix.length
+        : Math.max(newPrefix.length, anchor.startOffset - prefixDelta);
+
+    return {
+      anchor: {
+        snapshotId: anchor.snapshotId,
+        startOffset: adjustedStartOffset,
+        endOffset: adjustedStartOffset + newExact.length,
+        exact: newExact,
+        prefix: newPrefix,
+        suffix: newSuffix,
+      },
+      prefixMayBeTruncated,
+      suffixMayBeTruncated,
+    };
   };
+
+  const dropSets: ReadonlySet<number>[] = [];
+  if (openerIndices.length <= 6) {
+    const subsetsBySize: ReadonlySet<number>[][] = Array.from(
+      { length: openerIndices.length + 1 },
+      () => [],
+    );
+    const totalMasks = 1 << openerIndices.length;
+    for (let mask = 1; mask < totalMasks; mask += 1) {
+      const subset = new Set<number>();
+      let touchesExact = false;
+      for (let bit = 0; bit < openerIndices.length; bit += 1) {
+        if ((mask & (1 << bit)) === 0) {
+          continue;
+        }
+        const idx = openerIndices[bit];
+        if (idx !== undefined) {
+          subset.add(idx);
+          if (touchingOpenerSet.has(idx)) {
+            touchesExact = true;
+          }
+        }
+      }
+      if (touchesExact) {
+        subsetsBySize[subset.size]?.push(subset);
+      }
+    }
+    for (const bucket of subsetsBySize) {
+      for (const subset of bucket) {
+        dropSets.push(subset);
+      }
+    }
+  } else {
+    const vanished = new Set<number>();
+    for (const idx of openerIndices) {
+      const block = blocks[idx];
+      if (block !== undefined && !plainText.includes(block.text)) {
+        vanished.add(idx);
+      }
+    }
+    if (
+      vanished.size > 0 &&
+      Array.from(vanished).some((idx) => touchingOpenerSet.has(idx))
+    ) {
+      dropSets.push(vanished);
+    }
+    for (const idx of touchingOpenerSet) {
+      dropSets.push(new Set([idx]));
+    }
+    dropSets.push(new Set(openerIndices));
+  }
+
+  const results: LegacyOpenerStrippedAnchor[] = [];
+  const seen = new Set<string>();
+  for (const dropSet of dropSets) {
+    const variant = buildVariant(dropSet);
+    if (variant === null) {
+      continue;
+    }
+    const key = `${variant.anchor.prefix}\0${variant.anchor.exact}\0${variant.anchor.suffix}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push(variant);
+    }
+  }
+  return results;
 }
 
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
@@ -3879,8 +3965,10 @@ export function resolveHighlightAnchor(
     snapshotMatches &&
     (primary.status === "unanchored" || primaryHasLowContext)
   ) {
-    const stripped = stripLegacyFenceOpenersFromAnchor(anchor);
-    if (stripped !== null) {
+    for (const stripped of stripLegacyFenceOpenersFromAnchor(
+      anchor,
+      plainText,
+    )) {
       const migrated = resolveHighlightAnchorInternal(
         plainText,
         stripped.anchor,

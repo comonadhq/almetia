@@ -3029,6 +3029,52 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const literalAndLegacyOpenerDoc = projectMarkdownToReaderText(
+      [
+        "before",
+        "",
+        "\\~\\~\\~literal",
+        "",
+        "- ~~~sh",
+        "  echo hello",
+        "  ~~~",
+        "",
+        "After words",
+      ].join("\n"),
+    );
+    const literalAndLegacyPlain =
+      "before\n\n~~~literal\n\n~~~sh\n\necho hello\n\nAfter words";
+    const literalAndLegacyAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: literalAndLegacyPlain,
+      startOffset: 0,
+      endOffset: "before\n\n~~~literal\n\n~~~sh\n\necho hello".length,
+    });
+    expect(literalAndLegacyAnchor.ok).toBe(true);
+    if (literalAndLegacyAnchor.ok) {
+      const idx = createHighlightResolutionIndex(
+        literalAndLegacyOpenerDoc.plainText,
+      );
+      const resolved = resolveHighlightAnchor(
+        literalAndLegacyOpenerDoc.plainText,
+        literalAndLegacyAnchor.value,
+        SNAPSHOT_V1,
+      );
+      const resolvedIdx = resolveHighlightAnchor(
+        literalAndLegacyOpenerDoc.plainText,
+        literalAndLegacyAnchor.value,
+        SNAPSHOT_V1,
+        idx,
+      );
+      expect(resolved.status).toBe("reanchored");
+      expect(resolvedIdx).toEqual(resolved);
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(30);
+        expect(resolved.exact).toBe("before\n\n~~~literal\n\necho hello");
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
