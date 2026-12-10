@@ -4180,14 +4180,12 @@ interface CleanupDomElement extends CssDomElement {
   readonly parentElement: CleanupDomElement | null;
   querySelector(selector: string): CleanupDomElement | null;
   querySelectorAll(selector: string): Iterable<CleanupDomElement>;
-  appendChild(child: CleanupDomElement): unknown;
 }
 
 interface CleanupDomDocument extends CssDomDocument {
   readonly documentElement: CleanupDomElement | null;
   querySelector(selector: string): CleanupDomElement | null;
   querySelectorAll(selector: string): Iterable<CleanupDomElement>;
-  createElement(tag: string): CleanupDomElement;
 }
 
 function hasDirectNonWhitespaceText(el: CleanupDomElement): boolean {
@@ -4568,11 +4566,11 @@ function hasDocumentAuthorMetadata(document: CleanupDomDocument): boolean {
   return false;
 }
 
-function preserveAuthorMetaFromDlGroups(
+function extractAuthorFromDlGroups(
   document: CleanupDomDocument,
   groups: readonly DlGroup[],
-): void {
-  if (hasDocumentAuthorMetadata(document)) return;
+): string | null {
+  if (hasDocumentAuthorMetadata(document)) return null;
   for (const group of groups) {
     const hasAuthorLabel = group.dts.some((dt) =>
       AUTHOR_DL_LABELS.has(normalizeDlLabel(dt)),
@@ -4581,18 +4579,11 @@ function preserveAuthorMetaFromDlGroups(
     for (const dd of group.dds) {
       const authorText = inspectDdContent(dd, false).visibleText;
       if (authorText.length > 0 && authorText.length <= 120) {
-        const meta = document.createElement("meta");
-        meta.setAttribute("name", "author");
-        meta.setAttribute("content", authorText);
-        const target =
-          document.querySelector("head") ?? document.documentElement;
-        if (target !== null) {
-          target.appendChild(meta);
-        }
-        return;
+        return authorText;
       }
     }
   }
+  return null;
 }
 
 function hasCodeAncestor(el: CleanupDomElement): boolean {
@@ -4620,10 +4611,12 @@ function removeDlGroup(group: DlGroup): void {
   }
 }
 
-function stripArticleMetadataDefinitionLists(
-  document: CleanupDomDocument,
-): boolean {
+function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
+  readonly changed: boolean;
+  readonly fallbackAuthor: string | null;
+} {
   let changed = false;
+  let fallbackAuthor: string | null = null;
   const dls = [...document.querySelectorAll("dl")];
   for (const dl of dls) {
     if (hasCodeAncestor(dl)) continue;
@@ -4676,7 +4669,9 @@ function stripArticleMetadataDefinitionLists(
         hasShareDd ||
         (hasTimeSignal && groups.length >= 2))
     ) {
-      preserveAuthorMetaFromDlGroups(document, groups);
+      if (fallbackAuthor === null) {
+        fallbackAuthor = extractAuthorFromDlGroups(document, groups);
+      }
       dl.remove();
       changed = true;
       continue;
@@ -4716,7 +4711,7 @@ function stripArticleMetadataDefinitionLists(
       dl.remove();
     }
   }
-  return changed;
+  return { changed, fallbackAuthor };
 }
 
 async function normalizeHtmlImagesForDefuddle(
@@ -4745,8 +4740,19 @@ async function normalizeHtmlImagesForDefuddle(
   if (stripDecorativeCanvasOverlays(document)) {
     changed = true;
   }
-  if (stripArticleMetadataDefinitionLists(document)) {
+  const dlCleanup = stripArticleMetadataDefinitionLists(document);
+  if (dlCleanup.changed) {
     changed = true;
+  }
+  if (dlCleanup.fallbackAuthor !== null) {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "author");
+    meta.setAttribute("content", dlCleanup.fallbackAuthor);
+    const metaTarget =
+      document.querySelector("head") ?? document.documentElement;
+    if (metaTarget !== null) {
+      metaTarget.appendChild(meta);
+    }
   }
   for (const img of document.querySelectorAll("img")) {
     const existingSrc = resolveSafeHttpUrlForDefuddle(
