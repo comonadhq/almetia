@@ -4651,7 +4651,6 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
     let allDdsMetadataShaped = true;
     let hasEmptyOrMissingDd = false;
     let hasShareDd = false;
-    let hasTimeSignal = false;
 
     for (const group of groups) {
       const labels = group.dts.map(normalizeDlLabel);
@@ -4678,9 +4677,6 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         if (isShareControlDd(dd, isShareGroup)) {
           hasShareDd = true;
         }
-        if (dd.querySelector("time") !== null) {
-          hasTimeSignal = true;
-        }
       }
     }
 
@@ -4688,9 +4684,7 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       totalDts > 0 &&
       allDtsMetadata &&
       allDdsMetadataShaped &&
-      (hasEmptyOrMissingDd ||
-        hasShareDd ||
-        (hasTimeSignal && groups.length >= 2))
+      (hasEmptyOrMissingDd || hasShareDd)
     ) {
       if (fallbackAuthor === null) {
         fallbackAuthor = extractAuthorFromDlGroups(document, groups);

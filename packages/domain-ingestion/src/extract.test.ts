@@ -5054,4 +5054,44 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("![Costs & benefits](");
     expect(doc.markdown).toContain("![Values \\< 5](");
   });
+
+  test("preserves body API field definition lists containing time elements without overwriting article author [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Audit Record Schema</title></head>
+        <body>
+          <article>
+            <h1>Audit Record Schema</h1>
+            <p>Each audit payload documents the fields returned by the ingestion endpoint so downstream callers can validate schema changes accurately.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">2026-12-09</time></dd>
+              <dt>Category</dt>
+              <dd>Type of content</dd>
+            </dl>
+            <dl>
+              <dt>Author</dt>
+              <dd>Service identity string</dd>
+              <dt>Date</dt>
+              <dd>2026-12-09</dd>
+              <dt>Category</dt>
+              <dd>Event payload type</dd>
+            </dl>
+            <p>All three fields appear in every webhook event so clients can index records without extra lookups.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/audit-schema",
+      html,
+    });
+
+    expect(doc.author).toBeNull();
+    expect(doc.markdown).toContain("Service identity string");
+    expect(doc.markdown).toContain("2026-12-09");
+    expect(doc.markdown).toContain("Event payload type");
+  });
 });
