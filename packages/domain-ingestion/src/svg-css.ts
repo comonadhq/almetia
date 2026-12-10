@@ -3276,10 +3276,69 @@ function parseCssDeclarations(
       const normalizedAllowedVal = unescapeCssIdentCharsOutsideStrings(
         parsedImportant.value,
       );
-      if (
-        normalizedAllowedVal.length === 0 ||
-        !isValidCssPropertyValue(lowerAllowedName, normalizedAllowedVal)
-      ) {
+      if (normalizedAllowedVal.length === 0) continue;
+      if (allowedProperties === OVERLAY_LAYOUT_CASCADE_PROPERTIES) {
+        if (
+          lowerAllowedName === "inset" ||
+          lowerAllowedName === "inset-block" ||
+          lowerAllowedName === "inset-inline"
+        ) {
+          if (/var\(/i.test(normalizedAllowedVal)) {
+            if (hasValidCssVarSyntax(normalizedAllowedVal)) {
+              decls.push({
+                name: lowerAllowedName,
+                value: normalizedAllowedVal,
+                important,
+                isCustom: false,
+              });
+            }
+            continue;
+          }
+          const expandedInset = expandOverlayInsetShorthand(
+            lowerAllowedName,
+            normalizedAllowedVal,
+          );
+          if (expandedInset !== null) {
+            for (const [propName, propValue] of expandedInset) {
+              decls.push({
+                name: propName,
+                value: propValue,
+                important,
+                isCustom: false,
+              });
+            }
+          }
+          continue;
+        }
+        const mappedOffsetName =
+          OVERLAY_LOGICAL_OFFSET_MAP.get(lowerAllowedName) ??
+          (OVERLAY_PHYSICAL_OFFSETS.has(lowerAllowedName)
+            ? lowerAllowedName
+            : null);
+        if (mappedOffsetName !== null) {
+          if (isValidOverlayOffsetDeclValue(normalizedAllowedVal)) {
+            decls.push({
+              name: mappedOffsetName,
+              value: normalizedAllowedVal,
+              important,
+              isCustom: false,
+            });
+          }
+          continue;
+        }
+        if (lowerAllowedName === "transform") {
+          if (isValidOverlayTransformDeclValue(normalizedAllowedVal)) {
+            decls.push({
+              name: "transform",
+              value: normalizedAllowedVal,
+              important,
+              isCustom: false,
+            });
+          }
+          continue;
+        }
+      }
+      if (!isValidCssPropertyValue(lowerAllowedName, normalizedAllowedVal)) {
         continue;
       }
       decls.push({
@@ -3795,7 +3854,287 @@ function findEnclosingSvgElement(el: CssDomElement): CssDomElement | null {
   return null;
 }
 
-const POSITION_CASCADE_PROPERTIES = new Set(["position"]);
+type OverlayOffsetProp = "top" | "right" | "bottom" | "left";
+
+const OVERLAY_OFFSET_PROPS: readonly OverlayOffsetProp[] = [
+  "top",
+  "right",
+  "bottom",
+  "left",
+];
+
+const OVERLAY_PHYSICAL_OFFSETS = new Set<string>(OVERLAY_OFFSET_PROPS);
+
+const OVERLAY_LOGICAL_OFFSET_MAP = new Map<string, OverlayOffsetProp>([
+  ["inset-block-start", "top"],
+  ["inset-block-end", "bottom"],
+  ["inset-inline-start", "left"],
+  ["inset-inline-end", "right"],
+]);
+
+const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
+  "position",
+  "transform",
+  "top",
+  "right",
+  "bottom",
+  "left",
+  "inset",
+  "inset-block",
+  "inset-inline",
+  "inset-block-start",
+  "inset-block-end",
+  "inset-inline-start",
+  "inset-inline-end",
+]);
+
+const CSS_ZERO_UNITLESS_RE = /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?$/i;
+
+const OVERLAY_OFFSET_LENGTH_OR_PCT_RE =
+  /^[+-]?(?:(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|lh|rlh|cap|ic|%))$/i;
+
+function isValidOverlayOffsetToken(token: string): boolean {
+  return (
+    token.toLowerCase() === "auto" ||
+    OVERLAY_OFFSET_LENGTH_OR_PCT_RE.test(token) ||
+    isValidCssLengthMathFunction(token)
+  );
+}
+
+function isValidOverlayOffsetDeclValue(rawVal: string): boolean {
+  if (!hasValidCssDeclarationValue(rawVal)) return false;
+  if (/var\(/i.test(rawVal)) return hasValidCssVarSyntax(rawVal);
+  if (CSS_WIDE_KEYWORDS.has(rawVal.toLowerCase())) return true;
+  return isValidOverlayOffsetToken(rawVal);
+}
+
+function expandOverlayInsetShorthand(
+  name: "inset" | "inset-block" | "inset-inline",
+  rawVal: string,
+): readonly (readonly [OverlayOffsetProp, string])[] | null {
+  const lowerVal = rawVal.toLowerCase();
+  if (CSS_WIDE_KEYWORDS.has(lowerVal)) {
+    if (name === "inset") {
+      return [
+        ["top", lowerVal],
+        ["right", lowerVal],
+        ["bottom", lowerVal],
+        ["left", lowerVal],
+      ];
+    }
+    if (name === "inset-block") {
+      return [
+        ["top", lowerVal],
+        ["bottom", lowerVal],
+      ];
+    }
+    return [
+      ["left", lowerVal],
+      ["right", lowerVal],
+    ];
+  }
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0) return null;
+  if (!tokens.every((tok) => isValidOverlayOffsetToken(tok))) return null;
+  if (name === "inset-block" || name === "inset-inline") {
+    const firstProp: OverlayOffsetProp =
+      name === "inset-block" ? "top" : "left";
+    const secondProp: OverlayOffsetProp =
+      name === "inset-block" ? "bottom" : "right";
+    if (tokens.length === 1) {
+      const v = tokens[0] ?? "";
+      return [
+        [firstProp, v],
+        [secondProp, v],
+      ];
+    }
+    if (tokens.length === 2) {
+      return [
+        [firstProp, tokens[0] ?? ""],
+        [secondProp, tokens[1] ?? ""],
+      ];
+    }
+    return null;
+  }
+  if (tokens.length === 1) {
+    const v = tokens[0] ?? "";
+    return [
+      ["top", v],
+      ["right", v],
+      ["bottom", v],
+      ["left", v],
+    ];
+  }
+  if (tokens.length === 2) {
+    const v0 = tokens[0] ?? "";
+    const v1 = tokens[1] ?? "";
+    return [
+      ["top", v0],
+      ["right", v1],
+      ["bottom", v0],
+      ["left", v1],
+    ];
+  }
+  if (tokens.length === 3) {
+    const v0 = tokens[0] ?? "";
+    const v1 = tokens[1] ?? "";
+    const v2 = tokens[2] ?? "";
+    return [
+      ["top", v0],
+      ["right", v1],
+      ["bottom", v2],
+      ["left", v1],
+    ];
+  }
+  if (tokens.length === 4) {
+    return [
+      ["top", tokens[0] ?? ""],
+      ["right", tokens[1] ?? ""],
+      ["bottom", tokens[2] ?? ""],
+      ["left", tokens[3] ?? ""],
+    ];
+  }
+  return null;
+}
+
+function isValidHtmlTransformLengthOrPct(token: string): boolean {
+  return (
+    OVERLAY_OFFSET_LENGTH_OR_PCT_RE.test(token) ||
+    isValidCssLengthMathFunction(token)
+  );
+}
+
+function isValidHtmlTransformLength(token: string): boolean {
+  return (
+    (OVERLAY_OFFSET_LENGTH_OR_PCT_RE.test(token) && !token.endsWith("%")) ||
+    parseCssMathFunctionType(token) === "length"
+  );
+}
+
+function isValidHtmlTransformAngle(token: string): boolean {
+  return FONT_OBLIQUE_ANGLE_RE.test(token) || CSS_ZERO_UNITLESS_RE.test(token);
+}
+
+function splitHtmlTransformArgs(inner: string): string[] | null {
+  if (inner.length === 0) return null;
+  const parts = splitTopLevelCssList(inner, ",").map((part) => part.trim());
+  if (parts.some((part) => part.length === 0)) return null;
+  return parts;
+}
+
+function isValidHtmlTransformFunction(token: string): boolean {
+  const parsed = parseCssFunctionToken(token);
+  if (parsed === null) return false;
+  const args = splitHtmlTransformArgs(parsed.inner);
+  if (args === null) return false;
+  switch (parsed.name) {
+    case "translate":
+      return (
+        (args.length === 1 || args.length === 2) &&
+        args.every((arg) => isValidHtmlTransformLengthOrPct(arg))
+      );
+    case "translatex":
+    case "translatey":
+      return (
+        args.length === 1 && isValidHtmlTransformLengthOrPct(args[0] ?? "")
+      );
+    case "translatez":
+      return args.length === 1 && isValidHtmlTransformLength(args[0] ?? "");
+    case "translate3d":
+      return (
+        args.length === 3 &&
+        isValidHtmlTransformLengthOrPct(args[0] ?? "") &&
+        isValidHtmlTransformLengthOrPct(args[1] ?? "") &&
+        isValidHtmlTransformLength(args[2] ?? "")
+      );
+    case "scale":
+      return (
+        (args.length === 1 || args.length === 2) &&
+        args.every((arg) => isValidCssTransformNumberOrPct(arg))
+      );
+    case "scalex":
+    case "scaley":
+    case "scalez":
+      return args.length === 1 && isValidCssTransformNumberOrPct(args[0] ?? "");
+    case "scale3d":
+      return (
+        args.length === 3 &&
+        args.every((arg) => isValidCssTransformNumberOrPct(arg))
+      );
+    case "rotate":
+    case "rotatex":
+    case "rotatey":
+    case "rotatez":
+      return args.length === 1 && isValidHtmlTransformAngle(args[0] ?? "");
+    case "rotate3d":
+      return (
+        args.length === 4 &&
+        isValidCssTransformNumber(args[0] ?? "") &&
+        isValidCssTransformNumber(args[1] ?? "") &&
+        isValidCssTransformNumber(args[2] ?? "") &&
+        isValidHtmlTransformAngle(args[3] ?? "")
+      );
+    case "skew":
+      return (
+        (args.length === 1 || args.length === 2) &&
+        args.every((arg) => isValidHtmlTransformAngle(arg))
+      );
+    case "skewx":
+    case "skewy":
+      return args.length === 1 && isValidHtmlTransformAngle(args[0] ?? "");
+    case "matrix":
+      return (
+        args.length === 6 && args.every((arg) => isValidCssTransformNumber(arg))
+      );
+    case "matrix3d":
+      return (
+        args.length === 16 &&
+        args.every((arg) => isValidCssTransformNumber(arg))
+      );
+    case "perspective": {
+      const arg = args[0] ?? "";
+      return (
+        args.length === 1 &&
+        (arg.toLowerCase() === "none" ||
+          (isNonNegativeCssToken(arg) && isValidHtmlTransformLength(arg)))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+function isValidHtmlTransformValue(rawVal: string): boolean {
+  if (rawVal.toLowerCase() === "none") return true;
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0) return false;
+  return tokens.every((tok) => isValidHtmlTransformFunction(tok));
+}
+
+function isValidOverlayTransformDeclValue(rawVal: string): boolean {
+  if (!hasValidCssDeclarationValue(rawVal)) return false;
+  if (/var\(/i.test(rawVal)) return hasValidCssVarSyntax(rawVal);
+  if (CSS_WIDE_KEYWORDS.has(rawVal.toLowerCase())) return true;
+  return isValidHtmlTransformValue(rawVal);
+}
+
+export interface ResolvedElementOverlayLayout {
+  readonly position: string;
+  readonly transform: string;
+  readonly top: string;
+  readonly right: string;
+  readonly bottom: string;
+  readonly left: string;
+}
+
+const DEFAULT_OVERLAY_LAYOUT: ResolvedElementOverlayLayout = {
+  position: "static",
+  transform: "none",
+  top: "auto",
+  right: "auto",
+  bottom: "auto",
+  left: "auto",
+};
 
 export function parsePagePositionStylesheet(
   document: CssDomDocument,
@@ -3807,7 +4146,7 @@ export function parsePagePositionStylesheet(
     layerTree: createLayerTreeRoot(),
     nextAnonLayerId: 0,
     maxRules: MAX_CSS_RULES,
-    allowedProperties: POSITION_CASCADE_PROPERTIES,
+    allowedProperties: OVERLAY_LAYOUT_CASCADE_PROPERTIES,
   };
   let pageRemainingChars = MAX_CSS_INPUT_CHARS;
   let pageRemainingRules = MAX_CSS_RULES;
@@ -3839,29 +4178,31 @@ export function parsePagePositionStylesheet(
   };
 }
 
-export function resolveElementCssPosition(
+export function resolveElementOverlayLayout(
   el: CssDomElement,
   sheet: ParsedSvgStylesheet,
   depth = 0,
-): string | null {
-  if (depth > 32) return null;
+): ResolvedElementOverlayLayout {
+  if (depth > 32) return DEFAULT_OVERLAY_LAYOUT;
   if (
     sheet.rules.length === 0 &&
     (el.getAttribute("style") ?? "").trim().length === 0
   ) {
-    return null;
+    return DEFAULT_OVERLAY_LAYOUT;
   }
   const cascaded = cascadeElementDeclarations(
     el,
     sheet.rules,
     false,
-    POSITION_CASCADE_PROPERTIES,
+    OVERLAY_LAYOUT_CASCADE_PROPERTIES,
   );
-  let raw = cascaded.svgProps.get("position");
-  if (raw === undefined) return null;
-  let cameFromVar = false;
-  if (/var\(/i.test(raw)) {
-    cameFromVar = true;
+  if (cascaded.svgEntries.size === 0) {
+    return DEFAULT_OVERLAY_LAYOUT;
+  }
+
+  let cachedVars: Map<string, string> | null = null;
+  const getVars = (): Map<string, string> => {
+    if (cachedVars !== null) return cachedVars;
     const ancestors: CssDomElement[] = [];
     let cursor = el.parentElement;
     while (cursor !== null) {
@@ -3875,37 +4216,145 @@ export function resolveElementCssPosition(
         anc,
         sheet.ancestorRules,
         true,
-        POSITION_CASCADE_PROPERTIES,
+        OVERLAY_LAYOUT_CASCADE_PROPERTIES,
       );
       vars = computeElementCustomProperties(vars, ancCascaded.customProps);
     }
     vars = computeElementCustomProperties(vars, cascaded.customProps);
-    const expanded = resolveVarFunctions(raw, vars, 0, new Set());
-    if (expanded.unresolvedVarName !== null) {
-      return "static";
+    cachedVars = vars;
+    return vars;
+  };
+
+  let cachedParent: ResolvedElementOverlayLayout | null = null;
+  const getParent = (): ResolvedElementOverlayLayout => {
+    if (cachedParent !== null) return cachedParent;
+    cachedParent =
+      el.parentElement !== null
+        ? resolveElementOverlayLayout(el.parentElement, sheet, depth + 1)
+        : DEFAULT_OVERLAY_LAYOUT;
+    return cachedParent;
+  };
+
+  const expandRawVar = (rawVal: string): string | null => {
+    if (!/var\(/i.test(rawVal)) return rawVal;
+    const expanded = resolveVarFunctions(rawVal, getVars(), 0, new Set());
+    if (expanded.unresolvedVarName !== null) return null;
+    return unescapeCssIdentCharsOutsideStrings(expanded.value).trim();
+  };
+
+  let position = "static";
+  const rawPos = cascaded.svgProps.get("position");
+  if (rawPos !== undefined) {
+    const resolvedPos = expandRawVar(rawPos);
+    if (resolvedPos !== null) {
+      const lower = resolvedPos.toLowerCase();
+      if (lower === "inherit") {
+        position = getParent().position;
+      } else if (
+        lower === "static" ||
+        lower === "relative" ||
+        lower === "absolute" ||
+        lower === "fixed" ||
+        lower === "sticky"
+      ) {
+        position = lower;
+      }
     }
-    raw = unescapeCssIdentCharsOutsideStrings(expanded.value);
   }
-  const lower = raw.trim().toLowerCase();
-  if (lower === "initial" || lower === "unset" || lower === "revert") {
-    return "static";
+
+  let transform = "none";
+  const rawTransform = cascaded.svgProps.get("transform");
+  if (rawTransform !== undefined) {
+    const resolvedTransform = expandRawVar(rawTransform);
+    if (resolvedTransform !== null) {
+      const lower = resolvedTransform.toLowerCase();
+      if (lower === "inherit") {
+        transform = getParent().transform;
+      } else if (
+        lower === "initial" ||
+        lower === "unset" ||
+        lower === "revert" ||
+        lower === "revert-layer" ||
+        lower === "none"
+      ) {
+        transform = "none";
+      } else if (isValidHtmlTransformValue(resolvedTransform)) {
+        transform = resolvedTransform;
+      }
+    }
   }
-  if (lower === "inherit") {
-    return el.parentElement !== null
-      ? (resolveElementCssPosition(el.parentElement, sheet, depth + 1) ??
-          "static")
-      : "static";
-  }
-  if (
-    lower === "static" ||
-    lower === "relative" ||
-    lower === "absolute" ||
-    lower === "fixed" ||
-    lower === "sticky"
-  ) {
-    return lower;
-  }
-  return cameFromVar ? "static" : null;
+
+  const expandedDynamicShorthands = new Map<
+    string,
+    ReadonlyMap<OverlayOffsetProp, string> | null
+  >();
+  const getDynamicShorthandMap = (
+    name: "inset" | "inset-block" | "inset-inline",
+    entry: CascadedValue,
+  ): ReadonlyMap<OverlayOffsetProp, string> | null => {
+    if (expandedDynamicShorthands.has(name)) {
+      return expandedDynamicShorthands.get(name) ?? null;
+    }
+    const resolved = expandRawVar(entry.value);
+    const expanded =
+      resolved !== null ? expandOverlayInsetShorthand(name, resolved) : null;
+    const map = expanded !== null ? new Map(expanded) : null;
+    expandedDynamicShorthands.set(name, map);
+    return map;
+  };
+
+  const resolveSide = (side: OverlayOffsetProp): string => {
+    const axisShorthand: "inset-block" | "inset-inline" =
+      side === "top" || side === "bottom" ? "inset-block" : "inset-inline";
+    const candidates: readonly (readonly [
+      "direct" | "inset-block" | "inset-inline" | "inset",
+      CascadedValue | undefined,
+    ])[] = [
+      ["direct", cascaded.svgEntries.get(side)],
+      [axisShorthand, cascaded.svgEntries.get(axisShorthand)],
+      ["inset", cascaded.svgEntries.get("inset")],
+    ];
+    let best: {
+      readonly kind: "direct" | "inset-block" | "inset-inline" | "inset";
+      readonly entry: CascadedValue;
+    } | null = null;
+    for (const [kind, entry] of candidates) {
+      if (entry === undefined) continue;
+      if (
+        best === null ||
+        compareCascadePriority(entry.priority, best.entry.priority) > 0
+      ) {
+        best = { kind, entry };
+      }
+    }
+    if (best === null) return "auto";
+    const resolvedVal =
+      best.kind === "direct"
+        ? expandRawVar(best.entry.value)
+        : (getDynamicShorthandMap(best.kind, best.entry)?.get(side) ?? null);
+    if (resolvedVal === null) return "auto";
+    const lower = resolvedVal.toLowerCase();
+    if (lower === "inherit") return getParent()[side];
+    if (
+      lower === "auto" ||
+      lower === "initial" ||
+      lower === "unset" ||
+      lower === "revert" ||
+      lower === "revert-layer"
+    ) {
+      return "auto";
+    }
+    return isValidOverlayOffsetToken(resolvedVal) ? lower : "auto";
+  };
+
+  return {
+    position,
+    transform,
+    top: resolveSide("top"),
+    right: resolveSide("right"),
+    bottom: resolveSide("bottom"),
+    left: resolveSide("left"),
+  };
 }
 
 export function parsePageSvgStylesheets(

@@ -38,7 +38,7 @@ import {
   type ParsedSvgStylesheet,
   parsePagePositionStylesheet,
   parsePageSvgStylesheets,
-  resolveElementCssPosition,
+  resolveElementOverlayLayout,
   resolveInlineSvgMarkupInDocument,
   splitInlineCssDeclarations,
 } from "./svg-css";
@@ -4107,21 +4107,6 @@ const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
 
 const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set(["span", "div", "label"]);
 
-const OVERLAY_OFFSET_LONGHANDS = ["top", "right", "bottom", "left"] as const;
-
-const CSS_POSITION_KEYWORDS = new Set([
-  "absolute",
-  "fixed",
-  "inherit",
-  "initial",
-  "relative",
-  "revert",
-  "revert-layer",
-  "static",
-  "sticky",
-  "unset",
-]);
-
 const CSS_NOOP_STYLE_KEYWORDS = new Set([
   "auto",
   "inherit",
@@ -4132,129 +4117,11 @@ const CSS_NOOP_STYLE_KEYWORDS = new Set([
   "unset",
 ]);
 
-function splitCssWhitespaceTokens(rawVal: string): string[] {
-  const tokens: string[] = [];
-  let start = -1;
-  let parenDepth = 0;
-  let quote: string | null = null;
-  for (let i = 0; i < rawVal.length; i += 1) {
-    const ch = rawVal[i] ?? "";
-    if (quote !== null) {
-      if (ch === "\\" && i + 1 < rawVal.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (start === -1) start = i;
-      quote = ch;
-    } else if (ch === "(") {
-      if (start === -1) start = i;
-      parenDepth += 1;
-    } else if (ch === ")" && parenDepth > 0) {
-      parenDepth -= 1;
-    } else if (parenDepth === 0 && /\s/.test(ch)) {
-      if (start !== -1) {
-        tokens.push(rawVal.slice(start, i));
-        start = -1;
-      }
-    } else if (start === -1) {
-      start = i;
-    }
-  }
-  if (start !== -1) {
-    tokens.push(rawVal.slice(start));
-  }
-  return tokens;
-}
-
-function expandInsetOverlayDeclarations(
-  name: string,
-  lowerVal: string,
-): readonly (readonly [string, string])[] | null {
-  if (
-    name === "top" ||
-    name === "right" ||
-    name === "bottom" ||
-    name === "left"
-  ) {
-    return [[name, lowerVal]];
-  }
-  if (name === "inset-block-start") return [["top", lowerVal]];
-  if (name === "inset-block-end") return [["bottom", lowerVal]];
-  if (name === "inset-inline-start") return [["left", lowerVal]];
-  if (name === "inset-inline-end") return [["right", lowerVal]];
-  if (name === "inset-block" || name === "inset-inline") {
-    const [firstProp, secondProp] =
-      name === "inset-block" ? ["top", "bottom"] : ["left", "right"];
-    const tokens = splitCssWhitespaceTokens(lowerVal);
-    if (tokens.length === 1) {
-      const v = tokens[0] ?? "";
-      return [
-        [firstProp, v],
-        [secondProp, v],
-      ];
-    }
-    if (tokens.length === 2) {
-      return [
-        [firstProp, tokens[0] ?? ""],
-        [secondProp, tokens[1] ?? ""],
-      ];
-    }
-    return null;
-  }
-  if (name === "inset") {
-    const tokens = splitCssWhitespaceTokens(lowerVal);
-    if (tokens.length === 1) {
-      const v = tokens[0] ?? "";
-      return [
-        ["top", v],
-        ["right", v],
-        ["bottom", v],
-        ["left", v],
-      ];
-    }
-    if (tokens.length === 2) {
-      const v0 = tokens[0] ?? "";
-      const v1 = tokens[1] ?? "";
-      return [
-        ["top", v0],
-        ["right", v1],
-        ["bottom", v0],
-        ["left", v1],
-      ];
-    }
-    if (tokens.length === 3) {
-      const v0 = tokens[0] ?? "";
-      const v1 = tokens[1] ?? "";
-      const v2 = tokens[2] ?? "";
-      return [
-        ["top", v0],
-        ["right", v1],
-        ["bottom", v2],
-        ["left", v1],
-      ];
-    }
-    if (tokens.length === 4) {
-      return [
-        ["top", tokens[0] ?? ""],
-        ["right", tokens[1] ?? ""],
-        ["bottom", tokens[2] ?? ""],
-        ["left", tokens[3] ?? ""],
-      ];
-    }
-    return null;
-  }
-  return [[name, lowerVal]];
-}
-
 const CSS_ZERO_OFFSET_RE =
-  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|cqw|cqh|cqi|cqb|cqmin|cqmax|%)?$/i;
+  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|lh|rlh|cap|ic|%)?$/i;
 
 const CSS_ZERO_ANGLE_OR_LENGTH_RE =
-  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|cqw|cqh|cqi|cqb|cqmin|cqmax|%|deg|rad|grad|turn)?$/i;
+  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|lh|rlh|cap|ic|%|deg|rad|grad|turn)?$/i;
 
 const CSS_STRICT_NUM_RE =
   /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
@@ -4404,86 +4271,32 @@ function isNoopTransformValue(rawTransform: string): boolean {
   return fnCount === 0 || allIdentity;
 }
 
-function inspectInlineOverlayPositionStyle(rawStyle: string | null): {
-  readonly hasActiveTransform: boolean;
-  readonly hasActiveOffset: boolean;
-  readonly effPosition: string | null;
-} {
-  if (rawStyle === null || rawStyle.trim().length === 0) {
-    return {
-      hasActiveTransform: false,
-      hasActiveOffset: false,
-      effPosition: null,
-    };
-  }
-  const effective = new Map<
-    string,
-    { readonly value: string; readonly important: boolean }
-  >();
-  const setEffective = (name: string, value: string, important: boolean) => {
-    const prev = effective.get(name);
-    if (prev !== undefined && prev.important && !important) {
-      return;
-    }
-    effective.set(name, { value, important });
-  };
-
-  for (const decl of splitInlineCssDeclarations(rawStyle)) {
-    const lowerVal = decl.value.toLowerCase();
-    if (decl.name === "position" && !CSS_POSITION_KEYWORDS.has(lowerVal)) {
-      continue;
-    }
-    const expanded = expandInsetOverlayDeclarations(decl.name, lowerVal);
-    if (expanded === null) continue;
-    for (const [propName, propVal] of expanded) {
-      setEffective(propName, propVal, decl.important);
-    }
-  }
-
-  const effPosition = effective.get("position")?.value ?? null;
-  const effTransform = effective.get("transform")?.value ?? null;
-  const hasActiveTransform =
-    effTransform !== null && !isNoopTransformValue(effTransform);
-  let hasActiveOffset = false;
-  for (const offsetProp of OVERLAY_OFFSET_LONGHANDS) {
-    const effVal = effective.get(offsetProp)?.value;
-    if (effVal === undefined) continue;
-    if (
-      CSS_NOOP_STYLE_KEYWORDS.has(effVal) ||
-      CSS_ZERO_OFFSET_RE.test(effVal)
-    ) {
-      continue;
-    }
-    hasActiveOffset = true;
-    break;
-  }
-
-  return {
-    hasActiveTransform,
-    hasActiveOffset,
-    effPosition,
-  };
-}
-
 function inspectEffectiveOverlayPositionStyle(
   el: CleanupDomElement,
   positionSheet: ParsedSvgStylesheet | null,
 ): boolean {
-  const inline = inspectInlineOverlayPositionStyle(el.getAttribute("style"));
-  const cssPos =
-    positionSheet !== null
-      ? resolveElementCssPosition(el, positionSheet)
-      : null;
-  const effPos = cssPos ?? inline.effPosition;
-  if (effPos === "static") {
-    return inline.hasActiveTransform;
+  if (positionSheet === null) return false;
+  const layout = resolveElementOverlayLayout(el, positionSheet);
+  const hasActiveTransform =
+    layout.transform !== "none" && !isNoopTransformValue(layout.transform);
+  if (layout.position === "static") {
+    return hasActiveTransform;
   }
-  return (
-    effPos === "absolute" ||
-    effPos === "fixed" ||
-    inline.hasActiveTransform ||
-    ((effPos === "relative" || effPos === "sticky") && inline.hasActiveOffset)
-  );
+  if (
+    layout.position === "absolute" ||
+    layout.position === "fixed" ||
+    hasActiveTransform
+  ) {
+    return true;
+  }
+  if (layout.position === "relative" || layout.position === "sticky") {
+    const offsets = [layout.top, layout.right, layout.bottom, layout.left];
+    return offsets.some(
+      (val) =>
+        !CSS_NOOP_STYLE_KEYWORDS.has(val) && !CSS_ZERO_OFFSET_RE.test(val),
+    );
+  }
+  return false;
 }
 
 const SHARE_DL_LABELS = new Set([

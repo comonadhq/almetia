@@ -6316,4 +6316,61 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("FloatingOverlay");
     expect(doc.sanitizedHtml).not.toContain("Floating");
   });
+
+  test("resolves stylesheet transform and offset rules across cascade and !important in canvas cleanup [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Stylesheet Transform And Offset Canvas</title>
+          <style>
+            :root { --cancel-shift: none; }
+            .caption { transform: none !important; }
+            .var-cancelled { transform: var(--cancel-shift) !important; }
+            .css-overlay { transform: translateY(-50%); }
+            .rel-overlay { position: relative; top: -24px; }
+            .rel-cancelled { position: relative; top: auto !important; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Stylesheet Transform And Offset Canvas</h1>
+            <p>First article paragraph describing chart telemetry captured across edge regions.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="transform:translateX(8px)"><span>Measured</span><span> latency</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="var-cancelled" style="transform:translateY(-12px)"><span>Variable</span><span> cleared</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="rel-cancelled" style="top:24px"><span>Offset</span><span> cleared</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="css-overlay"><span>Stylesheet</span><span>Chip</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="rel-overlay"><span>Relative</span><span>Chip</span></div>
+            </div>
+            <p>Closing paragraph confirming stylesheet overrides match rendered browser layout.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/stylesheet-transform-canvas",
+      html,
+    });
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+    expect(doc.markdown).toContain("Variable cleared");
+    expect(doc.markdown).toContain("Offset cleared");
+    expect(doc.markdown).not.toContain("StylesheetChip");
+    expect(doc.sanitizedHtml).not.toContain("Stylesheet");
+    expect(doc.markdown).not.toContain("RelativeChip");
+    expect(doc.sanitizedHtml).not.toContain("Relative");
+  });
 });
