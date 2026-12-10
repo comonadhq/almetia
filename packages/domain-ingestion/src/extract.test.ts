@@ -6163,4 +6163,57 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("Decorative chip");
     expect(doc.sanitizedHtml).not.toContain("Decorative chip");
   });
+
+  test("preserves normal-flow captions with intra-span spaces, stylesheet position:static, or positioned child badges beside decorative canvases [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Caption Normal Flow Variants</title>
+          <style>
+            .static-labels { position: static; }
+            .labels { position: static; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Caption Normal Flow Variants</h1>
+            <p>First article paragraph introducing latency distributions across edge nodes.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels"><span>Median</span><span> latency</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="static-labels"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:static">
+                <span>P99 latency</span>
+                <span style="position:absolute" aria-hidden="true">Live</span>
+              </div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div>
+                <span style="position:absolute">Floating A</span>
+                <span style="position:absolute">Floating B</span>
+              </div>
+            </div>
+            <p>Closing paragraph confirming normal-flow captions stay visible while floating chips strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-caption-normal-flow",
+      html,
+    });
+    expect(doc.markdown).toContain("Median latency");
+    expect(doc.sanitizedHtml).toContain("Median");
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.markdown).toContain("P99 latency");
+    expect(doc.markdown).not.toContain("Floating A");
+    expect(doc.markdown).not.toContain("Floating B");
+  });
 });

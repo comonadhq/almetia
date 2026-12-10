@@ -536,6 +536,7 @@ interface CssParseState {
   readonly layerTree: LayerTreeNode;
   nextAnonLayerId: number;
   maxRules: number;
+  readonly allowedProperties?: ReadonlySet<string>;
 }
 
 interface CascadePriority {
@@ -1558,6 +1559,7 @@ const SUPPORTS_ENUM_VALUES = new Map<string, ReadonlySet<string>>([
     ]),
   ],
   ["overflow", new Set(["auto", "clip", "hidden", "scroll", "visible"])],
+  ["position", new Set(["absolute", "fixed", "relative", "static", "sticky"])],
   [
     "shape-rendering",
     new Set(["auto", "crispedges", "geometricprecision", "optimizespeed"]),
@@ -3241,6 +3243,7 @@ export function splitInlineCssDeclarations(
 function parseCssDeclarations(
   rawBlock: string,
   preserveOtherInlineProps = false,
+  allowedProperties?: ReadonlySet<string>,
 ): readonly CssDeclaration[] {
   const decls: CssDeclaration[] = [];
   const segments = splitCssDeclarationSegments(rawBlock);
@@ -3257,6 +3260,27 @@ function parseCssDeclarations(
     );
     if (parsedImportant === null) continue;
     const important = parsedImportant.important;
+    if (allowedProperties !== undefined) {
+      if (rawName.startsWith("--")) continue;
+      const lowerAllowedName = rawName.toLowerCase();
+      if (!allowedProperties.has(lowerAllowedName)) continue;
+      const normalizedAllowedVal = unescapeCssIdentCharsOutsideStrings(
+        parsedImportant.value,
+      );
+      if (
+        normalizedAllowedVal.length === 0 ||
+        !isValidCssPropertyValue(lowerAllowedName, normalizedAllowedVal)
+      ) {
+        continue;
+      }
+      decls.push({
+        name: lowerAllowedName,
+        value: normalizedAllowedVal,
+        important,
+        isCustom: false,
+      });
+      continue;
+    }
     if (rawName.startsWith("--")) {
       if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {
         decls.push({
@@ -3497,7 +3521,11 @@ function emitDeclarationRun(
   layerPath: readonly number[] | null,
 ): void {
   if (rawDeclList.length === 0 || selectors.length === 0) return;
-  const declarations = parseCssDeclarations(rawDeclList.join("; "));
+  const declarations = parseCssDeclarations(
+    rawDeclList.join("; "),
+    false,
+    state.allowedProperties,
+  );
   if (declarations.length === 0) return;
   const hasAncestorRelevantProp = declarations.some(
     (decl) =>
@@ -3765,6 +3793,82 @@ function findEnclosingSvgElement(el: CssDomElement): CssDomElement | null {
       return cursor;
     }
     cursor = cursor.parentElement;
+  }
+  return null;
+}
+
+const POSITION_CASCADE_PROPERTIES = new Set(["position"]);
+
+export function parsePagePositionStylesheet(
+  document: CssDomDocument,
+): ParsedSvgStylesheet {
+  const parsedStyleElements = new Set<CssDomElement>();
+  const state: CssParseState = {
+    rules: [],
+    nextOrder: 0,
+    layerTree: createLayerTreeRoot(),
+    nextAnonLayerId: 0,
+    maxRules: MAX_CSS_RULES,
+    allowedProperties: POSITION_CASCADE_PROPERTIES,
+  };
+  let pageRemainingChars = MAX_CSS_INPUT_CHARS;
+  let pageRemainingRules = MAX_CSS_RULES;
+
+  for (const styleEl of document.querySelectorAll("style")) {
+    parsedStyleElements.add(styleEl);
+    if (!isStyleElementApplicable(styleEl)) continue;
+    if (findEnclosingSvgElement(styleEl) !== null) continue;
+    const text = styleEl.textContent ?? "";
+    if (text.length === 0) continue;
+    if (pageRemainingChars <= 0 || pageRemainingRules <= 0) continue;
+    const slice = text.slice(0, pageRemainingChars);
+    pageRemainingChars -= slice.length;
+    const rulesBefore = state.rules.length;
+    state.maxRules = rulesBefore + pageRemainingRules;
+    parseCssBlock(stripCssCommentsPreservingStrings(slice), state, null, [], 0);
+    pageRemainingRules = Math.max(
+      0,
+      pageRemainingRules - (state.rules.length - rulesBefore),
+    );
+  }
+
+  return {
+    rules: state.rules,
+    ancestorRules: [],
+    nextOrder: state.nextOrder,
+    layerTree: state.layerTree,
+    parsedStyleElements,
+  };
+}
+
+export function resolveElementCssPosition(
+  el: CssDomElement,
+  sheet: ParsedSvgStylesheet,
+): string | null {
+  if (
+    sheet.rules.length === 0 &&
+    (el.getAttribute("style") ?? "").trim().length === 0
+  ) {
+    return null;
+  }
+  const cascaded = cascadeElementDeclarations(
+    el,
+    sheet.rules,
+    false,
+    POSITION_CASCADE_PROPERTIES,
+  );
+  const raw = cascaded.svgProps.get("position");
+  if (raw === undefined) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "initial" || lower === "unset") return "static";
+  if (
+    lower === "static" ||
+    lower === "relative" ||
+    lower === "absolute" ||
+    lower === "fixed" ||
+    lower === "sticky"
+  ) {
+    return lower;
   }
   return null;
 }
@@ -5135,6 +5239,7 @@ function cascadeElementDeclarations(
   el: CssDomElement,
   rules: readonly ParsedCssRule[],
   onlyAncestorRelevant: boolean,
+  allowedInlineProperties?: ReadonlySet<string>,
 ): {
   readonly customProps: ReadonlyMap<string, string>;
   readonly svgProps: ReadonlyMap<string, string>;
@@ -5182,7 +5287,8 @@ function cascadeElementDeclarations(
   if (inlineStyle !== null && inlineStyle.trim().length > 0) {
     const inlineDecls = parseCssDeclarations(
       stripCssCommentsPreservingStrings(inlineStyle),
-      !onlyAncestorRelevant,
+      !onlyAncestorRelevant && allowedInlineProperties === undefined,
+      allowedInlineProperties,
     );
     let inlineOrder = 0;
     for (const decl of inlineDecls) {
