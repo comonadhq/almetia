@@ -4945,6 +4945,11 @@ async function normalizeHtmlImagesForDefuddle(
   const svgs = [...document.querySelectorAll("svg")];
   const pageSvgStylesheet =
     svgs.length > 0 ? parsePageSvgStylesheets(document) : null;
+  const pendingSvgReplacements: {
+    readonly svg: (typeof svgs)[number];
+    readonly placeholderUri: string;
+    readonly altText: string;
+  }[] = [];
 
   for (const svg of svgs) {
     if (embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA) {
@@ -4981,26 +4986,32 @@ async function normalizeHtmlImagesForDefuddle(
         sourceUrl: null,
       });
     }
+    pendingSvgReplacements.push({
+      svg,
+      placeholderUri,
+      altText: humanizeSvgAltText(extractSvgAccessibleName(svg, document)),
+    });
+  }
+
+  for (const item of pendingSvgReplacements) {
+    if (item.svg.parentElement === null) continue;
     const replacement = document.createElement("img");
-    replacement.setAttribute("src", placeholderUri);
-    replacement.setAttribute(
-      "alt",
-      humanizeSvgAltText(extractSvgAccessibleName(svg, document)),
-    );
-    const figureParent = svg.parentElement;
+    replacement.setAttribute("src", item.placeholderUri);
+    replacement.setAttribute("alt", item.altText);
+    const figureParent = item.svg.parentElement;
     const isCaptionlessSoleSvgFigure =
       figureParent !== null &&
       figureParent.tagName.toLowerCase() === "figure" &&
       figureParent.querySelector("figcaption") === null &&
       figureParent.children.length === 1 &&
       (figureParent.textContent ?? "").trim() ===
-        (svg.textContent ?? "").trim();
+        (item.svg.textContent ?? "").trim();
     if (isCaptionlessSoleSvgFigure) {
       const paragraph = document.createElement("p");
       paragraph.appendChild(replacement);
       figureParent.replaceWith(paragraph);
     } else {
-      svg.replaceWith(replacement);
+      item.svg.replaceWith(replacement);
     }
     changed = true;
   }

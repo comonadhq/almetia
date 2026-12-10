@@ -5094,4 +5094,43 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("2026-12-09");
     expect(doc.markdown).toContain("Event payload type");
   });
+
+  test("resolves styles for adjacent inline SVGs before mutating earlier SVG elements [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Sibling SVG selectors</title>
+          <style>
+            svg { fill: #ef4444; }
+            svg + svg { fill: #2563eb; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Sibling SVG selectors</h1>
+            <p>Two adjacent inline SVG diagrams rely on sibling combinators so both must resolve against the unmodified document before replacement.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="First diagram">
+              <rect width="100" height="50" />
+            </svg>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Second diagram">
+              <rect width="100" height="50" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://diagrams.example/siblings",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(2);
+    const first = doc.embeddedMedia?.[0];
+    const second = doc.embeddedMedia?.[1];
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    if (first === undefined || second === undefined) return;
+    expect(first.placeholderUri).not.toBe(second.placeholderUri);
+    expect(Buffer.compare(first.bytes, second.bytes)).not.toBe(0);
+  });
 });
