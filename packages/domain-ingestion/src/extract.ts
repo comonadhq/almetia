@@ -4102,8 +4102,37 @@ const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
 
 const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set(["span", "div", "label"]);
 
-const INLINE_OVERLAY_POSITION_STYLE_RE =
-  /\b(?:position\s*:\s*absolute|left\s*:|top\s*:|right\s*:|bottom\s*:|inset\s*:|transform\s*:)/i;
+const OVERLAY_POSITION_STYLE_PROPERTIES = new Set([
+  "bottom",
+  "inset",
+  "left",
+  "right",
+  "top",
+  "transform",
+]);
+
+function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
+  if (rawStyle === null || rawStyle.trim().length === 0) return false;
+  const cleaned = rawStyle.replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const decl of cleaned.split(";")) {
+    const colonIdx = decl.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+    const val = decl
+      .slice(colonIdx + 1)
+      .replace(/\s*!important\s*$/i, "")
+      .trim()
+      .toLowerCase();
+    if (val.length === 0) continue;
+    if (prop === "position" && (val === "absolute" || val === "fixed")) {
+      return true;
+    }
+    if (OVERLAY_POSITION_STYLE_PROPERTIES.has(prop)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const SHARE_DL_LABELS = new Set([
   "share",
@@ -4257,8 +4286,8 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
     return false;
   }
   const ariaHidden = el.getAttribute("aria-hidden") === "true";
-  let hasPositionStyle = INLINE_OVERLAY_POSITION_STYLE_RE.test(
-    el.getAttribute("style") ?? "",
+  let hasPositionStyle = hasInlineOverlayPositionStyle(
+    el.getAttribute("style"),
   );
   const descendants = [...el.querySelectorAll("*")];
   if (descendants.length === 0) {
@@ -4278,7 +4307,7 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
     }
     if (
       !hasPositionStyle &&
-      INLINE_OVERLAY_POSITION_STYLE_RE.test(desc.getAttribute("style") ?? "")
+      hasInlineOverlayPositionStyle(desc.getAttribute("style"))
     ) {
       hasPositionStyle = true;
     }
