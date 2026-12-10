@@ -639,4 +639,30 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 100, 100)).toEqual([37, 99, 235]);
     expect(readPixelRgb(decoded, 300, 100)).toEqual([22, 163, 74]);
   });
+
+  test("evaluates responsive width media queries against one consistent viewport width", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" width="300" height="100">`,
+      `<style>`,
+      `.impossible { fill: #123456; }`,
+      `@media (min-width: 1000px) and (max-width: 950px) { .impossible { fill: #aabbcc; } }`,
+      `.desktop { fill: #2563eb; }`,
+      `.mobile { fill: #16a34a; }`,
+      `@media (max-width: 960px) { .desktop { display: none; } }`,
+      `@media (min-width: 961px) { .mobile { display: none; } }`,
+      `</style>`,
+      `<rect class="impossible" x="0" y="0" width="100" height="100" />`,
+      `<rect class="desktop" x="100" y="0" width="100" height="100" />`,
+      `<rect class="mobile" x="200" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([255, 255, 255]);
+  });
 });

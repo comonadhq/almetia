@@ -593,6 +593,17 @@ function parseMediaLengthPx(raw: string): number | null {
   return num;
 }
 
+const MEDIA_VIEWPORT_WIDTH_PX = 1024;
+
+function compareMediaNumbers(lhs: number, op: string, rhs: number): boolean {
+  if (op === "<") return lhs < rhs;
+  if (op === "<=") return lhs <= rhs;
+  if (op === ">") return lhs > rhs;
+  if (op === ">=") return lhs >= rhs;
+  if (op === "=") return lhs === rhs;
+  return false;
+}
+
 function evaluateMediaFeature(featureExpr: string): boolean {
   const trimmed = featureExpr.trim().toLowerCase();
   if (trimmed.length === 0) return true;
@@ -607,20 +618,76 @@ function evaluateMediaFeature(featureExpr: string): boolean {
   if (/^hover\s*:\s*none$/.test(trimmed)) return false;
   if (/^pointer\s*:\s*coarse$/.test(trimmed)) return false;
 
-  const maxMatch =
-    /^(?:max-width|max-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(trimmed) ??
-    /^(?:width|inline-size)\s*<=?\s*([0-9.]+[a-z]*)$/.exec(trimmed);
-  if (maxMatch !== null) {
-    const px = parseMediaLengthPx(maxMatch[1] ?? "");
-    return px !== null ? px >= 900 : false;
+  const doubleRangeMatch =
+    /^([0-9.]+[a-z]*)\s*(<=?|>=?)\s*(?:width|inline-size)\s*(<=?|>=?)\s*([0-9.]+[a-z]*)$/.exec(
+      trimmed,
+    );
+  if (doubleRangeMatch !== null) {
+    const leftPx = parseMediaLengthPx(doubleRangeMatch[1] ?? "");
+    const rightPx = parseMediaLengthPx(doubleRangeMatch[4] ?? "");
+    if (leftPx === null || rightPx === null) return false;
+    return (
+      compareMediaNumbers(
+        leftPx,
+        doubleRangeMatch[2] ?? "",
+        MEDIA_VIEWPORT_WIDTH_PX,
+      ) &&
+      compareMediaNumbers(
+        MEDIA_VIEWPORT_WIDTH_PX,
+        doubleRangeMatch[3] ?? "",
+        rightPx,
+      )
+    );
   }
 
-  const minMatch =
-    /^(?:min-width|min-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(trimmed) ??
-    /^(?:width|inline-size)\s*>=?\s*([0-9.]+[a-z]*)$/.exec(trimmed);
+  const featureLeftRangeMatch =
+    /^(?:width|inline-size)\s*(<=?|>=?|=)\s*([0-9.]+[a-z]*)$/.exec(trimmed);
+  if (featureLeftRangeMatch !== null) {
+    const px = parseMediaLengthPx(featureLeftRangeMatch[2] ?? "");
+    return px !== null
+      ? compareMediaNumbers(
+          MEDIA_VIEWPORT_WIDTH_PX,
+          featureLeftRangeMatch[1] ?? "",
+          px,
+        )
+      : false;
+  }
+
+  const featureRightRangeMatch =
+    /^([0-9.]+[a-z]*)\s*(<=?|>=?|=)\s*(?:width|inline-size)$/.exec(trimmed);
+  if (featureRightRangeMatch !== null) {
+    const px = parseMediaLengthPx(featureRightRangeMatch[1] ?? "");
+    return px !== null
+      ? compareMediaNumbers(
+          px,
+          featureRightRangeMatch[2] ?? "",
+          MEDIA_VIEWPORT_WIDTH_PX,
+        )
+      : false;
+  }
+
+  const maxMatch = /^(?:max-width|max-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(
+    trimmed,
+  );
+  if (maxMatch !== null) {
+    const px = parseMediaLengthPx(maxMatch[1] ?? "");
+    return px !== null ? MEDIA_VIEWPORT_WIDTH_PX <= px : false;
+  }
+
+  const minMatch = /^(?:min-width|min-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(
+    trimmed,
+  );
   if (minMatch !== null) {
     const px = parseMediaLengthPx(minMatch[1] ?? "");
-    return px !== null ? px <= 1024 : true;
+    return px !== null ? MEDIA_VIEWPORT_WIDTH_PX >= px : false;
+  }
+
+  const exactWidthMatch = /^(?:width|inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(
+    trimmed,
+  );
+  if (exactWidthMatch !== null) {
+    const px = parseMediaLengthPx(exactWidthMatch[1] ?? "");
+    return px !== null ? MEDIA_VIEWPORT_WIDTH_PX === px : false;
   }
 
   return true;
