@@ -1493,11 +1493,15 @@ const SVG_TRANSFORM_ORIGIN_KEYWORDS = new Set([
   "bottom",
 ]);
 
-const SVG_MARKER_PROPERTIES = new Set([
-  "marker",
+const MARKER_SHORTHAND_LONGHANDS = [
   "marker-start",
   "marker-mid",
   "marker-end",
+] as const;
+
+const SVG_MARKER_PROPERTIES = new Set<string>([
+  "marker",
+  ...MARKER_SHORTHAND_LONGHANDS,
 ]);
 
 const SIGNED_CSS_LENGTH_OR_PCT_RE =
@@ -3001,6 +3005,20 @@ function parseCssDeclarations(
       }
       continue;
     }
+    if (lowerName === "marker") {
+      if (!isValidCssPropertyValue("marker", rawValue)) {
+        continue;
+      }
+      for (const propName of MARKER_SHORTHAND_LONGHANDS) {
+        decls.push({
+          name: propName,
+          value: rawValue,
+          important,
+          isCustom: false,
+        });
+      }
+      continue;
+    }
     if (SVG_CASCADE_PROPERTIES.has(lowerName)) {
       if (!isValidCssPropertyValue(lowerName, rawValue)) {
         continue;
@@ -4425,6 +4443,25 @@ function resolvePropertyValue(
     sanitizeSvgCssText(expanded.value),
   );
   if (sanitized.length === 0) return null;
+  if (SVG_MARKER_PROPERTIES.has(propName)) {
+    const lowerSanitized = sanitized.toLowerCase();
+    if (lowerSanitized === "initial") return "none";
+    if (
+      lowerSanitized === "unset" ||
+      lowerSanitized === "revert" ||
+      lowerSanitized === "revert-layer"
+    ) {
+      return "inherit";
+    }
+    if (
+      lowerSanitized === "none" ||
+      lowerSanitized === "inherit" ||
+      isSafeFragmentUrlCall(sanitized)
+    ) {
+      return sanitized;
+    }
+    return null;
+  }
   const colorNormalized = normalizeCssColorsForResvg(
     sanitized,
     COLOR_PROPERTIES.has(propName),

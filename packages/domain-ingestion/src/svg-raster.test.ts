@@ -1435,4 +1435,33 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 600, 100)).toEqual([37, 99, 235]);
     expect(readPixelRgb(decoded, 1000, 100)).toEqual([22, 163, 74]);
   });
+
+  test("expands SVG marker shorthand into marker-start, marker-mid, and marker-end longhands", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100" viewBox="0 0 160 100">`,
+      `<style>`,
+      `path.all { marker: url(#m); }`,
+      `path.end-off { marker: url(#m); marker-end: none; }`,
+      `path.via-var { --mk: url(#m); marker: var(--mk); }`,
+      `</style>`,
+      `<defs>`,
+      `<marker id="m" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="8" markerHeight="8">`,
+      `<rect width="10" height="10" fill="red"/>`,
+      `</marker>`,
+      `</defs>`,
+      `<path class="all" stroke="blue" d="M20 50 L130 50"/>`,
+      `<path class="end-off" stroke="blue" d="M20 20 L130 20"/>`,
+      `<path class="via-var" stroke="blue" d="M20 80 L130 80"/>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 262, 104)).toEqual([255, 0, 0]);
+    expect(readPixelRgb(decoded, 40, 44)).toEqual([255, 0, 0]);
+    expect(readPixelRgb(decoded, 262, 44)).toEqual([255, 255, 255]);
+    expect(readPixelRgb(decoded, 262, 164)).toEqual([255, 0, 0]);
+  });
 });
