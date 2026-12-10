@@ -5310,4 +5310,38 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Identity of record owner");
     expect(doc.markdown).not.toContain("Copy link");
   });
+
+  test("strips trailing share metadata dl before a semantic footer without treating footer text as body prose [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Share Metadata</title></head>
+        <body>
+          <article>
+            <h1>Trailing Share Metadata</h1>
+            <p>First body paragraph discussing distributed systems reliability and observability patterns in production environments.</p>
+            <p>Second body paragraph closing the technical discussion before the article metadata bar and site footer.</p>
+            <div class="post-meta">
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Reader</dd>
+                <dt>Share</dt>
+                <dd><button aria-label="Copy link">Copy link</button></dd>
+              </dl>
+            </div>
+            <footer>
+              <p>Copyright 2026 Engineering Blog</p>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/trailing-share-meta",
+      html,
+    });
+
+    expect(doc.author).toBe("Ada Reader");
+    expect(doc.markdown).not.toContain("Ada Reader");
+    expect(doc.markdown).toContain("First body paragraph");
+  });
 });

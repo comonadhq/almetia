@@ -4717,8 +4717,27 @@ const BODY_PROSE_TAGS = new Set([
   "table",
 ]);
 const PROSE_FLOW_STOP_ANCESTORS = new Set(["article", "main", "body", "html"]);
+const CHROME_CONTAINER_TAGS = new Set(["footer", "header", "aside", "nav"]);
+
+function hasChromeContainerWithin(
+  el: CleanupDomElement,
+  stopAt: CleanupDomElement,
+): boolean {
+  let cursor: CleanupDomElement | null = el;
+  while (cursor !== null) {
+    if (CHROME_CONTAINER_TAGS.has(cursor.tagName.toLowerCase())) {
+      return true;
+    }
+    if (cursor === stopAt) break;
+    cursor = cursor.parentElement;
+  }
+  return false;
+}
 
 function elementContainsBodyProse(el: CleanupDomElement): boolean {
+  if (CHROME_CONTAINER_TAGS.has(el.tagName.toLowerCase())) {
+    return false;
+  }
   if (
     BODY_PROSE_TAGS.has(el.tagName.toLowerCase()) &&
     (el.textContent ?? "").trim().length > 0
@@ -4726,7 +4745,10 @@ function elementContainsBodyProse(el: CleanupDomElement): boolean {
     return true;
   }
   for (const desc of el.querySelectorAll(BODY_PROSE_SELECTOR)) {
-    if ((desc.textContent ?? "").trim().length > 0) {
+    if (
+      (desc.textContent ?? "").trim().length > 0 &&
+      !hasChromeContainerWithin(desc, el)
+    ) {
       return true;
     }
   }
