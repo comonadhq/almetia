@@ -6477,4 +6477,37 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("MovedBadge");
     expect(doc.sanitizedHtml).not.toContain("Moved");
   });
+
+  test("evaluates all decorative canvas siblings before removing overlays so :first-of-type does not shift onto captions [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Sibling Selector Order</title>
+          <style>
+            .chip:first-of-type { position: absolute; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Sibling Selector Order</h1>
+            <p>First article paragraph describing latency metrics beside an interactive canvas.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="chip"><span>Overlay</span><span> chip</span></div>
+              <div class="chip"><span>Measured</span><span> latency</span></div>
+            </div>
+            <p>Closing paragraph confirming that only the original first-of-type overlay is removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-sibling-selector-order",
+      html,
+    });
+    expect(doc.markdown).not.toContain("Overlay chip");
+    expect(doc.sanitizedHtml).not.toContain("Overlay chip");
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+  });
 });

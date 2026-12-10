@@ -4833,7 +4833,6 @@ function isDecorativeCanvasOverlayContainer(
 }
 
 function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {
-  let changed = false;
   const canvases = [...document.querySelectorAll("canvas")];
   let positionSheet: ParsedSvgStylesheet | null | undefined;
   const getPositionSheet = (): ParsedSvgStylesheet | null => {
@@ -4842,6 +4841,7 @@ function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {
     }
     return positionSheet;
   };
+  const toRemove = new Set<CleanupDomElement>();
   for (const canvas of canvases) {
     if (canvas.getAttribute("aria-hidden") !== "true") continue;
     let subject: CleanupDomElement = canvas;
@@ -4864,12 +4864,14 @@ function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {
       if (sibling === subject) continue;
       if (sibling.tagName.toLowerCase() === "canvas") continue;
       if (isDecorativeCanvasOverlayContainer(sibling, getPositionSheet())) {
-        sibling.remove();
-        changed = true;
+        toRemove.add(sibling);
       }
     }
   }
-  return changed;
+  for (const overlay of toRemove) {
+    overlay.remove();
+  }
+  return toRemove.size > 0;
 }
 
 function normalizeDlLabel(dt: CleanupDomElement): string {
