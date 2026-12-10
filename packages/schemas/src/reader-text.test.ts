@@ -3138,6 +3138,76 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    for (const truncatedCase of [
+      {
+        markdown: `- intro\n- ~~~${"x".repeat(46)}sh\n  echo hello\n  ~~~\n- tail`,
+        legacyPlain: `intro\n\n~~~${"x".repeat(46)}sh\n\necho hello\n\n- tail`,
+        selection: "sh\n\necho hello",
+        expectedStart: 7,
+        expectedEnd: 17,
+        expectedExact: "echo hello",
+      },
+      {
+        markdown: `- intro\n- ~~~sh${"x".repeat(55)}\n  echo hello\n  ~~~\n- tail`,
+        legacyPlain: `intro\n\n~~~sh${"x".repeat(55)}\n\necho hello\n\n- tail`,
+        selection: "intro\n\n~~~s",
+        expectedStart: 0,
+        expectedEnd: 5,
+        expectedExact: "intro",
+      },
+      {
+        markdown: `- intro\n- ~~~sh${"x".repeat(45)}\n  echo hello\n  ~~~\n- tail`,
+        legacyPlain: `intro\n\n~~~sh${"x".repeat(45)}\n\necho hello\n\n- tail`,
+        selection: "intro\n\n~~~s",
+        expectedStart: 0,
+        expectedEnd: 5,
+        expectedExact: "intro",
+      },
+      {
+        markdown: `- intro\n- ~~~${"x".repeat(46)}sh\n  echo hello\n  ~~~`,
+        legacyPlain: `intro\n\n~~~${"x".repeat(46)}sh\n\necho hello`,
+        selection: "sh\n\necho hello",
+        expectedStart: 7,
+        expectedEnd: 17,
+        expectedExact: "echo hello",
+      },
+    ]) {
+      const projected = projectMarkdownToReaderText(truncatedCase.markdown);
+      const index = createHighlightResolutionIndex(projected.plainText);
+      const start = truncatedCase.legacyPlain.indexOf(truncatedCase.selection);
+      const anchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: truncatedCase.legacyPlain,
+        startOffset: start,
+        endOffset: start + truncatedCase.selection.length,
+      });
+      expect(anchor.ok).toBe(true);
+      if (anchor.ok) {
+        const resolved = resolveHighlightAnchor(
+          projected.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+        );
+        const resolvedIdx = resolveHighlightAnchor(
+          projected.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+          index,
+        );
+        expect(resolved.status).toBe("reanchored");
+        expect(resolvedIdx).toEqual(resolved);
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(truncatedCase.expectedStart);
+          expect(resolved.endOffset).toBe(truncatedCase.expectedEnd);
+          expect(resolved.exact).toBe(truncatedCase.expectedExact);
+        }
+        expect(
+          resolveHighlightAnchor(projected.plainText, anchor.value, SNAPSHOT_V2)
+            .status,
+        ).toBe("unanchored");
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",

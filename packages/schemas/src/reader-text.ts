@@ -3704,6 +3704,8 @@ function normalizeLegacyFenceBoundarySuffix(text: string): string {
 const LEGACY_FENCE_OPENER_BLOCK_RE =
   /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~{3,}[^\n]*|`{3,}[^`\n]*)$/;
 
+const LEGACY_TRUNCATED_LEADING_OPENER_RE = /^(?:~+[^\n]*|`+[^`\n]*)$/;
+
 function containsLegacyFenceOpenerLine(text: string): boolean {
   if (!text.includes("~") && !text.includes("`")) {
     return false;
@@ -3720,10 +3722,13 @@ function containsLegacyFenceOpenerLine(text: string): boolean {
   return false;
 }
 
+type LegacyOpenerBoundaryFallback = "none" | "doc_start" | "doc_end";
+
 interface LegacyOpenerStrippedAnchor {
   readonly anchor: HighlightAnchor;
   readonly prefixMayBeTruncated: boolean;
   readonly suffixMayBeTruncated: boolean;
+  readonly boundaryFallback: LegacyOpenerBoundaryFallback;
 }
 
 function containsListItemFenceLine(text: string): boolean {
@@ -3755,6 +3760,11 @@ function stripLegacyFenceOpenersFromAnchor(
   const windowText = `${anchor.prefix}${anchor.exact}${anchor.suffix}`;
   const exactStart = anchor.prefix.length;
   const exactEnd = exactStart + anchor.exact.length;
+  const prefixMayBeTruncated =
+    anchor.startOffset > anchor.prefix.length &&
+    anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
+  const suffixMayBeTruncated =
+    anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
 
   interface WindowBlock {
     readonly start: number;
@@ -3779,7 +3789,10 @@ function stripLegacyFenceOpenersFromAnchor(
     }
     const isDropOpener =
       candidateText.length > 0 &&
-      LEGACY_FENCE_OPENER_BLOCK_RE.test(candidateText);
+      (LEGACY_FENCE_OPENER_BLOCK_RE.test(candidateText) ||
+        (pos === 0 &&
+          prefixMayBeTruncated &&
+          LEGACY_TRUNCATED_LEADING_OPENER_RE.test(candidateText)));
     let transformKind: "none" | "drop" | "project" = isDropOpener
       ? "drop"
       : "none";
@@ -3819,12 +3832,6 @@ function stripLegacyFenceOpenersFromAnchor(
   if (touchingTransformSet.size === 0) {
     return [];
   }
-
-  const prefixMayBeTruncated =
-    anchor.startOffset > anchor.prefix.length &&
-    anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
-  const suffixMayBeTruncated =
-    anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
 
   const buildVariant = (
     applied: ReadonlySet<number>,
@@ -3929,11 +3936,17 @@ function stripLegacyFenceOpenersFromAnchor(
       return null;
     }
 
-    const newPrefix = newWindow.slice(0, newExactStart);
+    let newPrefix = newWindow.slice(0, newExactStart);
     const newExact = newWindow.slice(newExactStart, newExactEnd);
-    const newSuffix = newWindow.slice(newExactEnd);
+    let newSuffix = newWindow.slice(newExactEnd);
     if (newExact.trim().length === 0) {
       return null;
+    }
+    if (prefixMayBeTruncated && newPrefix.trim().length === 0) {
+      newPrefix = "";
+    }
+    if (suffixMayBeTruncated && newSuffix.trim().length === 0) {
+      newSuffix = "";
     }
 
     const prefixDelta = anchor.prefix.length - newPrefix.length;
@@ -3941,6 +3954,19 @@ function stripLegacyFenceOpenersFromAnchor(
       anchor.startOffset === anchor.prefix.length
         ? newPrefix.length
         : Math.max(newPrefix.length, anchor.startOffset - prefixDelta);
+
+    const boundaryFallback: LegacyOpenerBoundaryFallback =
+      anchor.startOffset === 0 &&
+      newPrefix.length === 0 &&
+      suffixMayBeTruncated &&
+      newSuffix.length === 0
+        ? "doc_start"
+        : anchor.suffix.length === 0 &&
+            newSuffix.length === 0 &&
+            prefixMayBeTruncated &&
+            newPrefix.length === 0
+          ? "doc_end"
+          : "none";
 
     return {
       anchor: {
@@ -3953,6 +3979,7 @@ function stripLegacyFenceOpenersFromAnchor(
       },
       prefixMayBeTruncated,
       suffixMayBeTruncated,
+      boundaryFallback,
     };
   };
 
@@ -4063,6 +4090,7 @@ export function resolveHighlightAnchor(
         true,
         stripped.prefixMayBeTruncated,
         stripped.suffixMayBeTruncated,
+        stripped.boundaryFallback,
       );
       if (migrated.status !== "unanchored") {
         return migrated;
@@ -4081,6 +4109,7 @@ function resolveHighlightAnchorInternal(
   forceMigrated: boolean,
   prefixMayBeTruncatedOverride?: boolean,
   suffixMayBeTruncatedOverride?: boolean,
+  boundaryFallback: LegacyOpenerBoundaryFallback = "none",
 ): ResolvedHighlightAnchor {
   if (
     !forceMigrated &&
@@ -4807,7 +4836,21 @@ function resolveHighlightAnchorInternal(
         prefixEffectivelyEmpty &&
         suffixEffectivelyEmpty &&
         (coversWholeInlineDocument || coversWholePlainDocument);
-      if (!contextHasWordChar && !matchesEntireSameSnapshot) {
+      const matchesConsumedBoundarySameSnapshot =
+        snapshotMatches &&
+        prefixEffectivelyEmpty &&
+        suffixEffectivelyEmpty &&
+        ((boundaryFallback === "doc_start" &&
+          start === 0 &&
+          (end === plainText.length || plainText.startsWith("\n\n", end))) ||
+          (boundaryFallback === "doc_end" &&
+            end === plainText.length &&
+            (start === 0 || plainText.slice(start - 2, start) === "\n\n")));
+      if (
+        !contextHasWordChar &&
+        !matchesEntireSameSnapshot &&
+        !matchesConsumedBoundarySameSnapshot
+      ) {
         continue;
       }
       isWholeInlineWrapper =
