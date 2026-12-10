@@ -5251,7 +5251,10 @@ describe("@almetia/domain-ingestion", () => {
   test("preserves author metadata from dated article footer definition lists without share controls [criterion:BUG-178-2]", async () => {
     const html = `<!doctype html>
       <html>
-        <head><title>Footer Metadata Article</title></head>
+        <head>
+          <title>Footer Metadata Article</title>
+          <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","author":null}</script>
+        </head>
         <body>
           <article>
             <h1>Footer Metadata Article</h1>

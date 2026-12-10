@@ -4608,6 +4608,49 @@ function parseDlGroups(dl: CleanupDomElement): readonly DlGroup[] | null {
   return groups.length > 0 ? groups : null;
 }
 
+function hasNonEmptyJsonLdAuthorValue(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || value === undefined) return false;
+  if (typeof value === "string") {
+    return value.trim().length > 0;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNonEmptyJsonLdAuthorValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    for (const [key, entry] of Object.entries(value)) {
+      if (
+        (key === "name" || key === "alternateName") &&
+        typeof entry === "string" &&
+        entry.trim().length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function jsonLdContainsUsableAuthor(node: unknown, depth = 0): boolean {
+  if (depth > 8 || node === null || node === undefined) return false;
+  if (Array.isArray(node)) {
+    return node.some((item) => jsonLdContainsUsableAuthor(item, depth + 1));
+  }
+  if (typeof node !== "object") return false;
+  for (const [key, value] of Object.entries(node)) {
+    if (key.toLowerCase() === "author" && hasNonEmptyJsonLdAuthorValue(value)) {
+      return true;
+    }
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      jsonLdContainsUsableAuthor(value, depth + 1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasDocumentAuthorMetadata(document: CleanupDomDocument): boolean {
   for (const meta of document.querySelectorAll("meta")) {
     const name = (meta.getAttribute("name") ?? "").trim().toLowerCase();
@@ -4624,8 +4667,15 @@ function hasDocumentAuthorMetadata(document: CleanupDomDocument): boolean {
   for (const script of document.querySelectorAll(
     'script[type="application/ld+json"]',
   )) {
-    if (/"author"\s*:/i.test(script.textContent ?? "")) {
-      return true;
+    const raw = (script.textContent ?? "").trim();
+    if (raw.length === 0) continue;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (jsonLdContainsUsableAuthor(parsed)) {
+        return true;
+      }
+    } catch {
+      continue;
     }
   }
   return false;
