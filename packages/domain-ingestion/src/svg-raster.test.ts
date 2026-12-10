@@ -1604,4 +1604,41 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(invalidDecoded, 20, 100)).toEqual([255, 255, 255]);
     expect(readPixelRgb(invalidDecoded, 70, 100)).toEqual([255, 128, 128]);
   });
+
+  test("matches hex-escaped class, id, and punctuated selectors through rule bucketing without distorting specificity", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100" viewBox="0 0 300 100">`,
+      `<style>`,
+      `.\\61 bc { fill: #2563eb; }`,
+      `#\\61 bc { fill: #16a34a; }`,
+      `.foo\\3a bar { fill: #eab308; }`,
+      `.abc { fill: #7c3aed; }`,
+      `</style>`,
+      `<rect class="abc" x="0" y="0" width="100" height="100" fill="red" />`,
+      `<rect id="abc" x="100" y="0" width="100" height="100" fill="red" />`,
+      `<rect class="foo:bar" x="200" y="0" width="100" height="100" fill="red" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([124, 58, 237]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([234, 179, 8]);
+
+    const hexOnlySvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">`,
+      `<style>.\\61 bc { fill: #2563eb; }</style>`,
+      `<rect class="abc" x="0" y="0" width="100" height="100" fill="red" />`,
+      `</svg>`,
+    ].join("");
+    const hexOnlyRes = await rasterizeInlineSvgToPng(hexOnlySvg);
+    expect(hexOnlyRes).not.toBeNull();
+    if (hexOnlyRes === null) return;
+    expect(readPixelRgb(decodeRgbaPng(hexOnlyRes.bytes), 100, 100)).toEqual([
+      37, 99, 235,
+    ]);
+  });
 });

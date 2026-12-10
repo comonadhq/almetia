@@ -3013,10 +3013,6 @@ function computeSelectorSpecificity(
   let i = 0;
   while (i < selector.length) {
     const ch = selector[i] ?? "";
-    if (ch === "\\" && i + 1 < selector.length) {
-      i += 2;
-      continue;
-    }
     if (
       ch === " " ||
       ch === "\t" ||
@@ -3057,11 +3053,12 @@ function computeSelectorSpecificity(
       i += 1;
       while (i < selector.length) {
         const c = selector[i] ?? "";
-        if (c === "\\" && i + 1 < selector.length) {
-          i += 2;
+        if (c === "\\") {
+          const decoded = decodeCssEscapeAt(selector, i);
+          i = decoded !== null ? decoded.nextIdx : i + 1;
           continue;
         }
-        if (!/[A-Za-z0-9_-]/.test(c)) break;
+        if (!/[A-Za-z0-9_\u00A0-\uFFFF-]/.test(c)) break;
         i += 1;
       }
       continue;
@@ -3071,11 +3068,12 @@ function computeSelectorSpecificity(
       i += 1;
       while (i < selector.length) {
         const c = selector[i] ?? "";
-        if (c === "\\" && i + 1 < selector.length) {
-          i += 2;
+        if (c === "\\") {
+          const decoded = decodeCssEscapeAt(selector, i);
+          i = decoded !== null ? decoded.nextIdx : i + 1;
           continue;
         }
-        if (!/[A-Za-z0-9_-]/.test(c)) break;
+        if (!/[A-Za-z0-9_\u00A0-\uFFFF-]/.test(c)) break;
         i += 1;
       }
       continue;
@@ -3122,15 +3120,16 @@ function computeSelectorSpecificity(
       }
       continue;
     }
-    if (/[A-Za-z_-]/.test(ch)) {
+    if (ch === "\\" || /[A-Za-z_-]/.test(ch)) {
       tags += 1;
       while (i < selector.length) {
         const c = selector[i] ?? "";
-        if (c === "\\" && i + 1 < selector.length) {
-          i += 2;
+        if (c === "\\") {
+          const decoded = decodeCssEscapeAt(selector, i);
+          i = decoded !== null ? decoded.nextIdx : i + 1;
           continue;
         }
-        if (!/[A-Za-z0-9_|-]/.test(c)) break;
+        if (!/[A-Za-z0-9_|\u00A0-\uFFFF-]/.test(c)) break;
         i += 1;
       }
       continue;
@@ -5269,6 +5268,9 @@ type RuleBucketKey =
   | { readonly kind: "universal" };
 
 function extractRightmostRuleBucketKey(selector: string): RuleBucketKey {
+  if (selector.includes("\\")) {
+    return { kind: "universal" };
+  }
   let parenDepth = 0;
   let bracketDepth = 0;
   let quote: string | null = null;
