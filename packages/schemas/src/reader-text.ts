@@ -4788,10 +4788,7 @@ export function resolveHighlightAnchor(
     (anchor.prefix.length > 0 || anchor.suffix.length > 0) &&
     primary.score <= 1;
 
-  if (
-    snapshotMatches &&
-    (primary.status === "unanchored" || primaryHasLowContext)
-  ) {
+  if (snapshotMatches && primary.status !== "exact") {
     const strippedVariants = stripLegacyFenceOpenersFromAnchor(
       anchor,
       plainText,
@@ -4806,6 +4803,7 @@ export function resolveHighlightAnchor(
       readonly isExact: boolean;
       readonly hasFullContext: boolean;
       readonly exactAppliedCount: number;
+      readonly isLeftShift: boolean;
       readonly distance: number;
       readonly appliedCount: number;
       readonly score: number;
@@ -4830,6 +4828,7 @@ export function resolveHighlightAnchor(
         isExact: migrated.status === "exact",
         hasFullContext: stripped.boundaryFallback === "none",
         exactAppliedCount: stripped.exactAppliedCount,
+        isLeftShift: migrated.startOffset <= stripped.anchor.startOffset,
         distance: Math.abs(migrated.startOffset - stripped.anchor.startOffset),
         appliedCount: stripped.appliedCount,
         score:
@@ -4847,25 +4846,50 @@ export function resolveHighlightAnchor(
             (rank.hasFullContext === bestRank.hasFullContext &&
               (rank.exactAppliedCount < bestRank.exactAppliedCount ||
                 (rank.exactAppliedCount === bestRank.exactAppliedCount &&
-                  (rank.distance < bestRank.distance ||
-                    (rank.distance === bestRank.distance &&
-                      (rank.appliedCount < bestRank.appliedCount ||
-                        (rank.appliedCount === bestRank.appliedCount &&
-                          (rank.score > bestRank.score ||
-                            (rank.score === bestRank.score &&
-                              (rank.strictAppliedCount >
-                                bestRank.strictAppliedCount ||
-                                (rank.strictAppliedCount ===
-                                  bestRank.strictAppliedCount &&
-                                  rank.startOffset <
-                                    bestRank.startOffset)))))))))))))
+                  ((rank.isLeftShift && !bestRank.isLeftShift) ||
+                    (rank.isLeftShift === bestRank.isLeftShift &&
+                      (rank.distance < bestRank.distance ||
+                        (rank.distance === bestRank.distance &&
+                          (rank.appliedCount < bestRank.appliedCount ||
+                            (rank.appliedCount === bestRank.appliedCount &&
+                              (rank.score > bestRank.score ||
+                                (rank.score === bestRank.score &&
+                                  (rank.strictAppliedCount >
+                                    bestRank.strictAppliedCount ||
+                                    (rank.strictAppliedCount ===
+                                      bestRank.strictAppliedCount &&
+                                      rank.startOffset <
+                                        bestRank.startOffset)))))))))))))))
       ) {
         bestResolved = migrated;
         bestRank = rank;
       }
     }
-    if (bestResolved !== null) {
-      return bestResolved;
+    if (bestResolved !== null && bestRank !== null) {
+      if (primary.status === "unanchored" || primaryHasLowContext) {
+        return bestResolved;
+      }
+      const primaryMatchesWindowVerbatim =
+        plainText.slice(primary.startOffset, primary.endOffset) ===
+          anchor.exact &&
+        (anchor.prefix.length > 0
+          ? plainText.endsWith(anchor.prefix, primary.startOffset)
+          : primary.startOffset === 0) &&
+        (anchor.suffix.length > 0
+          ? plainText.startsWith(anchor.suffix, primary.endOffset)
+          : primary.endOffset === plainText.length);
+      if (!primaryMatchesWindowVerbatim) {
+        const primaryIsLeftShift = primary.startOffset <= anchor.startOffset;
+        const primaryDist = Math.abs(primary.startOffset - anchor.startOffset);
+        if (
+          bestRank.hasFullContext &&
+          ((bestRank.isLeftShift && !primaryIsLeftShift) ||
+            (bestRank.isLeftShift === primaryIsLeftShift &&
+              bestRank.distance < primaryDist))
+        ) {
+          return bestResolved;
+        }
+      }
     }
   }
 

@@ -3567,6 +3567,107 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const padA = "A".repeat(50);
+    const padZ = "Z".repeat(50);
+    const primaryBypassDoc = projectMarkdownToReaderText(
+      [
+        padA,
+        "\\~\\~\\~sh",
+        "echo hello",
+        padZ,
+        padA,
+        "- ~~~sh\n  echo hello\n  ~~~",
+        padZ,
+      ].join("\n\n"),
+    );
+    const primaryBypassLegacyPlain = [
+      padA,
+      "~~~sh",
+      "echo hello",
+      padZ,
+      padA,
+      "~~~sh",
+      "echo hello",
+      `\n${padZ}`,
+    ].join("\n\n");
+    const primaryBypassAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: primaryBypassLegacyPlain,
+      startOffset: 175,
+      endOffset: 192,
+    });
+    expect(primaryBypassAnchor.ok).toBe(true);
+    if (primaryBypassAnchor.ok) {
+      const idx = createHighlightResolutionIndex(primaryBypassDoc.plainText);
+      const resolved = resolveHighlightAnchor(
+        primaryBypassDoc.plainText,
+        primaryBypassAnchor.value,
+        SNAPSHOT_V1,
+      );
+      const resolvedIdx = resolveHighlightAnchor(
+        primaryBypassDoc.plainText,
+        primaryBypassAnchor.value,
+        SNAPSHOT_V1,
+        idx,
+      );
+      expect(resolved.status).toBe("reanchored");
+      expect(resolvedIdx).toEqual(resolved);
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(175);
+        expect(resolved.endOffset).toBe(185);
+        expect(resolved.exact).toBe("echo hello");
+      }
+    }
+
+    const shiftedLiteralDoc = projectMarkdownToReaderText(
+      [
+        ...Array.from({ length: 14 }, (_, i) => `- ~~~sh\n  line${i}\n  ~~~`),
+        padA,
+        "\\~\\~\\~sh",
+        "echo hello",
+        padZ,
+        padA,
+        "- ~~~sh\n  echo hello\n  ~~~",
+        padZ,
+      ].join("\n\n"),
+    );
+    const shiftedLiteralLegacyPlain = [
+      ...Array.from({ length: 14 }, (_, i) => `~~~sh\n\nline${i}`),
+      `\n${padA}`,
+      "~~~sh",
+      "echo hello",
+      padZ,
+      padA,
+      "~~~sh",
+      "echo hello",
+      `\n${padZ}`,
+    ].join("\n\n");
+    const literalStart = shiftedLiteralLegacyPlain.indexOf(
+      "~~~sh\n\necho hello",
+    );
+    const shiftedLiteralAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: shiftedLiteralLegacyPlain,
+      startOffset: literalStart,
+      endOffset: literalStart + "~~~sh\n\necho hello".length,
+    });
+    expect(shiftedLiteralAnchor.ok).toBe(true);
+    if (shiftedLiteralAnchor.ok) {
+      const expectedStart = shiftedLiteralDoc.plainText.indexOf(
+        "~~~sh\n\necho hello",
+      );
+      const resolved = resolveHighlightAnchor(
+        shiftedLiteralDoc.plainText,
+        shiftedLiteralAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(expectedStart);
+        expect(resolved.exact).toBe("~~~sh\n\necho hello");
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
