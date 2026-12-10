@@ -4939,6 +4939,14 @@ export function resolveHighlightAnchor(
       if (migrated.status === "unanchored") {
         continue;
       }
+      if (
+        primary.status === "reanchored" &&
+        !primaryHasLowContext &&
+        migrated.startOffset < primary.endOffset &&
+        migrated.endOffset > primary.startOffset
+      ) {
+        continue;
+      }
       const rank = {
         isExact: migrated.status === "exact",
         hasFullContext: stripped.boundaryFallback === "none",
@@ -4996,11 +5004,16 @@ export function resolveHighlightAnchor(
       if (!primaryMatchesWindowVerbatim) {
         const primaryIsLeftShift = primary.startOffset <= anchor.startOffset;
         const primaryDist = Math.abs(primary.startOffset - anchor.startOffset);
+        const migratedIsLeftShift =
+          bestResolved.startOffset <= anchor.startOffset;
+        const migratedDist = Math.abs(
+          bestResolved.startOffset - anchor.startOffset,
+        );
         if (
           bestRank.hasFullContext &&
-          ((bestRank.isLeftShift && !primaryIsLeftShift) ||
-            (bestRank.isLeftShift === primaryIsLeftShift &&
-              bestRank.distance < primaryDist))
+          ((migratedIsLeftShift && !primaryIsLeftShift) ||
+            (migratedIsLeftShift === primaryIsLeftShift &&
+              migratedDist < primaryDist))
         ) {
           return bestResolved;
         }
