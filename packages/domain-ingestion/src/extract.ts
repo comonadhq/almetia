@@ -5905,6 +5905,17 @@ function isEmbeddedBetweenBodyProse(el: CleanupDomElement): boolean {
   return hasBefore && hasAfter;
 }
 
+function hasAsideAncestor(el: CleanupDomElement): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    if (parent.tagName.toLowerCase() === "aside") {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
 function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
   let parent = el.parentElement;
   while (parent !== null) {
@@ -6006,8 +6017,10 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       }
     }
 
-    const inMetadataChrome = hasMetadataChromeAncestor(dl);
+    const inAside = hasAsideAncestor(dl);
+    const inMetadataChrome = !inAside && hasMetadataChromeAncestor(dl);
     if (
+      !inAside &&
       totalDts > 0 &&
       allDtsMetadata &&
       allDdsMetadataShaped &&

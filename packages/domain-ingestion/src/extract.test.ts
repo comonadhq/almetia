@@ -6686,4 +6686,40 @@ describe("@almetia/domain-ingestion", () => {
     expect(authorDoc.markdown).toContain("Packet creator identity");
     expect(authorDoc.markdown).not.toContain("Copy link");
   });
+
+  test("never promotes a fallback article author from a trailing aside sidebar containing a share button [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Sidebar With Share</title></head>
+        <body>
+          <article>
+            <h1>Trailing Sidebar With Share</h1>
+            <p>First article paragraph describing distributed consensus checkpoints in production clusters.</p>
+            <p>Final article paragraph concluding the architecture specification.</p>
+            <aside>
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Maintainer</dd>
+                <dt>Share</dt>
+                <dd><button>Copy link</button></dd>
+              </dl>
+            </aside>
+            <aside>
+              <dl>
+                <dt>Author</dt>
+                <dd>Protocol maintainer</dd>
+                <dt>Share</dt>
+                <dd><button>Copy link</button></dd>
+              </dl>
+            </aside>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/trailing-sidebar-share",
+      html,
+    });
+    expect(doc.author).toBeNull();
+  });
 });
