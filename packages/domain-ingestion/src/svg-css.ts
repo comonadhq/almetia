@@ -4279,6 +4279,26 @@ interface SvgClassFallbackCollector {
   }[];
 }
 
+function normalizeElementColorValue(
+  rawColor: string,
+  inheritedColor: string | null,
+): string | null {
+  const lower = rawColor.trim().toLowerCase();
+  if (
+    lower === "currentcolor" ||
+    lower === "inherit" ||
+    lower === "unset" ||
+    lower === "revert" ||
+    lower === "revert-layer"
+  ) {
+    return inheritedColor;
+  }
+  if (lower === "initial") {
+    return "#000000";
+  }
+  return rawColor;
+}
+
 function resolveSvgTreeRecursive(
   origEl: CssDomElement,
   cloneEl: CssDomElement,
@@ -4333,6 +4353,7 @@ function resolveSvgTreeRecursive(
 
   const resolvedSvgProps = new Map<string, string>();
   const rawOwnColor = effectiveSvgProps.get("color");
+  let ownColorCleared = false;
   if (rawOwnColor !== undefined) {
     const resolvedOwnColor = resolvePropertyValue(
       rawOwnColor,
@@ -4343,14 +4364,38 @@ function resolveSvgTreeRecursive(
       inheritedColorRgba,
     );
     if (resolvedOwnColor !== null) {
-      resolvedSvgProps.set("color", resolvedOwnColor);
+      const normalizedOwnColor = normalizeElementColorValue(
+        resolvedOwnColor,
+        inheritedColor,
+      );
+      if (normalizedOwnColor !== null) {
+        resolvedSvgProps.set("color", normalizedOwnColor);
+      } else {
+        ownColorCleared = true;
+      }
     }
   }
 
   for (const attrName of cloneEl.getAttributeNames()) {
     if (attrName.toLowerCase() !== "color") continue;
+    if (ownColorCleared) {
+      cloneEl.removeAttribute(attrName);
+      continue;
+    }
     const rawAttr = cloneEl.getAttribute(attrName);
     if (rawAttr === null || rawAttr.trim().length === 0) continue;
+    const normalizedAttrKeyword = normalizeElementColorValue(
+      rawAttr,
+      inheritedColor,
+    );
+    if (normalizedAttrKeyword !== rawAttr) {
+      if (normalizedAttrKeyword !== null) {
+        cloneEl.setAttribute(attrName, normalizedAttrKeyword);
+      } else {
+        cloneEl.removeAttribute(attrName);
+      }
+      continue;
+    }
     if (
       /var\(/i.test(rawAttr) ||
       /(?:rgba?|hsla?|oklch|color-mix)\(/i.test(rawAttr) ||
@@ -4365,7 +4410,15 @@ function resolveSvgTreeRecursive(
         inheritedColorRgba,
       );
       if (resolvedAttr !== null) {
-        cloneEl.setAttribute(attrName, resolvedAttr);
+        const normalizedResolved = normalizeElementColorValue(
+          resolvedAttr,
+          inheritedColor,
+        );
+        if (normalizedResolved !== null) {
+          cloneEl.setAttribute(attrName, normalizedResolved);
+        } else {
+          cloneEl.removeAttribute(attrName);
+        }
       } else {
         cloneEl.removeAttribute(attrName);
       }
@@ -4915,7 +4968,7 @@ export function resolveInlineSvgMarkupInDocument(
         parentColorRgba,
       );
       if (resolved !== null) {
-        inheritedColor = resolved;
+        inheritedColor = normalizeElementColorValue(resolved, inheritedColor);
       }
     }
   }
