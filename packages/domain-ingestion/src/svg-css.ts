@@ -578,18 +578,25 @@ function splitTopLevelCssList(input: string, delimiter: string): string[] {
 }
 
 function parseMediaLengthPx(raw: string): number | null {
-  const match = /^([0-9]+(?:\.[0-9]+)?)(px|rem|em|pt|cm|mm|in)?$/i.exec(
-    raw.trim(),
-  );
+  const match =
+    /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|rem|em|pt|pc|cm|mm|in|q)?$/i.exec(
+      raw.trim(),
+    );
   if (match === null) return null;
   const num = Number.parseFloat(match[1] ?? "");
   if (!Number.isFinite(num)) return null;
-  const unit = (match[2] ?? "px").toLowerCase();
+  const rawUnit = match[2];
+  if (rawUnit === undefined) {
+    return num === 0 ? 0 : null;
+  }
+  const unit = rawUnit.toLowerCase();
   if (unit === "rem" || unit === "em") return num * 16;
   if (unit === "pt") return num * (4 / 3);
+  if (unit === "pc") return num * 16;
   if (unit === "in") return num * 96;
   if (unit === "cm") return num * (96 / 2.54);
   if (unit === "mm") return num * (96 / 25.4);
+  if (unit === "q") return num * (96 / 101.6);
   return num;
 }
 
@@ -623,20 +630,19 @@ function evaluateMediaFeature(featureExpr: string): boolean {
       trimmed,
     );
   if (doubleRangeMatch !== null) {
+    const op1 = doubleRangeMatch[2] ?? "";
+    const op2 = doubleRangeMatch[3] ?? "";
+    const bothLess =
+      (op1 === "<" || op1 === "<=") && (op2 === "<" || op2 === "<=");
+    const bothGreater =
+      (op1 === ">" || op1 === ">=") && (op2 === ">" || op2 === ">=");
+    if (!bothLess && !bothGreater) return false;
     const leftPx = parseMediaLengthPx(doubleRangeMatch[1] ?? "");
     const rightPx = parseMediaLengthPx(doubleRangeMatch[4] ?? "");
     if (leftPx === null || rightPx === null) return false;
     return (
-      compareMediaNumbers(
-        leftPx,
-        doubleRangeMatch[2] ?? "",
-        MEDIA_VIEWPORT_WIDTH_PX,
-      ) &&
-      compareMediaNumbers(
-        MEDIA_VIEWPORT_WIDTH_PX,
-        doubleRangeMatch[3] ?? "",
-        rightPx,
-      )
+      compareMediaNumbers(leftPx, op1, MEDIA_VIEWPORT_WIDTH_PX) &&
+      compareMediaNumbers(MEDIA_VIEWPORT_WIDTH_PX, op2, rightPx)
     );
   }
 
@@ -688,6 +694,13 @@ function evaluateMediaFeature(featureExpr: string): boolean {
   if (exactWidthMatch !== null) {
     const px = parseMediaLengthPx(exactWidthMatch[1] ?? "");
     return px !== null ? MEDIA_VIEWPORT_WIDTH_PX === px : false;
+  }
+
+  if (
+    /^(?:min-|max-)?(?:width|inline-size)\s*[:<>=]/.test(trimmed) ||
+    /[<>=]\s*(?:width|inline-size)\b/.test(trimmed)
+  ) {
+    return false;
   }
 
   return true;

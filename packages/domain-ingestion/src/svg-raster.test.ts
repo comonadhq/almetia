@@ -672,18 +672,29 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
 
   test("evaluates responsive width media queries against one consistent viewport width", async () => {
     const svg = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" width="300" height="100">`,
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 100" width="600" height="100">`,
       `<style>`,
       `.impossible { fill: #123456; }`,
       `@media (min-width: 1000px) and (max-width: 950px) { .impossible { fill: #aabbcc; } }`,
+      `@media (600px < width > 900px) { .impossible { fill: #aabbcc; } }`,
+      `@media (min-width: 800) { .impossible { fill: #aabbcc; } }`,
       `.desktop { fill: #2563eb; }`,
       `.mobile { fill: #16a34a; }`,
       `@media (max-width: 960px) { .desktop { display: none; } }`,
       `@media (min-width: 961px) { .mobile { display: none; } }`,
+      `.range-ok { fill: #aabbcc; }`,
+      `@media (600px < width <= 1200px) { .range-ok { fill: #123456; } }`,
+      `.zero-ok { fill: #aabbcc; }`,
+      `@media (min-width: 0) { .zero-ok { fill: #123456; } }`,
+      `.reverse-ok { fill: #aabbcc; }`,
+      `@media (1200px >= width > 600px) { .reverse-ok { fill: #123456; } }`,
       `</style>`,
       `<rect class="impossible" x="0" y="0" width="100" height="100" />`,
       `<rect class="desktop" x="100" y="0" width="100" height="100" />`,
       `<rect class="mobile" x="200" y="0" width="100" height="100" />`,
+      `<rect class="range-ok" x="300" y="0" width="100" height="100" />`,
+      `<rect class="zero-ok" x="400" y="0" width="100" height="100" />`,
+      `<rect class="reverse-ok" x="500" y="0" width="100" height="100" />`,
       `</svg>`,
     ].join("");
 
@@ -694,5 +705,8 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 100, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 300, 100)).toEqual([37, 99, 235]);
     expect(readPixelRgb(decoded, 500, 100)).toEqual([255, 255, 255]);
+    expect(readPixelRgb(decoded, 700, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 900, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 1100, 100)).toEqual([0x12, 0x34, 0x56]);
   });
 });
