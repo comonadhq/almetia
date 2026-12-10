@@ -2886,6 +2886,22 @@ export interface CssDomDocument {
 }
 
 function isStyleElementApplicable(styleEl: CssDomElement): boolean {
+  let anc = styleEl.parentElement;
+  while (anc !== null) {
+    const ancTag = anc.tagName.toLowerCase();
+    if (
+      ancTag === "template" ||
+      ancTag === "noscript" ||
+      ancTag === "foreignobject"
+    ) {
+      return false;
+    }
+    anc = anc.parentElement;
+  }
+  const typeAttr = (styleEl.getAttribute("type") ?? "").trim().toLowerCase();
+  if (typeAttr.length > 0 && typeAttr !== "text/css") {
+    return false;
+  }
   const mediaAttr = (styleEl.getAttribute("media") ?? "").trim();
   if (mediaAttr.length > 0 && !shouldIncludeMediaQuery(mediaAttr)) {
     return false;

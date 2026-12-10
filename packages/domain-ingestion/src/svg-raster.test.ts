@@ -1270,4 +1270,23 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       Buffer.from(scientificPng.bytes).equals(Buffer.from(controlPng.bytes)),
     ).toBe(true);
   });
+
+  test("ignores non-CSS style elements such as type=text/plain while applying type=text/css", async () => {
+    const plainSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><g fill="red"><style type="text/plain">.ink{display:none}</style><rect class="ink" width="160" height="100"/></g></svg>`;
+    const cssTypeSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><g fill="red"><style type="TEXT/CSS">.ink{fill:#2563eb}</style><rect class="ink" width="160" height="100"/></g></svg>`;
+
+    const [plainRes, cssRes] = await Promise.all([
+      rasterizeInlineSvgToPng(plainSvg),
+      rasterizeInlineSvgToPng(cssTypeSvg),
+    ]);
+    expect(plainRes).not.toBeNull();
+    expect(cssRes).not.toBeNull();
+    if (plainRes === null || cssRes === null) return;
+    expect(readPixelRgb(decodeRgbaPng(plainRes.bytes), 100, 100)).toEqual([
+      255, 0, 0,
+    ]);
+    expect(readPixelRgb(decodeRgbaPng(cssRes.bytes), 100, 100)).toEqual([
+      37, 99, 235,
+    ]);
+  });
 });
