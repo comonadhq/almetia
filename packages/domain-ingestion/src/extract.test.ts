@@ -5969,7 +5969,7 @@ describe("@almetia/domain-ingestion", () => {
             </div>
             <div>
               <canvas aria-hidden="true"></canvas>
-              <span style="transform:translateY(-50%)">Floating Badge</span>
+              <span style="display:inline-block;transform:translateY(-50%)">Floating Badge</span>
             </div>
             <p>Closing paragraph confirming identity transforms stay intact while shifted badges are removed.</p>
           </article>
@@ -6410,5 +6410,71 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Assigned team.");
     expect(doc.markdown).toContain("Published");
     expect(doc.markdown).not.toContain("Copy link");
+  });
+
+  test("preserves captions left in place by relative axis precedence, zero calc expressions, inline display, or all:unset [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Stationary Canvas Captions</title>
+          <style>
+            .reset-all { all: unset !important; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Stationary Canvas Captions</h1>
+            <p>First article paragraph introducing stationary chart labels beside decorative canvases.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="position:relative;top:0;bottom:24px"><span>Measured</span><span> latency</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="position:relative;left:0;right:24px"><span>Left</span><span> zero</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="position:relative;top:calc(4px - 4px)"><span>Calc</span><span> zero</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="transform:translateX(calc(4px - 4px))"><span>Transform</span><span> zero</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="display:inline;transform:translateX(8px)"><span>Inline</span><span> box</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translateX(8px)">Inline span label</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption reset-all" style="transform:translateX(8px)"><span>Reset</span><span> caption</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="display:inline-block;transform:translateX(8px)"><span>Moved</span><span>Badge</span></div>
+            </div>
+            <p>Closing paragraph confirming stationary labels stay intact while moved badges strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/stationary-canvas-captions",
+      html,
+    });
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+    expect(doc.markdown).toContain("Left zero");
+    expect(doc.markdown).toContain("Calc zero");
+    expect(doc.markdown).toContain("Transform zero");
+    expect(doc.markdown).toContain("Inline box");
+    expect(doc.markdown).toContain("Inline span label");
+    expect(doc.markdown).toContain("Reset caption");
+    expect(doc.markdown).not.toContain("MovedBadge");
+    expect(doc.sanitizedHtml).not.toContain("Moved");
   });
 });

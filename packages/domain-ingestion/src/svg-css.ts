@@ -3278,6 +3278,42 @@ function parseCssDeclarations(
       );
       if (normalizedAllowedVal.length === 0) continue;
       if (allowedProperties === OVERLAY_LAYOUT_CASCADE_PROPERTIES) {
+        if (lowerAllowedName === "all") {
+          if (/var\(/i.test(normalizedAllowedVal)) {
+            if (hasValidCssVarSyntax(normalizedAllowedVal)) {
+              decls.push({
+                name: "all",
+                value: normalizedAllowedVal,
+                important,
+                isCustom: false,
+              });
+            }
+            continue;
+          }
+          const lowerAllVal = normalizedAllowedVal.toLowerCase();
+          if (CSS_WIDE_KEYWORDS.has(lowerAllVal)) {
+            for (const resetProp of OVERLAY_ALL_RESET_PROPS) {
+              decls.push({
+                name: resetProp,
+                value: lowerAllVal,
+                important,
+                isCustom: false,
+              });
+            }
+          }
+          continue;
+        }
+        if (lowerAllowedName === "display") {
+          if (isValidOverlayDisplayDeclValue(normalizedAllowedVal)) {
+            decls.push({
+              name: "display",
+              value: normalizedAllowedVal,
+              important,
+              isCustom: false,
+            });
+          }
+          continue;
+        }
         if (
           lowerAllowedName === "inset" ||
           lowerAllowedName === "inset-block" ||
@@ -3872,7 +3908,19 @@ const OVERLAY_LOGICAL_OFFSET_MAP = new Map<string, OverlayOffsetProp>([
   ["inset-inline-end", "right"],
 ]);
 
+const OVERLAY_ALL_RESET_PROPS = [
+  "position",
+  "transform",
+  "display",
+  "top",
+  "right",
+  "bottom",
+  "left",
+] as const;
+
 const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
+  "all",
+  "display",
   "position",
   "transform",
   "top",
@@ -3887,6 +3935,125 @@ const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
   "inset-inline-start",
   "inset-inline-end",
 ]);
+
+const SINGLE_DISPLAY_KEYWORDS = new Set([
+  "block",
+  "inline",
+  "inline-block",
+  "flex",
+  "inline-flex",
+  "grid",
+  "inline-grid",
+  "flow-root",
+  "table",
+  "inline-table",
+  "table-row",
+  "table-row-group",
+  "table-header-group",
+  "table-footer-group",
+  "table-column",
+  "table-column-group",
+  "table-cell",
+  "table-caption",
+  "list-item",
+  "run-in",
+  "contents",
+  "none",
+  "ruby",
+  "ruby-base",
+  "ruby-text",
+  "ruby-base-container",
+  "ruby-text-container",
+  "math",
+  "inline-math",
+  "-webkit-box",
+  "-webkit-inline-box",
+  "-webkit-flex",
+  "-webkit-inline-flex",
+]);
+
+const DISPLAY_OUTSIDE_KEYWORDS = new Set(["block", "inline", "run-in"]);
+const DISPLAY_INSIDE_KEYWORDS = new Set([
+  "flow",
+  "flow-root",
+  "table",
+  "flex",
+  "grid",
+  "ruby",
+  "math",
+]);
+
+function isValidCssDisplayValue(rawVal: string): boolean {
+  const parts = rawVal.trim().toLowerCase().split(/\s+/);
+  if (parts.length === 1) {
+    return SINGLE_DISPLAY_KEYWORDS.has(parts[0] ?? "");
+  }
+  if (parts.length === 2 || parts.length === 3) {
+    let outsideCount = 0;
+    let insideCount = 0;
+    let listItemCount = 0;
+    for (const part of parts) {
+      if (DISPLAY_OUTSIDE_KEYWORDS.has(part)) {
+        outsideCount += 1;
+      } else if (DISPLAY_INSIDE_KEYWORDS.has(part)) {
+        insideCount += 1;
+      } else if (part === "list-item") {
+        listItemCount += 1;
+      } else {
+        return false;
+      }
+    }
+    return outsideCount <= 1 && insideCount <= 1 && listItemCount <= 1;
+  }
+  return false;
+}
+
+function isValidOverlayDisplayDeclValue(rawVal: string): boolean {
+  if (!hasValidCssDeclarationValue(rawVal)) return false;
+  if (/var\(/i.test(rawVal)) return hasValidCssVarSyntax(rawVal);
+  if (CSS_WIDE_KEYWORDS.has(rawVal.toLowerCase())) return true;
+  return isValidCssDisplayValue(rawVal);
+}
+
+function defaultDisplayForElement(el: CssDomElement): string {
+  const tag = el.tagName.toLowerCase();
+  return tag === "span" || tag === "label" ? "inline" : "block";
+}
+
+function isFlexOrGridContainerDisplay(display: string): boolean {
+  const parts = display.trim().toLowerCase().split(/\s+/);
+  for (const part of parts) {
+    if (
+      part === "flex" ||
+      part === "inline-flex" ||
+      part === "grid" ||
+      part === "inline-grid" ||
+      part === "-webkit-flex" ||
+      part === "-webkit-inline-flex" ||
+      part === "-webkit-box" ||
+      part === "-webkit-inline-box"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNonTransformableDisplayValue(display: string): boolean {
+  const parts = display.trim().toLowerCase().split(/\s+/);
+  if (parts.length === 1) {
+    const single = parts[0] ?? "";
+    return (
+      single === "inline" ||
+      single === "contents" ||
+      single === "table-column" ||
+      single === "table-column-group"
+    );
+  }
+  return (
+    parts.length === 2 && parts.includes("inline") && parts.includes("flow")
+  );
+}
 
 const CSS_ZERO_UNITLESS_RE = /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?$/i;
 
@@ -4121,20 +4288,29 @@ function isValidOverlayTransformDeclValue(rawVal: string): boolean {
 export interface ResolvedElementOverlayLayout {
   readonly position: string;
   readonly transform: string;
+  readonly display: string;
+  readonly transformable: boolean;
   readonly top: string;
   readonly right: string;
   readonly bottom: string;
   readonly left: string;
 }
 
-const DEFAULT_OVERLAY_LAYOUT: ResolvedElementOverlayLayout = {
-  position: "static",
-  transform: "none",
-  top: "auto",
-  right: "auto",
-  bottom: "auto",
-  left: "auto",
-};
+function defaultOverlayLayoutForElement(
+  el: CssDomElement,
+): ResolvedElementOverlayLayout {
+  const display = defaultDisplayForElement(el);
+  return {
+    position: "static",
+    transform: "none",
+    display,
+    transformable: !isNonTransformableDisplayValue(display),
+    top: "auto",
+    right: "auto",
+    bottom: "auto",
+    left: "auto",
+  };
+}
 
 export function parsePagePositionStylesheet(
   document: CssDomDocument,
@@ -4183,12 +4359,13 @@ export function resolveElementOverlayLayout(
   sheet: ParsedSvgStylesheet,
   depth = 0,
 ): ResolvedElementOverlayLayout {
-  if (depth > 32) return DEFAULT_OVERLAY_LAYOUT;
+  const defaultLayout = defaultOverlayLayoutForElement(el);
+  if (depth > 32) return defaultLayout;
   if (
     sheet.rules.length === 0 &&
     (el.getAttribute("style") ?? "").trim().length === 0
   ) {
-    return DEFAULT_OVERLAY_LAYOUT;
+    return defaultLayout;
   }
   const cascaded = cascadeElementDeclarations(
     el,
@@ -4197,7 +4374,7 @@ export function resolveElementOverlayLayout(
     OVERLAY_LAYOUT_CASCADE_PROPERTIES,
   );
   if (cascaded.svgEntries.size === 0) {
-    return DEFAULT_OVERLAY_LAYOUT;
+    return defaultLayout;
   }
 
   let cachedVars: Map<string, string> | null = null;
@@ -4231,7 +4408,7 @@ export function resolveElementOverlayLayout(
     cachedParent =
       el.parentElement !== null
         ? resolveElementOverlayLayout(el.parentElement, sheet, depth + 1)
-        : DEFAULT_OVERLAY_LAYOUT;
+        : defaultLayout;
     return cachedParent;
   };
 
@@ -4242,45 +4419,83 @@ export function resolveElementOverlayLayout(
     return unescapeCssIdentCharsOutsideStrings(expanded.value).trim();
   };
 
+  const allEntry = cascaded.svgEntries.get("all");
+  let cachedDynamicAllKeyword: string | null | undefined;
+  const getDynamicAllKeyword = (): string => {
+    if (cachedDynamicAllKeyword !== undefined) {
+      return cachedDynamicAllKeyword ?? "unset";
+    }
+    if (allEntry === undefined) {
+      cachedDynamicAllKeyword = null;
+      return "unset";
+    }
+    const resolved = expandRawVar(allEntry.value);
+    const lower = resolved !== null ? resolved.toLowerCase() : "";
+    cachedDynamicAllKeyword = CSS_WIDE_KEYWORDS.has(lower) ? lower : "unset";
+    return cachedDynamicAllKeyword;
+  };
+
+  const resolveSingleEntryValue = (propName: string): string | null => {
+    const direct = cascaded.svgEntries.get(propName);
+    if (
+      allEntry !== undefined &&
+      (direct === undefined ||
+        compareCascadePriority(allEntry.priority, direct.priority) > 0)
+    ) {
+      return getDynamicAllKeyword();
+    }
+    if (direct === undefined) return null;
+    return expandRawVar(direct.value);
+  };
+
   let position = "static";
-  const rawPos = cascaded.svgProps.get("position");
-  if (rawPos !== undefined) {
-    const resolvedPos = expandRawVar(rawPos);
-    if (resolvedPos !== null) {
-      const lower = resolvedPos.toLowerCase();
-      if (lower === "inherit") {
-        position = getParent().position;
-      } else if (
-        lower === "static" ||
-        lower === "relative" ||
-        lower === "absolute" ||
-        lower === "fixed" ||
-        lower === "sticky"
-      ) {
-        position = lower;
-      }
+  const resolvedPos = resolveSingleEntryValue("position");
+  if (resolvedPos !== null) {
+    const lower = resolvedPos.toLowerCase();
+    if (lower === "inherit") {
+      position = getParent().position;
+    } else if (
+      lower === "static" ||
+      lower === "relative" ||
+      lower === "absolute" ||
+      lower === "fixed" ||
+      lower === "sticky"
+    ) {
+      position = lower;
     }
   }
 
   let transform = "none";
-  const rawTransform = cascaded.svgProps.get("transform");
-  if (rawTransform !== undefined) {
-    const resolvedTransform = expandRawVar(rawTransform);
-    if (resolvedTransform !== null) {
-      const lower = resolvedTransform.toLowerCase();
-      if (lower === "inherit") {
-        transform = getParent().transform;
-      } else if (
-        lower === "initial" ||
-        lower === "unset" ||
-        lower === "revert" ||
-        lower === "revert-layer" ||
-        lower === "none"
-      ) {
-        transform = "none";
-      } else if (isValidHtmlTransformValue(resolvedTransform)) {
-        transform = resolvedTransform;
-      }
+  const resolvedTransform = resolveSingleEntryValue("transform");
+  if (resolvedTransform !== null) {
+    const lower = resolvedTransform.toLowerCase();
+    if (lower === "inherit") {
+      transform = getParent().transform;
+    } else if (
+      lower === "initial" ||
+      lower === "unset" ||
+      lower === "revert" ||
+      lower === "revert-layer" ||
+      lower === "none"
+    ) {
+      transform = "none";
+    } else if (isValidHtmlTransformValue(resolvedTransform)) {
+      transform = resolvedTransform;
+    }
+  }
+
+  let display = defaultLayout.display;
+  const resolvedDisplay = resolveSingleEntryValue("display");
+  if (resolvedDisplay !== null) {
+    const lower = resolvedDisplay.toLowerCase();
+    if (lower === "inherit") {
+      display = getParent().display;
+    } else if (lower === "initial" || lower === "unset") {
+      display = "inline";
+    } else if (lower === "revert" || lower === "revert-layer") {
+      display = defaultLayout.display;
+    } else if (isValidCssDisplayValue(lower)) {
+      display = lower;
     }
   }
 
@@ -4307,15 +4522,17 @@ export function resolveElementOverlayLayout(
     const axisShorthand: "inset-block" | "inset-inline" =
       side === "top" || side === "bottom" ? "inset-block" : "inset-inline";
     const candidates: readonly (readonly [
-      "direct" | "inset-block" | "inset-inline" | "inset",
+      "direct" | "inset-block" | "inset-inline" | "inset" | "all",
       CascadedValue | undefined,
     ])[] = [
       ["direct", cascaded.svgEntries.get(side)],
       [axisShorthand, cascaded.svgEntries.get(axisShorthand)],
       ["inset", cascaded.svgEntries.get("inset")],
+      ["all", allEntry],
     ];
     let best: {
-      readonly kind: "direct" | "inset-block" | "inset-inline" | "inset";
+      readonly kind:
+        "direct" | "inset-block" | "inset-inline" | "inset" | "all";
       readonly entry: CascadedValue;
     } | null = null;
     for (const [kind, entry] of candidates) {
@@ -4329,9 +4546,11 @@ export function resolveElementOverlayLayout(
     }
     if (best === null) return "auto";
     const resolvedVal =
-      best.kind === "direct"
-        ? expandRawVar(best.entry.value)
-        : (getDynamicShorthandMap(best.kind, best.entry)?.get(side) ?? null);
+      best.kind === "all"
+        ? getDynamicAllKeyword()
+        : best.kind === "direct"
+          ? expandRawVar(best.entry.value)
+          : (getDynamicShorthandMap(best.kind, best.entry)?.get(side) ?? null);
     if (resolvedVal === null) return "auto";
     const lower = resolvedVal.toLowerCase();
     if (lower === "inherit") return getParent()[side];
@@ -4347,9 +4566,25 @@ export function resolveElementOverlayLayout(
     return isValidOverlayOffsetToken(resolvedVal) ? lower : "auto";
   };
 
+  let transformable =
+    position === "absolute" ||
+    position === "fixed" ||
+    !isNonTransformableDisplayValue(display);
+  if (
+    !transformable &&
+    transform !== "none" &&
+    display !== "contents" &&
+    el.parentElement !== null &&
+    isFlexOrGridContainerDisplay(getParent().display)
+  ) {
+    transformable = true;
+  }
+
   return {
     position,
     transform,
+    display,
+    transformable,
     top: resolveSide("top"),
     right: resolveSide("right"),
     bottom: resolveSide("bottom"),

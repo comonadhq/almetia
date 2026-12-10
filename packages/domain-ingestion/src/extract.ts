@@ -4150,6 +4150,262 @@ const CSS_VALID_TRANSFORM_FN_NAMES = new Set([
   "perspective",
 ]);
 
+interface CssEvaluatedMathValue {
+  readonly value: number;
+  readonly unit: string;
+}
+
+const CSS_ABS_LENGTH_TO_PX: Readonly<Record<string, number>> = {
+  px: 1,
+  pt: 96 / 72,
+  pc: 16,
+  in: 96,
+  cm: 96 / 2.54,
+  mm: 96 / 25.4,
+  q: 96 / 101.6,
+};
+
+const CSS_ANGLE_TO_DEG: Readonly<Record<string, number>> = {
+  deg: 1,
+  rad: 180 / Math.PI,
+  grad: 0.9,
+  turn: 360,
+};
+
+function splitTopLevelCommaArgs(raw: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")" && depth > 0) depth -= 1;
+    else if (ch === "," && depth === 0) {
+      const part = raw.slice(start, i).trim();
+      if (part.length > 0) parts.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+function normalizeCssMathUnit(
+  value: number,
+  rawUnit: string,
+): CssEvaluatedMathValue {
+  const unit = rawUnit.toLowerCase();
+  const absPx = CSS_ABS_LENGTH_TO_PX[unit];
+  if (absPx !== undefined) {
+    return { value: value * absPx, unit: "px" };
+  }
+  const angleDeg = CSS_ANGLE_TO_DEG[unit];
+  if (angleDeg !== undefined) {
+    return { value: value * angleDeg, unit: "deg" };
+  }
+  return { value, unit };
+}
+
+function combineAdditiveCssMath(
+  left: CssEvaluatedMathValue,
+  right: CssEvaluatedMathValue,
+  sign: 1 | -1,
+): CssEvaluatedMathValue | null {
+  if (left.unit === right.unit) {
+    return { value: left.value + sign * right.value, unit: left.unit };
+  }
+  if (Math.abs(left.value) < 1e-12 && left.unit === "") {
+    return { value: sign * right.value, unit: right.unit };
+  }
+  if (Math.abs(right.value) < 1e-12 && right.unit === "") {
+    return left;
+  }
+  return null;
+}
+
+function evaluateCssMathExpression(
+  raw: string,
+  depth = 0,
+): CssEvaluatedMathValue | null {
+  if (depth > 16) return null;
+  const input = raw.trim().toLowerCase();
+  if (input.length === 0) return null;
+  let pos = 0;
+
+  const skipWs = (): void => {
+    while (pos < input.length && /\s/.test(input[pos] ?? "")) {
+      pos += 1;
+    }
+  };
+
+  const parseExpr = (): CssEvaluatedMathValue | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (pos < input.length) {
+      const beforeWs = pos;
+      skipWs();
+      const ch = input[pos];
+      if (ch !== "+" && ch !== "-") {
+        pos = beforeWs;
+        break;
+      }
+      if (beforeWs === pos || !/\s/.test(input[pos + 1] ?? "")) {
+        pos = beforeWs;
+        break;
+      }
+      pos += 1;
+      const right = parseTerm();
+      if (right === null) return null;
+      const combined = combineAdditiveCssMath(left, right, ch === "+" ? 1 : -1);
+      if (combined === null) return null;
+      left = combined;
+    }
+    return left;
+  };
+
+  const parseTerm = (): CssEvaluatedMathValue | null => {
+    let left = parseFactor();
+    if (left === null) return null;
+    while (pos < input.length) {
+      const beforeWs = pos;
+      skipWs();
+      const ch = input[pos];
+      if (ch !== "*" && ch !== "/") {
+        pos = beforeWs;
+        break;
+      }
+      pos += 1;
+      const right = parseFactor();
+      if (right === null) return null;
+      if (ch === "*") {
+        if (left.unit === "") {
+          left = { value: left.value * right.value, unit: right.unit };
+        } else if (right.unit === "") {
+          left = { value: left.value * right.value, unit: left.unit };
+        } else {
+          return null;
+        }
+      } else {
+        if (right.unit !== "" || Math.abs(right.value) < 1e-12) return null;
+        left = { value: left.value / right.value, unit: left.unit };
+      }
+    }
+    return left;
+  };
+
+  const parseFactor = (): CssEvaluatedMathValue | null => {
+    skipWs();
+    if (pos >= input.length) return null;
+    const ch = input[pos];
+    if (
+      (ch === "+" || ch === "-") &&
+      (input[pos + 1] === "(" || /^[a-z]/.test(input[pos + 1] ?? ""))
+    ) {
+      pos += 1;
+      const inner = parseFactor();
+      if (inner === null) return null;
+      return {
+        value: ch === "-" ? -inner.value : inner.value,
+        unit: inner.unit,
+      };
+    }
+    if (ch === "(") {
+      pos += 1;
+      const inner = parseExpr();
+      skipWs();
+      if (inner === null || input[pos] !== ")") return null;
+      pos += 1;
+      return inner;
+    }
+    const fnMatch = /^(calc|min|max|clamp)\(/.exec(input.slice(pos));
+    if (fnMatch !== null) {
+      const fnName = fnMatch[1] ?? "";
+      const openIdx = pos + fnMatch[0].length - 1;
+      let parenDepth = 0;
+      let closeIdx = -1;
+      for (let i = openIdx; i < input.length; i += 1) {
+        if (input[i] === "(") parenDepth += 1;
+        else if (input[i] === ")") {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            closeIdx = i;
+            break;
+          }
+        }
+      }
+      if (closeIdx === -1) return null;
+      const innerStr = input.slice(openIdx + 1, closeIdx);
+      pos = closeIdx + 1;
+      if (fnName === "calc") {
+        return evaluateCssMathExpression(innerStr, depth + 1);
+      }
+      const argStrs = splitTopLevelCommaArgs(innerStr);
+      if (fnName === "clamp" && argStrs.length !== 3) return null;
+      if (argStrs.length === 0) return null;
+      const evaluated: CssEvaluatedMathValue[] = [];
+      let commonUnit: string | null = null;
+      for (const argStr of argStrs) {
+        const val = evaluateCssMathExpression(argStr, depth + 1);
+        if (val === null) return null;
+        if (val.unit !== "") {
+          if (commonUnit === null) commonUnit = val.unit;
+          else if (commonUnit !== val.unit) return null;
+        } else if (Math.abs(val.value) >= 1e-12) {
+          if (commonUnit === null) commonUnit = "";
+          else if (commonUnit !== "") return null;
+        }
+        evaluated.push(val);
+      }
+      const resolvedUnit = commonUnit ?? "";
+      if (fnName === "min") {
+        return {
+          value: Math.min(...evaluated.map((v) => v.value)),
+          unit: resolvedUnit,
+        };
+      }
+      if (fnName === "max") {
+        return {
+          value: Math.max(...evaluated.map((v) => v.value)),
+          unit: resolvedUnit,
+        };
+      }
+      const lo = evaluated[0]?.value ?? 0;
+      const mid = evaluated[1]?.value ?? 0;
+      const hi = evaluated[2]?.value ?? 0;
+      return {
+        value: Math.max(lo, Math.min(mid, hi)),
+        unit: resolvedUnit,
+      };
+    }
+    const numMatch =
+      /^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)([a-z%]*)/.exec(
+        input.slice(pos),
+      );
+    if (numMatch === null) return null;
+    const parsedNum = Number.parseFloat(numMatch[1] ?? "");
+    if (!Number.isFinite(parsedNum)) return null;
+    const rawUnit = numMatch[2] ?? "";
+    pos += numMatch[0].length;
+    return normalizeCssMathUnit(parsedNum, rawUnit);
+  };
+
+  const result = parseExpr();
+  skipWs();
+  if (result === null || pos !== input.length) return null;
+  return result;
+}
+
+function isZeroCssOffsetOrAngleToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (CSS_ZERO_ANGLE_OR_LENGTH_RE.test(trimmed)) return true;
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    const evaluated = evaluateCssMathExpression(trimmed);
+    return evaluated !== null && Math.abs(evaluated.value) < 1e-9;
+  }
+  return false;
+}
+
 function isCssUnitScaleToken(raw: string): boolean {
   const trimmed = raw.trim();
   if (trimmed.endsWith("%")) {
@@ -4159,17 +4415,33 @@ function isCssUnitScaleToken(raw: string): boolean {
       Math.abs(Number.parseFloat(numStr) - 100) < 1e-9
     );
   }
-  return (
-    CSS_STRICT_NUM_RE.test(trimmed) &&
-    Math.abs(Number.parseFloat(trimmed) - 1) < 1e-9
-  );
+  if (CSS_STRICT_NUM_RE.test(trimmed)) {
+    return Math.abs(Number.parseFloat(trimmed) - 1) < 1e-9;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    const evaluated = evaluateCssMathExpression(trimmed);
+    if (evaluated === null) return false;
+    if (evaluated.unit === "%") return Math.abs(evaluated.value - 100) < 1e-9;
+    return evaluated.unit === "" && Math.abs(evaluated.value - 1) < 1e-9;
+  }
+  return false;
+}
+
+function evaluateCssPlainNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (CSS_STRICT_NUM_RE.test(trimmed)) {
+    const num = Number.parseFloat(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    const evaluated = evaluateCssMathExpression(trimmed);
+    return evaluated !== null && evaluated.unit === "" ? evaluated.value : null;
+  }
+  return null;
 }
 
 function isIdentityTransformFn(name: string, rawArgs: string): boolean {
-  const args = rawArgs
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  const args = splitTopLevelCommaArgs(rawArgs);
   if (args.length === 0) return true;
   if (
     name === "translate" ||
@@ -4185,15 +4457,16 @@ function isIdentityTransformFn(name: string, rawArgs: string): boolean {
     name === "skewx" ||
     name === "skewy"
   ) {
-    return args.every((arg) => CSS_ZERO_ANGLE_OR_LENGTH_RE.test(arg));
+    return args.every((arg) => isZeroCssOffsetOrAngleToken(arg));
   }
   if (name === "rotate3d") {
+    if (args.length !== 4) return false;
     const angle = args[3];
-    return (
-      args.length === 4 &&
-      angle !== undefined &&
-      CSS_ZERO_ANGLE_OR_LENGTH_RE.test(angle)
-    );
+    if (angle !== undefined && isZeroCssOffsetOrAngleToken(angle)) {
+      return true;
+    }
+    const axis = args.slice(0, 3).map(evaluateCssPlainNumber);
+    return axis.every((coord) => coord !== null && Math.abs(coord) < 1e-9);
   }
   if (
     name === "scale" ||
@@ -4207,23 +4480,43 @@ function isIdentityTransformFn(name: string, rawArgs: string): boolean {
   if (name === "matrix") {
     if (args.length !== 6) return false;
     const expected = [1, 0, 0, 1, 0, 0];
-    return args.every(
-      (arg, idx) =>
-        CSS_STRICT_NUM_RE.test(arg) &&
-        Math.abs(Number.parseFloat(arg) - (expected[idx] ?? 0)) < 1e-9,
-    );
+    return args.every((arg, idx) => {
+      const num = evaluateCssPlainNumber(arg);
+      return num !== null && Math.abs(num - (expected[idx] ?? 0)) < 1e-9;
+    });
   }
   if (name === "matrix3d") {
     if (args.length !== 16) return false;
     const expected = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    return args.every(
-      (arg, idx) =>
-        CSS_STRICT_NUM_RE.test(arg) &&
-        Math.abs(Number.parseFloat(arg) - (expected[idx] ?? 0)) < 1e-9,
-    );
+    return args.every((arg, idx) => {
+      const num = evaluateCssPlainNumber(arg);
+      return num !== null && Math.abs(num - (expected[idx] ?? 0)) < 1e-9;
+    });
   }
   if (name === "perspective") {
     return args.length === 1 && args[0] === "none";
+  }
+  return false;
+}
+
+function isZeroOrAutoCssOffset(val: string): boolean {
+  if (CSS_NOOP_STYLE_KEYWORDS.has(val) || CSS_ZERO_OFFSET_RE.test(val)) {
+    return true;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(val)) {
+    const evaluated = evaluateCssMathExpression(val);
+    return evaluated !== null && Math.abs(evaluated.value) < 1e-9;
+  }
+  return false;
+}
+
+function isRtlDirectionElement(el: CleanupDomElement): boolean {
+  let cursor: CleanupDomElement | null = el;
+  while (cursor !== null) {
+    const dir = (cursor.getAttribute("dir") ?? "").trim().toLowerCase();
+    if (dir === "rtl") return true;
+    if (dir === "ltr") return false;
+    cursor = cursor.parentElement;
   }
   return false;
 }
@@ -4278,7 +4571,9 @@ function inspectEffectiveOverlayPositionStyle(
   if (positionSheet === null) return false;
   const layout = resolveElementOverlayLayout(el, positionSheet);
   const hasActiveTransform =
-    layout.transform !== "none" && !isNoopTransformValue(layout.transform);
+    layout.transformable &&
+    layout.transform !== "none" &&
+    !isNoopTransformValue(layout.transform);
   if (layout.position === "static") {
     return hasActiveTransform;
   }
@@ -4289,12 +4584,23 @@ function inspectEffectiveOverlayPositionStyle(
   ) {
     return true;
   }
-  if (layout.position === "relative" || layout.position === "sticky") {
-    const offsets = [layout.top, layout.right, layout.bottom, layout.left];
-    return offsets.some(
-      (val) =>
-        !CSS_NOOP_STYLE_KEYWORDS.has(val) && !CSS_ZERO_OFFSET_RE.test(val),
+  if (layout.position === "relative") {
+    const verticalOffset = layout.top !== "auto" ? layout.top : layout.bottom;
+    const horizontalOffset = isRtlDirectionElement(el)
+      ? layout.right !== "auto"
+        ? layout.right
+        : layout.left
+      : layout.left !== "auto"
+        ? layout.left
+        : layout.right;
+    return (
+      !isZeroOrAutoCssOffset(verticalOffset) ||
+      !isZeroOrAutoCssOffset(horizontalOffset)
     );
+  }
+  if (layout.position === "sticky") {
+    const offsets = [layout.top, layout.right, layout.bottom, layout.left];
+    return offsets.some((val) => !isZeroOrAutoCssOffset(val));
   }
   return false;
 }
