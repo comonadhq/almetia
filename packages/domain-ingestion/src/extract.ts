@@ -5919,6 +5919,62 @@ function isEmbeddedBetweenBodyProse(el: CleanupDomElement): boolean {
   return hasBefore && hasAfter;
 }
 
+const CONTENT_DL_MARKER_RE =
+  /(?:^|[\s_-])(?:glossary|dictionary|lexicon|terminology|schema|fields?|params?|parameters?|properties|definitions?|payload|attributes?|variables?|arguments?)(?:$|[\s_-])/i;
+
+const METADATA_CONTAINER_MARKER_RE =
+  /(?:^|[\s_-])(?:post-meta|article-meta|entry-meta|story-meta|page-meta|author-meta|byline|meta-bar|metadata-bar|article-footer|post-footer|entry-footer|article-header|post-header|entry-header)(?:$|[\s_-])/i;
+
+function elementMatchesMarkerPattern(
+  el: CleanupDomElement,
+  pattern: RegExp,
+): boolean {
+  for (const attr of ["role", "aria-label", "class", "id"]) {
+    const val = el.getAttribute(attr);
+    if (val !== null && pattern.test(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasContentGlossaryMarker(dl: CleanupDomElement): boolean {
+  let cursor: CleanupDomElement | null = dl;
+  while (cursor !== null) {
+    if (elementMatchesMarkerPattern(cursor, CONTENT_DL_MARKER_RE)) {
+      return true;
+    }
+    const parent: CleanupDomElement | null = cursor.parentElement;
+    if (parent === null) break;
+    const parentTag = parent.tagName.toLowerCase();
+    if (
+      PROSE_FLOW_STOP_ANCESTORS.has(parentTag) ||
+      parentTag === "footer" ||
+      parentTag === "header"
+    ) {
+      break;
+    }
+    cursor = parent;
+  }
+  return false;
+}
+
+function hasMetadataContainerMarker(dl: CleanupDomElement): boolean {
+  let cursor: CleanupDomElement | null = dl;
+  for (let depth = 0; cursor !== null && depth < 3; depth += 1) {
+    if (elementMatchesMarkerPattern(cursor, METADATA_CONTAINER_MARKER_RE)) {
+      return true;
+    }
+    const parent: CleanupDomElement | null = cursor.parentElement;
+    if (parent === null) break;
+    if (PROSE_FLOW_STOP_ANCESTORS.has(parent.tagName.toLowerCase())) {
+      break;
+    }
+    cursor = parent;
+  }
+  return false;
+}
+
 function hasAsideAncestor(el: CleanupDomElement): boolean {
   let parent = el.parentElement;
   while (parent !== null) {
@@ -5988,6 +6044,8 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
     let hasShareDd = false;
     let hasTimeSignal = false;
     let hasAuthorOrDateSignal = false;
+    let hasAuthorAvatarSignal = false;
+    let hasAuthorHandleSignal = false;
 
     for (const group of groups) {
       const labels = group.dts.map(normalizeDlLabel);
@@ -6031,20 +6089,37 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         }
         if ((isAuthorGroup || isDateGroup) && isMetaDd && !isEmptyDd(dd)) {
           hasAuthorOrDateSignal = true;
+          if (isAuthorGroup) {
+            if (dd.querySelector("img") !== null) {
+              hasAuthorAvatarSignal = true;
+            }
+            const visible = inspectDdContent(dd, false).visibleText;
+            if (AUTHOR_HANDLE_RE.test(visible)) {
+              hasAuthorHandleSignal = true;
+            }
+          }
         }
       }
     }
 
     const inAside = hasAsideAncestor(dl);
     const inMetadataChrome = !inAside && hasMetadataChromeAncestor(dl);
+    const hasCorroboratedMetaSignal =
+      hasMetadataContainerMarker(dl) ||
+      hasTimeSignal ||
+      hasAuthorAvatarSignal ||
+      hasAuthorHandleSignal;
     if (
       !inAside &&
+      !hasContentGlossaryMarker(dl) &&
       totalDts > 0 &&
       allDtsMetadata &&
       allDdsMetadataShaped &&
       ((hasShareDd &&
         (inMetadataChrome ||
-          (!isEmbeddedBetweenBodyProse(dl) && hasAuthorOrDateSignal))) ||
+          (!isEmbeddedBetweenBodyProse(dl) &&
+            hasAuthorOrDateSignal &&
+            hasCorroboratedMetaSignal))) ||
         (inMetadataChrome && hasTimeSignal && groups.length >= 2))
     ) {
       if (fallbackAuthor === null) {

@@ -5474,6 +5474,8 @@ describe("@almetia/domain-ingestion", () => {
             <dl>
               <dt>Author</dt>
               <dd>Ada Reader</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-10">Dec 10, 2026</time></dd>
               <dt>Share</dt>
               <dd><button aria-label="Copy link">Copy link</button></dd>
             </dl>
@@ -5652,6 +5654,8 @@ describe("@almetia/domain-ingestion", () => {
             <dl>
               <dt>Author</dt>
               <dd>Ada Reader</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">Dec 9, 2026</time></dd>
               <dt>Share</dt>
               <dd><button aria-label="Copy link">Copy link</button></dd>
             </dl>
@@ -5680,6 +5684,8 @@ describe("@almetia/domain-ingestion", () => {
             <dl>
               <dt>Author</dt>
               <dd>Ada Reader</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">Dec 9, 2026</time></dd>
               <dt>Share</dt>
               <dd><button aria-label="Copy link">Copy link</button></dd>
             </dl>
@@ -6951,5 +6957,88 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.sanitizedHtml).toContain("Sticky logical caption");
     expect(doc.markdown).not.toContain("StickyMoved");
     expect(doc.sanitizedHtml).not.toContain("StickyMoved");
+  });
+
+  test("preserves trailing glossary and uncorroborated body dl definitions beside share controls without promoting false authors [criterion:BUG-178-2]", async () => {
+    const buildArticle = (dlHtml: string) => `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            ${dlHtml}
+          </article>
+        </body>
+      </html>`;
+
+    const glossaryDoc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html: buildArticle(`
+        <dl class="glossary">
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(glossaryDoc.author).toBeNull();
+    expect(glossaryDoc.markdown).toContain("Author");
+    expect(glossaryDoc.markdown).toContain("Current User");
+    expect(glossaryDoc.sanitizedHtml).toContain("Author");
+    expect(glossaryDoc.sanitizedHtml).toContain("Current User");
+    expect(glossaryDoc.markdown).not.toContain("Copy link");
+
+    const bareDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-bare",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(bareDoc.author).toBeNull();
+    expect(bareDoc.markdown).toContain("Author");
+    expect(bareDoc.markdown).toContain("Current User");
+    expect(bareDoc.markdown).not.toContain("Copy link");
+
+    const glossaryWithTimeDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-glossary-time",
+      html: buildArticle(`
+        <dl class="glossary">
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">2026-12-10</time></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(glossaryWithTimeDoc.author).toBeNull();
+    expect(glossaryWithTimeDoc.markdown).not.toContain("Copy link");
+
+    const glossaryWithIconDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-glossary-icon",
+      html: buildArticle(`
+        <dl class="glossary">
+          <dt>Author</dt><dd><img src="https://docs.example/icon.png" width="20" height="20" alt="" /> Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(glossaryWithIconDoc.author).toBeNull();
+    expect(glossaryWithIconDoc.markdown).toContain("Current User");
+    expect(glossaryWithIconDoc.sanitizedHtml).toContain("Current User");
+    expect(glossaryWithIconDoc.markdown).not.toContain("Copy link");
+
+    const linkedBareDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-linked-bare",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd><a href="/docs/fields#author">Current User</a></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(linkedBareDoc.author).toBeNull();
+    expect(linkedBareDoc.markdown).not.toContain("Copy link");
   });
 });
