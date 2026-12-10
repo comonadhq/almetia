@@ -6921,4 +6921,35 @@ describe("@almetia/domain-ingestion", () => {
     expect(codeDtDoc.markdown).toContain("Ada Reader");
     expect(codeDtDoc.markdown).not.toContain("Copy link");
   });
+
+  test("preserves position:sticky captions beside decorative canvases while stripping transformed sticky overlays [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:sticky;top:1rem">Latency legend</div>
+              <div style="position:sticky;inset-block-start:16px">Sticky logical caption</div>
+              <div style="position:sticky;top:1rem;transform:translateY(-20px)">StickyMoved</div>
+            </div>
+            <p>A final paragraph documents which configuration settings operators must apply before starting the service or moving the archive to a different region.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency legend");
+    expect(doc.sanitizedHtml).toContain("Latency legend");
+    expect(doc.markdown).toContain("Sticky logical caption");
+    expect(doc.sanitizedHtml).toContain("Sticky logical caption");
+    expect(doc.markdown).not.toContain("StickyMoved");
+    expect(doc.sanitizedHtml).not.toContain("StickyMoved");
+  });
 });

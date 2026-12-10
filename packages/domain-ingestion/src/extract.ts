@@ -4922,10 +4922,6 @@ function inspectEffectiveOverlayPositionStyle(
       !isZeroOrAutoCssOffset(inlineOffset)
     );
   }
-  if (layout.position === "sticky") {
-    const offsets = [layout.top, layout.right, layout.bottom, layout.left];
-    return offsets.some((val) => !isZeroOrAutoCssOffset(val));
-  }
   return false;
 }
 
