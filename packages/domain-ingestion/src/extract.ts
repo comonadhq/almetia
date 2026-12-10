@@ -4791,13 +4791,7 @@ function collectVisibleNodeText(node: CleanupDomNode): string {
   }
   if (node.nodeType !== 1) return "";
   const tag = (node.tagName ?? "").toLowerCase();
-  if (
-    CHROME_CONTAINER_TAGS.has(tag) ||
-    tag === "script" ||
-    tag === "style" ||
-    tag === "noscript" ||
-    tag === "template"
-  ) {
+  if (NON_PROSE_FLOW_TAGS.has(tag)) {
     return "";
   }
   if (node.getAttribute?.("aria-hidden") === "true") return "";

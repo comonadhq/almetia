@@ -5634,4 +5634,60 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("PinnedOverlay");
     expect(doc.markdown).not.toContain("Pinned");
   });
+
+  test("ignores time-only and button-only paragraphs when checking whether a share dl is embedded between body prose [criterion:BUG-178-2]", async () => {
+    const leadingTimeParaHtml = `<!doctype html>
+      <html>
+        <head><title>Leading Time Paragraph</title></head>
+        <body>
+          <article>
+            <h1>Leading Time Paragraph</h1>
+            <p><time datetime="2026-12-09">Wednesday, December 9, 2026</time></p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Ada Reader</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p>First real article paragraph explaining distributed indexing architecture in production systems.</p>
+            <p>Second real article paragraph detailing replication checkpoints and fault tolerance.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const leadingDoc = await extractHtml({
+      url: "https://essays.example/leading-time-para",
+      html: leadingTimeParaHtml,
+    });
+    expect(leadingDoc.author).toBe("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Copy link");
+
+    const trailingButtonParaHtml = `<!doctype html>
+      <html>
+        <head><title>Trailing Button Paragraph</title></head>
+        <body>
+          <article>
+            <h1>Trailing Button Paragraph</h1>
+            <p>First real article paragraph explaining distributed indexing architecture in production systems.</p>
+            <p>Second real article paragraph detailing replication checkpoints and fault tolerance.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Ada Reader</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p><button>Read more engineering articles</button></p>
+          </article>
+        </body>
+      </html>`;
+
+    const trailingDoc = await extractHtml({
+      url: "https://essays.example/trailing-button-para",
+      html: trailingButtonParaHtml,
+    });
+    expect(trailingDoc.author).toBe("Ada Reader");
+    expect(trailingDoc.markdown).not.toContain("Ada Reader");
+    expect(trailingDoc.markdown).not.toContain("Copy link");
+  });
 });
