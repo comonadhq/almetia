@@ -2439,8 +2439,6 @@ function hasValidCssDeclarationValue(rawVal: string): boolean {
   return parenDepth === 0 && bracketDepth === 0 && braceDepth === 0;
 }
 
-const CSS_IMPORTANT_SUFFIX_RE = /\s*!\s*important\s*$/i;
-
 function isValidCssPropertyValue(prop: string, rawVal: string): boolean {
   if (rawVal.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
     return false;
@@ -2618,28 +2616,150 @@ function isValidCssPropertyValue(prop: string, rawVal: string): boolean {
   return true;
 }
 
+function decodeCssEscapeAt(
+  input: string,
+  backslashIdx: number,
+): { readonly char: string; readonly nextIdx: number } | null {
+  if (backslashIdx + 1 >= input.length) {
+    return { char: "\uFFFD", nextIdx: input.length };
+  }
+  const next = input[backslashIdx + 1] ?? "";
+  if (next === "\n" || next === "\r" || next === "\f") {
+    return null;
+  }
+  const hexMatch = /^[0-9a-fA-F]{1,6}/.exec(input.slice(backslashIdx + 1));
+  if (hexMatch !== null) {
+    const hex = hexMatch[0];
+    let nextIdx = backslashIdx + 1 + hex.length;
+    if (input[nextIdx] === "\r" && input[nextIdx + 1] === "\n") {
+      nextIdx += 2;
+    } else if (
+      input[nextIdx] === " " ||
+      input[nextIdx] === "\t" ||
+      input[nextIdx] === "\n" ||
+      input[nextIdx] === "\r" ||
+      input[nextIdx] === "\f"
+    ) {
+      nextIdx += 1;
+    }
+    const code = Number.parseInt(hex, 16);
+    const char =
+      !Number.isFinite(code) ||
+      code <= 0 ||
+      code > 0x10ffff ||
+      (code >= 0xd800 && code <= 0xdfff)
+        ? "\uFFFD"
+        : String.fromCodePoint(code);
+    return { char, nextIdx };
+  }
+  return { char: next, nextIdx: backslashIdx + 2 };
+}
+
+function unescapeCssIdentifier(raw: string): string | null {
+  if (!raw.includes("\\")) return raw;
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "\\") {
+      const decoded = decodeCssEscapeAt(raw, i);
+      if (decoded === null) return null;
+      out += decoded.char;
+      i = decoded.nextIdx;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function unescapeCssIdentCharsOutsideStrings(raw: string): string {
+  if (!raw.includes("\\")) return raw;
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(raw, i);
+      if (closeIdx !== -1) {
+        out += raw.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (ch === "\\") {
+      const decoded = decodeCssEscapeAt(raw, i);
+      if (decoded !== null && /^[A-Za-z0-9_-]$/.test(decoded.char)) {
+        out += decoded.char;
+        i = decoded.nextIdx;
+        continue;
+      }
+      if (decoded !== null) {
+        out += raw.slice(i, decoded.nextIdx);
+        i = decoded.nextIdx;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const CSS_BANG_IDENT_SUFFIX_RE =
+  /\s*!\s*((?:[A-Za-z_-]|\\(?:[0-9a-fA-F]{1,6}[ \t\r\n\f]?|[^\r\n\f]))+)\s*$/;
+
+function stripCssImportantFlag(
+  rawVal: string,
+): { readonly value: string; readonly important: boolean } | null {
+  const match = CSS_BANG_IDENT_SUFFIX_RE.exec(rawVal);
+  if (match === null) {
+    return { value: rawVal, important: false };
+  }
+  const flagIdent = unescapeCssIdentifier(match[1] ?? "");
+  if (flagIdent === null || flagIdent.toLowerCase() !== "important") {
+    return { value: rawVal, important: false };
+  }
+  const stripped = rawVal.slice(0, match.index).trim();
+  const second = CSS_BANG_IDENT_SUFFIX_RE.exec(stripped);
+  if (second !== null) {
+    const secondIdent = unescapeCssIdentifier(second[1] ?? "");
+    if (secondIdent !== null && secondIdent.toLowerCase() === "important") {
+      return null;
+    }
+  }
+  return { value: stripped, important: true };
+}
+
 function evaluateSupportsLeaf(expr: string): boolean {
   const colonIdx = findTopLevelColonIndex(expr);
   if (colonIdx <= 0) return false;
-  const rawProp = expr.slice(0, colonIdx).trim();
+  const unescapedProp = unescapeCssIdentifier(expr.slice(0, colonIdx).trim());
+  if (unescapedProp === null || unescapedProp.length === 0) return false;
   const afterColon = expr.slice(colonIdx + 1).trim();
-  const rawVal = afterColon.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
-  if (CSS_IMPORTANT_SUFFIX_RE.test(rawVal)) return false;
-  if (rawProp.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
+  const parsedImportant = stripCssImportantFlag(afterColon);
+  if (parsedImportant === null) return false;
+  const rawVal = parsedImportant.value;
+  if (!hasValidCssDeclarationValue(rawVal)) {
     return false;
   }
-  if (rawProp.startsWith("--")) {
-    return CUSTOM_PROPERTY_NAME_RE.test(rawProp);
+  if (unescapedProp.startsWith("--")) {
+    return CUSTOM_PROPERTY_NAME_RE.test(unescapedProp);
   }
   if (rawVal.length === 0) return false;
-  const prop = rawProp.toLowerCase();
+  const prop = unescapedProp.toLowerCase();
   if (
     !SVG_CASCADE_PROPERTIES.has(prop) &&
     !KNOWN_SUPPORTS_PROPERTIES.has(prop)
   ) {
     return false;
   }
-  return isValidCssPropertyValue(prop, rawVal);
+  const normalizedVal =
+    prop === "font-family"
+      ? rawVal
+      : unescapeCssIdentCharsOutsideStrings(rawVal);
+  return isValidCssPropertyValue(prop, normalizedVal);
 }
 
 function evaluateSupportsFunc(name: string, inner: string): boolean {
@@ -2915,17 +3035,20 @@ export function splitInlineCssDeclarations(
   for (const entry of segments) {
     const trimmed = entry.trim();
     if (trimmed.length === 0) continue;
-    const colonIdx = trimmed.indexOf(":");
+    const colonIdx = findTopLevelColonIndex(trimmed);
     if (colonIdx <= 0) continue;
-    const name = trimmed.slice(0, colonIdx).trim().toLowerCase();
-    let value = trimmed.slice(colonIdx + 1).trim();
-    let important = false;
-    if (CSS_IMPORTANT_SUFFIX_RE.test(value)) {
-      important = true;
-      value = value.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
-    }
-    if (name.length === 0 || value.length === 0) continue;
-    out.push({ name, value, important });
+    const unescapedName = unescapeCssIdentifier(
+      trimmed.slice(0, colonIdx).trim(),
+    );
+    if (unescapedName === null || unescapedName.length === 0) continue;
+    const name = unescapedName.toLowerCase();
+    const parsedImportant = stripCssImportantFlag(
+      trimmed.slice(colonIdx + 1).trim(),
+    );
+    if (parsedImportant === null) continue;
+    const value = unescapeCssIdentCharsOutsideStrings(parsedImportant.value);
+    if (value.length === 0) continue;
+    out.push({ name, value, important: parsedImportant.important });
   }
   return out;
 }
@@ -2940,34 +3063,34 @@ function parseCssDeclarations(
   for (const entry of segments) {
     const trimmed = entry.trim();
     if (trimmed.length === 0) continue;
-    const colonIdx = trimmed.indexOf(":");
+    const colonIdx = findTopLevelColonIndex(trimmed);
     if (colonIdx <= 0) continue;
-    const rawName = trimmed.slice(0, colonIdx).trim();
-    if (rawName.length === 0) continue;
-    let rawValue = trimmed.slice(colonIdx + 1).trim();
-    let important = false;
-    if (CSS_IMPORTANT_SUFFIX_RE.test(rawValue)) {
-      important = true;
-      rawValue = rawValue.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
-      if (CSS_IMPORTANT_SUFFIX_RE.test(rawValue)) {
-        continue;
-      }
-    }
+    const rawName = unescapeCssIdentifier(trimmed.slice(0, colonIdx).trim());
+    if (rawName === null || rawName.length === 0) continue;
+    const parsedImportant = stripCssImportantFlag(
+      trimmed.slice(colonIdx + 1).trim(),
+    );
+    if (parsedImportant === null) continue;
+    const important = parsedImportant.important;
     if (rawName.startsWith("--")) {
       if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {
         decls.push({
           name: rawName,
-          value: rawValue,
+          value: parsedImportant.value,
           important,
           isCustom: true,
         });
       }
       continue;
     }
+    const lowerName = rawName.toLowerCase();
+    const rawValue =
+      lowerName === "font-family"
+        ? parsedImportant.value
+        : unescapeCssIdentCharsOutsideStrings(parsedImportant.value);
     if (rawValue.length === 0 || !hasValidCssDeclarationValue(rawValue)) {
       continue;
     }
-    const lowerName = rawName.toLowerCase();
     if (lowerName === "font") {
       if (/var\(/i.test(rawValue)) {
         if (hasValidCssVarSyntax(rawValue)) {
