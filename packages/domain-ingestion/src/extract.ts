@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
@@ -4904,8 +4904,10 @@ async function normalizeHtmlImagesForDefuddle(
   readonly html: string;
   readonly effectiveBaseUrl: string;
   readonly embeddedByPlaceholder: ReadonlyMap<string, ExtractedEmbeddedMedia>;
+  readonly svgAltDedupeTokens: readonly string[];
 }> {
   const embeddedByPlaceholder = new Map<string, ExtractedEmbeddedMedia>();
+  const svgAltDedupeTokens: string[] = [];
   if (
     !stripUntrustedInternalMedia &&
     !/<img\b/i.test(html) &&
@@ -4915,7 +4917,12 @@ async function normalizeHtmlImagesForDefuddle(
     !/<canvas\b/i.test(html) &&
     !/<dl\b/i.test(html)
   ) {
-    return { html, effectiveBaseUrl: baseUrl, embeddedByPlaceholder };
+    return {
+      html,
+      effectiveBaseUrl: baseUrl,
+      embeddedByPlaceholder,
+      svgAltDedupeTokens,
+    };
   }
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
@@ -5165,11 +5172,42 @@ async function normalizeHtmlImagesForDefuddle(
     });
   }
 
-  for (const item of pendingSvgReplacements) {
-    if (item.svg.parentElement === null) continue;
+  const altOccurrences = new Map<string, number>();
+  if (pendingSvgReplacements.length > 0) {
+    for (const existingImg of document.querySelectorAll("img")) {
+      const existingAlt = (existingImg.getAttribute("alt") ?? "").trim();
+      if (existingAlt.length > 0) {
+        altOccurrences.set(
+          existingAlt,
+          (altOccurrences.get(existingAlt) ?? 0) + 1,
+        );
+      }
+    }
+    for (const item of pendingSvgReplacements) {
+      const normalizedAlt = item.altText.trim();
+      if (normalizedAlt.length > 0) {
+        altOccurrences.set(
+          normalizedAlt,
+          (altOccurrences.get(normalizedAlt) ?? 0) + 1,
+        );
+      }
+    }
+  }
+  const dedupeNonce =
+    pendingSvgReplacements.length > 0 ? randomBytes(8).toString("hex") : "";
+
+  for (let idx = 0; idx < pendingSvgReplacements.length; idx += 1) {
+    const item = pendingSvgReplacements[idx];
+    if (item === undefined || item.svg.parentElement === null) continue;
     const replacement = document.createElement("img");
     replacement.setAttribute("src", item.placeholderUri);
-    replacement.setAttribute("alt", item.altText.replace(/&/g, "&amp;"));
+    let encodedAlt = item.altText.replace(/&/g, "&amp;");
+    if ((altOccurrences.get(item.altText.trim()) ?? 0) > 1) {
+      const token = ` ALMETIASVGDEDUPE${dedupeNonce}X${String(idx)}`;
+      encodedAlt += token;
+      svgAltDedupeTokens.push(token);
+    }
+    replacement.setAttribute("alt", encodedAlt);
     const figureParent = item.svg.parentElement;
     const isCaptionlessSoleSvgFigure =
       figureParent !== null &&
@@ -5196,6 +5234,7 @@ async function normalizeHtmlImagesForDefuddle(
     html: changed ? document.toString() : html,
     effectiveBaseUrl,
     embeddedByPlaceholder,
+    svgAltDedupeTokens,
   };
 }
 
@@ -5209,6 +5248,7 @@ async function runDefuddle(
     html: normalizedHtml,
     effectiveBaseUrl,
     embeddedByPlaceholder,
+    svgAltDedupeTokens,
   } = await normalizeHtmlImagesForDefuddle(
     html,
     url,
@@ -5218,8 +5258,14 @@ async function runDefuddle(
   const result = await Defuddle(normalizedHtml, url, {
     separateMarkdown: true,
   });
+  let rawMarkdown = result.contentMarkdown ?? "";
+  let rawContentHtml = result.content;
+  for (const token of svgAltDedupeTokens) {
+    rawMarkdown = rawMarkdown.replaceAll(token, "");
+    rawContentHtml = rawContentHtml.replaceAll(token, "");
+  }
   const allowEmbeddedPlaceholders = embeddedByPlaceholder.size > 0;
-  let markdown = sanitizeMarkdown(result.contentMarkdown ?? "", {
+  let markdown = sanitizeMarkdown(rawMarkdown, {
     allowEmbeddedPlaceholders,
   });
   const usedEmbedded: ExtractedEmbeddedMedia[] = [];
@@ -5243,7 +5289,7 @@ async function runDefuddle(
     title: result.title || url,
     author: result.author || null,
     markdown,
-    sanitizedHtml: sanitize(result.content),
+    sanitizedHtml: sanitize(rawContentHtml),
     wordCount: result.wordCount,
     effectiveBaseUrl,
     embeddedMedia: usedEmbedded,

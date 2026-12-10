@@ -5177,6 +5177,48 @@ describe("@almetia/domain-ingestion", () => {
     expect(Buffer.compare(first.bytes, second.bytes)).not.toBe(0);
   });
 
+  test("preserves both adjacent inline SVGs when both share identical default Diagram alt text [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Adjacent untitled SVGs</title>
+          <style>
+            svg { fill: #ef4444; }
+            svg + svg { fill: #2563eb; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Adjacent untitled SVGs</h1>
+            <p>Two adjacent untitled SVG diagrams render with different colors and share the fallback Diagram alt text so Defuddle must keep both images.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50">
+              <rect width="100" height="50" />
+            </svg>
+            <svg width="100" height="50" viewBox="0 0 100 50">
+              <rect width="100" height="50" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://diagrams.example/adjacent-untitled",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(2);
+    const matches = [
+      ...doc.markdown.matchAll(
+        /!\[Diagram\]\(almetia-inline-media:svg-[0-9a-f]+\)/g,
+      ),
+    ];
+    expect(matches.length).toBe(2);
+    expect(matches[0]?.[0]).not.toBe(matches[1]?.[0]);
+    const imgTags =
+      doc.sanitizedHtml.match(/<img\b[^>]*alt="Diagram"[^>]*>/g) ?? [];
+    expect(imgTags.length).toBe(2);
+  });
+
   test("keeps non-empty body definitions intact and does not extract a false author when another dd is empty [criterion:BUG-178-2]", async () => {
     const html = `<!doctype html>
       <html>
