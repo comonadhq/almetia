@@ -4651,6 +4651,69 @@ function extractAuthorFromDlGroups(
   return null;
 }
 
+const BODY_PROSE_SELECTOR =
+  "p, h2, h3, h4, h5, h6, blockquote, pre, ul, ol, table";
+const BODY_PROSE_TAGS = new Set([
+  "p",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "pre",
+  "ul",
+  "ol",
+  "table",
+]);
+const PROSE_FLOW_STOP_ANCESTORS = new Set(["article", "main", "body", "html"]);
+
+function elementContainsBodyProse(el: CleanupDomElement): boolean {
+  if (
+    BODY_PROSE_TAGS.has(el.tagName.toLowerCase()) &&
+    (el.textContent ?? "").trim().length > 0
+  ) {
+    return true;
+  }
+  for (const desc of el.querySelectorAll(BODY_PROSE_SELECTOR)) {
+    if ((desc.textContent ?? "").trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmbeddedBetweenBodyProse(el: CleanupDomElement): boolean {
+  let hasBefore = false;
+  let hasAfter = false;
+  let cursor: CleanupDomElement = el;
+  while (cursor.parentElement !== null) {
+    const parent = cursor.parentElement;
+    let seenCursor = false;
+    for (const sibling of parent.children) {
+      if (sibling === cursor) {
+        seenCursor = true;
+        continue;
+      }
+      if (!seenCursor) {
+        if (!hasBefore && elementContainsBodyProse(sibling)) {
+          hasBefore = true;
+        }
+      } else if (!hasAfter && elementContainsBodyProse(sibling)) {
+        hasAfter = true;
+      }
+      if (hasBefore && hasAfter) {
+        return true;
+      }
+    }
+    if (PROSE_FLOW_STOP_ANCESTORS.has(parent.tagName.toLowerCase())) {
+      break;
+    }
+    cursor = parent;
+  }
+  return hasBefore && hasAfter;
+}
+
 function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
   let parent = el.parentElement;
   while (parent !== null) {
@@ -4731,12 +4794,13 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       }
     }
 
+    const inMetadataChrome = hasMetadataChromeAncestor(dl);
     if (
       totalDts > 0 &&
       allDtsMetadata &&
       allDdsMetadataShaped &&
-      (hasShareDd ||
-        (hasMetadataChromeAncestor(dl) && hasTimeSignal && groups.length >= 2))
+      ((hasShareDd && (inMetadataChrome || !isEmbeddedBetweenBodyProse(dl))) ||
+        (inMetadataChrome && hasTimeSignal && groups.length >= 2))
     ) {
       if (fallbackAuthor === null) {
         fallbackAuthor = extractAuthorFromDlGroups(document, groups);

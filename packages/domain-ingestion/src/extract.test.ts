@@ -5236,4 +5236,33 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("Ada Reader");
     expect(doc.markdown).toContain("Modern engineering essays");
   });
+
+  test("keeps non-empty body definitions between paragraphs and avoids false author extraction when a sibling dt holds a share button [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Record Schema Share Field</title></head>
+        <body>
+          <article>
+            <h1>Record Schema Share Field</h1>
+            <p>Each stored record includes fields documented below so ingestion clients can map payloads without guesswork.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p>Fields left blank are populated by downstream enrichment workers after validation completes.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/record-schema-share",
+      html,
+    });
+
+    expect(doc.author).toBeNull();
+    expect(doc.markdown).toContain("Identity of record owner");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
 });
