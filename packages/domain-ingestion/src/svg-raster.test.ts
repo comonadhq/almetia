@@ -1464,4 +1464,31 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 262, 44)).toEqual([255, 255, 255]);
     expect(readPixelRgb(decoded, 262, 164)).toEqual([255, 0, 0]);
   });
+
+  test("preserves default black fill on classed open paths and polylines with enclosed area", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100" viewBox="0 0 160 100">`,
+      `<path class="area" d="M0 90 L80 10 L160 90"/>`,
+      `<text x="10" y="17">Demand</text>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 160, 120)).toEqual([0, 0, 0]);
+
+    const polySvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100" viewBox="0 0 160 100">`,
+      `<polyline class="area" points="0,90 80,10 160,90"/>`,
+      `</svg>`,
+    ].join("");
+    const polyResult = await rasterizeInlineSvgToPng(polySvg);
+    expect(polyResult).not.toBeNull();
+    if (polyResult === null) return;
+    expect(readPixelRgb(decodeRgbaPng(polyResult.bytes), 160, 120)).toEqual([
+      0, 0, 0,
+    ]);
+  });
 });

@@ -4664,10 +4664,27 @@ function isReadableOnWhite(color: string): boolean {
   return luminance < 0.85;
 }
 
-function isOpenPathElement(el: CssDomElement): boolean {
+const SVG_PATH_NUM_SOURCE =
+  "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?";
+
+const SVG_SINGLE_LINE_PATH_RE = new RegExp(
+  `^[Mm][\\s,]*(?:${SVG_PATH_NUM_SOURCE})(?:[\\s,]+|(?=[+-]))(?:${SVG_PATH_NUM_SOURCE})(?:(?:[\\s,]*[Ll][\\s,]*(?:${SVG_PATH_NUM_SOURCE})(?:[\\s,]+|(?=[+-]))(?:${SVG_PATH_NUM_SOURCE}))|(?:[\\s,]*[HhVv][\\s,]*(?:${SVG_PATH_NUM_SOURCE}))|(?:(?:[\\s,]+|(?=[+-]))(?:${SVG_PATH_NUM_SOURCE})(?:[\\s,]+|(?=[+-]))(?:${SVG_PATH_NUM_SOURCE})))$`,
+);
+
+function isZeroAreaLinePathElement(el: CssDomElement): boolean {
   const d = el.getAttribute("d")?.trim();
   if (d === undefined || d.length === 0) return false;
-  return !/[zZ]\s*$/.test(d);
+  return SVG_SINGLE_LINE_PATH_RE.test(d);
+}
+
+const SVG_NUMBER_TOKEN_RE =
+  /[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/g;
+
+function isZeroAreaPolylineElement(el: CssDomElement): boolean {
+  const points = el.getAttribute("points")?.trim();
+  if (points === undefined || points.length === 0) return false;
+  const matches = points.match(SVG_NUMBER_TOKEN_RE);
+  return matches !== null && matches.length === 4;
 }
 
 function hasUsableColorAttr(value: string | null): boolean {
@@ -5110,8 +5127,8 @@ function resolveSvgTreeRecursive(
       });
     } else if (
       (tag === "line" ||
-        tag === "polyline" ||
-        (tag === "path" && isOpenPathElement(origEl))) &&
+        (tag === "polyline" && isZeroAreaPolylineElement(origEl)) ||
+        (tag === "path" && isZeroAreaLinePathElement(origEl))) &&
       effectiveFill === null &&
       effectiveStroke === null
     ) {
