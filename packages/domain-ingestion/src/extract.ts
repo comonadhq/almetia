@@ -5570,7 +5570,13 @@ function isEmptyDd(dd: CleanupDomElement): boolean {
 }
 
 const DATE_VALUE_TEXT_RE =
-  /(?:^|\b)(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)?\d{2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:\d{1,2}\b|(?:19|20)\d{2}\b)|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|today|yesterday|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)(?:\b|$)/i;
+  /^\s*(?:(?:published|updated|posted|edited|modified|created|last\s+updated)(?:\s+on)?[:\s]+)?(?:(?:mon|tue(?:s)?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\.?,?\s+)?(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)?\d{2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:\d{1,2}(?:st|nd|rd|th)?(?:,?\s+(?:19|20)\d{2})?|(?:19|20)\d{2})|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:,?\s+(?:19|20)\d{2})?|today|yesterday|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)(?:(?:[T\s,]+|\s+at\s+)\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT|[A-Z]{2,4}T))?)?\s*$/i;
+
+const AUTHOR_HANDLE_RE = /^@[\p{L}\p{N}._-]{2,}$/u;
+const AUTHOR_SINGLE_LINKED_NAME_RE = /^[\p{Lu}][\p{Ll}'’.-]+$/u;
+const AUTHOR_INITIAL_TOKEN_RE = /^[\p{Lu}]\.?$/u;
+const AUTHOR_PROPER_WORD_RE = /^[\p{Lu}][\p{L}'’.-]*\p{Ll}[\p{L}'’.-]*$/u;
+const TECHNICAL_MARKUP_SELECTOR = "code, kbd, samp, var, dfn";
 
 const AUTHOR_NAME_PARTICLES = new Set([
   "de",
@@ -5610,18 +5616,23 @@ function isLikelyAuthorMetadataDd(
   if (tokens.length === 0 || tokens.length > 6) return false;
   if (tokens.length === 1) {
     const only = tokens[0] ?? "";
+    if (AUTHOR_HANDLE_RE.test(only)) {
+      return true;
+    }
     return (
-      only.startsWith("@") ||
-      /^[\p{Lu}]/u.test(only) ||
-      dd.querySelector("a[href]") !== null
+      dd.querySelector("a[href]") !== null &&
+      AUTHOR_SINGLE_LINKED_NAME_RE.test(only)
     );
   }
-  let sawCapitalized = false;
+  let sawNamedWord = false;
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i] ?? "";
     const lower = tok.toLowerCase();
-    if (tok.startsWith("@") || /^[\p{Lu}]/u.test(tok)) {
-      sawCapitalized = true;
+    if (AUTHOR_HANDLE_RE.test(tok) || AUTHOR_PROPER_WORD_RE.test(tok)) {
+      sawNamedWord = true;
+      continue;
+    }
+    if (AUTHOR_INITIAL_TOKEN_RE.test(tok)) {
       continue;
     }
     if (i > 0 && i < tokens.length - 1 && AUTHOR_NAME_PARTICLES.has(lower)) {
@@ -5632,7 +5643,7 @@ function isLikelyAuthorMetadataDd(
     }
     return false;
   }
-  return sawCapitalized;
+  return sawNamedWord;
 }
 
 type DlMetadataGroupKind = "share" | "date" | "author" | "other";
@@ -5657,7 +5668,7 @@ function isMetadataValueDd(
   }
   if (
     dd.querySelector(
-      "p, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6",
+      "p, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6, code, kbd, samp, var, dfn, dl, figure",
     ) !== null
   ) {
     return false;
@@ -5751,11 +5762,14 @@ function parseDlGroups(dl: CleanupDomElement): readonly DlGroup[] | null {
 
 function extractAuthorFromDlGroups(groups: readonly DlGroup[]): string | null {
   for (const group of groups) {
-    const hasAuthorLabel = group.dts.some((dt) =>
-      AUTHOR_DL_LABELS.has(normalizeDlLabel(dt)),
+    const hasAuthorLabel = group.dts.some(
+      (dt) =>
+        dt.querySelector(TECHNICAL_MARKUP_SELECTOR) === null &&
+        AUTHOR_DL_LABELS.has(normalizeDlLabel(dt)),
     );
     if (!hasAuthorLabel) continue;
     for (const dd of group.dds) {
+      if (!isMetadataValueDd(dd, "author")) continue;
       const authorText = inspectDdContent(dd, false).visibleText;
       if (authorText.length > 0 && authorText.length <= 120) {
         return authorText;
@@ -5997,7 +6011,11 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
           : isAuthorGroup
             ? "author"
             : "other";
+      const hasTechnicalDt = group.dts.some(
+        (dt) => dt.querySelector(TECHNICAL_MARKUP_SELECTOR) !== null,
+      );
       if (
+        hasTechnicalDt ||
         labels.length === 0 ||
         !labels.every((label) => METADATA_DL_LABELS.has(label))
       ) {
@@ -6044,10 +6062,15 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
     let removedCount = 0;
     for (const group of groups) {
       const labels = group.dts.map(normalizeDlLabel);
+      const hasTechnicalDt = group.dts.some(
+        (dt) => dt.querySelector(TECHNICAL_MARKUP_SELECTOR) !== null,
+      );
       const isShareGroup =
+        !hasTechnicalDt &&
         labels.length > 0 &&
         labels.every((label) => SHARE_DL_LABELS.has(label));
       const isMetadataGroup =
+        !hasTechnicalDt &&
         labels.length > 0 &&
         labels.every((label) => METADATA_DL_LABELS.has(label));
       const allDdsShare =

@@ -6797,4 +6797,128 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("MovedChildRTL");
     expect(doc.sanitizedHtml).not.toContain("MovedChildRTL");
   });
+
+  test("preserves trailing glossary inline-code, acronym, and prose-date entries beside a share button [criterion:BUG-178-2]", async () => {
+    const codeAuthorHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Author</dt><dd><code>UUID</code></dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const codeAuthorDoc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html: codeAuthorHtml,
+    });
+    expect(codeAuthorDoc.author).toBeNull();
+    expect(codeAuthorDoc.markdown).toContain("Author");
+    expect(codeAuthorDoc.markdown).toContain("UUID");
+    expect(codeAuthorDoc.sanitizedHtml).toContain("Author");
+    expect(codeAuthorDoc.sanitizedHtml).toContain("UUID");
+    expect(codeAuthorDoc.markdown).not.toContain("Copy link");
+
+    const codeDateHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Date</dt><dd><code>2026-12-10</code></dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const codeDateDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-date",
+      html: codeDateHtml,
+    });
+    expect(codeDateDoc.markdown).toContain("Date");
+    expect(codeDateDoc.markdown).toContain("2026-12-10");
+    expect(codeDateDoc.sanitizedHtml).toContain("Date");
+    expect(codeDateDoc.sanitizedHtml).toContain("2026-12-10");
+    expect(codeDateDoc.markdown).not.toContain("Copy link");
+
+    const plainAcronymHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Author</dt><dd>UUID</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const plainAcronymDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-acronym",
+      html: plainAcronymHtml,
+    });
+    expect(plainAcronymDoc.author).toBeNull();
+    expect(plainAcronymDoc.markdown).toContain("Author");
+    expect(plainAcronymDoc.markdown).toContain("UUID");
+    expect(plainAcronymDoc.markdown).not.toContain("Copy link");
+
+    const proseDateHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Date</dt><dd>ISO 8601 format like 2026-12-10</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const proseDateDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-prose-date",
+      html: proseDateHtml,
+    });
+    expect(proseDateDoc.markdown).toContain("Date");
+    expect(proseDateDoc.markdown).toContain("ISO 8601 format like 2026-12-10");
+    expect(proseDateDoc.markdown).not.toContain("Copy link");
+
+    const codeDtHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt><code>Author</code></dt><dd>Ada Reader</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const codeDtDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-code-dt",
+      html: codeDtHtml,
+    });
+    expect(codeDtDoc.author).toBeNull();
+    expect(codeDtDoc.markdown).toContain("Author");
+    expect(codeDtDoc.markdown).toContain("Ada Reader");
+    expect(codeDtDoc.markdown).not.toContain("Copy link");
+  });
 });
