@@ -8,9 +8,11 @@ describe("Legal pages (/privacy and /terms) [criterion:B18-UX-BACKUP-1] [criteri
     const html = renderToStaticMarkup(PrivacyPage());
     expect(html).not.toContain("Pilot Draft Notice");
     expect(html).not.toContain("Legal Pilot Draft");
-    expect(html).toContain("Updated December 9, 2026");
+    expect(html).toContain("Updated December 10, 2026");
     expect(html).toContain("Stripe");
     expect(html).toContain("zero third-party behavioral analytics");
+    expect(html).toContain("Plausible");
+    expect(html).toContain("cookieless analytics");
     expect(html).toContain("Browser Extensions (Web Clipper)");
     expect(html).toContain("activeTab");
     expect(html).toContain("zero passive background browsing tracking");

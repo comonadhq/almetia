@@ -3,8 +3,10 @@ import { GeistMono } from "geist/font/mono";
 import { GeistSans } from "geist/font/sans";
 import type { Metadata } from "next";
 import { Newsreader } from "next/font/google";
+import { PlausibleAnalytics } from "@/components/plausible-analytics";
 import { SiteFooter } from "@/components/site-footer";
 import { SiteHeader } from "@/components/site-header";
+import { plausibleSnippetFromEnv } from "@/lib/plausible";
 import { SITE } from "@/lib/site";
 import "./globals.css";
 
@@ -49,6 +51,9 @@ export default function RootLayout({
       className={`${newsreader.variable} ${GeistSans.variable} ${GeistMono.variable}`}
       suppressHydrationWarning
     >
+      <head>
+        <PlausibleAnalytics snippet={plausibleSnippetFromEnv(process.env)} />
+      </head>
       <body className="min-h-screen font-sans antialiased">
         <ThemePreferences>
           <SiteHeader />
