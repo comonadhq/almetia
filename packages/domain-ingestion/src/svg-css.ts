@@ -3259,8 +3259,18 @@ function parseCssDeclarations(
     );
     if (parsedImportant === null) continue;
     const important = parsedImportant.important;
+    if (rawName.startsWith("--")) {
+      if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {
+        decls.push({
+          name: rawName,
+          value: parsedImportant.value,
+          important,
+          isCustom: true,
+        });
+      }
+      continue;
+    }
     if (allowedProperties !== undefined) {
-      if (rawName.startsWith("--")) continue;
       const lowerAllowedName = rawName.toLowerCase();
       if (!allowedProperties.has(lowerAllowedName)) continue;
       const normalizedAllowedVal = unescapeCssIdentCharsOutsideStrings(
@@ -3278,17 +3288,6 @@ function parseCssDeclarations(
         important,
         isCustom: false,
       });
-      continue;
-    }
-    if (rawName.startsWith("--")) {
-      if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {
-        decls.push({
-          name: rawName,
-          value: parsedImportant.value,
-          important,
-          isCustom: true,
-        });
-      }
       continue;
     }
     const lowerName = rawName.toLowerCase();
@@ -3833,7 +3832,7 @@ export function parsePagePositionStylesheet(
 
   return {
     rules: state.rules,
-    ancestorRules: [],
+    ancestorRules: state.rules.filter((rule) => rule.hasAncestorRelevantProp),
     nextOrder: state.nextOrder,
     layerTree: state.layerTree,
     parsedStyleElements,
@@ -3843,7 +3842,9 @@ export function parsePagePositionStylesheet(
 export function resolveElementCssPosition(
   el: CssDomElement,
   sheet: ParsedSvgStylesheet,
+  depth = 0,
 ): string | null {
+  if (depth > 32) return null;
   if (
     sheet.rules.length === 0 &&
     (el.getAttribute("style") ?? "").trim().length === 0
@@ -3856,10 +3857,45 @@ export function resolveElementCssPosition(
     false,
     POSITION_CASCADE_PROPERTIES,
   );
-  const raw = cascaded.svgProps.get("position");
+  let raw = cascaded.svgProps.get("position");
   if (raw === undefined) return null;
+  let cameFromVar = false;
+  if (/var\(/i.test(raw)) {
+    cameFromVar = true;
+    const ancestors: CssDomElement[] = [];
+    let cursor = el.parentElement;
+    while (cursor !== null) {
+      ancestors.push(cursor);
+      cursor = cursor.parentElement;
+    }
+    ancestors.reverse();
+    let vars = new Map<string, string>();
+    for (const anc of ancestors) {
+      const ancCascaded = cascadeElementDeclarations(
+        anc,
+        sheet.ancestorRules,
+        true,
+        POSITION_CASCADE_PROPERTIES,
+      );
+      vars = computeElementCustomProperties(vars, ancCascaded.customProps);
+    }
+    vars = computeElementCustomProperties(vars, cascaded.customProps);
+    const expanded = resolveVarFunctions(raw, vars, 0, new Set());
+    if (expanded.unresolvedVarName !== null) {
+      return "static";
+    }
+    raw = unescapeCssIdentCharsOutsideStrings(expanded.value);
+  }
   const lower = raw.trim().toLowerCase();
-  if (lower === "initial" || lower === "unset") return "static";
+  if (lower === "initial" || lower === "unset" || lower === "revert") {
+    return "static";
+  }
+  if (lower === "inherit") {
+    return el.parentElement !== null
+      ? (resolveElementCssPosition(el.parentElement, sheet, depth + 1) ??
+          "static")
+      : "static";
+  }
   if (
     lower === "static" ||
     lower === "relative" ||
@@ -3869,7 +3905,7 @@ export function resolveElementCssPosition(
   ) {
     return lower;
   }
-  return null;
+  return cameFromVar ? "static" : null;
 }
 
 export function parsePageSvgStylesheets(

@@ -6216,4 +6216,56 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("Floating A");
     expect(doc.markdown).not.toContain("Floating B");
   });
+
+  test("resolves CSS var() custom properties and fallbacks for canvas caption position rules [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Caption Variable Position</title>
+          <style>
+            :root { --caption-position: static; }
+            .labels-from-var { position: var(--caption-position); }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Caption Variable Position</h1>
+            <p>First article paragraph describing CSS variable driven layout rules.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels labels-from-var"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" style="position: var(--absent, static)"><span>Fallback</span><span>Static</span></div>
+            </div>
+            <div style="--flow-pos: static">
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" style="position: var(--flow-pos)"><span>Inline</span><span>Inherited</span></div>
+            </div>
+            <div style="--chip-pos: absolute">
+              <canvas aria-hidden="true"></canvas>
+              <span style="position: var(--chip-pos)">DynamicChip</span>
+            </div>
+            <div style="position: static">
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" style="position: inherit"><span>Inherit</span><span>Static</span></div>
+            </div>
+            <p>Closing paragraph verifying variable-resolved positions match browser flow.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-caption-var-position",
+      html,
+    });
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.sanitizedHtml).toContain("Inter");
+    expect(doc.markdown).toContain("FallbackStatic");
+    expect(doc.markdown).toContain("InlineInherited");
+    expect(doc.markdown).toContain("InheritStatic");
+    expect(doc.markdown).not.toContain("DynamicChip");
+    expect(doc.sanitizedHtml).not.toContain("DynamicChip");
+  });
 });
