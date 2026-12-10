@@ -1413,6 +1413,26 @@ function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
   return foundVar;
 }
 
+const FONT_SHORTHAND_LONGHANDS = [
+  "font-style",
+  "font-variant",
+  "font-weight",
+  "font-stretch",
+  "font-size",
+  "font-family",
+] as const;
+
+const FONT_SHORTHAND_LONGHAND_SET = new Set<string>(FONT_SHORTHAND_LONGHANDS);
+
+const FONT_INITIAL_VALUES: Readonly<Record<string, string>> = {
+  "font-style": "normal",
+  "font-variant": "normal",
+  "font-weight": "normal",
+  "font-stretch": "normal",
+  "font-size": "16px",
+  "font-family": "serif",
+};
+
 const FONT_SYSTEM_KEYWORDS = new Set([
   "caption",
   "icon",
@@ -2134,6 +2154,18 @@ function parseCssDeclarations(
           important,
           isCustom: false,
         });
+        continue;
+      }
+      const lowerVal = rawValue.toLowerCase();
+      if (CSS_WIDE_KEYWORDS.has(lowerVal)) {
+        for (const propName of FONT_SHORTHAND_LONGHANDS) {
+          decls.push({
+            name: propName,
+            value: lowerVal,
+            important,
+            isCustom: false,
+          });
+        }
         continue;
       }
       const expandedFont = expandFontShorthand(rawValue);
@@ -3538,14 +3570,40 @@ function expandDynamicFontShorthand(
   svgEntries: ReadonlyMap<string, CascadedValue>,
   vars: ReadonlyMap<string, string>,
   onlyFontSize: boolean,
-): ReadonlyMap<string, string> {
-  const expandedProps = new Map<string, string>();
+): {
+  readonly overrides: ReadonlyMap<string, string>;
+  readonly cleared: ReadonlySet<string>;
+} {
+  const overrides = new Map<string, string>();
+  const cleared = new Set<string>();
   const fontEntry = svgEntries.get("font");
-  if (fontEntry === undefined) return expandedProps;
+  if (fontEntry === undefined) return { overrides, cleared };
   const resolvedFont = resolveVarFunctions(fontEntry.value, vars, 0, new Set());
-  if (resolvedFont.unresolvedVarName !== null) return expandedProps;
-  const longhands = expandFontShorthand(resolvedFont.value);
-  if (longhands === null) return expandedProps;
+  let longhands: readonly (readonly [string, string])[] | null = null;
+  if (resolvedFont.unresolvedVarName === null) {
+    const trimmedResolved = resolvedFont.value.trim();
+    const lowerResolved = trimmedResolved.toLowerCase();
+    if (CSS_WIDE_KEYWORDS.has(lowerResolved)) {
+      longhands = FONT_SHORTHAND_LONGHANDS.map(
+        (propName) => [propName, lowerResolved] as const,
+      );
+    } else {
+      longhands = expandFontShorthand(trimmedResolved);
+    }
+  }
+  if (longhands === null) {
+    for (const propName of FONT_SHORTHAND_LONGHANDS) {
+      if (onlyFontSize && propName !== "font-size") continue;
+      const existing = svgEntries.get(propName);
+      if (
+        existing === undefined ||
+        compareCascadePriority(fontEntry.priority, existing.priority) > 0
+      ) {
+        cleared.add(propName);
+      }
+    }
+    return { overrides, cleared };
+  }
   for (const [propName, propValue] of longhands) {
     if (onlyFontSize && propName !== "font-size") continue;
     const existing = svgEntries.get(propName);
@@ -3553,10 +3611,10 @@ function expandDynamicFontShorthand(
       existing === undefined ||
       compareCascadePriority(fontEntry.priority, existing.priority) > 0
     ) {
-      expandedProps.set(propName, propValue);
+      overrides.set(propName, propValue);
     }
   }
-  return expandedProps;
+  return { overrides, cleared };
 }
 
 function isReadableOnWhite(color: string): boolean {
@@ -3735,16 +3793,40 @@ function resolveSvgTreeRecursive(
     if (propName === "font") continue;
     effectiveSvgProps.set(propName, rawVal);
   }
-  for (const [propName, rawVal] of expandDynamicFontShorthand(
+  const dynamicFont = expandDynamicFontShorthand(
     cascaded.svgEntries,
     elVars,
     false,
-  ).entries()) {
+  );
+  const clearedFontProps = new Set<string>(dynamicFont.cleared);
+  for (const clearedProp of dynamicFont.cleared) {
+    effectiveSvgProps.delete(clearedProp);
+  }
+  for (const [propName, rawVal] of dynamicFont.overrides.entries()) {
     effectiveSvgProps.set(propName, rawVal);
   }
 
   const resolvedSvgProps = new Map<string, string>();
   for (const [propName, rawVal] of effectiveSvgProps.entries()) {
+    if (FONT_SHORTHAND_LONGHAND_SET.has(propName)) {
+      const lowerRaw = rawVal.trim().toLowerCase();
+      if (
+        lowerRaw === "inherit" ||
+        lowerRaw === "unset" ||
+        lowerRaw === "revert" ||
+        lowerRaw === "revert-layer"
+      ) {
+        clearedFontProps.add(propName);
+        continue;
+      }
+      if (lowerRaw === "initial") {
+        const initialVal = FONT_INITIAL_VALUES[propName];
+        if (initialVal !== undefined) {
+          resolvedSvgProps.set(propName, initialVal);
+        }
+        continue;
+      }
+    }
     const resolved = resolvePropertyValue(
       rawVal,
       propName,
@@ -3753,7 +3835,33 @@ function resolveSvgTreeRecursive(
       rootFontSizePx,
     );
     if (resolved !== null) {
+      if (FONT_SHORTHAND_LONGHAND_SET.has(propName)) {
+        const lowerResolved = resolved.trim().toLowerCase();
+        if (
+          lowerResolved === "inherit" ||
+          lowerResolved === "unset" ||
+          lowerResolved === "revert" ||
+          lowerResolved === "revert-layer"
+        ) {
+          clearedFontProps.add(propName);
+          continue;
+        }
+        if (lowerResolved === "initial") {
+          const initialVal = FONT_INITIAL_VALUES[propName];
+          if (initialVal !== undefined) {
+            resolvedSvgProps.set(propName, initialVal);
+          }
+          continue;
+        }
+      }
       resolvedSvgProps.set(propName, resolved);
+    } else if (FONT_SHORTHAND_LONGHAND_SET.has(propName)) {
+      clearedFontProps.add(propName);
+    }
+  }
+  for (const clearedProp of clearedFontProps) {
+    if (cloneEl.hasAttribute(clearedProp)) {
+      cloneEl.removeAttribute(clearedProp);
     }
   }
 
@@ -4176,8 +4284,10 @@ export function resolveInlineSvgMarkupInDocument(
         vars,
         true,
       );
-      const rawRootFontSize =
-        dynamicFont.get("font-size") ?? cascaded.svgProps.get("font-size");
+      const rawRootFontSize = dynamicFont.cleared.has("font-size")
+        ? undefined
+        : (dynamicFont.overrides.get("font-size") ??
+          cascaded.svgProps.get("font-size"));
       if (rawRootFontSize !== undefined) {
         const resolvedSize = resolvePropertyValue(
           rawRootFontSize,

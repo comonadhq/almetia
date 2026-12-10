@@ -1005,4 +1005,58 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 1100, 100)).toEqual([22, 163, 74]);
     expect(readPixelRgb(decoded, 1300, 100)).toEqual([37, 99, 235]);
   });
+
+  test("honors font:inherit, resets superseded longhands on invalid computed font var(), and ignores parse-invalid font shorthands", async () => {
+    const renderVariant = async (
+      textAttrs: string,
+      extraStyle = "",
+    ): Promise<Uint8Array> => {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">${extraStyle}<g style="font-size:12px"><text x="10" y="55" ${textAttrs}>Hello</text></g></svg>`;
+      const res = await rasterizeInlineSvgToPng(svg);
+      if (res === null) {
+        throw new Error("Expected SVG rasterization result");
+      }
+      return res.bytes;
+    };
+
+    const control12 = await renderVariant("");
+    const control32 = await renderVariant(`style="font-size:32px"`);
+    expect(Buffer.compare(control12, control32)).not.toBe(0);
+
+    const fontInherit = await renderVariant(
+      `style="font-size:32px; font:inherit"`,
+    );
+    expect(Buffer.compare(fontInherit, control12)).toBe(0);
+
+    const fontInheritOverAttr = await renderVariant(
+      `font-size="32" style="font:inherit"`,
+    );
+    expect(Buffer.compare(fontInheritOverAttr, control12)).toBe(0);
+
+    const fontVarMissing = await renderVariant(
+      `style="font-size:32px; font:var(--missing)"`,
+    );
+    expect(Buffer.compare(fontVarMissing, control12)).toBe(0);
+
+    const fontVarInvalid = await renderVariant(
+      `style="font-size:32px; font:var(--bad)"`,
+      `<style>:root { --bad: 12px serif,,sans-serif; }</style>`,
+    );
+    expect(Buffer.compare(fontVarInvalid, control12)).toBe(0);
+
+    const fontInvalidSyntax = await renderVariant(
+      `style="font-size:32px; font:12px serif,,sans-serif"`,
+    );
+    expect(Buffer.compare(fontInvalidSyntax, control32)).toBe(0);
+
+    const fontVarBeforeLonghand = await renderVariant(
+      `style="font:var(--missing); font-size:32px"`,
+    );
+    expect(Buffer.compare(fontVarBeforeLonghand, control32)).toBe(0);
+
+    const importantBeatsInherit = await renderVariant(
+      `style="font-size:32px !important; font:inherit"`,
+    );
+    expect(Buffer.compare(importantBeatsInherit, control32)).toBe(0);
+  });
 });
