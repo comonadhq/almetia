@@ -4468,18 +4468,27 @@ function inspectDdContent(
     if (node.nodeType !== 1) return;
     const tag = (node.tagName ?? "").toLowerCase();
     const ariaHidden = node.getAttribute?.("aria-hidden") === "true";
+    const hiddenAttr =
+      node.getAttribute?.("hidden") !== null &&
+      node.getAttribute?.("hidden") !== undefined;
     const roleStatus =
       (node.getAttribute?.("role") ?? "").toLowerCase() === "status";
-    const nextHidden =
-      insideHidden || ariaHidden || roleStatus || tag === "svg";
+    const elementHidden =
+      insideHidden || ariaHidden || hiddenAttr || roleStatus;
+    const nextHidden = elementHidden || tag === "svg";
     const shareNode = isShareElement(node, insideShare || withinShareLabel);
     if (shareNode) {
       hasShareSignal = true;
     }
     const nextShare = insideShare || shareNode;
     if (
-      !nextHidden &&
-      (tag === "img" || tag === "picture" || tag === "video" || tag === "audio")
+      !elementHidden &&
+      !nextShare &&
+      (tag === "img" ||
+        tag === "picture" ||
+        tag === "video" ||
+        tag === "audio" ||
+        tag === "svg")
     ) {
       hasVisibleMedia = true;
     }
@@ -4504,7 +4513,11 @@ function isShareControlDd(
   withinShareLabel: boolean,
 ): boolean {
   const info = inspectDdContent(dd, withinShareLabel);
-  return info.hasShareSignal && info.nonShareText.length === 0;
+  return (
+    info.hasShareSignal &&
+    info.nonShareText.length === 0 &&
+    !info.hasVisibleMedia
+  );
 }
 
 function isEmptyDd(dd: CleanupDomElement): boolean {
@@ -4521,11 +4534,15 @@ function isMetadataValueDd(
   withinShareLabel: boolean,
 ): boolean {
   const info = inspectDdContent(dd, withinShareLabel);
-  if (info.hasShareSignal && info.nonShareText.length === 0) {
+  if (
+    info.hasShareSignal &&
+    info.nonShareText.length === 0 &&
+    !info.hasVisibleMedia
+  ) {
     return true;
   }
-  if (info.visibleText.length === 0 && !info.hasVisibleMedia) {
-    return true;
+  if (info.visibleText.length === 0) {
+    return !info.hasVisibleMedia;
   }
   if (dd.querySelector("time") !== null && info.visibleText.length <= 80) {
     return true;

@@ -5344,4 +5344,54 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("Ada Reader");
     expect(doc.markdown).toContain("First body paragraph");
   });
+
+  test("preserves visible inline SVG diagrams inside metadata-labeled dd elements while stripping hidden icon SVGs and share icon buttons [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Diagram Definition List</title></head>
+        <body>
+          <article>
+            <h1>Diagram Definition List</h1>
+            <p>Each taxonomy level is illustrated directly inside the specification definition list below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>
+                <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80" aria-label="Category taxonomy diagram">
+                  <rect width="120" height="80" fill="#2563eb" />
+                </svg>
+              </dd>
+              <dt>Published</dt>
+              <dd>
+                <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+                  <path d="M0 0h16v16z" />
+                </svg>
+              </dd>
+              <dt>Share</dt>
+              <dd>
+                <button aria-label="Copy link">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+                    <path d="M0 0h16v16z" />
+                  </svg>
+                </button>
+              </dd>
+            </dl>
+            <p>Downstream renderers display each diagram alongside the surrounding prose.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/diagram-dl",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(1);
+    expect(doc.markdown).toContain("Category");
+    expect(doc.markdown).toMatch(
+      /!\[Category taxonomy diagram\]\(almetia-inline-media:svg-[0-9a-f]+\)/,
+    );
+    expect(doc.markdown).not.toContain("Published");
+    expect(doc.markdown).not.toContain("Share");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
 });
