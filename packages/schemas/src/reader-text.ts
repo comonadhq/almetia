@@ -3747,6 +3747,269 @@ function containsListItemFenceLine(text: string): boolean {
   return false;
 }
 
+function stripIndentColumnsWithOffset(
+  line: string,
+  maxColumns: number,
+): {
+  readonly text: string;
+  readonly rawContentStartIdx: number;
+  readonly leadingExpandedSpaces: number;
+} {
+  if (maxColumns <= 0) {
+    return { text: line, rawContentStartIdx: 0, leadingExpandedSpaces: 0 };
+  }
+  let col = 0;
+  let idx = 0;
+  while (idx < line.length && col < maxColumns) {
+    const ch = line[idx];
+    if (ch === " ") {
+      col += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const nextCol = col + (4 - (col % 4));
+      if (nextCol > maxColumns) {
+        const leadingExpandedSpaces = nextCol - maxColumns;
+        return {
+          text: " ".repeat(leadingExpandedSpaces) + line.slice(idx + 1),
+          rawContentStartIdx: idx + 1,
+          leadingExpandedSpaces,
+        };
+      }
+      col = nextCol;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return {
+    text: line.slice(idx),
+    rawContentStartIdx: idx,
+    leadingExpandedSpaces: 0,
+  };
+}
+
+function mapTrappedFenceBlockRange(
+  blockText: string,
+  projectedText: string,
+  localStart: number,
+  localEnd: number,
+): { readonly start: number; readonly end: number } | null {
+  interface BlockLineInfo {
+    readonly text: string;
+    readonly start: number;
+    readonly end: number;
+  }
+
+  const lineInfos: BlockLineInfo[] = [];
+  let offset = 0;
+  while (offset <= blockText.length) {
+    const nl = blockText.indexOf("\n", offset);
+    const end = nl === -1 ? blockText.length : nl;
+    lineInfos.push({ text: blockText.slice(offset, end), start: offset, end });
+    if (nl === -1) {
+      break;
+    }
+    offset = nl + 1;
+  }
+
+  let projCursor = 0;
+  let mappedStart = Number.POSITIVE_INFINITY;
+  let mappedEnd = -1;
+  const recordMapped = (start: number, end: number): void => {
+    if (end <= start) {
+      return;
+    }
+    if (start < mappedStart) {
+      mappedStart = start;
+    }
+    if (end > mappedEnd) {
+      mappedEnd = end;
+    }
+  };
+
+  let lineIdx = 0;
+  let hasOpenParagraph = false;
+  while (lineIdx < lineInfos.length) {
+    const info = lineInfos[lineIdx];
+    if (info === undefined) {
+      break;
+    }
+    const listFence =
+      indentColumnWidth(info.text) <= 3
+        ? matchListItemFence(info.text, hasOpenParagraph)
+        : null;
+    if (listFence !== null) {
+      hasOpenParagraph = false;
+      interface CodeLineMap {
+        readonly rawStart: number;
+        readonly rawEnd: number;
+        readonly rawContentStart: number;
+        readonly leadingExpandedSpaces: number;
+        readonly strippedText: string;
+      }
+      const codeEntries: CodeLineMap[] = [];
+      let cursor = lineIdx + 1;
+      while (cursor < lineInfos.length) {
+        const candidateInfo = lineInfos[cursor];
+        if (candidateInfo === undefined) {
+          break;
+        }
+        const candidate = candidateInfo.text;
+        const isBlank = candidate.trim().length === 0;
+        if (
+          listFence.listContentIndent > 0 &&
+          !isBlank &&
+          indentColumnWidth(candidate) < listFence.listContentIndent
+        ) {
+          break;
+        }
+        const closerCandidate =
+          listFence.listContentIndent > 0
+            ? stripIndentColumns(candidate, listFence.listContentIndent)
+            : listFence.stripIndent >= 4
+              ? stripIndentColumns(candidate, listFence.stripIndent)
+              : candidate;
+        if (
+          isFenceCloser(
+            closerCandidate,
+            listFence.opener.fenceChar,
+            listFence.opener.fenceLen,
+          )
+        ) {
+          cursor += 1;
+          break;
+        }
+        const stripped =
+          listFence.stripIndent > 0
+            ? stripIndentColumnsWithOffset(candidate, listFence.stripIndent)
+            : {
+                text: candidate,
+                rawContentStartIdx: 0,
+                leadingExpandedSpaces: 0,
+              };
+        const strippedText =
+          listFence.stripIndent > 0 && isBlank ? "" : stripped.text;
+        codeEntries.push({
+          rawStart: candidateInfo.start,
+          rawEnd: candidateInfo.end,
+          rawContentStart: candidateInfo.start + stripped.rawContentStartIdx,
+          leadingExpandedSpaces:
+            listFence.stripIndent > 0 && isBlank
+              ? 0
+              : stripped.leadingExpandedSpaces,
+          strippedText,
+        });
+        cursor += 1;
+      }
+      const codeText = codeEntries
+        .map((entry) => entry.strippedText)
+        .join("\n")
+        .trimEnd();
+      if (codeText.length > 0) {
+        const codeOutStart = projectedText.indexOf(codeText, projCursor);
+        if (codeOutStart !== -1) {
+          const codeOutEnd = codeOutStart + codeText.length;
+          projCursor = codeOutEnd;
+          let lineOutOffset = codeOutStart;
+          for (const entry of codeEntries) {
+            const lineOutStart = Math.min(codeOutEnd, lineOutOffset);
+            const lineOutEnd = Math.min(
+              codeOutEnd,
+              lineOutOffset + entry.strippedText.length,
+            );
+            if (localStart < entry.rawEnd && localEnd > entry.rawStart) {
+              const ovStart = Math.max(localStart, entry.rawStart);
+              const ovEnd = Math.min(localEnd, entry.rawEnd);
+              const mStart =
+                ovStart <= entry.rawContentStart
+                  ? lineOutStart
+                  : Math.min(
+                      lineOutEnd,
+                      lineOutStart +
+                        entry.leadingExpandedSpaces +
+                        (ovStart - entry.rawContentStart),
+                    );
+              const mEnd =
+                ovEnd <= entry.rawContentStart
+                  ? entry.leadingExpandedSpaces > 0
+                    ? Math.min(
+                        lineOutEnd,
+                        lineOutStart + entry.leadingExpandedSpaces,
+                      )
+                    : lineOutStart
+                  : Math.min(
+                      lineOutEnd,
+                      lineOutStart +
+                        entry.leadingExpandedSpaces +
+                        (ovEnd - entry.rawContentStart),
+                    );
+              recordMapped(mStart, mEnd);
+            }
+            lineOutOffset += entry.strippedText.length + 1;
+          }
+        }
+      }
+      lineIdx = cursor;
+      continue;
+    }
+
+    const segStartIdx = lineIdx;
+    while (lineIdx < lineInfos.length) {
+      const segInfo = lineInfos[lineIdx];
+      if (segInfo === undefined) {
+        break;
+      }
+      if (
+        lineIdx > segStartIdx &&
+        indentColumnWidth(segInfo.text) <= 3 &&
+        matchListItemFence(segInfo.text, hasOpenParagraph) !== null
+      ) {
+        break;
+      }
+      hasOpenParagraph = segInfo.text.trim().length > 0;
+      lineIdx += 1;
+    }
+    const segFirst = lineInfos[segStartIdx];
+    const segLast = lineInfos[lineIdx - 1];
+    if (segFirst === undefined || segLast === undefined) {
+      continue;
+    }
+    const segSrcStart = segFirst.start;
+    const segSrcEnd = segLast.end;
+    const segText = blockText.slice(segSrcStart, segSrcEnd);
+    const segProjected = projectMarkdownToReaderText(segText).plainText;
+    if (segProjected.length > 0) {
+      const segOutStart = projectedText.indexOf(segProjected, projCursor);
+      if (segOutStart !== -1) {
+        projCursor = segOutStart + segProjected.length;
+        if (localStart < segSrcEnd && localEnd > segSrcStart) {
+          const ovStart = Math.max(localStart, segSrcStart);
+          const ovEnd = Math.min(localEnd, segSrcEnd);
+          if (ovStart === segSrcStart && ovEnd === segSrcEnd) {
+            recordMapped(segOutStart, segOutStart + segProjected.length);
+          } else {
+            const ovProjected = projectMarkdownToReaderText(
+              blockText.slice(ovStart, ovEnd),
+            ).plainText;
+            const foundIdx =
+              ovProjected.length > 0 ? segProjected.indexOf(ovProjected) : -1;
+            if (foundIdx !== -1) {
+              recordMapped(
+                segOutStart + foundIdx,
+                segOutStart + foundIdx + ovProjected.length,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return mappedEnd > mappedStart
+    ? { start: mappedStart, end: mappedEnd }
+    : null;
+}
+
 function stripLegacyFenceOpenersFromAnchor(
   anchor: HighlightAnchor,
   plainText: string,
@@ -3881,55 +4144,17 @@ function stripLegacyFenceOpenersFromAnchor(
             mappedStart = outStart;
             mappedEnd = outStart + outputText.length;
           } else {
-            let localStart = overlapStart - block.start;
-            let localEnd = overlapEnd - block.start;
-            const startLineBegin =
-              block.text.lastIndexOf("\n", Math.max(0, localStart - 1)) + 1;
-            const startLineEndIdx = block.text.indexOf("\n", localStart);
-            const startLineEnd =
-              startLineEndIdx === -1 ? block.text.length : startLineEndIdx;
-            const startFullLine = block.text.slice(
-              startLineBegin,
-              startLineEnd,
+            const mappedRange = mapTrappedFenceBlockRange(
+              block.text,
+              outputText,
+              overlapStart - block.start,
+              overlapEnd - block.start,
             );
-            if (
-              indentColumnWidth(startFullLine) <= 3 &&
-              matchListItemFence(startFullLine) !== null
-            ) {
-              localStart =
-                startLineEndIdx === -1
-                  ? block.text.length
-                  : startLineEndIdx + 1;
-            }
-            if (localEnd > localStart) {
-              const endLineBegin =
-                block.text.lastIndexOf("\n", Math.max(0, localEnd - 1)) + 1;
-              const endLineEndIdx = block.text.indexOf("\n", localEnd);
-              const endLineEnd =
-                endLineEndIdx === -1 ? block.text.length : endLineEndIdx;
-              const endFullLine = block.text.slice(endLineBegin, endLineEnd);
-              if (
-                indentColumnWidth(endFullLine) <= 3 &&
-                matchListItemFence(endFullLine) !== null
-              ) {
-                localEnd = endLineBegin;
-              }
-            }
-            if (localEnd <= localStart) {
+            if (mappedRange === null) {
               continue;
             }
-            const sliceText = block.text.slice(localStart, localEnd);
-            const sliceProjected =
-              projectMarkdownToReaderText(sliceText).plainText;
-            const foundIdx =
-              sliceProjected.length > 0
-                ? outputText.indexOf(sliceProjected)
-                : -1;
-            if (foundIdx === -1) {
-              continue;
-            }
-            mappedStart = outStart + foundIdx;
-            mappedEnd = mappedStart + sliceProjected.length;
+            mappedStart = outStart + mappedRange.start;
+            mappedEnd = outStart + mappedRange.end;
           }
         } else {
           mappedStart = outStart + (overlapStart - block.start);

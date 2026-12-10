@@ -3401,6 +3401,61 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    const partialTrappedCodeDoc = projectMarkdownToReaderText(
+      [
+        "Intro words",
+        "- ~~~sh\n  echo hello\n  ~~~",
+        "- ~~~ts\n  **world** ending\n  ~~~",
+        "After words",
+      ].join("\n\n"),
+    );
+    const partialTrappedCodeLegacyPlain =
+      "Intro words\n\n~~~sh\n\necho hello\n\n\n- ~~~ts\n  **world** ending\n\nAfter words";
+    const partialTrappedCodeIndex = createHighlightResolutionIndex(
+      partialTrappedCodeDoc.plainText,
+    );
+    for (const [selection, expectedStart, expectedEnd, expectedExact] of [
+      ["~ts\n  **world**", 25, 34, "**world**"],
+      ["**world**", 25, 34, "**world**"],
+      [
+        "echo hello\n\n\n- ~~~ts\n  **world**",
+        13,
+        34,
+        "echo hello\n\n**world**",
+      ],
+      ["echo hello\n\n\n- ~~~t", 13, 23, "echo hello"],
+      ["**world** ending\n\nAfter", 25, 48, "**world** ending\n\nAfter"],
+    ] as const) {
+      const start = partialTrappedCodeLegacyPlain.indexOf(selection);
+      const anchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: partialTrappedCodeLegacyPlain,
+        startOffset: start,
+        endOffset: start + selection.length,
+      });
+      expect(anchor.ok).toBe(true);
+      if (anchor.ok) {
+        const resolved = resolveHighlightAnchor(
+          partialTrappedCodeDoc.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+        );
+        const resolvedIdx = resolveHighlightAnchor(
+          partialTrappedCodeDoc.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+          partialTrappedCodeIndex,
+        );
+        expect(resolved.status).toBe("reanchored");
+        expect(resolvedIdx).toEqual(resolved);
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(expectedStart);
+          expect(resolved.endOffset).toBe(expectedEnd);
+          expect(resolved.exact).toBe(expectedExact);
+        }
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
