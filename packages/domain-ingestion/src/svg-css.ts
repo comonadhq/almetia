@@ -1750,13 +1750,15 @@ function hasValidCssDeclarationValue(rawVal: string): boolean {
   return parenDepth === 0 && bracketDepth === 0 && braceDepth === 0;
 }
 
+const CSS_IMPORTANT_SUFFIX_RE = /\s*!\s*important\s*$/i;
+
 function evaluateSupportsLeaf(expr: string): boolean {
   const colonIdx = findTopLevelColonIndex(expr);
   if (colonIdx <= 0) return false;
   const rawProp = expr.slice(0, colonIdx).trim();
   const afterColon = expr.slice(colonIdx + 1).trim();
-  const rawVal = afterColon.replace(/\s*!important$/i, "").trim();
-  if (/\s*!important$/i.test(rawVal)) return false;
+  const rawVal = afterColon.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
+  if (CSS_IMPORTANT_SUFFIX_RE.test(rawVal)) return false;
   if (rawProp.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
     return false;
   }
@@ -2103,9 +2105,9 @@ export function splitInlineCssDeclarations(
     const name = trimmed.slice(0, colonIdx).trim().toLowerCase();
     let value = trimmed.slice(colonIdx + 1).trim();
     let important = false;
-    if (/\s*!important\s*$/i.test(value)) {
+    if (CSS_IMPORTANT_SUFFIX_RE.test(value)) {
       important = true;
-      value = value.replace(/\s*!important\s*$/i, "").trim();
+      value = value.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
     }
     if (name.length === 0 || value.length === 0) continue;
     out.push({ name, value, important });
@@ -2129,9 +2131,9 @@ function parseCssDeclarations(
     if (rawName.length === 0) continue;
     let rawValue = trimmed.slice(colonIdx + 1).trim();
     let important = false;
-    if (/\s*!important\s*$/i.test(rawValue)) {
+    if (CSS_IMPORTANT_SUFFIX_RE.test(rawValue)) {
       important = true;
-      rawValue = rawValue.replace(/\s*!important\s*$/i, "").trim();
+      rawValue = rawValue.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
     }
     if (rawName.startsWith("--")) {
       if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {

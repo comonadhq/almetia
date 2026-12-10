@@ -4103,13 +4103,7 @@ const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
 
 const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set(["span", "div", "label"]);
 
-const OVERLAY_OFFSET_STYLE_PROPERTIES = new Set([
-  "bottom",
-  "inset",
-  "left",
-  "right",
-  "top",
-]);
+const OVERLAY_OFFSET_LONGHANDS = ["top", "right", "bottom", "left"] as const;
 
 const CSS_POSITION_KEYWORDS = new Set([
   "absolute",
@@ -4134,22 +4128,148 @@ const CSS_NOOP_STYLE_KEYWORDS = new Set([
   "unset",
 ]);
 
+function splitCssWhitespaceTokens(rawVal: string): string[] {
+  const tokens: string[] = [];
+  let start = -1;
+  let parenDepth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < rawVal.length; i += 1) {
+    const ch = rawVal[i] ?? "";
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < rawVal.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (start === -1) start = i;
+      quote = ch;
+    } else if (ch === "(") {
+      if (start === -1) start = i;
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (parenDepth === 0 && /\s/.test(ch)) {
+      if (start !== -1) {
+        tokens.push(rawVal.slice(start, i));
+        start = -1;
+      }
+    } else if (start === -1) {
+      start = i;
+    }
+  }
+  if (start !== -1) {
+    tokens.push(rawVal.slice(start));
+  }
+  return tokens;
+}
+
+function expandInsetOverlayDeclarations(
+  name: string,
+  lowerVal: string,
+): readonly (readonly [string, string])[] | null {
+  if (
+    name === "top" ||
+    name === "right" ||
+    name === "bottom" ||
+    name === "left"
+  ) {
+    return [[name, lowerVal]];
+  }
+  if (name === "inset-block-start") return [["top", lowerVal]];
+  if (name === "inset-block-end") return [["bottom", lowerVal]];
+  if (name === "inset-inline-start") return [["left", lowerVal]];
+  if (name === "inset-inline-end") return [["right", lowerVal]];
+  if (name === "inset-block" || name === "inset-inline") {
+    const [firstProp, secondProp] =
+      name === "inset-block" ? ["top", "bottom"] : ["left", "right"];
+    const tokens = splitCssWhitespaceTokens(lowerVal);
+    if (tokens.length === 1) {
+      const v = tokens[0] ?? "";
+      return [
+        [firstProp, v],
+        [secondProp, v],
+      ];
+    }
+    if (tokens.length === 2) {
+      return [
+        [firstProp, tokens[0] ?? ""],
+        [secondProp, tokens[1] ?? ""],
+      ];
+    }
+    return null;
+  }
+  if (name === "inset") {
+    const tokens = splitCssWhitespaceTokens(lowerVal);
+    if (tokens.length === 1) {
+      const v = tokens[0] ?? "";
+      return [
+        ["top", v],
+        ["right", v],
+        ["bottom", v],
+        ["left", v],
+      ];
+    }
+    if (tokens.length === 2) {
+      const v0 = tokens[0] ?? "";
+      const v1 = tokens[1] ?? "";
+      return [
+        ["top", v0],
+        ["right", v1],
+        ["bottom", v0],
+        ["left", v1],
+      ];
+    }
+    if (tokens.length === 3) {
+      const v0 = tokens[0] ?? "";
+      const v1 = tokens[1] ?? "";
+      const v2 = tokens[2] ?? "";
+      return [
+        ["top", v0],
+        ["right", v1],
+        ["bottom", v2],
+        ["left", v1],
+      ];
+    }
+    if (tokens.length === 4) {
+      return [
+        ["top", tokens[0] ?? ""],
+        ["right", tokens[1] ?? ""],
+        ["bottom", tokens[2] ?? ""],
+        ["left", tokens[3] ?? ""],
+      ];
+    }
+    return null;
+  }
+  return [[name, lowerVal]];
+}
+
 function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
   if (rawStyle === null || rawStyle.trim().length === 0) return false;
   const effective = new Map<
     string,
     { readonly value: string; readonly important: boolean }
   >();
+  const setEffective = (name: string, value: string, important: boolean) => {
+    const prev = effective.get(name);
+    if (prev !== undefined && prev.important && !important) {
+      return;
+    }
+    effective.set(name, { value, important });
+  };
+
   for (const decl of splitInlineCssDeclarations(rawStyle)) {
     const lowerVal = decl.value.toLowerCase();
     if (decl.name === "position" && !CSS_POSITION_KEYWORDS.has(lowerVal)) {
       continue;
     }
-    const prev = effective.get(decl.name);
-    if (prev !== undefined && prev.important && !decl.important) {
-      continue;
+    const expanded = expandInsetOverlayDeclarations(decl.name, lowerVal);
+    if (expanded === null) continue;
+    for (const [propName, propVal] of expanded) {
+      setEffective(propName, propVal, decl.important);
     }
-    effective.set(decl.name, { value: lowerVal, important: decl.important });
   }
 
   const effPosition = effective.get("position")?.value ?? null;
@@ -4166,16 +4286,10 @@ function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
     return false;
   }
 
-  for (const offsetProp of OVERLAY_OFFSET_STYLE_PROPERTIES) {
+  for (const offsetProp of OVERLAY_OFFSET_LONGHANDS) {
     const effVal = effective.get(offsetProp)?.value;
     if (effVal === undefined) continue;
     if (CSS_NOOP_STYLE_KEYWORDS.has(effVal)) continue;
-    if (
-      offsetProp === "inset" &&
-      effVal.split(/\s+/).every((token) => token === "auto")
-    ) {
-      continue;
-    }
     return true;
   }
   return false;

@@ -5690,4 +5690,45 @@ describe("@almetia/domain-ingestion", () => {
     expect(trailingDoc.markdown).not.toContain("Ada Reader");
     expect(trailingDoc.markdown).not.toContain("Copy link");
   });
+
+  test("handles spaced ! important and inset shorthand overrides when checking canvas overlay styles [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Inset And Important Canvas Siblings</title></head>
+        <body>
+          <article>
+            <h1>Inset And Important Canvas Siblings</h1>
+            <p>First article paragraph describing normal flow content beside decorative canvas layers.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:absolute;position:static ! important"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;top:20px;inset:auto"><span>Reset</span><span>Inset</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset:20px auto auto;top:auto"><span>Reset</span><span>Top</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset:20px 10px auto;top:auto"><span>Active</span><span>Right</span></div>
+            </div>
+            <p>Closing paragraph confirming superseded offsets keep prose while active inset offsets strip overlays.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/inset-important-canvas",
+      html,
+    });
+
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.markdown).toContain("ResetInset");
+    expect(doc.markdown).toContain("ResetTop");
+    expect(doc.markdown).not.toContain("ActiveRight");
+    expect(doc.markdown).not.toContain("Active");
+  });
 });
