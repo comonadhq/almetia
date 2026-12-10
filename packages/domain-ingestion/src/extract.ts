@@ -4498,8 +4498,58 @@ const METADATA_DL_LABELS = new Set([
   "min read",
 ]);
 
-const SHARE_INTENT_HREF_RE =
-  /(?:x\.com|twitter\.com)\/intent\/|linkedin\.com\/sharing\/|facebook\.com\/sharer|reddit\.com\/submit|news\.ycombinator\.com\/submit|bsky\.app\/intent\/compose|threads\.net\/intent\/post|mailto:\?subject=/i;
+const SHARE_INTENT_HOST_PATH_PREFIXES: readonly (readonly [
+  readonly string[],
+  readonly string[],
+])[] = [
+  [
+    [
+      "x.com",
+      "www.x.com",
+      "twitter.com",
+      "www.twitter.com",
+      "mobile.twitter.com",
+    ],
+    ["/intent/"],
+  ],
+  [["linkedin.com", "www.linkedin.com"], ["/sharing/"]],
+  [["facebook.com", "www.facebook.com", "m.facebook.com"], ["/sharer"]],
+  [["reddit.com", "www.reddit.com", "old.reddit.com"], ["/submit"]],
+  [["news.ycombinator.com"], ["/submit"]],
+  [["bsky.app"], ["/intent/compose"]],
+  [["threads.net", "www.threads.net"], ["/intent/post"]],
+];
+
+function isShareIntentHref(rawHref: string): boolean {
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0) return false;
+  if (/^mailto:\?(?:.*&)?(?:subject|body)=/i.test(trimmed)) {
+    return true;
+  }
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("//")) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed.startsWith("//") ? `https:${trimmed}` : trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+  for (const [hosts, prefixes] of SHARE_INTENT_HOST_PATH_PREFIXES) {
+    if (!hosts.includes(host)) continue;
+    for (const prefix of prefixes) {
+      if (pathname.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 const SHARE_CONTROL_ACTION_RE =
   /^\s*(?:(?:share(?:\s+(?:this(?:\s+(?:article|post|page|story|link))?|article|post|page|story|link|it|via\s+[a-z0-9.+-]+|on\s+[a-z0-9.+-]+|to\s+[a-z0-9.+-]+))?)|(?:copy(?:\s+(?:this\s+)?(?:article\s+|post\s+|page\s+)?(?:link|url|permalink))|copied(?:\s+(?:link|url))?)|(?:tweet(?:\s+this)?)|(?:post\s+(?:this\s+)?to\s+[a-z0-9.+-]+)|(?:email\s+(?:this\s+)?(?:article|post|page|link)))\s*$/i;
@@ -4771,7 +4821,7 @@ function isShareElement(
 
   if (tag === "a") {
     const href = (el.getAttribute?.("href") ?? "").trim();
-    if (SHARE_INTENT_HREF_RE.test(href)) {
+    if (isShareIntentHref(href)) {
       return (
         visibleText.length === 0 ||
         SHARE_CONTROL_ACTION_RE.test(visibleText) ||

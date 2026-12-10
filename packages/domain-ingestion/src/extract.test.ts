@@ -5980,4 +5980,32 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Memory footprint");
     expect(doc.markdown).not.toContain("Floating Badge");
   });
+
+  test("preserves local documentation links whose path mentions share-intent hostnames [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>API Endpoint Reference</title></head>
+        <body>
+          <article>
+            <h1>API Endpoint Reference</h1>
+            <p>Documentation pages sometimes mirror third-party endpoint paths inside local reference links.</p>
+            <dl>
+              <dt>API endpoint</dt>
+              <dd><a href="/docs/x.com/intent/tweet">X</a></dd>
+              <dt>Mirror link</dt>
+              <dd><a href="https://docs.example/x.com/intent/tweet">X</a></dd>
+            </dl>
+            <p>Neither link points at a live social share intent host so both entries stay intact.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/api-endpoints",
+      html,
+    });
+    expect(doc.markdown).toContain("API endpoint");
+    expect(doc.markdown).toContain("/docs/x.com/intent/tweet");
+    expect(doc.markdown).toContain("https://docs.example/x.com/intent/tweet");
+  });
 });
