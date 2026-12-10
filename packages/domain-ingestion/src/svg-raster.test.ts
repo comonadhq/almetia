@@ -1678,4 +1678,37 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(symDecoded, 120, 20)).toEqual([37, 99, 235]);
     expect(readPixelRgb(symDecoded, 120, 80)).toEqual([22, 163, 74]);
   });
+
+  test("preserves color:inherit on SVG use targets without baking defs or outer ancestor colors", async () => {
+    const defsInheritSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" role="img" width="120" height="60" viewBox="0 0 120 60">`,
+      `<title>Reference panel</title>`,
+      `<defs color="#2563eb"><rect id="chip" x="2" y="2" width="37" height="24" style="color:inherit;fill:currentColor"/></defs>`,
+      `<use href="#chip" color="#d61717"/>`,
+      `<text x="70" y="25">Key</text>`,
+      `</svg>`,
+    ].join("");
+    const defsRes = await rasterizeInlineSvgToPng(defsInheritSvg);
+    expect(defsRes).not.toBeNull();
+    if (defsRes === null) return;
+    expect(readPixelRgb(decodeRgbaPng(defsRes.bytes), 20, 20)).toEqual([
+      214, 23, 23,
+    ]);
+
+    const dualAndNestedSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60">`,
+      `<defs color="#2563eb"><g id="grp" color="#16a34a"><rect x="2" y="32" width="36" height="24" style="color:inherit;fill:currentColor"/></g></defs>`,
+      `<g color="#2563eb"><rect id="dual" x="2" y="2" width="36" height="24" style="color:inherit;fill:currentColor"/></g>`,
+      `<use href="#dual" x="50" color="#d61717"/>`,
+      `<use href="#grp" color="#d61717"/>`,
+      `</svg>`,
+    ].join("");
+    const dualRes = await rasterizeInlineSvgToPng(dualAndNestedSvg);
+    expect(dualRes).not.toBeNull();
+    if (dualRes === null) return;
+    const dualDecoded = decodeRgbaPng(dualRes.bytes);
+    expect(readPixelRgb(dualDecoded, 20, 20)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(dualDecoded, 120, 20)).toEqual([214, 23, 23]);
+    expect(readPixelRgb(dualDecoded, 20, 80)).toEqual([22, 163, 74]);
+  });
 });

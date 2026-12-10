@@ -6624,10 +6624,13 @@ function resolveSvgTreeRecursive(
     return;
   }
   const elId = (origEl.getAttribute("id") ?? "").trim();
+  const isNonRenderedDefContainer = SVG_NON_RENDERED_DEF_TAGS.has(tag);
+  const isUseTargetRoot = elId.length > 0 && useTargetIds.has(elId);
   const nextInDefOrUse =
-    inDefinitionOrUseTarget ||
-    SVG_NON_RENDERED_DEF_TAGS.has(tag) ||
-    (elId.length > 0 && useTargetIds.has(elId));
+    inDefinitionOrUseTarget || isNonRenderedDefContainer || isUseTargetRoot;
+  const effectiveInheritedColor = isUseTargetRoot ? null : inheritedColor;
+  const effectiveInheritedFill = isUseTargetRoot ? null : inheritedFill;
+  const effectiveInheritedStroke = isUseTargetRoot ? null : inheritedStroke;
 
   const cascaded = cascadeElementDeclarations(origEl, rules, false);
   const elVars = computeElementCustomProperties(
@@ -6654,8 +6657,8 @@ function resolveSvgTreeRecursive(
   }
 
   const inheritedColorRgba =
-    (inheritedColor !== null
-      ? parseColorToRgba(inheritedColor, DEFAULT_CURRENT_COLOR_RGBA)
+    (effectiveInheritedColor !== null
+      ? parseColorToRgba(effectiveInheritedColor, DEFAULT_CURRENT_COLOR_RGBA)
       : null) ?? DEFAULT_CURRENT_COLOR_RGBA;
 
   const resolvedSvgProps = new Map<string, string>();
@@ -6673,7 +6676,7 @@ function resolveSvgTreeRecursive(
     if (resolvedOwnColor !== null) {
       const normalizedOwnColor = normalizeElementColorValue(
         resolvedOwnColor,
-        inheritedColor,
+        effectiveInheritedColor,
       );
       if (normalizedOwnColor !== null) {
         resolvedSvgProps.set("color", normalizedOwnColor);
@@ -6693,7 +6696,7 @@ function resolveSvgTreeRecursive(
     if (rawAttr === null || rawAttr.trim().length === 0) continue;
     const normalizedAttrKeyword = normalizeElementColorValue(
       rawAttr,
-      inheritedColor,
+      effectiveInheritedColor,
     );
     if (normalizedAttrKeyword !== rawAttr) {
       if (normalizedAttrKeyword !== null) {
@@ -6719,7 +6722,7 @@ function resolveSvgTreeRecursive(
       if (resolvedAttr !== null) {
         const normalizedResolved = normalizeElementColorValue(
           resolvedAttr,
-          inheritedColor,
+          effectiveInheritedColor,
         );
         if (normalizedResolved !== null) {
           cloneEl.setAttribute(attrName, normalizedResolved);
@@ -6736,7 +6739,7 @@ function resolveSvgTreeRecursive(
   const effectiveOwnColorStr =
     resolvedSvgProps.get("color") ??
     (hasUsableColorAttr(initialAttrColor) ? initialAttrColor : null) ??
-    inheritedColor;
+    effectiveInheritedColor;
   const elementCurrentColorRgba =
     (effectiveOwnColorStr !== null
       ? parseColorToRgba(effectiveOwnColorStr, inheritedColorRgba)
@@ -6839,11 +6842,11 @@ function resolveSvgTreeRecursive(
   const effectiveFill =
     resolvedSvgProps.get("fill") ??
     (hasUsableColorAttr(attrFill) ? attrFill : null) ??
-    inheritedFill;
+    effectiveInheritedFill;
   const effectiveStroke =
     resolvedSvgProps.get("stroke") ??
     (hasUsableColorAttr(attrStroke) ? attrStroke : null) ??
-    inheritedStroke;
+    effectiveInheritedStroke;
 
   if (
     (tag === "text" || tag === "tspan") &&
@@ -6882,16 +6885,16 @@ function resolveSvgTreeRecursive(
   const nextColor =
     resolvedSvgProps.get("color") ??
     (hasUsableColorAttr(attrColor) ? attrColor : null) ??
-    inheritedColor;
+    effectiveInheritedColor;
 
   if (
     isRootSvg &&
     !hasUsableColorAttr(attrColor) &&
     !resolvedSvgProps.has("color") &&
-    inheritedColor !== null &&
-    isReadableOnWhite(inheritedColor)
+    effectiveInheritedColor !== null &&
+    isReadableOnWhite(effectiveInheritedColor)
   ) {
-    cloneEl.setAttribute("color", inheritedColor);
+    cloneEl.setAttribute("color", effectiveInheritedColor);
   }
 
   if (resolvedSvgProps.size > 0) {
@@ -6906,11 +6909,15 @@ function resolveSvgTreeRecursive(
   const nextFill =
     resolvedSvgProps.get("fill") ??
     (hasUsableColorAttr(attrFill) ? attrFill : null) ??
-    inheritedFill;
+    effectiveInheritedFill;
   const nextStroke =
     resolvedSvgProps.get("stroke") ??
     (hasUsableColorAttr(attrStroke) ? attrStroke : null) ??
-    inheritedStroke;
+    effectiveInheritedStroke;
+
+  const childInheritedFill = isNonRenderedDefContainer ? null : nextFill;
+  const childInheritedStroke = isNonRenderedDefContainer ? null : nextStroke;
+  const childInheritedColor = isNonRenderedDefContainer ? null : nextColor;
 
   const origChildren: CssDomElement[] = [];
   for (const child of origEl.children) {
@@ -6930,9 +6937,9 @@ function resolveSvgTreeRecursive(
       cloneChild,
       rules,
       elVars,
-      nextFill,
-      nextStroke,
-      nextColor,
+      childInheritedFill,
+      childInheritedStroke,
+      childInheritedColor,
       rootFontSizePx,
       svgHasText,
       false,
