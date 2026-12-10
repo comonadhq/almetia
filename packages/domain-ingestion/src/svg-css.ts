@@ -405,6 +405,7 @@ interface CascadePriority {
   readonly layerPath: readonly number[] | null;
   readonly specificity: readonly [number, number, number];
   readonly order: number;
+  readonly declOrder: number;
 }
 
 interface CascadedValue {
@@ -499,7 +500,10 @@ function compareCascadePriority(
     const cur = current.specificity[idx] ?? 0;
     if (c !== cur) return c - cur;
   }
-  return candidate.order - current.order;
+  if (candidate.order !== current.order) {
+    return candidate.order - current.order;
+  }
+  return candidate.declOrder - current.declOrder;
 }
 
 function stripCssCommentsPreservingStrings(css: string): string {
@@ -1269,6 +1273,264 @@ function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
   return foundVar;
 }
 
+const FONT_SYSTEM_KEYWORDS = new Set([
+  "caption",
+  "icon",
+  "menu",
+  "message-box",
+  "small-caption",
+  "status-bar",
+]);
+
+const FONT_STRETCH_SHORTHAND_KEYWORDS = new Set([
+  "ultra-condensed",
+  "extra-condensed",
+  "condensed",
+  "semi-condensed",
+  "semi-expanded",
+  "expanded",
+  "extra-expanded",
+  "ultra-expanded",
+]);
+
+const FONT_SIZE_KEYWORDS = new Set([
+  "xx-small",
+  "x-small",
+  "small",
+  "medium",
+  "large",
+  "x-large",
+  "xx-large",
+  "xxx-large",
+  "smaller",
+  "larger",
+]);
+
+const FONT_LENGTH_OR_PCT_RE =
+  /^(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i;
+
+const FONT_OBLIQUE_ANGLE_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:deg|rad|grad|turn)$/i;
+
+interface FontShorthandToken {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function tokenizeFontShorthand(rawValue: string): FontShorthandToken[] | null {
+  const tokens: FontShorthandToken[] = [];
+  let i = 0;
+  while (i < rawValue.length) {
+    while (i < rawValue.length && /\s/.test(rawValue[i] ?? "")) {
+      i += 1;
+    }
+    if (i >= rawValue.length) break;
+    if (rawValue[i] === "/") {
+      tokens.push({ text: "/", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    const start = i;
+    let parenDepth = 0;
+    while (i < rawValue.length) {
+      const ch = rawValue[i];
+      if (ch === '"' || ch === "'") {
+        const closeIdx = findClosedCssStringEnd(rawValue, i);
+        if (closeIdx === -1) return null;
+        i = closeIdx + 1;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < rawValue.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "(") {
+        parenDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        if (parenDepth === 0) return null;
+        parenDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (parenDepth === 0 && (ch === "/" || /\s/.test(ch ?? ""))) {
+        break;
+      }
+      i += 1;
+    }
+    if (parenDepth !== 0) return null;
+    if (i > start) {
+      tokens.push({ text: rawValue.slice(start, i), start, end: i });
+    }
+  }
+  return tokens;
+}
+
+function isValidFontShorthandSizeToken(token: string): boolean {
+  const lower = token.toLowerCase();
+  if (FONT_SIZE_KEYWORDS.has(lower) || FONT_LENGTH_OR_PCT_RE.test(token)) {
+    return true;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")")) {
+    return true;
+  }
+  if (/^var\(/i.test(token) && token.endsWith(")")) {
+    return hasValidCssVarSyntax(token);
+  }
+  return false;
+}
+
+function isValidFontShorthandLineHeightToken(token: string): boolean {
+  const lower = token.toLowerCase();
+  if (lower === "normal" || FONT_LENGTH_OR_PCT_RE.test(token)) {
+    return true;
+  }
+  const num = parseStrictCssNumber(token);
+  if (num !== null && num >= 0) {
+    return true;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")")) {
+    return true;
+  }
+  if (/^var\(/i.test(token) && token.endsWith(")")) {
+    return hasValidCssVarSyntax(token);
+  }
+  return false;
+}
+
+function expandFontShorthand(
+  rawValue: string,
+): readonly (readonly [string, string])[] | null {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) return null;
+  const tokens = tokenizeFontShorthand(trimmed);
+  if (tokens === null || tokens.length < 2) return null;
+
+  let fontStyle: string | null = null;
+  let fontVariant: string | null = null;
+  let fontWeight: string | null = null;
+  let fontStretch: string | null = null;
+  let normalCount = 0;
+  let idx = 0;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === undefined) break;
+    const lower = tok.text.toLowerCase();
+    if (lower === "normal") {
+      normalCount += 1;
+      idx += 1;
+      continue;
+    }
+    if (lower === "italic") {
+      if (fontStyle !== null) return null;
+      fontStyle = "italic";
+      idx += 1;
+      continue;
+    }
+    if (lower === "oblique") {
+      if (fontStyle !== null) return null;
+      const nextTok = tokens[idx + 1];
+      if (nextTok !== undefined && FONT_OBLIQUE_ANGLE_RE.test(nextTok.text)) {
+        fontStyle = `oblique ${nextTok.text}`;
+        idx += 2;
+      } else {
+        fontStyle = "oblique";
+        idx += 1;
+      }
+      continue;
+    }
+    if (lower === "small-caps") {
+      if (fontVariant !== null) return null;
+      fontVariant = "small-caps";
+      idx += 1;
+      continue;
+    }
+    if (lower === "bold" || lower === "bolder" || lower === "lighter") {
+      if (fontWeight !== null) return null;
+      fontWeight = lower;
+      idx += 1;
+      continue;
+    }
+    if (/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(tok.text)) {
+      const weightNum = parseStrictCssNumber(tok.text);
+      if (weightNum !== null && weightNum >= 1 && weightNum <= 1000) {
+        if (fontWeight !== null) return null;
+        fontWeight = tok.text;
+        idx += 1;
+        continue;
+      }
+    }
+    if (FONT_STRETCH_SHORTHAND_KEYWORDS.has(lower)) {
+      if (fontStretch !== null) return null;
+      fontStretch = lower;
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  const explicitPrefixCount =
+    (fontStyle !== null ? 1 : 0) +
+    (fontVariant !== null ? 1 : 0) +
+    (fontWeight !== null ? 1 : 0) +
+    (fontStretch !== null ? 1 : 0);
+  if (explicitPrefixCount + normalCount > 4) {
+    return null;
+  }
+
+  const sizeToken = tokens[idx];
+  if (
+    sizeToken === undefined ||
+    !isValidFontShorthandSizeToken(sizeToken.text)
+  ) {
+    return null;
+  }
+  idx += 1;
+
+  if (tokens[idx]?.text === "/") {
+    idx += 1;
+    const lhToken = tokens[idx];
+    if (
+      lhToken === undefined ||
+      !isValidFontShorthandLineHeightToken(lhToken.text)
+    ) {
+      return null;
+    }
+    idx += 1;
+  }
+
+  const firstFamilyToken = tokens[idx];
+  if (firstFamilyToken === undefined) {
+    return null;
+  }
+  for (let restIdx = idx; restIdx < tokens.length; restIdx += 1) {
+    if (tokens[restIdx]?.text === "/") {
+      return null;
+    }
+  }
+  const fontFamily = trimmed.slice(firstFamilyToken.start).trim();
+  if (
+    fontFamily.length === 0 ||
+    fontFamily.startsWith(",") ||
+    fontFamily.endsWith(",")
+  ) {
+    return null;
+  }
+
+  return [
+    ["font-style", fontStyle ?? "normal"],
+    ["font-variant", fontVariant ?? "normal"],
+    ["font-weight", fontWeight ?? "normal"],
+    ["font-stretch", fontStretch ?? "normal"],
+    ["font-size", sizeToken.text],
+    ["font-family", fontFamily],
+  ];
+}
+
 function evaluateSupportsLeaf(expr: string): boolean {
   const colonIdx = findTopLevelColonIndex(expr);
   if (colonIdx <= 0) return false;
@@ -1307,6 +1569,11 @@ function evaluateSupportsLeaf(expr: string): boolean {
   }
   if (SUPPORTS_OPACITY_PROPERTIES.has(prop)) {
     return /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%?$/.test(rawVal);
+  }
+  if (prop === "font") {
+    return (
+      FONT_SYSTEM_KEYWORDS.has(lowerVal) || expandFontShorthand(rawVal) !== null
+    );
   }
   const enumSet = SUPPORTS_ENUM_VALUES.get(prop);
   if (enumSet !== undefined) {
@@ -1597,6 +1864,29 @@ function parseCssDeclarations(
     }
     if (rawValue.length === 0) continue;
     const lowerName = rawName.toLowerCase();
+    if (lowerName === "font") {
+      const expandedFont = expandFontShorthand(rawValue);
+      if (expandedFont !== null) {
+        for (const [propName, propValue] of expandedFont) {
+          decls.push({
+            name: propName,
+            value: propValue,
+            important,
+            isCustom: false,
+          });
+        }
+        continue;
+      }
+      if (/var\(/i.test(rawValue)) {
+        decls.push({
+          name: "font",
+          value: rawValue,
+          important,
+          isCustom: false,
+        });
+      }
+      continue;
+    }
     if (
       SVG_CASCADE_PROPERTIES.has(lowerName) ||
       (preserveOtherInlineProps &&
@@ -2855,6 +3145,7 @@ function cascadeElementDeclarations(
 ): {
   readonly customProps: ReadonlyMap<string, string>;
   readonly svgProps: ReadonlyMap<string, string>;
+  readonly svgEntries: ReadonlyMap<string, CascadedValue>;
 } {
   const customWins = new Map<string, CascadedValue>();
   const svgWins = new Map<string, CascadedValue>();
@@ -2864,7 +3155,8 @@ function cascadeElementDeclarations(
       onlyAncestorRelevant &&
       !decl.isCustom &&
       decl.name !== "color" &&
-      decl.name !== "font-size"
+      decl.name !== "font-size" &&
+      decl.name !== "font"
     ) {
       return;
     }
@@ -2880,13 +3172,16 @@ function cascadeElementDeclarations(
 
   for (const rule of rules) {
     if (!elementMatchesSelector(el, rule.selector)) continue;
-    for (const decl of rule.declarations) {
+    for (let declIdx = 0; declIdx < rule.declarations.length; declIdx += 1) {
+      const decl = rule.declarations[declIdx];
+      if (decl === undefined) continue;
       recordDecl(decl, {
         important: decl.important,
         inline: false,
         layerPath: rule.layerPath,
         specificity: rule.specificity,
         order: rule.order,
+        declOrder: declIdx,
       });
     }
   }
@@ -2904,7 +3199,8 @@ function cascadeElementDeclarations(
         inline: true,
         layerPath: null,
         specificity: [0, 0, 0],
-        order: inlineOrder,
+        order: 0,
+        declOrder: inlineOrder,
       });
       inlineOrder += 1;
     }
@@ -2918,7 +3214,32 @@ function cascadeElementDeclarations(
   for (const [name, entry] of svgWins.entries()) {
     svgProps.set(name, entry.value);
   }
-  return { customProps, svgProps };
+  return { customProps, svgProps, svgEntries: svgWins };
+}
+
+function expandDynamicFontShorthand(
+  svgEntries: ReadonlyMap<string, CascadedValue>,
+  vars: ReadonlyMap<string, string>,
+  onlyFontSize: boolean,
+): ReadonlyMap<string, string> {
+  const expandedProps = new Map<string, string>();
+  const fontEntry = svgEntries.get("font");
+  if (fontEntry === undefined) return expandedProps;
+  const resolvedFont = resolveVarFunctions(fontEntry.value, vars, 0, new Set());
+  if (resolvedFont.unresolvedVarName !== null) return expandedProps;
+  const longhands = expandFontShorthand(resolvedFont.value);
+  if (longhands === null) return expandedProps;
+  for (const [propName, propValue] of longhands) {
+    if (onlyFontSize && propName !== "font-size") continue;
+    const existing = svgEntries.get(propName);
+    if (
+      existing === undefined ||
+      compareCascadePriority(fontEntry.priority, existing.priority) > 0
+    ) {
+      expandedProps.set(propName, propValue);
+    }
+  }
+  return expandedProps;
 }
 
 function isReadableOnWhite(color: string): boolean {
@@ -3092,8 +3413,21 @@ function resolveSvgTreeRecursive(
     cascaded.customProps,
   );
 
-  const resolvedSvgProps = new Map<string, string>();
+  const effectiveSvgProps = new Map<string, string>();
   for (const [propName, rawVal] of cascaded.svgProps.entries()) {
+    if (propName === "font") continue;
+    effectiveSvgProps.set(propName, rawVal);
+  }
+  for (const [propName, rawVal] of expandDynamicFontShorthand(
+    cascaded.svgEntries,
+    elVars,
+    false,
+  ).entries()) {
+    effectiveSvgProps.set(propName, rawVal);
+  }
+
+  const resolvedSvgProps = new Map<string, string>();
+  for (const [propName, rawVal] of effectiveSvgProps.entries()) {
     const resolved = resolvePropertyValue(
       rawVal,
       propName,
@@ -3518,7 +3852,13 @@ export function resolveInlineSvgMarkupInDocument(
     const cascaded = cascadeElementDeclarations(anc, ancestorRules, true);
     vars = computeElementCustomProperties(vars, cascaded.customProps);
     if (ancTag === "html" || anc.parentElement === null) {
-      const rawRootFontSize = cascaded.svgProps.get("font-size");
+      const dynamicFont = expandDynamicFontShorthand(
+        cascaded.svgEntries,
+        vars,
+        true,
+      );
+      const rawRootFontSize =
+        dynamicFont.get("font-size") ?? cascaded.svgProps.get("font-size");
       if (rawRootFontSize !== undefined) {
         const resolvedSize = resolvePropertyValue(
           rawRootFontSize,

@@ -740,4 +740,89 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 700, 100)).toEqual([0, 0, 0]);
     expect(readPixelRgb(decoded, 900, 100)).toEqual([37, 99, 235]);
   });
+
+  test("expands CSS font shorthands into cascaded longhands before removing SVG stylesheets", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const { document } = parseHTML(`<!doctype html><html><head>
+      <style>
+        html { font: 20px sans-serif; }
+        :root {
+          --label-font: italic 700 22px/1.2 serif;
+          --sz: 20px;
+          --fam: monospace;
+        }
+        .basic { font: italic bold 24px serif; }
+        .lh-rem { font: 600 1.5rem/1.4 "Geist", sans-serif; }
+        .override-after { font: italic bold 24px serif; font-weight: 400; }
+        .reset-before { font-weight: 700; font: 18px sans-serif; }
+        .var-full { font: var(--label-font); }
+        .var-part { font: bold var(--sz) var(--fam); }
+        .invalid-keep { font-size: 14px; font: 24px; font: bold serif; font: italic italic 24px serif; }
+        .sup-ok { fill: #ef4444; }
+        @supports (font: italic bold 24px serif) { .sup-ok { fill: #2563eb; } }
+        .sup-bad { fill: #123456; }
+        @supports (font: 24px) { .sup-bad { fill: #ef4444; } }
+      </style>
+    </head><body>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 200" width="300" height="200">
+        <rect class="sup-ok" x="0" y="0" width="100" height="50" />
+        <rect class="sup-bad" x="100" y="0" width="100" height="50" />
+        <text id="t-basic" class="basic" x="10" y="80">Basic</text>
+        <text id="t-lh" class="lh-rem" x="10" y="105">Rem</text>
+        <text id="t-over" class="override-after" x="10" y="130">Over</text>
+        <text id="t-reset" class="reset-before" x="10" y="155">Reset</text>
+        <text id="t-vfull" class="var-full" x="150" y="80">VFull</text>
+        <text id="t-vpart" class="var-part" x="150" y="105">VPart</text>
+        <text id="t-inv" class="invalid-keep" x="150" y="130">Inv</text>
+      </svg>
+    </body></html>`);
+
+    const svg = document.querySelector("svg");
+    expect(svg).not.toBeNull();
+    if (svg === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svg,
+      parsePageSvgStylesheets(document),
+    );
+    const { document: outDoc } = parseHTML(resolved);
+    const styleOf = (id: string) =>
+      outDoc.querySelector(`#${id}`)?.getAttribute("style") ?? "";
+
+    expect(styleOf("t-basic")).toContain("font-style: italic");
+    expect(styleOf("t-basic")).toContain("font-weight: bold");
+    expect(styleOf("t-basic")).toContain("font-size: 24px");
+    expect(styleOf("t-basic")).toContain("font-family: serif");
+
+    expect(styleOf("t-lh")).toContain("font-weight: 600");
+    expect(styleOf("t-lh")).toContain("font-size: 30px");
+    expect(styleOf("t-lh")).toContain('font-family: "Geist", sans-serif');
+
+    expect(styleOf("t-over")).toContain("font-style: italic");
+    expect(styleOf("t-over")).toContain("font-weight: 400");
+    expect(styleOf("t-over")).toContain("font-size: 24px");
+
+    expect(styleOf("t-reset")).toContain("font-weight: normal");
+    expect(styleOf("t-reset")).toContain("font-size: 18px");
+
+    expect(styleOf("t-vfull")).toContain("font-style: italic");
+    expect(styleOf("t-vfull")).toContain("font-weight: 700");
+    expect(styleOf("t-vfull")).toContain("font-size: 22px");
+    expect(styleOf("t-vfull")).toContain("font-family: serif");
+
+    expect(styleOf("t-vpart")).toContain("font-weight: bold");
+    expect(styleOf("t-vpart")).toContain("font-size: 20px");
+    expect(styleOf("t-vpart")).toContain("font-family: monospace");
+
+    expect(styleOf("t-inv")).toContain("font-size: 14px");
+    expect(styleOf("t-inv")).not.toContain("24px");
+
+    const raster = await rasterizeInlineSvgToPng(resolved);
+    expect(raster).not.toBeNull();
+    if (raster === null) return;
+    const decoded = decodeRgbaPng(raster.bytes);
+    expect(readPixelRgb(decoded, 100, 50)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 300, 50)).toEqual([0x12, 0x34, 0x56]);
+  });
 });
