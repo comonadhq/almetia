@@ -1595,12 +1595,201 @@ function tokenizeFontShorthand(rawValue: string): FontShorthandToken[] | null {
   return tokens;
 }
 
+type CssMathType = "number" | "percentage" | "length" | "length-percentage";
+
+const CSS_MATH_CONSTANTS = new Set(["pi", "e", "infinity", "-infinity", "nan"]);
+
+const CSS_MATH_NUMBER_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
+const CSS_MATH_PERCENTAGE_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?%$/i;
+const CSS_MATH_LENGTH_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|cqw|cqh|cqi|cqb|cqmin|cqmax)$/i;
+
+function combineCssMathAdditiveTypes(
+  a: CssMathType,
+  b: CssMathType,
+): CssMathType | null {
+  if (a === "number" || b === "number") {
+    return a === "number" && b === "number" ? "number" : null;
+  }
+  if (a === b) return a;
+  return "length-percentage";
+}
+
+function parseCssMathValueType(raw: string, depth: number): CssMathType | null {
+  if (depth > 16) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+
+  if (trimmed.startsWith("(")) {
+    const closeAfter = skipBalancedCssArgs(trimmed, 0);
+    if (closeAfter !== trimmed.length || trimmed[trimmed.length - 1] !== ")") {
+      return null;
+    }
+    return parseCssMathSumType(trimmed.slice(1, -1), depth + 1);
+  }
+
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    return parseCssMathFunctionType(trimmed, depth + 1);
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (CSS_MATH_CONSTANTS.has(lower)) return "number";
+  if (CSS_MATH_PERCENTAGE_RE.test(trimmed)) return "percentage";
+  if (CSS_MATH_LENGTH_RE.test(trimmed)) return "length";
+  if (CSS_MATH_NUMBER_RE.test(trimmed)) return "number";
+  return null;
+}
+
+function parseCssMathProductType(
+  raw: string,
+  depth: number,
+): CssMathType | null {
+  if (depth > 16) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+
+  const terms: string[] = [];
+  const ops: ("*" | "/")[] = [];
+  let parenDepth = 0;
+  let start = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+    } else if (parenDepth === 0 && (ch === "*" || ch === "/")) {
+      terms.push(trimmed.slice(start, i));
+      ops.push(ch);
+      start = i + 1;
+    }
+  }
+  if (parenDepth !== 0) return null;
+  terms.push(trimmed.slice(start));
+
+  const firstTerm = terms[0];
+  if (firstTerm === undefined) return null;
+  let acc = parseCssMathValueType(firstTerm, depth + 1);
+  if (acc === null) return null;
+
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i];
+    const rhsTerm = terms[i + 1];
+    if (op === undefined || rhsTerm === undefined) return null;
+    const rhs = parseCssMathValueType(rhsTerm, depth + 1);
+    if (rhs === null) return null;
+    if (op === "*") {
+      if (acc === "number") {
+        acc = rhs;
+      } else if (rhs !== "number") {
+        return null;
+      }
+    } else if (rhs === "number") {
+      continue;
+    } else if (acc === rhs && (acc === "length" || acc === "percentage")) {
+      acc = "number";
+    } else {
+      return null;
+    }
+  }
+  return acc;
+}
+
+function parseCssMathSumType(raw: string, depth: number): CssMathType | null {
+  if (depth > 16) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+
+  const terms: string[] = [];
+  let parenDepth = 0;
+  let start = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+    } else if (
+      parenDepth === 0 &&
+      (ch === "+" || ch === "-") &&
+      i > 0 &&
+      /\s/.test(trimmed[i - 1] ?? "") &&
+      i + 1 < trimmed.length &&
+      /\s/.test(trimmed[i + 1] ?? "")
+    ) {
+      terms.push(trimmed.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (parenDepth !== 0) return null;
+  terms.push(trimmed.slice(start));
+
+  const firstTerm = terms[0];
+  if (firstTerm === undefined) return null;
+  let acc = parseCssMathProductType(firstTerm, depth + 1);
+  if (acc === null) return null;
+
+  for (let i = 1; i < terms.length; i += 1) {
+    const nextTerm = terms[i];
+    if (nextTerm === undefined) return null;
+    const rhs = parseCssMathProductType(nextTerm, depth + 1);
+    if (rhs === null) return null;
+    acc = combineCssMathAdditiveTypes(acc, rhs);
+    if (acc === null) return null;
+  }
+  return acc;
+}
+
+function parseCssMathFunctionType(raw: string, depth = 0): CssMathType | null {
+  if (depth > 16) return null;
+  const trimmed = raw.trim();
+  const fnMatch = /^(calc|min|max|clamp)\(/i.exec(trimmed);
+  if (fnMatch === null) return null;
+  const fnName = (fnMatch[1] ?? "").toLowerCase();
+  const openIdx = fnMatch[0].length - 1;
+  const closeAfter = skipBalancedCssArgs(trimmed, openIdx);
+  if (closeAfter !== trimmed.length || trimmed[trimmed.length - 1] !== ")") {
+    return null;
+  }
+  const inner = trimmed.slice(openIdx + 1, -1);
+  const args = splitTopLevelCssList(inner, ",");
+  if (fnName === "calc" && args.length !== 1) return null;
+  if (fnName === "clamp" && args.length !== 3) return null;
+  if ((fnName === "min" || fnName === "max") && args.length < 1) return null;
+
+  let acc: CssMathType | null = null;
+  for (const arg of args) {
+    const argType = parseCssMathSumType(arg, depth + 1);
+    if (argType === null) return null;
+    if (acc === null) {
+      acc = argType;
+    } else {
+      acc = combineCssMathAdditiveTypes(acc, argType);
+      if (acc === null) return null;
+    }
+  }
+  return acc;
+}
+
+function isValidCssLengthMathFunction(token: string): boolean {
+  const mathType = parseCssMathFunctionType(token);
+  return (
+    mathType === "length" ||
+    mathType === "percentage" ||
+    mathType === "length-percentage"
+  );
+}
+
 function isValidFontShorthandSizeToken(token: string): boolean {
   const lower = token.toLowerCase();
   if (FONT_SIZE_KEYWORDS.has(lower) || FONT_LENGTH_OR_PCT_RE.test(token)) {
     return true;
   }
-  return /^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")");
+  return isValidCssLengthMathFunction(token);
 }
 
 function isValidFontShorthandLineHeightToken(token: string): boolean {
@@ -1612,7 +1801,7 @@ function isValidFontShorthandLineHeightToken(token: string): boolean {
   if (num !== null && num >= 0) {
     return true;
   }
-  return /^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")");
+  return parseCssMathFunctionType(token) !== null;
 }
 
 const FONT_FAMILY_IDENT_RE =
@@ -1629,14 +1818,17 @@ function isValidFontFamilyList(rawFamily: string): boolean {
       if (closeIdx !== item.length - 1) return false;
       continue;
     }
-    const lower = item.toLowerCase();
-    if (CSS_WIDE_KEYWORDS.has(lower) || lower === "default") {
-      return false;
-    }
     const identTokens = item.split(/\s+/);
     if (
       identTokens.length === 0 ||
-      identTokens.some((tok) => !FONT_FAMILY_IDENT_RE.test(tok))
+      identTokens.some((tok) => {
+        const tokLower = tok.toLowerCase();
+        return (
+          !FONT_FAMILY_IDENT_RE.test(tok) ||
+          CSS_WIDE_KEYWORDS.has(tokLower) ||
+          tokLower === "default"
+        );
+      })
     ) {
       return false;
     }
@@ -1861,18 +2053,56 @@ function evaluateSupportsLeaf(expr: string): boolean {
     return isSupportedCssColorValue(rawVal);
   }
   if (SUPPORTS_OPACITY_PROPERTIES.has(prop)) {
-    return /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%?$/.test(rawVal);
+    if (/^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%?$/.test(rawVal)) {
+      return true;
+    }
+    const mathType = parseCssMathFunctionType(rawVal);
+    return mathType === "number" || mathType === "percentage";
   }
   if (prop === "stroke-width") {
     return (
       FONT_LENGTH_OR_PCT_RE.test(rawVal) ||
       (/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(rawVal) &&
         parseStrictCssNumber(rawVal) !== null) ||
-      (/^(?:calc|min|max|clamp)\(/i.test(rawVal) && rawVal.endsWith(")"))
+      parseCssMathFunctionType(rawVal) !== null
     );
   }
   if (prop === "font-size") {
     return isValidFontShorthandSizeToken(rawVal);
+  }
+  if (prop === "line-height") {
+    return isValidFontShorthandLineHeightToken(rawVal);
+  }
+  if (prop === "font-family") {
+    return isValidFontFamilyList(rawVal);
+  }
+  if (prop === "font-weight") {
+    if (
+      lowerVal === "normal" ||
+      lowerVal === "bold" ||
+      lowerVal === "bolder" ||
+      lowerVal === "lighter"
+    ) {
+      return true;
+    }
+    const weightNum = parseStrictCssNumber(rawVal);
+    if (weightNum !== null && weightNum >= 1 && weightNum <= 1000) {
+      return true;
+    }
+    return parseCssMathFunctionType(rawVal) === "number";
+  }
+  if (prop === "font-style") {
+    if (
+      lowerVal === "normal" ||
+      lowerVal === "italic" ||
+      lowerVal === "oblique"
+    ) {
+      return true;
+    }
+    const obliqueMatch = /^oblique\s+(\S+)$/i.exec(rawVal);
+    return (
+      obliqueMatch !== null && FONT_OBLIQUE_ANGLE_RE.test(obliqueMatch[1] ?? "")
+    );
   }
   if (prop === "letter-spacing" || prop === "word-spacing") {
     return (
@@ -1880,7 +2110,7 @@ function evaluateSupportsLeaf(expr: string): boolean {
       /^[+-]?(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i.test(
         rawVal,
       ) ||
-      (/^(?:calc|min|max|clamp)\(/i.test(rawVal) && rawVal.endsWith(")"))
+      isValidCssLengthMathFunction(rawVal)
     );
   }
   if (prop === "font") {
@@ -1891,6 +2121,9 @@ function evaluateSupportsLeaf(expr: string): boolean {
   const enumSet = SUPPORTS_ENUM_VALUES.get(prop);
   if (enumSet !== undefined) {
     return enumSet.has(lowerVal);
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(rawVal)) {
+    return parseCssMathFunctionType(rawVal) !== null;
   }
   if (/^(?:color-mix|oklch)\(/i.test(rawVal)) {
     return parseColorToRgba(rawVal) !== null;

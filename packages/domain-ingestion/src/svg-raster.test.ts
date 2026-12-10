@@ -1143,4 +1143,86 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       expect(readPixelRgb(decoded, i * 200 + 100, 100)).toEqual([22, 163, 74]);
     }
   });
+
+  test("rejects invalid CSS math functions in @supports and reserved keywords inside multi-word unquoted font families", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 100" width="800" height="100">`,
+      `<style>`,
+      `@supports (font-size: calc(bogus)) { .b1 { fill: #ef4444; } }`,
+      `@supports (stroke-width: calc(10px +)) { .b2 { fill: #ef4444; } }`,
+      `@supports (font-size: clamp(12px, 24px)) { .b3 { fill: #ef4444; } }`,
+      `@supports (font-size: calc(10px+5px)) { .b4 { fill: #ef4444; } }`,
+      `@supports (font-family: inherit Foo) { .b5 { fill: #ef4444; } }`,
+      `@supports (font-size: calc(12px + 4px)) { .ok1 { fill: #16a34a; } }`,
+      `@supports (font-size: clamp(12px, 2vw, 24px)) { .ok2 { fill: #16a34a; } }`,
+      `@supports (opacity: calc(0.25 + 0.5)) { .ok3 { fill: #16a34a; } }`,
+      `</style>`,
+      `<rect class="b1" fill="#2563eb" x="0" y="0" width="100" height="100" />`,
+      `<rect class="b2" fill="#2563eb" x="100" y="0" width="100" height="100" />`,
+      `<rect class="b3" fill="#2563eb" x="200" y="0" width="100" height="100" />`,
+      `<rect class="b4" fill="#2563eb" x="300" y="0" width="100" height="100" />`,
+      `<rect class="b5" fill="#2563eb" x="400" y="0" width="100" height="100" />`,
+      `<rect class="ok1" fill="#2563eb" x="500" y="0" width="100" height="100" />`,
+      `<rect class="ok2" fill="#2563eb" x="600" y="0" width="100" height="100" />`,
+      `<rect class="ok3" fill="#2563eb" x="700" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    for (let i = 0; i < 5; i += 1) {
+      expect(readPixelRgb(decoded, i * 200 + 100, 100)).toEqual([37, 99, 235]);
+    }
+    for (let i = 5; i < 8; i += 1) {
+      expect(readPixelRgb(decoded, i * 200 + 100, 100)).toEqual([22, 163, 74]);
+    }
+
+    const control32Svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:32px">Hello</text></svg>`;
+    const control12Svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font:12px &quot;inherit Foo&quot;">Hello</text></svg>`;
+    const reservedLeadingSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:32px;font:12px inherit Foo">Hello</text></svg>`;
+    const reservedTrailingSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:32px;font:12px Foo initial">Hello</text></svg>`;
+    const quotedReservedSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><text x="10" y="60" style="font-size:32px;font:12px &quot;inherit Foo&quot;">Hello</text></svg>`;
+
+    const [
+      control32,
+      control12,
+      reservedLeading,
+      reservedTrailing,
+      quotedReserved,
+    ] = await Promise.all([
+      rasterizeInlineSvgToPng(control32Svg),
+      rasterizeInlineSvgToPng(control12Svg),
+      rasterizeInlineSvgToPng(reservedLeadingSvg),
+      rasterizeInlineSvgToPng(reservedTrailingSvg),
+      rasterizeInlineSvgToPng(quotedReservedSvg),
+    ]);
+    expect(control32).not.toBeNull();
+    expect(control12).not.toBeNull();
+    expect(reservedLeading).not.toBeNull();
+    expect(reservedTrailing).not.toBeNull();
+    expect(quotedReserved).not.toBeNull();
+    if (
+      control32 === null ||
+      control12 === null ||
+      reservedLeading === null ||
+      reservedTrailing === null ||
+      quotedReserved === null
+    ) {
+      return;
+    }
+    expect(
+      Buffer.from(reservedLeading.bytes).equals(Buffer.from(control32.bytes)),
+    ).toBe(true);
+    expect(
+      Buffer.from(reservedTrailing.bytes).equals(Buffer.from(control32.bytes)),
+    ).toBe(true);
+    expect(
+      Buffer.from(quotedReserved.bytes).equals(Buffer.from(control12.bytes)),
+    ).toBe(true);
+    expect(
+      Buffer.from(control12.bytes).equals(Buffer.from(control32.bytes)),
+    ).toBe(false);
+  });
 });
