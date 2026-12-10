@@ -4405,16 +4405,12 @@ function isNoopTransformValue(rawTransform: string): boolean {
 }
 
 function inspectInlineOverlayPositionStyle(rawStyle: string | null): {
-  readonly positioned: boolean;
-  readonly explicitStatic: boolean;
   readonly hasActiveTransform: boolean;
   readonly hasActiveOffset: boolean;
   readonly effPosition: string | null;
 } {
   if (rawStyle === null || rawStyle.trim().length === 0) {
     return {
-      positioned: false,
-      explicitStatic: false,
       hasActiveTransform: false,
       hasActiveOffset: false,
       effPosition: null,
@@ -4462,15 +4458,7 @@ function inspectInlineOverlayPositionStyle(rawStyle: string | null): {
     break;
   }
 
-  const positioned =
-    effPosition === "absolute" ||
-    effPosition === "fixed" ||
-    hasActiveTransform ||
-    ((effPosition === "relative" || effPosition === "sticky") &&
-      hasActiveOffset);
   return {
-    positioned,
-    explicitStatic: !positioned && effPosition === "static",
     hasActiveTransform,
     hasActiveOffset,
     effPosition,
@@ -4480,10 +4468,7 @@ function inspectInlineOverlayPositionStyle(rawStyle: string | null): {
 function inspectEffectiveOverlayPositionStyle(
   el: CleanupDomElement,
   positionSheet: ParsedSvgStylesheet | null,
-): {
-  readonly positioned: boolean;
-  readonly explicitStatic: boolean;
-} {
+): boolean {
   const inline = inspectInlineOverlayPositionStyle(el.getAttribute("style"));
   const cssPos =
     positionSheet !== null
@@ -4491,20 +4476,14 @@ function inspectEffectiveOverlayPositionStyle(
       : null;
   const effPos = cssPos ?? inline.effPosition;
   if (effPos === "static") {
-    return {
-      positioned: inline.hasActiveTransform,
-      explicitStatic: !inline.hasActiveTransform,
-    };
+    return inline.hasActiveTransform;
   }
-  const positioned =
+  return (
     effPos === "absolute" ||
     effPos === "fixed" ||
     inline.hasActiveTransform ||
-    ((effPos === "relative" || effPos === "sticky") && inline.hasActiveOffset);
-  return {
-    positioned,
-    explicitStatic: false,
-  };
+    ((effPos === "relative" || effPos === "sticky") && inline.hasActiveOffset)
+  );
 }
 
 const SHARE_DL_LABELS = new Set([
@@ -4644,69 +4623,12 @@ function hasDirectNonWhitespaceText(el: CleanupDomElement): boolean {
   return false;
 }
 
-function hasDataLabelAttribute(el: CleanupDomElement): boolean {
-  for (const name of el.getAttributeNames()) {
-    if (/^data-.*label/i.test(name)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const OVERLAY_MARKER_TOKEN_RE =
-  /(?:^|[\s_-])(?:overlay|labels?|badges?|chips?|callouts?)(?:$|[\s_-])/i;
-
-function hasOverlayLabelMarker(el: CleanupDomElement): boolean {
-  const className = el.getAttribute("class") ?? "";
-  const id = el.getAttribute("id") ?? "";
-  return (
-    OVERLAY_MARKER_TOKEN_RE.test(className) || OVERLAY_MARKER_TOKEN_RE.test(id)
-  );
-}
-
 function isShortOverlayLabelText(text: string): boolean {
   if (text.length === 0 || text.length > 40) return false;
   if (/[.!?:;]$/.test(text)) return false;
   const words = text.split(/\s+/).filter((word) => word.length > 0);
   if (words.length > 4) return false;
   return true;
-}
-
-function hasAdjacentUnspacedInlineLabels(root: CleanupDomElement): boolean {
-  const candidates = [root, ...root.querySelectorAll("*")];
-  for (const container of candidates) {
-    let hasPrevInlineLabel = false;
-    let prevEndedWithSpace = false;
-    for (const node of container.childNodes) {
-      if (node.nodeType === 3) {
-        if ((node.nodeValue ?? "").length > 0) {
-          hasPrevInlineLabel = false;
-          prevEndedWithSpace = false;
-        }
-        continue;
-      }
-      if (node.nodeType === 1) {
-        const nodeTag = (node.tagName ?? "").toLowerCase();
-        const rawText = node.textContent ?? "";
-        const trimmedText = rawText.trim();
-        if (
-          (nodeTag === "span" || nodeTag === "label") &&
-          trimmedText.length > 0
-        ) {
-          const startsWithSpace = /^\s/.test(rawText);
-          if (hasPrevInlineLabel && !prevEndedWithSpace && !startsWithSpace) {
-            return true;
-          }
-          hasPrevInlineLabel = true;
-          prevEndedWithSpace = /\s$/.test(rawText);
-        } else {
-          hasPrevInlineLabel = false;
-          prevEndedWithSpace = false;
-        }
-      }
-    }
-  }
-  return false;
 }
 
 function isDecorativeCanvasOverlayContainer(
@@ -4721,13 +4643,14 @@ function isDecorativeCanvasOverlayContainer(
     return false;
   }
   const ariaHidden = el.getAttribute("aria-hidden") === "true";
-  const selfStyle = inspectEffectiveOverlayPositionStyle(el, positionSheet);
+  const selfPositioned = inspectEffectiveOverlayPositionStyle(
+    el,
+    positionSheet,
+  );
   const descendants = [...el.querySelectorAll("*")];
   if (descendants.length === 0) {
     const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-    return (
-      isShortOverlayLabelText(text) && (ariaHidden || selfStyle.positioned)
-    );
+    return isShortOverlayLabelText(text) && (ariaHidden || selfPositioned);
   }
   if (!ariaHidden && hasDirectNonWhitespaceText(el)) {
     return false;
@@ -4746,10 +4669,9 @@ function isDecorativeCanvasOverlayContainer(
       }
       const childHidden =
         inHidden || child.getAttribute("aria-hidden") === "true";
-      const childStyle = inPositioned
-        ? { positioned: true, explicitStatic: false }
-        : inspectEffectiveOverlayPositionStyle(child, positionSheet);
-      const childPositioned = inPositioned || childStyle.positioned;
+      const childPositioned =
+        inPositioned ||
+        inspectEffectiveOverlayPositionStyle(child, positionSheet);
       const grandChildren = [...child.children];
       if (grandChildren.length > 0) {
         if (!childHidden && hasDirectNonWhitespaceText(child)) {
@@ -4772,7 +4694,7 @@ function isDecorativeCanvasOverlayContainer(
     }
     return true;
   };
-  if (!walkChildren(el, selfStyle.positioned, ariaHidden)) {
+  if (!walkChildren(el, selfPositioned, ariaHidden)) {
     return false;
   }
   if (leafTexts.length === 0) {
@@ -4785,20 +4707,10 @@ function isDecorativeCanvasOverlayContainer(
   for (const text of leafTexts) {
     if (!isShortOverlayLabelText(text)) return false;
   }
-  if (ariaHidden || selfStyle.positioned) {
+  if (ariaHidden || selfPositioned) {
     return true;
   }
-  if (!hasNormalFlowVisibleLeaf && hasPositionedOrHiddenLeaf) {
-    return true;
-  }
-  if (selfStyle.explicitStatic) {
-    return false;
-  }
-  return (
-    (hasDataLabelAttribute(el) || hasOverlayLabelMarker(el)) &&
-    leafTexts.length >= 2 &&
-    hasAdjacentUnspacedInlineLabels(el)
-  );
+  return !hasNormalFlowVisibleLeaf && hasPositionedOrHiddenLeaf;
 }
 
 function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {

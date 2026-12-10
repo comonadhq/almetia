@@ -4882,7 +4882,13 @@ describe("@almetia/domain-ingestion", () => {
   test("[control:strip-canvas-overlay] strips decorative overlay label containers paired with aria-hidden canvas elements while keeping captions and prose intact [criterion:BUG-178-1]", async () => {
     const html = `<!doctype html>
       <html>
-        <head><title>What every Agent Harness is missing</title></head>
+        <head>
+          <title>What every Agent Harness is missing</title>
+          <style>
+            .fMaQqf{position:absolute;top:50%;right:0;left:0;transform:translateY(-50%);}
+            .fMaQqf span{position:absolute;}
+          </style>
+        </head>
         <body>
           <article>
             <h1>What every Agent Harness is missing</h1>
@@ -4892,7 +4898,7 @@ describe("@almetia/domain-ingestion", () => {
             </div>
             <div class="hero-stage">
               <canvas aria-hidden="true"></canvas>
-              <div class="labels"><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
+              <div class="labels" aria-hidden="true"><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
             </div>
             <div>
               <p>DeepSeek released one of the most important papers of 2026 and none of the major harnesses have taken its central idea seriously.</p>
@@ -6267,5 +6273,47 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("InheritStatic");
     expect(doc.markdown).not.toContain("DynamicChip");
     expect(doc.sanitizedHtml).not.toContain("DynamicChip");
+  });
+
+  test("preserves unpositioned default-static label containers beside decorative canvases while stripping stylesheet-positioned overlays [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Default Static Chart Labels</title>
+          <style>
+            .positioned-overlay { position: absolute; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Default Static Chart Labels</h1>
+            <p>First article paragraph describing tail latency percentiles measured across production clusters.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="chart-labels"><span>p</span><span>99</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div data-news-labels="true"><span>p</span><span>95</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="positioned-overlay"><span>Floating</span><span>Overlay</span></div>
+            </div>
+            <p>Closing paragraph confirming unpositioned default-static labels stay visible in Markdown and sanitized HTML.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/default-static-chart-labels",
+      html,
+    });
+    expect(doc.markdown).toContain("p99");
+    expect(doc.sanitizedHtml).toContain("p99");
+    expect(doc.markdown).toContain("p95");
+    expect(doc.sanitizedHtml).toContain("p95");
+    expect(doc.markdown).not.toContain("FloatingOverlay");
+    expect(doc.sanitizedHtml).not.toContain("Floating");
   });
 });
