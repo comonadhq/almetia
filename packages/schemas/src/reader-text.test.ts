@@ -3334,6 +3334,73 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const sharedBefore =
+      "Shared context before the selected text. Shared context before the selected text.";
+    const sharedAfter =
+      "Shared context after the selected text. Shared context after the selected text.";
+    const rankingDoc = projectMarkdownToReaderText(
+      [
+        sharedBefore,
+        "Before words",
+        "\\~\\~\\~sh",
+        "echo hello",
+        sharedAfter,
+        sharedBefore,
+        "Before words",
+        "\\~note",
+        "- ~~~sh\n  echo hello\n  ~~~",
+        sharedAfter,
+      ].join("\n\n"),
+    );
+    const rankingLegacyPlain = [
+      sharedBefore,
+      "Before words",
+      "~~~sh",
+      "echo hello",
+      sharedAfter,
+      sharedBefore,
+      "Before words",
+      "~note",
+      "~~~sh",
+      "echo hello",
+      `\n${sharedAfter}`,
+    ].join("\n\n");
+    const rankingAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: rankingLegacyPlain,
+      startOffset: 280,
+      endOffset: 318,
+    });
+    expect(rankingAnchor.ok).toBe(true);
+    if (rankingAnchor.ok) {
+      const rankingIndex = createHighlightResolutionIndex(rankingDoc.plainText);
+      const resolved = resolveHighlightAnchor(
+        rankingDoc.plainText,
+        rankingAnchor.value,
+        SNAPSHOT_V1,
+      );
+      const resolvedIdx = resolveHighlightAnchor(
+        rankingDoc.plainText,
+        rankingAnchor.value,
+        SNAPSHOT_V1,
+        rankingIndex,
+      );
+      expect(resolved.status).toBe("reanchored");
+      expect(resolvedIdx).toEqual(resolved);
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(280);
+        expect(resolved.endOffset).toBe(311);
+        expect(resolved.exact).toBe("Before words\n\n~note\n\necho hello");
+      }
+      expect(
+        resolveHighlightAnchor(
+          rankingDoc.plainText,
+          rankingAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",

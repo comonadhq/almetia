@@ -3704,6 +3704,9 @@ function normalizeLegacyFenceBoundarySuffix(text: string): string {
 const LEGACY_FENCE_OPENER_BLOCK_RE =
   /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~+[^\n]*|`+[^`\n]*)$/;
 
+const LEGACY_STRICT_FENCE_OPENER_BLOCK_RE =
+  /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~{3,}[^\n]*|`{3,}[^`\n]*)$/;
+
 function containsLegacyFenceOpenerLine(text: string): boolean {
   if (!text.includes("~") && !text.includes("`")) {
     return false;
@@ -3727,6 +3730,9 @@ interface LegacyOpenerStrippedAnchor {
   readonly prefixMayBeTruncated: boolean;
   readonly suffixMayBeTruncated: boolean;
   readonly boundaryFallback: LegacyOpenerBoundaryFallback;
+  readonly appliedCount: number;
+  readonly exactAppliedCount: number;
+  readonly strictAppliedCount: number;
 }
 
 function containsListItemFenceLine(text: string): boolean {
@@ -3770,6 +3776,7 @@ function stripLegacyFenceOpenersFromAnchor(
     readonly text: string;
     readonly transformKind: "none" | "drop" | "project";
     readonly projectedText: string;
+    readonly isStrictFence: boolean;
   }
 
   const blocks: WindowBlock[] = [];
@@ -3792,6 +3799,8 @@ function stripLegacyFenceOpenersFromAnchor(
       ? "drop"
       : "none";
     let projectedText = text;
+    let isStrictFence =
+      isDropOpener && LEGACY_STRICT_FENCE_OPENER_BLOCK_RE.test(candidateText);
     if (
       transformKind === "none" &&
       text.includes("\n") &&
@@ -3801,9 +3810,17 @@ function stripLegacyFenceOpenersFromAnchor(
       if (candidateProjected.length > 0 && candidateProjected !== text) {
         transformKind = "project";
         projectedText = candidateProjected;
+        isStrictFence = true;
       }
     }
-    blocks.push({ start: pos, end, text, transformKind, projectedText });
+    blocks.push({
+      start: pos,
+      end,
+      text,
+      transformKind,
+      projectedText,
+      isStrictFence,
+    });
     if (sep === -1) {
       break;
     }
@@ -3963,6 +3980,17 @@ function stripLegacyFenceOpenersFromAnchor(
           ? "doc_end"
           : "none";
 
+    let exactAppliedCount = 0;
+    let strictAppliedCount = 0;
+    for (const idx of applied) {
+      if (touchingTransformSet.has(idx)) {
+        exactAppliedCount += 1;
+      }
+      if (blocks[idx]?.isStrictFence) {
+        strictAppliedCount += 1;
+      }
+    }
+
     return {
       anchor: {
         snapshotId: anchor.snapshotId,
@@ -3975,6 +4003,9 @@ function stripLegacyFenceOpenersFromAnchor(
       prefixMayBeTruncated,
       suffixMayBeTruncated,
       boundaryFallback,
+      appliedCount: applied.size,
+      exactAppliedCount,
+      strictAppliedCount,
     };
   };
 
@@ -4073,23 +4104,80 @@ export function resolveHighlightAnchor(
     snapshotMatches &&
     (primary.status === "unanchored" || primaryHasLowContext)
   ) {
-    for (const stripped of stripLegacyFenceOpenersFromAnchor(
+    const strippedVariants = stripLegacyFenceOpenersFromAnchor(
       anchor,
       plainText,
-    )) {
+    );
+    const effectiveIndex =
+      resolutionIndex ??
+      (strippedVariants.length > 1
+        ? createHighlightResolutionIndex(plainText)
+        : undefined);
+    let bestResolved: ResolvedHighlightAnchor | null = null;
+    let bestRank: {
+      readonly isExact: boolean;
+      readonly hasFullContext: boolean;
+      readonly exactAppliedCount: number;
+      readonly distance: number;
+      readonly appliedCount: number;
+      readonly score: number;
+      readonly strictAppliedCount: number;
+      readonly startOffset: number;
+    } | null = null;
+    for (const stripped of strippedVariants) {
       const migrated = resolveHighlightAnchorInternal(
         plainText,
         stripped.anchor,
         true,
-        resolutionIndex,
+        effectiveIndex,
         true,
         stripped.prefixMayBeTruncated,
         stripped.suffixMayBeTruncated,
         stripped.boundaryFallback,
       );
-      if (migrated.status !== "unanchored") {
-        return migrated;
+      if (migrated.status === "unanchored") {
+        continue;
       }
+      const rank = {
+        isExact: migrated.status === "exact",
+        hasFullContext: stripped.boundaryFallback === "none",
+        exactAppliedCount: stripped.exactAppliedCount,
+        distance: Math.abs(migrated.startOffset - stripped.anchor.startOffset),
+        appliedCount: stripped.appliedCount,
+        score:
+          migrated.status === "reanchored"
+            ? migrated.score
+            : Number.POSITIVE_INFINITY,
+        strictAppliedCount: stripped.strictAppliedCount,
+        startOffset: migrated.startOffset,
+      };
+      if (
+        bestRank === null ||
+        (rank.isExact && !bestRank.isExact) ||
+        (rank.isExact === bestRank.isExact &&
+          ((rank.hasFullContext && !bestRank.hasFullContext) ||
+            (rank.hasFullContext === bestRank.hasFullContext &&
+              (rank.exactAppliedCount < bestRank.exactAppliedCount ||
+                (rank.exactAppliedCount === bestRank.exactAppliedCount &&
+                  (rank.distance < bestRank.distance ||
+                    (rank.distance === bestRank.distance &&
+                      (rank.appliedCount < bestRank.appliedCount ||
+                        (rank.appliedCount === bestRank.appliedCount &&
+                          (rank.score > bestRank.score ||
+                            (rank.score === bestRank.score &&
+                              (rank.strictAppliedCount >
+                                bestRank.strictAppliedCount ||
+                                (rank.strictAppliedCount ===
+                                  bestRank.strictAppliedCount &&
+                                  rank.startOffset <
+                                    bestRank.startOffset)))))))))))))
+      ) {
+        bestResolved = migrated;
+        bestRank = rank;
+      }
+    }
+    if (bestResolved !== null) {
+      return bestResolved;
     }
   }
 
