@@ -1103,4 +1103,44 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 500, 100)).toEqual([22, 163, 74]);
     expect(readPixelRgb(decoded, 700, 100)).toEqual([37, 99, 235]);
   });
+
+  test("evaluates non-width media ranges against a consistent viewport and rejects empty or unknown-negated media queries", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 100" width="1000" height="100">`,
+      `<style>`,
+      `@media (900px < height < 400px) { .b1 { fill: #ef4444; } }`,
+      `@media (min-height: 1000px) and (max-height: 500px) { .b2 { fill: #ef4444; } }`,
+      `@media (hover: none), { .b3 { fill: #ef4444; } }`,
+      `@media , (hover: none) { .b4 { fill: #ef4444; } }`,
+      `@media not (hover: bogus) { .b5 { fill: #ef4444; } }`,
+      `@media not (400px < 900px) { .b6 { fill: #ef4444; } }`,
+      `@media not screen and (hover: bogus) { .b7 { fill: #ef4444; } }`,
+      `@media (400px < height < 900px) { .ok1 { fill: #16a34a; } }`,
+      `@media { .ok2 { fill: #16a34a; } }`,
+      `@media not (900px < height < 400px) { .ok3 { fill: #16a34a; } }`,
+      `</style>`,
+      `<rect class="b1" fill="#2563eb" x="0" y="0" width="100" height="100" />`,
+      `<rect class="b2" fill="#2563eb" x="100" y="0" width="100" height="100" />`,
+      `<rect class="b3" fill="#2563eb" x="200" y="0" width="100" height="100" />`,
+      `<rect class="b4" fill="#2563eb" x="300" y="0" width="100" height="100" />`,
+      `<rect class="b5" fill="#2563eb" x="400" y="0" width="100" height="100" />`,
+      `<rect class="b6" fill="#2563eb" x="500" y="0" width="100" height="100" />`,
+      `<rect class="b7" fill="#2563eb" x="600" y="0" width="100" height="100" />`,
+      `<rect class="ok1" fill="#2563eb" x="700" y="0" width="100" height="100" />`,
+      `<rect class="ok2" fill="#2563eb" x="800" y="0" width="100" height="100" />`,
+      `<rect class="ok3" fill="#2563eb" x="900" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    for (let i = 0; i < 7; i += 1) {
+      expect(readPixelRgb(decoded, i * 200 + 100, 100)).toEqual([37, 99, 235]);
+    }
+    for (let i = 7; i < 10; i += 1) {
+      expect(readPixelRgb(decoded, i * 200 + 100, 100)).toEqual([22, 163, 74]);
+    }
+  });
 });

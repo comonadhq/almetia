@@ -740,6 +740,33 @@ function parseMediaLengthPx(raw: string): number | null {
 }
 
 const MEDIA_VIEWPORT_WIDTH_PX = 1024;
+const MEDIA_VIEWPORT_HEIGHT_PX = 768;
+
+const VIRTUAL_MEDIA_RANGE_VALUES = new Map<string, number>([
+  ["width", MEDIA_VIEWPORT_WIDTH_PX],
+  ["inline-size", MEDIA_VIEWPORT_WIDTH_PX],
+  ["device-width", MEDIA_VIEWPORT_WIDTH_PX],
+  ["height", MEDIA_VIEWPORT_HEIGHT_PX],
+  ["block-size", MEDIA_VIEWPORT_HEIGHT_PX],
+  ["device-height", MEDIA_VIEWPORT_HEIGHT_PX],
+  ["aspect-ratio", MEDIA_VIEWPORT_WIDTH_PX / MEDIA_VIEWPORT_HEIGHT_PX],
+  ["device-aspect-ratio", MEDIA_VIEWPORT_WIDTH_PX / MEDIA_VIEWPORT_HEIGHT_PX],
+  ["resolution", 96],
+  ["color", 8],
+  ["color-index", 0],
+  ["monochrome", 0],
+  ["horizontal-viewport-segments", 1],
+  ["vertical-viewport-segments", 1],
+]);
+
+const LENGTH_MEDIA_FEATURES = new Set([
+  "width",
+  "inline-size",
+  "device-width",
+  "height",
+  "block-size",
+  "device-height",
+]);
 
 function compareMediaNumbers(lhs: number, op: string, rhs: number): boolean {
   if (op === "<") return lhs < rhs;
@@ -789,13 +816,6 @@ const DISCRETE_MEDIA_FEATURE_VALUES = new Map<
   ["video-dynamic-range", { standard: true, high: false }],
 ]);
 
-const NON_WIDTH_LENGTH_MEDIA_FEATURES = new Set([
-  "height",
-  "block-size",
-  "device-width",
-  "device-height",
-]);
-
 const RATIO_MEDIA_FEATURES = new Set(["aspect-ratio", "device-aspect-ratio"]);
 const INT_MEDIA_FEATURES = new Set([
   "color",
@@ -808,8 +828,10 @@ const INT_MEDIA_FEATURES = new Set([
 const KNOWN_TRUE_BOOLEAN_MEDIA_FEATURES = new Set([
   "width",
   "inline-size",
+  "device-width",
   "height",
   "block-size",
+  "device-height",
   "color",
   "hover",
   "any-hover",
@@ -822,149 +844,135 @@ const KNOWN_TRUE_BOOLEAN_MEDIA_FEATURES = new Set([
   "color-gamut",
   "prefers-reduced-motion",
   "prefers-color-scheme",
+  "display-mode",
   "dynamic-range",
   "video-dynamic-range",
   "scan",
+  "horizontal-viewport-segments",
+  "vertical-viewport-segments",
 ]);
 
-const MEDIA_RATIO_RE =
-  /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:\s*\/\s*(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))?$/;
-const MEDIA_RESOLUTION_RE =
-  /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:dpi|dpcm|dppx|x)$/;
+const KNOWN_FALSE_BOOLEAN_MEDIA_FEATURES = new Set([
+  "monochrome",
+  "color-index",
+  "inverted-colors",
+  "forced-colors",
+  "prefers-contrast",
+  "grid",
+  "update",
+  "scripting",
+  "overflow-block",
+  "overflow-inline",
+]);
 
-function isValidNonWidthMediaFeatureValue(
-  baseFeat: string,
-  val: string,
-): boolean {
-  if (NON_WIDTH_LENGTH_MEDIA_FEATURES.has(baseFeat)) {
-    return parseMediaLengthPx(val) !== null;
+type CssConditionValue = "true" | "false" | "unknown" | "invalid";
+
+function negateCssConditionValue(val: CssConditionValue): CssConditionValue {
+  switch (val) {
+    case "true":
+      return "false";
+    case "false":
+      return "true";
+    case "unknown":
+      return "unknown";
+    case "invalid":
+      return "invalid";
+    default: {
+      const _exhaustive: never = val;
+      return _exhaustive;
+    }
   }
-  if (RATIO_MEDIA_FEATURES.has(baseFeat)) {
-    return MEDIA_RATIO_RE.test(val);
-  }
-  if (baseFeat === "resolution") {
-    return MEDIA_RESOLUTION_RE.test(val);
-  }
-  if (INT_MEDIA_FEATURES.has(baseFeat)) {
-    return /^[0-9]+$/.test(val);
-  }
-  return false;
 }
 
-function evaluateMediaFeature(featureExpr: string): boolean {
+function combineCssConditionAnd(
+  a: CssConditionValue,
+  b: CssConditionValue,
+): CssConditionValue {
+  if (a === "invalid" || b === "invalid") return "invalid";
+  if (a === "false" || b === "false") return "false";
+  if (a === "unknown" || b === "unknown") return "unknown";
+  return "true";
+}
+
+function combineCssConditionOr(
+  a: CssConditionValue,
+  b: CssConditionValue,
+): CssConditionValue {
+  if (a === "invalid" || b === "invalid") return "invalid";
+  if (a === "true" || b === "true") return "true";
+  if (a === "unknown" || b === "unknown") return "unknown";
+  return "false";
+}
+
+const MEDIA_RATIO_RE =
+  /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:\s*\/\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+))?$/;
+const MEDIA_RESOLUTION_RE = /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(dpi|dpcm|dppx|x)$/;
+
+function parseMediaFeatureNumericValue(
+  baseFeat: string,
+  val: string,
+): number | null {
+  if (LENGTH_MEDIA_FEATURES.has(baseFeat)) {
+    return parseMediaLengthPx(val);
+  }
+  if (RATIO_MEDIA_FEATURES.has(baseFeat)) {
+    const match = MEDIA_RATIO_RE.exec(val);
+    if (match === null) return null;
+    const num = Number.parseFloat(match[1] ?? "");
+    const den = match[2] !== undefined ? Number.parseFloat(match[2]) : 1;
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num < 0) {
+      return null;
+    }
+    return num / den;
+  }
+  if (baseFeat === "resolution") {
+    const match = MEDIA_RESOLUTION_RE.exec(val);
+    if (match === null) return null;
+    const num = Number.parseFloat(match[1] ?? "");
+    if (!Number.isFinite(num) || num < 0) return null;
+    const unit = match[2] ?? "dpi";
+    if (unit === "dpcm") return num * 2.54;
+    if (unit === "dppx" || unit === "x") return num * 96;
+    return num;
+  }
+  if (INT_MEDIA_FEATURES.has(baseFeat)) {
+    if (!/^[0-9]+$/.test(val)) return null;
+    return Number.parseInt(val, 10);
+  }
+  return null;
+}
+
+function evaluateMediaFeature(featureExpr: string): CssConditionValue {
   const trimmed = featureExpr.trim().toLowerCase();
-  if (trimmed.length === 0) return true;
-
-  const doubleRangeMatch =
-    /^([0-9.]+[a-z]*)\s*(<=?|>=?)\s*(?:width|inline-size)\s*(<=?|>=?)\s*([0-9.]+[a-z]*)$/.exec(
-      trimmed,
-    );
-  if (doubleRangeMatch !== null) {
-    const op1 = doubleRangeMatch[2] ?? "";
-    const op2 = doubleRangeMatch[3] ?? "";
-    const bothLess =
-      (op1 === "<" || op1 === "<=") && (op2 === "<" || op2 === "<=");
-    const bothGreater =
-      (op1 === ">" || op1 === ">=") && (op2 === ">" || op2 === ">=");
-    if (!bothLess && !bothGreater) return false;
-    const leftPx = parseMediaLengthPx(doubleRangeMatch[1] ?? "");
-    const rightPx = parseMediaLengthPx(doubleRangeMatch[4] ?? "");
-    if (leftPx === null || rightPx === null) return false;
-    return (
-      compareMediaNumbers(leftPx, op1, MEDIA_VIEWPORT_WIDTH_PX) &&
-      compareMediaNumbers(MEDIA_VIEWPORT_WIDTH_PX, op2, rightPx)
-    );
-  }
-
-  const featureLeftRangeMatch =
-    /^(?:width|inline-size)\s*(<=?|>=?|=)\s*([0-9.]+[a-z]*)$/.exec(trimmed);
-  if (featureLeftRangeMatch !== null) {
-    const px = parseMediaLengthPx(featureLeftRangeMatch[2] ?? "");
-    return px !== null
-      ? compareMediaNumbers(
-          MEDIA_VIEWPORT_WIDTH_PX,
-          featureLeftRangeMatch[1] ?? "",
-          px,
-        )
-      : false;
-  }
-
-  const featureRightRangeMatch =
-    /^([0-9.]+[a-z]*)\s*(<=?|>=?|=)\s*(?:width|inline-size)$/.exec(trimmed);
-  if (featureRightRangeMatch !== null) {
-    const px = parseMediaLengthPx(featureRightRangeMatch[1] ?? "");
-    return px !== null
-      ? compareMediaNumbers(
-          px,
-          featureRightRangeMatch[2] ?? "",
-          MEDIA_VIEWPORT_WIDTH_PX,
-        )
-      : false;
-  }
-
-  const maxMatch = /^(?:max-width|max-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(
-    trimmed,
-  );
-  if (maxMatch !== null) {
-    const px = parseMediaLengthPx(maxMatch[1] ?? "");
-    return px !== null ? MEDIA_VIEWPORT_WIDTH_PX <= px : false;
-  }
-
-  const minMatch = /^(?:min-width|min-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(
-    trimmed,
-  );
-  if (minMatch !== null) {
-    const px = parseMediaLengthPx(minMatch[1] ?? "");
-    return px !== null ? MEDIA_VIEWPORT_WIDTH_PX >= px : false;
-  }
-
-  const exactWidthMatch = /^(?:width|inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(
-    trimmed,
-  );
-  if (exactWidthMatch !== null) {
-    const px = parseMediaLengthPx(exactWidthMatch[1] ?? "");
-    return px !== null ? MEDIA_VIEWPORT_WIDTH_PX === px : false;
-  }
-
-  if (
-    trimmed.includes(";") ||
-    (/\b(?:min-|max-)?(?:width|inline-size)\b/.test(trimmed) &&
-      trimmed !== "width" &&
-      trimmed !== "inline-size")
-  ) {
-    return false;
-  }
+  if (trimmed.length === 0 || trimmed.includes(";")) return "unknown";
 
   if (trimmed.includes(":")) {
     const colonIdx = trimmed.indexOf(":");
     const featName = trimmed.slice(0, colonIdx).trim();
     const featVal = trimmed.slice(colonIdx + 1).trim();
     if (!/^[a-z][a-z0-9-]*$/.test(featName) || featVal.length === 0) {
-      return false;
+      return "unknown";
     }
     const discreteMap = DISCRETE_MEDIA_FEATURE_VALUES.get(featName);
     if (discreteMap !== undefined) {
-      return discreteMap[featVal] === true;
+      if (!Object.prototype.hasOwnProperty.call(discreteMap, featVal)) {
+        return "unknown";
+      }
+      return discreteMap[featVal] === true ? "true" : "false";
     }
-    const baseFeat = featName.replace(/^(?:min|max)-/, "");
-    return isValidNonWidthMediaFeatureValue(baseFeat, featVal);
+    const isMin = featName.startsWith("min-");
+    const isMax = featName.startsWith("max-");
+    const baseFeat = isMin || isMax ? featName.slice(4) : featName;
+    const viewportVal = VIRTUAL_MEDIA_RANGE_VALUES.get(baseFeat);
+    if (viewportVal === undefined) return "unknown";
+    const parsedVal = parseMediaFeatureNumericValue(baseFeat, featVal);
+    if (parsedVal === null) return "unknown";
+    if (isMin) return viewportVal >= parsedVal ? "true" : "false";
+    if (isMax) return viewportVal <= parsedVal ? "true" : "false";
+    return Math.abs(viewportVal - parsedVal) < 1e-6 ? "true" : "false";
   }
 
   if (/[<>=]/.test(trimmed)) {
-    const singleRangeMatch = /^([^<>=]+?)\s*(<=|>=|<|>|=)\s*([^<>=]+)$/.exec(
-      trimmed,
-    );
-    if (singleRangeMatch !== null) {
-      const lhs = (singleRangeMatch[1] ?? "").trim();
-      const rhs = (singleRangeMatch[3] ?? "").trim();
-      if (isValidNonWidthMediaFeatureValue(lhs, rhs)) {
-        return true;
-      }
-      if (isValidNonWidthMediaFeatureValue(rhs, lhs)) {
-        return true;
-      }
-      return false;
-    }
     const chainedRangeMatch =
       /^([^<>=]+?)\s*(<=|>=|<|>)\s*([a-z][a-z0-9-]*)\s*(<=|>=|<|>)\s*([^<>=]+)$/.exec(
         trimmed,
@@ -979,16 +987,45 @@ function evaluateMediaFeature(featureExpr: string): boolean {
         (op1 === "<" || op1 === "<=") && (op2 === "<" || op2 === "<=");
       const bothGreater =
         (op1 === ">" || op1 === ">=") && (op2 === ">" || op2 === ">=");
-      return (
-        (bothLess || bothGreater) &&
-        isValidNonWidthMediaFeatureValue(midFeat, leftVal) &&
-        isValidNonWidthMediaFeatureValue(midFeat, rightVal)
-      );
+      if (!bothLess && !bothGreater) return "unknown";
+      const viewportVal = VIRTUAL_MEDIA_RANGE_VALUES.get(midFeat);
+      if (viewportVal === undefined) return "unknown";
+      const leftNum = parseMediaFeatureNumericValue(midFeat, leftVal);
+      const rightNum = parseMediaFeatureNumericValue(midFeat, rightVal);
+      if (leftNum === null || rightNum === null) return "unknown";
+      return compareMediaNumbers(leftNum, op1, viewportVal) &&
+        compareMediaNumbers(viewportVal, op2, rightNum)
+        ? "true"
+        : "false";
     }
-    return false;
+
+    const singleRangeMatch = /^([^<>=]+?)\s*(<=|>=|<|>|=)\s*([^<>=]+)$/.exec(
+      trimmed,
+    );
+    if (singleRangeMatch !== null) {
+      const lhs = (singleRangeMatch[1] ?? "").trim();
+      const op = singleRangeMatch[2] ?? "";
+      const rhs = (singleRangeMatch[3] ?? "").trim();
+      const lhsViewport = VIRTUAL_MEDIA_RANGE_VALUES.get(lhs);
+      if (lhsViewport !== undefined) {
+        const rhsNum = parseMediaFeatureNumericValue(lhs, rhs);
+        if (rhsNum === null) return "unknown";
+        return compareMediaNumbers(lhsViewport, op, rhsNum) ? "true" : "false";
+      }
+      const rhsViewport = VIRTUAL_MEDIA_RANGE_VALUES.get(rhs);
+      if (rhsViewport !== undefined) {
+        const lhsNum = parseMediaFeatureNumericValue(rhs, lhs);
+        if (lhsNum === null) return "unknown";
+        return compareMediaNumbers(lhsNum, op, rhsViewport) ? "true" : "false";
+      }
+      return "unknown";
+    }
+    return "unknown";
   }
 
-  return KNOWN_TRUE_BOOLEAN_MEDIA_FEATURES.has(trimmed);
+  if (KNOWN_TRUE_BOOLEAN_MEDIA_FEATURES.has(trimmed)) return "true";
+  if (KNOWN_FALSE_BOOLEAN_MEDIA_FEATURES.has(trimmed)) return "false";
+  return "unknown";
 }
 
 const KNOWN_SUPPORTS_PROPERTIES = new Set([
@@ -1156,22 +1193,24 @@ function tokenizeCssCondition(
   return tokens;
 }
 
-function evaluateCssBooleanCondition(
+function evaluateCssCondition(
   expr: string,
-  evalLeaf: (leaf: string) => boolean,
-  evalFunc: (name: string, inner: string) => boolean,
+  evalLeaf: (leaf: string) => CssConditionValue,
+  evalFunc: (name: string, inner: string) => CssConditionValue,
+  unknownFallback: "unknown" | "false",
+  allowOr = true,
   depth = 0,
-): boolean {
-  if (depth > 16) return false;
+): CssConditionValue {
+  if (depth > 16) return "invalid";
   const tokens = tokenizeCssCondition(expr);
-  if (tokens === null || tokens.length === 0) return false;
+  if (tokens === null || tokens.length === 0) return "invalid";
 
-  const evalToken = (tok: CssConditionToken): boolean => {
+  const evalToken = (tok: CssConditionToken): CssConditionValue => {
     switch (tok.kind) {
       case "func":
         return evalFunc(tok.name, tok.inner);
       case "paren": {
-        if (tok.inner.length === 0) return false;
+        if (tok.inner.length === 0) return "invalid";
         if (findTopLevelColonIndex(tok.inner) === -1) {
           const subTokens = tokenizeCssCondition(tok.inner);
           const firstSub = subTokens?.[0];
@@ -1186,18 +1225,21 @@ function evaluateCssBooleanCondition(
                   t.kind === "word" && (t.value === "and" || t.value === "or"),
               ));
           if (isGrouped) {
-            return evaluateCssBooleanCondition(
+            const subResult = evaluateCssCondition(
               tok.inner,
               evalLeaf,
               evalFunc,
+              unknownFallback,
+              true,
               depth + 1,
             );
+            return subResult === "invalid" ? unknownFallback : subResult;
           }
         }
         return evalLeaf(tok.inner);
       }
       case "word":
-        return false;
+        return "invalid";
       default: {
         const _exhaustive: never = tok;
         return _exhaustive;
@@ -1205,26 +1247,25 @@ function evaluateCssBooleanCondition(
     }
   };
 
+  const first = tokens[0];
+  if (first !== undefined && first.kind === "word" && first.value === "not") {
+    if (tokens.length !== 2) return "invalid";
+    const term = tokens[1];
+    if (term === undefined || term.kind === "word") return "invalid";
+    return negateCssConditionValue(evalToken(term));
+  }
+
   let idx = 0;
   let combinator: "and" | "or" | null = null;
-  const values: boolean[] = [];
+  const values: CssConditionValue[] = [];
   while (idx < tokens.length) {
-    let negated = false;
-    const maybeNot = tokens[idx];
-    if (
-      maybeNot !== undefined &&
-      maybeNot.kind === "word" &&
-      maybeNot.value === "not"
-    ) {
-      negated = true;
-      idx += 1;
-    }
     const term = tokens[idx];
     if (term === undefined || term.kind === "word") {
-      return false;
+      return "invalid";
     }
     const val = evalToken(term);
-    values.push(negated ? !val : val);
+    if (val === "invalid") return "invalid";
+    values.push(val);
     idx += 1;
 
     if (idx < tokens.length) {
@@ -1234,26 +1275,38 @@ function evaluateCssBooleanCondition(
         op.kind !== "word" ||
         (op.value !== "and" && op.value !== "or")
       ) {
-        return false;
+        return "invalid";
+      }
+      if (!allowOr && op.value === "or") {
+        return "invalid";
       }
       if (combinator !== null && combinator !== op.value) {
-        return false;
+        return "invalid";
       }
       combinator = op.value;
       idx += 1;
       if (idx >= tokens.length) {
-        return false;
+        return "invalid";
       }
     }
   }
 
-  if (values.length === 0) return false;
-  return combinator === "or" ? values.some(Boolean) : values.every(Boolean);
+  let acc = values[0];
+  if (acc === undefined) return "invalid";
+  for (let i = 1; i < values.length; i += 1) {
+    const next = values[i];
+    if (next === undefined) return "invalid";
+    acc =
+      combinator === "or"
+        ? combineCssConditionOr(acc, next)
+        : combineCssConditionAnd(acc, next);
+  }
+  return acc;
 }
 
 function evaluateSingleMediaQuery(query: string): boolean {
   const trimmed = query.trim();
-  if (trimmed.length === 0) return true;
+  if (trimmed.length === 0) return false;
 
   const mediaTypeMatch =
     /^(?:(not|only)\s+)?([a-z][a-z0-9_-]*)(?:\s+and\s+([\s\S]+)|\s*$)/i.exec(
@@ -1267,26 +1320,39 @@ function evaluateSingleMediaQuery(query: string): boolean {
       mediaType !== "not" &&
       mediaType !== "and" &&
       mediaType !== "or" &&
-      mediaType !== "only"
+      mediaType !== "only" &&
+      mediaType !== "layer"
     ) {
-      const typeMatches = mediaType === "all" || mediaType === "screen";
-      const bodyMatches =
+      const typeVal: CssConditionValue =
+        mediaType === "all" || mediaType === "screen" ? "true" : "false";
+      const bodyVal =
         restCondition !== undefined
-          ? typeMatches &&
-            evaluateCssBooleanCondition(
-              restCondition,
-              evaluateMediaFeature,
-              () => false,
+          ? combineCssConditionAnd(
+              typeVal,
+              evaluateCssCondition(
+                restCondition,
+                evaluateMediaFeature,
+                () => "unknown",
+                "unknown",
+                false,
+              ),
             )
-          : typeMatches;
-      return qualifier === "not" ? !bodyMatches : bodyMatches;
+          : typeVal;
+      if (bodyVal === "invalid") return false;
+      const finalVal =
+        qualifier === "not" ? negateCssConditionValue(bodyVal) : bodyVal;
+      return finalVal === "true";
     }
   }
 
-  return evaluateCssBooleanCondition(
-    trimmed,
-    evaluateMediaFeature,
-    () => false,
+  return (
+    evaluateCssCondition(
+      trimmed,
+      evaluateMediaFeature,
+      () => "unknown",
+      "unknown",
+      true,
+    ) === "true"
   );
 }
 
@@ -1843,14 +1909,19 @@ function evaluateSupportsFunc(name: string, inner: string): boolean {
 function shouldIncludeSupportsCondition(prelude: string): boolean {
   const trimmed = prelude.trim();
   if (trimmed.length === 0) return false;
-  return evaluateCssBooleanCondition(
-    trimmed,
-    evaluateSupportsLeaf,
-    evaluateSupportsFunc,
+  return (
+    evaluateCssCondition(
+      trimmed,
+      (leaf) => (evaluateSupportsLeaf(leaf) ? "true" : "false"),
+      (name, inner) => (evaluateSupportsFunc(name, inner) ? "true" : "false"),
+      "false",
+      true,
+    ) === "true"
   );
 }
 
 function shouldIncludeMediaQuery(prelude: string): boolean {
+  if (prelude.trim().length === 0) return true;
   const queries = splitTopLevelCssList(prelude, ",");
   for (const query of queries) {
     if (evaluateSingleMediaQuery(query)) {
