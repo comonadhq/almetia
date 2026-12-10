@@ -5515,7 +5515,10 @@ function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
   let parent = el.parentElement;
   while (parent !== null) {
     const tag = parent.tagName.toLowerCase();
-    if (tag === "footer" || tag === "header" || tag === "aside") {
+    if (tag === "aside") {
+      return false;
+    }
+    if (tag === "footer" || tag === "header") {
       return true;
     }
     parent = parent.parentElement;

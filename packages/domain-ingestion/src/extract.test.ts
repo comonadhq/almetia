@@ -6540,4 +6540,32 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.sanitizedHtml).toContain("Packet arrival classification.");
     expect(doc.markdown).not.toContain("Copy link");
   });
+
+  test("does not extract a false article author from a definition list inside an article aside sidebar [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Protocol Sidebar Reference</title></head>
+        <body>
+          <article>
+            <h1>Protocol Sidebar Reference</h1>
+            <p>Each protocol revision records maintainer notes inside an embedded callout sidebar between sections.</p>
+            <aside>
+              <dl>
+                <dt>Author</dt>
+                <dd>Protocol maintainer</dd>
+                <dt>Date</dt>
+                <dd><time datetime="2026-11-09">Patch release</time></dd>
+              </dl>
+            </aside>
+            <p>Subsequent paragraphs continue describing wire compatibility guarantees across versions.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/protocol-sidebar",
+      html,
+    });
+    expect(doc.author).toBeNull();
+  });
 });
