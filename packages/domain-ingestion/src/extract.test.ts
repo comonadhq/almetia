@@ -5174,4 +5174,35 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Identity of record owner");
     expect(doc.markdown).not.toContain("Category");
   });
+
+  test("preserves author metadata from dated article footer definition lists without share controls [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Footer Metadata Article</title></head>
+        <body>
+          <article>
+            <h1>Footer Metadata Article</h1>
+            <p>Modern engineering essays frequently place author and publication dates inside a semantic footer definition list with no social share buttons.</p>
+            <p>When extraction removes footer chrome, it should preserve the author name in document metadata rather than dropping the byline completely.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Reader</dd>
+                <dt>Date</dt>
+                <dd><time datetime="2026-12-09">2026-12-09</time></dd>
+              </dl>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/footer-metadata",
+      html,
+    });
+
+    expect(doc.author).toBe("Ada Reader");
+    expect(doc.markdown).not.toContain("Ada Reader");
+    expect(doc.markdown).toContain("Modern engineering essays");
+  });
 });

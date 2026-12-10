@@ -4622,6 +4622,18 @@ function extractAuthorFromDlGroups(
   return null;
 }
 
+function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    const tag = parent.tagName.toLowerCase();
+    if (tag === "footer" || tag === "header" || tag === "aside") {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
 function hasCodeAncestor(el: CleanupDomElement): boolean {
   let parent = el.parentElement;
   while (parent !== null) {
@@ -4663,6 +4675,7 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
     let allDtsMetadata = true;
     let allDdsMetadataShaped = true;
     let hasShareDd = false;
+    let hasTimeSignal = false;
 
     for (const group of groups) {
       const labels = group.dts.map(normalizeDlLabel);
@@ -4683,10 +4696,19 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         if (isShareControlDd(dd, isShareGroup)) {
           hasShareDd = true;
         }
+        if (dd.querySelector("time") !== null) {
+          hasTimeSignal = true;
+        }
       }
     }
 
-    if (totalDts > 0 && allDtsMetadata && allDdsMetadataShaped && hasShareDd) {
+    if (
+      totalDts > 0 &&
+      allDtsMetadata &&
+      allDdsMetadataShaped &&
+      (hasShareDd ||
+        (hasMetadataChromeAncestor(dl) && hasTimeSignal && groups.length >= 2))
+    ) {
       if (fallbackAuthor === null) {
         fallbackAuthor = extractAuthorFromDlGroups(document, groups);
       }
