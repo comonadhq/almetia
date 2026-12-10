@@ -5405,13 +5405,13 @@ describe("@almetia/domain-ingestion", () => {
             <p>First article paragraph explaining how decorative canvas backgrounds can appear next to ordinary content blocks.</p>
             <div>
               <canvas aria-hidden="true"></canvas>
-              <div style="--foo:&quot;example;left:0;end&quot;">
+              <div style="--foo:&quot;example;position:absolute;end&quot;">
                 <span>Inter</span><span>operability</span>
               </div>
             </div>
             <div>
               <canvas aria-hidden="true"></canvas>
-              <div style="--bar:'a;position:absolute;b'; left: 0">
+              <div style="--bar:'a;position:static;b'; position: absolute">
                 <span>Overlay</span><span>Badge</span>
               </div>
             </div>
@@ -5846,5 +5846,40 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Share price");
     expect(doc.markdown).toContain("/finance/share-price");
     expect(doc.markdown).toContain("/docs/share-price");
+  });
+
+  test("preserves static offset styles and zero-offset relative spans beside decorative canvases [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Static And Zero Offset Canvas Siblings</title></head>
+        <body>
+          <article>
+            <h1>Static And Zero Offset Canvas Siblings</h1>
+            <p>First article paragraph describing performance charts with inline captions next to decorative canvases.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="top:20px">Latency in milliseconds</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:relative;top:0">Throughput per second</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:relative;inset:0px 0%">Zero inset label</span>
+            </div>
+            <p>Closing paragraph confirming that static offsets and zero relative offsets stay in normal flow.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/static-zero-canvas",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency in milliseconds");
+    expect(doc.sanitizedHtml).toContain("Latency in milliseconds");
+    expect(doc.markdown).toContain("Throughput per second");
+    expect(doc.markdown).toContain("Zero inset label");
   });
 });

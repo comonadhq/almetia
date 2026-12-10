@@ -4246,6 +4246,9 @@ function expandInsetOverlayDeclarations(
   return [[name, lowerVal]];
 }
 
+const CSS_ZERO_OFFSET_RE =
+  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|cqw|cqh|cqi|cqb|cqmin|cqmax|%)?$/i;
+
 function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
   if (rawStyle === null || rawStyle.trim().length === 0) return false;
   const effective = new Map<
@@ -4282,14 +4285,19 @@ function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
     return true;
   }
 
-  if (effPosition === "static") {
+  if (effPosition !== "relative" && effPosition !== "sticky") {
     return false;
   }
 
   for (const offsetProp of OVERLAY_OFFSET_LONGHANDS) {
     const effVal = effective.get(offsetProp)?.value;
     if (effVal === undefined) continue;
-    if (CSS_NOOP_STYLE_KEYWORDS.has(effVal)) continue;
+    if (
+      CSS_NOOP_STYLE_KEYWORDS.has(effVal) ||
+      CSS_ZERO_OFFSET_RE.test(effVal)
+    ) {
+      continue;
+    }
     return true;
   }
   return false;
