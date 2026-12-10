@@ -6078,4 +6078,54 @@ describe("@almetia/domain-ingestion", () => {
       true,
     );
   });
+
+  test("checks the raw SVG byte limit on source markup rather than CSS-expanded XML [criterion:BUG-177-1]", async () => {
+    const points = Array.from(
+      { length: 4173 },
+      (_, i) =>
+        `<rect class="point" x="${String(i % 100)}" y="${String(Math.floor(i / 100))}" width="1" height="1"/>`,
+    ).join("");
+    const svg = `<svg width="160" height="100"><style>.point{fill:royalblue;stroke:navy;stroke-width:.5;opacity:.8}</style>${points}</svg>`;
+    const html = `<!doctype html>
+      <html>
+        <head><title>Dense Scatter Chart</title></head>
+        <body>
+          <article>
+            <h1>Dense Scatter Chart</h1>
+            <p>First article paragraph describing latency percentiles across thousands of requests.</p>
+            <figure>${svg}</figure>
+            <p>Closing paragraph analyzing tail latency outliers after deployment.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/dense-scatter",
+      html,
+    });
+    expect(doc.embeddedMedia?.length).toBe(1);
+
+    const oversizedPoints = Array.from(
+      { length: 12000 },
+      (_, i) =>
+        `<rect class="point" x="${String(i % 100)}" y="${String(Math.floor(i / 100))}" width="1" height="1"/>`,
+    ).join("");
+    const oversizedHtml = `<!doctype html>
+      <html>
+        <head><title>Oversized Chart</title></head>
+        <body>
+          <article>
+            <h1>Oversized Chart</h1>
+            <p>First article paragraph introducing a raw SVG larger than the source byte limit.</p>
+            <figure><svg width="160" height="100">${oversizedPoints}</svg></figure>
+            <p>Closing paragraph confirming oversized raw SVGs stay skipped.</p>
+          </article>
+        </body>
+      </html>`;
+    const oversizedDoc = await extractHtml({
+      url: "https://charts.example/oversized-scatter",
+      html: oversizedHtml,
+    });
+    expect(oversizedDoc.embeddedMedia?.length ?? 0).toBe(0);
+  });
 });

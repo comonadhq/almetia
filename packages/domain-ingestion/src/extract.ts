@@ -42,6 +42,7 @@ import {
 import {
   humanizeSvgAltText,
   isEligibleInlineSvgElement,
+  MAX_RAW_SVG_BYTES,
   rasterizeInlineSvgToPng,
 } from "./svg-raster";
 
@@ -5587,6 +5588,8 @@ async function normalizeHtmlImagesForDefuddle(
         continue;
       }
       if (!isEligibleInlineSvgElement(svg)) continue;
+      const sourceSvgBytes = Buffer.byteLength(svg.outerHTML, "utf8");
+      if (sourceSvgBytes === 0 || sourceSvgBytes > MAX_RAW_SVG_BYTES) continue;
       preResolvedSvgs.set(svg, {
         resolvedSvgMarkup: resolveInlineSvgMarkupInDocument(
           svg,
@@ -5798,6 +5801,7 @@ async function normalizeHtmlImagesForDefuddle(
     }
     const rasterized = await rasterizeInlineSvgToPng(
       snapshot.resolvedSvgMarkup,
+      { preResolved: true },
     );
     if (rasterized === null) {
       continue;

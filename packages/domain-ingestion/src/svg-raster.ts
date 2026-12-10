@@ -16,7 +16,8 @@ import {
   serializeSvgElementToXml,
 } from "./svg-css";
 
-const MAX_RAW_SVG_BYTES = 512 * 1024;
+export const MAX_RAW_SVG_BYTES = 512 * 1024;
+const MAX_RESOLVED_SVG_BYTES = 4 * 1024 * 1024;
 const MIN_DIAGRAM_LONG_SIDE = 80;
 const MIN_DIAGRAM_SHORT_SIDE = 32;
 const MAX_RASTER_SIDE = 3200;
@@ -40,6 +41,10 @@ const DISALLOWED_SVG_TAGS = new Set([
 
 const VECTOR_CONTENT_SELECTOR =
   "path, rect, circle, ellipse, line, polyline, polygon, text";
+
+export interface RasterizeInlineSvgOptions {
+  readonly preResolved?: boolean;
+}
 
 export interface RasterizedSvgResult {
   readonly bytes: Uint8Array;
@@ -280,14 +285,20 @@ function sanitizeSvgElementAttributes(el: {
   }
 }
 
-function sanitizeInlineSvgMarkup(rawSvg: string): {
+function sanitizeInlineSvgMarkup(
+  rawSvg: string,
+  preResolved = false,
+): {
   readonly svgMarkup: string;
   readonly width: number;
   readonly height: number;
 } | null {
+  const maxInputBytes = preResolved
+    ? MAX_RESOLVED_SVG_BYTES
+    : MAX_RAW_SVG_BYTES;
   if (
     rawSvg.length === 0 ||
-    Buffer.byteLength(rawSvg, "utf8") > MAX_RAW_SVG_BYTES
+    Buffer.byteLength(rawSvg, "utf8") > maxInputBytes
   ) {
     return null;
   }
@@ -321,16 +332,26 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
     return null;
   }
 
-  const resolvedMarkup = resolveInlineSvgMarkupInDocument(
-    initialSvg,
-    parsePageSvgStylesheets(document),
-  );
-  const { document: resolvedDoc } = parseHTML(
-    `<!doctype html><html><body>${resolvedMarkup}</body></html>`,
-  );
-  const svg = resolvedDoc.querySelector("svg");
-  if (svg === null) {
-    return null;
+  let svg = initialSvg;
+  if (!preResolved) {
+    const resolvedMarkup = resolveInlineSvgMarkupInDocument(
+      initialSvg,
+      parsePageSvgStylesheets(document),
+    );
+    if (
+      resolvedMarkup.length === 0 ||
+      Buffer.byteLength(resolvedMarkup, "utf8") > MAX_RESOLVED_SVG_BYTES
+    ) {
+      return null;
+    }
+    const { document: resolvedDoc } = parseHTML(
+      `<!doctype html><html><body>${resolvedMarkup}</body></html>`,
+    );
+    const parsedSvg = resolvedDoc.querySelector("svg");
+    if (parsedSvg === null) {
+      return null;
+    }
+    svg = parsedSvg;
   }
 
   const resolvedElements = [...svg.querySelectorAll("*")];
@@ -392,8 +413,12 @@ export function humanizeSvgAltText(
 /** Sanitizes and rasterizes an eligible inline SVG diagram into a verified high-DPI PNG via pure-WASM resvg. */
 export async function rasterizeInlineSvgToPng(
   rawSvg: string,
+  options?: RasterizeInlineSvgOptions,
 ): Promise<RasterizedSvgResult | null> {
-  const sanitized = sanitizeInlineSvgMarkup(rawSvg);
+  const sanitized = sanitizeInlineSvgMarkup(
+    rawSvg,
+    options?.preResolved === true,
+  );
   if (sanitized === null) {
     return null;
   }
