@@ -5485,4 +5485,51 @@ describe("@almetia/domain-ingestion", () => {
     expect(leadingDoc.markdown).not.toContain("Ada Reader");
     expect(leadingDoc.markdown).not.toContain("Copy link");
   });
+
+  test("applies stripped footer dl fallback author whenever Defuddle yields no author even with non-extracted JSON-LD author shapes [criterion:BUG-178-2]", async () => {
+    const buildHtml = (headExtra: string) => `<!doctype html>
+      <html>
+        <head>
+          <title>JSON-LD Fallback Author</title>
+          ${headExtra}
+        </head>
+        <body>
+          <article>
+            <h1>JSON-LD Fallback Author</h1>
+            <p>Modern engineering essays frequently place author and publication dates inside a semantic footer definition list with no social share buttons.</p>
+            <p>When Defuddle extracts no author from page metadata, extraction preserves the stripped footer author instead of returning null.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Reader</dd>
+                <dt>Date</dt>
+                <dd><time datetime="2026-12-09">2026-12-09</time></dd>
+              </dl>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const stringAuthorDoc = await extractHtml({
+      url: "https://essays.example/jsonld-string-author",
+      html: buildHtml(
+        `<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","author":"Robin Writer"}</script>`,
+      ),
+    });
+    expect(stringAuthorDoc.author).toBe("Ada Reader");
+
+    const altNameDoc = await extractHtml({
+      url: "https://essays.example/jsonld-altname-author",
+      html: buildHtml(
+        `<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","author":{"alternateName":"Robin Writer"}}</script>`,
+      ),
+    });
+    expect(altNameDoc.author).toBe("Ada Reader");
+
+    const metaWinsDoc = await extractHtml({
+      url: "https://essays.example/meta-author-wins",
+      html: buildHtml(`<meta name="author" content="Meta Author">`),
+    });
+    expect(metaWinsDoc.author).toBe("Meta Author");
+  });
 });

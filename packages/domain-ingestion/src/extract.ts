@@ -4617,84 +4617,7 @@ function parseDlGroups(dl: CleanupDomElement): readonly DlGroup[] | null {
   return groups.length > 0 ? groups : null;
 }
 
-function hasNonEmptyJsonLdAuthorValue(value: unknown, depth = 0): boolean {
-  if (depth > 8 || value === null || value === undefined) return false;
-  if (typeof value === "string") {
-    return value.trim().length > 0;
-  }
-  if (Array.isArray(value)) {
-    return value.some((item) => hasNonEmptyJsonLdAuthorValue(item, depth + 1));
-  }
-  if (typeof value === "object") {
-    for (const [key, entry] of Object.entries(value)) {
-      if (
-        (key === "name" || key === "alternateName") &&
-        typeof entry === "string" &&
-        entry.trim().length > 0
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function jsonLdContainsUsableAuthor(node: unknown, depth = 0): boolean {
-  if (depth > 8 || node === null || node === undefined) return false;
-  if (Array.isArray(node)) {
-    return node.some((item) => jsonLdContainsUsableAuthor(item, depth + 1));
-  }
-  if (typeof node !== "object") return false;
-  for (const [key, value] of Object.entries(node)) {
-    if (key.toLowerCase() === "author" && hasNonEmptyJsonLdAuthorValue(value)) {
-      return true;
-    }
-    if (
-      typeof value === "object" &&
-      value !== null &&
-      jsonLdContainsUsableAuthor(value, depth + 1)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasDocumentAuthorMetadata(document: CleanupDomDocument): boolean {
-  for (const meta of document.querySelectorAll("meta")) {
-    const name = (meta.getAttribute("name") ?? "").trim().toLowerCase();
-    const prop = (meta.getAttribute("property") ?? "").trim().toLowerCase();
-    const content = (meta.getAttribute("content") ?? "").trim();
-    if (content.length === 0) continue;
-    if (name === "author") {
-      return true;
-    }
-    if (prop === "article:author" && !/^https?:\/\//i.test(content)) {
-      return true;
-    }
-  }
-  for (const script of document.querySelectorAll(
-    'script[type="application/ld+json"]',
-  )) {
-    const raw = (script.textContent ?? "").trim();
-    if (raw.length === 0) continue;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (jsonLdContainsUsableAuthor(parsed)) {
-        return true;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return false;
-}
-
-function extractAuthorFromDlGroups(
-  document: CleanupDomDocument,
-  groups: readonly DlGroup[],
-): string | null {
-  if (hasDocumentAuthorMetadata(document)) return null;
+function extractAuthorFromDlGroups(groups: readonly DlGroup[]): string | null {
   for (const group of groups) {
     const hasAuthorLabel = group.dts.some((dt) =>
       AUTHOR_DL_LABELS.has(normalizeDlLabel(dt)),
@@ -4949,7 +4872,7 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         (inMetadataChrome && hasTimeSignal && groups.length >= 2))
     ) {
       if (fallbackAuthor === null) {
-        fallbackAuthor = extractAuthorFromDlGroups(document, groups);
+        fallbackAuthor = extractAuthorFromDlGroups(groups);
       }
       dl.remove();
       changed = true;
@@ -5051,6 +4974,7 @@ async function normalizeHtmlImagesForDefuddle(
   readonly effectiveBaseUrl: string;
   readonly embeddedByPlaceholder: ReadonlyMap<string, ExtractedEmbeddedMedia>;
   readonly svgAltDedupeTokens: readonly string[];
+  readonly dlFallbackAuthor: string | null;
 }> {
   const embeddedByPlaceholder = new Map<string, ExtractedEmbeddedMedia>();
   const svgAltDedupeTokens: string[] = [];
@@ -5068,6 +4992,7 @@ async function normalizeHtmlImagesForDefuddle(
       effectiveBaseUrl: baseUrl,
       embeddedByPlaceholder,
       svgAltDedupeTokens,
+      dlFallbackAuthor: null,
     };
   }
   const { document } = parseHTML(html);
@@ -5085,16 +5010,6 @@ async function normalizeHtmlImagesForDefuddle(
   const dlCleanup = stripArticleMetadataDefinitionLists(document);
   if (dlCleanup.changed) {
     changed = true;
-  }
-  if (dlCleanup.fallbackAuthor !== null) {
-    const meta = document.createElement("meta");
-    meta.setAttribute("name", "author");
-    meta.setAttribute("content", dlCleanup.fallbackAuthor);
-    const metaTarget =
-      document.querySelector("head") ?? document.documentElement;
-    if (metaTarget !== null) {
-      metaTarget.appendChild(meta);
-    }
   }
   for (const img of document.querySelectorAll("img")) {
     const existingSrc = resolveSafeHttpUrlForDefuddle(
@@ -5381,6 +5296,7 @@ async function normalizeHtmlImagesForDefuddle(
     effectiveBaseUrl,
     embeddedByPlaceholder,
     svgAltDedupeTokens,
+    dlFallbackAuthor: dlCleanup.fallbackAuthor,
   };
 }
 
@@ -5395,6 +5311,7 @@ async function runDefuddle(
     effectiveBaseUrl,
     embeddedByPlaceholder,
     svgAltDedupeTokens,
+    dlFallbackAuthor,
   } = await normalizeHtmlImagesForDefuddle(
     html,
     url,
@@ -5431,9 +5348,10 @@ async function runDefuddle(
       markdown = stripUnresolvedEmbeddedImagePlaceholders(markdown);
     }
   }
+  const defuddleAuthor = (result.author ?? "").trim();
   return {
     title: result.title || url,
-    author: result.author || null,
+    author: defuddleAuthor.length > 0 ? defuddleAuthor : dlFallbackAuthor,
     markdown,
     sanitizedHtml: sanitize(rawContentHtml),
     wordCount: result.wordCount,
