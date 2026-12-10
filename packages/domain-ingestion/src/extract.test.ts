@@ -5593,4 +5593,45 @@ describe("@almetia/domain-ingestion", () => {
     expect(footerDoc.markdown).not.toContain("Ada Reader");
     expect(footerDoc.markdown).not.toContain("Copy link");
   });
+
+  test("honors effective inline CSS cascade and ignores position:static, left:auto, and transform:none in canvas overlay checks [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Normal Flow Canvas Sibling</title></head>
+        <body>
+          <article>
+            <h1>Normal Flow Canvas Sibling</h1>
+            <p>First article paragraph describing visual backgrounds beside normal flow text containers.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:absolute;position:static"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="left:auto;transform:none"><span>Static</span><span>Label</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:static;left:20px"><span>Normal</span><span>Flow</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:absolute !important;position:static"><span>Pinned</span><span>Overlay</span></div>
+            </div>
+            <p>Closing paragraph confirming that static or auto-offset siblings remain intact while active overlays are removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/normal-flow-canvas",
+      html,
+    });
+
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.markdown).toContain("StaticLabel");
+    expect(doc.markdown).toContain("NormalFlow");
+    expect(doc.markdown).not.toContain("PinnedOverlay");
+    expect(doc.markdown).not.toContain("Pinned");
+  });
 });

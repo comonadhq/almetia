@@ -1897,24 +1897,32 @@ function splitCssDeclarationSegments(rawBlock: string): string[] {
   return segments;
 }
 
+export interface InlineCssStyleDeclaration {
+  readonly name: string;
+  readonly value: string;
+  readonly important: boolean;
+}
+
 export function splitInlineCssDeclarations(
   rawStyle: string,
-): readonly (readonly [string, string])[] {
+): readonly InlineCssStyleDeclaration[] {
   const cleaned = stripCssCommentsPreservingStrings(rawStyle);
   const segments = splitCssDeclarationSegments(cleaned);
-  const out: (readonly [string, string])[] = [];
+  const out: InlineCssStyleDeclaration[] = [];
   for (const entry of segments) {
     const trimmed = entry.trim();
     if (trimmed.length === 0) continue;
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx <= 0) continue;
-    const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
-    const val = trimmed
-      .slice(colonIdx + 1)
-      .replace(/\s*!important\s*$/i, "")
-      .trim();
-    if (prop.length === 0 || val.length === 0) continue;
-    out.push([prop, val]);
+    const name = trimmed.slice(0, colonIdx).trim().toLowerCase();
+    let value = trimmed.slice(colonIdx + 1).trim();
+    let important = false;
+    if (/\s*!important\s*$/i.test(value)) {
+      important = true;
+      value = value.replace(/\s*!important\s*$/i, "").trim();
+    }
+    if (name.length === 0 || value.length === 0) continue;
+    out.push({ name, value, important });
   }
   return out;
 }

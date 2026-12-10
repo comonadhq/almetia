@@ -4103,25 +4103,80 @@ const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
 
 const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set(["span", "div", "label"]);
 
-const OVERLAY_POSITION_STYLE_PROPERTIES = new Set([
+const OVERLAY_OFFSET_STYLE_PROPERTIES = new Set([
   "bottom",
   "inset",
   "left",
   "right",
   "top",
-  "transform",
+]);
+
+const CSS_POSITION_KEYWORDS = new Set([
+  "absolute",
+  "fixed",
+  "inherit",
+  "initial",
+  "relative",
+  "revert",
+  "revert-layer",
+  "static",
+  "sticky",
+  "unset",
+]);
+
+const CSS_NOOP_STYLE_KEYWORDS = new Set([
+  "auto",
+  "inherit",
+  "initial",
+  "none",
+  "revert",
+  "revert-layer",
+  "unset",
 ]);
 
 function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
   if (rawStyle === null || rawStyle.trim().length === 0) return false;
-  for (const [prop, rawVal] of splitInlineCssDeclarations(rawStyle)) {
-    const val = rawVal.toLowerCase();
-    if (prop === "position" && (val === "absolute" || val === "fixed")) {
-      return true;
+  const effective = new Map<
+    string,
+    { readonly value: string; readonly important: boolean }
+  >();
+  for (const decl of splitInlineCssDeclarations(rawStyle)) {
+    const lowerVal = decl.value.toLowerCase();
+    if (decl.name === "position" && !CSS_POSITION_KEYWORDS.has(lowerVal)) {
+      continue;
     }
-    if (OVERLAY_POSITION_STYLE_PROPERTIES.has(prop)) {
-      return true;
+    const prev = effective.get(decl.name);
+    if (prev !== undefined && prev.important && !decl.important) {
+      continue;
     }
+    effective.set(decl.name, { value: lowerVal, important: decl.important });
+  }
+
+  const effPosition = effective.get("position")?.value ?? null;
+  if (effPosition === "absolute" || effPosition === "fixed") {
+    return true;
+  }
+
+  const effTransform = effective.get("transform")?.value ?? null;
+  if (effTransform !== null && !CSS_NOOP_STYLE_KEYWORDS.has(effTransform)) {
+    return true;
+  }
+
+  if (effPosition === "static") {
+    return false;
+  }
+
+  for (const offsetProp of OVERLAY_OFFSET_STYLE_PROPERTIES) {
+    const effVal = effective.get(offsetProp)?.value;
+    if (effVal === undefined) continue;
+    if (CSS_NOOP_STYLE_KEYWORDS.has(effVal)) continue;
+    if (
+      offsetProp === "inset" &&
+      effVal.split(/\s+/).every((token) => token === "auto")
+    ) {
+      continue;
+    }
+    return true;
   }
   return false;
 }
