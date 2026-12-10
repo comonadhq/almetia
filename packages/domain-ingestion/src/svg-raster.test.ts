@@ -1352,4 +1352,26 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 600, 100)).toEqual([128, 128, 255]);
     expect(readPixelRgb(decoded, 1000, 100)).toEqual([22, 163, 74]);
   });
+
+  test("rolls back revert-layer declarations to earlier cascade layers for custom and SVG properties", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 100" width="600" height="100">`,
+      `<style>`,
+      `@layer base { .ink { --ink: #ef4444; } .direct { fill: #16a34a; } }`,
+      `@layer overrides { .ink { --ink: revert-layer; fill: var(--ink); } .direct { fill: revert-layer; } }`,
+      `</style>`,
+      `<g style="--ink:#2563eb"><rect class="ink" x="0" y="0" width="200" height="100" /></g>`,
+      `<rect class="direct" x="200" y="0" width="200" height="100" />`,
+      `<g style="--ink:#2563eb"><rect style="--ink:revert-layer;fill:var(--ink)" x="400" y="0" width="200" height="100" /></g>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 200, 100)).toEqual([239, 68, 68]);
+    expect(readPixelRgb(decoded, 600, 100)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 1000, 100)).toEqual([37, 99, 235]);
+  });
 });

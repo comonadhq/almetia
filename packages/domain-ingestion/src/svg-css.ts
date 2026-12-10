@@ -3933,6 +3933,41 @@ function elementMatchesSelector(el: CssDomElement, selector: string): boolean {
   }
 }
 
+function cascadeLayerKey(priority: CascadePriority): string {
+  if (priority.inline) return "inline";
+  if (priority.layerPath === null) return "unlayered";
+  return `layer:${priority.layerPath.join(".")}`;
+}
+
+function resolveCascadedWinner(
+  candidates: readonly CascadedValue[],
+): CascadedValue | undefined {
+  if (candidates.length === 0) return undefined;
+  if (candidates.length === 1) {
+    const only = candidates[0];
+    if (only === undefined) return undefined;
+    return only.value.trim().toLowerCase() === "revert-layer"
+      ? undefined
+      : only;
+  }
+  const sorted = [...candidates].sort((a, b) =>
+    compareCascadePriority(b.priority, a.priority),
+  );
+  const revertedLayers = new Set<string>();
+  for (const cur of sorted) {
+    const layerKey = cascadeLayerKey(cur.priority);
+    if (revertedLayers.has(layerKey)) {
+      continue;
+    }
+    if (cur.value.trim().toLowerCase() === "revert-layer") {
+      revertedLayers.add(layerKey);
+      continue;
+    }
+    return cur;
+  }
+  return undefined;
+}
+
 function cascadeElementDeclarations(
   el: CssDomElement,
   rules: readonly ParsedCssRule[],
@@ -3942,8 +3977,8 @@ function cascadeElementDeclarations(
   readonly svgProps: ReadonlyMap<string, string>;
   readonly svgEntries: ReadonlyMap<string, CascadedValue>;
 } {
-  const customWins = new Map<string, CascadedValue>();
-  const svgWins = new Map<string, CascadedValue>();
+  const customCandidates = new Map<string, CascadedValue[]>();
+  const svgCandidates = new Map<string, CascadedValue[]>();
 
   const recordDecl = (decl: CssDeclaration, priority: CascadePriority) => {
     if (
@@ -3955,13 +3990,12 @@ function cascadeElementDeclarations(
     ) {
       return;
     }
-    const target = decl.isCustom ? customWins : svgWins;
-    const prev = target.get(decl.name);
-    if (
-      prev === undefined ||
-      compareCascadePriority(priority, prev.priority) >= 0
-    ) {
-      target.set(decl.name, { value: decl.value, priority });
+    const target = decl.isCustom ? customCandidates : svgCandidates;
+    const list = target.get(decl.name);
+    if (list === undefined) {
+      target.set(decl.name, [{ value: decl.value, priority }]);
+    } else {
+      list.push({ value: decl.value, priority });
     }
   };
 
@@ -4002,12 +4036,20 @@ function cascadeElementDeclarations(
   }
 
   const customProps = new Map<string, string>();
-  for (const [name, entry] of customWins.entries()) {
-    customProps.set(name, entry.value);
+  for (const [name, list] of customCandidates.entries()) {
+    const winner = resolveCascadedWinner(list);
+    if (winner !== undefined) {
+      customProps.set(name, winner.value);
+    }
   }
+  const svgWins = new Map<string, CascadedValue>();
   const svgProps = new Map<string, string>();
-  for (const [name, entry] of svgWins.entries()) {
-    svgProps.set(name, entry.value);
+  for (const [name, list] of svgCandidates.entries()) {
+    const winner = resolveCascadedWinner(list);
+    if (winner !== undefined) {
+      svgWins.set(name, winner);
+      svgProps.set(name, winner.value);
+    }
   }
   return { customProps, svgProps, svgEntries: svgWins };
 }
