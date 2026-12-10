@@ -1711,4 +1711,50 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(dualDecoded, 120, 20)).toEqual([214, 23, 23]);
     expect(readPixelRgb(dualDecoded, 20, 80)).toEqual([22, 163, 74]);
   });
+
+  test("preserves unitless SVG user-unit font-size while keeping font shorthand and @supports strict", async () => {
+    const unitlessInlineSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">`,
+      `<title>Reference panel</title>`,
+      `<text x="4" y="40" style="font-size:24">Reference</text>`,
+      `</svg>`,
+    ].join("");
+    const pxInlineSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">`,
+      `<title>Reference panel</title>`,
+      `<text x="4" y="40" style="font-size:24px">Reference</text>`,
+      `</svg>`,
+    ].join("");
+    const unitlessRuleSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">`,
+      `<style>text { font-size: 24; }</style>`,
+      `<title>Reference panel</title>`,
+      `<text x="4" y="40">Reference</text>`,
+      `</svg>`,
+    ].join("");
+    const [unitlessRes, pxRes, ruleRes] = await Promise.all([
+      rasterizeInlineSvgToPng(unitlessInlineSvg),
+      rasterizeInlineSvgToPng(pxInlineSvg),
+      rasterizeInlineSvgToPng(unitlessRuleSvg),
+    ]);
+    expect(unitlessRes).not.toBeNull();
+    expect(pxRes).not.toBeNull();
+    expect(ruleRes).not.toBeNull();
+    if (unitlessRes === null || pxRes === null || ruleRes === null) return;
+    expect(Buffer.compare(unitlessRes.bytes, pxRes.bytes)).toBe(0);
+    expect(Buffer.compare(ruleRes.bytes, pxRes.bytes)).toBe(0);
+
+    const strictControlSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60">`,
+      `<style>.box { fill: #123456; } @supports (font-size: 24) { .box { fill: #aabbcc; } }</style>`,
+      `<rect class="box" width="120" height="60"/>`,
+      `</svg>`,
+    ].join("");
+    const strictRes = await rasterizeInlineSvgToPng(strictControlSvg);
+    expect(strictRes).not.toBeNull();
+    if (strictRes === null) return;
+    expect(readPixelRgb(decodeRgbaPng(strictRes.bytes), 60, 60)).toEqual([
+      18, 52, 86,
+    ]);
+  });
 });

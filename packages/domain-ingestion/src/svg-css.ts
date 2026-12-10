@@ -2626,7 +2626,11 @@ function hasValidCssDeclarationValue(rawVal: string): boolean {
   return parenDepth === 0 && bracketDepth === 0 && braceDepth === 0;
 }
 
-function isValidCssPropertyValue(prop: string, rawVal: string): boolean {
+function isValidCssPropertyValue(
+  prop: string,
+  rawVal: string,
+  allowSvgUnitlessLengths = false,
+): boolean {
   if (rawVal.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
     return false;
   }
@@ -2687,7 +2691,12 @@ function isValidCssPropertyValue(prop: string, rawVal: string): boolean {
     return isValidSvgStrokeDasharray(rawVal);
   }
   if (prop === "font-size") {
-    return isValidFontShorthandSizeToken(rawVal);
+    return (
+      isValidFontShorthandSizeToken(rawVal) ||
+      (allowSvgUnitlessLengths &&
+        UNSIGNED_CSS_NUMBER_RE.test(rawVal) &&
+        parseStrictCssNumber(rawVal) !== null)
+    );
   }
   if (prop === "line-height") {
     return isValidFontShorthandLineHeightToken(rawVal);
@@ -2747,7 +2756,10 @@ function isValidCssPropertyValue(prop: string, rawVal: string): boolean {
     return (
       lowerVal === "normal" ||
       SIGNED_CSS_LENGTH_OR_PCT_RE.test(rawVal) ||
-      isValidCssLengthMathFunction(rawVal)
+      isValidCssLengthMathFunction(rawVal) ||
+      (allowSvgUnitlessLengths &&
+        SIGNED_CSS_NUMBER_RE.test(rawVal) &&
+        parseStrictCssNumber(rawVal) !== null)
     );
   }
   if (prop === "baseline-shift") {
@@ -3456,7 +3468,7 @@ function parseCssDeclarations(
       continue;
     }
     if (SVG_CASCADE_PROPERTIES.has(lowerName)) {
-      if (!isValidCssPropertyValue(lowerName, rawValue)) {
+      if (!isValidCssPropertyValue(lowerName, rawValue, true)) {
         continue;
       }
       decls.push({
