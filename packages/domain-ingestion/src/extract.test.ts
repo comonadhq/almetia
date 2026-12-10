@@ -5145,4 +5145,33 @@ describe("@almetia/domain-ingestion", () => {
     expect(first.placeholderUri).not.toBe(second.placeholderUri);
     expect(Buffer.compare(first.bytes, second.bytes)).not.toBe(0);
   });
+
+  test("keeps non-empty body definitions intact and does not extract a false author when another dd is empty [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Record Schema</title></head>
+        <body>
+          <article>
+            <h1>Record Schema</h1>
+            <p>Each stored record includes fields documented below so ingestion clients can map payloads without guesswork.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Category</dt>
+              <dd></dd>
+            </dl>
+            <p>Fields left blank are populated by downstream enrichment workers after validation completes.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/record-schema",
+      html,
+    });
+
+    expect(doc.author).toBeNull();
+    expect(doc.markdown).toContain("Identity of record owner");
+    expect(doc.markdown).not.toContain("Category");
+  });
 });

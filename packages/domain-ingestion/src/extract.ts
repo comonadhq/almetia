@@ -4662,7 +4662,6 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
     let totalDts = 0;
     let allDtsMetadata = true;
     let allDdsMetadataShaped = true;
-    let hasEmptyOrMissingDd = false;
     let hasShareDd = false;
 
     for (const group of groups) {
@@ -4677,15 +4676,9 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       ) {
         allDtsMetadata = false;
       }
-      if (group.dds.length === 0) {
-        hasEmptyOrMissingDd = true;
-      }
       for (const dd of group.dds) {
         if (!isMetadataValueDd(dd, isShareGroup)) {
           allDdsMetadataShaped = false;
-        }
-        if (isEmptyDd(dd)) {
-          hasEmptyOrMissingDd = true;
         }
         if (isShareControlDd(dd, isShareGroup)) {
           hasShareDd = true;
@@ -4693,12 +4686,7 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       }
     }
 
-    if (
-      totalDts > 0 &&
-      allDtsMetadata &&
-      allDdsMetadataShaped &&
-      (hasEmptyOrMissingDd || hasShareDd)
-    ) {
+    if (totalDts > 0 && allDtsMetadata && allDdsMetadataShaped && hasShareDd) {
       if (fallbackAuthor === null) {
         fallbackAuthor = extractAuthorFromDlGroups(document, groups);
       }
