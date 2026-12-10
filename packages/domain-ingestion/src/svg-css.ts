@@ -115,8 +115,31 @@ const SKIPPED_AT_RULES = new Set([
   "view-transition",
 ]);
 
-const UNSUPPORTED_PSEUDO_RE =
-  /::|:(?:before|after|first-line|first-letter|hover|active|focus|focus-visible|focus-within|visited|target|checked|disabled|enabled|placeholder-shown|autofill|fullscreen|modal|popover-open|open|selection|marker|backdrop)\b/i;
+const UNSUPPORTED_PSEUDO_CLASSES = new Set([
+  "before",
+  "after",
+  "first-line",
+  "first-letter",
+  "hover",
+  "active",
+  "focus",
+  "focus-visible",
+  "focus-within",
+  "visited",
+  "target",
+  "checked",
+  "disabled",
+  "enabled",
+  "placeholder-shown",
+  "autofill",
+  "fullscreen",
+  "modal",
+  "popover-open",
+  "open",
+  "selection",
+  "marker",
+  "backdrop",
+]);
 
 const DARK_VAR_HINT_RE =
   /(?:ink|text|fg|foreground|dark|black|strong|accent|head|arrow|border|line|stroke)/i;
@@ -2998,8 +3021,51 @@ function isSupportedStaticSelector(selector: string): boolean {
   if (selector.length === 0 || selector.length > MAX_SELECTOR_LEN) {
     return false;
   }
-  if (UNSUPPORTED_PSEUDO_RE.test(selector)) {
-    return false;
+  let i = 0;
+  while (i < selector.length) {
+    const ch = selector[i] ?? "";
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(selector, i);
+      if (closeIdx === -1) return false;
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === "[") {
+      const closeIdx = findClosingAttributeBracket(selector, i);
+      if (closeIdx === -1) return false;
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === "\\") {
+      const decoded = decodeCssEscapeAt(selector, i);
+      i = decoded !== null ? decoded.nextIdx : i + 1;
+      continue;
+    }
+    if (ch === ":") {
+      if (selector[i + 1] === ":") {
+        return false;
+      }
+      i += 1;
+      let pseudoName = "";
+      while (i < selector.length) {
+        const c = selector[i] ?? "";
+        if (c === "\\") {
+          const decoded = decodeCssEscapeAt(selector, i);
+          if (decoded === null) break;
+          pseudoName += decoded.char;
+          i = decoded.nextIdx;
+          continue;
+        }
+        if (!/[A-Za-z0-9_-]/.test(c)) break;
+        pseudoName += c;
+        i += 1;
+      }
+      if (UNSUPPORTED_PSEUDO_CLASSES.has(pseudoName.toLowerCase())) {
+        return false;
+      }
+      continue;
+    }
+    i += 1;
   }
   return true;
 }

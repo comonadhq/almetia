@@ -1757,4 +1757,33 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       18, 52, 86,
     ]);
   });
+
+  test("preserves SVG selectors with colons inside quoted attribute values and escapes while still skipping real pseudo-elements [criterion:BUG-177-1]", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80" viewBox="0 0 160 80">`,
+      `<style>`,
+      `[id="workflow::background"] { fill: #f7f7f7; }`,
+      `[data-state="item:hover"] { fill: #2563eb; }`,
+      `.hover\\:chip { fill: #16a34a; }`,
+      `#workflow\\:\\:background::before { fill: #dc2626; }`,
+      `[id="workflow::background"]:hover { fill: #dc2626; }`,
+      `[id="workflow::background"]:hov\\65r { fill: #dc2626; }`,
+      `@supports selector([id="workflow::background"]) { [data-supports="ok"] { fill: #ea580c; } }`,
+      `</style>`,
+      `<rect id="workflow::background" width="160" height="80"/>`,
+      `<rect data-state="item:hover" x="20" y="10" width="30" height="30"/>`,
+      `<rect class="hover:chip" x="65" y="10" width="30" height="30"/>`,
+      `<rect data-supports="ok" x="110" y="10" width="30" height="30"/>`,
+      `<text x="10" y="70">Queue</text>`,
+      `</svg>`,
+    ].join("");
+    const res = await rasterizeInlineSvgToPng(svg);
+    expect(res).not.toBeNull();
+    if (res === null) return;
+    const decoded = decodeRgbaPng(res.bytes);
+    expect(readPixelRgb(decoded, 10, 10)).toEqual([247, 247, 247]);
+    expect(readPixelRgb(decoded, 70, 50)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 160, 50)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 250, 50)).toEqual([234, 88, 12]);
+  });
 });
