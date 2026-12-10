@@ -3456,6 +3456,117 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const manyLiteralsDoc = projectMarkdownToReaderText(
+      [
+        "Intro words",
+        "\\~\\~\\~sh",
+        "\\~a",
+        "\\~b",
+        "\\~c",
+        "\\~d",
+        "- ~~~sh\n  echo hello\n  ~~~",
+        "- ~~~ts\n  const world = 1;\n  ~~~",
+        "After words",
+      ].join("\n\n"),
+    );
+    const manyLiteralsLegacyPlain = [
+      "Intro words",
+      "~~~sh",
+      "~a",
+      "~b",
+      "~c",
+      "~d",
+      "~~~sh",
+      "echo hello",
+      "\n- ~~~ts\n  const world = 1;",
+      "After words",
+    ].join("\n\n");
+    const manyLiteralsAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: manyLiteralsLegacyPlain,
+      startOffset: 0,
+      endOffset: 82,
+    });
+    expect(manyLiteralsAnchor.ok).toBe(true);
+    if (manyLiteralsAnchor.ok) {
+      const manyLiteralsIndex = createHighlightResolutionIndex(
+        manyLiteralsDoc.plainText,
+      );
+      const resolved = resolveHighlightAnchor(
+        manyLiteralsDoc.plainText,
+        manyLiteralsAnchor.value,
+        SNAPSHOT_V1,
+      );
+      const resolvedIdx = resolveHighlightAnchor(
+        manyLiteralsDoc.plainText,
+        manyLiteralsAnchor.value,
+        SNAPSHOT_V1,
+        manyLiteralsIndex,
+      );
+      expect(resolved.status).toBe("reanchored");
+      expect(resolvedIdx).toEqual(resolved);
+      if (resolved.status !== "unanchored") {
+        expect(resolved.startOffset).toBe(0);
+        expect(resolved.endOffset).toBe(64);
+        expect(resolved.exact).toBe(
+          "Intro words\n\n~~~sh\n\n~a\n\n~b\n\n~c\n\n~d\n\necho hello\n\nconst world = 1;",
+        );
+      }
+      expect(
+        resolveHighlightAnchor(
+          manyLiteralsDoc.plainText,
+          manyLiteralsAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const manyLiteralsMultilineDoc = projectMarkdownToReaderText(
+      [
+        "Intro words",
+        "\\~\\~\\~sh",
+        "\\~a",
+        "\\~b",
+        "\\~c",
+        "\\~d",
+        "- ~~~sh\n  line one\n  line two\n  ~~~",
+        "- ~~~ts\n  const world = 1;\n  ~~~",
+        "After words",
+      ].join("\n\n"),
+    );
+    const manyLiteralsMultilineLegacyPlain = [
+      "Intro words",
+      "~~~sh",
+      "~a",
+      "~b",
+      "~c",
+      "~d",
+      "~~~sh",
+      "line one line two",
+      "\n- ~~~ts\n  const world = 1;",
+      "After words",
+    ].join("\n\n");
+    const manyLiteralsMultilineAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: manyLiteralsMultilineLegacyPlain,
+      startOffset: 0,
+      endOffset: manyLiteralsMultilineLegacyPlain.indexOf("\n\nAfter words"),
+    });
+    expect(manyLiteralsMultilineAnchor.ok).toBe(true);
+    if (manyLiteralsMultilineAnchor.ok) {
+      const resolved = resolveHighlightAnchor(
+        manyLiteralsMultilineDoc.plainText,
+        manyLiteralsMultilineAnchor.value,
+        SNAPSHOT_V1,
+      );
+      expect(resolved.status).toBe("reanchored");
+      if (resolved.status !== "unanchored") {
+        expect(resolved.exact).toBe(
+          "Intro words\n\n~~~sh\n\n~a\n\n~b\n\n~c\n\n~d\n\nline one\nline two\n\nconst world = 1;",
+        );
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",

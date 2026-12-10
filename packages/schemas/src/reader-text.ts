@@ -4010,6 +4010,468 @@ function mapTrappedFenceBlockRange(
     : null;
 }
 
+interface LegacyWindowBlock {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  readonly transformKind: "none" | "drop" | "project";
+  readonly projectedText: string;
+  readonly isStrictFence: boolean;
+}
+
+function matchBlockTextForward(
+  plainText: string,
+  cursor: number,
+  blockText: string,
+  allowSuffixTruncation: boolean,
+  allowLegacyEquivalence: boolean,
+): number {
+  if (cursor > plainText.length) {
+    return -1;
+  }
+  if (plainText.startsWith(blockText, cursor)) {
+    const end = cursor + blockText.length;
+    if (
+      allowSuffixTruncation ||
+      end === plainText.length ||
+      plainText.startsWith("\n\n", end)
+    ) {
+      return end;
+    }
+  }
+  if (!allowLegacyEquivalence) {
+    return -1;
+  }
+  const sep = plainText.indexOf("\n\n", cursor);
+  const plainEnd = sep === -1 ? plainText.length : sep;
+  const plainBlock = plainText.slice(cursor, plainEnd);
+  const trimmedLeadingNl = blockText.startsWith("\n")
+    ? blockText.replace(/^\n+/, "")
+    : blockText;
+  if (allowSuffixTruncation) {
+    if (
+      plainBlock.startsWith(trimmedLeadingNl) ||
+      (trimmedLeadingNl.startsWith("- ") &&
+        plainBlock.startsWith(trimmedLeadingNl.slice(2))) ||
+      flattenSingleLineBreaksWithOffsets(plainBlock).flattened.startsWith(
+        trimmedLeadingNl,
+      )
+    ) {
+      return plainEnd;
+    }
+    return -1;
+  }
+  if (
+    plainBlock === trimmedLeadingNl ||
+    (trimmedLeadingNl.startsWith("- ") &&
+      plainBlock === trimmedLeadingNl.slice(2)) ||
+    flattenSingleLineBreaksWithOffsets(plainBlock).flattened ===
+      trimmedLeadingNl ||
+    projectMarkdownToReaderText(plainBlock).plainText === trimmedLeadingNl
+  ) {
+    return plainEnd;
+  }
+  return -1;
+}
+
+function matchBlockTextBackward(
+  plainText: string,
+  cursor: number,
+  blockText: string,
+  allowPrefixTruncation: boolean,
+  allowLegacyEquivalence: boolean,
+): number {
+  if (cursor < 0) {
+    return -1;
+  }
+  if (cursor >= blockText.length && plainText.endsWith(blockText, cursor)) {
+    const start = cursor - blockText.length;
+    if (
+      allowPrefixTruncation ||
+      start === 0 ||
+      plainText.slice(start - 2, start) === "\n\n"
+    ) {
+      return start;
+    }
+  }
+  if (!allowLegacyEquivalence) {
+    return -1;
+  }
+  const sep = cursor >= 2 ? plainText.lastIndexOf("\n\n", cursor - 2) : -1;
+  const plainStart = sep === -1 ? 0 : sep + 2;
+  const plainBlock = plainText.slice(plainStart, cursor);
+  const trimmedLeadingNl = blockText.startsWith("\n")
+    ? blockText.replace(/^\n+/, "")
+    : blockText;
+  if (allowPrefixTruncation) {
+    if (
+      plainBlock.endsWith(trimmedLeadingNl) ||
+      flattenSingleLineBreaksWithOffsets(plainBlock).flattened.endsWith(
+        trimmedLeadingNl,
+      )
+    ) {
+      return plainStart;
+    }
+    return -1;
+  }
+  if (
+    plainBlock === trimmedLeadingNl ||
+    (trimmedLeadingNl.startsWith("- ") &&
+      plainBlock === trimmedLeadingNl.slice(2)) ||
+    flattenSingleLineBreaksWithOffsets(plainBlock).flattened ===
+      trimmedLeadingNl ||
+    projectMarkdownToReaderText(plainBlock).plainText === trimmedLeadingNl
+  ) {
+    return plainStart;
+  }
+  return -1;
+}
+
+function collectAlignedOpenerApplySets(
+  blocks: readonly LegacyWindowBlock[],
+  plainText: string,
+  anchor: HighlightAnchor,
+  prefixMayBeTruncated: boolean,
+  suffixMayBeTruncated: boolean,
+  touchingTransformSet: ReadonlySet<number>,
+): readonly ReadonlySet<number>[] {
+  interface SeedCandidate {
+    readonly blockIdx: number;
+    readonly needle: string;
+    readonly seedApplies: boolean;
+    readonly startTruncated: boolean;
+    readonly endTruncated: boolean;
+  }
+
+  const seedCandidates: SeedCandidate[] = [];
+  const pushSeed = (
+    blockIdx: number,
+    needle: string,
+    seedApplies: boolean,
+  ): void => {
+    if (needle.trim().length === 0) {
+      return;
+    }
+    if (
+      seedCandidates.some(
+        (existing) =>
+          existing.blockIdx === blockIdx &&
+          existing.seedApplies === seedApplies,
+      )
+    ) {
+      return;
+    }
+    seedCandidates.push({
+      blockIdx,
+      needle,
+      seedApplies,
+      startTruncated: blockIdx === 0 && prefixMayBeTruncated,
+      endTruncated: blockIdx === blocks.length - 1 && suffixMayBeTruncated,
+    });
+  };
+
+  let firstNone = -1;
+  let lastNone = -1;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (
+      block === undefined ||
+      block.transformKind !== "none" ||
+      block.text.trim().length === 0
+    ) {
+      continue;
+    }
+    const cleanNeedle = block.text.startsWith("\n")
+      ? block.text.replace(/^\n+/, "")
+      : block.text;
+    if (cleanNeedle.length === 0 || !plainText.includes(cleanNeedle)) {
+      continue;
+    }
+    if (firstNone === -1) {
+      firstNone = i;
+    }
+    lastNone = i;
+  }
+  if (firstNone !== -1) {
+    const firstBlock = blocks[firstNone];
+    if (firstBlock !== undefined) {
+      const cleanNeedle = firstBlock.text.startsWith("\n")
+        ? firstBlock.text.replace(/^\n+/, "")
+        : firstBlock.text;
+      pushSeed(firstNone, cleanNeedle, false);
+    }
+  }
+  if (lastNone !== -1 && lastNone !== firstNone) {
+    const lastBlock = blocks[lastNone];
+    if (lastBlock !== undefined) {
+      const cleanNeedle = lastBlock.text.startsWith("\n")
+        ? lastBlock.text.replace(/^\n+/, "")
+        : lastBlock.text;
+      pushSeed(lastNone, cleanNeedle, false);
+    }
+  }
+  if (seedCandidates.length === 0) {
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
+      if (block === undefined) {
+        continue;
+      }
+      if (
+        block.transformKind === "project" &&
+        plainText.includes(block.projectedText)
+      ) {
+        pushSeed(i, block.projectedText, true);
+        break;
+      }
+    }
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
+      if (block === undefined) {
+        continue;
+      }
+      if (block.transformKind === "drop" && plainText.includes(block.text)) {
+        pushSeed(i, block.text, false);
+        break;
+      }
+    }
+  }
+
+  const alignedSets: ReadonlySet<number>[] = [];
+  const seenKeys = new Set<string>();
+  const windowOrigin = anchor.startOffset - anchor.prefix.length;
+
+  for (const seed of seedCandidates) {
+    const seedBlock = blocks[seed.blockIdx];
+    if (seedBlock === undefined) {
+      continue;
+    }
+    const expectedSeedOffset = windowOrigin + seedBlock.start;
+    const occurrences: number[] = [];
+    let searchFrom = 0;
+    while (searchFrom <= plainText.length - seed.needle.length) {
+      const found = plainText.indexOf(seed.needle, searchFrom);
+      if (found === -1) {
+        break;
+      }
+      const startOk =
+        seed.startTruncated ||
+        found === 0 ||
+        plainText.slice(found - 2, found) === "\n\n";
+      const endPos = found + seed.needle.length;
+      const endOk =
+        seed.endTruncated ||
+        endPos === plainText.length ||
+        plainText.startsWith("\n\n", endPos);
+      if (startOk && endOk) {
+        occurrences.push(found);
+      }
+      searchFrom = found + 1;
+    }
+    if (occurrences.length === 0) {
+      continue;
+    }
+    occurrences.sort(
+      (a, b) =>
+        Math.abs(a - expectedSeedOffset) - Math.abs(b - expectedSeedOffset),
+    );
+    const limit = Math.min(32, occurrences.length);
+
+    for (let occIdx = 0; occIdx < limit; occIdx += 1) {
+      const occStart = occurrences[occIdx];
+      if (occStart === undefined) {
+        continue;
+      }
+      const occEnd = occStart + seed.needle.length;
+      const applied = new Set<number>();
+      if (seed.seedApplies) {
+        applied.add(seed.blockIdx);
+      }
+      let valid = true;
+
+      let fwdCursor = occEnd;
+      for (let i = seed.blockIdx + 1; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        if (block === undefined) {
+          continue;
+        }
+        const isLastTrunc = i === blocks.length - 1 && suffixMayBeTruncated;
+        if (block.transformKind === "none" && block.text.trim().length === 0) {
+          continue;
+        }
+        const hasSep = plainText.startsWith("\n\n", fwdCursor);
+        const nextBlockStart = hasSep ? fwdCursor + 2 : -1;
+        if (block.transformKind === "drop") {
+          const matchedEnd =
+            nextBlockStart !== -1
+              ? matchBlockTextForward(
+                  plainText,
+                  nextBlockStart,
+                  block.text,
+                  isLastTrunc,
+                  false,
+                )
+              : -1;
+          if (matchedEnd !== -1) {
+            fwdCursor = matchedEnd;
+          } else {
+            applied.add(i);
+          }
+          continue;
+        }
+        if (nextBlockStart === -1) {
+          valid = false;
+          break;
+        }
+        if (block.transformKind === "project") {
+          const rawEnd = matchBlockTextForward(
+            plainText,
+            nextBlockStart,
+            block.text,
+            isLastTrunc,
+            false,
+          );
+          if (rawEnd !== -1) {
+            fwdCursor = rawEnd;
+          } else {
+            const projEnd = matchBlockTextForward(
+              plainText,
+              nextBlockStart,
+              block.projectedText,
+              isLastTrunc,
+              false,
+            );
+            if (projEnd !== -1) {
+              applied.add(i);
+              fwdCursor = projEnd;
+            } else {
+              valid = false;
+              break;
+            }
+          }
+          continue;
+        }
+        const matchedEnd = matchBlockTextForward(
+          plainText,
+          nextBlockStart,
+          block.text,
+          isLastTrunc,
+          true,
+        );
+        if (matchedEnd === -1) {
+          valid = false;
+          break;
+        }
+        fwdCursor = matchedEnd;
+      }
+
+      if (!valid) {
+        continue;
+      }
+
+      let bwdCursor = occStart;
+      for (let i = seed.blockIdx - 1; i >= 0; i -= 1) {
+        const block = blocks[i];
+        if (block === undefined) {
+          continue;
+        }
+        const isFirstTrunc = i === 0 && prefixMayBeTruncated;
+        if (block.transformKind === "none" && block.text.trim().length === 0) {
+          continue;
+        }
+        const hasSep =
+          bwdCursor >= 2 &&
+          plainText.slice(bwdCursor - 2, bwdCursor) === "\n\n";
+        const prevBlockEnd = hasSep ? bwdCursor - 2 : -1;
+        if (block.transformKind === "drop") {
+          const matchedStart =
+            prevBlockEnd !== -1
+              ? matchBlockTextBackward(
+                  plainText,
+                  prevBlockEnd,
+                  block.text,
+                  isFirstTrunc,
+                  false,
+                )
+              : -1;
+          if (matchedStart !== -1) {
+            bwdCursor = matchedStart;
+          } else {
+            applied.add(i);
+          }
+          continue;
+        }
+        if (prevBlockEnd === -1) {
+          valid = false;
+          break;
+        }
+        if (block.transformKind === "project") {
+          const rawStart = matchBlockTextBackward(
+            plainText,
+            prevBlockEnd,
+            block.text,
+            isFirstTrunc,
+            false,
+          );
+          if (rawStart !== -1) {
+            bwdCursor = rawStart;
+          } else {
+            const projStart = matchBlockTextBackward(
+              plainText,
+              prevBlockEnd,
+              block.projectedText,
+              isFirstTrunc,
+              false,
+            );
+            if (projStart !== -1) {
+              applied.add(i);
+              bwdCursor = projStart;
+            } else {
+              valid = false;
+              break;
+            }
+          }
+          continue;
+        }
+        const matchedStart = matchBlockTextBackward(
+          plainText,
+          prevBlockEnd,
+          block.text,
+          isFirstTrunc,
+          true,
+        );
+        if (matchedStart === -1) {
+          valid = false;
+          break;
+        }
+        bwdCursor = matchedStart;
+      }
+
+      if (!valid || applied.size === 0) {
+        continue;
+      }
+      let touchesExact = false;
+      for (const idx of applied) {
+        if (touchingTransformSet.has(idx)) {
+          touchesExact = true;
+          break;
+        }
+      }
+      if (!touchesExact) {
+        continue;
+      }
+      const key = Array.from(applied)
+        .sort((a, b) => a - b)
+        .join(",");
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        alignedSets.push(applied);
+      }
+    }
+  }
+
+  return alignedSets;
+}
+
 function stripLegacyFenceOpenersFromAnchor(
   anchor: HighlightAnchor,
   plainText: string,
@@ -4033,16 +4495,7 @@ function stripLegacyFenceOpenersFromAnchor(
   const suffixMayBeTruncated =
     anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
 
-  interface WindowBlock {
-    readonly start: number;
-    readonly end: number;
-    readonly text: string;
-    readonly transformKind: "none" | "drop" | "project";
-    readonly projectedText: string;
-    readonly isStrictFence: boolean;
-  }
-
-  const blocks: WindowBlock[] = [];
+  const blocks: LegacyWindowBlock[] = [];
   let pos = 0;
   while (pos <= windowText.length) {
     const sep = windowText.indexOf("\n\n", pos);
@@ -4266,6 +4719,16 @@ function stripLegacyFenceOpenersFromAnchor(
       }
     }
   } else {
+    for (const alignedSet of collectAlignedOpenerApplySets(
+      blocks,
+      plainText,
+      anchor,
+      prefixMayBeTruncated,
+      suffixMayBeTruncated,
+      touchingTransformSet,
+    )) {
+      applySets.push(alignedSet);
+    }
     const vanished = new Set<number>();
     for (const idx of transformIndices) {
       const block = blocks[idx];
