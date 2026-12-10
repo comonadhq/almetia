@@ -750,19 +750,110 @@ function compareMediaNumbers(lhs: number, op: string, rhs: number): boolean {
   return false;
 }
 
+const DISCRETE_MEDIA_FEATURE_VALUES = new Map<
+  string,
+  Readonly<Record<string, boolean>>
+>([
+  ["prefers-color-scheme", { light: true, dark: false }],
+  ["prefers-reduced-motion", { reduce: true, "no-preference": false }],
+  [
+    "prefers-contrast",
+    { "no-preference": true, more: false, less: false, custom: false },
+  ],
+  ["inverted-colors", { none: true, inverted: false }],
+  ["forced-colors", { none: true, active: false }],
+  ["hover", { hover: true, none: false }],
+  ["any-hover", { hover: true, none: false }],
+  ["pointer", { fine: true, coarse: false, none: false }],
+  ["any-pointer", { fine: true, coarse: false, none: false }],
+  ["orientation", { landscape: true, portrait: false }],
+  [
+    "display-mode",
+    {
+      browser: true,
+      fullscreen: false,
+      standalone: false,
+      "minimal-ui": false,
+      "picture-in-picture": false,
+      "window-controls-overlay": false,
+    },
+  ],
+  ["color-gamut", { srgb: true, p3: false, rec2020: false }],
+  ["update", { none: true, slow: false, fast: false }],
+  ["scripting", { none: true, enabled: false, "initial-only": false }],
+  ["grid", { "0": true, "1": false }],
+  ["scan", { progressive: true, interlace: false }],
+  ["overflow-block", { none: true, scroll: false, paged: false }],
+  ["overflow-inline", { none: true, scroll: false }],
+  ["dynamic-range", { standard: true, high: false }],
+  ["video-dynamic-range", { standard: true, high: false }],
+]);
+
+const NON_WIDTH_LENGTH_MEDIA_FEATURES = new Set([
+  "height",
+  "block-size",
+  "device-width",
+  "device-height",
+]);
+
+const RATIO_MEDIA_FEATURES = new Set(["aspect-ratio", "device-aspect-ratio"]);
+const INT_MEDIA_FEATURES = new Set([
+  "color",
+  "color-index",
+  "monochrome",
+  "horizontal-viewport-segments",
+  "vertical-viewport-segments",
+]);
+
+const KNOWN_TRUE_BOOLEAN_MEDIA_FEATURES = new Set([
+  "width",
+  "inline-size",
+  "height",
+  "block-size",
+  "color",
+  "hover",
+  "any-hover",
+  "pointer",
+  "any-pointer",
+  "orientation",
+  "aspect-ratio",
+  "device-aspect-ratio",
+  "resolution",
+  "color-gamut",
+  "prefers-reduced-motion",
+  "prefers-color-scheme",
+  "dynamic-range",
+  "video-dynamic-range",
+  "scan",
+]);
+
+const MEDIA_RATIO_RE =
+  /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:\s*\/\s*(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))?$/;
+const MEDIA_RESOLUTION_RE =
+  /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:dpi|dpcm|dppx|x)$/;
+
+function isValidNonWidthMediaFeatureValue(
+  baseFeat: string,
+  val: string,
+): boolean {
+  if (NON_WIDTH_LENGTH_MEDIA_FEATURES.has(baseFeat)) {
+    return parseMediaLengthPx(val) !== null;
+  }
+  if (RATIO_MEDIA_FEATURES.has(baseFeat)) {
+    return MEDIA_RATIO_RE.test(val);
+  }
+  if (baseFeat === "resolution") {
+    return MEDIA_RESOLUTION_RE.test(val);
+  }
+  if (INT_MEDIA_FEATURES.has(baseFeat)) {
+    return /^[0-9]+$/.test(val);
+  }
+  return false;
+}
+
 function evaluateMediaFeature(featureExpr: string): boolean {
   const trimmed = featureExpr.trim().toLowerCase();
   if (trimmed.length === 0) return true;
-  if (/^prefers-color-scheme\s*:\s*dark$/.test(trimmed)) return false;
-  if (/^prefers-color-scheme\s*:\s*light$/.test(trimmed)) return true;
-  if (/^prefers-reduced-motion\s*:\s*no-preference$/.test(trimmed)) {
-    return false;
-  }
-  if (/^prefers-reduced-motion\s*:\s*reduce$/.test(trimmed)) return true;
-  if (/^inverted-colors\s*:\s*inverted$/.test(trimmed)) return false;
-  if (/^forced-colors\s*:\s*active$/.test(trimmed)) return false;
-  if (/^hover\s*:\s*none$/.test(trimmed)) return false;
-  if (/^pointer\s*:\s*coarse$/.test(trimmed)) return false;
 
   const doubleRangeMatch =
     /^([0-9.]+[a-z]*)\s*(<=?|>=?)\s*(?:width|inline-size)\s*(<=?|>=?)\s*([0-9.]+[a-z]*)$/.exec(
@@ -848,31 +939,56 @@ function evaluateMediaFeature(featureExpr: string): boolean {
     const colonIdx = trimmed.indexOf(":");
     const featName = trimmed.slice(0, colonIdx).trim();
     const featVal = trimmed.slice(colonIdx + 1).trim();
-    return /^[a-z][a-z0-9-]*$/.test(featName) && featVal.length > 0;
+    if (!/^[a-z][a-z0-9-]*$/.test(featName) || featVal.length === 0) {
+      return false;
+    }
+    const discreteMap = DISCRETE_MEDIA_FEATURE_VALUES.get(featName);
+    if (discreteMap !== undefined) {
+      return discreteMap[featVal] === true;
+    }
+    const baseFeat = featName.replace(/^(?:min|max)-/, "");
+    return isValidNonWidthMediaFeatureValue(baseFeat, featVal);
   }
 
   if (/[<>=]/.test(trimmed)) {
-    const ops = trimmed.match(/<=|>=|[<>=]/g) ?? [];
-    if (ops.length === 1) {
-      return /^[^<>=]+\s*(?:<=|>=|<|>|=)\s*[^<>=]+$/.test(trimmed);
+    const singleRangeMatch = /^([^<>=]+?)\s*(<=|>=|<|>|=)\s*([^<>=]+)$/.exec(
+      trimmed,
+    );
+    if (singleRangeMatch !== null) {
+      const lhs = (singleRangeMatch[1] ?? "").trim();
+      const rhs = (singleRangeMatch[3] ?? "").trim();
+      if (isValidNonWidthMediaFeatureValue(lhs, rhs)) {
+        return true;
+      }
+      if (isValidNonWidthMediaFeatureValue(rhs, lhs)) {
+        return true;
+      }
+      return false;
     }
-    if (ops.length === 2) {
-      const [op1, op2] = ops;
+    const chainedRangeMatch =
+      /^([^<>=]+?)\s*(<=|>=|<|>)\s*([a-z][a-z0-9-]*)\s*(<=|>=|<|>)\s*([^<>=]+)$/.exec(
+        trimmed,
+      );
+    if (chainedRangeMatch !== null) {
+      const leftVal = (chainedRangeMatch[1] ?? "").trim();
+      const op1 = chainedRangeMatch[2] ?? "";
+      const midFeat = (chainedRangeMatch[3] ?? "").trim();
+      const op2 = chainedRangeMatch[4] ?? "";
+      const rightVal = (chainedRangeMatch[5] ?? "").trim();
       const bothLess =
         (op1 === "<" || op1 === "<=") && (op2 === "<" || op2 === "<=");
       const bothGreater =
         (op1 === ">" || op1 === ">=") && (op2 === ">" || op2 === ">=");
       return (
         (bothLess || bothGreater) &&
-        /^[^<>=]+\s*(?:<=|>=|<|>)\s*[a-z][a-z0-9-]*\s*(?:<=|>=|<|>)\s*[^<>=]+$/.test(
-          trimmed,
-        )
+        isValidNonWidthMediaFeatureValue(midFeat, leftVal) &&
+        isValidNonWidthMediaFeatureValue(midFeat, rightVal)
       );
     }
     return false;
   }
 
-  return /^[a-z][a-z0-9-]*$/.test(trimmed);
+  return KNOWN_TRUE_BOOLEAN_MEDIA_FEATURES.has(trimmed);
 }
 
 const KNOWN_SUPPORTS_PROPERTIES = new Set([
@@ -1413,6 +1529,35 @@ function isValidFontShorthandLineHeightToken(token: string): boolean {
   return /^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")");
 }
 
+const FONT_FAMILY_IDENT_RE =
+  /^(?:--|-?[A-Za-z_\u00A0-\uFFFF])(?:[A-Za-z0-9_\u00A0-\uFFFF-]|\\.)*$/;
+
+function isValidFontFamilyList(rawFamily: string): boolean {
+  const parts = splitTopLevelCssList(rawFamily, ",");
+  if (parts.length === 0) return false;
+  for (const part of parts) {
+    const item = part.trim();
+    if (item.length === 0) return false;
+    if (item.startsWith('"') || item.startsWith("'")) {
+      const closeIdx = findClosedCssStringEnd(item, 0);
+      if (closeIdx !== item.length - 1) return false;
+      continue;
+    }
+    const lower = item.toLowerCase();
+    if (CSS_WIDE_KEYWORDS.has(lower) || lower === "default") {
+      return false;
+    }
+    const identTokens = item.split(/\s+/);
+    if (
+      identTokens.length === 0 ||
+      identTokens.some((tok) => !FONT_FAMILY_IDENT_RE.test(tok))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function expandFontShorthand(
   rawValue: string,
 ): readonly (readonly [string, string])[] | null {
@@ -1525,11 +1670,7 @@ function expandFontShorthand(
     }
   }
   const fontFamily = trimmed.slice(firstFamilyToken.start).trim();
-  if (
-    fontFamily.length === 0 ||
-    fontFamily.startsWith(",") ||
-    fontFamily.endsWith(",")
-  ) {
+  if (!isValidFontFamilyList(fontFamily)) {
     return null;
   }
 
@@ -1610,7 +1751,12 @@ function evaluateSupportsLeaf(expr: string): boolean {
   ) {
     return false;
   }
-  if (/\blight-dark\(/i.test(rawVal)) {
+  if (
+    /\blight-dark\(/i.test(rawVal) ||
+    /\b(?:var|rgb|rgba|hsl|hsla|oklch|oklab|lab|lch|color|color-mix|light-dark|url|calc|min|max|clamp)\s+\(/i.test(
+      rawVal,
+    )
+  ) {
     return false;
   }
   if (/var\(/i.test(rawVal)) {
@@ -1628,6 +1774,26 @@ function evaluateSupportsLeaf(expr: string): boolean {
   }
   if (SUPPORTS_OPACITY_PROPERTIES.has(prop)) {
     return /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%?$/.test(rawVal);
+  }
+  if (prop === "stroke-width") {
+    return (
+      FONT_LENGTH_OR_PCT_RE.test(rawVal) ||
+      (/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(rawVal) &&
+        parseStrictCssNumber(rawVal) !== null) ||
+      (/^(?:calc|min|max|clamp)\(/i.test(rawVal) && rawVal.endsWith(")"))
+    );
+  }
+  if (prop === "font-size") {
+    return isValidFontShorthandSizeToken(rawVal);
+  }
+  if (prop === "letter-spacing" || prop === "word-spacing") {
+    return (
+      lowerVal === "normal" ||
+      /^[+-]?(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i.test(
+        rawVal,
+      ) ||
+      (/^(?:calc|min|max|clamp)\(/i.test(rawVal) && rawVal.endsWith(")"))
+    );
   }
   if (prop === "font") {
     return (
