@@ -2934,16 +2934,119 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       });
       expect(anchor.ok).toBe(true);
       if (anchor.ok) {
+        const index = createHighlightResolutionIndex(projected.plainText);
         const resolved = resolveHighlightAnchor(
           projected.plainText,
           anchor.value,
           SNAPSHOT_V1,
         );
+        const resolvedIndexed = resolveHighlightAnchor(
+          projected.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+          index,
+        );
         expect(resolved.status).toBe("reanchored");
+        expect(resolvedIndexed).toEqual(resolved);
         if (resolved.status !== "unanchored") {
           expect(resolved.exact).toBe(openerSpanCase.expectedExact);
         }
       }
+    }
+
+    const partialOpenerDoc = projectMarkdownToReaderText(
+      [
+        "- intro",
+        "- ~~~sh",
+        "  echo hello",
+        "  ~~~",
+        "- tail",
+        "",
+        "intro",
+        "",
+        "echo hello",
+        "",
+        "other tail",
+      ].join("\n"),
+    );
+    const partialOpenerLegacyPlain =
+      "intro\n\n~~~sh\n\necho hello\n\n- tail\n\nintro\n\necho hello\n\nother tail";
+    const partialOpenerIndex = createHighlightResolutionIndex(
+      partialOpenerDoc.plainText,
+    );
+    for (const [selection, expectedStart, expectedEnd, expectedExact] of [
+      ["intro\n\n~~~s", 0, 5, "intro"],
+      ["~~sh\n\necho hello", 7, 17, "echo hello"],
+      ["intro\n\n~", 0, 5, "intro"],
+      ["sh\n\necho hello", 7, 17, "echo hello"],
+      ["~~~sh\n\necho hello", 7, 17, "echo hello"],
+    ] as const) {
+      const start = partialOpenerLegacyPlain.indexOf(selection);
+      const anchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: partialOpenerLegacyPlain,
+        startOffset: start,
+        endOffset: start + selection.length,
+      });
+      expect(anchor.ok).toBe(true);
+      if (anchor.ok) {
+        const resolved = resolveHighlightAnchor(
+          partialOpenerDoc.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+        );
+        const resolvedIndexed = resolveHighlightAnchor(
+          partialOpenerDoc.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+          partialOpenerIndex,
+        );
+        expect(resolved.status).toBe("reanchored");
+        expect(resolvedIndexed).toEqual(resolved);
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(expectedStart);
+          expect(resolved.endOffset).toBe(expectedEnd);
+          expect(resolved.exact).toBe(expectedExact);
+        }
+      }
+    }
+
+    const openerOnlyAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: partialOpenerLegacyPlain,
+      startOffset: partialOpenerLegacyPlain.indexOf("~~~s"),
+      endOffset: partialOpenerLegacyPlain.indexOf("~~~s") + "~~~s".length,
+    });
+    expect(openerOnlyAnchor.ok).toBe(true);
+    if (openerOnlyAnchor.ok) {
+      expect(
+        resolveHighlightAnchor(
+          partialOpenerDoc.plainText,
+          openerOnlyAnchor.value,
+          SNAPSHOT_V1,
+          partialOpenerIndex,
+        ).status,
+      ).toBe("unanchored");
+    }
+
+    const deletedLeadingOpenerAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
+      startOffset: "Prior notes\n\n".length,
+      endOffset: "Prior notes\n\n~~~sh\n\necho hello".length,
+    });
+    expect(deletedLeadingOpenerAnchor.ok).toBe(true);
+    if (deletedLeadingOpenerAnchor.ok) {
+      const refreshedNoFence = projectMarkdownToReaderText(
+        "~~~~\nPrior notes\n\necho hello\n\nOther tail.\n~~~~",
+      );
+      expect(
+        resolveHighlightAnchor(
+          refreshedNoFence.plainText,
+          deletedLeadingOpenerAnchor.value,
+          SNAPSHOT_V2,
+        ).status,
+      ).toBe("unanchored");
     }
 
     const deletedOpenerSpanAnchor = buildHighlightAnchor({

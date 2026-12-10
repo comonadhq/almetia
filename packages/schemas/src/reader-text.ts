@@ -3701,6 +3701,152 @@ function normalizeLegacyFenceBoundarySuffix(text: string): string {
   return `${dedentedHead}\n\n${projectedTail}`;
 }
 
+const LEGACY_FENCE_OPENER_BLOCK_RE =
+  /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~{3,}[^\n]*|`{3,}[^`\n]*)$/;
+
+function containsLegacyFenceOpenerLine(text: string): boolean {
+  if (!text.includes("~") && !text.includes("`")) {
+    return false;
+  }
+  for (const line of text.split("\n")) {
+    if (LEGACY_FENCE_OPENER_BLOCK_RE.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface LegacyOpenerStrippedAnchor {
+  readonly anchor: HighlightAnchor;
+  readonly prefixMayBeTruncated: boolean;
+  readonly suffixMayBeTruncated: boolean;
+}
+
+function stripLegacyFenceOpenersFromAnchor(
+  anchor: HighlightAnchor,
+): LegacyOpenerStrippedAnchor | null {
+  if (
+    !anchor.prefix.includes("~") &&
+    !anchor.prefix.includes("`") &&
+    !anchor.exact.includes("~") &&
+    !anchor.exact.includes("`") &&
+    !anchor.suffix.includes("~") &&
+    !anchor.suffix.includes("`")
+  ) {
+    return null;
+  }
+  const windowText = `${anchor.prefix}${anchor.exact}${anchor.suffix}`;
+  const exactStart = anchor.prefix.length;
+  const exactEnd = exactStart + anchor.exact.length;
+
+  interface WindowBlock {
+    readonly start: number;
+    readonly end: number;
+    readonly text: string;
+    readonly isOpener: boolean;
+  }
+
+  const blocks: WindowBlock[] = [];
+  let pos = 0;
+  while (pos <= windowText.length) {
+    const sep = windowText.indexOf("\n\n", pos);
+    const end = sep === -1 ? windowText.length : sep;
+    const text = windowText.slice(pos, end);
+    let candidateText = text;
+    if (pos === 0 && candidateText.startsWith("\n")) {
+      candidateText = candidateText.slice(1);
+    }
+    if (sep === -1 && candidateText.endsWith("\n")) {
+      candidateText = candidateText.slice(0, -1);
+    }
+    const isOpener =
+      candidateText.length > 0 &&
+      LEGACY_FENCE_OPENER_BLOCK_RE.test(candidateText);
+    blocks.push({ start: pos, end, text, isOpener });
+    if (sep === -1) {
+      break;
+    }
+    pos = sep + 2;
+  }
+
+  const openerTouchesExact = blocks.some((block, blockIdx) => {
+    if (!block.isOpener) {
+      return false;
+    }
+    const touchStart = blockIdx > 0 ? block.start - 2 : block.start;
+    const touchEnd = blockIdx + 1 < blocks.length ? block.end + 2 : block.end;
+    return touchStart < exactEnd && touchEnd > exactStart;
+  });
+  if (!openerTouchesExact) {
+    return null;
+  }
+
+  const keptBlocks = blocks.filter((block) => !block.isOpener);
+  if (keptBlocks.length === 0) {
+    return null;
+  }
+
+  let newWindow = "";
+  let newExactStart = Number.POSITIVE_INFINITY;
+  let newExactEnd = -1;
+  for (let i = 0; i < keptBlocks.length; i += 1) {
+    const block = keptBlocks[i];
+    if (block === undefined) {
+      continue;
+    }
+    if (i > 0) {
+      newWindow += "\n\n";
+    }
+    const outStart = newWindow.length;
+    newWindow += block.text;
+    const overlapStart = Math.max(block.start, exactStart);
+    const overlapEnd = Math.min(block.end, exactEnd);
+    if (overlapStart < overlapEnd) {
+      const mappedStart = outStart + (overlapStart - block.start);
+      const mappedEnd = outStart + (overlapEnd - block.start);
+      if (mappedStart < newExactStart) {
+        newExactStart = mappedStart;
+      }
+      if (mappedEnd > newExactEnd) {
+        newExactEnd = mappedEnd;
+      }
+    }
+  }
+
+  if (newExactEnd <= newExactStart) {
+    return null;
+  }
+
+  const newPrefix = newWindow.slice(0, newExactStart);
+  const newExact = newWindow.slice(newExactStart, newExactEnd);
+  const newSuffix = newWindow.slice(newExactEnd);
+  if (newExact.trim().length === 0) {
+    return null;
+  }
+
+  const prefixDelta = anchor.prefix.length - newPrefix.length;
+  const adjustedStartOffset =
+    anchor.startOffset === anchor.prefix.length
+      ? newPrefix.length
+      : Math.max(newPrefix.length, anchor.startOffset - prefixDelta);
+
+  return {
+    anchor: {
+      snapshotId: anchor.snapshotId,
+      startOffset: adjustedStartOffset,
+      endOffset: adjustedStartOffset + newExact.length,
+      exact: newExact,
+      prefix: newPrefix,
+      suffix: newSuffix,
+    },
+    prefixMayBeTruncated:
+      anchor.startOffset > anchor.prefix.length &&
+      anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1,
+    suffixMayBeTruncated:
+      anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1,
+  };
+}
+
 /** Resolves a stored HighlightAnchor against projected plain text into exact, reanchored, or unanchored. */
 export function resolveHighlightAnchor(
   plainText: string,
@@ -3713,7 +3859,53 @@ export function resolveHighlightAnchor(
     currentSnapshotId === null ||
     currentSnapshotId === anchor.snapshotId;
 
+  const primary = resolveHighlightAnchorInternal(
+    plainText,
+    anchor,
+    snapshotMatches,
+    resolutionIndex,
+    false,
+  );
+  const primaryHasLowContext =
+    primary.status === "reanchored" &&
+    (anchor.prefix.length > 0 || anchor.suffix.length > 0) &&
+    primary.score <= 1;
+
   if (
+    snapshotMatches &&
+    (primary.status === "unanchored" || primaryHasLowContext)
+  ) {
+    const stripped = stripLegacyFenceOpenersFromAnchor(anchor);
+    if (stripped !== null) {
+      const migrated = resolveHighlightAnchorInternal(
+        plainText,
+        stripped.anchor,
+        true,
+        resolutionIndex,
+        true,
+        stripped.prefixMayBeTruncated,
+        stripped.suffixMayBeTruncated,
+      );
+      if (migrated.status !== "unanchored") {
+        return migrated;
+      }
+    }
+  }
+
+  return primary;
+}
+
+function resolveHighlightAnchorInternal(
+  plainText: string,
+  anchor: HighlightAnchor,
+  snapshotMatches: boolean,
+  resolutionIndex: HighlightResolutionIndex | undefined,
+  forceMigrated: boolean,
+  prefixMayBeTruncatedOverride?: boolean,
+  suffixMayBeTruncatedOverride?: boolean,
+): ResolvedHighlightAnchor {
+  if (
+    !forceMigrated &&
     snapshotMatches &&
     anchor.startOffset >= 0 &&
     anchor.endOffset <= plainText.length &&
@@ -3839,7 +4031,7 @@ export function resolveHighlightAnchor(
   }
 
   let projectedExact: string | null = null;
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && !containsLegacyFenceOpenerLine(anchor.exact)) {
     projectedExact = projectMarkdownToReaderText(anchor.exact).plainText;
     if (projectedExact.length > 0 && projectedExact !== anchor.exact) {
       const projectedLen = projectedExact.length;
@@ -3847,45 +4039,6 @@ export function resolveHighlightAnchor(
         addCandidate({
           start,
           end: start + projectedLen,
-          caseExact: true,
-          migrationKind: "projected",
-        });
-      }
-    }
-  }
-
-  const legacyExactVariants: string[] = [];
-  if (
-    snapshotMatches &&
-    !hasPerfectDirectCandidate &&
-    (anchor.exact.includes("~") || anchor.exact.includes("`"))
-  ) {
-    const pushVariant = (value: string): void => {
-      if (
-        value.trim().length > 0 &&
-        value !== anchor.exact &&
-        value !== projectedExact &&
-        !legacyExactVariants.includes(value)
-      ) {
-        legacyExactVariants.push(value);
-      }
-    };
-    const strippedExact = stripLegacyFenceMarkers(anchor.exact);
-    if (strippedExact !== anchor.exact) {
-      pushVariant(strippedExact);
-      pushVariant(dedentLines(strippedExact));
-      if (strippedExact.includes("\n\n")) {
-        pushVariant(normalizeLegacyFenceBoundaryPrefix(strippedExact));
-      }
-      if (strippedExact.trim().length > 0) {
-        pushVariant(projectMarkdownToReaderText(strippedExact).plainText);
-      }
-    }
-    for (const variant of legacyExactVariants) {
-      for (const start of findAllOccurrences(plainText, variant)) {
-        addCandidate({
-          start,
-          end: start + variant.length,
           caseExact: true,
           migrationKind: "projected",
         });
@@ -3902,15 +4055,8 @@ export function resolveHighlightAnchor(
       projectedExact.trim().length > 0 &&
       projectedExact !== anchor.exact &&
       (projectedExact.includes(" ") || projectedExact.includes("\n\n"));
-    const flattenableLegacyVariants = legacyExactVariants.filter(
-      (variant) => variant.includes(" ") || variant.includes("\n\n"),
-    );
 
-    if (
-      exactCanFlatten ||
-      projectedCanFlatten ||
-      flattenableLegacyVariants.length > 0
-    ) {
+    if (exactCanFlatten || projectedCanFlatten) {
       const flat = getFlattenedMap();
       if (flat !== null) {
         const addFlattenedMatches = (needle: string): void => {
@@ -3934,10 +4080,6 @@ export function resolveHighlightAnchor(
 
         if (projectedCanFlatten && projectedExact !== null) {
           addFlattenedMatches(projectedExact);
-        }
-
-        for (const variant of flattenableLegacyVariants) {
-          addFlattenedMatches(variant);
         }
       }
     }
@@ -3988,15 +4130,8 @@ export function resolveHighlightAnchor(
       if (projectedCanInline && projectedExact !== null) {
         addMappedMatches(map, inlineMapKind, projectedExact);
       }
-      for (const variant of legacyExactVariants) {
-        addMappedMatches(map, inlineMapKind, variant);
-      }
     };
-    if (
-      exactCanInline ||
-      projectedCanInline ||
-      legacyExactVariants.length > 0
-    ) {
+    if (exactCanInline || projectedCanInline) {
       const inlineMigrated = getInlineMigratedMap();
       if (inlineMigrated !== null) {
         searchOffsetMap(inlineMigrated, "inline");
@@ -4018,9 +4153,8 @@ export function resolveHighlightAnchor(
     return { status: "unanchored", exact: anchor.exact };
   }
 
-  const hasMigratedCandidate = candidates.some(
-    (c) => c.migrationKind !== "none",
-  );
+  const hasMigratedCandidate =
+    forceMigrated || candidates.some((c) => c.migrationKind !== "none");
   const needsLegacyContext =
     hasMigratedCandidate ||
     (!hasPerfectDirectCandidate &&
@@ -4108,12 +4242,14 @@ export function resolveHighlightAnchor(
   );
 
   const prefixMayBeTruncated =
-    snapshotMatches &&
-    anchor.startOffset > anchor.prefix.length &&
-    anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
+    prefixMayBeTruncatedOverride ??
+    (snapshotMatches &&
+      anchor.startOffset > anchor.prefix.length &&
+      anchor.prefix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1);
   const suffixMayBeTruncated =
-    snapshotMatches &&
-    anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
+    suffixMayBeTruncatedOverride ??
+    (snapshotMatches &&
+      anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1);
   let foundCandidate = false;
   let bestStart = candidates[0]?.start ?? 0;
   let bestEnd = candidates[0]?.end ?? bestStart;
@@ -4133,7 +4269,7 @@ export function resolveHighlightAnchor(
       inlineStart,
       inlineEnd,
     } = candidate;
-    const migrated = migrationKind !== "none";
+    const migrated = forceMigrated || migrationKind !== "none";
     const beforeSlice = plainText.slice(
       Math.max(
         0,
@@ -4544,6 +4680,7 @@ export function resolveHighlightAnchor(
   const resolvedExact = plainText.slice(bestStart, bestEnd);
 
   if (
+    !forceMigrated &&
     snapshotMatches &&
     bestStart === anchor.startOffset &&
     resolvedExact === anchor.exact
