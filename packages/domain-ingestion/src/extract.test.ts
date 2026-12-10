@@ -6568,4 +6568,65 @@ describe("@almetia/domain-ingestion", () => {
     });
     expect(doc.author).toBeNull();
   });
+
+  test("preserves stationary captions under CSS direction:rtl, display:contents, and cancelling transform chains [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>RTL Contents And Cancelling Transforms</title>
+          <style>
+            .rtl-wrap { direction: rtl; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>RTL Contents And Cancelling Transforms</h1>
+            <p>First article paragraph describing visual layout edge cases beside decorative canvases.</p>
+            <div style="direction:rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;left:24px;right:0">Measured latency</div>
+            </div>
+            <div class="rtl-wrap">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;left:12px;right:0">Stylesheet RTL</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="display:contents;position:absolute">Contents box</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:translateX(8px) translateX(-8px)">Cancelled shift</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:rotate(45deg) rotate(-45deg) scale(2) scale(0.5)">Cancelled matrix</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:translateY(50%) translateY(-50%)">Cancelled percent</div>
+            </div>
+            <div style="direction:ltr">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;left:24px;right:0">MovedLTR</div>
+            </div>
+            <p>Closing paragraph confirming stationary captions stay intact while shifted overlays strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/rtl-contents-cancelling-transforms",
+      html,
+    });
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+    expect(doc.markdown).toContain("Stylesheet RTL");
+    expect(doc.markdown).toContain("Contents box");
+    expect(doc.markdown).toContain("Cancelled shift");
+    expect(doc.markdown).toContain("Cancelled matrix");
+    expect(doc.markdown).toContain("Cancelled percent");
+    expect(doc.markdown).not.toContain("MovedLTR");
+    expect(doc.sanitizedHtml).not.toContain("MovedLTR");
+  });
 });

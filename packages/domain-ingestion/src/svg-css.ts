@@ -3303,6 +3303,17 @@ function parseCssDeclarations(
           }
           continue;
         }
+        if (lowerAllowedName === "direction") {
+          if (isValidOverlayDirectionDeclValue(normalizedAllowedVal)) {
+            decls.push({
+              name: "direction",
+              value: normalizedAllowedVal,
+              important,
+              isCustom: false,
+            });
+          }
+          continue;
+        }
         if (lowerAllowedName === "display") {
           if (isValidOverlayDisplayDeclValue(normalizedAllowedVal)) {
             decls.push({
@@ -3920,6 +3931,7 @@ const OVERLAY_ALL_RESET_PROPS = [
 
 const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
   "all",
+  "direction",
   "display",
   "position",
   "transform",
@@ -3935,6 +3947,13 @@ const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
   "inset-inline-start",
   "inset-inline-end",
 ]);
+
+function isValidOverlayDirectionDeclValue(rawVal: string): boolean {
+  if (!hasValidCssDeclarationValue(rawVal)) return false;
+  if (/var\(/i.test(rawVal)) return hasValidCssVarSyntax(rawVal);
+  const lower = rawVal.toLowerCase();
+  return lower === "ltr" || lower === "rtl" || CSS_WIDE_KEYWORDS.has(lower);
+}
 
 const SINGLE_DISPLAY_KEYWORDS = new Set([
   "block",
@@ -4290,6 +4309,7 @@ export interface ResolvedElementOverlayLayout {
   readonly transform: string;
   readonly display: string;
   readonly transformable: boolean;
+  readonly containingBlockDirection: "ltr" | "rtl";
   readonly top: string;
   readonly right: string;
   readonly bottom: string;
@@ -4305,11 +4325,69 @@ function defaultOverlayLayoutForElement(
     transform: "none",
     display,
     transformable: !isNonTransformableDisplayValue(display),
+    containingBlockDirection: "ltr",
     top: "auto",
     right: "auto",
     bottom: "auto",
     left: "auto",
   };
+}
+
+function resolveElementCssDirection(
+  el: CssDomElement | null,
+  sheet: ParsedSvgStylesheet,
+  depth = 0,
+): "ltr" | "rtl" {
+  if (el === null || depth > 64) return "ltr";
+  const hasStyle = (el.getAttribute("style") ?? "").trim().length > 0;
+  if (sheet.rules.length > 0 || hasStyle) {
+    const cascaded = cascadeElementDeclarations(
+      el,
+      sheet.rules,
+      false,
+      OVERLAY_LAYOUT_CASCADE_PROPERTIES,
+    );
+    const rawDir = cascaded.svgProps.get("direction");
+    if (rawDir !== undefined) {
+      let resolvedDir: string | null = rawDir;
+      if (/var\(/i.test(rawDir)) {
+        const ancestors: CssDomElement[] = [];
+        let cursor = el.parentElement;
+        while (cursor !== null) {
+          ancestors.push(cursor);
+          cursor = cursor.parentElement;
+        }
+        ancestors.reverse();
+        let vars = new Map<string, string>();
+        for (const anc of ancestors) {
+          const ancCascaded = cascadeElementDeclarations(
+            anc,
+            sheet.ancestorRules,
+            true,
+            OVERLAY_LAYOUT_CASCADE_PROPERTIES,
+          );
+          vars = computeElementCustomProperties(vars, ancCascaded.customProps);
+        }
+        vars = computeElementCustomProperties(vars, cascaded.customProps);
+        const expanded = resolveVarFunctions(rawDir, vars, 0, new Set());
+        resolvedDir =
+          expanded.unresolvedVarName === null
+            ? unescapeCssIdentCharsOutsideStrings(expanded.value).trim()
+            : null;
+      }
+      if (resolvedDir !== null) {
+        const lower = resolvedDir.toLowerCase();
+        if (lower === "rtl" || lower === "ltr") return lower;
+        if (lower === "initial") return "ltr";
+        if (lower === "inherit" || lower === "unset") {
+          return resolveElementCssDirection(el.parentElement, sheet, depth + 1);
+        }
+      }
+    }
+  }
+  const attrDir = (el.getAttribute("dir") ?? "").trim().toLowerCase();
+  if (attrDir === "rtl" || attrDir === "ltr") return attrDir;
+  return resolveElementCssDirection(el.parentElement, sheet, depth + 1);
 }
 
 export function parsePagePositionStylesheet(
@@ -4567,9 +4645,10 @@ export function resolveElementOverlayLayout(
   };
 
   let transformable =
-    position === "absolute" ||
-    position === "fixed" ||
-    !isNonTransformableDisplayValue(display);
+    display !== "contents" &&
+    (position === "absolute" ||
+      position === "fixed" ||
+      !isNonTransformableDisplayValue(display));
   if (
     !transformable &&
     transform !== "none" &&
@@ -4580,11 +4659,17 @@ export function resolveElementOverlayLayout(
     transformable = true;
   }
 
+  const containingBlockDirection =
+    position === "relative"
+      ? resolveElementCssDirection(el.parentElement, sheet, depth + 1)
+      : "ltr";
+
   return {
     position,
     transform,
     display,
     transformable,
+    containingBlockDirection,
     top: resolveSide("top"),
     right: resolveSide("right"),
     bottom: resolveSide("bottom"),

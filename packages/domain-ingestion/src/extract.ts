@@ -4510,15 +4510,319 @@ function isZeroOrAutoCssOffset(val: string): boolean {
   return false;
 }
 
-function isRtlDirectionElement(el: CleanupDomElement): boolean {
-  let cursor: CleanupDomElement | null = el;
-  while (cursor !== null) {
-    const dir = (cursor.getAttribute("dir") ?? "").trim().toLowerCase();
-    if (dir === "rtl") return true;
-    if (dir === "ltr") return false;
-    cursor = cursor.parentElement;
+function parseCssTransformLengthPx(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (CSS_ZERO_ANGLE_OR_LENGTH_RE.test(trimmed)) return 0;
+  const evaluated = evaluateCssMathExpression(trimmed);
+  if (evaluated === null) return null;
+  if (evaluated.unit === "px") return evaluated.value;
+  if (evaluated.unit === "" && Math.abs(evaluated.value) < 1e-12) return 0;
+  return null;
+}
+
+function parseCssTransformAngleRad(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (CSS_ZERO_ANGLE_OR_LENGTH_RE.test(trimmed)) return 0;
+  const evaluated = evaluateCssMathExpression(trimmed);
+  if (evaluated === null) return null;
+  if (evaluated.unit === "deg") return (evaluated.value * Math.PI) / 180;
+  if (evaluated.unit === "" && Math.abs(evaluated.value) < 1e-12) return 0;
+  return null;
+}
+
+function parseCssTransformScaleNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  const evaluated = evaluateCssMathExpression(trimmed);
+  if (evaluated === null) return null;
+  if (evaluated.unit === "%") return evaluated.value / 100;
+  return evaluated.unit === "" ? evaluated.value : null;
+}
+
+function createIdentityMat4(): number[] {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+
+function multiplyMat4(a: readonly number[], b: readonly number[]): number[] {
+  const out = Array.from<number>({ length: 16 }).fill(0);
+  for (let row = 0; row < 4; row += 1) {
+    for (let col = 0; col < 4; col += 1) {
+      let sum = 0;
+      for (let k = 0; k < 4; k += 1) {
+        sum += (a[row * 4 + k] ?? 0) * (b[k * 4 + col] ?? 0);
+      }
+      out[row * 4 + col] = sum;
+    }
   }
-  return false;
+  return out;
+}
+
+function isIdentityMat4(m: readonly number[]): boolean {
+  const expected = createIdentityMat4();
+  for (let i = 0; i < 16; i += 1) {
+    if (Math.abs((m[i] ?? 0) - (expected[i] ?? 0)) > 1e-5) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildTransformFnMat4(name: string, rawArgs: string): number[] | null {
+  const args = splitTopLevelCommaArgs(rawArgs);
+  if (args.length === 0) return createIdentityMat4();
+  const m = createIdentityMat4();
+  switch (name) {
+    case "translate": {
+      if (args.length < 1 || args.length > 2) return null;
+      const tx = parseCssTransformLengthPx(args[0] ?? "");
+      const ty =
+        args.length === 2 ? parseCssTransformLengthPx(args[1] ?? "") : 0;
+      if (tx === null || ty === null) return null;
+      m[3] = tx;
+      m[7] = ty;
+      return m;
+    }
+    case "translatex": {
+      if (args.length !== 1) return null;
+      const tx = parseCssTransformLengthPx(args[0] ?? "");
+      if (tx === null) return null;
+      m[3] = tx;
+      return m;
+    }
+    case "translatey": {
+      if (args.length !== 1) return null;
+      const ty = parseCssTransformLengthPx(args[0] ?? "");
+      if (ty === null) return null;
+      m[7] = ty;
+      return m;
+    }
+    case "translatez": {
+      if (args.length !== 1) return null;
+      const tz = parseCssTransformLengthPx(args[0] ?? "");
+      if (tz === null) return null;
+      m[11] = tz;
+      return m;
+    }
+    case "translate3d": {
+      if (args.length !== 3) return null;
+      const tx = parseCssTransformLengthPx(args[0] ?? "");
+      const ty = parseCssTransformLengthPx(args[1] ?? "");
+      const tz = parseCssTransformLengthPx(args[2] ?? "");
+      if (tx === null || ty === null || tz === null) return null;
+      m[3] = tx;
+      m[7] = ty;
+      m[11] = tz;
+      return m;
+    }
+    case "scale": {
+      if (args.length < 1 || args.length > 2) return null;
+      const sx = parseCssTransformScaleNumber(args[0] ?? "");
+      const sy =
+        args.length === 2 ? parseCssTransformScaleNumber(args[1] ?? "") : sx;
+      if (sx === null || sy === null) return null;
+      m[0] = sx;
+      m[5] = sy;
+      return m;
+    }
+    case "scalex": {
+      if (args.length !== 1) return null;
+      const sx = parseCssTransformScaleNumber(args[0] ?? "");
+      if (sx === null) return null;
+      m[0] = sx;
+      return m;
+    }
+    case "scaley": {
+      if (args.length !== 1) return null;
+      const sy = parseCssTransformScaleNumber(args[0] ?? "");
+      if (sy === null) return null;
+      m[5] = sy;
+      return m;
+    }
+    case "scalez": {
+      if (args.length !== 1) return null;
+      const sz = parseCssTransformScaleNumber(args[0] ?? "");
+      if (sz === null) return null;
+      m[10] = sz;
+      return m;
+    }
+    case "scale3d": {
+      if (args.length !== 3) return null;
+      const sx = parseCssTransformScaleNumber(args[0] ?? "");
+      const sy = parseCssTransformScaleNumber(args[1] ?? "");
+      const sz = parseCssTransformScaleNumber(args[2] ?? "");
+      if (sx === null || sy === null || sz === null) return null;
+      m[0] = sx;
+      m[5] = sy;
+      m[10] = sz;
+      return m;
+    }
+    case "rotate":
+    case "rotatez": {
+      if (args.length !== 1) return null;
+      const rad = parseCssTransformAngleRad(args[0] ?? "");
+      if (rad === null) return null;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      m[0] = c;
+      m[1] = -s;
+      m[4] = s;
+      m[5] = c;
+      return m;
+    }
+    case "rotatex": {
+      if (args.length !== 1) return null;
+      const rad = parseCssTransformAngleRad(args[0] ?? "");
+      if (rad === null) return null;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      m[5] = c;
+      m[6] = -s;
+      m[9] = s;
+      m[10] = c;
+      return m;
+    }
+    case "rotatey": {
+      if (args.length !== 1) return null;
+      const rad = parseCssTransformAngleRad(args[0] ?? "");
+      if (rad === null) return null;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      m[0] = c;
+      m[2] = s;
+      m[8] = -s;
+      m[10] = c;
+      return m;
+    }
+    case "rotate3d": {
+      if (args.length !== 4) return null;
+      const x = evaluateCssPlainNumber(args[0] ?? "");
+      const y = evaluateCssPlainNumber(args[1] ?? "");
+      const z = evaluateCssPlainNumber(args[2] ?? "");
+      const rad = parseCssTransformAngleRad(args[3] ?? "");
+      if (x === null || y === null || z === null || rad === null) return null;
+      const norm = Math.hypot(x, y, z);
+      if (norm < 1e-12) return m;
+      const ux = x / norm;
+      const uy = y / norm;
+      const uz = z / norm;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      const t = 1 - c;
+      m[0] = t * ux * ux + c;
+      m[1] = t * ux * uy - s * uz;
+      m[2] = t * ux * uz + s * uy;
+      m[4] = t * ux * uy + s * uz;
+      m[5] = t * uy * uy + c;
+      m[6] = t * uy * uz - s * ux;
+      m[8] = t * ux * uz - s * uy;
+      m[9] = t * uy * uz + s * ux;
+      m[10] = t * uz * uz + c;
+      return m;
+    }
+    case "skew": {
+      if (args.length < 1 || args.length > 2) return null;
+      const ax = parseCssTransformAngleRad(args[0] ?? "");
+      const ay =
+        args.length === 2 ? parseCssTransformAngleRad(args[1] ?? "") : 0;
+      if (ax === null || ay === null) return null;
+      m[1] = Math.tan(ax);
+      m[4] = Math.tan(ay);
+      return m;
+    }
+    case "skewx": {
+      if (args.length !== 1) return null;
+      const ax = parseCssTransformAngleRad(args[0] ?? "");
+      if (ax === null) return null;
+      m[1] = Math.tan(ax);
+      return m;
+    }
+    case "skewy": {
+      if (args.length !== 1) return null;
+      const ay = parseCssTransformAngleRad(args[0] ?? "");
+      if (ay === null) return null;
+      m[4] = Math.tan(ay);
+      return m;
+    }
+    case "matrix": {
+      if (args.length !== 6) return null;
+      const nums = args.map(evaluateCssPlainNumber);
+      if (nums.some((n) => n === null)) return null;
+      m[0] = nums[0] ?? 1;
+      m[1] = nums[2] ?? 0;
+      m[3] = nums[4] ?? 0;
+      m[4] = nums[1] ?? 0;
+      m[5] = nums[3] ?? 1;
+      m[7] = nums[5] ?? 0;
+      return m;
+    }
+    case "matrix3d": {
+      if (args.length !== 16) return null;
+      const nums = args.map(evaluateCssPlainNumber);
+      if (nums.some((n) => n === null)) return null;
+      for (let row = 0; row < 4; row += 1) {
+        for (let col = 0; col < 4; col += 1) {
+          m[row * 4 + col] = nums[col * 4 + row] ?? 0;
+        }
+      }
+      return m;
+    }
+    case "perspective": {
+      if (args.length !== 1) return null;
+      if ((args[0] ?? "").trim().toLowerCase() === "none") return m;
+      const d = parseCssTransformLengthPx(args[0] ?? "");
+      if (d === null || d <= 0) return null;
+      m[14] = -1 / d;
+      return m;
+    }
+    default:
+      return null;
+  }
+}
+
+function isCancellingPureTranslationChain(
+  fns: readonly { readonly name: string; readonly inner: string }[],
+): boolean {
+  const xByUnit = new Map<string, number>();
+  const yByUnit = new Map<string, number>();
+  const zByUnit = new Map<string, number>();
+  const addAxis = (map: Map<string, number>, rawArg: string): boolean => {
+    const val = evaluateCssMathExpression(rawArg);
+    if (val === null) return false;
+    if (Math.abs(val.value) < 1e-12) return true;
+    map.set(val.unit, (map.get(val.unit) ?? 0) + val.value);
+    return true;
+  };
+  for (const fn of fns) {
+    if (isIdentityTransformFn(fn.name, fn.inner)) continue;
+    const args = splitTopLevelCommaArgs(fn.inner);
+    if (fn.name === "translate") {
+      if (args.length < 1 || args.length > 2) return false;
+      if (!addAxis(xByUnit, args[0] ?? "")) return false;
+      if (args.length === 2 && !addAxis(yByUnit, args[1] ?? "")) return false;
+    } else if (fn.name === "translatex") {
+      if (args.length !== 1 || !addAxis(xByUnit, args[0] ?? "")) return false;
+    } else if (fn.name === "translatey") {
+      if (args.length !== 1 || !addAxis(yByUnit, args[0] ?? "")) return false;
+    } else if (fn.name === "translatez") {
+      if (args.length !== 1 || !addAxis(zByUnit, args[0] ?? "")) return false;
+    } else if (fn.name === "translate3d") {
+      if (
+        args.length !== 3 ||
+        !addAxis(xByUnit, args[0] ?? "") ||
+        !addAxis(yByUnit, args[1] ?? "") ||
+        !addAxis(zByUnit, args[2] ?? "")
+      ) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  for (const axisMap of [xByUnit, yByUnit, zByUnit]) {
+    for (const total of axisMap.values()) {
+      if (Math.abs(total) > 1e-5) return false;
+    }
+  }
+  return true;
 }
 
 function isNoopTransformValue(rawTransform: string): boolean {
@@ -4527,8 +4831,7 @@ function isNoopTransformValue(rawTransform: string): boolean {
     return true;
   }
   let pos = 0;
-  let allIdentity = true;
-  let fnCount = 0;
+  const fns: { readonly name: string; readonly inner: string }[] = [];
   while (pos < trimmed.length) {
     while (pos < trimmed.length && /\s/.test(trimmed[pos] ?? "")) {
       pos += 1;
@@ -4554,14 +4857,27 @@ function isNoopTransformValue(rawTransform: string): boolean {
       }
     }
     if (endIdx === -1) return true;
-    const inner = trimmed.slice(openIdx + 1, endIdx);
-    if (!isIdentityTransformFn(fnName, inner)) {
-      allIdentity = false;
-    }
-    fnCount += 1;
+    fns.push({ name: fnName, inner: trimmed.slice(openIdx + 1, endIdx) });
     pos = endIdx + 1;
   }
-  return fnCount === 0 || allIdentity;
+  if (fns.length === 0) return true;
+  if (fns.every((fn) => isIdentityTransformFn(fn.name, fn.inner))) {
+    return true;
+  }
+  let composed = createIdentityMat4();
+  let allDeterministicPx = true;
+  for (const fn of fns) {
+    const fnMat = buildTransformFnMat4(fn.name, fn.inner);
+    if (fnMat === null) {
+      allDeterministicPx = false;
+      break;
+    }
+    composed = multiplyMat4(composed, fnMat);
+  }
+  if (allDeterministicPx) {
+    return isIdentityMat4(composed);
+  }
+  return isCancellingPureTranslationChain(fns);
 }
 
 function inspectEffectiveOverlayPositionStyle(
@@ -4570,6 +4886,9 @@ function inspectEffectiveOverlayPositionStyle(
 ): boolean {
   if (positionSheet === null) return false;
   const layout = resolveElementOverlayLayout(el, positionSheet);
+  if (layout.display === "contents") {
+    return false;
+  }
   const hasActiveTransform =
     layout.transformable &&
     layout.transform !== "none" &&
@@ -4586,13 +4905,14 @@ function inspectEffectiveOverlayPositionStyle(
   }
   if (layout.position === "relative") {
     const verticalOffset = layout.top !== "auto" ? layout.top : layout.bottom;
-    const horizontalOffset = isRtlDirectionElement(el)
-      ? layout.right !== "auto"
-        ? layout.right
-        : layout.left
-      : layout.left !== "auto"
-        ? layout.left
-        : layout.right;
+    const horizontalOffset =
+      layout.containingBlockDirection === "rtl"
+        ? layout.right !== "auto"
+          ? layout.right
+          : layout.left
+        : layout.left !== "auto"
+          ? layout.left
+          : layout.right;
     return (
       !isZeroOrAutoCssOffset(verticalOffset) ||
       !isZeroOrAutoCssOffset(horizontalOffset)
