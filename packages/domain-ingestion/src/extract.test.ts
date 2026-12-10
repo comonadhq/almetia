@@ -49,6 +49,7 @@ import {
 } from "./extract";
 import { prepareFeedEntrySnapshotContent } from "./feeds";
 import { rewriteMarkdownPreservingParity } from "./media-rehost";
+import * as svgCss from "./svg-css";
 
 const SAMPLE_ARTICLE_HTML = `<!doctype html>
 <html>
@@ -7286,5 +7287,154 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.sanitizedHtml).toContain("Latency legend");
     expect(doc.markdown).not.toContain("MovedFlexItem");
     expect(doc.sanitizedHtml).not.toContain("MovedFlexItem");
+  });
+
+  test("resolves inline SVG CSS lazily within the embedded media budget [criterion:BUG-177-1]", async () => {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      crcTable[n] = c >>> 0;
+    }
+    const pngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeBuf = Buffer.from(type, "ascii");
+      let crc = 0xffffffff;
+      for (const buf of [typeBuf, data]) {
+        for (const byte of buf) {
+          crc = (crcTable[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
+        }
+      }
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([len, typeBuf, data, crcBuf]);
+    };
+    const makeDistinctInlinePngImg = (idx: number): string => {
+      const width = 64;
+      const height = 64;
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const row = Buffer.alloc(1 + width * 3);
+      const r = (idx * 41) % 256;
+      const g = (idx * 79) % 256;
+      const b = (idx * 127) % 256;
+      for (let x = 0; x < width; x += 1) {
+        row[1 + x * 3] = r;
+        row[1 + x * 3 + 1] = g;
+        row[1 + x * 3 + 2] = b;
+      }
+      const raw = Buffer.concat(Array.from({ length: height }, () => row));
+      const png = Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", zlib.deflateSync(raw)),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+      return `<figure><img src="data:image/png;base64,${png.toString("base64")}" width="64" height="64" alt="Inline chart ${String(idx)}"></figure>`;
+    };
+    const makeDistinctSvg = (idx: number): string => {
+      const r = (idx * 37) % 256;
+      const g = (idx * 73) % 256;
+      const b = (idx * 113) % 256;
+      const color = `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+      return `<figure><svg xmlns="http://www.w3.org/2000/svg" width="100" height="60" viewBox="0 0 100 60" aria-label="Chart ${String(idx)}"><rect width="100" height="60" fill="${color}"/></svg></figure>`;
+    };
+
+    const parseSpy = spyOn(svgCss, "parsePageSvgStylesheets");
+    const resolveSpy = spyOn(svgCss, "resolveInlineSvgMarkupInDocument");
+    try {
+      const imageBudgetHtml = `<!doctype html>
+        <html>
+          <head>
+            <title>Exhausted Inline Budget</title>
+            <style>rect { stroke: #111111; }</style>
+          </head>
+          <body>
+            <article>
+              <h1>Exhausted Inline Budget</h1>
+              <p>Article containing sixty inline raster images before any inline SVG diagram appears in the prose body.</p>
+              ${Array.from({ length: 60 }, (_, idx) => makeDistinctInlinePngImg(idx)).join("\n")}
+              ${Array.from({ length: 5 }, (_, idx) => makeDistinctSvg(idx)).join("\n")}
+              <p>Closing paragraph ensuring the article preserves all sixty inline raster figures and skips SVG preprocessing.</p>
+            </article>
+          </body>
+        </html>`;
+
+      const imageBudgetDoc = await extractHtml({
+        url: "https://docs.example/inline-budget-images",
+        html: imageBudgetHtml,
+      });
+      expect(imageBudgetDoc.embeddedMedia).toHaveLength(60);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+      expect(resolveSpy).toHaveBeenCalledTimes(0);
+
+      parseSpy.mockClear();
+      resolveSpy.mockClear();
+
+      const manySvgHtml = `<!doctype html>
+        <html>
+          <head>
+            <title>Bounded Inline SVGs</title>
+            <style>.overlay + figure svg rect { fill: #2563eb; }</style>
+          </head>
+          <body>
+            <article>
+              <h1>Bounded Inline SVGs</h1>
+              <p>Article containing more eligible inline SVG diagrams than the embedded media cap allows.</p>
+              <div class="diagram-gallery">
+                <canvas aria-hidden="true"></canvas>
+                <span class="overlay" style="position:absolute;top:0;left:0">Hero overlay</span>
+                ${Array.from({ length: 65 }, (_, idx) => makeDistinctSvg(idx)).join("\n")}
+              </div>
+              <p>Closing paragraph confirming sixty diagrams are rasterized lazily while hero overlays stay stripped.</p>
+            </article>
+          </body>
+        </html>`;
+
+      const manySvgDoc = await extractHtml({
+        url: "https://docs.example/inline-budget-svgs",
+        html: manySvgHtml,
+      });
+      expect(manySvgDoc.embeddedMedia).toHaveLength(60);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(60);
+      expect(String(resolveSpy.mock.results[0]?.value ?? "")).toContain(
+        "#2563eb",
+      );
+      expect(manySvgDoc.markdown).not.toContain("Hero overlay");
+
+      parseSpy.mockClear();
+      resolveSpy.mockClear();
+
+      const identicalSvg = makeDistinctSvg(1);
+      const duplicateSvgHtml = `<!doctype html>
+        <html>
+          <head><title>Repeated Inline SVGs</title></head>
+          <body>
+            <article>
+              <h1>Repeated Inline SVGs</h1>
+              <p>Article repeating the same eligible inline SVG diagram past the lazy resolution cap.</p>
+              ${Array.from({ length: 130 }, () => identicalSvg).join("\n")}
+            </article>
+          </body>
+        </html>`;
+
+      const duplicateSvgDoc = await extractHtml({
+        url: "https://docs.example/inline-budget-duplicate-svgs",
+        html: duplicateSvgHtml,
+      });
+      expect(duplicateSvgDoc.embeddedMedia).toHaveLength(1);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(120);
+    } finally {
+      parseSpy.mockRestore();
+      resolveSpy.mockRestore();
+    }
   });
 });

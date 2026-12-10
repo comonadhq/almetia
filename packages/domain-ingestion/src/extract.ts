@@ -3990,6 +3990,7 @@ function resolveDocumentBaseUrlForDefuddle(
 }
 
 const MAX_INLINE_EMBEDDED_MEDIA = 60;
+const MAX_INLINE_SVG_RESOLUTIONS = MAX_INLINE_EMBEDDED_MEDIA * 2;
 const INLINE_DATA_IMAGE_RE =
   /^data:(image\/(?:png|jpeg|jpg|webp|gif|avif))(?:;[^,;]*)?;base64,([A-Za-z0-9+/=\s]+)$/i;
 const MAX_INLINE_DATA_BASE64_CHARS = Math.ceil(MAX_MEDIA_BYTES * 1.4);
@@ -6442,30 +6443,10 @@ async function normalizeHtmlImagesForDefuddle(
   }
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
-  const preResolvedSvgs = new Map<
-    unknown,
-    { readonly resolvedSvgMarkup: string; readonly altText: string }
-  >();
-  const initialSvgs = [...document.querySelectorAll("svg")];
-  if (initialSvgs.length > 0) {
-    const pageSvgStylesheet = parsePageSvgStylesheets(document);
-    for (const svg of initialSvgs) {
-      if (hasNonContentSvgAncestor(svg)) continue;
-      const titleEl = svg.querySelector("title");
-      if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
-        continue;
-      }
-      if (!isEligibleInlineSvgElement(svg)) continue;
-      const sourceSvgBytes = Buffer.byteLength(svg.outerHTML, "utf8");
-      if (sourceSvgBytes === 0 || sourceSvgBytes > MAX_RAW_SVG_BYTES) continue;
-      preResolvedSvgs.set(svg, {
-        resolvedSvgMarkup: resolveInlineSvgMarkupInDocument(
-          svg,
-          pageSvgStylesheet,
-        ),
-        altText: humanizeSvgAltText(extractSvgAccessibleName(svg, document)),
-      });
-    }
+  const initialSvgIndex = new Map<unknown, number>();
+  const initialSvgs = document.querySelectorAll("svg");
+  for (let idx = 0; idx < initialSvgs.length; idx += 1) {
+    initialSvgIndex.set(initialSvgs[idx], idx);
   }
   let changed = false;
   if (
@@ -6659,39 +6640,87 @@ async function normalizeHtmlImagesForDefuddle(
     readonly altText: string;
   }[] = [];
 
-  for (const svg of svgs) {
-    if (embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA) {
-      break;
-    }
-    const snapshot = preResolvedSvgs.get(svg);
-    if (snapshot === undefined) {
-      continue;
-    }
-    const rasterized = await rasterizeInlineSvgToPng(
-      snapshot.resolvedSvgMarkup,
-      { preResolved: true },
-    );
-    if (rasterized === null) {
-      continue;
-    }
-    const hashPrefix = createHash("sha256")
-      .update(rasterized.bytes)
-      .digest("hex")
-      .slice(0, 16);
-    const placeholderUri = `almetia-inline-media:svg-${hashPrefix}`;
-    if (!embeddedByPlaceholder.has(placeholderUri)) {
-      embeddedByPlaceholder.set(placeholderUri, {
+  if (
+    svgs.length > 0 &&
+    embeddedByPlaceholder.size < MAX_INLINE_EMBEDDED_MEDIA
+  ) {
+    let snapshotDocument: ReturnType<typeof parseHTML>["document"] | null =
+      null;
+    let snapshotSvgs: readonly (typeof svgs)[number][] | null = null;
+    let pageSvgStylesheet: ParsedSvgStylesheet | null = null;
+    let resolvedSvgCandidates = 0;
+
+    for (const svg of svgs) {
+      if (
+        embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA ||
+        resolvedSvgCandidates >= MAX_INLINE_SVG_RESOLUTIONS
+      ) {
+        break;
+      }
+      if (hasNonContentSvgAncestor(svg)) continue;
+      const titleEl = svg.querySelector("title");
+      if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
+        continue;
+      }
+      if (!isEligibleInlineSvgElement(svg)) continue;
+
+      let sourceDocument = document;
+      let sourceSvg = svg;
+      if (changed) {
+        if (snapshotDocument === null) {
+          snapshotDocument = parseHTML(html).document;
+          snapshotSvgs = [...snapshotDocument.querySelectorAll("svg")];
+        }
+        const originalIndex = initialSvgIndex.get(svg);
+        const matched =
+          originalIndex !== undefined && snapshotSvgs !== null
+            ? snapshotSvgs[originalIndex]
+            : undefined;
+        if (matched === undefined) {
+          continue;
+        }
+        sourceDocument = snapshotDocument;
+        sourceSvg = matched;
+      }
+      const sourceSvgBytes = Buffer.byteLength(sourceSvg.outerHTML, "utf8");
+      if (sourceSvgBytes === 0 || sourceSvgBytes > MAX_RAW_SVG_BYTES) continue;
+
+      if (pageSvgStylesheet === null) {
+        pageSvgStylesheet = parsePageSvgStylesheets(sourceDocument);
+      }
+      resolvedSvgCandidates += 1;
+      const resolvedSvgMarkup = resolveInlineSvgMarkupInDocument(
+        sourceSvg,
+        pageSvgStylesheet,
+      );
+      const rasterized = await rasterizeInlineSvgToPng(resolvedSvgMarkup, {
+        preResolved: true,
+      });
+      if (rasterized === null) {
+        continue;
+      }
+      const altText = humanizeSvgAltText(
+        extractSvgAccessibleName(sourceSvg, sourceDocument),
+      );
+      const hashPrefix = createHash("sha256")
+        .update(rasterized.bytes)
+        .digest("hex")
+        .slice(0, 16);
+      const placeholderUri = `almetia-inline-media:svg-${hashPrefix}`;
+      if (!embeddedByPlaceholder.has(placeholderUri)) {
+        embeddedByPlaceholder.set(placeholderUri, {
+          placeholderUri,
+          bytes: rasterized.bytes,
+          mimeType: rasterized.mimeType,
+          sourceUrl: null,
+        });
+      }
+      pendingSvgReplacements.push({
+        svg,
         placeholderUri,
-        bytes: rasterized.bytes,
-        mimeType: rasterized.mimeType,
-        sourceUrl: null,
+        altText,
       });
     }
-    pendingSvgReplacements.push({
-      svg,
-      placeholderUri,
-      altText: snapshot.altText,
-    });
   }
 
   const altOccurrences = new Map<string, number>();
