@@ -3726,6 +3726,18 @@ interface LegacyOpenerStrippedAnchor {
   readonly suffixMayBeTruncated: boolean;
 }
 
+function containsListItemFenceLine(text: string): boolean {
+  if (!text.includes("~") && !text.includes("`")) {
+    return false;
+  }
+  for (const line of text.split("\n")) {
+    if (indentColumnWidth(line) <= 3 && matchListItemFence(line) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function stripLegacyFenceOpenersFromAnchor(
   anchor: HighlightAnchor,
   plainText: string,
@@ -3748,7 +3760,8 @@ function stripLegacyFenceOpenersFromAnchor(
     readonly start: number;
     readonly end: number;
     readonly text: string;
-    readonly isOpener: boolean;
+    readonly transformKind: "none" | "drop" | "project";
+    readonly projectedText: string;
   }
 
   const blocks: WindowBlock[] = [];
@@ -3764,31 +3777,46 @@ function stripLegacyFenceOpenersFromAnchor(
     if (sep === -1 && candidateText.endsWith("\n")) {
       candidateText = candidateText.slice(0, -1);
     }
-    const isOpener =
+    const isDropOpener =
       candidateText.length > 0 &&
       LEGACY_FENCE_OPENER_BLOCK_RE.test(candidateText);
-    blocks.push({ start: pos, end, text, isOpener });
+    let transformKind: "none" | "drop" | "project" = isDropOpener
+      ? "drop"
+      : "none";
+    let projectedText = text;
+    if (
+      transformKind === "none" &&
+      text.includes("\n") &&
+      containsListItemFenceLine(text)
+    ) {
+      const candidateProjected = projectMarkdownToReaderText(text).plainText;
+      if (candidateProjected.length > 0 && candidateProjected !== text) {
+        transformKind = "project";
+        projectedText = candidateProjected;
+      }
+    }
+    blocks.push({ start: pos, end, text, transformKind, projectedText });
     if (sep === -1) {
       break;
     }
     pos = sep + 2;
   }
 
-  const openerIndices: number[] = [];
-  const touchingOpenerSet = new Set<number>();
+  const transformIndices: number[] = [];
+  const touchingTransformSet = new Set<number>();
   for (let blockIdx = 0; blockIdx < blocks.length; blockIdx += 1) {
     const block = blocks[blockIdx];
-    if (block === undefined || !block.isOpener) {
+    if (block === undefined || block.transformKind === "none") {
       continue;
     }
-    openerIndices.push(blockIdx);
+    transformIndices.push(blockIdx);
     const touchStart = blockIdx > 0 ? block.start - 2 : block.start;
     const touchEnd = blockIdx + 1 < blocks.length ? block.end + 2 : block.end;
     if (touchStart < exactEnd && touchEnd > exactStart) {
-      touchingOpenerSet.add(blockIdx);
+      touchingTransformSet.add(blockIdx);
     }
   }
-  if (touchingOpenerSet.size === 0) {
+  if (touchingTransformSet.size === 0) {
     return [];
   }
 
@@ -3799,37 +3827,95 @@ function stripLegacyFenceOpenersFromAnchor(
     anchor.suffix.length >= DEFAULT_ANCHOR_CONTEXT_LENGTH - 1;
 
   const buildVariant = (
-    dropped: ReadonlySet<number>,
+    applied: ReadonlySet<number>,
   ): LegacyOpenerStrippedAnchor | null => {
-    const keptBlocks: WindowBlock[] = [];
-    for (let i = 0; i < blocks.length; i += 1) {
-      const block = blocks[i];
-      if (block !== undefined && !dropped.has(i)) {
-        keptBlocks.push(block);
-      }
-    }
-    if (keptBlocks.length === 0) {
-      return null;
-    }
-
     let newWindow = "";
     let newExactStart = Number.POSITIVE_INFINITY;
     let newExactEnd = -1;
-    for (let i = 0; i < keptBlocks.length; i += 1) {
-      const block = keptBlocks[i];
+    let emittedAny = false;
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
       if (block === undefined) {
         continue;
       }
-      if (i > 0) {
+      const isApplied = applied.has(i);
+      if (isApplied && block.transformKind === "drop") {
+        continue;
+      }
+      const outputText =
+        isApplied && block.transformKind === "project"
+          ? block.projectedText
+          : block.text;
+      if (emittedAny) {
         newWindow += "\n\n";
       }
+      emittedAny = true;
       const outStart = newWindow.length;
-      newWindow += block.text;
+      newWindow += outputText;
       const overlapStart = Math.max(block.start, exactStart);
       const overlapEnd = Math.min(block.end, exactEnd);
       if (overlapStart < overlapEnd) {
-        const mappedStart = outStart + (overlapStart - block.start);
-        const mappedEnd = outStart + (overlapEnd - block.start);
+        let mappedStart: number;
+        let mappedEnd: number;
+        if (isApplied && block.transformKind === "project") {
+          if (overlapStart === block.start && overlapEnd === block.end) {
+            mappedStart = outStart;
+            mappedEnd = outStart + outputText.length;
+          } else {
+            let localStart = overlapStart - block.start;
+            let localEnd = overlapEnd - block.start;
+            const startLineBegin =
+              block.text.lastIndexOf("\n", Math.max(0, localStart - 1)) + 1;
+            const startLineEndIdx = block.text.indexOf("\n", localStart);
+            const startLineEnd =
+              startLineEndIdx === -1 ? block.text.length : startLineEndIdx;
+            const startFullLine = block.text.slice(
+              startLineBegin,
+              startLineEnd,
+            );
+            if (
+              indentColumnWidth(startFullLine) <= 3 &&
+              matchListItemFence(startFullLine) !== null
+            ) {
+              localStart =
+                startLineEndIdx === -1
+                  ? block.text.length
+                  : startLineEndIdx + 1;
+            }
+            if (localEnd > localStart) {
+              const endLineBegin =
+                block.text.lastIndexOf("\n", Math.max(0, localEnd - 1)) + 1;
+              const endLineEndIdx = block.text.indexOf("\n", localEnd);
+              const endLineEnd =
+                endLineEndIdx === -1 ? block.text.length : endLineEndIdx;
+              const endFullLine = block.text.slice(endLineBegin, endLineEnd);
+              if (
+                indentColumnWidth(endFullLine) <= 3 &&
+                matchListItemFence(endFullLine) !== null
+              ) {
+                localEnd = endLineBegin;
+              }
+            }
+            if (localEnd <= localStart) {
+              continue;
+            }
+            const sliceText = block.text.slice(localStart, localEnd);
+            const sliceProjected =
+              projectMarkdownToReaderText(sliceText).plainText;
+            const foundIdx =
+              sliceProjected.length > 0
+                ? outputText.indexOf(sliceProjected)
+                : -1;
+            if (foundIdx === -1) {
+              continue;
+            }
+            mappedStart = outStart + foundIdx;
+            mappedEnd = mappedStart + sliceProjected.length;
+          }
+        } else {
+          mappedStart = outStart + (overlapStart - block.start);
+          mappedEnd = outStart + (overlapEnd - block.start);
+        }
         if (mappedStart < newExactStart) {
           newExactStart = mappedStart;
         }
@@ -3839,7 +3925,7 @@ function stripLegacyFenceOpenersFromAnchor(
       }
     }
 
-    if (newExactEnd <= newExactStart) {
+    if (!emittedAny || newExactEnd <= newExactStart) {
       return null;
     }
 
@@ -3870,24 +3956,24 @@ function stripLegacyFenceOpenersFromAnchor(
     };
   };
 
-  const dropSets: ReadonlySet<number>[] = [];
-  if (openerIndices.length <= 6) {
+  const applySets: ReadonlySet<number>[] = [];
+  if (transformIndices.length <= 6) {
     const subsetsBySize: ReadonlySet<number>[][] = Array.from(
-      { length: openerIndices.length + 1 },
+      { length: transformIndices.length + 1 },
       () => [],
     );
-    const totalMasks = 1 << openerIndices.length;
+    const totalMasks = 1 << transformIndices.length;
     for (let mask = 1; mask < totalMasks; mask += 1) {
       const subset = new Set<number>();
       let touchesExact = false;
-      for (let bit = 0; bit < openerIndices.length; bit += 1) {
+      for (let bit = 0; bit < transformIndices.length; bit += 1) {
         if ((mask & (1 << bit)) === 0) {
           continue;
         }
-        const idx = openerIndices[bit];
+        const idx = transformIndices[bit];
         if (idx !== undefined) {
           subset.add(idx);
-          if (touchingOpenerSet.has(idx)) {
+          if (touchingTransformSet.has(idx)) {
             touchesExact = true;
           }
         }
@@ -3898,12 +3984,12 @@ function stripLegacyFenceOpenersFromAnchor(
     }
     for (const bucket of subsetsBySize) {
       for (const subset of bucket) {
-        dropSets.push(subset);
+        applySets.push(subset);
       }
     }
   } else {
     const vanished = new Set<number>();
-    for (const idx of openerIndices) {
+    for (const idx of transformIndices) {
       const block = blocks[idx];
       if (block !== undefined && !plainText.includes(block.text)) {
         vanished.add(idx);
@@ -3911,20 +3997,20 @@ function stripLegacyFenceOpenersFromAnchor(
     }
     if (
       vanished.size > 0 &&
-      Array.from(vanished).some((idx) => touchingOpenerSet.has(idx))
+      Array.from(vanished).some((idx) => touchingTransformSet.has(idx))
     ) {
-      dropSets.push(vanished);
+      applySets.push(vanished);
     }
-    for (const idx of touchingOpenerSet) {
-      dropSets.push(new Set([idx]));
+    for (const idx of touchingTransformSet) {
+      applySets.push(new Set([idx]));
     }
-    dropSets.push(new Set(openerIndices));
+    applySets.push(new Set(transformIndices));
   }
 
   const results: LegacyOpenerStrippedAnchor[] = [];
   const seen = new Set<string>();
-  for (const dropSet of dropSets) {
-    const variant = buildVariant(dropSet);
+  for (const applySet of applySets) {
+    const variant = buildVariant(applySet);
     if (variant === null) {
       continue;
     }
