@@ -482,7 +482,7 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
 
   test("applies var() fallbacks when referenced custom properties are cyclic or unresolved", async () => {
     const svg = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100" width="400" height="100">`,
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 100" width="600" height="100">`,
       `<style>`,
       `svg {`,
       `  --a: var(--b);`,
@@ -492,16 +492,24 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       `  --y: var(--x, #123456);`,
       `  --p: var(--q, #ef4444);`,
       `  --q: var(--p);`,
+      `  --ok: #ef4444;`,
+      `  --fb-a: var(--ok, var(--fb-b));`,
+      `  --fb-b: var(--fb-a);`,
+      `  --self-fb: var(--ok, var(--self-fb));`,
       `}`,
       `.r1 { fill: var(--a, #123456); }`,
       `.r2 { fill: var(--c); }`,
       `.r3 { fill: var(--y); }`,
       `.r4 { fill: var(--p, #123456); }`,
+      `.r5 { fill: var(--fb-a, #123456); }`,
+      `.r6 { fill: var(--self-fb, #123456); }`,
       `</style>`,
       `<rect class="r1" x="0" y="0" width="100" height="100" />`,
       `<rect class="r2" x="100" y="0" width="100" height="100" />`,
       `<rect class="r3" x="200" y="0" width="100" height="100" />`,
       `<rect class="r4" x="300" y="0" width="100" height="100" />`,
+      `<rect class="r5" x="400" y="0" width="100" height="100" />`,
+      `<rect class="r6" x="500" y="0" width="100" height="100" />`,
       `</svg>`,
     ].join("");
 
@@ -513,6 +521,8 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 300, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 500, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 700, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 900, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 1100, 100)).toEqual([0x12, 0x34, 0x56]);
   });
 
   test("evaluates @supports feature declarations and @media boolean or/and/not conditions accurately", async () => {

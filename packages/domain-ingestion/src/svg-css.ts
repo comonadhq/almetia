@@ -2622,6 +2622,79 @@ function hasUsableColorAttr(value: string | null): boolean {
   return value !== null && value.trim().length > 0;
 }
 
+function collectStaticVarRefs(
+  rawValue: string,
+  out = new Set<string>(),
+): Set<string> {
+  if (!/var\s*\(/i.test(rawValue)) {
+    return out;
+  }
+  let i = 0;
+  while (i < rawValue.length) {
+    const ch = rawValue[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(rawValue, i);
+      if (closeIdx !== -1) {
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    const rest = rawValue.slice(i);
+    const prevCh = i > 0 ? (rawValue[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const varMatch = boundaryOk ? /^var\s*\(/i.exec(rest) : null;
+    if (varMatch === null) {
+      i += 1;
+      continue;
+    }
+    const openIdx = i + varMatch[0].length - 1;
+    const closeAfter = skipBalancedCssArgs(rawValue, openIdx);
+    const hasClosingParen = rawValue[closeAfter - 1] === ")";
+    const inner = rawValue.slice(
+      openIdx + 1,
+      hasClosingParen ? closeAfter - 1 : closeAfter,
+    );
+    i = closeAfter;
+    const commaSplit = splitFirstTopLevelComma(inner);
+    const varName = commaSplit.head.trim();
+    if (varName.startsWith("--")) {
+      out.add(varName);
+    }
+    if (commaSplit.tail !== null) {
+      collectStaticVarRefs(commaSplit.tail, out);
+    }
+  }
+  return out;
+}
+
+function isInStaticVarCycle(
+  startName: string,
+  depGraph: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const initialDeps = depGraph.get(startName);
+  if (initialDeps === undefined || initialDeps.size === 0) {
+    return false;
+  }
+  const seen = new Set<string>();
+  const stack = [...initialDeps];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) continue;
+    if (current === startName) return true;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    const nextDeps = depGraph.get(current);
+    if (nextDeps !== undefined) {
+      for (const dep of nextDeps) {
+        if (!seen.has(dep)) {
+          stack.push(dep);
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function computeElementCustomProperties(
   parentVars: ReadonlyMap<string, string>,
   ownRawProps: ReadonlyMap<string, string>,
@@ -2630,17 +2703,7 @@ function computeElementCustomProperties(
     return new Map(parentVars);
   }
   const combinedLookup = new Map(parentVars);
-  for (const [name, rawVal] of ownRawProps.entries()) {
-    const trimmed = rawVal.trim().toLowerCase();
-    if (trimmed === "inherit") {
-      continue;
-    }
-    if (trimmed.length === 0 || trimmed === "initial") {
-      combinedLookup.delete(name);
-      continue;
-    }
-    combinedLookup.set(name, rawVal);
-  }
+  const ownActiveProps = new Map<string, string>();
   const computed = new Map(parentVars);
   for (const [name, rawVal] of ownRawProps.entries()) {
     const trimmed = rawVal.trim().toLowerCase();
@@ -2648,7 +2711,29 @@ function computeElementCustomProperties(
       continue;
     }
     if (trimmed.length === 0 || trimmed === "initial") {
+      combinedLookup.delete(name);
       computed.delete(name);
+      continue;
+    }
+    combinedLookup.set(name, rawVal);
+    ownActiveProps.set(name, rawVal);
+  }
+  const depGraph = new Map<string, ReadonlySet<string>>();
+  for (const [name, rawVal] of ownActiveProps.entries()) {
+    depGraph.set(name, collectStaticVarRefs(rawVal));
+  }
+  const cyclicVars = new Set<string>();
+  for (const name of ownActiveProps.keys()) {
+    if (isInStaticVarCycle(name, depGraph)) {
+      cyclicVars.add(name);
+    }
+  }
+  for (const cyclicName of cyclicVars) {
+    combinedLookup.delete(cyclicName);
+    computed.delete(cyclicName);
+  }
+  for (const [name, rawVal] of ownActiveProps.entries()) {
+    if (cyclicVars.has(name)) {
       continue;
     }
     const resolved = resolveVarFunctions(
