@@ -1400,12 +1400,16 @@ const SUPPORTS_ENUM_VALUES = new Map<string, ReadonlySet<string>>([
   ["visibility", new Set(["collapse", "hidden", "visible"])],
 ]);
 
+const DEFAULT_CURRENT_COLOR_RGBA: readonly [number, number, number, number] = [
+  0, 0, 0, 1,
+];
+
 function isSupportedCssColorValue(rawVal: string): boolean {
   const lower = rawVal.toLowerCase();
   if (CSS_WIDE_KEYWORDS.has(lower) || lower === "currentcolor") {
     return true;
   }
-  return parseColorToRgba(rawVal) !== null;
+  return parseColorToRgba(rawVal, DEFAULT_CURRENT_COLOR_RGBA) !== null;
 }
 
 function isSupportedSvgPaintValue(rawVal: string): boolean {
@@ -2135,7 +2139,7 @@ function evaluateSupportsLeaf(expr: string): boolean {
     return parseCssMathFunctionType(rawVal) !== null;
   }
   if (/^(?:color-mix|oklch)\(/i.test(rawVal)) {
-    return parseColorToRgba(rawVal) !== null;
+    return parseColorToRgba(rawVal, DEFAULT_CURRENT_COLOR_RGBA) !== null;
   }
   return true;
 }
@@ -3536,28 +3540,37 @@ function parseOklchFunctionArgs(
   return [r, g, b, a];
 }
 
-function parseColorMixComponent(raw: string): {
+function parseColorMixComponent(
+  raw: string,
+  currentColorRgba?: readonly [number, number, number, number],
+): {
   readonly color: readonly [number, number, number, number];
   readonly pct: number | null;
 } | null {
   const trimmed = raw.trim();
-  const trailingPct = /^(.*?)\s+([0-9]+(?:\.[0-9]+)?)%$/.exec(trimmed);
+  const trailingPct =
+    /^(.*?)\s+((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)%$/i.exec(
+      trimmed,
+    );
   if (trailingPct !== null) {
-    const color = parseColorToRgba(trailingPct[1] ?? "");
+    const color = parseColorToRgba(trailingPct[1] ?? "", currentColorRgba);
     const pct = Number.parseFloat(trailingPct[2] ?? "");
     if (color !== null && Number.isFinite(pct)) {
       return { color, pct: clampUnit(pct / 100) };
     }
   }
-  const leadingPct = /^([0-9]+(?:\.[0-9]+)?)%\s+(.*)$/.exec(trimmed);
+  const leadingPct =
+    /^((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)%\s+(.*)$/i.exec(
+      trimmed,
+    );
   if (leadingPct !== null) {
-    const color = parseColorToRgba(leadingPct[2] ?? "");
+    const color = parseColorToRgba(leadingPct[2] ?? "", currentColorRgba);
     const pct = Number.parseFloat(leadingPct[1] ?? "");
     if (color !== null && Number.isFinite(pct)) {
       return { color, pct: clampUnit(pct / 100) };
     }
   }
-  const color = parseColorToRgba(trimmed);
+  const color = parseColorToRgba(trimmed, currentColorRgba);
   return color !== null ? { color, pct: null } : null;
 }
 
@@ -3597,13 +3610,14 @@ function parseColorMixSpace(raw: string): ColorMixSpace | null {
 
 function parseColorMixFunctionArgs(
   inner: string,
+  currentColorRgba?: readonly [number, number, number, number],
 ): readonly [number, number, number, number] | null {
   const parts = splitTopLevelCssList(inner, ",").map((part) => part.trim());
   if (parts.length !== 3) return null;
   const space = parseColorMixSpace(parts[0] ?? "");
   if (space === null) return null;
-  const first = parseColorMixComponent(parts[1] ?? "");
-  const second = parseColorMixComponent(parts[2] ?? "");
+  const first = parseColorMixComponent(parts[1] ?? "", currentColorRgba);
+  const second = parseColorMixComponent(parts[2] ?? "", currentColorRgba);
   if (first === null || second === null) return null;
 
   let p1 = first.pct;
@@ -3732,9 +3746,13 @@ function parseColorMixFunctionArgs(
 
 function parseColorToRgba(
   raw: string,
+  currentColorRgba?: readonly [number, number, number, number],
 ): readonly [number, number, number, number] | null {
   const trimmed = raw.trim();
   const lower = trimmed.toLowerCase();
+  if (lower === "currentcolor") {
+    return currentColorRgba ?? null;
+  }
   const named = NAMED_BASIC_COLORS.get(lower);
   if (named !== undefined) return named;
   if (trimmed.startsWith("#")) {
@@ -3757,7 +3775,7 @@ function parseColorToRgba(
     return parseOklchFunctionArgs(inner);
   }
   if (fnName === "color-mix") {
-    return parseColorMixFunctionArgs(inner);
+    return parseColorMixFunctionArgs(inner, currentColorRgba);
   }
   return null;
 }
@@ -3765,6 +3783,7 @@ function parseColorToRgba(
 function normalizeCssColorsForResvg(
   rawValue: string,
   normalizeRebeccaPurple = false,
+  currentColorRgba?: readonly [number, number, number, number],
 ): string {
   const trimmed = rawValue.trim();
   if (normalizeRebeccaPurple && /^rebeccapurple$/i.test(trimmed)) {
@@ -3790,7 +3809,7 @@ function normalizeCssColorsForResvg(
     const openIdx = i + fnMatch[0].length - 1;
     const closeAfter = skipBalancedCssArgs(rawValue, openIdx);
     const fullCall = rawValue.slice(i, closeAfter);
-    const parsed = parseColorToRgba(fullCall);
+    const parsed = parseColorToRgba(fullCall, currentColorRgba);
     out += parsed !== null ? formatRgbaCss(parsed) : fullCall;
     i = closeAfter;
   }
@@ -3876,6 +3895,7 @@ function resolvePropertyValue(
   tagName: string,
   vars: ReadonlyMap<string, string>,
   rootFontSizePx: number,
+  currentColorRgba?: readonly [number, number, number, number],
 ): string | null {
   const expanded = resolveVarFunctions(rawValue, vars, 0, new Set());
   if (expanded.unresolvedVarName !== null) {
@@ -3895,6 +3915,7 @@ function resolvePropertyValue(
   const colorNormalized = normalizeCssColorsForResvg(
     sanitized,
     COLOR_PROPERTIES.has(propName),
+    currentColorRgba,
   );
   if (propName === "transform") {
     return normalizeTransformForResvg(colorNormalized);
@@ -4236,8 +4257,64 @@ function resolveSvgTreeRecursive(
     effectiveSvgProps.set(propName, rawVal);
   }
 
+  const inheritedColorRgba =
+    (inheritedColor !== null
+      ? parseColorToRgba(inheritedColor, DEFAULT_CURRENT_COLOR_RGBA)
+      : null) ?? DEFAULT_CURRENT_COLOR_RGBA;
+
   const resolvedSvgProps = new Map<string, string>();
+  const rawOwnColor = effectiveSvgProps.get("color");
+  if (rawOwnColor !== undefined) {
+    const resolvedOwnColor = resolvePropertyValue(
+      rawOwnColor,
+      "color",
+      tag,
+      elVars,
+      rootFontSizePx,
+      inheritedColorRgba,
+    );
+    if (resolvedOwnColor !== null) {
+      resolvedSvgProps.set("color", resolvedOwnColor);
+    }
+  }
+
+  for (const attrName of cloneEl.getAttributeNames()) {
+    if (attrName.toLowerCase() !== "color") continue;
+    const rawAttr = cloneEl.getAttribute(attrName);
+    if (rawAttr === null || rawAttr.trim().length === 0) continue;
+    if (
+      /var\(/i.test(rawAttr) ||
+      /(?:rgba?|hsla?|oklch|color-mix)\(/i.test(rawAttr) ||
+      /^rebeccapurple$/i.test(rawAttr.trim())
+    ) {
+      const resolvedAttr = resolvePropertyValue(
+        rawAttr,
+        "color",
+        tag,
+        elVars,
+        rootFontSizePx,
+        inheritedColorRgba,
+      );
+      if (resolvedAttr !== null) {
+        cloneEl.setAttribute(attrName, resolvedAttr);
+      } else {
+        cloneEl.removeAttribute(attrName);
+      }
+    }
+  }
+
+  const initialAttrColor = cloneEl.getAttribute("color");
+  const effectiveOwnColorStr =
+    resolvedSvgProps.get("color") ??
+    (hasUsableColorAttr(initialAttrColor) ? initialAttrColor : null) ??
+    inheritedColor;
+  const elementCurrentColorRgba =
+    (effectiveOwnColorStr !== null
+      ? parseColorToRgba(effectiveOwnColorStr, inheritedColorRgba)
+      : null) ?? inheritedColorRgba;
+
   for (const [propName, rawVal] of effectiveSvgProps.entries()) {
+    if (propName === "color") continue;
     if (FONT_SHORTHAND_LONGHAND_SET.has(propName)) {
       const lowerRaw = rawVal.trim().toLowerCase();
       if (
@@ -4263,6 +4340,7 @@ function resolveSvgTreeRecursive(
       tag,
       elVars,
       rootFontSizePx,
+      elementCurrentColorRgba,
     );
     if (resolved !== null) {
       if (FONT_SHORTHAND_LONGHAND_SET.has(propName)) {
@@ -4297,7 +4375,9 @@ function resolveSvgTreeRecursive(
 
   for (const attrName of cloneEl.getAttributeNames()) {
     const lowerAttr = attrName.toLowerCase();
-    if (!PRESENTATION_ATTR_NAMES.has(lowerAttr)) continue;
+    if (lowerAttr === "color" || !PRESENTATION_ATTR_NAMES.has(lowerAttr)) {
+      continue;
+    }
     const rawAttr = cloneEl.getAttribute(attrName);
     if (rawAttr === null || rawAttr.trim().length === 0) continue;
     if (
@@ -4313,6 +4393,7 @@ function resolveSvgTreeRecursive(
         tag,
         elVars,
         rootFontSizePx,
+        elementCurrentColorRgba,
       );
       if (resolvedAttr !== null) {
         cloneEl.setAttribute(attrName, resolvedAttr);
@@ -4736,12 +4817,17 @@ export function resolveInlineSvgMarkupInDocument(
     }
     const rawColor = cascaded.svgProps.get("color");
     if (rawColor !== undefined) {
+      const parentColorRgba =
+        (inheritedColor !== null
+          ? parseColorToRgba(inheritedColor, DEFAULT_CURRENT_COLOR_RGBA)
+          : null) ?? DEFAULT_CURRENT_COLOR_RGBA;
       const resolved = resolvePropertyValue(
         rawColor,
         "color",
         ancTag,
         vars,
         rootFontSizePx,
+        parentColorRgba,
       );
       if (resolved !== null) {
         inheritedColor = resolved;

@@ -1331,4 +1331,25 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       37, 99, 235,
     ]);
   });
+
+  test("resolves currentColor inside color-mix() from element color, inherited color, and @supports", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 100" width="600" height="100">`,
+      `<style>`,
+      `@supports (fill: color-mix(in srgb, currentColor, white)) { .sup { fill: #16a34a; } }`,
+      `</style>`,
+      `<rect x="0" y="0" width="200" height="100" style="color:red;fill:color-mix(in srgb,currentColor,white)" />`,
+      `<g style="color:#0000ff"><rect x="200" y="0" width="200" height="100" style="fill:color-mix(in srgb,currentColor,white)" /></g>`,
+      `<rect class="sup" fill="#ef4444" x="400" y="0" width="200" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 200, 100)).toEqual([255, 128, 128]);
+    expect(readPixelRgb(decoded, 600, 100)).toEqual([128, 128, 255]);
+    expect(readPixelRgb(decoded, 1000, 100)).toEqual([22, 163, 74]);
+  });
 });
