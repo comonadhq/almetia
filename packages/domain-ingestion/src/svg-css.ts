@@ -4293,7 +4293,12 @@ function resolveSvgTreeRecursive(
   fallbackCollector: SvgClassFallbackCollector,
 ): void {
   const tag = origEl.tagName.toLowerCase();
-  if (tag === "style") {
+  if (
+    tag === "style" ||
+    tag === "template" ||
+    tag === "noscript" ||
+    tag === "foreignobject"
+  ) {
     return;
   }
 
@@ -4725,7 +4730,13 @@ function serializeSvgNodeRecursive(
     return "";
   }
   const tagName = canonicalizeSvgTagName(node.tagName);
-  if (!XML_NAME_RE.test(tagName)) {
+  const lowerTagName = tagName.toLowerCase();
+  if (
+    !XML_NAME_RE.test(tagName) ||
+    lowerTagName === "template" ||
+    lowerTagName === "noscript" ||
+    lowerTagName === "style"
+  ) {
     return "";
   }
 

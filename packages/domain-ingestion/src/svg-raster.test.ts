@@ -1383,4 +1383,14 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     const decoded = decodeRgbaPng(result.bytes);
     expect(readPixelRgb(decoded, 200, 120)).toEqual([0, 0, 0]);
   });
+
+  test("strips inert template and style subtrees when serializing resolved SVG XML", async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><template><style>.ink{fill:blue}</style></template><rect class="ink" width="160" height="100" fill="red"/></svg>`;
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    expect(readPixelRgb(decodeRgbaPng(result.bytes), 100, 100)).toEqual([
+      255, 0, 0,
+    ]);
+  });
 });
