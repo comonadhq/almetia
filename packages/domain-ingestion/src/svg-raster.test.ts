@@ -527,7 +527,7 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
 
   test("evaluates @supports feature declarations and @media boolean or/and/not conditions accurately", async () => {
     const svg = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 100" width="800" height="100">`,
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 100" width="1000" height="100">`,
       `<style>`,
       `.s1 { fill: #123456; }`,
       `@supports (unknown-feature: unknown-value) { .s1 { fill: #aabbcc; } }`,
@@ -538,8 +538,15 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       `.s4 { fill: #123456; }`,
       `@supports (fill: bogus) { .s4 { fill: #aabbcc; } }`,
       `@supports (opacity: bogus) { .s4 { fill: #aabbcc; } }`,
+      `@supports (fill: rgb(12abc 34 56)) { .s4 { fill: #aabbcc; } }`,
+      `@supports (fill: #1g2) { .s4 { fill: #aabbcc; } }`,
+      `@supports (fill: var(bogus)) { .s4 { fill: #aabbcc; } }`,
       `.s5 { fill: #aabbcc; }`,
       `@supports (fill: #123456) and (color: color-mix(in oklab, red, blue)) { .s5 { fill: #123456; } }`,
+      `.s6 { fill: #aabbcc; }`,
+      `@supports (fill: hotpink) { .s6 { fill: #123456; } }`,
+      `.s7 { fill: #aabbcc; }`,
+      `@supports (fill: var(--custom-color)) { .s7 { fill: #123456; } }`,
       `.m1 { fill: #aabbcc; }`,
       `@media (prefers-color-scheme: dark) or (prefers-color-scheme: light) { .m1 { fill: #123456; } }`,
       `.m2 { fill: #123456; }`,
@@ -552,9 +559,11 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       `<rect class="s3" x="200" y="0" width="100" height="100" />`,
       `<rect class="s4" x="300" y="0" width="100" height="100" />`,
       `<rect class="s5" x="400" y="0" width="100" height="100" />`,
-      `<rect class="m1" x="500" y="0" width="100" height="100" />`,
-      `<rect class="m2" x="600" y="0" width="100" height="100" />`,
-      `<rect class="m3" x="700" y="0" width="100" height="100" />`,
+      `<rect class="s6" x="500" y="0" width="100" height="100" />`,
+      `<rect class="s7" x="600" y="0" width="100" height="100" />`,
+      `<rect class="m1" x="700" y="0" width="100" height="100" />`,
+      `<rect class="m2" x="800" y="0" width="100" height="100" />`,
+      `<rect class="m3" x="900" y="0" width="100" height="100" />`,
       `</svg>`,
     ].join("");
 
@@ -570,6 +579,8 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 1100, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 1300, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 1500, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 1700, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 1900, 100)).toEqual([0x12, 0x34, 0x56]);
   });
 
   test("recovers unclosed EOF CSS blocks, preserves quoted comment text, and resolves rem against root html font-size", async () => {

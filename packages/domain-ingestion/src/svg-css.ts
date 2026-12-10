@@ -1001,29 +1001,140 @@ const CSS_WIDE_KEYWORDS = new Set([
 ]);
 
 const EXTRA_SUPPORTS_NAMED_COLORS = new Set([
-  "aqua",
-  "brown",
-  "coral",
   "crimson",
-  "darkgray",
-  "darkgrey",
-  "fuchsia",
-  "gold",
-  "indigo",
-  "lightgray",
-  "lightgrey",
-  "lime",
-  "maroon",
-  "navy",
-  "olive",
+  "darkred",
+  "firebrick",
+  "indianred",
+  "lightcoral",
+  "salmon",
+  "darksalmon",
+  "lightsalmon",
+  "deeppink",
+  "hotpink",
+  "lightpink",
+  "mediumvioletred",
+  "palevioletred",
   "pink",
-  "rebeccapurple",
-  "slategray",
-  "slategrey",
+  "coral",
+  "darkorange",
+  "orangered",
+  "tomato",
+  "darkkhaki",
+  "gold",
+  "khaki",
+  "lemonchiffon",
+  "lightgoldenrodyellow",
+  "lightyellow",
+  "moccasin",
+  "palegoldenrod",
+  "papayawhip",
+  "peachpuff",
+  "chartreuse",
+  "darkgreen",
+  "darkolivegreen",
+  "darkseagreen",
+  "forestgreen",
+  "greenyellow",
+  "lawngreen",
+  "lightgreen",
+  "lime",
+  "limegreen",
+  "mediumaquamarine",
+  "mediumseagreen",
+  "mediumspringgreen",
+  "olive",
+  "olivedrab",
+  "palegreen",
+  "seagreen",
+  "springgreen",
+  "yellowgreen",
+  "aqua",
+  "aquamarine",
+  "cadetblue",
+  "cornflowerblue",
+  "darkblue",
+  "darkcyan",
+  "darkturquoise",
+  "deepskyblue",
+  "dodgerblue",
+  "lightblue",
+  "lightcyan",
+  "lightskyblue",
+  "lightsteelblue",
+  "mediumblue",
+  "mediumturquoise",
+  "midnightblue",
+  "navy",
+  "paleturquoise",
+  "powderblue",
+  "royalblue",
+  "skyblue",
   "steelblue",
   "teal",
-  "tomato",
+  "turquoise",
+  "blueviolet",
+  "darkmagenta",
+  "darkorchid",
+  "darkslateblue",
+  "darkviolet",
+  "fuchsia",
+  "indigo",
+  "lavender",
+  "mediumorchid",
+  "mediumpurple",
+  "mediumslateblue",
+  "orchid",
+  "plum",
+  "rebeccapurple",
+  "slateblue",
+  "thistle",
   "violet",
+  "bisque",
+  "blanchedalmond",
+  "brown",
+  "burlywood",
+  "chocolate",
+  "cornsilk",
+  "darkgoldenrod",
+  "goldenrod",
+  "maroon",
+  "navajowhite",
+  "peru",
+  "rosybrown",
+  "saddlebrown",
+  "sandybrown",
+  "sienna",
+  "tan",
+  "wheat",
+  "aliceblue",
+  "antiquewhite",
+  "azure",
+  "beige",
+  "floralwhite",
+  "ghostwhite",
+  "honeydew",
+  "ivory",
+  "lavenderblush",
+  "linen",
+  "mintcream",
+  "mistyrose",
+  "oldlace",
+  "seashell",
+  "snow",
+  "whitesmoke",
+  "darkgray",
+  "darkgrey",
+  "darkslategray",
+  "darkslategrey",
+  "dimgray",
+  "dimgrey",
+  "gainsboro",
+  "lightgray",
+  "lightgrey",
+  "lightslategray",
+  "lightslategrey",
+  "slategray",
+  "slategrey",
 ]);
 
 const SUPPORTS_COLOR_ONLY_PROPERTIES = new Set([
@@ -1101,6 +1212,48 @@ function isSupportedSvgPaintValue(rawVal: string): boolean {
   return false;
 }
 
+function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
+  if (depth > MAX_VAR_DEPTH) return false;
+  let foundVar = false;
+  let i = 0;
+  while (i < rawVal.length) {
+    const ch = rawVal[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(rawVal, i);
+      if (closeIdx === -1) return false;
+      i = closeIdx + 1;
+      continue;
+    }
+    const rest = rawVal.slice(i);
+    const prevCh = i > 0 ? (rawVal[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const varMatch = boundaryOk ? /^var\s*\(/i.exec(rest) : null;
+    if (varMatch === null) {
+      i += 1;
+      continue;
+    }
+    foundVar = true;
+    const openIdx = i + varMatch[0].length - 1;
+    const closeAfter = skipBalancedCssArgs(rawVal, openIdx);
+    if (rawVal[closeAfter - 1] !== ")") return false;
+    const inner = rawVal.slice(openIdx + 1, closeAfter - 1);
+    const commaSplit = splitFirstTopLevelComma(inner);
+    const varName = commaSplit.head.trim();
+    if (!/^--[^\s(),;:{}"']+$/.test(varName)) {
+      return false;
+    }
+    if (
+      commaSplit.tail !== null &&
+      /var\s*\(/i.test(commaSplit.tail) &&
+      !hasValidCssVarSyntax(commaSplit.tail, depth + 1)
+    ) {
+      return false;
+    }
+    i = closeAfter;
+  }
+  return foundVar;
+}
+
 function evaluateSupportsLeaf(expr: string): boolean {
   const colonIdx = findTopLevelColonIndex(expr);
   if (colonIdx <= 0) return false;
@@ -1122,7 +1275,7 @@ function evaluateSupportsLeaf(expr: string): boolean {
     return false;
   }
   if (/var\s*\(/i.test(rawVal)) {
-    return true;
+    return hasValidCssVarSyntax(rawVal);
   }
   const lowerVal = rawVal.toLowerCase();
   if (CSS_WIDE_KEYWORDS.has(lowerVal)) {
@@ -1975,32 +2128,44 @@ function formatRgbaCss(
   return `rgba(${String(r)}, ${String(g)}, ${String(b)}, ${formatAlpha(a)})`;
 }
 
+const STRICT_CSS_NUMBER_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
+
+function parseStrictCssNumber(raw: string): number | null {
+  if (!STRICT_CSS_NUMBER_RE.test(raw)) return null;
+  const num = Number.parseFloat(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
 function parseAlphaToken(raw: string): number | null {
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "none") return 0;
   if (trimmed.endsWith("%")) {
-    const pct = Number.parseFloat(trimmed.slice(0, -1));
-    return Number.isFinite(pct) ? clampUnit(pct / 100) : null;
+    const pct = parseStrictCssNumber(trimmed.slice(0, -1));
+    return pct !== null ? clampUnit(pct / 100) : null;
   }
-  const num = Number.parseFloat(trimmed);
-  return Number.isFinite(num) ? clampUnit(num) : null;
+  const num = parseStrictCssNumber(trimmed);
+  return num !== null ? clampUnit(num) : null;
 }
 
 function parseRgbChannel(raw: string): number | null {
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "none") return 0;
   if (trimmed.endsWith("%")) {
-    const pct = Number.parseFloat(trimmed.slice(0, -1));
-    return Number.isFinite(pct) ? clampByte((pct / 100) * 255) : null;
+    const pct = parseStrictCssNumber(trimmed.slice(0, -1));
+    return pct !== null ? clampByte((pct / 100) * 255) : null;
   }
-  const num = Number.parseFloat(trimmed);
-  return Number.isFinite(num) ? clampByte(num) : null;
+  const num = parseStrictCssNumber(trimmed);
+  return num !== null ? clampByte(num) : null;
 }
 
 function parseHueDegrees(raw: string): number | null {
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "none") return 0;
-  const match = /^(-?[0-9]+(?:\.[0-9]+)?)(deg|rad|grad|turn)?$/.exec(trimmed);
+  const match =
+    /^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(deg|rad|grad|turn)?$/.exec(
+      trimmed,
+    );
   if (match === null) return null;
   const num = Number.parseFloat(match[1] ?? "");
   if (!Number.isFinite(num)) return null;
@@ -2166,6 +2331,7 @@ function parseHexColor(
   raw: string,
 ): readonly [number, number, number, number] | null {
   const hex = raw.slice(1);
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
   if (hex.length === 3 || hex.length === 4) {
     const r = Number.parseInt(`${hex[0] ?? ""}${hex[0] ?? ""}`, 16);
     const g = Number.parseInt(`${hex[1] ?? ""}${hex[1] ?? ""}`, 16);
@@ -2234,8 +2400,7 @@ function parseHslFunctionArgs(
     const t = raw.trim().toLowerCase();
     if (t === "none") return 0;
     const stripped = t.endsWith("%") ? t.slice(0, -1) : t;
-    const num = Number.parseFloat(stripped);
-    return Number.isFinite(num) ? num : null;
+    return parseStrictCssNumber(stripped);
   };
   if (inner.includes(",")) {
     const parts = inner.split(",").map((part) => part.trim());
@@ -2271,20 +2436,28 @@ function parseOklchFunctionArgs(
   const rawL = (channels[0] ?? "").trim().toLowerCase();
   const rawC = (channels[1] ?? "").trim().toLowerCase();
   const h = parseHueDegrees(channels[2] ?? "");
-  const l =
+  const parsedL =
     rawL === "none"
       ? 0
       : rawL.endsWith("%")
-        ? Number.parseFloat(rawL.slice(0, -1)) / 100
-        : Number.parseFloat(rawL);
-  const c =
+        ? parseStrictCssNumber(rawL.slice(0, -1))
+        : parseStrictCssNumber(rawL);
+  const parsedC =
     rawC === "none"
       ? 0
       : rawC.endsWith("%")
-        ? (Number.parseFloat(rawC.slice(0, -1)) / 100) * 0.4
-        : Number.parseFloat(rawC);
+        ? parseStrictCssNumber(rawC.slice(0, -1))
+        : parseStrictCssNumber(rawC);
+  const l =
+    parsedL === null ? null : rawL.endsWith("%") ? parsedL / 100 : parsedL;
+  const c =
+    parsedC === null
+      ? null
+      : rawC.endsWith("%")
+        ? (parsedC / 100) * 0.4
+        : parsedC;
   const a = slashParts[1] !== undefined ? parseAlphaToken(slashParts[1]) : 1;
-  if (!Number.isFinite(l) || !Number.isFinite(c) || h === null || a === null) {
+  if (l === null || c === null || h === null || a === null) {
     return null;
   }
   const [r, g, b] = oklchToRgb(l, c, h);
