@@ -4100,16 +4100,7 @@ const CANVAS_OVERLAY_SKIP_PARENTS = new Set([
 const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
   "p, h1, h2, h3, h4, h5, h6, article, section, main, blockquote, pre, code, table, ul, ol, li, dl, figure, figcaption, img, picture, video, audio, svg, a, form, input, textarea, select, iframe";
 
-const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set([
-  "span",
-  "div",
-  "label",
-  "small",
-  "em",
-  "strong",
-  "b",
-  "i",
-]);
+const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set(["span", "div", "label"]);
 
 const INLINE_OVERLAY_POSITION_STYLE_RE =
   /\b(?:position\s*:\s*absolute|left\s*:|top\s*:|right\s*:|bottom\s*:|inset\s*:|transform\s*:)/i;
@@ -4167,6 +4158,7 @@ const SHARE_CONTROL_TEXT_RE =
 interface CleanupDomNode {
   readonly nodeType: number;
   readonly nodeValue?: string | null;
+  readonly textContent?: string | null;
   readonly tagName?: string;
   readonly childNodes?: Iterable<CleanupDomNode>;
   getAttribute?(name: string): string | null;
@@ -4208,10 +4200,41 @@ function hasDataLabelAttribute(el: CleanupDomElement): boolean {
 
 function isShortOverlayLabelText(text: string): boolean {
   if (text.length === 0 || text.length > 40) return false;
+  if (/[.!?:;]$/.test(text)) return false;
   const words = text.split(/\s+/).filter((word) => word.length > 0);
   if (words.length > 4) return false;
-  if (words.length >= 3 && /[.!?]$/.test(text)) return false;
   return true;
+}
+
+function hasAdjacentUnspacedInlineLabels(root: CleanupDomElement): boolean {
+  const candidates = [root, ...root.querySelectorAll("*")];
+  for (const container of candidates) {
+    let consecutiveInlineLabels = 0;
+    for (const node of container.childNodes) {
+      if (node.nodeType === 3) {
+        if ((node.nodeValue ?? "").length > 0) {
+          consecutiveInlineLabels = 0;
+        }
+        continue;
+      }
+      if (node.nodeType === 1) {
+        const nodeTag = (node.tagName ?? "").toLowerCase();
+        const nodeText = (node.textContent ?? "").trim();
+        if (
+          (nodeTag === "span" || nodeTag === "label") &&
+          nodeText.length > 0
+        ) {
+          consecutiveInlineLabels += 1;
+          if (consecutiveInlineLabels >= 2) {
+            return true;
+          }
+        } else {
+          consecutiveInlineLabels = 0;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
@@ -4271,10 +4294,10 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
     if (!isShortOverlayLabelText(text)) return false;
   }
   return (
-    leafTexts.length >= 2 ||
     ariaHidden ||
     hasPositionStyle ||
-    hasDataLabelAttribute(el)
+    hasDataLabelAttribute(el) ||
+    (leafTexts.length >= 2 && hasAdjacentUnspacedInlineLabels(el))
   );
 }
 

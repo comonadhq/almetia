@@ -18,8 +18,6 @@ import {
 } from "@almetia/schemas";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
-import { prepareFeedEntrySnapshotContent } from "./feeds";
-import { rewriteMarkdownPreservingParity } from "./media-rehost";
 import {
   buildPinnedTlsConnectOptions,
   buildYouTubeOEmbedUrl,
@@ -49,6 +47,8 @@ import {
   stripUnresolvedEmbeddedImagePlaceholders,
   WebFetchService,
 } from "./extract";
+import { prepareFeedEntrySnapshotContent } from "./feeds";
+import { rewriteMarkdownPreservingParity } from "./media-rehost";
 
 const SAMPLE_ARTICLE_HTML = `<!doctype html>
 <html>
@@ -4906,6 +4906,18 @@ describe("@almetia/domain-ingestion", () => {
                   <p>Real article paragraph next to a decorative canvas stays preserved.</p>
                 </div>
               </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><strong>Expected result:</strong> <span>Payment succeeds.</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><span>Status</span> <span>Ready to deploy</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><div>First detail line</div><div>Second detail line</div></div>
+              </div>
             </div>
           </article>
         </body>
@@ -4926,6 +4938,12 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain(
       "Real article paragraph next to a decorative canvas stays preserved.",
     );
+    expect(doc.markdown).toContain("Expected result:");
+    expect(doc.markdown).toContain("Payment succeeds.");
+    expect(doc.sanitizedHtml).toContain("Payment succeeds.");
+    expect(doc.markdown).toContain("Ready to deploy");
+    expect(doc.markdown).toContain("First detail line");
+    expect(doc.markdown).toContain("Second detail line");
   });
 
   test("[control:strip-metadata-dl-footer] strips article metadata and share dl footers while preserving author extraction and legitimate definition lists [criterion:BUG-178-2]", async () => {
