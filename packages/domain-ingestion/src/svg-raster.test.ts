@@ -1374,4 +1374,13 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 600, 100)).toEqual([22, 163, 74]);
     expect(readPixelRgb(decoded, 1000, 100)).toEqual([37, 99, 235]);
   });
+
+  test("keeps default black fill on classed shapes when the SVG contains explicit light text", async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" class="banner"/><text x="10" y="50" fill="white">Warning</text></svg>`;
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 200, 120)).toEqual([0, 0, 0]);
+  });
 });

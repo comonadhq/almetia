@@ -4258,6 +4258,27 @@ function computeElementCustomProperties(
   return computed;
 }
 
+function isLightTextFill(
+  color: string,
+  currentColorRgba: readonly [number, number, number, number],
+): boolean {
+  const parsed = parseColorToRgba(color, currentColorRgba);
+  if (parsed === null) return false;
+  const [r, g, b, a] = parsed;
+  if (a <= 0.2) return false;
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance >= 0.65;
+}
+
+interface SvgClassFallbackCollector {
+  hasLightText: boolean;
+  readonly pendingShapes: {
+    readonly cloneEl: CssDomElement;
+    readonly props: Map<string, string>;
+    readonly hadStroke: boolean;
+  }[];
+}
+
 function resolveSvgTreeRecursive(
   origEl: CssDomElement,
   cloneEl: CssDomElement,
@@ -4269,6 +4290,7 @@ function resolveSvgTreeRecursive(
   rootFontSizePx: number,
   svgHasText: boolean,
   isRootSvg: boolean,
+  fallbackCollector: SvgClassFallbackCollector,
 ): void {
   const tag = origEl.tagName.toLowerCase();
   if (tag === "style") {
@@ -4458,6 +4480,14 @@ function resolveSvgTreeRecursive(
     (hasUsableColorAttr(attrStroke) ? attrStroke : null) ??
     inheritedStroke;
 
+  if (
+    (tag === "text" || tag === "tspan") &&
+    effectiveFill !== null &&
+    isLightTextFill(effectiveFill, elementCurrentColorRgba)
+  ) {
+    fallbackCollector.hasLightText = true;
+  }
+
   const hasClass = (origEl.getAttribute("class") ?? "").trim().length > 0;
   if (hasClass) {
     if (
@@ -4465,10 +4495,11 @@ function resolveSvgTreeRecursive(
       svgHasText &&
       effectiveFill === null
     ) {
-      resolvedSvgProps.set("fill", "#f3f4f6");
-      if (effectiveStroke === null) {
-        resolvedSvgProps.set("stroke", "#d1d5db");
-      }
+      fallbackCollector.pendingShapes.push({
+        cloneEl,
+        props: resolvedSvgProps,
+        hadStroke: effectiveStroke !== null,
+      });
     } else if (
       (tag === "line" ||
         tag === "polyline" ||
@@ -4540,6 +4571,7 @@ function resolveSvgTreeRecursive(
       rootFontSizePx,
       svgHasText,
       false,
+      fallbackCollector,
     );
   }
 }
@@ -4882,6 +4914,10 @@ export function resolveInlineSvgMarkupInDocument(
     return serializeSvgElementToXml(svg);
   }
   const svgHasText = svg.querySelector("text, tspan") !== null;
+  const fallbackCollector: SvgClassFallbackCollector = {
+    hasLightText: false,
+    pendingShapes: [],
+  };
   resolveSvgTreeRecursive(
     svg,
     cloneNode,
@@ -4893,7 +4929,20 @@ export function resolveInlineSvgMarkupInDocument(
     rootFontSizePx,
     svgHasText,
     true,
+    fallbackCollector,
   );
+  if (!fallbackCollector.hasLightText) {
+    for (const shape of fallbackCollector.pendingShapes) {
+      shape.props.set("fill", "#f3f4f6");
+      if (!shape.hadStroke) {
+        shape.props.set("stroke", "#d1d5db");
+      }
+      const serialized = Array.from(shape.props.entries())
+        .map(([name, val]) => `${name}: ${val}`)
+        .join("; ");
+      shape.cloneEl.setAttribute("style", serialized);
+    }
+  }
   const styleNodes: CssDomElement[] = [];
   for (const styleEl of cloneNode.querySelectorAll("style")) {
     styleNodes.push(styleEl);
