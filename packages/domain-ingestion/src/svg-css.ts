@@ -1398,13 +1398,7 @@ function isValidFontShorthandSizeToken(token: string): boolean {
   if (FONT_SIZE_KEYWORDS.has(lower) || FONT_LENGTH_OR_PCT_RE.test(token)) {
     return true;
   }
-  if (/^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")")) {
-    return true;
-  }
-  if (/^var\(/i.test(token) && token.endsWith(")")) {
-    return hasValidCssVarSyntax(token);
-  }
-  return false;
+  return /^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")");
 }
 
 function isValidFontShorthandLineHeightToken(token: string): boolean {
@@ -1416,13 +1410,7 @@ function isValidFontShorthandLineHeightToken(token: string): boolean {
   if (num !== null && num >= 0) {
     return true;
   }
-  if (/^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")")) {
-    return true;
-  }
-  if (/^var\(/i.test(token) && token.endsWith(")")) {
-    return hasValidCssVarSyntax(token);
-  }
-  return false;
+  return /^(?:calc|min|max|clamp)\(/i.test(token) && token.endsWith(")");
 }
 
 function expandFontShorthand(
@@ -1965,6 +1953,15 @@ function parseCssDeclarations(
     if (rawValue.length === 0) continue;
     const lowerName = rawName.toLowerCase();
     if (lowerName === "font") {
+      if (/var\(/i.test(rawValue)) {
+        decls.push({
+          name: "font",
+          value: rawValue,
+          important,
+          isCustom: false,
+        });
+        continue;
+      }
       const expandedFont = expandFontShorthand(rawValue);
       if (expandedFont !== null) {
         for (const [propName, propValue] of expandedFont) {
@@ -1975,15 +1972,6 @@ function parseCssDeclarations(
             isCustom: false,
           });
         }
-        continue;
-      }
-      if (/var\(/i.test(rawValue)) {
-        decls.push({
-          name: "font",
-          value: rawValue,
-          important,
-          isCustom: false,
-        });
       }
       continue;
     }

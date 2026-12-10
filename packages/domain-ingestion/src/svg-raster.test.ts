@@ -752,6 +752,7 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
           --label-font: italic 700 22px/1.2 serif;
           --sz: 20px;
           --fam: monospace;
+          --wt: 700;
         }
         .basic { font: italic bold 24px serif; }
         .lh-rem { font: 600 1.5rem/1.4 "Geist", sans-serif; }
@@ -759,6 +760,7 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
         .reset-before { font-weight: 700; font: 18px sans-serif; }
         .var-full { font: var(--label-font); }
         .var-part { font: bold var(--sz) var(--fam); }
+        .var-weight { font: var(--wt) 24px serif; }
         .invalid-keep { font-size: 14px; font: 24px; font: bold serif; font: italic italic 24px serif; }
         .sup-ok { fill: #ef4444; }
         @supports (font: italic bold 24px serif) { .sup-ok { fill: #2563eb; } }
@@ -775,6 +777,7 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
         <text id="t-reset" class="reset-before" x="10" y="155">Reset</text>
         <text id="t-vfull" class="var-full" x="150" y="80">VFull</text>
         <text id="t-vpart" class="var-part" x="150" y="105">VPart</text>
+        <text id="t-vwt" class="var-weight" x="150" y="155">VWt</text>
         <text id="t-inv" class="invalid-keep" x="150" y="130">Inv</text>
       </svg>
     </body></html>`);
@@ -814,6 +817,10 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(styleOf("t-vpart")).toContain("font-weight: bold");
     expect(styleOf("t-vpart")).toContain("font-size: 20px");
     expect(styleOf("t-vpart")).toContain("font-family: monospace");
+
+    expect(styleOf("t-vwt")).toContain("font-weight: 700");
+    expect(styleOf("t-vwt")).toContain("font-size: 24px");
+    expect(styleOf("t-vwt")).toContain("font-family: serif");
 
     expect(styleOf("t-inv")).toContain("font-size: 14px");
     expect(styleOf("t-inv")).not.toContain("24px");
