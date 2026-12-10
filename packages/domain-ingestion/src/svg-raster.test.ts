@@ -1059,4 +1059,22 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     );
     expect(Buffer.compare(importantBeatsInherit, control32)).toBe(0);
   });
+
+  test("treats unset custom properties as inherited values rather than literal keywords", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100" style="--ink: #ef4444; --root-only: unset">`,
+      `<g style="--ink: unset">`,
+      `<rect x="0" y="0" width="100" height="100" style="fill: var(--ink)" />`,
+      `<rect x="100" y="0" width="100" height="100" style="fill: var(--root-only, #123456)" />`,
+      `</g>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([239, 68, 68]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([0x12, 0x34, 0x56]);
+  });
 });

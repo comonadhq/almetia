@@ -3721,7 +3721,12 @@ function computeElementCustomProperties(
   const computed = new Map(parentVars);
   for (const [name, rawVal] of ownRawProps.entries()) {
     const trimmed = rawVal.trim().toLowerCase();
-    if (trimmed === "inherit") {
+    if (
+      trimmed === "inherit" ||
+      trimmed === "unset" ||
+      trimmed === "revert" ||
+      trimmed === "revert-layer"
+    ) {
       continue;
     }
     if (trimmed === "initial") {
