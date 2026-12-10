@@ -7252,4 +7252,39 @@ describe("@almetia/domain-ingestion", () => {
     });
     expect(noArticleDoc.author).toBe("Ada Reader");
   });
+
+  test("skips inline ancestors when resolving the containing block for relative canvas captions [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Inline Wrapper Containing Block</title></head>
+        <body>
+          <article>
+            <h1>Inline Wrapper Containing Block</h1>
+            <p>First article paragraph describing inline wrappers inside right-to-left containers around decorative canvases.</p>
+            <div dir="rtl">
+              <span dir="ltr">
+                <canvas aria-hidden="true"></canvas>
+                <span style="position:relative;left:12px;right:0">Latency legend</span>
+              </span>
+            </div>
+            <div dir="rtl" style="display:flex">
+              <span dir="ltr">
+                <canvas aria-hidden="true"></canvas>
+                <span style="position:relative;left:12px;right:0">MovedFlexItem</span>
+              </span>
+            </div>
+            <p>Closing paragraph confirming inline wrappers inherit the enclosing block direction while blockified flex items establish their own containing block.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/inline-wrapper-cb",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency legend");
+    expect(doc.sanitizedHtml).toContain("Latency legend");
+    expect(doc.markdown).not.toContain("MovedFlexItem");
+    expect(doc.sanitizedHtml).not.toContain("MovedFlexItem");
+  });
 });

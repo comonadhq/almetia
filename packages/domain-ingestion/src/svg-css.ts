@@ -4250,9 +4250,67 @@ function isValidOverlayDisplayDeclValue(rawVal: string): boolean {
   return isValidCssDisplayValue(rawVal);
 }
 
+const HTML_INLINE_DEFAULT_TAGS = new Set([
+  "span",
+  "label",
+  "a",
+  "em",
+  "strong",
+  "b",
+  "i",
+  "u",
+  "s",
+  "small",
+  "mark",
+  "abbr",
+  "cite",
+  "q",
+  "sub",
+  "sup",
+  "time",
+  "bdi",
+  "bdo",
+  "data",
+  "dfn",
+  "kbd",
+  "samp",
+  "var",
+  "code",
+  "del",
+  "ins",
+]);
+
 function defaultDisplayForElement(el: CssDomElement): string {
-  const tag = el.tagName.toLowerCase();
-  return tag === "span" || tag === "label" ? "inline" : "block";
+  return HTML_INLINE_DEFAULT_TAGS.has(el.tagName.toLowerCase())
+    ? "inline"
+    : "block";
+}
+
+const NON_BLOCK_CONTAINER_SINGLE_DISPLAYS = new Set([
+  "inline",
+  "contents",
+  "none",
+  "ruby",
+  "ruby-base",
+  "ruby-text",
+  "ruby-base-container",
+  "ruby-text-container",
+  "table-row",
+  "table-row-group",
+  "table-header-group",
+  "table-footer-group",
+  "table-column",
+  "table-column-group",
+]);
+
+function isNonBlockContainerDisplayValue(display: string): boolean {
+  const parts = display.trim().toLowerCase().split(/\s+/);
+  if (parts.length === 1) {
+    return NON_BLOCK_CONTAINER_SINGLE_DISPLAYS.has(parts[0] ?? "");
+  }
+  return (
+    parts.length === 2 && parts.includes("inline") && parts.includes("flow")
+  );
 }
 
 function isFlexOrGridContainerDisplay(display: string): boolean {
@@ -4728,6 +4786,44 @@ function findContainingBoxElement(
   return cursor;
 }
 
+function findRelativeContainingBlockElement(
+  el: CssDomElement | null,
+  sheet: ParsedSvgStylesheet,
+  depth: number,
+): CssDomElement | null {
+  let cursor = el;
+  let steps = 0;
+  while (cursor !== null && steps < 32) {
+    const layout = resolveElementOverlayLayout(cursor, sheet, depth + steps);
+    if (layout.display !== "contents" && layout.display !== "none") {
+      if (
+        layout.position === "absolute" ||
+        layout.position === "fixed" ||
+        !isNonBlockContainerDisplayValue(layout.display)
+      ) {
+        return cursor;
+      }
+      const parentBox = findContainingBoxElement(
+        cursor.parentElement,
+        sheet,
+        depth + steps + 1,
+      );
+      if (
+        parentBox !== null &&
+        isFlexOrGridContainerDisplay(
+          resolveElementOverlayLayout(parentBox, sheet, depth + steps + 1)
+            .display,
+        )
+      ) {
+        return cursor;
+      }
+    }
+    cursor = cursor.parentElement;
+    steps += 1;
+  }
+  return cursor;
+}
+
 export function parsePagePositionStylesheet(
   document: CssDomDocument,
 ): ParsedSvgStylesheet {
@@ -5067,14 +5163,18 @@ export function resolveElementOverlayLayout(
   let containingBlockDirection: "ltr" | "rtl" = "ltr";
   let containingBlockWritingMode: OverlayWritingMode = "horizontal-tb";
   if (position === "relative") {
-    const containingBox = getContainingBox();
+    const containingBlock = findRelativeContainingBlockElement(
+      el.parentElement,
+      sheet,
+      depth + 1,
+    );
     containingBlockDirection = resolveElementCssDirection(
-      containingBox,
+      containingBlock,
       sheet,
       depth + 1,
     );
     containingBlockWritingMode = resolveElementWritingMode(
-      containingBox,
+      containingBlock,
       sheet,
       depth + 1,
     );
