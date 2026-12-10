@@ -5565,11 +5565,79 @@ function isEmptyDd(dd: CleanupDomElement): boolean {
   );
 }
 
+const DATE_VALUE_TEXT_RE =
+  /(?:^|\b)(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)?\d{2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:\d{1,2}\b|(?:19|20)\d{2}\b)|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|today|yesterday|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)(?:\b|$)/i;
+
+const AUTHOR_NAME_PARTICLES = new Set([
+  "de",
+  "da",
+  "del",
+  "della",
+  "der",
+  "van",
+  "von",
+  "la",
+  "le",
+  "di",
+  "du",
+  "al",
+  "el",
+  "bin",
+  "ibn",
+  "of",
+  "the",
+  "and",
+  "&",
+  "by",
+]);
+
+function isLikelyDateMetadataText(text: string): boolean {
+  return DATE_VALUE_TEXT_RE.test(text);
+}
+
+function isLikelyAuthorMetadataDd(
+  dd: CleanupDomElement,
+  visibleText: string,
+): boolean {
+  const tokens = visibleText
+    .split(/[\s,;|]+/)
+    .map((tok) => tok.trim())
+    .filter((tok) => tok.length > 0);
+  if (tokens.length === 0 || tokens.length > 6) return false;
+  if (tokens.length === 1) {
+    const only = tokens[0] ?? "";
+    return (
+      only.startsWith("@") ||
+      /^[\p{Lu}]/u.test(only) ||
+      dd.querySelector("a[href]") !== null
+    );
+  }
+  let sawCapitalized = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] ?? "";
+    const lower = tok.toLowerCase();
+    if (tok.startsWith("@") || /^[\p{Lu}]/u.test(tok)) {
+      sawCapitalized = true;
+      continue;
+    }
+    if (i > 0 && i < tokens.length - 1 && AUTHOR_NAME_PARTICLES.has(lower)) {
+      continue;
+    }
+    if (i === tokens.length - 1 && /^(?:jr|sr|ii|iii|iv)\.?$/i.test(tok)) {
+      continue;
+    }
+    return false;
+  }
+  return sawCapitalized;
+}
+
+type DlMetadataGroupKind = "share" | "date" | "author" | "other";
+
 function isMetadataValueDd(
   dd: CleanupDomElement,
-  withinShareLabel: boolean,
+  groupKind: DlMetadataGroupKind,
 ): boolean {
-  const info = inspectDdContent(dd, withinShareLabel);
+  const info = inspectDdContent(dd, groupKind === "share");
   if (info.hasSubstantiveMedia) {
     return false;
   }
@@ -5583,9 +5651,6 @@ function isMetadataValueDd(
   if (info.visibleText.length === 0) {
     return !info.hasVisibleMedia;
   }
-  if (dd.querySelector("time") !== null && info.visibleText.length <= 80) {
-    return true;
-  }
   if (
     dd.querySelector(
       "p, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6",
@@ -5595,6 +5660,15 @@ function isMetadataValueDd(
   }
   if (info.visibleText.length > 80) {
     return false;
+  }
+  if (groupKind === "date") {
+    return isLikelyDateMetadataText(info.visibleText);
+  }
+  if (groupKind === "author") {
+    return isLikelyAuthorMetadataDd(dd, info.visibleText);
+  }
+  if (dd.querySelector("time") !== null) {
+    return isLikelyDateMetadataText(info.visibleText);
   }
   const words = info.visibleText.split(/\s+/).filter((word) => word.length > 0);
   if (words.length > 6) {
@@ -5896,9 +5970,18 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       const isShareGroup =
         labels.length > 0 &&
         labels.every((label) => SHARE_DL_LABELS.has(label));
-      const isAuthorOrDateGroup = labels.some(
-        (label) => AUTHOR_DL_LABELS.has(label) || DATE_DL_LABELS.has(label),
-      );
+      const isDateGroup =
+        labels.length > 0 && labels.every((label) => DATE_DL_LABELS.has(label));
+      const isAuthorGroup =
+        labels.length > 0 &&
+        labels.every((label) => AUTHOR_DL_LABELS.has(label));
+      const groupKind: DlMetadataGroupKind = isShareGroup
+        ? "share"
+        : isDateGroup
+          ? "date"
+          : isAuthorGroup
+            ? "author"
+            : "other";
       if (
         labels.length === 0 ||
         !labels.every((label) => METADATA_DL_LABELS.has(label))
@@ -5906,17 +5989,18 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         allDtsMetadata = false;
       }
       for (const dd of group.dds) {
-        if (!isMetadataValueDd(dd, isShareGroup)) {
+        const isMetaDd = isMetadataValueDd(dd, groupKind);
+        if (!isMetaDd) {
           allDdsMetadataShaped = false;
         }
         if (isShareControlDd(dd, isShareGroup)) {
           hasShareDd = true;
         }
-        if (dd.querySelector("time") !== null) {
+        if (dd.querySelector("time") !== null && isMetaDd) {
           hasTimeSignal = true;
           hasAuthorOrDateSignal = true;
         }
-        if (isAuthorOrDateGroup && !isEmptyDd(dd)) {
+        if ((isAuthorGroup || isDateGroup) && isMetaDd && !isEmptyDd(dd)) {
           hasAuthorOrDateSignal = true;
         }
       }

@@ -6629,4 +6629,61 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("MovedLTR");
     expect(doc.sanitizedHtml).not.toContain("MovedLTR");
   });
+
+  test("preserves trailing glossary Date and Author descriptions beside a share button [criterion:BUG-178-2]", async () => {
+    const dateGlossaryHtml = `<!doctype html>
+      <html>
+        <head><title>Packet Queue Fields</title></head>
+        <body>
+          <article>
+            <h1>Packet Queue Fields</h1>
+            <p>Each queued packet records header metadata for downstream scheduler metrics.</p>
+            <p>The glossary entry below explains the timestamp field used by queue workers.</p>
+            <dl>
+              <dt>Date</dt>
+              <dd>Packet enqueue time</dd>
+              <dt>Share</dt>
+              <dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const dateDoc = await extractHtml({
+      url: "https://docs.example/packet-queue-fields",
+      html: dateGlossaryHtml,
+    });
+    expect(dateDoc.markdown).toContain("Date");
+    expect(dateDoc.sanitizedHtml).toContain("Date");
+    expect(dateDoc.markdown).toContain("Packet enqueue time");
+    expect(dateDoc.sanitizedHtml).toContain("Packet enqueue time");
+    expect(dateDoc.markdown).not.toContain("Copy link");
+
+    const authorGlossaryHtml = `<!doctype html>
+      <html>
+        <head><title>Packet Owner Fields</title></head>
+        <body>
+          <article>
+            <h1>Packet Owner Fields</h1>
+            <p>Each queued packet records ownership metadata for downstream audit logs.</p>
+            <p>The glossary entry below explains the author field stored on every record.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Packet creator identity</dd>
+              <dt>Share</dt>
+              <dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const authorDoc = await extractHtml({
+      url: "https://docs.example/packet-owner-fields",
+      html: authorGlossaryHtml,
+    });
+    expect(authorDoc.author).toBeNull();
+    expect(authorDoc.markdown).toContain("Author");
+    expect(authorDoc.markdown).toContain("Packet creator identity");
+    expect(authorDoc.markdown).not.toContain("Copy link");
+  });
 });
