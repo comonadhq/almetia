@@ -3123,9 +3123,10 @@ function normalizeCssColorsForResvg(
 }
 
 function parseRootFontSizePx(raw: string): number | null {
-  const match = /^([0-9]+(?:\.[0-9]+)?)(px|pt|pc|in|cm|mm|%|em|rem)$/i.exec(
-    raw.trim(),
-  );
+  const match =
+    /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|pt|pc|in|cm|mm|%|em|rem)$/i.exec(
+      raw.trim(),
+    );
   if (match === null) return null;
   const num = Number.parseFloat(match[1] ?? "");
   if (!Number.isFinite(num) || num <= 0) return null;
@@ -3144,7 +3145,7 @@ function parseRootFontSizePx(raw: string): number | null {
 
 function normalizeRemLength(value: string, rootFontSizePx: number): string {
   return value.replace(
-    /\b([0-9]+(?:\.[0-9]+)?)rem\b/gi,
+    /(?<![A-Za-z0-9_.])([0-9]+(?:\.[0-9]+)?|\.[0-9]+)rem(?![A-Za-z0-9_-])/gi,
     (_match, rawNum: string) => {
       const num = Number.parseFloat(rawNum);
       if (!Number.isFinite(num)) return _match;

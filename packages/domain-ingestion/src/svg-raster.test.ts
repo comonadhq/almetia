@@ -895,4 +895,51 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 500, 100)).toEqual([179, 89, 117]);
     expect(readPixelRgb(decoded, 700, 100)).toEqual([102, 51, 153]);
   });
+
+  test("converts leading-decimal and negative rem lengths completely against root font-size", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const { document } = parseHTML(`<!doctype html><html><head>
+      <style>
+        .half { font-size: .5rem; letter-spacing: -.25rem; stroke-width: .125rem; }
+      </style>
+    </head><body>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">
+        <text id="t-half" class="half" x="10" y="50">Half</text>
+      </svg>
+    </body></html>`);
+
+    const svg = document.querySelector("svg");
+    expect(svg).not.toBeNull();
+    if (svg === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svg,
+      parsePageSvgStylesheets(document),
+    );
+    expect(resolved).toContain("font-size: 8px");
+    expect(resolved).toContain("letter-spacing: -4px");
+    expect(resolved).toContain("stroke-width: 2px");
+    expect(resolved).not.toContain(".80px");
+    expect(resolved).not.toContain("-.400px");
+
+    const { document: customRootDoc } = parseHTML(`<!doctype html><html><head>
+      <style>
+        html { font-size: .5in; }
+        .scaled { font-size: .5rem; }
+      </style>
+    </head><body>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">
+        <text class="scaled" x="10" y="50">Scaled</text>
+      </svg>
+    </body></html>`);
+    const customSvg = customRootDoc.querySelector("svg");
+    expect(customSvg).not.toBeNull();
+    if (customSvg === null) return;
+    const customResolved = resolveInlineSvgMarkupInDocument(
+      customSvg,
+      parsePageSvgStylesheets(customRootDoc),
+    );
+    expect(customResolved).toContain("font-size: 24px");
+  });
 });
