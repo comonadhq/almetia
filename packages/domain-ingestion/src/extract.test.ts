@@ -6128,4 +6128,39 @@ describe("@almetia/domain-ingestion", () => {
     });
     expect(oversizedDoc.embeddedMedia?.length ?? 0).toBe(0);
   });
+
+  test("preserves normal-flow data-label captions beside decorative canvases while stripping positioned chips [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Canvas Normal Flow Captions</title></head>
+        <body>
+          <article>
+            <h1>Canvas Normal Flow Captions</h1>
+            <p>First article paragraph describing latency measurements across regions.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:static" data-label="series">Median latency</span>
+              <span data-label="unit">Milliseconds</span>
+              <span style="position:absolute">Decorative chip</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:static" data-news-labels="true"><span>Static</span><span>Caption</span></div>
+            </div>
+            <p>Closing paragraph explaining tail latency recovery after failover.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-normal-flow-captions",
+      html,
+    });
+    expect(doc.markdown).toContain("Median latency");
+    expect(doc.sanitizedHtml).toContain("Median latency");
+    expect(doc.markdown).toContain("Milliseconds");
+    expect(doc.markdown).toContain("StaticCaption");
+    expect(doc.markdown).not.toContain("Decorative chip");
+    expect(doc.sanitizedHtml).not.toContain("Decorative chip");
+  });
 });

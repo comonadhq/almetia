@@ -4401,8 +4401,13 @@ function isNoopTransformValue(rawTransform: string): boolean {
   return fnCount === 0 || allIdentity;
 }
 
-function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
-  if (rawStyle === null || rawStyle.trim().length === 0) return false;
+function inspectInlineOverlayPositionStyle(rawStyle: string | null): {
+  readonly positioned: boolean;
+  readonly explicitStatic: boolean;
+} {
+  if (rawStyle === null || rawStyle.trim().length === 0) {
+    return { positioned: false, explicitStatic: false };
+  }
   const effective = new Map<
     string,
     { readonly value: string; readonly important: boolean }
@@ -4429,16 +4434,16 @@ function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
 
   const effPosition = effective.get("position")?.value ?? null;
   if (effPosition === "absolute" || effPosition === "fixed") {
-    return true;
+    return { positioned: true, explicitStatic: false };
   }
 
   const effTransform = effective.get("transform")?.value ?? null;
   if (effTransform !== null && !isNoopTransformValue(effTransform)) {
-    return true;
+    return { positioned: true, explicitStatic: false };
   }
 
   if (effPosition !== "relative" && effPosition !== "sticky") {
-    return false;
+    return { positioned: false, explicitStatic: effPosition === "static" };
   }
 
   for (const offsetProp of OVERLAY_OFFSET_LONGHANDS) {
@@ -4450,9 +4455,9 @@ function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
     ) {
       continue;
     }
-    return true;
+    return { positioned: true, explicitStatic: false };
   }
-  return false;
+  return { positioned: false, explicitStatic: false };
 }
 
 const SHARE_DL_LABELS = new Set([
@@ -4660,16 +4665,12 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
     return false;
   }
   const ariaHidden = el.getAttribute("aria-hidden") === "true";
-  let hasPositionStyle = hasInlineOverlayPositionStyle(
-    el.getAttribute("style"),
-  );
+  const selfStyle = inspectInlineOverlayPositionStyle(el.getAttribute("style"));
+  let hasPositionStyle = selfStyle.positioned;
   const descendants = [...el.querySelectorAll("*")];
   if (descendants.length === 0) {
     const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-    return (
-      isShortOverlayLabelText(text) &&
-      (ariaHidden || hasPositionStyle || hasDataLabelAttribute(el))
-    );
+    return isShortOverlayLabelText(text) && (ariaHidden || hasPositionStyle);
   }
   if (!ariaHidden && hasDirectNonWhitespaceText(el)) {
     return false;
@@ -4681,7 +4682,7 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
     }
     if (
       !hasPositionStyle &&
-      hasInlineOverlayPositionStyle(desc.getAttribute("style"))
+      inspectInlineOverlayPositionStyle(desc.getAttribute("style")).positioned
     ) {
       hasPositionStyle = true;
     }
@@ -4707,13 +4708,16 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
   for (const text of leafTexts) {
     if (!isShortOverlayLabelText(text)) return false;
   }
+  if (ariaHidden || hasPositionStyle) {
+    return true;
+  }
+  if (selfStyle.explicitStatic) {
+    return false;
+  }
   return (
-    ariaHidden ||
-    hasPositionStyle ||
-    hasDataLabelAttribute(el) ||
-    (hasOverlayLabelMarker(el) &&
-      leafTexts.length >= 2 &&
-      hasAdjacentUnspacedInlineLabels(el))
+    (hasDataLabelAttribute(el) || hasOverlayLabelMarker(el)) &&
+    leafTexts.length >= 2 &&
+    hasAdjacentUnspacedInlineLabels(el)
   );
 }
 
