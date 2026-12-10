@@ -453,6 +453,35 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       `${"- > ".repeat(depth / 2)}x\n${"  ".repeat(depth / 2)}y`,
     );
     expect(deepMixed.blocks).toHaveLength(2);
+
+    const deepBlanks = projectMarkdownToReaderText(
+      `${"- ".repeat(depth * 2)}x${"\n".repeat(depth * 2)}tail`,
+    );
+    expect(deepBlanks.blocks).toHaveLength(2);
+    expect(deepBlanks.blocks[0]?.kind).toBe("list_item");
+    expect(deepBlanks.blocks[1]?.text).toBe("tail");
+
+    const deepQuotedBlanks = projectMarkdownToReaderText(
+      `> ${"- ".repeat(depth)}x\n${">\n".repeat(depth)}> tail`,
+    );
+    expect(deepQuotedBlanks.blocks).toHaveLength(1);
+    expect(deepQuotedBlanks.blocks[0]?.kind).toBe("blockquote");
+
+    const bareDeepBlanks = projectMarkdownToReaderText(
+      `${"- ".repeat(depth)}1.\n${"\n".repeat(depth)}${"  ".repeat(depth)}    code`,
+    );
+    expect(bareDeepBlanks.blocks.at(-1)).toMatchObject({
+      kind: "code",
+      text: "code",
+    });
+
+    const bareTwoBlanksCloseList = projectMarkdownToReaderText(
+      ["10.", "", "", "    ~~~ts", "    const x = 1;", "    ~~~"].join("\n"),
+    );
+    expect(bareTwoBlanksCloseList.blocks.at(-1)).toMatchObject({
+      kind: "code",
+      text: "~~~ts\nconst x = 1;\n~~~",
+    });
   });
 
   test("emits zero-drift side-channel ReaderProjection.media and passes assertProjectionParity across external-to-media rewrites [criterion:B08-PROJ-1] [prop:b08-zero-drift-projection] [control:b08-zero-drift-projection]", () => {

@@ -1818,6 +1818,7 @@ type ContainerLeaf =
 interface CommonMarkContainerState {
   readonly containers: ContainerFrame[];
   leaf: ContainerLeaf;
+  settledBlankListTailStart: number;
 }
 
 function leadingMatchedListIndent(
@@ -1872,10 +1873,38 @@ function advanceContainerState(
     pendingSpaces: 0,
   };
   let matchedContainers = 0;
+  let blankScanStart = -1;
+  let blankUnsettledEnd = 0;
+  const truncateContainers = (nextLen: number): void => {
+    state.containers.length = nextLen;
+    if (state.settledBlankListTailStart > nextLen) {
+      state.settledBlankListTailStart = nextLen;
+    }
+  };
+  const pushContainer = (frame: ContainerFrame): void => {
+    state.containers.push(frame);
+    state.settledBlankListTailStart = state.containers.length;
+  };
+  const settleBlankListTail = (): void => {
+    if (
+      blankScanStart !== -1 &&
+      blankUnsettledEnd < state.settledBlankListTailStart
+    ) {
+      state.settledBlankListTailStart = Math.min(
+        blankUnsettledEnd,
+        state.containers.length,
+      );
+    }
+  };
 
   for (let i = 0; i < state.containers.length; i += 1) {
     const frame = state.containers[i];
     if (frame === undefined) break;
+    if (cursor.pos >= trimEnd && i >= state.settledBlankListTailStart) {
+      cursor.pendingSpaces = 0;
+      matchedContainers = state.containers.length;
+      break;
+    }
     if (frame.kind === "quote") {
       if (!consumeQuotePrefix(cursor)) {
         break;
@@ -1887,7 +1916,14 @@ function advanceContainerState(
       if (!frame.hadContent && frame.sawBlank) {
         break;
       }
+      if (blankScanStart === -1) {
+        blankScanStart = i;
+        blankUnsettledEnd = i;
+      }
       frame.sawBlank = true;
+      if (!frame.hadContent) {
+        blankUnsettledEnd = i + 1;
+      }
       cursor.pos = trimEnd;
       cursor.pendingSpaces = 0;
       cursor.col += frame.indent;
@@ -1919,24 +1955,27 @@ function advanceContainerState(
       ) {
         state.leaf = { kind: "none" };
       }
+      settleBlankListTail();
       return;
     }
-    state.containers.length = matchedContainers;
+    truncateContainers(matchedContainers);
     state.leaf = { kind: "none" };
   } else if (state.leaf.kind === "indented_code") {
     if (allContainersMatched) {
       if (cursor.pos >= trimEnd || peekLeadingIndent(cursor, 4).width >= 4) {
+        settleBlankListTail();
         return;
       }
       state.leaf = { kind: "none" };
     } else {
-      state.containers.length = matchedContainers;
+      truncateContainers(matchedContainers);
       state.leaf = { kind: "none" };
     }
   }
 
   if (cursor.pos >= trimEnd) {
-    state.containers.length = matchedContainers;
+    truncateContainers(matchedContainers);
+    settleBlankListTail();
     state.leaf = { kind: "none" };
     return;
   }
@@ -1955,7 +1994,7 @@ function advanceContainerState(
   let closedUnmatched = false;
   const closeUnmatched = (): void => {
     if (!closedUnmatched) {
-      state.containers.length = matchedContainers;
+      truncateContainers(matchedContainers);
       state.leaf = { kind: "none" };
       closedUnmatched = true;
     }
@@ -2023,7 +2062,7 @@ function advanceContainerState(
         state.leaf = { kind: "paragraph" };
         return;
       }
-      state.containers.push({ kind: "quote" });
+      pushContainer({ kind: "quote" });
       matchedContainers = state.containers.length;
       continue;
     }
@@ -2062,7 +2101,7 @@ function advanceContainerState(
       if (canInterrupt) {
         closeUnmatched();
         if (marker.isBare) {
-          state.containers.push({
+          pushContainer({
             kind: "list",
             indent: marker.markerEndCol - cursor.col + 1,
             hadContent: false,
@@ -2073,7 +2112,7 @@ function advanceContainerState(
           return;
         }
         if (marker.gapWidth >= 5) {
-          state.containers.push({
+          pushContainer({
             kind: "list",
             indent: marker.markerEndCol - cursor.col + 1,
             hadContent: true,
@@ -2083,7 +2122,7 @@ function advanceContainerState(
           state.leaf = { kind: "indented_code" };
           return;
         }
-        state.containers.push({
+        pushContainer({
           kind: "list",
           indent: marker.afterGapCol - cursor.col,
           hadContent: true,
@@ -2144,6 +2183,7 @@ export function projectMarkdownToReaderText(
   const containerState: CommonMarkContainerState = {
     containers: [],
     leaf: { kind: "none" },
+    settledBlankListTailStart: 0,
   };
   const advanceLines = (from: number, toExclusive: number): void => {
     for (let k = from; k < toExclusive; k += 1) {
