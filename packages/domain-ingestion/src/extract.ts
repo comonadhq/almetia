@@ -4342,8 +4342,11 @@ const METADATA_DL_LABELS = new Set([
 const SHARE_INTENT_HREF_RE =
   /(?:x\.com|twitter\.com)\/intent\/|linkedin\.com\/sharing\/|facebook\.com\/sharer|reddit\.com\/submit|news\.ycombinator\.com\/submit|bsky\.app\/intent\/compose|threads\.net\/intent\/post|mailto:\?subject=/i;
 
-const SHARE_CONTROL_TEXT_RE =
-  /\b(?:share|copy(?:\s+link|\s+url)?|tweet|post\s+to)\b/i;
+const SHARE_CONTROL_ACTION_RE =
+  /^\s*(?:(?:share(?:\s+(?:this(?:\s+(?:article|post|page|story|link))?|article|post|page|story|link|it|via\s+[a-z0-9.+-]+|on\s+[a-z0-9.+-]+|to\s+[a-z0-9.+-]+))?)|(?:copy(?:\s+(?:this\s+)?(?:article\s+|post\s+|page\s+)?(?:link|url|permalink))|copied(?:\s+(?:link|url))?)|(?:tweet(?:\s+this)?)|(?:post\s+(?:this\s+)?to\s+[a-z0-9.+-]+)|(?:email\s+(?:this\s+)?(?:article|post|page|link)))\s*$/i;
+
+const SHARE_PLATFORM_LABEL_RE =
+  /^\s*(?:x|twitter|linkedin|facebook|reddit|bluesky|threads|hacker\s*news|hn|email|mail|copy|link)\s*$/i;
 
 interface CleanupDomNode {
   readonly nodeType: number;
@@ -4556,43 +4559,91 @@ function hasShareDataAttribute(el: CleanupDomNode): boolean {
   return false;
 }
 
+function collectVisibleControlText(el: CleanupDomNode): string {
+  let text = "";
+  const walk = (node: CleanupDomNode): void => {
+    if (node.nodeType === 3) {
+      text += node.nodeValue ?? "";
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node.tagName ?? "").toLowerCase();
+    if (
+      tag === "svg" ||
+      node.getAttribute?.("aria-hidden") === "true" ||
+      (node.getAttribute?.("hidden") !== null &&
+        node.getAttribute?.("hidden") !== undefined)
+    ) {
+      return;
+    }
+    if (node.childNodes !== undefined) {
+      for (const child of node.childNodes) {
+        walk(child);
+      }
+    }
+  };
+  walk(el);
+  return text.replace(/\s+/g, " ").trim();
+}
+
 function isShareElement(
   el: CleanupDomNode,
   withinShareContext: boolean,
 ): boolean {
   if (el.nodeType !== 1) return false;
   const tag = (el.tagName ?? "").toLowerCase();
-  const ariaLabel = el.getAttribute?.("aria-label") ?? "";
-  const titleAttr = el.getAttribute?.("title") ?? "";
-  if (
-    hasShareDataAttribute(el) ||
-    SHARE_CONTROL_TEXT_RE.test(ariaLabel) ||
-    SHARE_CONTROL_TEXT_RE.test(titleAttr)
-  ) {
+  const role = (el.getAttribute?.("role") ?? "").trim().toLowerCase();
+  const ariaLabel = (el.getAttribute?.("aria-label") ?? "").trim();
+  const titleAttr = (el.getAttribute?.("title") ?? "").trim();
+  const isButtonControl =
+    tag === "button" ||
+    role === "button" ||
+    (tag === "input" &&
+      /^(?:button|submit)$/i.test(el.getAttribute?.("type") ?? ""));
+  const isLinkControl = tag === "a" || role === "link";
+  if (!isButtonControl && !isLinkControl) {
+    return false;
+  }
+
+  const visibleText =
+    tag === "input"
+      ? (el.getAttribute?.("value") ?? "").trim()
+      : collectVisibleControlText(el);
+
+  if (tag === "a") {
+    const href = (el.getAttribute?.("href") ?? "").trim();
+    if (SHARE_INTENT_HREF_RE.test(href)) {
+      return (
+        visibleText.length === 0 ||
+        SHARE_CONTROL_ACTION_RE.test(visibleText) ||
+        SHARE_PLATFORM_LABEL_RE.test(visibleText)
+      );
+    }
+    const isActionHref =
+      href.length === 0 ||
+      href === "#" ||
+      href.toLowerCase().startsWith("javascript:");
+    if (!isActionHref && !hasShareDataAttribute(el)) {
+      return false;
+    }
+  }
+
+  const hasShareLabel =
+    SHARE_CONTROL_ACTION_RE.test(ariaLabel) ||
+    SHARE_CONTROL_ACTION_RE.test(titleAttr) ||
+    hasShareDataAttribute(el);
+
+  if (visibleText.length === 0) {
+    if (hasShareLabel) return true;
+    return (
+      withinShareContext && ariaLabel.length === 0 && titleAttr.length === 0
+    );
+  }
+  if (SHARE_CONTROL_ACTION_RE.test(visibleText)) {
     return true;
   }
-  if (tag === "a") {
-    const href = el.getAttribute?.("href") ?? "";
-    if (SHARE_INTENT_HREF_RE.test(href)) {
-      return true;
-    }
-  }
-  if (tag === "button") {
-    if (withinShareContext) return true;
-    let text = "";
-    const collect = (node: CleanupDomNode) => {
-      if (node.nodeType === 3) {
-        text += node.nodeValue ?? "";
-      } else if (node.childNodes !== undefined) {
-        for (const child of node.childNodes) {
-          collect(child);
-        }
-      }
-    };
-    collect(el);
-    if (SHARE_CONTROL_TEXT_RE.test(text)) {
-      return true;
-    }
+  if (withinShareContext && SHARE_PLATFORM_LABEL_RE.test(visibleText)) {
+    return true;
   }
   return false;
 }
@@ -4733,6 +4784,7 @@ function inspectDdContent(
     node: CleanupDomNode,
     insideHidden: boolean,
     insideShare: boolean,
+    inShareContainer: boolean,
   ): void => {
     if (node.nodeType === 3) {
       const value = node.nodeValue ?? "";
@@ -4755,7 +4807,16 @@ function inspectDdContent(
     const elementHidden =
       insideHidden || ariaHidden || hiddenAttr || roleStatus;
     const nextHidden = elementHidden || tag === "svg";
-    const shareNode = isShareElement(node, insideShare || withinShareLabel);
+    const nextShareContainer =
+      inShareContainer ||
+      hasShareDataAttribute(node) ||
+      SHARE_CONTROL_ACTION_RE.test(
+        (node.getAttribute?.("aria-label") ?? "").trim(),
+      );
+    const shareNode = isShareElement(
+      node,
+      insideShare || withinShareLabel || nextShareContainer,
+    );
     if (shareNode) {
       hasShareSignal = true;
     }
@@ -4776,12 +4837,12 @@ function inspectDdContent(
     }
     if (node.childNodes !== undefined) {
       for (const child of node.childNodes) {
-        walk(child, nextHidden, nextShare);
+        walk(child, nextHidden, nextShare, nextShareContainer);
       }
     }
   };
 
-  walk(dd, false, false);
+  walk(dd, false, false, false);
   return {
     nonShareText: nonShareText.replace(/\s+/g, " ").trim(),
     visibleText: visibleText.replace(/\s+/g, " ").trim(),

@@ -5811,4 +5811,40 @@ describe("@almetia/domain-ingestion", () => {
     expect(avatarDoc.markdown).not.toContain("Ada Reader");
     expect(avatarDoc.markdown).not.toContain("Copy link");
   });
+
+  test("preserves ordinary definition-list terms whose non-control titles or links mention copy or share [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>C++ and Finance Glossary</title></head>
+        <body>
+          <article>
+            <h1>C++ and Finance Glossary</h1>
+            <p>Technical articles frequently define programming and equity terms inside semantic definition lists.</p>
+            <dl>
+              <dt>Copy constructor</dt>
+              <dd><code title="Copy constructor">A constructor that copies an existing object.</code></dd>
+              <dt>Share price</dt>
+              <dd><a href="/finance/share-price" title="Share price">Share price</a></dd>
+              <dt>Copy</dt>
+              <dd><button title="Copy constructor">Copy constructor</button></dd>
+              <dt>Share</dt>
+              <dd><a href="/docs/share-price">Share price</a></dd>
+            </dl>
+            <p>Each term remains intact because none of those definitions are interactive sharing widgets.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/glossary-copy-share",
+      html,
+    });
+    expect(doc.markdown).toContain("Copy constructor");
+    expect(doc.markdown).toContain(
+      "A constructor that copies an existing object.",
+    );
+    expect(doc.markdown).toContain("Share price");
+    expect(doc.markdown).toContain("/finance/share-price");
+    expect(doc.markdown).toContain("/docs/share-price");
+  });
 });
