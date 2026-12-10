@@ -479,4 +479,39 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       expect(readPixelRgb(decoded, 4, 2)).toEqual([37, 99, 235]);
     }
   });
+
+  test("applies var() fallbacks when referenced custom properties are cyclic or unresolved", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100" width="400" height="100">`,
+      `<style>`,
+      `svg {`,
+      `  --a: var(--b);`,
+      `  --b: var(--a);`,
+      `  --c: var(--a, #123456);`,
+      `  --x: var(--missing);`,
+      `  --y: var(--x, #123456);`,
+      `  --p: var(--q, #ef4444);`,
+      `  --q: var(--p);`,
+      `}`,
+      `.r1 { fill: var(--a, #123456); }`,
+      `.r2 { fill: var(--c); }`,
+      `.r3 { fill: var(--y); }`,
+      `.r4 { fill: var(--p, #123456); }`,
+      `</style>`,
+      `<rect class="r1" x="0" y="0" width="100" height="100" />`,
+      `<rect class="r2" x="100" y="0" width="100" height="100" />`,
+      `<rect class="r3" x="200" y="0" width="100" height="100" />`,
+      `<rect class="r4" x="300" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 700, 100)).toEqual([0x12, 0x34, 0x56]);
+  });
 });

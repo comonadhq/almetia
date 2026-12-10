@@ -1214,15 +1214,28 @@ function resolveVarFunctions(
   vars: ReadonlyMap<string, string>,
   depth: number,
   visited: ReadonlySet<string>,
-): { readonly value: string; readonly unresolvedVarName: string | null } {
+): {
+  readonly value: string;
+  readonly unresolvedVarName: string | null;
+  readonly activeCycleVars: ReadonlySet<string>;
+} {
   if (!/var\s*\(/i.test(rawValue)) {
-    return { value: rawValue, unresolvedVarName: null };
+    return {
+      value: rawValue,
+      unresolvedVarName: null,
+      activeCycleVars: new Set(),
+    };
   }
   if (depth >= MAX_VAR_DEPTH) {
-    return { value: rawValue, unresolvedVarName: "--depth-limit" };
+    return {
+      value: rawValue,
+      unresolvedVarName: "--depth-limit",
+      activeCycleVars: new Set(),
+    };
   }
   let out = "";
   let unresolvedVarName: string | null = null;
+  const activeCycleVars = new Set<string>();
   let i = 0;
   while (i < rawValue.length) {
     const rest = rawValue.slice(i);
@@ -1246,11 +1259,20 @@ function resolveVarFunctions(
     const commaSplit = splitFirstTopLevelComma(inner);
     const varName = commaSplit.head.trim();
     const fallback = commaSplit.tail;
-    const lookedUp =
-      varName.startsWith("--") && !visited.has(varName)
-        ? vars.get(varName)
-        : undefined;
+
+    if (varName.startsWith("--") && visited.has(varName)) {
+      activeCycleVars.add(varName);
+      if (unresolvedVarName === null) {
+        unresolvedVarName = varName;
+      }
+      continue;
+    }
+
+    const lookedUp = varName.startsWith("--") ? vars.get(varName) : undefined;
     const trimmedLookup = lookedUp?.trim();
+    let useFallback = true;
+    let lookupUnresolvedName: string | null = null;
+
     if (
       trimmedLookup !== undefined &&
       trimmedLookup.length > 0 &&
@@ -1264,12 +1286,32 @@ function resolveVarFunctions(
         depth + 1,
         nextVisited,
       );
-      out += resolved.value;
-      if (resolved.unresolvedVarName !== null && unresolvedVarName === null) {
-        unresolvedVarName = resolved.unresolvedVarName;
+      if (resolved.unresolvedVarName === null) {
+        out += resolved.value;
+        useFallback = false;
+      } else {
+        let cyclesAncestor = false;
+        for (const cycleVar of resolved.activeCycleVars) {
+          if (visited.has(cycleVar)) {
+            activeCycleVars.add(cycleVar);
+            cyclesAncestor = true;
+          }
+        }
+        if (cyclesAncestor) {
+          useFallback = false;
+          if (unresolvedVarName === null) {
+            unresolvedVarName = resolved.unresolvedVarName;
+          }
+        } else {
+          lookupUnresolvedName = resolved.unresolvedVarName;
+        }
       }
+    }
+
+    if (!useFallback) {
       continue;
     }
+
     if (fallback !== null) {
       const resolvedFallback = resolveVarFunctions(
         fallback.trim(),
@@ -1278,6 +1320,11 @@ function resolveVarFunctions(
         visited,
       );
       out += resolvedFallback.value;
+      for (const cycleVar of resolvedFallback.activeCycleVars) {
+        if (visited.has(cycleVar)) {
+          activeCycleVars.add(cycleVar);
+        }
+      }
       if (
         resolvedFallback.unresolvedVarName !== null &&
         unresolvedVarName === null
@@ -1287,10 +1334,11 @@ function resolveVarFunctions(
       continue;
     }
     if (unresolvedVarName === null) {
-      unresolvedVarName = varName.length > 0 ? varName : "--unknown";
+      unresolvedVarName =
+        lookupUnresolvedName ?? (varName.length > 0 ? varName : "--unknown");
     }
   }
-  return { value: out.trim(), unresolvedVarName };
+  return { value: out.trim(), unresolvedVarName, activeCycleVars };
 }
 
 function splitFirstTopLevelComma(input: string): {
