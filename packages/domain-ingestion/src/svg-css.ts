@@ -1225,6 +1225,8 @@ function isSupportedSvgPaintValue(rawVal: string): boolean {
   return false;
 }
 
+const CUSTOM_PROPERTY_NAME_RE = /^--[^\s(),;:{}"']+$/;
+
 function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
   if (depth > MAX_VAR_DEPTH) return false;
   let foundVar = false;
@@ -1252,7 +1254,7 @@ function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
     const inner = rawVal.slice(openIdx + 1, closeAfter - 1);
     const commaSplit = splitFirstTopLevelComma(inner);
     const varName = commaSplit.head.trim();
-    if (!/^--[^\s(),;:{}"']+$/.test(varName)) {
+    if (!CUSTOM_PROPERTY_NAME_RE.test(varName)) {
       return false;
     }
     if (
@@ -1275,8 +1277,11 @@ function evaluateSupportsLeaf(expr: string): boolean {
     .slice(colonIdx + 1)
     .replace(/\s*!important\s*$/i, "")
     .trim();
-  if (rawProp.length === 0 || rawVal.length === 0) return false;
-  if (rawProp.startsWith("--")) return true;
+  if (rawProp.length === 0) return false;
+  if (rawProp.startsWith("--")) {
+    return CUSTOM_PROPERTY_NAME_RE.test(rawProp);
+  }
+  if (rawVal.length === 0) return false;
   const prop = rawProp.toLowerCase();
   if (
     !SVG_CASCADE_PROPERTIES.has(prop) &&
@@ -1572,23 +1577,25 @@ function parseCssDeclarations(
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx <= 0) continue;
     const rawName = trimmed.slice(0, colonIdx).trim();
+    if (rawName.length === 0) continue;
     let rawValue = trimmed.slice(colonIdx + 1).trim();
-    if (rawName.length === 0 || rawValue.length === 0) continue;
     let important = false;
     if (/\s*!important\s*$/i.test(rawValue)) {
       important = true;
       rawValue = rawValue.replace(/\s*!important\s*$/i, "").trim();
     }
-    if (rawValue.length === 0) continue;
     if (rawName.startsWith("--")) {
-      decls.push({
-        name: rawName,
-        value: rawValue,
-        important,
-        isCustom: true,
-      });
+      if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {
+        decls.push({
+          name: rawName,
+          value: rawValue,
+          important,
+          isCustom: true,
+        });
+      }
       continue;
     }
+    if (rawValue.length === 0) continue;
     const lowerName = rawName.toLowerCase();
     if (
       SVG_CASCADE_PROPERTIES.has(lowerName) ||
@@ -2017,7 +2024,6 @@ function resolveVarFunctions(
 
     if (
       trimmedLookup !== undefined &&
-      trimmedLookup.length > 0 &&
       trimmedLookup.toLowerCase() !== "initial"
     ) {
       const nextVisited = new Set(visited);
@@ -3022,7 +3028,7 @@ function computeElementCustomProperties(
     if (trimmed === "inherit") {
       continue;
     }
-    if (trimmed.length === 0 || trimmed === "initial") {
+    if (trimmed === "initial") {
       combinedLookup.delete(name);
       computed.delete(name);
       continue;

@@ -709,4 +709,35 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 900, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 1100, 100)).toEqual([0x12, 0x34, 0x56]);
   });
+
+  test("preserves valid empty custom property values without triggering var() fallbacks", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 100" width="500" height="100">`,
+      `<style>`,
+      `svg { --parent-color: #ef4444; }`,
+      `.box { --ok: ; --a: var(--ok, #ef4444); fill: var(--a, #123456); }`,
+      `.toggle { --on: ; --off: initial; fill: var(--on, #ef4444) var(--off, #123456); }`,
+      `.override { --parent-color: ; fill: var(--parent-color, #123456); }`,
+      `.empty-fb { --e: var(--missing, ); fill: var(--e, #123456); }`,
+      `.sup-empty { fill: #ef4444; }`,
+      `@supports (--ok: ) { .sup-empty { fill: #2563eb; } }`,
+      `</style>`,
+      `<rect class="box" x="0" y="0" width="100" height="100" />`,
+      `<rect class="toggle" x="100" y="0" width="100" height="100" />`,
+      `<rect class="override" x="200" y="0" width="100" height="100" />`,
+      `<rect class="empty-fb" x="300" y="0" width="100" height="100" />`,
+      `<rect class="sup-empty" x="400" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([0, 0, 0]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([0, 0, 0]);
+    expect(readPixelRgb(decoded, 700, 100)).toEqual([0, 0, 0]);
+    expect(readPixelRgb(decoded, 900, 100)).toEqual([37, 99, 235]);
+  });
 });
