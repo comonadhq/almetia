@@ -6104,10 +6104,10 @@ function hasVisibleAvatarImg(dd: CleanupDomElement): boolean {
   return false;
 }
 
-function hasAsideAncestor(el: CleanupDomElement): boolean {
-  let parent = el.parentElement;
+function hasAncestorTag(el: CleanupDomElement, tagName: string): boolean {
+  let parent: CleanupDomElement | null = el.parentElement;
   while (parent !== null) {
-    if (parent.tagName.toLowerCase() === "aside") {
+    if (parent.tagName.toLowerCase() === tagName) {
       return true;
     }
     parent = parent.parentElement;
@@ -6115,11 +6115,64 @@ function hasAsideAncestor(el: CleanupDomElement): boolean {
   return false;
 }
 
-function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
-  let parent = el.parentElement;
+function hasNonChromeContainerTag(
+  document: CleanupDomDocument,
+  tagName: "article" | "main",
+): boolean {
+  for (const el of document.querySelectorAll(tagName)) {
+    if (!hasAncestorTag(el, "aside") && !hasAncestorTag(el, "nav")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsidePageLandmarkChrome(el: CleanupDomElement): boolean {
+  let parent: CleanupDomElement | null = el.parentElement;
   while (parent !== null) {
     const tag = parent.tagName.toLowerCase();
-    if (tag === "aside") {
+    if (tag === "article" || tag === "main") {
+      return false;
+    }
+    const role = (parent.getAttribute("role") ?? "").trim().toLowerCase();
+    if (role === "banner" || role === "contentinfo") {
+      return true;
+    }
+    if (tag === "header" || tag === "footer") {
+      const grandParent: CleanupDomElement | null = parent.parentElement;
+      const gpTag =
+        grandParent !== null ? grandParent.tagName.toLowerCase() : "";
+      if (gpTag === "body" || gpTag === "html") {
+        return true;
+      }
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+function isOutsidePrimaryArticleContent(
+  dl: CleanupDomElement,
+  hasPrimaryArticle: boolean,
+  hasPrimaryMain: boolean,
+): boolean {
+  if (hasAncestorTag(dl, "aside") || hasAncestorTag(dl, "nav")) {
+    return true;
+  }
+  if (hasPrimaryArticle && !hasAncestorTag(dl, "article")) {
+    return true;
+  }
+  if (!hasPrimaryArticle && hasPrimaryMain && !hasAncestorTag(dl, "main")) {
+    return true;
+  }
+  return isInsidePageLandmarkChrome(dl);
+}
+
+function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
+  let parent: CleanupDomElement | null = el.parentElement;
+  while (parent !== null) {
+    const tag = parent.tagName.toLowerCase();
+    if (tag === "aside" || tag === "nav") {
       return false;
     }
     if (tag === "footer" || tag === "header") {
@@ -6161,6 +6214,8 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
 } {
   let changed = false;
   let fallbackAuthor: string | null = null;
+  const hasPrimaryArticle = hasNonChromeContainerTag(document, "article");
+  const hasPrimaryMain = hasNonChromeContainerTag(document, "main");
   const dls = [...document.querySelectorAll("dl")];
   for (const dl of dls) {
     if (hasCodeAncestor(dl)) continue;
@@ -6231,15 +6286,20 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       }
     }
 
-    const inAside = hasAsideAncestor(dl);
-    const inMetadataChrome = !inAside && hasMetadataChromeAncestor(dl);
+    const outsidePrimaryContent = isOutsidePrimaryArticleContent(
+      dl,
+      hasPrimaryArticle,
+      hasPrimaryMain,
+    );
+    const inMetadataChrome =
+      !outsidePrimaryContent && hasMetadataChromeAncestor(dl);
     const hasCorroboratedMetaSignal =
       hasMetadataContainerMarker(dl) ||
       hasTimeSignal ||
       hasAuthorAvatarSignal ||
       hasAuthorHandleSignal;
     if (
-      !inAside &&
+      !outsidePrimaryContent &&
       !hasContentGlossaryMarker(dl) &&
       totalDts > 0 &&
       allDtsMetadata &&

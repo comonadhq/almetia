@@ -7144,4 +7144,112 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("OverlayChip");
     expect(doc.sanitizedHtml).not.toContain("OverlayChip");
   });
+
+  test("ignores page-level header and nav metadata lists when resolving article fallback author [criterion:BUG-178-2]", async () => {
+    const headerBeforeArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <header>
+            <dl>
+              <dt>Author</dt><dd>Site Publisher</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </header>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt><dd>Ada Reader</dd>
+                <dt>Share</dt><dd><button>Copy link</button></dd>
+              </dl>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const docWithFooter = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html: headerBeforeArticleHtml,
+    });
+    expect(docWithFooter.author).toBe("Ada Reader");
+    expect(docWithFooter.markdown).not.toContain("Ada Reader");
+    expect(docWithFooter.markdown).not.toContain("Site Publisher");
+
+    const headerOnlyHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <header>
+            <dl>
+              <dt>Author</dt><dd>Site Publisher</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </header>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const headerOnlyDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-header-only",
+      html: headerOnlyHtml,
+    });
+    expect(headerOnlyDoc.author).toBeNull();
+
+    const navInsideArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <nav>
+              <dl>
+                <dt>Author</dt><dd>Nav Owner</dd>
+                <dt>Share</dt><dd><button>Copy link</button></dd>
+              </dl>
+            </nav>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const navDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-nav",
+      html: navInsideArticleHtml,
+    });
+    expect(navDoc.author).toBeNull();
+
+    const bodyBannerNoArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <header>
+            <dl>
+              <dt>Author</dt><dd>Site Publisher</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </header>
+          <div class="post">
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt><dd>Ada Reader</dd>
+                <dt>Share</dt><dd><button>Copy link</button></dd>
+              </dl>
+            </footer>
+          </div>
+        </body>
+      </html>`;
+
+    const noArticleDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-no-article",
+      html: bodyBannerNoArticleHtml,
+    });
+    expect(noArticleDoc.author).toBe("Ada Reader");
+  });
 });
