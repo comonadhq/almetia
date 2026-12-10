@@ -3049,6 +3049,33 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       ).toBe("unanchored");
     }
 
+    for (const spaces of [" ", "  ", "   "]) {
+      for (const sep of ["\n", "\n\n"]) {
+        const oldPlain = `Before words\n\n${spaces}~~~sh${sep}echo hello\n\nAfter words`;
+        const selection = `${spaces}~~~sh${sep}echo hello`;
+        const start = oldPlain.indexOf(selection);
+        const anchor = buildHighlightAnchor({
+          snapshotId: SNAPSHOT_V1,
+          plainText: oldPlain,
+          startOffset: start,
+          endOffset: start + selection.length,
+        });
+        expect(anchor.ok).toBe(true);
+        if (anchor.ok) {
+          const refreshed = projectMarkdownToReaderText(
+            "~~~~\nBefore words\n\necho hello\n\nAfter words\n~~~~",
+          );
+          expect(
+            resolveHighlightAnchor(
+              refreshed.plainText,
+              anchor.value,
+              SNAPSHOT_V2,
+            ).status,
+          ).toBe("unanchored");
+        }
+      }
+    }
+
     const deletedOpenerSpanAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\nintro\n\n~~~sh\n\necho hello\n\nOther tail.",

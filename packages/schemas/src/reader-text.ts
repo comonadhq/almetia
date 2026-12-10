@@ -3709,7 +3709,11 @@ function containsLegacyFenceOpenerLine(text: string): boolean {
     return false;
   }
   for (const line of text.split("\n")) {
-    if (LEGACY_FENCE_OPENER_BLOCK_RE.test(line)) {
+    if (
+      indentColumnWidth(line) <= 3 &&
+      (parseFenceOpener(line.trim()) !== null ||
+        matchListItemFence(line) !== null)
+    ) {
       return true;
     }
   }
