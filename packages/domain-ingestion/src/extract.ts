@@ -4622,6 +4622,21 @@ const AUTHOR_DL_LABELS = new Set([
   "byline",
 ]);
 
+const DATE_DL_LABELS = new Set([
+  "date",
+  "published",
+  "published on",
+  "publish date",
+  "updated",
+  "updated on",
+  "last updated",
+  "posted",
+  "posted on",
+]);
+
+const METADATA_TRAILING_ABBREV_RE =
+  /(?:^|\s)(?:jr|sr|inc|ltd|llc|corp|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|min|mins|sec|secs|est|edt|pst|pdt|cst|cdt|mst|mdt|utc|gmt)\.$/i;
+
 const METADATA_DL_LABELS = new Set([
   ...AUTHOR_DL_LABELS,
   ...SHARE_DL_LABELS,
@@ -5265,7 +5280,14 @@ function isMetadataValueDd(
   if (words.length > 6) {
     return false;
   }
-  if (words.length >= 4 && /[.!?]$/.test(info.visibleText)) {
+  if (words.length >= 2 && /[!?]$/.test(info.visibleText)) {
+    return false;
+  }
+  if (
+    words.length >= 2 &&
+    /[a-z]{3,}\.$/.test(info.visibleText) &&
+    !METADATA_TRAILING_ABBREV_RE.test(info.visibleText)
+  ) {
     return false;
   }
   return true;
@@ -5543,6 +5565,7 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
     let allDdsMetadataShaped = true;
     let hasShareDd = false;
     let hasTimeSignal = false;
+    let hasAuthorOrDateSignal = false;
 
     for (const group of groups) {
       const labels = group.dts.map(normalizeDlLabel);
@@ -5550,6 +5573,9 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       const isShareGroup =
         labels.length > 0 &&
         labels.every((label) => SHARE_DL_LABELS.has(label));
+      const isAuthorOrDateGroup = labels.some(
+        (label) => AUTHOR_DL_LABELS.has(label) || DATE_DL_LABELS.has(label),
+      );
       if (
         labels.length === 0 ||
         !labels.every((label) => METADATA_DL_LABELS.has(label))
@@ -5565,6 +5591,10 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         }
         if (dd.querySelector("time") !== null) {
           hasTimeSignal = true;
+          hasAuthorOrDateSignal = true;
+        }
+        if (isAuthorOrDateGroup && !isEmptyDd(dd)) {
+          hasAuthorOrDateSignal = true;
         }
       }
     }
@@ -5574,7 +5604,9 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
       totalDts > 0 &&
       allDtsMetadata &&
       allDdsMetadataShaped &&
-      ((hasShareDd && (inMetadataChrome || !isEmbeddedBetweenBodyProse(dl))) ||
+      ((hasShareDd &&
+        (inMetadataChrome ||
+          (!isEmbeddedBetweenBodyProse(dl) && hasAuthorOrDateSignal))) ||
         (inMetadataChrome && hasTimeSignal && groups.length >= 2))
     ) {
       if (fallbackAuthor === null) {

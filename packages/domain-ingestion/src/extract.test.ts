@@ -6510,4 +6510,34 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Measured latency");
     expect(doc.sanitizedHtml).toContain("Measured latency");
   });
+
+  test("preserves trailing article definition terms beside a share button while removing only the share group [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Packet Telemetry Definitions</title></head>
+        <body>
+          <article>
+            <h1>Packet Telemetry Definitions</h1>
+            <p>Network telemetry pipelines classify every incoming frame before forwarding metrics downstream.</p>
+            <p>The final term below defines the primary classification label used in queue reports.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Packet arrival classification.</dd>
+              <dt>Share</dt>
+              <dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/packet-telemetry-dl",
+      html,
+    });
+    expect(doc.markdown).toContain("Category");
+    expect(doc.sanitizedHtml).toContain("Category");
+    expect(doc.markdown).toContain("Packet arrival classification.");
+    expect(doc.sanitizedHtml).toContain("Packet arrival classification.");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
 });
