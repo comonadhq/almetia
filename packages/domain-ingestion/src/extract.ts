@@ -4698,40 +4698,61 @@ function isTinyIconOrAvatarMediaNode(
 
   const rawStyle = node.getAttribute?.("style") ?? "";
   if (rawStyle.trim().length > 0) {
+    const decls = splitInlineCssDeclarations(rawStyle);
+    let writingMode = "horizontal-tb";
+    let writingModeImportant = false;
+    for (const decl of decls) {
+      if (decl.name !== "writing-mode") continue;
+      if (writingModeImportant && !decl.important) continue;
+      writingMode = decl.value.toLowerCase();
+      writingModeImportant = decl.important;
+    }
+    const isVertical =
+      writingMode === "vertical-rl" ||
+      writingMode === "vertical-lr" ||
+      writingMode === "sideways-rl" ||
+      writingMode === "sideways-lr";
+
+    const canonicalizeSizeProp = (name: string): string => {
+      if (name === "inline-size") return isVertical ? "height" : "width";
+      if (name === "block-size") return isVertical ? "width" : "height";
+      if (name === "min-inline-size") {
+        return isVertical ? "min-height" : "min-width";
+      }
+      if (name === "min-block-size") {
+        return isVertical ? "min-width" : "min-height";
+      }
+      return name;
+    };
+
     const effective = new Map<
       string,
       { readonly value: string; readonly important: boolean }
     >();
-    for (const decl of splitInlineCssDeclarations(rawStyle)) {
-      const prev = effective.get(decl.name);
+    for (const decl of decls) {
+      const prop = canonicalizeSizeProp(decl.name);
+      const prev = effective.get(prop);
       if (prev !== undefined && prev.important && !decl.important) {
         continue;
       }
-      effective.set(decl.name, {
+      effective.set(prop, {
         value: decl.value.toLowerCase(),
         important: decl.important,
       });
     }
-    const cssWidthVal =
-      effective.get("inline-size")?.value ?? effective.get("width")?.value;
+    const cssWidthVal = effective.get("width")?.value;
     if (cssWidthVal !== undefined) {
       const px = parseInlineCssPxLength(cssWidthVal);
       if (px === null || px > maxDim) return false;
       width = px;
     }
-    const cssHeightVal =
-      effective.get("block-size")?.value ?? effective.get("height")?.value;
+    const cssHeightVal = effective.get("height")?.value;
     if (cssHeightVal !== undefined) {
       const px = parseInlineCssPxLength(cssHeightVal);
       if (px === null || px > maxDim) return false;
       height = px;
     }
-    for (const minProp of [
-      "min-width",
-      "min-height",
-      "min-inline-size",
-      "min-block-size",
-    ]) {
+    for (const minProp of ["min-width", "min-height"]) {
       const minVal = effective.get(minProp)?.value;
       if (
         minVal === undefined ||

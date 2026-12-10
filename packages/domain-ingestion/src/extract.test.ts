@@ -5882,4 +5882,62 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Throughput per second");
     expect(doc.markdown).toContain("Zero inset label");
   });
+
+  test("resolves physical and logical inline CSS media dimensions by cascade order and !important [criterion:BUG-178-2]", async () => {
+    const importantPhysicalHtml = `<!doctype html>
+      <html>
+        <head><title>Important Physical Figure Size</title></head>
+        <body>
+          <article>
+            <h1>Important Physical Figure Size</h1>
+            <p>First article paragraph describing architecture figures styled with mixed physical and logical CSS sizing.</p>
+            <p>Second article paragraph finishing the walkthrough before the trailing figure definition list.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <img width="40" height="40" src="https://assets.example/figure.png" alt="Taxonomy figure" style="width:240px!important;height:100px!important;inline-size:24px;block-size:24px" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const importantDoc = await extractHtml({
+      url: "https://essays.example/important-physical-figure",
+      html: importantPhysicalHtml,
+    });
+    expect(importantDoc.markdown).toContain("Taxonomy");
+    expect(importantDoc.markdown).toContain(
+      "https://assets.example/figure.png",
+    );
+    expect(importantDoc.markdown).not.toContain("Copy link");
+
+    const laterPhysicalHtml = `<!doctype html>
+      <html>
+        <head><title>Later Physical Figure Size</title></head>
+        <body>
+          <article>
+            <h1>Later Physical Figure Size</h1>
+            <p>First article paragraph describing figures where physical CSS dimensions appear after logical defaults.</p>
+            <p>Second article paragraph finishing the walkthrough before the trailing figure definition list.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <img width="40" height="40" src="https://assets.example/figure-later.png" alt="Taxonomy figure" style="inline-size:24px;block-size:24px;width:240px;height:100px" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const laterDoc = await extractHtml({
+      url: "https://essays.example/later-physical-figure",
+      html: laterPhysicalHtml,
+    });
+    expect(laterDoc.markdown).toContain("Taxonomy");
+    expect(laterDoc.markdown).toContain(
+      "https://assets.example/figure-later.png",
+    );
+    expect(laterDoc.markdown).not.toContain("Copy link");
+  });
 });
