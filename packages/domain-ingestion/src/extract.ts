@@ -4811,6 +4811,19 @@ function isTinyIconOrAvatarMediaNode(
   return false;
 }
 
+const DD_VISIBLE_MEDIA_TAGS = new Set([
+  "img",
+  "picture",
+  "video",
+  "audio",
+  "svg",
+  "iframe",
+  "embed",
+  "object",
+  "canvas",
+  "math",
+]);
+
 function inspectDdContent(
   dd: CleanupDomElement,
   withinShareLabel: boolean,
@@ -4865,15 +4878,7 @@ function inspectDdContent(
       hasShareSignal = true;
     }
     const nextShare = insideShare || shareNode;
-    if (
-      !elementHidden &&
-      !nextShare &&
-      (tag === "img" ||
-        tag === "picture" ||
-        tag === "video" ||
-        tag === "audio" ||
-        tag === "svg")
-    ) {
+    if (!elementHidden && !nextShare && DD_VISIBLE_MEDIA_TAGS.has(tag)) {
       hasVisibleMedia = true;
       if (!isTinyIconOrAvatarMediaNode(node, tag)) {
         hasSubstantiveMedia = true;

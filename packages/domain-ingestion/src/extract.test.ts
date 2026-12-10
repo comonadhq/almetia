@@ -6373,4 +6373,42 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("RelativeChip");
     expect(doc.sanitizedHtml).not.toContain("Relative");
   });
+
+  test("preserves embedded iframe, canvas, and object media inside metadata-labeled dl definitions [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Embedded Media Definition List</title></head>
+        <body>
+          <article>
+            <h1>Embedded Media Definition List</h1>
+            <p>First article paragraph describing interactive system traces embedded in documentation.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd><iframe title="Interactive legend" src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe></dd>
+              <dt>Owner</dt>
+              <dd>Assigned team.</dd>
+            </dl>
+            <dl>
+              <dt>Published</dt>
+              <dd><canvas width="120" height="80"></canvas></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p>Closing paragraph confirming embedded media terms stay intact while share widgets strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/embedded-media-dl",
+      html,
+    });
+    expect(doc.markdown).toContain("Category");
+    expect(doc.sanitizedHtml).toContain("Category");
+    expect(doc.markdown).toContain("dQw4w9WgXcQ");
+    expect(doc.markdown).toContain("Owner");
+    expect(doc.markdown).toContain("Assigned team.");
+    expect(doc.markdown).toContain("Published");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
 });
