@@ -1387,18 +1387,434 @@ const SUPPORTS_OPACITY_PROPERTIES = new Set([
   "stroke-opacity",
 ]);
 
+const SVG_FONT_VARIANT_KEYWORDS = new Set([
+  "normal",
+  "none",
+  "small-caps",
+  "all-small-caps",
+  "petite-caps",
+  "all-petite-caps",
+  "unicase",
+  "titling-caps",
+  "lining-nums",
+  "oldstyle-nums",
+  "proportional-nums",
+  "tabular-nums",
+  "diagonal-fractions",
+  "stacked-fractions",
+  "ordinal",
+  "slashed-zero",
+  "common-ligatures",
+  "no-common-ligatures",
+  "discretionary-ligatures",
+  "no-discretionary-ligatures",
+  "historical-ligatures",
+  "no-historical-ligatures",
+  "contextual",
+  "no-contextual",
+  "sub",
+  "super",
+]);
+
+const SVG_FILTER_FUNCTIONS = new Set([
+  "blur",
+  "brightness",
+  "contrast",
+  "drop-shadow",
+  "grayscale",
+  "hue-rotate",
+  "invert",
+  "opacity",
+  "saturate",
+  "sepia",
+]);
+
+const SVG_TRANSFORM_FUNCTIONS = new Set([
+  "translate",
+  "translatex",
+  "translatey",
+  "translatez",
+  "translate3d",
+  "scale",
+  "scalex",
+  "scaley",
+  "scalez",
+  "scale3d",
+  "rotate",
+  "rotatex",
+  "rotatey",
+  "rotatez",
+  "rotate3d",
+  "skew",
+  "skewx",
+  "skewy",
+  "matrix",
+  "matrix3d",
+  "perspective",
+]);
+
+const SVG_CLIP_PATH_SHAPES = new Set([
+  "inset",
+  "circle",
+  "ellipse",
+  "polygon",
+  "path",
+  "rect",
+  "xywh",
+]);
+
+const SVG_GEOMETRY_BOX_KEYWORDS = new Set([
+  "margin-box",
+  "border-box",
+  "padding-box",
+  "content-box",
+  "fill-box",
+  "stroke-box",
+  "view-box",
+]);
+
+const SVG_TEXT_DECORATION_KEYWORDS = new Set([
+  "underline",
+  "overline",
+  "line-through",
+  "blink",
+  "solid",
+  "double",
+  "dotted",
+  "dashed",
+  "wavy",
+]);
+
+const SVG_TRANSFORM_ORIGIN_KEYWORDS = new Set([
+  "left",
+  "center",
+  "right",
+  "top",
+  "bottom",
+]);
+
+const SVG_MARKER_PROPERTIES = new Set([
+  "marker",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+]);
+
+const SIGNED_CSS_LENGTH_OR_PCT_RE =
+  /^[+-]?(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i;
+
+const SIGNED_CSS_NUMBER_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
+
+const UNSIGNED_CSS_NUMBER_RE =
+  /^\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
+
 const SUPPORTS_ENUM_VALUES = new Map<string, ReadonlySet<string>>([
+  [
+    "alignment-baseline",
+    new Set([
+      "auto",
+      "baseline",
+      "before-edge",
+      "text-before-edge",
+      "middle",
+      "central",
+      "after-edge",
+      "text-after-edge",
+      "ideographic",
+      "alphabetic",
+      "hanging",
+      "mathematical",
+      "top",
+      "center",
+      "bottom",
+    ]),
+  ],
   ["clip-rule", new Set(["evenodd", "nonzero"])],
+  ["color-interpolation", new Set(["auto", "linearrgb", "srgb"])],
+  ["color-interpolation-filters", new Set(["auto", "linearrgb", "srgb"])],
+  ["direction", new Set(["ltr", "rtl"])],
   ["display", KNOWN_DISPLAY_VALUES],
+  [
+    "dominant-baseline",
+    new Set([
+      "auto",
+      "text-bottom",
+      "alphabetic",
+      "ideographic",
+      "middle",
+      "central",
+      "mathematical",
+      "hanging",
+      "text-top",
+      "use-script",
+      "no-change",
+      "reset-size",
+      "text-after-edge",
+      "text-before-edge",
+    ]),
+  ],
   ["fill-rule", new Set(["evenodd", "nonzero"])],
+  [
+    "image-rendering",
+    new Set([
+      "auto",
+      "crisp-edges",
+      "optimizequality",
+      "optimizespeed",
+      "pixelated",
+      "smooth",
+    ]),
+  ],
+  ["isolation", new Set(["auto", "isolate"])],
+  [
+    "mix-blend-mode",
+    new Set([
+      "normal",
+      "multiply",
+      "screen",
+      "overlay",
+      "darken",
+      "lighten",
+      "color-dodge",
+      "color-burn",
+      "hard-light",
+      "soft-light",
+      "difference",
+      "exclusion",
+      "hue",
+      "saturation",
+      "color",
+      "luminosity",
+      "plus-darker",
+      "plus-lighter",
+    ]),
+  ],
+  ["overflow", new Set(["auto", "clip", "hidden", "scroll", "visible"])],
+  [
+    "shape-rendering",
+    new Set(["auto", "crispedges", "geometricprecision", "optimizespeed"]),
+  ],
   ["stroke-linecap", new Set(["butt", "round", "square"])],
   [
     "stroke-linejoin",
     new Set(["arcs", "bevel", "miter", "miter-clip", "round"]),
   ],
   ["text-anchor", new Set(["end", "middle", "start"])],
+  [
+    "text-rendering",
+    new Set([
+      "auto",
+      "geometricprecision",
+      "optimizelegibility",
+      "optimizespeed",
+    ]),
+  ],
+  [
+    "unicode-bidi",
+    new Set([
+      "bidi-override",
+      "embed",
+      "isolate",
+      "isolate-override",
+      "normal",
+      "plaintext",
+    ]),
+  ],
+  [
+    "vector-effect",
+    new Set([
+      "fixed-position",
+      "none",
+      "non-rotation",
+      "non-scaling-size",
+      "non-scaling-stroke",
+    ]),
+  ],
   ["visibility", new Set(["collapse", "hidden", "visible"])],
+  [
+    "writing-mode",
+    new Set([
+      "horizontal-tb",
+      "lr",
+      "lr-tb",
+      "rl",
+      "rl-tb",
+      "tb",
+      "tb-rl",
+      "vertical-lr",
+      "vertical-rl",
+    ]),
+  ],
 ]);
+
+function splitTopLevelCssWhitespaceTokens(rawVal: string): string[] | null {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < rawVal.length) {
+    while (i < rawVal.length && /\s/.test(rawVal[i] ?? "")) {
+      i += 1;
+    }
+    if (i >= rawVal.length) break;
+    const start = i;
+    let parenDepth = 0;
+    while (i < rawVal.length) {
+      const ch = rawVal[i];
+      if (ch === '"' || ch === "'") {
+        const closeIdx = findClosedCssStringEnd(rawVal, i);
+        if (closeIdx === -1) return null;
+        i = closeIdx + 1;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < rawVal.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "(") {
+        parenDepth += 1;
+      } else if (ch === ")") {
+        if (parenDepth === 0) return null;
+        parenDepth -= 1;
+      } else if (parenDepth === 0 && /\s/.test(ch ?? "")) {
+        break;
+      }
+      i += 1;
+    }
+    if (parenDepth !== 0) return null;
+    if (i > start) {
+      tokens.push(rawVal.slice(start, i));
+    }
+  }
+  return tokens;
+}
+
+function isSafeFragmentUrlCall(rawVal: string): boolean {
+  const urlMatch = /^url\(/i.exec(rawVal);
+  if (urlMatch === null) return false;
+  const closeAfter = skipBalancedCssArgs(rawVal, urlMatch[0].length - 1);
+  if (closeAfter !== rawVal.length || rawVal[closeAfter - 1] !== ")") {
+    return false;
+  }
+  let inner = rawVal.slice(urlMatch[0].length, closeAfter - 1).trim();
+  if (
+    inner.length >= 2 &&
+    ((inner.startsWith('"') && inner.endsWith('"')) ||
+      (inner.startsWith("'") && inner.endsWith("'")))
+  ) {
+    inner = inner.slice(1, -1).trim();
+  }
+  return SAFE_FRAGMENT_REF_RE.test(inner);
+}
+
+function isValidCssFunctionToken(
+  token: string,
+  allowedNames: ReadonlySet<string>,
+): boolean {
+  const fnMatch = /^([a-z][a-z0-9-]*)\(/i.exec(token);
+  if (fnMatch === null) return false;
+  const fnName = (fnMatch[1] ?? "").toLowerCase();
+  if (!allowedNames.has(fnName)) return false;
+  const openIdx = fnMatch[0].length - 1;
+  const closeAfter = skipBalancedCssArgs(token, openIdx);
+  if (closeAfter !== token.length || token[token.length - 1] !== ")") {
+    return false;
+  }
+  return token.slice(openIdx + 1, closeAfter - 1).trim().length > 0;
+}
+
+function isValidSvgStrokeDasharray(rawVal: string): boolean {
+  if (rawVal.toLowerCase() === "none") return true;
+  const normalized = rawVal.replace(/,/g, " ").trim();
+  if (normalized.length === 0 || /^,|,$|,\s*,/.test(rawVal.trim())) {
+    return false;
+  }
+  const tokens = splitTopLevelCssWhitespaceTokens(normalized);
+  if (tokens === null || tokens.length === 0) return false;
+  return tokens.every(
+    (tok) =>
+      FONT_LENGTH_OR_PCT_RE.test(tok) ||
+      (UNSIGNED_CSS_NUMBER_RE.test(tok) &&
+        parseStrictCssNumber(tok) !== null) ||
+      parseCssMathFunctionType(tok) !== null,
+  );
+}
+
+function isValidSvgPaintOrder(rawVal: string): boolean {
+  const lower = rawVal.toLowerCase();
+  if (lower === "normal") return true;
+  const parts = lower.split(/\s+/);
+  if (parts.length === 0 || parts.length > 3) return false;
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (
+      (part !== "fill" && part !== "stroke" && part !== "markers") ||
+      seen.has(part)
+    ) {
+      return false;
+    }
+    seen.add(part);
+  }
+  return true;
+}
+
+function isValidSvgFilterValue(rawVal: string): boolean {
+  if (rawVal.toLowerCase() === "none") return true;
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0) return false;
+  return tokens.every(
+    (tok) =>
+      isSafeFragmentUrlCall(tok) ||
+      isValidCssFunctionToken(tok, SVG_FILTER_FUNCTIONS),
+  );
+}
+
+function isValidSvgTransformValue(rawVal: string): boolean {
+  if (rawVal.toLowerCase() === "none") return true;
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0) return false;
+  return tokens.every((tok) =>
+    isValidCssFunctionToken(tok, SVG_TRANSFORM_FUNCTIONS),
+  );
+}
+
+function isValidSvgClipPathValue(rawVal: string): boolean {
+  if (rawVal.toLowerCase() === "none" || isSafeFragmentUrlCall(rawVal)) {
+    return true;
+  }
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0 || tokens.length > 2) {
+    return false;
+  }
+  return tokens.every(
+    (tok) =>
+      SVG_GEOMETRY_BOX_KEYWORDS.has(tok.toLowerCase()) ||
+      isValidCssFunctionToken(tok, SVG_CLIP_PATH_SHAPES),
+  );
+}
+
+function isValidSvgTransformOrigin(rawVal: string): boolean {
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0 || tokens.length > 3) {
+    return false;
+  }
+  return tokens.every(
+    (tok) =>
+      SVG_TRANSFORM_ORIGIN_KEYWORDS.has(tok.toLowerCase()) ||
+      SIGNED_CSS_LENGTH_OR_PCT_RE.test(tok) ||
+      isValidCssLengthMathFunction(tok),
+  );
+}
+
+function isValidSvgTextDecoration(rawVal: string): boolean {
+  if (rawVal.toLowerCase() === "none") return true;
+  const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
+  if (tokens === null || tokens.length === 0) return false;
+  return tokens.every(
+    (tok) =>
+      SVG_TEXT_DECORATION_KEYWORDS.has(tok.toLowerCase()) ||
+      isSupportedCssColorValue(tok),
+  );
+}
 
 const DEFAULT_CURRENT_COLOR_RGBA: readonly [number, number, number, number] = [
   0, 0, 0, 1,
@@ -2021,25 +2437,8 @@ function hasValidCssDeclarationValue(rawVal: string): boolean {
 
 const CSS_IMPORTANT_SUFFIX_RE = /\s*!\s*important\s*$/i;
 
-function evaluateSupportsLeaf(expr: string): boolean {
-  const colonIdx = findTopLevelColonIndex(expr);
-  if (colonIdx <= 0) return false;
-  const rawProp = expr.slice(0, colonIdx).trim();
-  const afterColon = expr.slice(colonIdx + 1).trim();
-  const rawVal = afterColon.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
-  if (CSS_IMPORTANT_SUFFIX_RE.test(rawVal)) return false;
-  if (rawProp.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
-    return false;
-  }
-  if (rawProp.startsWith("--")) {
-    return CUSTOM_PROPERTY_NAME_RE.test(rawProp);
-  }
-  if (rawVal.length === 0) return false;
-  const prop = rawProp.toLowerCase();
-  if (
-    !SVG_CASCADE_PROPERTIES.has(prop) &&
-    !KNOWN_SUPPORTS_PROPERTIES.has(prop)
-  ) {
+function isValidCssPropertyValue(prop: string, rawVal: string): boolean {
+  if (rawVal.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
     return false;
   }
   if (
@@ -2075,10 +2474,28 @@ function evaluateSupportsLeaf(expr: string): boolean {
   if (prop === "stroke-width") {
     return (
       FONT_LENGTH_OR_PCT_RE.test(rawVal) ||
-      (/^\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i.test(rawVal) &&
+      (UNSIGNED_CSS_NUMBER_RE.test(rawVal) &&
         parseStrictCssNumber(rawVal) !== null) ||
       parseCssMathFunctionType(rawVal) !== null
     );
+  }
+  if (prop === "stroke-dashoffset") {
+    return (
+      SIGNED_CSS_LENGTH_OR_PCT_RE.test(rawVal) ||
+      (SIGNED_CSS_NUMBER_RE.test(rawVal) &&
+        parseStrictCssNumber(rawVal) !== null) ||
+      parseCssMathFunctionType(rawVal) !== null
+    );
+  }
+  if (prop === "stroke-miterlimit") {
+    const num = parseStrictCssNumber(rawVal);
+    if (num !== null && num >= 1) {
+      return true;
+    }
+    return parseCssMathFunctionType(rawVal) === "number";
+  }
+  if (prop === "stroke-dasharray") {
+    return isValidSvgStrokeDasharray(rawVal);
   }
   if (prop === "font-size") {
     return isValidFontShorthandSizeToken(rawVal);
@@ -2117,19 +2534,72 @@ function evaluateSupportsLeaf(expr: string): boolean {
       obliqueMatch !== null && FONT_OBLIQUE_ANGLE_RE.test(obliqueMatch[1] ?? "")
     );
   }
+  if (prop === "font-stretch") {
+    if (
+      lowerVal === "normal" ||
+      FONT_STRETCH_SHORTHAND_KEYWORDS.has(lowerVal)
+    ) {
+      return true;
+    }
+    if (rawVal.endsWith("%")) {
+      const pct = parseStrictCssNumber(rawVal.slice(0, -1));
+      return pct !== null && pct > 0;
+    }
+    return false;
+  }
+  if (prop === "font-variant") {
+    const parts = lowerVal.split(/\s+/);
+    return (
+      parts.length > 0 &&
+      parts.every((part) => SVG_FONT_VARIANT_KEYWORDS.has(part))
+    );
+  }
   if (prop === "letter-spacing" || prop === "word-spacing") {
     return (
       lowerVal === "normal" ||
-      /^[+-]?(?:0|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|%))$/i.test(
-        rawVal,
-      ) ||
+      SIGNED_CSS_LENGTH_OR_PCT_RE.test(rawVal) ||
       isValidCssLengthMathFunction(rawVal)
+    );
+  }
+  if (prop === "baseline-shift") {
+    return (
+      lowerVal === "baseline" ||
+      lowerVal === "sub" ||
+      lowerVal === "super" ||
+      SIGNED_CSS_LENGTH_OR_PCT_RE.test(rawVal) ||
+      (SIGNED_CSS_NUMBER_RE.test(rawVal) &&
+        parseStrictCssNumber(rawVal) !== null) ||
+      parseCssMathFunctionType(rawVal) !== null
     );
   }
   if (prop === "font") {
     return (
       FONT_SYSTEM_KEYWORDS.has(lowerVal) || expandFontShorthand(rawVal) !== null
     );
+  }
+  if (SVG_MARKER_PROPERTIES.has(prop)) {
+    return lowerVal === "none" || isSafeFragmentUrlCall(rawVal);
+  }
+  if (prop === "mask") {
+    return lowerVal === "none" || isSafeFragmentUrlCall(rawVal);
+  }
+  if (prop === "clip-path") {
+    return isValidSvgClipPathValue(rawVal);
+  }
+  if (prop === "filter") {
+    return isValidSvgFilterValue(rawVal);
+  }
+  if (prop === "transform") {
+    return isValidSvgTransformValue(rawVal);
+  }
+  if (prop === "transform-origin") {
+    return isValidSvgTransformOrigin(rawVal);
+  }
+  if (prop === "paint-order") {
+    return isValidSvgPaintOrder(rawVal);
+  }
+  if (prop === "text-decoration") {
+    return isValidSvgTextDecoration(rawVal);
   }
   const enumSet = SUPPORTS_ENUM_VALUES.get(prop);
   if (enumSet !== undefined) {
@@ -2142,6 +2612,30 @@ function evaluateSupportsLeaf(expr: string): boolean {
     return parseColorToRgba(rawVal, DEFAULT_CURRENT_COLOR_RGBA) !== null;
   }
   return true;
+}
+
+function evaluateSupportsLeaf(expr: string): boolean {
+  const colonIdx = findTopLevelColonIndex(expr);
+  if (colonIdx <= 0) return false;
+  const rawProp = expr.slice(0, colonIdx).trim();
+  const afterColon = expr.slice(colonIdx + 1).trim();
+  const rawVal = afterColon.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
+  if (CSS_IMPORTANT_SUFFIX_RE.test(rawVal)) return false;
+  if (rawProp.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
+    return false;
+  }
+  if (rawProp.startsWith("--")) {
+    return CUSTOM_PROPERTY_NAME_RE.test(rawProp);
+  }
+  if (rawVal.length === 0) return false;
+  const prop = rawProp.toLowerCase();
+  if (
+    !SVG_CASCADE_PROPERTIES.has(prop) &&
+    !KNOWN_SUPPORTS_PROPERTIES.has(prop)
+  ) {
+    return false;
+  }
+  return isValidCssPropertyValue(prop, rawVal);
 }
 
 function evaluateSupportsFunc(name: string, inner: string): boolean {
@@ -2451,6 +2945,9 @@ function parseCssDeclarations(
     if (CSS_IMPORTANT_SUFFIX_RE.test(rawValue)) {
       important = true;
       rawValue = rawValue.replace(CSS_IMPORTANT_SUFFIX_RE, "").trim();
+      if (CSS_IMPORTANT_SUFFIX_RE.test(rawValue)) {
+        continue;
+      }
     }
     if (rawName.startsWith("--")) {
       if (CUSTOM_PROPERTY_NAME_RE.test(rawName)) {
@@ -2463,16 +2960,20 @@ function parseCssDeclarations(
       }
       continue;
     }
-    if (rawValue.length === 0) continue;
+    if (rawValue.length === 0 || !hasValidCssDeclarationValue(rawValue)) {
+      continue;
+    }
     const lowerName = rawName.toLowerCase();
     if (lowerName === "font") {
       if (/var\(/i.test(rawValue)) {
-        decls.push({
-          name: "font",
-          value: rawValue,
-          important,
-          isCustom: false,
-        });
+        if (hasValidCssVarSyntax(rawValue)) {
+          decls.push({
+            name: "font",
+            value: rawValue,
+            important,
+            isCustom: false,
+          });
+        }
         continue;
       }
       const lowerVal = rawValue.toLowerCase();
@@ -2500,11 +3001,23 @@ function parseCssDeclarations(
       }
       continue;
     }
+    if (SVG_CASCADE_PROPERTIES.has(lowerName)) {
+      if (!isValidCssPropertyValue(lowerName, rawValue)) {
+        continue;
+      }
+      decls.push({
+        name: lowerName,
+        value: rawValue,
+        important,
+        isCustom: false,
+      });
+      continue;
+    }
     if (
-      SVG_CASCADE_PROPERTIES.has(lowerName) ||
-      (preserveOtherInlineProps &&
-        /^[a-z][a-z0-9-]*$/i.test(lowerName) &&
-        !SKIPPED_INLINE_SVG_PROPERTIES.test(lowerName))
+      preserveOtherInlineProps &&
+      /^[a-z][a-z0-9-]*$/i.test(lowerName) &&
+      !SKIPPED_INLINE_SVG_PROPERTIES.test(lowerName) &&
+      (!/var\(/i.test(rawValue) || hasValidCssVarSyntax(rawValue))
     ) {
       decls.push({
         name: lowerName,
