@@ -4598,6 +4598,311 @@ function resolvePropertyValue(
     : colorNormalized;
 }
 
+function encodeCaseSensitiveAttrAlias(attrName: string): string {
+  let out = "data-almetia-csa-";
+  for (let i = 0; i < attrName.length; i += 1) {
+    const ch = attrName[i] ?? "";
+    const code = ch.charCodeAt(0);
+    if (
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 45
+    ) {
+      out += ch;
+    } else if (code >= 65 && code <= 90) {
+      out += `_${ch.toLowerCase()}`;
+    } else {
+      out += `_0${code.toString(16)}_`;
+    }
+  }
+  return out;
+}
+
+function encodeHtmlLowerAttrAlias(lowerAttrName: string): string {
+  let out = "data-almetia-html-";
+  for (let i = 0; i < lowerAttrName.length; i += 1) {
+    const ch = lowerAttrName[i] ?? "";
+    const code = ch.charCodeAt(0);
+    if (
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 45
+    ) {
+      out += ch;
+    } else {
+      out += `_0${code.toString(16)}_`;
+    }
+  }
+  return out;
+}
+
+function findClosingAttributeBracket(
+  selector: string,
+  openIdx: number,
+): number {
+  let quote: string | null = null;
+  let i = openIdx + 1;
+  while (i < selector.length) {
+    const ch = selector[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < selector.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < selector.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "]") {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function rewriteSelectorAttributeAliases(
+  selector: string,
+  queriedExactAttrs: Set<string>,
+  queriedHtmlLowerAttrs: Set<string>,
+  queriedLowerWithUppercase: Set<string>,
+): string {
+  if (!selector.includes("[")) return selector;
+  let out = "";
+  let i = 0;
+  while (i < selector.length) {
+    const ch = selector[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(selector, i);
+      if (closeIdx !== -1) {
+        out += selector.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (ch === "\\" && i + 1 < selector.length) {
+      out += selector.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch !== "[") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const closeIdx = findClosingAttributeBracket(selector, i);
+    if (closeIdx === -1) {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const inner = selector.slice(i + 1, closeIdx);
+    let pos = 0;
+    while (pos < inner.length && /\s/.test(inner[pos] ?? "")) {
+      pos += 1;
+    }
+    if (inner.startsWith("*|", pos)) {
+      pos += 2;
+    } else if (inner[pos] === "|") {
+      pos += 1;
+    }
+    const identStart = pos;
+    let validIdent = true;
+    while (pos < inner.length) {
+      const c = inner[pos] ?? "";
+      if (c === "\\") {
+        const decoded = decodeCssEscapeAt(inner, pos);
+        if (decoded === null) {
+          validIdent = false;
+          break;
+        }
+        pos = decoded.nextIdx;
+        continue;
+      }
+      if (/[A-Za-z0-9_\u00A0-\uFFFF-]/.test(c)) {
+        pos += 1;
+        continue;
+      }
+      break;
+    }
+    const rawIdent = inner.slice(identStart, pos);
+    const rest = inner.slice(pos);
+    const restOk =
+      rest.length === 0 || /^(?:\s*(?:[~|^$*]?=[\s\S]*)?)$/.test(rest);
+    const attrName =
+      validIdent && restOk && rawIdent.length > 0
+        ? unescapeCssIdentifier(rawIdent)
+        : null;
+    if (attrName !== null && attrName.length > 0) {
+      const lowerName = attrName.toLowerCase();
+      queriedHtmlLowerAttrs.add(lowerName);
+      if (/[A-Z]/.test(attrName)) {
+        queriedExactAttrs.add(attrName);
+        queriedLowerWithUppercase.add(lowerName);
+        const csa = encodeCaseSensitiveAttrAlias(attrName);
+        const htmlAlias = encodeHtmlLowerAttrAlias(lowerName);
+        out += `:is([${csa}${rest}], [${htmlAlias}${rest}])`;
+        i = closeIdx + 1;
+        continue;
+      }
+      if (rawIdent.includes("\\")) {
+        out += `[${lowerName}${rest}]`;
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out += selector.slice(i, closeIdx + 1);
+    i = closeIdx + 1;
+  }
+  return out;
+}
+
+function prepareAttrSelectorAliases(
+  svg: CssDomElement,
+  ancestors: readonly CssDomElement[],
+  combinedRules: readonly ParsedCssRule[],
+  ancestorRules: readonly ParsedCssRule[],
+): {
+  readonly combinedRules: readonly ParsedCssRule[];
+  readonly ancestorRules: readonly ParsedCssRule[];
+  readonly cleanup: () => void;
+} {
+  let hasBracket = false;
+  for (const rule of combinedRules) {
+    if (rule.selector.includes("[")) {
+      hasBracket = true;
+      break;
+    }
+  }
+  if (!hasBracket) {
+    for (const rule of ancestorRules) {
+      if (rule.selector.includes("[")) {
+        hasBracket = true;
+        break;
+      }
+    }
+  }
+  if (!hasBracket) {
+    return {
+      combinedRules,
+      ancestorRules,
+      cleanup: () => undefined,
+    };
+  }
+
+  const queriedExactAttrs = new Set<string>();
+  const queriedHtmlLowerAttrs = new Set<string>();
+  const queriedLowerWithUppercase = new Set<string>();
+  const selectorCache = new Map<string, string>();
+  const rewriteRuleList = (
+    list: readonly ParsedCssRule[],
+  ): readonly ParsedCssRule[] => {
+    let anyChanged = false;
+    const mapped = list.map((rule) => {
+      if (!rule.selector.includes("[")) return rule;
+      let rewritten = selectorCache.get(rule.selector);
+      if (rewritten === undefined) {
+        rewritten = rewriteSelectorAttributeAliases(
+          rule.selector,
+          queriedExactAttrs,
+          queriedHtmlLowerAttrs,
+          queriedLowerWithUppercase,
+        );
+        selectorCache.set(rule.selector, rewritten);
+      }
+      if (rewritten === rule.selector) return rule;
+      anyChanged = true;
+      return { ...rule, selector: rewritten };
+    });
+    return anyChanged ? mapped : list;
+  };
+
+  const nextCombinedRules = rewriteRuleList(combinedRules);
+  const nextAncestorRules = rewriteRuleList(ancestorRules);
+
+  const addedTempAttrs: (readonly [CssDomElement, string])[] = [];
+  const addTempAttr = (el: CssDomElement, name: string, value: string) => {
+    if (!el.hasAttribute(name)) {
+      el.setAttribute(name, value);
+      addedTempAttrs.push([el, name]);
+    }
+  };
+
+  const applySvgElAliases = (el: CssDomElement) => {
+    if (queriedExactAttrs.size === 0) return;
+    for (const rawName of el.getAttributeNames()) {
+      const canonical =
+        CANONICAL_SVG_ATTRS.get(rawName.toLowerCase()) ?? rawName;
+      const val = el.getAttribute(rawName) ?? "";
+      if (queriedExactAttrs.has(rawName)) {
+        addTempAttr(el, encodeCaseSensitiveAttrAlias(rawName), val);
+      }
+      if (canonical !== rawName && queriedExactAttrs.has(canonical)) {
+        addTempAttr(el, encodeCaseSensitiveAttrAlias(canonical), val);
+      }
+    }
+  };
+
+  const applyHtmlElAliases = (el: CssDomElement) => {
+    if (queriedHtmlLowerAttrs.size === 0) return;
+    for (const rawName of el.getAttributeNames()) {
+      const lower = rawName.toLowerCase();
+      if (!queriedHtmlLowerAttrs.has(lower)) continue;
+      const val = el.getAttribute(rawName) ?? "";
+      if (queriedLowerWithUppercase.has(lower)) {
+        addTempAttr(el, encodeHtmlLowerAttrAlias(lower), val);
+      }
+      if (rawName !== lower) {
+        addTempAttr(el, lower, val);
+      }
+    }
+  };
+
+  if (queriedExactAttrs.size > 0) {
+    applySvgElAliases(svg);
+    for (const desc of svg.querySelectorAll("*")) {
+      applySvgElAliases(desc);
+    }
+  }
+
+  const visitedHtml = new Set<CssDomElement>();
+  const visitNonSvgContextEl = (el: CssDomElement) => {
+    if (el === svg || visitedHtml.has(el)) return;
+    visitedHtml.add(el);
+    if (el.tagName.toLowerCase() === "svg") {
+      applySvgElAliases(el);
+      return;
+    }
+    applyHtmlElAliases(el);
+  };
+
+  for (const anc of ancestors) {
+    visitNonSvgContextEl(anc);
+    for (const sibling of anc.children) {
+      visitNonSvgContextEl(sibling);
+    }
+  }
+
+  return {
+    combinedRules: nextCombinedRules,
+    ancestorRules: nextAncestorRules,
+    cleanup: () => {
+      for (let idx = addedTempAttrs.length - 1; idx >= 0; idx -= 1) {
+        const entry = addedTempAttrs[idx];
+        if (entry !== undefined) {
+          entry[0].removeAttribute(entry[1]);
+        }
+      }
+    },
+  };
+}
+
 function elementMatchesSelector(el: CssDomElement, selector: string): boolean {
   try {
     return el.matches(selector);
@@ -5610,81 +5915,97 @@ export function resolveInlineSvgMarkupInDocument(
   }
   ancestors.reverse();
 
-  let vars = new Map<string, string>();
-  let inheritedColor: string | null = null;
-  let rootFontSizePx = 16;
-  for (const anc of ancestors) {
-    const ancTag = anc.tagName.toLowerCase();
-    const cascaded = cascadeElementDeclarations(anc, ancestorRules, true);
-    vars = computeElementCustomProperties(vars, cascaded.customProps);
-    if (ancTag === "html" || anc.parentElement === null) {
-      const dynamicFont = expandDynamicFontShorthand(
-        cascaded.svgEntries,
-        vars,
-        true,
-      );
-      const rawRootFontSize = dynamicFont.cleared.has("font-size")
-        ? undefined
-        : (dynamicFont.overrides.get("font-size") ??
-          cascaded.svgProps.get("font-size"));
-      if (rawRootFontSize !== undefined) {
-        const resolvedSize = resolvePropertyValue(
-          rawRootFontSize,
-          "font-size",
-          ancTag,
-          vars,
-          16,
-        );
-        if (resolvedSize !== null) {
-          const parsedRootPx = parseRootFontSizePx(resolvedSize);
-          if (parsedRootPx !== null) {
-            rootFontSizePx = parsedRootPx;
-          }
-        }
-      }
-    }
-    const rawColor = cascaded.svgProps.get("color");
-    if (rawColor !== undefined) {
-      const parentColorRgba =
-        (inheritedColor !== null
-          ? parseColorToRgba(inheritedColor, DEFAULT_CURRENT_COLOR_RGBA)
-          : null) ?? DEFAULT_CURRENT_COLOR_RGBA;
-      const resolved = resolvePropertyValue(
-        rawColor,
-        "color",
-        ancTag,
-        vars,
-        rootFontSizePx,
-        parentColorRgba,
-      );
-      if (resolved !== null) {
-        inheritedColor = normalizeElementColorValue(resolved, inheritedColor);
-      }
-    }
-  }
-
   const cloneNode = svg.cloneNode(true);
   if (!isCssDomElement(cloneNode)) {
     return serializeSvgElementToXml(svg);
   }
+
+  const aliasContext = prepareAttrSelectorAliases(
+    svg,
+    ancestors,
+    combinedRules,
+    ancestorRules,
+  );
   const svgHasText = svg.querySelector("text, tspan") !== null;
   const fallbackCollector: SvgClassFallbackCollector = {
     hasLightText: false,
     pendingShapes: [],
   };
-  resolveSvgTreeRecursive(
-    svg,
-    cloneNode,
-    combinedRules,
-    vars,
-    null,
-    null,
-    inheritedColor,
-    rootFontSizePx,
-    svgHasText,
-    true,
-    fallbackCollector,
-  );
+
+  try {
+    let vars = new Map<string, string>();
+    let inheritedColor: string | null = null;
+    let rootFontSizePx = 16;
+    for (const anc of ancestors) {
+      const ancTag = anc.tagName.toLowerCase();
+      const cascaded = cascadeElementDeclarations(
+        anc,
+        aliasContext.ancestorRules,
+        true,
+      );
+      vars = computeElementCustomProperties(vars, cascaded.customProps);
+      if (ancTag === "html" || anc.parentElement === null) {
+        const dynamicFont = expandDynamicFontShorthand(
+          cascaded.svgEntries,
+          vars,
+          true,
+        );
+        const rawRootFontSize = dynamicFont.cleared.has("font-size")
+          ? undefined
+          : (dynamicFont.overrides.get("font-size") ??
+            cascaded.svgProps.get("font-size"));
+        if (rawRootFontSize !== undefined) {
+          const resolvedSize = resolvePropertyValue(
+            rawRootFontSize,
+            "font-size",
+            ancTag,
+            vars,
+            16,
+          );
+          if (resolvedSize !== null) {
+            const parsedRootPx = parseRootFontSizePx(resolvedSize);
+            if (parsedRootPx !== null) {
+              rootFontSizePx = parsedRootPx;
+            }
+          }
+        }
+      }
+      const rawColor = cascaded.svgProps.get("color");
+      if (rawColor !== undefined) {
+        const parentColorRgba =
+          (inheritedColor !== null
+            ? parseColorToRgba(inheritedColor, DEFAULT_CURRENT_COLOR_RGBA)
+            : null) ?? DEFAULT_CURRENT_COLOR_RGBA;
+        const resolved = resolvePropertyValue(
+          rawColor,
+          "color",
+          ancTag,
+          vars,
+          rootFontSizePx,
+          parentColorRgba,
+        );
+        if (resolved !== null) {
+          inheritedColor = normalizeElementColorValue(resolved, inheritedColor);
+        }
+      }
+    }
+
+    resolveSvgTreeRecursive(
+      svg,
+      cloneNode,
+      aliasContext.combinedRules,
+      vars,
+      null,
+      null,
+      inheritedColor,
+      rootFontSizePx,
+      svgHasText,
+      true,
+      fallbackCollector,
+    );
+  } finally {
+    aliasContext.cleanup();
+  }
   if (!fallbackCollector.hasLightText) {
     for (const shape of fallbackCollector.pendingShapes) {
       shape.props.set("fill", "#f3f4f6");

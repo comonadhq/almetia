@@ -1517,4 +1517,57 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 500, 100)).toEqual([22, 163, 74]);
     expect(readPixelRgb(decoded, 700, 100)).toEqual([255, 0, 0]);
   });
+
+  test("matches camelCase SVG attribute selectors and case-insensitive HTML ancestor attribute selectors", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100" viewBox="0 0 160 100">`,
+      `<style>`,
+      `svg[viewBox] > rect.presence { fill: blue; }`,
+      `svg[viewBox="0 0 160 100"] > rect.exact { fill: #16a34a; }`,
+      `svg[viewBox="0 0 10 10"] > rect.mismatch { fill: #16a34a; }`,
+      `svg[viewbox] > rect.wrongcase { fill: #16a34a; }`,
+      `</style>`,
+      `<rect class="presence" x="0" y="0" width="40" height="100" fill="red"/>`,
+      `<rect class="exact" x="40" y="0" width="40" height="100" fill="red"/>`,
+      `<rect class="mismatch" x="80" y="0" width="40" height="100" fill="red"/>`,
+      `<rect class="wrongcase" x="120" y="0" width="40" height="100" fill="red"/>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 40, 100)).toEqual([0, 0, 255]);
+    expect(readPixelRgb(decoded, 120, 100)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 200, 100)).toEqual([255, 0, 0]);
+    expect(readPixelRgb(decoded, 280, 100)).toEqual([255, 0, 0]);
+
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const html = `<!doctype html><html><head><style>div[data-Theme="light"] svg[viewBox] > rect { fill: #2563eb; }</style></head><body><div data-Theme="light"><svg xmlns="http://www.w3.org/2000/svg" width="160" height="100" viewBox="0 0 160 100"><rect width="160" height="100" fill="red"/></svg></div></body></html>`;
+    const { document } = parseHTML(html);
+    const svgEl = document.querySelector("svg");
+    const divEl = document.querySelector("div");
+    expect(svgEl).not.toBeNull();
+    expect(divEl).not.toBeNull();
+    if (svgEl === null || divEl === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svgEl,
+      parsePageSvgStylesheets(document),
+    );
+    expect(resolved).toContain("fill: #2563eb");
+    expect(resolved).not.toContain("data-almetia-");
+    expect(
+      svgEl
+        .getAttributeNames()
+        .some((n: string) => n.startsWith("data-almetia-")),
+    ).toBe(false);
+    expect(
+      divEl
+        .getAttributeNames()
+        .some((n: string) => n.startsWith("data-almetia-")),
+    ).toBe(false);
+  });
 });
