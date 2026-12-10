@@ -1693,6 +1693,31 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       text: `~~~ts\n![photo](${nonInterruptingMediaRef})\n~~~`,
     });
 
+    for (const setextIndentedCode of [
+      [
+        "Heading",
+        "====",
+        "    ~~~ts",
+        `    ![in](${nonInterruptingMediaRef})`,
+        "    ~~~",
+      ].join("\n"),
+      ["Heading", "-", `    ![in](${nonInterruptingMediaRef})`].join("\n"),
+      [
+        "10. Heading",
+        "    ====",
+        `        ![in](${nonInterruptingMediaRef})`,
+      ].join("\n"),
+    ]) {
+      const projected = projectMarkdownToReaderText(setextIndentedCode);
+      expect(projected.media).toEqual([]);
+      expect(projected.blocks.at(-1)?.kind).toBe("code");
+    }
+
+    const lazySetextThenIndented = projectMarkdownToReaderText(
+      ["- item", "Heading", "====", "    code"].join("\n"),
+    );
+    expect(lazySetextThenIndented.blocks.at(-1)?.kind).toBe("paragraph");
+
     const listSetextThenContinuationFence = projectMarkdownToReaderText(
       [
         "10. Heading",

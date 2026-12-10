@@ -2204,6 +2204,8 @@ export function projectMarkdownToReaderText(
     );
     return (
       trimmedLine.length === 0 ||
+      (containerState.leaf.kind !== "paragraph" &&
+        indent >= effectiveIndent + 4) ||
       isHorizontalRule(trimmedLine) ||
       (indent <= effectiveIndent + 3 &&
         (parseFenceOpener(trimmedLine) !== null ||
