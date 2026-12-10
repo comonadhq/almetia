@@ -347,4 +347,32 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 40, 100)).toEqual([255, 255, 255]);
     expect(readPixelRgb(decoded, 240, 100)).toEqual([146, 177, 245]);
   });
+
+  test("ignores style elements whose media attribute targets print or dark color scheme", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const { document } = parseHTML(`<!doctype html><html><head>
+      <style>.box { fill: #2563eb; }</style>
+      <style media="print">svg { display: none; }</style>
+      <style media="(prefers-color-scheme: dark)">.box { fill: #000000; }</style>
+    </head><body>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">
+        <style media="print">.box { fill: #ff0000; }</style>
+        <rect class="box" x="10" y="10" width="180" height="80" />
+      </svg>
+    </body></html>`);
+    const svg = document.querySelector("svg");
+    expect(svg).not.toBeNull();
+    if (svg === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svg,
+      parsePageSvgStylesheets(document),
+    );
+    const result = await rasterizeInlineSvgToPng(resolved);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 200, 100)).toEqual([37, 99, 235]);
+  });
 });

@@ -1040,6 +1040,14 @@ function hasSvgAncestor(el: CssDomElement): boolean {
   return false;
 }
 
+function isStyleElementApplicable(styleEl: CssDomElement): boolean {
+  const mediaAttr = (styleEl.getAttribute("media") ?? "").trim();
+  if (mediaAttr.length > 0 && !shouldIncludeMediaQuery(mediaAttr)) {
+    return false;
+  }
+  return true;
+}
+
 export function parsePageSvgStylesheets(
   document: CssDomDocument,
 ): ParsedSvgStylesheet {
@@ -1048,6 +1056,7 @@ export function parsePageSvgStylesheets(
   for (const styleEl of document.querySelectorAll("style")) {
     if (remaining <= 0) break;
     if (hasSvgAncestor(styleEl)) continue;
+    if (!isStyleElementApplicable(styleEl)) continue;
     const text = styleEl.textContent ?? "";
     if (text.length === 0) continue;
     const slice = text.slice(0, remaining);
@@ -1912,6 +1921,7 @@ export function resolveInlineSvgMarkupInDocument(
   let localRemaining = MAX_CSS_INPUT_CHARS;
   for (const styleEl of svg.querySelectorAll("style")) {
     if (localRemaining <= 0) break;
+    if (!isStyleElementApplicable(styleEl)) continue;
     const text = styleEl.textContent ?? "";
     if (text.length === 0) continue;
     const slice = text.slice(0, localRemaining);
