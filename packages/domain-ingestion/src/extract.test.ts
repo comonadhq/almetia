@@ -7007,13 +7007,76 @@ describe("@almetia/domain-ingestion", () => {
       html: buildArticle(`
         <dl class="glossary">
           <dt>Author</dt><dd>Current User</dd>
-          <dt>Date</dt><dd><time datetime="2026-12-10">2026-12-10</time></dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">Dec 10</time></dd>
           <dt>Share</dt><dd><button>Copy link</button></dd>
         </dl>
       `),
     });
     expect(glossaryWithTimeDoc.author).toBeNull();
+    expect(glossaryWithTimeDoc.markdown).toContain("Current User");
+    expect(glossaryWithTimeDoc.markdown).toContain("Dec 10");
+    expect(glossaryWithTimeDoc.sanitizedHtml).toContain("Current User");
+    expect(glossaryWithTimeDoc.sanitizedHtml).toContain("Dec 10");
     expect(glossaryWithTimeDoc.markdown).not.toContain("Copy link");
+
+    const dataGlossaryDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-data-glossary",
+      html: buildArticle(`
+        <dl data-glossary>
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">Dec 10</time></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(dataGlossaryDoc.author).toBeNull();
+    expect(dataGlossaryDoc.markdown).toContain("Current User");
+    expect(dataGlossaryDoc.markdown).toContain("Dec 10");
+    expect(dataGlossaryDoc.sanitizedHtml).toContain("Current User");
+    expect(dataGlossaryDoc.sanitizedHtml).toContain("Dec 10");
+    expect(dataGlossaryDoc.markdown).not.toContain("Copy link");
+
+    const dataKindSchemaDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-data-kind",
+      html: buildArticle(`
+        <dl data-kind="schema">
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">Dec 10</time></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(dataKindSchemaDoc.author).toBeNull();
+    expect(dataKindSchemaDoc.markdown).toContain("Current User");
+    expect(dataKindSchemaDoc.markdown).toContain("Dec 10");
+    expect(dataKindSchemaDoc.markdown).not.toContain("Copy link");
+
+    const hiddenTimeShareDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-hidden-time",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Share</dt><dd><button aria-label="Copy link"><time hidden></time></button></dd>
+        </dl>
+      `),
+    });
+    expect(hiddenTimeShareDoc.author).toBeNull();
+    expect(hiddenTimeShareDoc.markdown).toContain("Current User");
+    expect(hiddenTimeShareDoc.sanitizedHtml).toContain("Current User");
+    expect(hiddenTimeShareDoc.markdown).not.toContain("Copy link");
+
+    const hiddenAvatarDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-hidden-avatar",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd><img hidden src="https://docs.example/a.png" width="20" height="20" alt="" /> Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(hiddenAvatarDoc.author).toBeNull();
+    expect(hiddenAvatarDoc.markdown).toContain("Current User");
+    expect(hiddenAvatarDoc.markdown).not.toContain("Copy link");
 
     const glossaryWithIconDoc = await extractHtml({
       url: "https://docs.example/queue-reference-glossary-icon",

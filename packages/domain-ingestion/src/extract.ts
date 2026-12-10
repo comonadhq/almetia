@@ -5928,11 +5928,25 @@ const METADATA_CONTAINER_MARKER_RE =
 function elementMatchesMarkerPattern(
   el: CleanupDomElement,
   pattern: RegExp,
+  includeDataAttrs: boolean,
 ): boolean {
   for (const attr of ["role", "aria-label", "class", "id"]) {
     const val = el.getAttribute(attr);
     if (val !== null && pattern.test(val)) {
       return true;
+    }
+  }
+  if (includeDataAttrs) {
+    for (const attr of el.getAttributeNames()) {
+      const lowerAttr = attr.toLowerCase();
+      if (!lowerAttr.startsWith("data-")) continue;
+      if (pattern.test(lowerAttr.slice(5))) {
+        return true;
+      }
+      const val = el.getAttribute(attr);
+      if (val !== null && pattern.test(val)) {
+        return true;
+      }
     }
   }
   return false;
@@ -5941,7 +5955,7 @@ function elementMatchesMarkerPattern(
 function hasContentGlossaryMarker(dl: CleanupDomElement): boolean {
   let cursor: CleanupDomElement | null = dl;
   while (cursor !== null) {
-    if (elementMatchesMarkerPattern(cursor, CONTENT_DL_MARKER_RE)) {
+    if (elementMatchesMarkerPattern(cursor, CONTENT_DL_MARKER_RE, true)) {
       return true;
     }
     const parent: CleanupDomElement | null = cursor.parentElement;
@@ -5962,7 +5976,9 @@ function hasContentGlossaryMarker(dl: CleanupDomElement): boolean {
 function hasMetadataContainerMarker(dl: CleanupDomElement): boolean {
   let cursor: CleanupDomElement | null = dl;
   for (let depth = 0; cursor !== null && depth < 3; depth += 1) {
-    if (elementMatchesMarkerPattern(cursor, METADATA_CONTAINER_MARKER_RE)) {
+    if (
+      elementMatchesMarkerPattern(cursor, METADATA_CONTAINER_MARKER_RE, false)
+    ) {
       return true;
     }
     const parent: CleanupDomElement | null = cursor.parentElement;
@@ -5971,6 +5987,73 @@ function hasMetadataContainerMarker(dl: CleanupDomElement): boolean {
       break;
     }
     cursor = parent;
+  }
+  return false;
+}
+
+function isVisuallyHiddenElementWithin(
+  el: CleanupDomElement,
+  stopEl: CleanupDomElement,
+): boolean {
+  let cursor: CleanupDomElement | null = el;
+  while (cursor !== null && cursor !== stopEl) {
+    if (cursor.hasAttribute("hidden")) {
+      return true;
+    }
+    const style = cursor.getAttribute("style");
+    if (style !== null && style.trim().length > 0) {
+      let displayVal: string | null = null;
+      let visibilityVal: string | null = null;
+      for (const decl of splitInlineCssDeclarations(style)) {
+        const lowerName = decl.name.toLowerCase();
+        const lowerVal = decl.value.trim().toLowerCase();
+        if (lowerName === "display") displayVal = lowerVal;
+        else if (lowerName === "visibility") visibilityVal = lowerVal;
+      }
+      if (
+        displayVal === "none" ||
+        visibilityVal === "hidden" ||
+        visibilityVal === "collapse"
+      ) {
+        return true;
+      }
+    }
+    const parent: CleanupDomElement | null = cursor.parentElement;
+    cursor = parent;
+  }
+  return false;
+}
+
+function hasVisibleDateTimeElement(dd: CleanupDomElement): boolean {
+  for (const timeEl of dd.querySelectorAll("time")) {
+    if (isVisuallyHiddenElementWithin(timeEl, dd)) continue;
+    let hiddenOrInteractive = false;
+    let cursor: CleanupDomElement | null = timeEl;
+    while (cursor !== null && cursor !== dd) {
+      if (
+        cursor.getAttribute("aria-hidden") === "true" ||
+        cursor.tagName.toLowerCase() === "button"
+      ) {
+        hiddenOrInteractive = true;
+        break;
+      }
+      const parent: CleanupDomElement | null = cursor.parentElement;
+      cursor = parent;
+    }
+    if (hiddenOrInteractive) continue;
+    const visibleText = inspectDdContent(timeEl, false).visibleText;
+    if (visibleText.length > 0 && isLikelyDateMetadataText(visibleText)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasVisibleAvatarImg(dd: CleanupDomElement): boolean {
+  for (const img of dd.querySelectorAll("img")) {
+    if (!isVisuallyHiddenElementWithin(img, dd)) {
+      return true;
+    }
   }
   return false;
 }
@@ -6083,14 +6166,14 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
         if (isShareControlDd(dd, isShareGroup)) {
           hasShareDd = true;
         }
-        if (dd.querySelector("time") !== null && isMetaDd) {
+        if (!isShareGroup && isMetaDd && hasVisibleDateTimeElement(dd)) {
           hasTimeSignal = true;
           hasAuthorOrDateSignal = true;
         }
         if ((isAuthorGroup || isDateGroup) && isMetaDd && !isEmptyDd(dd)) {
           hasAuthorOrDateSignal = true;
           if (isAuthorGroup) {
-            if (dd.querySelector("img") !== null) {
+            if (hasVisibleAvatarImg(dd)) {
               hasAuthorAvatarSignal = true;
             }
             const visible = inspectDdContent(dd, false).visibleText;
