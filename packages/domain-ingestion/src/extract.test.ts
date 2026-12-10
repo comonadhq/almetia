@@ -5026,4 +5026,32 @@ describe("@almetia/domain-ingestion", () => {
       "An RFC 3339 timestamp recorded in UTC when the snapshot was signed by the ingestion pipeline.",
     );
   });
+
+  test("preserves inline SVGs whose attributes contain HTML-escaped ampersand or less-than characters [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Comparison charts</title></head>
+        <body>
+          <article>
+            <h1>Comparison charts</h1>
+            <p>Each inline diagram below uses HTML entities inside aria-label attributes and text nodes so XML serialization must escape them cleanly before rasterization.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Costs &amp; benefits">
+              <rect width="100" height="50" fill="#2563eb" />
+            </svg>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Values &lt; 5">
+              <rect width="100" height="50" fill="#16a34a" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/comparison",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(2);
+    expect(doc.markdown).toContain("![Costs & benefits](");
+    expect(doc.markdown).toContain("![Values \\< 5](");
+  });
 });

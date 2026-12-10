@@ -448,4 +448,35 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 300, 100)).toEqual([99, 99, 99]);
     expect(readPixelRgb(decoded, 500, 100)).toEqual([255, 0, 255]);
   });
+
+  test("XML-escapes attributes and text and preserves camelCase SVG elements when rasterizing inline SVGs", async () => {
+    const ampersandSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50" aria-label="Costs &amp; benefits">`,
+      `<defs><linearGradient id="g1" x1="0" y1="0" x2="100" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2563eb" /><stop offset="100%" stop-color="#16a34a" /></linearGradient></defs>`,
+      `<rect width="100" height="50" fill="url(#g1)" />`,
+      `<text x="10" y="30" fill="#ffffff" font-size="14">A &amp; B</text>`,
+      `</svg>`,
+    ].join("");
+    const ltSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50" aria-label="Values &lt; 5">`,
+      `<rect width="100" height="50" fill="#2563eb" />`,
+      `<text x="10" y="30" fill="#ffffff" font-size="14">x &lt; 5</text>`,
+      `</svg>`,
+    ].join("");
+
+    const ampersandResult = await rasterizeInlineSvgToPng(ampersandSvg);
+    expect(ampersandResult).not.toBeNull();
+    if (ampersandResult !== null) {
+      const decoded = decodeRgbaPng(ampersandResult.bytes);
+      expect(readPixelRgb(decoded, 0, 2)).toEqual([37, 99, 235]);
+      expect(readPixelRgb(decoded, 199, 2)).toEqual([22, 163, 74]);
+    }
+
+    const ltResult = await rasterizeInlineSvgToPng(ltSvg);
+    expect(ltResult).not.toBeNull();
+    if (ltResult !== null) {
+      const decoded = decodeRgbaPng(ltResult.bytes);
+      expect(readPixelRgb(decoded, 4, 2)).toEqual([37, 99, 235]);
+    }
+  });
 });

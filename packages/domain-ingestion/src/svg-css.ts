@@ -1131,10 +1131,20 @@ function parseStylesheetText(
   };
 }
 
+export interface CssDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly childNodes?: Iterable<CssDomNode>;
+  getAttribute?(name: string): string | null;
+  getAttributeNames?(): readonly string[];
+}
+
 export interface CssDomElement {
   readonly tagName: string;
   readonly parentElement: CssDomElement | null;
   readonly children: Iterable<CssDomElement>;
+  readonly childNodes: Iterable<CssDomNode>;
   readonly outerHTML: string;
   textContent: string | null;
   getAttribute(name: string): string | null;
@@ -2284,6 +2294,225 @@ function resolveSvgTreeRecursive(
   }
 }
 
+const XML_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]*$/;
+
+const CANONICAL_SVG_TAGS = new Map<string, string>([
+  ["clippath", "clipPath"],
+  ["feblend", "feBlend"],
+  ["fecolormatrix", "feColorMatrix"],
+  ["fecomponenttransfer", "feComponentTransfer"],
+  ["fecomposite", "feComposite"],
+  ["feconvolvematrix", "feConvolveMatrix"],
+  ["fediffuselighting", "feDiffuseLighting"],
+  ["fedisplacementmap", "feDisplacementMap"],
+  ["fedistantlight", "feDistantLight"],
+  ["fedropshadow", "feDropShadow"],
+  ["feflood", "feFlood"],
+  ["fefunca", "feFuncA"],
+  ["fefuncb", "feFuncB"],
+  ["fefuncg", "feFuncG"],
+  ["fefuncr", "feFuncR"],
+  ["fegaussianblur", "feGaussianBlur"],
+  ["femerge", "feMerge"],
+  ["femergenode", "feMergeNode"],
+  ["femorphology", "feMorphology"],
+  ["feoffset", "feOffset"],
+  ["fepointlight", "fePointLight"],
+  ["fespecularlighting", "feSpecularLighting"],
+  ["fespotlight", "feSpotLight"],
+  ["fetile", "feTile"],
+  ["feturbulence", "feTurbulence"],
+  ["lineargradient", "linearGradient"],
+  ["radialgradient", "radialGradient"],
+  ["textpath", "textPath"],
+]);
+
+const CANONICAL_SVG_ATTRS = new Map<string, string>([
+  ["basefrequency", "baseFrequency"],
+  ["clippathunits", "clipPathUnits"],
+  ["diffuseconstant", "diffuseConstant"],
+  ["edgemode", "edgeMode"],
+  ["filterunits", "filterUnits"],
+  ["gradienttransform", "gradientTransform"],
+  ["gradientunits", "gradientUnits"],
+  ["kernelmatrix", "kernelMatrix"],
+  ["lengthadjust", "lengthAdjust"],
+  ["markerheight", "markerHeight"],
+  ["markerunits", "markerUnits"],
+  ["markerwidth", "markerWidth"],
+  ["maskcontentunits", "maskContentUnits"],
+  ["maskunits", "maskUnits"],
+  ["numoctaves", "numOctaves"],
+  ["pathlength", "pathLength"],
+  ["patterncontentunits", "patternContentUnits"],
+  ["patterntransform", "patternTransform"],
+  ["patternunits", "patternUnits"],
+  ["preservealpha", "preserveAlpha"],
+  ["preserveaspectratio", "preserveAspectRatio"],
+  ["primitiveunits", "primitiveUnits"],
+  ["refx", "refX"],
+  ["refy", "refY"],
+  ["specularconstant", "specularConstant"],
+  ["specularexponent", "specularExponent"],
+  ["spreadmethod", "spreadMethod"],
+  ["startoffset", "startOffset"],
+  ["stddeviation", "stdDeviation"],
+  ["surfacescale", "surfaceScale"],
+  ["tablevalues", "tableValues"],
+  ["textlength", "textLength"],
+  ["viewbox", "viewBox"],
+  ["xchannelselector", "xChannelSelector"],
+  ["ychannelselector", "yChannelSelector"],
+]);
+
+function stripIllegalXmlChars(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (
+      code <= 0x08 ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0xfffe ||
+      code === 0xffff
+    ) {
+      continue;
+    }
+    out += raw[i] ?? "";
+  }
+  return out;
+}
+
+function escapeXmlText(raw: string): string {
+  return stripIllegalXmlChars(raw)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escapeXmlAttr(raw: string): string {
+  return escapeXmlText(raw).replace(/"/g, "&quot;");
+}
+
+function canonicalizeSvgTagName(rawTag: string): string {
+  const lower = rawTag.toLowerCase();
+  const mapped = CANONICAL_SVG_TAGS.get(lower);
+  if (mapped !== undefined) return mapped;
+  if (rawTag !== rawTag.toUpperCase() && rawTag !== lower) {
+    return rawTag;
+  }
+  return lower;
+}
+
+function canonicalizeSvgAttrName(rawAttr: string): string {
+  const lower = rawAttr.toLowerCase();
+  const mapped = CANONICAL_SVG_ATTRS.get(lower);
+  if (mapped !== undefined) return mapped;
+  if (rawAttr !== rawAttr.toUpperCase() && rawAttr !== lower) {
+    return rawAttr;
+  }
+  return lower;
+}
+
+function subtreeUsesXlinkPrefix(root: CssDomElement): boolean {
+  const checkEl = (el: CssDomElement): boolean => {
+    for (const name of el.getAttributeNames()) {
+      if (name.toLowerCase().startsWith("xlink:")) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (checkEl(root)) return true;
+  for (const desc of root.querySelectorAll("*")) {
+    if (checkEl(desc)) return true;
+  }
+  return false;
+}
+
+function serializeSvgNodeRecursive(
+  node: CssDomNode,
+  declaredPrefixes: ReadonlySet<string>,
+  autoDeclareXlink: boolean,
+): string {
+  if (node.nodeType === 3) {
+    return escapeXmlText(node.nodeValue ?? "");
+  }
+  if (node.nodeType !== 1 || node.tagName === undefined) {
+    return "";
+  }
+  const tagName = canonicalizeSvgTagName(node.tagName);
+  if (!XML_NAME_RE.test(tagName)) {
+    return "";
+  }
+
+  const nextPrefixes = new Set(declaredPrefixes);
+  const rawNames = node.getAttributeNames?.() ?? [];
+  for (const name of rawNames) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("xmlns:")) {
+      const prefix = lower.slice("xmlns:".length);
+      if (prefix.length > 0) {
+        nextPrefixes.add(prefix);
+      }
+    }
+  }
+  if (autoDeclareXlink) {
+    nextPrefixes.add("xlink");
+  }
+
+  const emittedAttrs = new Set<string>();
+  const attrParts: string[] = [];
+  for (const rawName of rawNames) {
+    const attrName = canonicalizeSvgAttrName(rawName);
+    if (!XML_NAME_RE.test(attrName)) continue;
+    const colonIndex = attrName.indexOf(":");
+    if (colonIndex >= 0) {
+      const prefix = attrName.slice(0, colonIndex).toLowerCase();
+      if (prefix !== "xml" && prefix !== "xmlns" && !nextPrefixes.has(prefix)) {
+        continue;
+      }
+    }
+    if (emittedAttrs.has(attrName)) continue;
+    emittedAttrs.add(attrName);
+    const val = node.getAttribute?.(rawName) ?? "";
+    attrParts.push(`${attrName}="${escapeXmlAttr(val)}"`);
+  }
+  if (autoDeclareXlink && !emittedAttrs.has("xmlns:xlink")) {
+    attrParts.push(`xmlns:xlink="http://www.w3.org/1999/xlink"`);
+  }
+
+  let childrenXml = "";
+  if (node.childNodes !== undefined) {
+    for (const child of node.childNodes) {
+      childrenXml += serializeSvgNodeRecursive(child, nextPrefixes, false);
+    }
+  }
+
+  const openTag =
+    attrParts.length > 0 ? `<${tagName} ${attrParts.join(" ")}` : `<${tagName}`;
+  return childrenXml.length === 0
+    ? `${openTag} />`
+    : `${openTag}>${childrenXml}</${tagName}>`;
+}
+
+export function serializeSvgElementToXml(svg: CssDomElement): string {
+  const needsXlink =
+    !svg.hasAttribute("xmlns:xlink") && subtreeUsesXlinkPrefix(svg);
+  return serializeSvgNodeRecursive(
+    {
+      nodeType: 1,
+      tagName: svg.tagName,
+      childNodes: svg.childNodes,
+      getAttribute: (name) => svg.getAttribute(name),
+      getAttributeNames: () => svg.getAttributeNames(),
+    },
+    new Set(["xml", "xmlns"]),
+    needsXlink,
+  );
+}
+
 function isCssDomElement(node: unknown): node is CssDomElement {
   return (
     typeof node === "object" &&
@@ -2291,6 +2520,7 @@ function isCssDomElement(node: unknown): node is CssDomElement {
     "outerHTML" in node &&
     "tagName" in node &&
     "children" in node &&
+    "childNodes" in node &&
     "querySelectorAll" in node
   );
 }
@@ -2362,7 +2592,7 @@ export function resolveInlineSvgMarkupInDocument(
 
   const cloneNode = svg.cloneNode(true);
   if (!isCssDomElement(cloneNode)) {
-    return svg.outerHTML;
+    return serializeSvgElementToXml(svg);
   }
   const svgHasText = svg.querySelector("text, tspan") !== null;
   resolveSvgTreeRecursive(
@@ -2383,5 +2613,5 @@ export function resolveInlineSvgMarkupInDocument(
   for (const styleEl of styleNodes) {
     styleEl.remove();
   }
-  return cloneNode.outerHTML;
+  return serializeSvgElementToXml(cloneNode);
 }

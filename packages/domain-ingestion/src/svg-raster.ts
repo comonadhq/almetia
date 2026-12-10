@@ -13,6 +13,7 @@ import {
   resolveInlineSvgMarkupInDocument,
   SAFE_FRAGMENT_REF_RE,
   sanitizeSvgCssText,
+  serializeSvgElementToXml,
 } from "./svg-css";
 
 const MAX_RAW_SVG_BYTES = 512 * 1024;
@@ -359,7 +360,7 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
   svg.setAttribute("height", String(normalizedHeight));
 
   return {
-    svgMarkup: svg.outerHTML,
+    svgMarkup: serializeSvgElementToXml(svg),
     width: normalizedWidth,
     height: normalizedHeight,
   };
