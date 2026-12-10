@@ -861,4 +861,31 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 900, 100)).toEqual([37, 99, 235]);
     expect(readPixelRgb(decoded, 1100, 100)).toEqual([22, 163, 74]);
   });
+
+  test("resolves all CSS Color 4 named colors inside color-mix() and @supports", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100" width="400" height="100">`,
+      `<style>`,
+      `.mix-hotpink { fill: color-mix(in srgb, hotpink, blue); }`,
+      `.sup-mix { fill: #123456; }`,
+      `@supports (fill: color-mix(in srgb, hotpink, blue)) { .sup-mix { fill: #aabbcc; } }`,
+      `.mix-rebecca { fill: color-mix(in srgb, rebeccapurple, coral); }`,
+      `.direct-rebecca { fill: rebeccapurple; }`,
+      `</style>`,
+      `<rect class="mix-hotpink" fill="#123456" x="0" y="0" width="100" height="100" />`,
+      `<rect class="sup-mix" x="100" y="0" width="100" height="100" />`,
+      `<rect class="mix-rebecca" x="200" y="0" width="100" height="100" />`,
+      `<rect class="direct-rebecca" x="300" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([128, 53, 218]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([0xaa, 0xbb, 0xcc]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([179, 89, 117]);
+    expect(readPixelRgb(decoded, 700, 100)).toEqual([102, 51, 153]);
+  });
 });
