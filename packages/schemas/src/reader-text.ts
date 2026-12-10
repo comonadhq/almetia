@@ -4094,6 +4094,9 @@ interface LegacyWindowBlock {
   readonly forceListItemFences: boolean;
 }
 
+const MAY_HAVE_MARKDOWN_SYNTAX_RE =
+  /[*_`[\]~\\#>$<&]|^[ \t]*(?:[-*+]|\d+[.)])[ \t]/;
+
 function matchBlockTextForward(
   plainText: string,
   cursor: number,
@@ -4128,9 +4131,10 @@ function matchBlockTextForward(
       plainBlock.startsWith(trimmedLeadingNl) ||
       (trimmedLeadingNl.startsWith("- ") &&
         plainBlock.startsWith(trimmedLeadingNl.slice(2))) ||
-      flattenSingleLineBreaksWithOffsets(plainBlock).flattened.startsWith(
-        trimmedLeadingNl,
-      )
+      (plainBlock.includes("\n") &&
+        flattenSingleLineBreaksWithOffsets(plainBlock).flattened.startsWith(
+          trimmedLeadingNl,
+        ))
     ) {
       return plainEnd;
     }
@@ -4140,9 +4144,11 @@ function matchBlockTextForward(
     plainBlock === trimmedLeadingNl ||
     (trimmedLeadingNl.startsWith("- ") &&
       plainBlock === trimmedLeadingNl.slice(2)) ||
-    flattenSingleLineBreaksWithOffsets(plainBlock).flattened ===
-      trimmedLeadingNl ||
-    projectMarkdownToReaderText(plainBlock).plainText === trimmedLeadingNl
+    (plainBlock.includes("\n") &&
+      flattenSingleLineBreaksWithOffsets(plainBlock).flattened ===
+        trimmedLeadingNl) ||
+    (MAY_HAVE_MARKDOWN_SYNTAX_RE.test(plainBlock) &&
+      projectMarkdownToReaderText(plainBlock).plainText === trimmedLeadingNl)
   ) {
     return plainEnd;
   }
@@ -4181,9 +4187,10 @@ function matchBlockTextBackward(
   if (allowPrefixTruncation) {
     if (
       plainBlock.endsWith(trimmedLeadingNl) ||
-      flattenSingleLineBreaksWithOffsets(plainBlock).flattened.endsWith(
-        trimmedLeadingNl,
-      )
+      (plainBlock.includes("\n") &&
+        flattenSingleLineBreaksWithOffsets(plainBlock).flattened.endsWith(
+          trimmedLeadingNl,
+        ))
     ) {
       return plainStart;
     }
@@ -4193,9 +4200,11 @@ function matchBlockTextBackward(
     plainBlock === trimmedLeadingNl ||
     (trimmedLeadingNl.startsWith("- ") &&
       plainBlock === trimmedLeadingNl.slice(2)) ||
-    flattenSingleLineBreaksWithOffsets(plainBlock).flattened ===
-      trimmedLeadingNl ||
-    projectMarkdownToReaderText(plainBlock).plainText === trimmedLeadingNl
+    (plainBlock.includes("\n") &&
+      flattenSingleLineBreaksWithOffsets(plainBlock).flattened ===
+        trimmedLeadingNl) ||
+    (MAY_HAVE_MARKDOWN_SYNTAX_RE.test(plainBlock) &&
+      projectMarkdownToReaderText(plainBlock).plainText === trimmedLeadingNl)
   ) {
     return plainStart;
   }
@@ -4345,13 +4354,21 @@ function collectAlignedOpenerApplySets(
     if (occurrences.length === 0) {
       continue;
     }
-    occurrences.sort(
-      (a, b) =>
-        Math.abs(a - expectedSeedOffset) - Math.abs(b - expectedSeedOffset),
-    );
-    const limit = Math.min(32, occurrences.length);
+    occurrences.sort((a, b) => {
+      const aLeft = a <= expectedSeedOffset;
+      const bLeft = b <= expectedSeedOffset;
+      if (aLeft !== bLeft) {
+        return aLeft ? -1 : 1;
+      }
+      return (
+        Math.abs(a - expectedSeedOffset) - Math.abs(b - expectedSeedOffset)
+      );
+    });
 
-    for (let occIdx = 0; occIdx < limit; occIdx += 1) {
+    for (let occIdx = 0; occIdx < occurrences.length; occIdx += 1) {
+      if (alignedSets.length >= 32) {
+        break;
+      }
       const occStart = occurrences[occIdx];
       if (occStart === undefined) {
         continue;

@@ -3720,6 +3720,80 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const decoyPre =
+      "A repeated preface with the same word sequence in every passage.";
+    const decoyPost =
+      "A repeated afterword with the same word sequence in every passage.";
+    const earlyShifters = Array.from(
+      { length: 50 },
+      (_, i) => `- ~~~${"z".repeat(68)}${i}\n  x\n  ~~~`,
+    );
+    const decoyPassage = [
+      decoyPre,
+      "Intro words",
+      "False middle",
+      "echo hello",
+      "const world = 1;",
+      decoyPost,
+    ].join("\n\n");
+    const decoyShiftedDoc = projectMarkdownToReaderText(
+      [
+        ...earlyShifters,
+        decoyPre,
+        "Intro words",
+        "\\~\\~\\~sh",
+        "\\~tag1",
+        "\\~tag2",
+        "\\~tag3",
+        "\\~\\~\\~sh",
+        "\\~tag5",
+        "\\~tag6",
+        "- ~~~sh\n  echo hello\n  ~~~",
+        "- ~~~ts\n  const world = 1;\n  ~~~",
+        decoyPost,
+        ...Array<string>(38).fill(decoyPassage),
+      ].join("\n\n"),
+    );
+    const decoyShiftedAnchor = {
+      snapshotId: SNAPSHOT_V1,
+      exact:
+        "Intro words\n\n~~~sh\n\n~tag1\n\n~tag2\n\n~tag3\n\n~~~sh\n\n~tag5\n\n~tag6\n\n~~~sh\n\necho hello\n\n\n- ~~~ts\n  const world = 1;",
+      prefix: " with the same word sequence in every passage.\n\n",
+      suffix: "\n\nA repeated afterword with the same word sequen",
+      startOffset: 4056,
+      endOffset: 4164,
+    };
+    const decoyShiftedIndex = createHighlightResolutionIndex(
+      decoyShiftedDoc.plainText,
+    );
+    const decoyResolved = resolveHighlightAnchor(
+      decoyShiftedDoc.plainText,
+      decoyShiftedAnchor,
+      SNAPSHOT_V1,
+    );
+    const decoyResolvedIdx = resolveHighlightAnchor(
+      decoyShiftedDoc.plainText,
+      decoyShiftedAnchor,
+      SNAPSHOT_V1,
+      decoyShiftedIndex,
+    );
+    expect(decoyResolved.status).toBe("reanchored");
+    expect(decoyResolvedIdx).toEqual(decoyResolved);
+    if (decoyResolved.status !== "unanchored") {
+      expect(decoyResolved.startOffset).toBe(216);
+      expect(decoyResolved.endOffset).toBe(306);
+      expect(decoyResolved.exact).toBe(
+        "Intro words\n\n~~~sh\n\n~tag1\n\n~tag2\n\n~tag3\n\n~~~sh\n\n~tag5\n\n~tag6\n\necho hello\n\nconst world = 1;",
+      );
+    }
+    expect(
+      resolveHighlightAnchor(
+        decoyShiftedDoc.plainText,
+        decoyShiftedAnchor,
+        SNAPSHOT_V2,
+      ).status,
+    ).toBe("unanchored");
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
