@@ -5940,4 +5940,44 @@ describe("@almetia/domain-ingestion", () => {
     );
     expect(laterDoc.markdown).not.toContain("Copy link");
   });
+
+  test("preserves identity transforms beside decorative canvases while stripping non-zero transforms [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Identity Transform Canvas Sibling</title></head>
+        <body>
+          <article>
+            <h1>Identity Transform Canvas Sibling</h1>
+            <p>First article paragraph introducing timing metrics beside an illustrative canvas.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translateY(0)">Latency in milliseconds</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translate(0px, 0%) scale(1) rotate(0deg)">Throughput in ops</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:matrix(1, 0, 0, 1, 0, 0)">Memory footprint</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translateY(-50%)">Floating Badge</span>
+            </div>
+            <p>Closing paragraph confirming identity transforms stay intact while shifted badges are removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/identity-transform-canvas",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency in milliseconds");
+    expect(doc.sanitizedHtml).toContain("Latency in milliseconds");
+    expect(doc.markdown).toContain("Throughput in ops");
+    expect(doc.markdown).toContain("Memory footprint");
+    expect(doc.markdown).not.toContain("Floating Badge");
+  });
 });

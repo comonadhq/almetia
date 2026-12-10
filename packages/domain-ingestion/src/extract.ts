@@ -4249,6 +4249,157 @@ function expandInsetOverlayDeclarations(
 const CSS_ZERO_OFFSET_RE =
   /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|cqw|cqh|cqi|cqb|cqmin|cqmax|%)?$/i;
 
+const CSS_ZERO_ANGLE_OR_LENGTH_RE =
+  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|cqw|cqh|cqi|cqb|cqmin|cqmax|%|deg|rad|grad|turn)?$/i;
+
+const CSS_STRICT_NUM_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
+
+const CSS_VALID_TRANSFORM_FN_NAMES = new Set([
+  "translate",
+  "translatex",
+  "translatey",
+  "translatez",
+  "translate3d",
+  "scale",
+  "scalex",
+  "scaley",
+  "scalez",
+  "scale3d",
+  "rotate",
+  "rotatex",
+  "rotatey",
+  "rotatez",
+  "rotate3d",
+  "skew",
+  "skewx",
+  "skewy",
+  "matrix",
+  "matrix3d",
+  "perspective",
+]);
+
+function isCssUnitScaleToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("%")) {
+    const numStr = trimmed.slice(0, -1);
+    return (
+      CSS_STRICT_NUM_RE.test(numStr) &&
+      Math.abs(Number.parseFloat(numStr) - 100) < 1e-9
+    );
+  }
+  return (
+    CSS_STRICT_NUM_RE.test(trimmed) &&
+    Math.abs(Number.parseFloat(trimmed) - 1) < 1e-9
+  );
+}
+
+function isIdentityTransformFn(name: string, rawArgs: string): boolean {
+  const args = rawArgs
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (args.length === 0) return true;
+  if (
+    name === "translate" ||
+    name === "translatex" ||
+    name === "translatey" ||
+    name === "translatez" ||
+    name === "translate3d" ||
+    name === "rotate" ||
+    name === "rotatex" ||
+    name === "rotatey" ||
+    name === "rotatez" ||
+    name === "skew" ||
+    name === "skewx" ||
+    name === "skewy"
+  ) {
+    return args.every((arg) => CSS_ZERO_ANGLE_OR_LENGTH_RE.test(arg));
+  }
+  if (name === "rotate3d") {
+    const angle = args[3];
+    return (
+      args.length === 4 &&
+      angle !== undefined &&
+      CSS_ZERO_ANGLE_OR_LENGTH_RE.test(angle)
+    );
+  }
+  if (
+    name === "scale" ||
+    name === "scalex" ||
+    name === "scaley" ||
+    name === "scalez" ||
+    name === "scale3d"
+  ) {
+    return args.every((arg) => isCssUnitScaleToken(arg));
+  }
+  if (name === "matrix") {
+    if (args.length !== 6) return false;
+    const expected = [1, 0, 0, 1, 0, 0];
+    return args.every(
+      (arg, idx) =>
+        CSS_STRICT_NUM_RE.test(arg) &&
+        Math.abs(Number.parseFloat(arg) - (expected[idx] ?? 0)) < 1e-9,
+    );
+  }
+  if (name === "matrix3d") {
+    if (args.length !== 16) return false;
+    const expected = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    return args.every(
+      (arg, idx) =>
+        CSS_STRICT_NUM_RE.test(arg) &&
+        Math.abs(Number.parseFloat(arg) - (expected[idx] ?? 0)) < 1e-9,
+    );
+  }
+  if (name === "perspective") {
+    return args.length === 1 && args[0] === "none";
+  }
+  return false;
+}
+
+function isNoopTransformValue(rawTransform: string): boolean {
+  const trimmed = rawTransform.trim().toLowerCase();
+  if (trimmed.length === 0 || CSS_NOOP_STYLE_KEYWORDS.has(trimmed)) {
+    return true;
+  }
+  let pos = 0;
+  let allIdentity = true;
+  let fnCount = 0;
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && /\s/.test(trimmed[pos] ?? "")) {
+      pos += 1;
+    }
+    if (pos >= trimmed.length) break;
+    const rest = trimmed.slice(pos);
+    const fnMatch = /^([a-z][a-z0-9-]*)\(/.exec(rest);
+    if (fnMatch === null) return true;
+    const fnName = fnMatch[1] ?? "";
+    if (!CSS_VALID_TRANSFORM_FN_NAMES.has(fnName)) return true;
+    const openIdx = pos + fnMatch[0].length - 1;
+    let depth = 0;
+    let endIdx = -1;
+    for (let i = openIdx; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx === -1) return true;
+    const inner = trimmed.slice(openIdx + 1, endIdx);
+    if (!isIdentityTransformFn(fnName, inner)) {
+      allIdentity = false;
+    }
+    fnCount += 1;
+    pos = endIdx + 1;
+  }
+  return fnCount === 0 || allIdentity;
+}
+
 function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
   if (rawStyle === null || rawStyle.trim().length === 0) return false;
   const effective = new Map<
@@ -4281,7 +4432,7 @@ function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
   }
 
   const effTransform = effective.get("transform")?.value ?? null;
-  if (effTransform !== null && !CSS_NOOP_STYLE_KEYWORDS.has(effTransform)) {
+  if (effTransform !== null && !isNoopTransformValue(effTransform)) {
     return true;
   }
 
