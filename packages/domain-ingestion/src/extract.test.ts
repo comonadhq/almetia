@@ -5731,4 +5731,84 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("ActiveRight");
     expect(doc.markdown).not.toContain("Active");
   });
+
+  test("respects inline CSS width and height overrides when classifying tiny icons vs captioned figures in dl elements [criterion:BUG-178-2]", async () => {
+    const cssUpscaledImgHtml = `<!doctype html>
+      <html>
+        <head><title>CSS Sized Figure In DL</title></head>
+        <body>
+          <article>
+            <h1>CSS Sized Figure In DL</h1>
+            <p>First article paragraph describing the system taxonomy and domain boundaries in detail.</p>
+            <p>Second article paragraph pointing readers to the visual taxonomy figure below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <img src="https://assets.example/taxonomy.png" alt="Taxonomy figure" width="40" height="40" style="width:240px;height:100px" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const imgDoc = await extractHtml({
+      url: "https://docs.example/css-sized-dl-img",
+      html: cssUpscaledImgHtml,
+    });
+    expect(imgDoc.markdown).toContain("Taxonomy");
+    expect(imgDoc.markdown).toContain("https://assets.example/taxonomy.png");
+    expect(imgDoc.markdown).not.toContain("Copy link");
+
+    const pctSizedImgHtml = `<!doctype html>
+      <html>
+        <head><title>Percent Sized Figure In DL</title></head>
+        <body>
+          <article>
+            <h1>Percent Sized Figure In DL</h1>
+            <p>First article paragraph describing responsive figures rendered inside definition lists.</p>
+            <p>Second article paragraph concluding the layout note before the diagram below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Layout <img src="https://assets.example/layout.png" alt="Layout figure" width="40" height="40" style="width:100%;height:auto" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const pctDoc = await extractHtml({
+      url: "https://docs.example/pct-sized-dl-img",
+      html: pctSizedImgHtml,
+    });
+    expect(pctDoc.markdown).toContain("Layout");
+    expect(pctDoc.markdown).toContain("https://assets.example/layout.png");
+    expect(pctDoc.markdown).not.toContain("Copy link");
+
+    const cssTinyAvatarHtml = `<!doctype html>
+      <html>
+        <head><title>CSS Sized Avatar Footer</title></head>
+        <body>
+          <article>
+            <h1>CSS Sized Avatar Footer</h1>
+            <p>First article paragraph explaining footer author avatars styled with inline dimensions.</p>
+            <p>Second article paragraph finishing the essay before the author metadata bar.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd><img src="https://cdn.example/avatar.png" width="40" height="40" style="width:24px;height:24px" alt="" /> Ada Reader</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const avatarDoc = await extractHtml({
+      url: "https://essays.example/css-avatar-footer",
+      html: cssTinyAvatarHtml,
+    });
+    expect(avatarDoc.author).toBe("Ada Reader");
+    expect(avatarDoc.markdown).not.toContain("Ada Reader");
+    expect(avatarDoc.markdown).not.toContain("Copy link");
+  });
 });

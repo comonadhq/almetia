@@ -4607,17 +4607,90 @@ function parsePositiveHtmlDimension(
   return Number.isFinite(num) && num > 0 ? num : null;
 }
 
+function parseInlineCssPxLength(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "0") return 0;
+  const match =
+    /^((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(px|rem|em|pt|pc|cm|mm|in|q)$/i.exec(
+      trimmed,
+    );
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  if (!Number.isFinite(num) || num < 0) return null;
+  const unit = (match[2] ?? "px").toLowerCase();
+  if (unit === "rem" || unit === "em") return num * 16;
+  if (unit === "pt") return num * (4 / 3);
+  if (unit === "pc") return num * 16;
+  if (unit === "in") return num * 96;
+  if (unit === "cm") return num * (96 / 2.54);
+  if (unit === "mm") return num * (96 / 25.4);
+  if (unit === "q") return num * (96 / 101.6);
+  return num;
+}
+
 function isTinyIconOrAvatarMediaNode(
   node: CleanupDomNode,
   tag: string,
 ): boolean {
   if (tag !== "img" && tag !== "svg") return false;
   const maxDim = tag === "svg" ? 32 : 48;
-  const width = parsePositiveHtmlDimension(node.getAttribute?.("width"));
-  const height = parsePositiveHtmlDimension(node.getAttribute?.("height"));
+  let width = parsePositiveHtmlDimension(node.getAttribute?.("width"));
+  let height = parsePositiveHtmlDimension(node.getAttribute?.("height"));
+
+  const rawStyle = node.getAttribute?.("style") ?? "";
+  if (rawStyle.trim().length > 0) {
+    const effective = new Map<
+      string,
+      { readonly value: string; readonly important: boolean }
+    >();
+    for (const decl of splitInlineCssDeclarations(rawStyle)) {
+      const prev = effective.get(decl.name);
+      if (prev !== undefined && prev.important && !decl.important) {
+        continue;
+      }
+      effective.set(decl.name, {
+        value: decl.value.toLowerCase(),
+        important: decl.important,
+      });
+    }
+    const cssWidthVal =
+      effective.get("inline-size")?.value ?? effective.get("width")?.value;
+    if (cssWidthVal !== undefined) {
+      const px = parseInlineCssPxLength(cssWidthVal);
+      if (px === null || px > maxDim) return false;
+      width = px;
+    }
+    const cssHeightVal =
+      effective.get("block-size")?.value ?? effective.get("height")?.value;
+    if (cssHeightVal !== undefined) {
+      const px = parseInlineCssPxLength(cssHeightVal);
+      if (px === null || px > maxDim) return false;
+      height = px;
+    }
+    for (const minProp of [
+      "min-width",
+      "min-height",
+      "min-inline-size",
+      "min-block-size",
+    ]) {
+      const minVal = effective.get(minProp)?.value;
+      if (
+        minVal === undefined ||
+        minVal === "0" ||
+        CSS_NOOP_STYLE_KEYWORDS.has(minVal)
+      ) {
+        continue;
+      }
+      const px = parseInlineCssPxLength(minVal);
+      if (px === null || px > maxDim) return false;
+    }
+  }
+
   if (
     width !== null &&
     height !== null &&
+    width > 0 &&
+    height > 0 &&
     width <= maxDim &&
     height <= maxDim
   ) {
