@@ -291,11 +291,17 @@ interface CssDeclaration {
   readonly isCustom: boolean;
 }
 
+interface LayerTreeNode {
+  readonly rank: number;
+  nextChildRank: number;
+  readonly children: Map<string, LayerTreeNode>;
+}
+
 interface ParsedCssRule {
   readonly selector: string;
   readonly specificity: readonly [number, number, number];
   readonly order: number;
-  readonly unlayered: boolean;
+  readonly layerPath: readonly number[] | null;
   readonly declarations: readonly CssDeclaration[];
   readonly hasAncestorRelevantProp: boolean;
 }
@@ -304,17 +310,20 @@ export interface ParsedSvgStylesheet {
   readonly rules: readonly ParsedCssRule[];
   readonly ancestorRules: readonly ParsedCssRule[];
   readonly nextOrder: number;
+  readonly layerTree: LayerTreeNode;
 }
 
 interface CssParseState {
   readonly rules: ParsedCssRule[];
   nextOrder: number;
+  readonly layerTree: LayerTreeNode;
+  nextAnonLayerId: number;
 }
 
 interface CascadePriority {
   readonly important: boolean;
   readonly inline: boolean;
-  readonly unlayered: boolean;
+  readonly layerPath: readonly number[] | null;
   readonly specificity: readonly [number, number, number];
   readonly order: number;
 }
@@ -322,6 +331,74 @@ interface CascadePriority {
 interface CascadedValue {
   readonly value: string;
   readonly priority: CascadePriority;
+}
+
+function createLayerTreeRoot(): LayerTreeNode {
+  return { rank: 0, nextChildRank: 0, children: new Map() };
+}
+
+function cloneLayerTree(node: LayerTreeNode): LayerTreeNode {
+  const children = new Map<string, LayerTreeNode>();
+  for (const [key, child] of node.children.entries()) {
+    children.set(key, cloneLayerTree(child));
+  }
+  return {
+    rank: node.rank,
+    nextChildRank: node.nextChildRank,
+    children,
+  };
+}
+
+function registerLayerPath(
+  state: CssParseState,
+  prefixNames: readonly string[],
+  rawName: string,
+): {
+  readonly pathNames: readonly string[];
+  readonly pathRanks: readonly number[];
+} {
+  const trimmed = rawName.trim();
+  const segments =
+    trimmed.length > 0
+      ? trimmed
+          .split(".")
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0)
+      : [`\0anon-${String(state.nextAnonLayerId++)}`];
+  const fullNames = [...prefixNames, ...segments];
+  const pathRanks: number[] = [];
+  let cursor = state.layerTree;
+  for (const segment of fullNames) {
+    let child = cursor.children.get(segment);
+    if (child === undefined) {
+      child = {
+        rank: cursor.nextChildRank,
+        nextChildRank: 0,
+        children: new Map(),
+      };
+      cursor.nextChildRank += 1;
+      cursor.children.set(segment, child);
+    }
+    pathRanks.push(child.rank);
+    cursor = child;
+  }
+  return { pathNames: fullNames, pathRanks };
+}
+
+function compareLayerPaths(
+  a: readonly number[] | null,
+  b: readonly number[] | null,
+): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  const shared = Math.min(a.length, b.length);
+  for (let i = 0; i < shared; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av - bv;
+  }
+  return b.length - a.length;
 }
 
 function compareCascadePriority(
@@ -334,11 +411,9 @@ function compareCascadePriority(
   if (candidate.inline !== current.inline) {
     return candidate.inline ? 1 : -1;
   }
-  if (candidate.unlayered !== current.unlayered) {
-    if (candidate.important) {
-      return candidate.unlayered ? -1 : 1;
-    }
-    return candidate.unlayered ? 1 : -1;
+  const layerCmp = compareLayerPaths(candidate.layerPath, current.layerPath);
+  if (layerCmp !== 0) {
+    return candidate.important ? -layerCmp : layerCmp;
   }
   for (let idx = 0; idx < 3; idx += 1) {
     const c = candidate.specificity[idx] ?? 0;
@@ -888,7 +963,8 @@ function findNextRuleDelimiter(input: string, start: number): number {
 function parseCssBlock(
   css: string,
   state: CssParseState,
-  unlayered: boolean,
+  layerPath: readonly number[] | null,
+  layerPrefixNames: readonly string[],
   depth: number,
   parentSelectors: readonly string[] = [],
 ): void {
@@ -911,6 +987,15 @@ function parseCssBlock(
     const delimChar = css[delimIdx];
 
     if (delimChar === ";") {
+      const layerStmt = /^@layer\s+([\s\S]+)$/i.exec(header);
+      if (layerStmt !== null) {
+        const names = splitTopLevelCssList(layerStmt[1] ?? "", ",");
+        for (const name of names) {
+          if (name.trim().length > 0) {
+            registerLayerPath(state, layerPrefixNames, name);
+          }
+        }
+      }
       pos = delimIdx + 1;
       continue;
     }
@@ -934,17 +1019,39 @@ function parseCssBlock(
       }
       if (atName === "media") {
         if (shouldIncludeMediaQuery(prelude)) {
-          parseCssBlock(body, state, unlayered, depth + 1, parentSelectors);
+          parseCssBlock(
+            body,
+            state,
+            layerPath,
+            layerPrefixNames,
+            depth + 1,
+            parentSelectors,
+          );
         }
         continue;
       }
       if (atName === "layer") {
-        parseCssBlock(body, state, false, depth + 1, parentSelectors);
+        const registered = registerLayerPath(state, layerPrefixNames, prelude);
+        parseCssBlock(
+          body,
+          state,
+          registered.pathRanks,
+          registered.pathNames,
+          depth + 1,
+          parentSelectors,
+        );
         continue;
       }
       if (atName === "supports") {
         if (!/^not\s*\(/i.test(prelude)) {
-          parseCssBlock(body, state, unlayered, depth + 1, parentSelectors);
+          parseCssBlock(
+            body,
+            state,
+            layerPath,
+            layerPrefixNames,
+            depth + 1,
+            parentSelectors,
+          );
         }
         continue;
       }
@@ -977,7 +1084,7 @@ function parseCssBlock(
           selector,
           specificity: computeSelectorSpecificity(selector),
           order: state.nextOrder,
-          unlayered,
+          layerPath,
           declarations,
           hasAncestorRelevantProp,
         });
@@ -985,7 +1092,14 @@ function parseCssBlock(
       }
     }
     if (body.includes("{")) {
-      parseCssBlock(body, state, unlayered, depth + 1, selectors);
+      parseCssBlock(
+        body,
+        state,
+        layerPath,
+        layerPrefixNames,
+        depth + 1,
+        selectors,
+      );
     }
   }
 }
@@ -993,16 +1107,27 @@ function parseCssBlock(
 function parseStylesheetText(
   cssText: string,
   startOrder: number,
+  initialLayerTree?: LayerTreeNode,
 ): ParsedSvgStylesheet {
-  const state: CssParseState = { rules: [], nextOrder: startOrder };
+  const layerTree =
+    initialLayerTree !== undefined
+      ? cloneLayerTree(initialLayerTree)
+      : createLayerTreeRoot();
+  const state: CssParseState = {
+    rules: [],
+    nextOrder: startOrder,
+    layerTree,
+    nextAnonLayerId: 0,
+  };
   const stripped = stripCssCommentsPreservingStrings(
     cssText.slice(0, MAX_CSS_INPUT_CHARS),
   );
-  parseCssBlock(stripped, state, true, 0);
+  parseCssBlock(stripped, state, null, [], 0);
   return {
     rules: state.rules,
     ancestorRules: state.rules.filter((rule) => rule.hasAncestorRelevantProp),
     nextOrder: state.nextOrder,
+    layerTree: state.layerTree,
   };
 }
 
@@ -1064,7 +1189,12 @@ export function parsePageSvgStylesheets(
     remaining -= slice.length;
   }
   if (chunks.length === 0) {
-    return { rules: [], ancestorRules: [], nextOrder: 0 };
+    return {
+      rules: [],
+      ancestorRules: [],
+      nextOrder: 0,
+      layerTree: createLayerTreeRoot(),
+    };
   }
   return parseStylesheetText(chunks.join("\n"), 0);
 }
@@ -1694,7 +1824,7 @@ function cascadeElementDeclarations(
       recordDecl(decl, {
         important: decl.important,
         inline: false,
-        unlayered: rule.unlayered,
+        layerPath: rule.layerPath,
         specificity: rule.specificity,
         order: rule.order,
       });
@@ -1712,7 +1842,7 @@ function cascadeElementDeclarations(
       recordDecl(decl, {
         important: decl.important,
         inline: true,
-        unlayered: true,
+        layerPath: null,
         specificity: [0, 0, 0],
         order: inlineOrder,
       });
@@ -1930,8 +2060,17 @@ export function resolveInlineSvgMarkupInDocument(
   }
   const localSheet =
     localCssChunks.length > 0
-      ? parseStylesheetText(localCssChunks.join("\n"), pageStylesheet.nextOrder)
-      : { rules: [], ancestorRules: [], nextOrder: pageStylesheet.nextOrder };
+      ? parseStylesheetText(
+          localCssChunks.join("\n"),
+          pageStylesheet.nextOrder,
+          pageStylesheet.layerTree,
+        )
+      : {
+          rules: [],
+          ancestorRules: [],
+          nextOrder: pageStylesheet.nextOrder,
+          layerTree: pageStylesheet.layerTree,
+        };
 
   const combinedRules =
     localSheet.rules.length > 0
