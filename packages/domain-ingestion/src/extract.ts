@@ -4754,10 +4754,59 @@ function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
   return { changed, fallbackAuthor };
 }
 
+function escapeLinkedomAttributesForHtmlSerialization(root: {
+  querySelectorAll(selector: string): Iterable<{
+    getAttributeNames(): readonly string[];
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+  }>;
+}): void {
+  for (const el of root.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      const val = el.getAttribute(name);
+      if (val !== null && val.includes("&")) {
+        el.setAttribute(name, val.replace(/&/g, "&amp;"));
+      }
+    }
+  }
+}
+
+function stripUntrustedInternalMediaFromDocument(root: {
+  querySelectorAll(selector: string): Iterable<{
+    getAttributeNames(): readonly string[];
+    getAttribute(name: string): string | null;
+    removeAttribute(name: string): void;
+  }>;
+}): boolean {
+  let removed = false;
+  for (const el of root.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "data-almetia-media" ||
+        lower === "data-almetia-retry-url"
+      ) {
+        el.removeAttribute(name);
+        removed = true;
+        continue;
+      }
+      if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
+        const val = el.getAttribute(name) ?? "";
+        if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
+          el.removeAttribute(name);
+          removed = true;
+        }
+      }
+    }
+  }
+  return removed;
+}
+
 async function normalizeHtmlImagesForDefuddle(
   html: string,
   baseUrl: string,
   preferredUploadedUrls?: ReadonlySet<string>,
+  stripUntrustedInternalMedia = false,
 ): Promise<{
   readonly html: string;
   readonly effectiveBaseUrl: string;
@@ -4765,6 +4814,7 @@ async function normalizeHtmlImagesForDefuddle(
 }> {
   const embeddedByPlaceholder = new Map<string, ExtractedEmbeddedMedia>();
   if (
+    !stripUntrustedInternalMedia &&
     !/<img\b/i.test(html) &&
     !/<base\b/i.test(html) &&
     !/<svg\b/i.test(html) &&
@@ -4777,6 +4827,12 @@ async function normalizeHtmlImagesForDefuddle(
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
   let changed = false;
+  if (
+    stripUntrustedInternalMedia &&
+    stripUntrustedInternalMediaFromDocument(document)
+  ) {
+    changed = true;
+  }
   if (stripDecorativeCanvasOverlays(document)) {
     changed = true;
   }
@@ -5020,7 +5076,7 @@ async function normalizeHtmlImagesForDefuddle(
     if (item.svg.parentElement === null) continue;
     const replacement = document.createElement("img");
     replacement.setAttribute("src", item.placeholderUri);
-    replacement.setAttribute("alt", item.altText);
+    replacement.setAttribute("alt", item.altText.replace(/&/g, "&amp;"));
     const figureParent = item.svg.parentElement;
     const isCaptionlessSoleSvgFigure =
       figureParent !== null &&
@@ -5039,6 +5095,10 @@ async function normalizeHtmlImagesForDefuddle(
     changed = true;
   }
 
+  if (changed) {
+    escapeLinkedomAttributesForHtmlSerialization(document);
+  }
+
   return {
     html: changed ? document.toString() : html,
     effectiveBaseUrl,
@@ -5050,12 +5110,18 @@ async function runDefuddle(
   html: string,
   url: string,
   preferredUploadedUrls?: ReadonlySet<string>,
+  stripUntrustedInternalMedia = false,
 ) {
   const {
     html: normalizedHtml,
     effectiveBaseUrl,
     embeddedByPlaceholder,
-  } = await normalizeHtmlImagesForDefuddle(html, url, preferredUploadedUrls);
+  } = await normalizeHtmlImagesForDefuddle(
+    html,
+    url,
+    preferredUploadedUrls,
+    stripUntrustedInternalMedia,
+  );
   const result = await Defuddle(normalizedHtml, url, {
     separateMarkdown: true,
   });
@@ -5125,29 +5191,6 @@ const UNTRUSTED_DOM_URL_ATTRS = new Set([
   "xlink:href",
 ]);
 
-function stripUntrustedInternalMediaFromDom(html: string): string {
-  const { document } = parseHTML(html);
-  for (const el of document.querySelectorAll("*")) {
-    for (const name of el.getAttributeNames()) {
-      const lower = name.toLowerCase();
-      if (
-        lower === "data-almetia-media" ||
-        lower === "data-almetia-retry-url"
-      ) {
-        el.removeAttribute(name);
-        continue;
-      }
-      if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
-        const val = el.getAttribute(name) ?? "";
-        if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
-          el.removeAttribute(name);
-        }
-      }
-    }
-  }
-  return document.toString();
-}
-
 function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
   if (html.trim().length === 0) return html;
   const { document } = parseHTML(
@@ -5155,6 +5198,7 @@ function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
   );
   const body = document.body;
   if (body === null) return "";
+  let changed = false;
   const elementsToRemove: { remove(): void }[] = [];
   for (const el of body.querySelectorAll("*")) {
     let removedImgSource = false;
@@ -5166,12 +5210,14 @@ function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
       ) {
         el.removeAttribute(name);
         removedImgSource = true;
+        changed = true;
         continue;
       }
       if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
         const val = el.getAttribute(name) ?? "";
         if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
           el.removeAttribute(name);
+          changed = true;
           if (lower === "src") {
             removedImgSource = true;
           }
@@ -5188,9 +5234,13 @@ function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
       elementsToRemove.push(el);
     }
   }
+  if (!changed) {
+    return html;
+  }
   for (const el of elementsToRemove) {
     el.remove();
   }
+  escapeLinkedomAttributesForHtmlSerialization(body);
   return body.innerHTML.trim();
 }
 
@@ -5323,7 +5373,6 @@ export async function extractHtml(
   parsedUrl.password = "";
   const extractionBaseUrl = parsedUrl.href;
   const canonicalUrl = canonicalizeUrl(extractionBaseUrl);
-  const cleanedDom = stripUntrustedInternalMediaFromDom(input.html);
 
   const uploadedEntries = input.uploadedMedia ?? [];
   const preferredUploadedUrls = new Set<string>();
@@ -5338,9 +5387,10 @@ export async function extractHtml(
   }
 
   const extracted = await runDefuddle(
-    cleanedDom,
+    input.html,
     extractionBaseUrl,
     preferredUploadedUrls.size > 0 ? preferredUploadedUrls : undefined,
+    true,
   );
 
   let markdown = stripUntrustedMediaRefsFromMarkdown(extracted.markdown);

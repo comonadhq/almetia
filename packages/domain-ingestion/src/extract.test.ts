@@ -5067,6 +5067,31 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("![Values \\< 5](");
   });
 
+  test("does not double-decode literal HTML entities in inline SVG aria-label during extractHtml [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Entity preservation</title></head>
+        <body>
+          <article>
+            <h1>Entity preservation</h1>
+            <p>Client HTML extraction must preserve literal entity strings inside inline SVG labels without double-decoding them during DOM preprocessing.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Values &amp;lt; 5">
+              <rect width="100" height="50" fill="#2563eb" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/entities",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(1);
+    expect(doc.markdown).toContain("![Values &amp;lt; 5](");
+    expect(doc.sanitizedHtml).toContain('alt="Values &amp;lt; 5"');
+  });
+
   test("preserves body API field definition lists containing time elements without overwriting article author [criterion:BUG-178-2]", async () => {
     const html = `<!doctype html>
       <html>
