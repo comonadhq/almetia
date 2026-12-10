@@ -5394,4 +5394,40 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("Share");
     expect(doc.markdown).not.toContain("Copy link");
   });
+
+  test("ignores semicolons inside quoted CSS strings or parentheses when detecting canvas overlay position styles [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Quoted Canvas Style</title></head>
+        <body>
+          <article>
+            <h1>Quoted Canvas Style</h1>
+            <p>First article paragraph explaining how decorative canvas backgrounds can appear next to ordinary content blocks.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="--foo:&quot;example;left:0;end&quot;">
+                <span>Inter</span><span>operability</span>
+              </div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="--bar:'a;position:absolute;b'; left: 0">
+                <span>Overlay</span><span>Badge</span>
+              </div>
+            </div>
+            <p>Closing paragraph confirming that non-overlay prose survives while real positioned overlays are removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/quoted-canvas-style",
+      html,
+    });
+
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.sanitizedHtml).toContain("Interoperability");
+    expect(doc.markdown).not.toContain("OverlayBadge");
+    expect(doc.markdown).not.toContain("Overlay");
+  });
 });

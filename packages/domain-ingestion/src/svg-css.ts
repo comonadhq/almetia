@@ -1776,11 +1776,7 @@ function stripTrailingInjectedDeclarations(value: string): string {
   return (parts[0] ?? "").trim();
 }
 
-function parseCssDeclarations(
-  rawBlock: string,
-  preserveOtherInlineProps = false,
-): readonly CssDeclaration[] {
-  const decls: CssDeclaration[] = [];
+function splitCssDeclarationSegments(rawBlock: string): string[] {
   let start = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
@@ -1795,7 +1791,9 @@ function parseCssDeclarations(
         i += 1;
         continue;
       }
-      if (ch === quote) quote = null;
+      if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") {
+        quote = null;
+      }
       continue;
     }
     if (ch === "\\" && i + 1 < rawBlock.length) {
@@ -1837,6 +1835,37 @@ function parseCssDeclarations(
   if (braceDepth === 0 && start < rawBlock.length) {
     segments.push(rawBlock.slice(start));
   }
+  return segments;
+}
+
+export function splitInlineCssDeclarations(
+  rawStyle: string,
+): readonly (readonly [string, string])[] {
+  const cleaned = stripCssCommentsPreservingStrings(rawStyle);
+  const segments = splitCssDeclarationSegments(cleaned);
+  const out: (readonly [string, string])[] = [];
+  for (const entry of segments) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
+    const val = trimmed
+      .slice(colonIdx + 1)
+      .replace(/\s*!important\s*$/i, "")
+      .trim();
+    if (prop.length === 0 || val.length === 0) continue;
+    out.push([prop, val]);
+  }
+  return out;
+}
+
+function parseCssDeclarations(
+  rawBlock: string,
+  preserveOtherInlineProps = false,
+): readonly CssDeclaration[] {
+  const decls: CssDeclaration[] = [];
+  const segments = splitCssDeclarationSegments(rawBlock);
 
   for (const entry of segments) {
     const trimmed = entry.trim();

@@ -37,6 +37,7 @@ import {
   type CssDomElement,
   parsePageSvgStylesheets,
   resolveInlineSvgMarkupInDocument,
+  splitInlineCssDeclarations,
 } from "./svg-css";
 import {
   humanizeSvgAltText,
@@ -4113,17 +4114,8 @@ const OVERLAY_POSITION_STYLE_PROPERTIES = new Set([
 
 function hasInlineOverlayPositionStyle(rawStyle: string | null): boolean {
   if (rawStyle === null || rawStyle.trim().length === 0) return false;
-  const cleaned = rawStyle.replace(/\/\*[\s\S]*?\*\//g, "");
-  for (const decl of cleaned.split(";")) {
-    const colonIdx = decl.indexOf(":");
-    if (colonIdx <= 0) continue;
-    const prop = decl.slice(0, colonIdx).trim().toLowerCase();
-    const val = decl
-      .slice(colonIdx + 1)
-      .replace(/\s*!important\s*$/i, "")
-      .trim()
-      .toLowerCase();
-    if (val.length === 0) continue;
+  for (const [prop, rawVal] of splitInlineCssDeclarations(rawStyle)) {
+    const val = rawVal.toLowerCase();
     if (prop === "position" && (val === "absolute" || val === "fixed")) {
       return true;
     }
