@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "specs": ["formal/ingestion-bugs-177-178-contract.md"],
+  "tests": [
+    "packages/domain-ingestion/src/svg-raster.test.ts",
+    "packages/domain-ingestion/src/extract.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "BUG-177-1",
+      "controls": ["svg-css-resolution", "svg-aria-label"]
+    },
+    {
+      "criterion": "BUG-177-2",
+      "controls": ["svg-aria-label"]
+    },
+    {
+      "criterion": "BUG-178-1",
+      "controls": ["strip-canvas-overlay"]
+    },
+    {
+      "criterion": "BUG-178-2",
+      "controls": ["strip-metadata-dl-footer"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b08-svg-raster",
+      "kind": "regression",
+      "reason": "Preserves existing B08 inline SVG rasterization assertions in packages/domain-ingestion/src/svg-raster.test.ts."
+    },
+    {
+      "control": "blocked-targets",
+      "kind": "regression",
+      "reason": "Preserves existing SSRF blocked-target assertions in packages/domain-ingestion/src/extract.test.ts."
+    },
+    {
+      "control": "b09-extract-html",
+      "kind": "regression",
+      "reason": "Preserves existing B09 HTML extraction assertions in packages/domain-ingestion/src/extract.test.ts."
+    },
+    {
+      "control": "ingest-u2028-u2029",
+      "kind": "regression",
+      "reason": "Preserves existing issue #155 U+2028/U+2029 assertions in packages/domain-ingestion/src/extract.test.ts."
+    },
+    {
+      "control": "rehost-list-code-fence",
+      "kind": "regression",
+      "reason": "Preserves existing issue #161 list-item code fence assertions in packages/domain-ingestion/src/extract.test.ts."
+    }
+  ]
+}
