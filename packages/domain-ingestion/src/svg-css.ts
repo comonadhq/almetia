@@ -1416,43 +1416,6 @@ const SVG_FONT_VARIANT_KEYWORDS = new Set([
   "super",
 ]);
 
-const SVG_FILTER_FUNCTIONS = new Set([
-  "blur",
-  "brightness",
-  "contrast",
-  "drop-shadow",
-  "grayscale",
-  "hue-rotate",
-  "invert",
-  "opacity",
-  "saturate",
-  "sepia",
-]);
-
-const SVG_TRANSFORM_FUNCTIONS = new Set([
-  "translate",
-  "translatex",
-  "translatey",
-  "translatez",
-  "translate3d",
-  "scale",
-  "scalex",
-  "scaley",
-  "scalez",
-  "scale3d",
-  "rotate",
-  "rotatex",
-  "rotatey",
-  "rotatez",
-  "rotate3d",
-  "skew",
-  "skewx",
-  "skewy",
-  "matrix",
-  "matrix3d",
-  "perspective",
-]);
-
 const SVG_CLIP_PATH_SHAPES = new Set([
   "inset",
   "circle",
@@ -1679,6 +1642,10 @@ function splitTopLevelCssWhitespaceTokens(rawVal: string): string[] | null {
       } else if (ch === ")") {
         if (parenDepth === 0) return null;
         parenDepth -= 1;
+        if (parenDepth === 0) {
+          i += 1;
+          break;
+        }
       } else if (parenDepth === 0 && /\s/.test(ch ?? "")) {
         break;
       }
@@ -1710,20 +1677,242 @@ function isSafeFragmentUrlCall(rawVal: string): boolean {
   return SAFE_FRAGMENT_REF_RE.test(inner);
 }
 
+function parseCssFunctionToken(
+  token: string,
+): { readonly name: string; readonly inner: string } | null {
+  const fnMatch = /^([a-z][a-z0-9-]*)\(/i.exec(token);
+  if (fnMatch === null) return null;
+  const openIdx = fnMatch[0].length - 1;
+  const closeAfter = skipBalancedCssArgs(token, openIdx);
+  if (closeAfter !== token.length || token[token.length - 1] !== ")") {
+    return null;
+  }
+  return {
+    name: (fnMatch[1] ?? "").toLowerCase(),
+    inner: token.slice(openIdx + 1, closeAfter - 1).trim(),
+  };
+}
+
 function isValidCssFunctionToken(
   token: string,
   allowedNames: ReadonlySet<string>,
 ): boolean {
-  const fnMatch = /^([a-z][a-z0-9-]*)\(/i.exec(token);
-  if (fnMatch === null) return false;
-  const fnName = (fnMatch[1] ?? "").toLowerCase();
-  if (!allowedNames.has(fnName)) return false;
-  const openIdx = fnMatch[0].length - 1;
-  const closeAfter = skipBalancedCssArgs(token, openIdx);
-  if (closeAfter !== token.length || token[token.length - 1] !== ")") {
-    return false;
+  const parsed = parseCssFunctionToken(token);
+  return (
+    parsed !== null && allowedNames.has(parsed.name) && parsed.inner.length > 0
+  );
+}
+
+function isValidCssTransformNumber(token: string): boolean {
+  return (
+    (SIGNED_CSS_NUMBER_RE.test(token) &&
+      parseStrictCssNumber(token) !== null) ||
+    parseCssMathFunctionType(token) === "number"
+  );
+}
+
+function isValidCssTransformNumberOrPct(token: string): boolean {
+  if (isValidCssTransformNumber(token)) return true;
+  if (token.endsWith("%")) {
+    const numPart = token.slice(0, -1);
+    if (
+      SIGNED_CSS_NUMBER_RE.test(numPart) &&
+      parseStrictCssNumber(numPart) !== null
+    ) {
+      return true;
+    }
   }
-  return token.slice(openIdx + 1, closeAfter - 1).trim().length > 0;
+  return parseCssMathFunctionType(token) === "percentage";
+}
+
+function isValidCssTransformLengthOrPct(token: string): boolean {
+  return (
+    SIGNED_CSS_LENGTH_OR_PCT_RE.test(token) ||
+    isValidCssTransformNumber(token) ||
+    isValidCssLengthMathFunction(token)
+  );
+}
+
+function isValidCssTransformLength(token: string): boolean {
+  return (
+    (SIGNED_CSS_LENGTH_OR_PCT_RE.test(token) && !token.endsWith("%")) ||
+    isValidCssTransformNumber(token) ||
+    parseCssMathFunctionType(token) === "length"
+  );
+}
+
+function isValidCssTransformAngle(token: string): boolean {
+  return FONT_OBLIQUE_ANGLE_RE.test(token) || isValidCssTransformNumber(token);
+}
+
+function isNonNegativeCssToken(token: string): boolean {
+  return !token.trim().startsWith("-");
+}
+
+function splitTransformFunctionArgs(inner: string): string[] | null {
+  if (inner.length === 0) return null;
+  const commaParts = splitTopLevelCssList(inner, ",");
+  if (commaParts.length > 1) {
+    const trimmedParts = commaParts.map((part) => part.trim());
+    if (trimmedParts.some((part) => part.length === 0)) {
+      return null;
+    }
+    return trimmedParts;
+  }
+  const spaceParts = splitTopLevelCssWhitespaceTokens(inner);
+  if (spaceParts === null || spaceParts.length === 0) return null;
+  return spaceParts;
+}
+
+function isValidSvgTransformFunction(token: string): boolean {
+  const parsed = parseCssFunctionToken(token);
+  if (parsed === null) return false;
+  const args = splitTransformFunctionArgs(parsed.inner);
+  if (args === null) return false;
+  switch (parsed.name) {
+    case "translate":
+      return (
+        (args.length === 1 || args.length === 2) &&
+        args.every((arg) => isValidCssTransformLengthOrPct(arg))
+      );
+    case "translatex":
+    case "translatey":
+      return args.length === 1 && isValidCssTransformLengthOrPct(args[0] ?? "");
+    case "translatez":
+      return args.length === 1 && isValidCssTransformLength(args[0] ?? "");
+    case "translate3d":
+      return (
+        args.length === 3 &&
+        isValidCssTransformLengthOrPct(args[0] ?? "") &&
+        isValidCssTransformLengthOrPct(args[1] ?? "") &&
+        isValidCssTransformLength(args[2] ?? "")
+      );
+    case "scale":
+      return (
+        (args.length === 1 || args.length === 2) &&
+        args.every((arg) => isValidCssTransformNumberOrPct(arg))
+      );
+    case "scalex":
+    case "scaley":
+    case "scalez":
+      return args.length === 1 && isValidCssTransformNumberOrPct(args[0] ?? "");
+    case "scale3d":
+      return (
+        args.length === 3 &&
+        args.every((arg) => isValidCssTransformNumberOrPct(arg))
+      );
+    case "rotate":
+      if (args.length === 1) {
+        return isValidCssTransformAngle(args[0] ?? "");
+      }
+      return (
+        args.length === 3 &&
+        isValidCssTransformAngle(args[0] ?? "") &&
+        isValidCssTransformLengthOrPct(args[1] ?? "") &&
+        isValidCssTransformLengthOrPct(args[2] ?? "")
+      );
+    case "rotatex":
+    case "rotatey":
+    case "rotatez":
+      return args.length === 1 && isValidCssTransformAngle(args[0] ?? "");
+    case "rotate3d":
+      return (
+        args.length === 4 &&
+        isValidCssTransformNumber(args[0] ?? "") &&
+        isValidCssTransformNumber(args[1] ?? "") &&
+        isValidCssTransformNumber(args[2] ?? "") &&
+        isValidCssTransformAngle(args[3] ?? "")
+      );
+    case "skew":
+      return (
+        (args.length === 1 || args.length === 2) &&
+        args.every((arg) => isValidCssTransformAngle(arg))
+      );
+    case "skewx":
+    case "skewy":
+      return args.length === 1 && isValidCssTransformAngle(args[0] ?? "");
+    case "matrix":
+      return (
+        args.length === 6 && args.every((arg) => isValidCssTransformNumber(arg))
+      );
+    case "matrix3d":
+      return (
+        args.length === 16 &&
+        args.every((arg) => isValidCssTransformNumber(arg))
+      );
+    case "perspective": {
+      const arg = args[0] ?? "";
+      return (
+        args.length === 1 &&
+        (arg.toLowerCase() === "none" ||
+          (isNonNegativeCssToken(arg) && isValidCssTransformLength(arg)))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+function isValidSvgFilterFunction(token: string): boolean {
+  const parsed = parseCssFunctionToken(token);
+  if (parsed === null) return false;
+  switch (parsed.name) {
+    case "blur":
+      return (
+        parsed.inner.length === 0 ||
+        (isNonNegativeCssToken(parsed.inner) &&
+          isValidCssTransformLength(parsed.inner))
+      );
+    case "brightness":
+    case "contrast":
+    case "grayscale":
+    case "invert":
+    case "opacity":
+    case "saturate":
+    case "sepia":
+      return (
+        parsed.inner.length === 0 ||
+        (isNonNegativeCssToken(parsed.inner) &&
+          isValidCssTransformNumberOrPct(parsed.inner))
+      );
+    case "hue-rotate":
+      return (
+        parsed.inner.length === 0 || isValidCssTransformAngle(parsed.inner)
+      );
+    case "drop-shadow": {
+      const parts = splitTopLevelCssWhitespaceTokens(parsed.inner);
+      if (parts === null || parts.length < 2 || parts.length > 4) return false;
+      const firstIsColor = !isValidCssTransformLength(parts[0] ?? "");
+      const lastIsColor = !isValidCssTransformLength(
+        parts[parts.length - 1] ?? "",
+      );
+      if (firstIsColor && lastIsColor) return false;
+      const lengthParts = firstIsColor
+        ? parts.slice(1)
+        : lastIsColor
+          ? parts.slice(0, -1)
+          : parts;
+      if (lengthParts.length < 2 || lengthParts.length > 3) return false;
+      if (!lengthParts.every((part) => isValidCssTransformLength(part))) {
+        return false;
+      }
+      if (
+        lengthParts.length === 3 &&
+        !isNonNegativeCssToken(lengthParts[2] ?? "")
+      ) {
+        return false;
+      }
+      if (firstIsColor) {
+        return isSupportedCssColorValue(parts[0] ?? "");
+      }
+      if (lastIsColor) {
+        return isSupportedCssColorValue(parts[parts.length - 1] ?? "");
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
 }
 
 function isValidSvgStrokeDasharray(rawVal: string): boolean {
@@ -1766,9 +1955,7 @@ function isValidSvgFilterValue(rawVal: string): boolean {
   const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
   if (tokens === null || tokens.length === 0) return false;
   return tokens.every(
-    (tok) =>
-      isSafeFragmentUrlCall(tok) ||
-      isValidCssFunctionToken(tok, SVG_FILTER_FUNCTIONS),
+    (tok) => isSafeFragmentUrlCall(tok) || isValidSvgFilterFunction(tok),
   );
 }
 
@@ -1776,9 +1963,7 @@ function isValidSvgTransformValue(rawVal: string): boolean {
   if (rawVal.toLowerCase() === "none") return true;
   const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
   if (tokens === null || tokens.length === 0) return false;
-  return tokens.every((tok) =>
-    isValidCssFunctionToken(tok, SVG_TRANSFORM_FUNCTIONS),
-  );
+  return tokens.every((tok) => isValidSvgTransformFunction(tok));
 }
 
 function isValidSvgClipPathValue(rawVal: string): boolean {

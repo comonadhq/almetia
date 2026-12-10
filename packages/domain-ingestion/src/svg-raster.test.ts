@@ -1570,4 +1570,38 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
         .some((n: string) => n.startsWith("data-almetia-")),
     ).toBe(false);
   });
+
+  test("accepts adjacent function calls without intervening whitespace and rejects invalid transform or filter arguments", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">`,
+      `<style>`,
+      `.compact { transform: translate(100px,0)scale(2); filter: opacity(50%)brightness(100%); }`,
+      `</style>`,
+      `<rect class="compact" x="0" y="0" width="50" height="100" fill="#2563eb" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 50, 100)).toEqual([255, 255, 255]);
+    expect(readPixelRgb(decoded, 250, 100)).toEqual([146, 177, 245]);
+    expect(readPixelRgb(decoded, 350, 100)).toEqual([146, 177, 245]);
+
+    const invalidArgSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100" viewBox="0 0 160 100">`,
+      `<style>`,
+      `.shifted { transform: translate(30px, 0); transform: translate(invalid); transform: rotate(45px); transform: matrix(1, 2); filter: opacity(50%); filter: opacity(invalid); }`,
+      `</style>`,
+      `<rect class="shifted" x="0" y="0" width="20" height="100" fill="red" />`,
+      `</svg>`,
+    ].join("");
+    const invalidArgRes = await rasterizeInlineSvgToPng(invalidArgSvg);
+    expect(invalidArgRes).not.toBeNull();
+    if (invalidArgRes === null) return;
+    const invalidDecoded = decodeRgbaPng(invalidArgRes.bytes);
+    expect(readPixelRgb(invalidDecoded, 20, 100)).toEqual([255, 255, 255]);
+    expect(readPixelRgb(invalidDecoded, 70, 100)).toEqual([255, 128, 128]);
+  });
 });
