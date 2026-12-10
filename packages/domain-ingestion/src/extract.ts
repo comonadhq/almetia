@@ -4428,6 +4428,49 @@ function isShareElement(
   return false;
 }
 
+function parsePositiveHtmlDimension(
+  raw: string | null | undefined,
+): number | null {
+  if (raw === null || raw === undefined) return null;
+  const match = /^\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*$/i.exec(raw);
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function isTinyIconOrAvatarMediaNode(
+  node: CleanupDomNode,
+  tag: string,
+): boolean {
+  if (tag !== "img" && tag !== "svg") return false;
+  const maxDim = tag === "svg" ? 32 : 48;
+  const width = parsePositiveHtmlDimension(node.getAttribute?.("width"));
+  const height = parsePositiveHtmlDimension(node.getAttribute?.("height"));
+  if (
+    width !== null &&
+    height !== null &&
+    width <= maxDim &&
+    height <= maxDim
+  ) {
+    return true;
+  }
+  if (tag === "svg" && width === null && height === null) {
+    const viewBox = (node.getAttribute?.("viewBox") ?? "").trim();
+    const vbMatch =
+      /^-?[0-9.]+[\s,]+-?[0-9.]+[\s,]+([0-9]+(?:\.[0-9]+)?)[\s,]+([0-9]+(?:\.[0-9]+)?)$/.exec(
+        viewBox,
+      );
+    if (vbMatch !== null) {
+      const vbW = Number.parseFloat(vbMatch[1] ?? "");
+      const vbH = Number.parseFloat(vbMatch[2] ?? "");
+      if (vbW > 0 && vbH > 0 && vbW <= maxDim && vbH <= maxDim) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function inspectDdContent(
   dd: CleanupDomElement,
   withinShareLabel: boolean,
@@ -4436,11 +4479,13 @@ function inspectDdContent(
   readonly visibleText: string;
   readonly hasShareSignal: boolean;
   readonly hasVisibleMedia: boolean;
+  readonly hasSubstantiveMedia: boolean;
 } {
   let nonShareText = "";
   let visibleText = "";
   let hasShareSignal = false;
   let hasVisibleMedia = false;
+  let hasSubstantiveMedia = false;
 
   const walk = (
     node: CleanupDomNode,
@@ -4483,6 +4528,9 @@ function inspectDdContent(
         tag === "svg")
     ) {
       hasVisibleMedia = true;
+      if (!isTinyIconOrAvatarMediaNode(node, tag)) {
+        hasSubstantiveMedia = true;
+      }
     }
     if (node.childNodes !== undefined) {
       for (const child of node.childNodes) {
@@ -4497,6 +4545,7 @@ function inspectDdContent(
     visibleText: visibleText.replace(/\s+/g, " ").trim(),
     hasShareSignal,
     hasVisibleMedia,
+    hasSubstantiveMedia,
   };
 }
 
@@ -4526,6 +4575,9 @@ function isMetadataValueDd(
   withinShareLabel: boolean,
 ): boolean {
   const info = inspectDdContent(dd, withinShareLabel);
+  if (info.hasSubstantiveMedia) {
+    return false;
+  }
   if (
     info.hasShareSignal &&
     info.nonShareText.length === 0 &&

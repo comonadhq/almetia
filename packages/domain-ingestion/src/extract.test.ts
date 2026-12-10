@@ -5532,4 +5532,65 @@ describe("@almetia/domain-ingestion", () => {
     });
     expect(metaWinsDoc.author).toBe("Meta Author");
   });
+
+  test("preserves captioned visible SVG diagrams inside trailing dl definitions while still stripping tiny avatar or icon metadata footers [criterion:BUG-178-2]", async () => {
+    const captionedSvgHtml = `<!doctype html>
+      <html>
+        <head><title>Captioned SVG Definition</title></head>
+        <body>
+          <article>
+            <h1>Captioned SVG Definition</h1>
+            <p>First article paragraph introducing the taxonomy classification model used across ingestion pipelines.</p>
+            <p>Second article paragraph describing the final visual summary diagram below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" aria-label="Taxonomy diagram"><rect width="120" height="80" fill="red" /></svg></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const captionedDoc = await extractHtml({
+      url: "https://docs.example/captioned-svg-dl",
+      html: captionedSvgHtml,
+    });
+
+    expect(captionedDoc.embeddedMedia?.length).toBe(1);
+    expect(captionedDoc.markdown).toContain("Taxonomy");
+    expect(captionedDoc.markdown).toMatch(
+      /!\[Taxonomy diagram\]\(almetia-inline-media:svg-[0-9a-f]+\)/,
+    );
+    expect(captionedDoc.markdown).not.toContain("Copy link");
+
+    const tinyIconFooterHtml = `<!doctype html>
+      <html>
+        <head><title>Tiny Icon Footer</title></head>
+        <body>
+          <article>
+            <h1>Tiny Icon Footer</h1>
+            <p>First article paragraph explaining how engineering essays present compact author and date footers.</p>
+            <p>Second article paragraph closing the essay cleanly before the footer metadata bar.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd><img src="https://cdn.example/avatar.png" width="24" height="24" alt="" /> Ada Reader</dd>
+              <dt>Published</dt>
+              <dd><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M0 0h16v16z" /></svg> <time datetime="2026-12-09">2026-12-09</time></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const footerDoc = await extractHtml({
+      url: "https://essays.example/tiny-icon-footer",
+      html: tinyIconFooterHtml,
+    });
+
+    expect(footerDoc.author).toBe("Ada Reader");
+    expect(footerDoc.markdown).not.toContain("Ada Reader");
+    expect(footerDoc.markdown).not.toContain("Copy link");
+  });
 });
