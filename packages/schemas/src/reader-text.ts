@@ -3788,11 +3788,79 @@ function stripIndentColumnsWithOffset(
   };
 }
 
+function projectTrappedFenceBlockForced(blockText: string): string {
+  const lines = blockText.split("\n");
+  const pieces: string[] = [];
+  let lineIdx = 0;
+  while (lineIdx < lines.length) {
+    const line = lines[lineIdx] ?? "";
+    const listFence =
+      indentColumnWidth(line) <= 3 ? matchListItemFence(line, false) : null;
+    if (listFence !== null) {
+      const consumed = consumeFencedCodeBlock(
+        lines,
+        lineIdx,
+        listFence.opener,
+        listFence.listContentIndent,
+        listFence.stripIndent,
+      );
+      if (consumed.block !== null && consumed.block.text.length > 0) {
+        pieces.push(consumed.block.text);
+      }
+      lineIdx = consumed.nextIndex;
+      continue;
+    }
+    const segStart = lineIdx;
+    while (lineIdx < lines.length) {
+      const candidate = lines[lineIdx] ?? "";
+      if (
+        lineIdx > segStart &&
+        indentColumnWidth(candidate) <= 3 &&
+        matchListItemFence(candidate, false) !== null
+      ) {
+        break;
+      }
+      lineIdx += 1;
+    }
+    const segProjected = projectMarkdownToReaderText(
+      lines.slice(segStart, lineIdx).join("\n"),
+    ).plainText;
+    if (segProjected.length > 0) {
+      pieces.push(segProjected);
+    }
+  }
+  return pieces.join("\n\n");
+}
+
+function hasIndentedLineBeforeOrderedFence(blockText: string): boolean {
+  const lines = blockText.split("\n");
+  let prevNonBlankIndent = -1;
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      prevNonBlankIndent = -1;
+      continue;
+    }
+    const indent = indentColumnWidth(line);
+    if (
+      indent <= 3 &&
+      matchListItemFence(line, false) !== null &&
+      matchListItemFence(line, true) === null &&
+      prevNonBlankIndent >= 2 &&
+      indent < prevNonBlankIndent
+    ) {
+      return true;
+    }
+    prevNonBlankIndent = indent;
+  }
+  return false;
+}
+
 function mapTrappedFenceBlockRange(
   blockText: string,
   projectedText: string,
   localStart: number,
   localEnd: number,
+  forceListItemFences: boolean,
 ): { readonly start: number; readonly end: number } | null {
   interface BlockLineInfo {
     readonly text: string;
@@ -3836,7 +3904,10 @@ function mapTrappedFenceBlockRange(
     }
     const listFence =
       indentColumnWidth(info.text) <= 3
-        ? matchListItemFence(info.text, hasOpenParagraph)
+        ? matchListItemFence(
+            info.text,
+            forceListItemFences ? false : hasOpenParagraph,
+          )
         : null;
     if (listFence !== null) {
       hasOpenParagraph = false;
@@ -3962,7 +4033,10 @@ function mapTrappedFenceBlockRange(
       if (
         lineIdx > segStartIdx &&
         indentColumnWidth(segInfo.text) <= 3 &&
-        matchListItemFence(segInfo.text, hasOpenParagraph) !== null
+        matchListItemFence(
+          segInfo.text,
+          forceListItemFences ? false : hasOpenParagraph,
+        ) !== null
       ) {
         break;
       }
@@ -4017,6 +4091,7 @@ interface LegacyWindowBlock {
   readonly transformKind: "none" | "drop" | "project";
   readonly projectedText: string;
   readonly isStrictFence: boolean;
+  readonly forceListItemFences: boolean;
 }
 
 function matchBlockTextForward(
@@ -4517,12 +4592,33 @@ function stripLegacyFenceOpenersFromAnchor(
     let projectedText = text;
     let isStrictFence =
       isDropOpener && LEGACY_STRICT_FENCE_OPENER_BLOCK_RE.test(candidateText);
+    let forceListItemFences = false;
     if (
       transformKind === "none" &&
       text.includes("\n") &&
       containsListItemFenceLine(text)
     ) {
-      const candidateProjected = projectMarkdownToReaderText(text).plainText;
+      const standardProjected = projectMarkdownToReaderText(text).plainText;
+      const forcedProjected = projectTrappedFenceBlockForced(text);
+      let candidateProjected = standardProjected;
+      if (forcedProjected.length > 0 && forcedProjected === standardProjected) {
+        forceListItemFences = true;
+      } else if (
+        forcedProjected.length > 0 &&
+        forcedProjected !== standardProjected
+      ) {
+        const plainHasForced = plainText.includes(forcedProjected);
+        const plainHasStandard =
+          standardProjected.length > 0 && plainText.includes(standardProjected);
+        if (
+          (plainHasForced && !plainHasStandard) ||
+          (plainHasForced === plainHasStandard &&
+            hasIndentedLineBeforeOrderedFence(text))
+        ) {
+          candidateProjected = forcedProjected;
+          forceListItemFences = true;
+        }
+      }
       if (candidateProjected.length > 0 && candidateProjected !== text) {
         transformKind = "project";
         projectedText = candidateProjected;
@@ -4536,6 +4632,7 @@ function stripLegacyFenceOpenersFromAnchor(
       transformKind,
       projectedText,
       isStrictFence,
+      forceListItemFences,
     });
     if (sep === -1) {
       break;
@@ -4602,6 +4699,7 @@ function stripLegacyFenceOpenersFromAnchor(
               outputText,
               overlapStart - block.start,
               overlapEnd - block.start,
+              block.forceListItemFences,
             );
             if (mappedRange === null) {
               continue;

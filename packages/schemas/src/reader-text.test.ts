@@ -3668,6 +3668,58 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    const orderedTrappedFenceDoc = projectMarkdownToReaderText(
+      [
+        "- ~~~sh\n  a\n  ~~~",
+        "   preface\n2. ~~~ts\n   **world** ending\n   ~~~",
+        "After words",
+      ].join("\n\n"),
+    );
+    const orderedTrappedFenceLegacyPlain =
+      "~~~sh\n\na\n\n\n   preface\n2. ~~~ts\n   **world** ending\n\nAfter words";
+    const orderedTrappedFenceIndex = createHighlightResolutionIndex(
+      orderedTrappedFenceDoc.plainText,
+    );
+    for (const [selection, expectedStart, expectedEnd, expectedExact] of [
+      ["~ts\n   **world**", 12, 21, "**world**"],
+      ["preface\n2. ~~~ts\n   **world**", 3, 21, "preface\n\n**world**"],
+      [
+        "a\n\n\n   preface\n2. ~~~ts\n   **world** ending",
+        0,
+        28,
+        "a\n\npreface\n\n**world** ending",
+      ],
+    ] as const) {
+      const start = orderedTrappedFenceLegacyPlain.indexOf(selection);
+      const anchor = buildHighlightAnchor({
+        snapshotId: SNAPSHOT_V1,
+        plainText: orderedTrappedFenceLegacyPlain,
+        startOffset: start,
+        endOffset: start + selection.length,
+      });
+      expect(anchor.ok).toBe(true);
+      if (anchor.ok) {
+        const resolved = resolveHighlightAnchor(
+          orderedTrappedFenceDoc.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+        );
+        const resolvedIdx = resolveHighlightAnchor(
+          orderedTrappedFenceDoc.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+          orderedTrappedFenceIndex,
+        );
+        expect(resolved.status).toBe("reanchored");
+        expect(resolvedIdx).toEqual(resolved);
+        if (resolved.status !== "unanchored") {
+          expect(resolved.startOffset).toBe(expectedStart);
+          expect(resolved.endOffset).toBe(expectedEnd);
+          expect(resolved.exact).toBe(expectedExact);
+        }
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
