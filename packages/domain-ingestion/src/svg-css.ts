@@ -2332,6 +2332,36 @@ function findNextRuleDelimiter(input: string, start: number): number {
   return -1;
 }
 
+function emitDeclarationRun(
+  rawDeclList: readonly string[],
+  selectors: readonly string[],
+  state: CssParseState,
+  layerPath: readonly number[] | null,
+): void {
+  if (rawDeclList.length === 0 || selectors.length === 0) return;
+  const declarations = parseCssDeclarations(rawDeclList.join("; "));
+  if (declarations.length === 0) return;
+  const hasAncestorRelevantProp = declarations.some(
+    (decl) =>
+      decl.isCustom ||
+      decl.name === "color" ||
+      decl.name === "font-size" ||
+      decl.name === "font",
+  );
+  for (const selector of selectors) {
+    if (state.rules.length >= MAX_CSS_RULES) break;
+    state.rules.push({
+      selector,
+      specificity: computeSelectorSpecificity(selector),
+      order: state.nextOrder,
+      layerPath,
+      declarations,
+      hasAncestorRelevantProp,
+    });
+    state.nextOrder += 1;
+  }
+}
+
 function parseCssBlock(
   css: string,
   state: CssParseState,
@@ -2343,6 +2373,12 @@ function parseCssBlock(
   if (depth > MAX_CSS_NESTING_DEPTH || state.rules.length >= MAX_CSS_RULES) {
     return;
   }
+  const pendingDecls: string[] = [];
+  const flushPendingDecls = () => {
+    if (pendingDecls.length === 0) return;
+    emitDeclarationRun(pendingDecls, parentSelectors, state, layerPath);
+    pendingDecls.length = 0;
+  };
   let pos = 0;
   while (pos < css.length && state.rules.length < MAX_CSS_RULES) {
     while (
@@ -2354,23 +2390,37 @@ function parseCssBlock(
     if (pos >= css.length) break;
 
     const delimIdx = findNextRuleDelimiter(css, pos);
-    if (delimIdx === -1) break;
+    if (delimIdx === -1) {
+      if (parentSelectors.length > 0) {
+        const trailing = css.slice(pos).trim();
+        if (trailing.length > 0) {
+          pendingDecls.push(trailing);
+        }
+      }
+      break;
+    }
     const header = css.slice(pos, delimIdx).trim();
     const delimChar = css[delimIdx];
 
     if (delimChar === ";") {
-      const layerStmt = /^@layer\s+([\s\S]+)$/i.exec(header);
-      if (layerStmt !== null) {
-        const names = splitTopLevelCssList(layerStmt[1] ?? "", ",");
-        for (const name of names) {
-          if (name.trim().length > 0) {
-            registerLayerPath(state, layerPrefixNames, name);
+      if (header.startsWith("@")) {
+        const layerStmt = /^@layer\s+([\s\S]+)$/i.exec(header);
+        if (layerStmt !== null) {
+          const names = splitTopLevelCssList(layerStmt[1] ?? "", ",");
+          for (const name of names) {
+            if (name.trim().length > 0) {
+              registerLayerPath(state, layerPrefixNames, name);
+            }
           }
         }
+      } else if (parentSelectors.length > 0 && header.length > 0) {
+        pendingDecls.push(header);
       }
       pos = delimIdx + 1;
       continue;
     }
+
+    flushPendingDecls();
 
     const braceMatch = findMatchingBrace(css, delimIdx);
     const body = css.slice(
@@ -2447,36 +2497,16 @@ function parseCssBlock(
     }
     if (selectors.length === 0) continue;
 
-    const declarations = parseCssDeclarations(body);
-    if (declarations.length > 0) {
-      const hasAncestorRelevantProp = declarations.some(
-        (decl) =>
-          decl.isCustom || decl.name === "color" || decl.name === "font-size",
-      );
-      for (const selector of selectors) {
-        if (state.rules.length >= MAX_CSS_RULES) break;
-        state.rules.push({
-          selector,
-          specificity: computeSelectorSpecificity(selector),
-          order: state.nextOrder,
-          layerPath,
-          declarations,
-          hasAncestorRelevantProp,
-        });
-        state.nextOrder += 1;
-      }
-    }
-    if (body.includes("{")) {
-      parseCssBlock(
-        body,
-        state,
-        layerPath,
-        layerPrefixNames,
-        depth + 1,
-        selectors,
-      );
-    }
+    parseCssBlock(
+      body,
+      state,
+      layerPath,
+      layerPrefixNames,
+      depth + 1,
+      selectors,
+    );
   }
+  flushPendingDecls();
 }
 
 function parseStylesheetChunks(

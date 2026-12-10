@@ -1077,4 +1077,30 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 100, 100)).toEqual([239, 68, 68]);
     expect(readPixelRgb(decoded, 300, 100)).toEqual([0x12, 0x34, 0x56]);
   });
+
+  test("preserves source declaration order around nested CSS rules and nested @media blocks", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100" width="400" height="100">`,
+      `<style>`,
+      `.a { fill: #ef4444; & { fill: #2563eb; } fill: #16a34a; }`,
+      `.b { fill: #ef4444; @media (min-width: 600px) { fill: #2563eb; } }`,
+      `.c { fill: #ef4444; @media (min-width: 600px) { fill: #2563eb; } fill: #16a34a }`,
+      `.d { fill: #16a34a; & { fill: #2563eb; } }`,
+      `</style>`,
+      `<rect class="a" x="0" y="0" width="100" height="100" />`,
+      `<rect class="b" x="100" y="0" width="100" height="100" />`,
+      `<rect class="c" x="200" y="0" width="100" height="100" />`,
+      `<rect class="d" x="300" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([22, 163, 74]);
+    expect(readPixelRgb(decoded, 700, 100)).toEqual([37, 99, 235]);
+  });
 });
