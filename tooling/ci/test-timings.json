@@ -30,6 +30,7 @@
     "apps/app/src/lib/auth/auth.test.ts": 2,
     "apps/app/src/lib/latest-request.test.ts": 4,
     "apps/app/src/lib/offline-store.test.ts": 214,
+    "apps/app/src/proxy.test.ts": 100,
     "apps/app/src/test/captures-inbox.test.tsx": 120,
     "apps/app/src/test/digest-preferences.test.tsx": 300,
     "apps/app/src/test/email-capture.test.tsx": 350,

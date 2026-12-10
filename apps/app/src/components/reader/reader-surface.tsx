@@ -28,10 +28,14 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 import {
   type AnchoredHighlightSpan,
   buildBlockSegments,
@@ -665,6 +669,7 @@ export function ReaderSurface({
   );
   const pendingAnchorRef = useRef<HighlightAnchor | null>(null);
   const selectionDraftVersionRef = useRef(0);
+  const isPointerDraggingRef = useRef(false);
   const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
     null,
   );
@@ -765,17 +770,90 @@ export function ReaderSurface({
     setPendingAnchor(built.value);
   }, [projection, snapshotId]);
 
-  useEffect(() => {
-    const handleSelectionEvent = () => {
+  useIsomorphicLayoutEffect(() => {
+    const isInsideSelectionPopover = (target: EventTarget | null): boolean => {
+      const element =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      return (
+        element !== null &&
+        element.closest('[data-slot="selection-highlight-popover"]') !== null
+      );
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.button !== 0 || event.pointerType === "touch") {
+        return;
+      }
+      if (isInsideSelectionPopover(event.target)) {
+        return;
+      }
+      isPointerDraggingRef.current = true;
+    };
+
+    const handleMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || isInsideSelectionPopover(event.target)) {
+        return;
+      }
+      isPointerDraggingRef.current = true;
+    };
+
+    const handlePointerRelease = (event: PointerEvent | MouseEvent) => {
+      if (event.button !== 0 || (event.buttons & 1) !== 0) {
+        return;
+      }
+      const wasDragging = isPointerDraggingRef.current;
+      isPointerDraggingRef.current = false;
+      if (!wasDragging && isInsideSelectionPopover(event.target)) {
+        return;
+      }
       captureCurrentSelection();
     };
-    document.addEventListener("mouseup", handleSelectionEvent);
-    document.addEventListener("keyup", handleSelectionEvent);
-    document.addEventListener("selectionchange", handleSelectionEvent);
+
+    const handleDragReset = () => {
+      isPointerDraggingRef.current = false;
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (
+        isPointerDraggingRef.current ||
+        isInsideSelectionPopover(event.target)
+      ) {
+        return;
+      }
+      captureCurrentSelection();
+    };
+
+    const handleSelectionChange = () => {
+      if (isPointerDraggingRef.current) {
+        return;
+      }
+      captureCurrentSelection();
+    };
+
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("mousedown", handleMouseDown);
+    window.addEventListener("pointerup", handlePointerRelease);
+    window.addEventListener("mouseup", handlePointerRelease);
+    window.addEventListener("pointercancel", handleDragReset);
+    window.addEventListener("dragend", handleDragReset);
+    window.addEventListener("blur", handleDragReset);
+    document.addEventListener("keyup", handleKeyUp);
+    document.addEventListener("selectionchange", handleSelectionChange);
     return () => {
-      document.removeEventListener("mouseup", handleSelectionEvent);
-      document.removeEventListener("keyup", handleSelectionEvent);
-      document.removeEventListener("selectionchange", handleSelectionEvent);
+      isPointerDraggingRef.current = false;
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("mousedown", handleMouseDown);
+      window.removeEventListener("pointerup", handlePointerRelease);
+      window.removeEventListener("mouseup", handlePointerRelease);
+      window.removeEventListener("pointercancel", handleDragReset);
+      window.removeEventListener("dragend", handleDragReset);
+      window.removeEventListener("blur", handleDragReset);
+      document.removeEventListener("keyup", handleKeyUp);
+      document.removeEventListener("selectionchange", handleSelectionChange);
     };
   }, [captureCurrentSelection]);
 
@@ -851,59 +929,6 @@ export function ReaderSurface({
   return (
     <Preferences preferences={preferences.all}>
       <div className="flex flex-col gap-4">
-        {pendingAnchor !== null ? (
-          <Card data-slot="selection-highlight-popover">
-            <CardContent className="flex flex-col gap-3 pt-4">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-medium text-muted-foreground">
-                    Selected passage
-                  </p>
-                  <blockquote className="mt-1 rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
-                    {pendingAnchor.exact}
-                  </blockquote>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  aria-label="Dismiss selection"
-                  onClick={() => {
-                    pendingAnchorRef.current = null;
-                    selectionDraftVersionRef.current += 1;
-                    setPendingAnchor(null);
-                    setSelectionNote("");
-                  }}
-                >
-                  <X className="size-3.5" aria-hidden="true" />
-                </Button>
-              </div>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                <Field className="min-w-0 flex-1">
-                  <FieldLabel className="sr-only">Selection note</FieldLabel>
-                  <Input
-                    aria-label="Selection note"
-                    value={selectionNote}
-                    onValueChange={handleSelectionNoteChange}
-                    placeholder="Optional reflection note..."
-                  />
-                </Field>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={savingSelection}
-                  onClick={() => void handleConfirmSelection()}
-                >
-                  <Highlighter className="size-3.5" aria-hidden="true" />
-                  <span>
-                    {savingSelection ? "Saving..." : "Highlight selection"}
-                  </span>
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        ) : null}
-
         <div
           ref={setProseNode}
           data-slot="reader-prose"
@@ -948,6 +973,63 @@ export function ReaderSurface({
             </Fragment>
           ))}
         </div>
+
+        {pendingAnchor !== null ? (
+          <Card
+            data-slot="selection-highlight-popover"
+            className="fixed inset-x-4 bottom-4 z-40 mx-auto max-w-xl border border-border bg-background text-foreground shadow-menu"
+          >
+            <CardContent className="flex flex-col gap-3 pt-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    Selected passage
+                  </p>
+                  <blockquote className="mt-1 max-h-28 overflow-y-auto rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
+                    {pendingAnchor.exact}
+                  </blockquote>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label="Dismiss selection"
+                  onClick={() => {
+                    pendingAnchorRef.current = null;
+                    selectionDraftVersionRef.current += 1;
+                    setPendingAnchor(null);
+                    setSelectionNote("");
+                    window.getSelection()?.removeAllRanges();
+                  }}
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </Button>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <Field className="min-w-0 flex-1">
+                  <FieldLabel className="sr-only">Selection note</FieldLabel>
+                  <Input
+                    aria-label="Selection note"
+                    value={selectionNote}
+                    onValueChange={handleSelectionNoteChange}
+                    placeholder="Optional reflection note..."
+                  />
+                </Field>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingSelection}
+                  onClick={() => void handleConfirmSelection()}
+                >
+                  <Highlighter className="size-3.5" aria-hidden="true" />
+                  <span>
+                    {savingSelection ? "Saving..." : "Highlight selection"}
+                  </span>
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        ) : null}
       </div>
     </Preferences>
   );

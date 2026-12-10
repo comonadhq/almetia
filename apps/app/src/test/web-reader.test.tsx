@@ -2417,4 +2417,170 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     });
     expect(resolveCalls).toBe(callsAfterFirstFallback + 1);
   });
+
+  test("[control:reader-drag-no-shift] defers selection capture during pointer drag, keeps popover out of prose flow, and preserves keyboard and programmatic selection [criterion:BUG-157-1]", async () => {
+    const user = userEvent.setup();
+    const multiParagraphMarkdown = [
+      "# Pointer Selection Stability",
+      "",
+      "First paragraph establishes steady reading geometry across lines.",
+      "",
+      "Second paragraph carries the target phrase for drag selection verification.",
+    ].join("\n");
+    const createdHighlights: unknown[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Pointer Selection Stability",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: multiParagraphMarkdown,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        createdHighlights.push(readTrpcInput(url, init));
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555599",
+            documentId: DOC_A_ID,
+            text: "steady reading geometry",
+            note: null,
+            color: "amber",
+            locationStart: "offset:40",
+            anchor: null,
+            createdAt: "2026-11-30T10:05:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(
+        document.querySelector(
+          '[data-slot="reader-prose"] [data-reader-block-id="block-1"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    const proseEl = document.querySelector('[data-slot="reader-prose"]');
+    const block1 = proseEl?.querySelector('[data-reader-block-id="block-1"]');
+    const block2 = proseEl?.querySelector('[data-reader-block-id="block-2"]');
+    expect(proseEl instanceof HTMLElement).toBe(true);
+    expect(block1 instanceof HTMLElement).toBe(true);
+    expect(block2 instanceof HTMLElement).toBe(true);
+    if (
+      !(proseEl instanceof HTMLElement) ||
+      !(block1 instanceof HTMLElement) ||
+      !(block2 instanceof HTMLElement)
+    ) {
+      return;
+    }
+
+    const selectPhrase = (block: HTMLElement, phrase: string) => {
+      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      const textNode = walker.nextNode();
+      expect(textNode instanceof Text).toBe(true);
+      if (!(textNode instanceof Text)) return;
+      const start = textNode.data.indexOf(phrase);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const range = document.createRange();
+      range.setStart(textNode, start);
+      range.setEnd(textNode, start + phrase.length);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    };
+
+    fireEvent.pointerDown(block1, { button: 0, pointerType: "mouse" });
+    fireEvent.mouseDown(block1, { button: 0 });
+    selectPhrase(block1, "steady reading geometry");
+    act(() => {
+      document.dispatchEvent(new Event("selectionchange"));
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift" }));
+      window.dispatchEvent(
+        new MouseEvent("mouseup", { button: 2, buttons: 1, bubbles: true }),
+      );
+    });
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]') ===
+        null,
+    ).toBe(true);
+
+    fireEvent.pointerUp(window, { button: 0, pointerType: "mouse" });
+    fireEvent.mouseUp(window, { button: 0 });
+
+    const popover = document.querySelector(
+      '[data-slot="selection-highlight-popover"]',
+    );
+    expect(popover !== null).toBe(true);
+    expect(popover?.className.split(/\s+/)).toContain("fixed");
+    expect(popover?.textContent).toContain("steady reading geometry");
+
+    await user.click(screen.getByRole("button", { name: "Dismiss selection" }));
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift" }));
+    });
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]') ===
+        null,
+    ).toBe(true);
+
+    selectPhrase(block2, "target phrase");
+    act(() => {
+      document.dispatchEvent(new Event("selectionchange"));
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight" }));
+    });
+    const keyboardPopover = document.querySelector(
+      '[data-slot="selection-highlight-popover"]',
+    );
+    expect(keyboardPopover?.textContent).toContain("target phrase");
+
+    await user.click(screen.getByRole("button", { name: "Dismiss selection" }));
+    window.getSelection()?.removeAllRanges();
+
+    selectPhrase(block1, "steady reading geometry");
+    act(() => {
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    const programmaticPopover = document.querySelector(
+      '[data-slot="selection-highlight-popover"]',
+    );
+    expect(programmaticPopover?.textContent).toContain(
+      "steady reading geometry",
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+    await waitFor(() => {
+      expect(createdHighlights).toHaveLength(1);
+    });
+  });
 });

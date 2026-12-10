@@ -11,6 +11,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import { htmlToCleanMarkdown, parseFeedDocument } from "@almetia/connectors";
 import {
+  areProjectionsParityEqual,
   buildHighlightAnchor,
   projectMarkdownToReaderText,
   resolveHighlightAnchor,
@@ -2866,7 +2867,7 @@ describe("@almetia/domain-ingestion", () => {
     ]);
   });
 
-  test("preserves tight-list fenced code blocks verbatim and guards Reader parity on list-item fences", () => {
+  test("preserves tight-list fenced code blocks verbatim and rehosts images after list-item fences with Reader parity", () => {
     const tightListFence = [
       "- first",
       "- ~~~",
@@ -2918,11 +2919,15 @@ describe("@almetia/domain-ingestion", () => {
         cleanedMarkdown,
         new Map([["http://fixture.almetia.test/assets/feed.png", ref]]),
       );
-      expect(rewritten.paritySkipped).toEqual([
-        "http://fixture.almetia.test/assets/feed.png",
+      expect(rewritten.paritySkipped).toEqual([]);
+      expect(
+        rewritten.applied.get("http://fixture.almetia.test/assets/feed.png"),
+      ).toBe(ref);
+      const afterProj = projectMarkdownToReaderText(rewritten.markdown);
+      expect(areProjectionsParityEqual(baseProj, afterProj)).toBe(true);
+      expect(afterProj.media.map((entry) => entry.mediaId)).toEqual([
+        "11111111-1111-4111-8111-111111111111",
       ]);
-      expect(rewritten.applied.size).toBe(0);
-      expect(projectMarkdownToReaderText(rewritten.markdown)).toEqual(baseProj);
     }
   });
 
@@ -4671,6 +4676,63 @@ describe("@almetia/domain-ingestion", () => {
     expect(docWithoutUploads.imageUrls).toEqual([
       "https://example.com/articles/diagram.png",
       "https://example.com/articles/remote.png",
+    ]);
+  });
+
+  test("[control:ingest-u2028-u2029] preserves heading, list, and code fence blocks containing U+2028 or U+2029 across sanitizeMarkdown and Reader projection [criterion:BUG-155-1]", () => {
+    const markdown = [
+      "# Title\u2028Line",
+      "",
+      "- Unordered\u2029Item",
+      "1. Ordered\u2028Item",
+      "",
+      "```ts\u2028extra",
+      "const ok = true;",
+      "```",
+    ].join("\n");
+    const sanitized = sanitizeMarkdown(markdown);
+    const projected = projectMarkdownToReaderText(sanitized);
+
+    expect(projected.blocks.map((block) => block.kind)).toEqual([
+      "heading",
+      "list_item",
+      "list_item",
+      "code",
+    ]);
+    expect(projected.blocks[3]?.text).toBe("const ok = true;");
+  });
+
+  test("[control:rehost-list-code-fence] rewrites images after a list-item fenced code block with paritySkippedCount 0 [criterion:BUG-161-1] [criterion:BUG-161-2]", () => {
+    const markdown = [
+      "- first",
+      "- ~~~html",
+      "  <title>",
+      "  ~~~",
+      "- last",
+      "",
+      "10. ~~~ts",
+      "    const x = 1;",
+      "    ~~~",
+      "",
+      "See ![A](https://example.com/feed.png).",
+    ].join("\n");
+    const mediaRef = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const baseProj = projectMarkdownToReaderText(markdown);
+
+    const rewritten = rewriteMarkdownPreservingParity(
+      markdown,
+      new Map([["https://example.com/feed.png", mediaRef]]),
+    );
+
+    expect(rewritten.paritySkipped).toEqual([]);
+    expect(rewritten.applied.get("https://example.com/feed.png")).toBe(
+      mediaRef,
+    );
+    expect(rewritten.markdown).toContain(`See ![A](${mediaRef}).`);
+    const afterProj = projectMarkdownToReaderText(rewritten.markdown);
+    expect(areProjectionsParityEqual(baseProj, afterProj)).toBe(true);
+    expect(afterProj.media.map((entry) => entry.mediaId)).toEqual([
+      "11111111-1111-4111-8111-111111111111",
     ]);
   });
 });

@@ -23,6 +23,9 @@ describe("internalPath and safePostAuthPath", () => {
     );
     expect(safePostAuthPath("/login?error=auth")).toBe("/");
     expect(safePostAuthPath("/auth/confirm")).toBe("/");
+    expect(safePostAuthPath("/reader/../login")).toBe("/");
+    expect(safePostAuthPath("/reader/../auth/confirm")).toBe("/");
+    expect(safePostAuthPath("/a/..//evil.com")).toBe("/");
     expect(safePostAuthPath("/recall")).toBe("/recall");
   });
 });

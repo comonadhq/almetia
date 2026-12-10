@@ -1,5 +1,6 @@
 import {
   buildHighlightAnchor,
+  createHighlightResolutionIndex,
   type HighlightAnchor,
   projectMarkdownToReaderText,
   type ReaderBlock,
@@ -255,6 +256,8 @@ export function evaluateSelectionSubstrates(
   const probes = buildSelectionSpikeProbes(projection);
   const documentUtf8Bytes = new TextEncoder().encode(markdown).byteLength;
 
+  const resolutionIndex = createHighlightResolutionIndex(projection.plainText);
+
   const uiStart = performance.now();
   let uiExact = 0;
   let uiDrift = 0;
@@ -274,6 +277,7 @@ export function evaluateSelectionSubstrates(
       projection.plainText,
       mapped.value,
       snapshotId,
+      resolutionIndex,
     );
     if (resolved.status === "exact" && resolved.exact === probe.exact) {
       uiExact += 1;
@@ -310,6 +314,7 @@ export function evaluateSelectionSubstrates(
       projection.plainText,
       mapped.value,
       snapshotId,
+      resolutionIndex,
     );
     if (resolved.status === "exact" && resolved.exact === probe.exact) {
       webExact += 1;

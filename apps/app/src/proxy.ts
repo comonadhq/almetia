@@ -21,19 +21,35 @@ export default async function proxy(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
 
   if (!user && !isPublicPath(pathname)) {
-    const url = request.nextUrl.clone();
-    const next = `${url.pathname}${url.search}`;
-    url.pathname = "/login";
-    url.search = next !== "/" ? `?next=${encodeURIComponent(next)}` : "";
-    return NextResponse.redirect(url);
+    const basePath = request.nextUrl.basePath;
+    const loginPath = basePath.length > 0 ? `${basePath}/login` : "/login";
+    const target = new URL(loginPath, request.nextUrl.origin);
+    const next = `${pathname}${request.nextUrl.search}`;
+    if (next !== "/") {
+      target.searchParams.set("next", next);
+    }
+    const redirectResponse = NextResponse.redirect(target, 307);
+    for (const cookie of response.cookies.getAll()) {
+      redirectResponse.cookies.set(cookie);
+    }
+    return redirectResponse;
   }
 
   if (user && inSegment(pathname, "/login")) {
     const safeNext = safePostAuthPath(request.nextUrl.searchParams.get("next"));
-    return new NextResponse(null, {
-      status: 307,
-      headers: { Location: safeNext },
-    });
+    const basePath = request.nextUrl.basePath;
+    const relativeTarget =
+      basePath.length > 0 &&
+      safeNext !== basePath &&
+      !safeNext.startsWith(`${basePath}/`)
+        ? `${basePath}${safeNext}`
+        : safeNext;
+    const target = new URL(relativeTarget, request.nextUrl.origin);
+    const redirectResponse = NextResponse.redirect(target, 307);
+    for (const cookie of response.cookies.getAll()) {
+      redirectResponse.cookies.set(cookie);
+    }
+    return redirectResponse;
   }
 
   return response;
