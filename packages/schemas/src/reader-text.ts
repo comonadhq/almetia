@@ -3702,9 +3702,7 @@ function normalizeLegacyFenceBoundarySuffix(text: string): string {
 }
 
 const LEGACY_FENCE_OPENER_BLOCK_RE =
-  /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~{3,}[^\n]*|`{3,}[^`\n]*)$/;
-
-const LEGACY_TRUNCATED_LEADING_OPENER_RE = /^(?:~+[^\n]*|`+[^`\n]*)$/;
+  /^(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:~+[^\n]*|`+[^`\n]*)$/;
 
 function containsLegacyFenceOpenerLine(text: string): boolean {
   if (!text.includes("~") && !text.includes("`")) {
@@ -3789,10 +3787,7 @@ function stripLegacyFenceOpenersFromAnchor(
     }
     const isDropOpener =
       candidateText.length > 0 &&
-      (LEGACY_FENCE_OPENER_BLOCK_RE.test(candidateText) ||
-        (pos === 0 &&
-          prefixMayBeTruncated &&
-          LEGACY_TRUNCATED_LEADING_OPENER_RE.test(candidateText)));
+      LEGACY_FENCE_OPENER_BLOCK_RE.test(candidateText);
     let transformKind: "none" | "drop" | "project" = isDropOpener
       ? "drop"
       : "none";

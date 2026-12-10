@@ -3208,6 +3208,132 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       }
     }
 
+    for (const backtickOrLongTildeCase of [
+      {
+        markdown: "intro\n\n- ```ts\n  echo hello\n  ```",
+        legacyPlain: "intro\n\n`ts\n\necho hello",
+        selections: [
+          ["intro\n\n`ts\n\necho hello", 0, 17, "intro\n\necho hello"],
+          ["intro\n\n`t", 0, 5, "intro"],
+          ["`ts\n\necho hello", 7, 17, "echo hello"],
+          ["ts\n\necho hello", 7, 17, "echo hello"],
+        ] as const,
+      },
+      {
+        markdown: "intro\n\n- ````ts\n  echo hello\n  ````",
+        legacyPlain: "intro\n\n``ts\n\necho hello",
+        selections: [
+          ["intro\n\n``ts\n\necho hello", 0, 17, "intro\n\necho hello"],
+          ["`ts\n\necho hello", 7, 17, "echo hello"],
+        ] as const,
+      },
+      {
+        markdown: "intro\n\n- ```\n  echo hello\n  ```",
+        legacyPlain: "intro\n\n`\n\necho hello",
+        selections: [
+          ["intro\n\n`\n\necho hello", 0, 17, "intro\n\necho hello"],
+        ] as const,
+      },
+      {
+        markdown: "intro\n\n- ~~~~~sh\n  echo hello\n  ~~~~~",
+        legacyPlain: "intro\n\n~sh\n\necho hello",
+        selections: [
+          ["intro\n\n~sh\n\necho hello", 0, 17, "intro\n\necho hello"],
+        ] as const,
+      },
+      {
+        markdown: "intro\n\n- ~~~~~~sh\n  echo hello\n  ~~~~~~",
+        legacyPlain: "intro\n\n~~sh\n\necho hello",
+        selections: [
+          ["intro\n\n~~sh\n\necho hello", 0, 17, "intro\n\necho hello"],
+        ] as const,
+      },
+      {
+        markdown: [
+          "intro",
+          "",
+          "- ```sh",
+          "  echo hello",
+          "  ```",
+          "",
+          "- ```ts",
+          "  const world = 1;",
+          "  ```",
+          "",
+          "tail",
+        ].join("\n"),
+        legacyPlain:
+          "intro\n\n`sh\n\necho hello\n\n\n- ```ts\n  const world = 1;\n\ntail",
+        selections: [
+          [
+            "intro\n\n`sh\n\necho hello\n\n\n- ```ts\n  const world = 1;",
+            0,
+            35,
+            "intro\n\necho hello\n\nconst world = 1;",
+          ],
+        ] as const,
+      },
+      {
+        markdown: `intro\n\n- \`\`\`${"a".repeat(50)}\n  echo hello\n  \`\`\``,
+        legacyPlain: `intro\n\n\`${"a".repeat(50)}\n\necho hello`,
+        selections: [[`intro\n\n\`${"a".repeat(5)}`, 0, 5, "intro"]] as const,
+      },
+      {
+        markdown: `intro\n\n- \`\`\`${"a".repeat(44)}\n  echo hello\n  \`\`\``,
+        legacyPlain: `intro\n\n\`${"a".repeat(44)}\n\necho hello`,
+        selections: [
+          [`\`${"a".repeat(44)}\n\necho hello`, 7, 17, "echo hello"],
+        ] as const,
+      },
+    ]) {
+      const projected = projectMarkdownToReaderText(
+        backtickOrLongTildeCase.markdown,
+      );
+      const index = createHighlightResolutionIndex(projected.plainText);
+      for (const [
+        selection,
+        expectedStart,
+        expectedEnd,
+        expectedExact,
+      ] of backtickOrLongTildeCase.selections) {
+        const start = backtickOrLongTildeCase.legacyPlain.indexOf(selection);
+        const anchor = buildHighlightAnchor({
+          snapshotId: SNAPSHOT_V1,
+          plainText: backtickOrLongTildeCase.legacyPlain,
+          startOffset: start,
+          endOffset: start + selection.length,
+        });
+        expect(anchor.ok).toBe(true);
+        if (anchor.ok) {
+          const resolved = resolveHighlightAnchor(
+            projected.plainText,
+            anchor.value,
+            SNAPSHOT_V1,
+          );
+          const resolvedIdx = resolveHighlightAnchor(
+            projected.plainText,
+            anchor.value,
+            SNAPSHOT_V1,
+            index,
+          );
+          expect(resolved.status).toBe("reanchored");
+          expect(resolvedIdx).toEqual(resolved);
+          if (resolved.status !== "unanchored") {
+            expect(resolved.startOffset).toBe(expectedStart);
+            expect(resolved.endOffset).toBe(expectedEnd);
+            expect(resolved.exact).toBe(expectedExact);
+          }
+          expect(
+            resolveHighlightAnchor(
+              projected.plainText,
+              anchor.value,
+              SNAPSHOT_V2,
+            ).status,
+          ).toBe("unanchored");
+        }
+      }
+    }
+
     const deletedLeadingOpenerAnchor = buildHighlightAnchor({
       snapshotId: SNAPSHOT_V1,
       plainText: "Prior notes\n\n~~~sh\n\necho hello\n\nOther tail.",
