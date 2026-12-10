@@ -4083,6 +4083,642 @@ function extractSvgAccessibleName(
   return nestedTitle.length > 0 ? nestedTitle : null;
 }
 
+const CANVAS_OVERLAY_SKIP_PARENTS = new Set([
+  "html",
+  "body",
+  "main",
+  "article",
+  "ol",
+  "ul",
+  "table",
+  "tbody",
+  "thead",
+  "tfoot",
+  "tr",
+]);
+
+const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
+  "p, h1, h2, h3, h4, h5, h6, article, section, main, blockquote, pre, code, table, ul, ol, li, dl, figure, figcaption, img, picture, video, audio, svg, a, form, input, textarea, select, iframe";
+
+const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set([
+  "span",
+  "div",
+  "label",
+  "small",
+  "em",
+  "strong",
+  "b",
+  "i",
+]);
+
+const INLINE_OVERLAY_POSITION_STYLE_RE =
+  /\b(?:position\s*:\s*absolute|left\s*:|top\s*:|right\s*:|bottom\s*:|inset\s*:|transform\s*:)/i;
+
+const SHARE_DL_LABELS = new Set([
+  "share",
+  "share this",
+  "share this post",
+  "share this article",
+  "share on",
+  "copy link",
+]);
+
+const AUTHOR_DL_LABELS = new Set([
+  "author",
+  "authors",
+  "by",
+  "written by",
+  "byline",
+]);
+
+const METADATA_DL_LABELS = new Set([
+  ...AUTHOR_DL_LABELS,
+  ...SHARE_DL_LABELS,
+  "date",
+  "published",
+  "published on",
+  "publish date",
+  "updated",
+  "updated on",
+  "last updated",
+  "posted",
+  "posted on",
+  "posted in",
+  "category",
+  "categories",
+  "topic",
+  "topics",
+  "tag",
+  "tags",
+  "section",
+  "filed under",
+  "reading time",
+  "read time",
+  "time to read",
+  "min read",
+]);
+
+const SHARE_INTENT_HREF_RE =
+  /(?:x\.com|twitter\.com)\/intent\/|linkedin\.com\/sharing\/|facebook\.com\/sharer|reddit\.com\/submit|news\.ycombinator\.com\/submit|bsky\.app\/intent\/compose|threads\.net\/intent\/post|mailto:\?subject=/i;
+
+const SHARE_CONTROL_TEXT_RE =
+  /\b(?:share|copy(?:\s+link|\s+url)?|tweet|post\s+to)\b/i;
+
+interface CleanupDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly childNodes?: Iterable<CleanupDomNode>;
+  getAttribute?(name: string): string | null;
+  getAttributeNames?(): readonly string[];
+}
+
+interface CleanupDomElement extends CssDomElement {
+  readonly nodeType: number;
+  readonly childNodes: Iterable<CleanupDomNode>;
+  readonly children: Iterable<CleanupDomElement>;
+  readonly parentElement: CleanupDomElement | null;
+  querySelector(selector: string): CleanupDomElement | null;
+  querySelectorAll(selector: string): Iterable<CleanupDomElement>;
+  appendChild(child: CleanupDomElement): unknown;
+}
+
+interface CleanupDomDocument extends CssDomDocument {
+  readonly documentElement: CleanupDomElement | null;
+  querySelector(selector: string): CleanupDomElement | null;
+  querySelectorAll(selector: string): Iterable<CleanupDomElement>;
+  createElement(tag: string): CleanupDomElement;
+}
+
+function hasDirectNonWhitespaceText(el: CleanupDomElement): boolean {
+  for (const child of el.childNodes) {
+    if (child.nodeType === 3 && (child.nodeValue ?? "").trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDataLabelAttribute(el: CleanupDomElement): boolean {
+  for (const name of el.getAttributeNames()) {
+    if (/^data-.*label/i.test(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isShortOverlayLabelText(text: string): boolean {
+  if (text.length === 0 || text.length > 40) return false;
+  const words = text.split(/\s+/).filter((word) => word.length > 0);
+  if (words.length > 4) return false;
+  if (words.length >= 3 && /[.!?]$/.test(text)) return false;
+  return true;
+}
+
+function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag !== "div" && tag !== "span") {
+    return false;
+  }
+  if (el.querySelector(CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS) !== null) {
+    return false;
+  }
+  const ariaHidden = el.getAttribute("aria-hidden") === "true";
+  let hasPositionStyle = INLINE_OVERLAY_POSITION_STYLE_RE.test(
+    el.getAttribute("style") ?? "",
+  );
+  const descendants = [...el.querySelectorAll("*")];
+  if (descendants.length === 0) {
+    const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+    return (
+      isShortOverlayLabelText(text) &&
+      (ariaHidden || hasPositionStyle || hasDataLabelAttribute(el))
+    );
+  }
+  if (!ariaHidden && hasDirectNonWhitespaceText(el)) {
+    return false;
+  }
+  const leafTexts: string[] = [];
+  for (const desc of descendants) {
+    if (!CANVAS_OVERLAY_ALLOWED_CHILD_TAGS.has(desc.tagName.toLowerCase())) {
+      return false;
+    }
+    if (
+      !hasPositionStyle &&
+      INLINE_OVERLAY_POSITION_STYLE_RE.test(desc.getAttribute("style") ?? "")
+    ) {
+      hasPositionStyle = true;
+    }
+    const hasElementChildren = [...desc.children].length > 0;
+    if (hasElementChildren) {
+      if (!ariaHidden && hasDirectNonWhitespaceText(desc)) {
+        return false;
+      }
+      continue;
+    }
+    const text = (desc.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (text.length > 0) {
+      leafTexts.push(text);
+    }
+  }
+  if (leafTexts.length === 0) {
+    return false;
+  }
+  const totalChars = leafTexts.reduce((sum, text) => sum + text.length, 0);
+  if (totalChars > 240) {
+    return false;
+  }
+  for (const text of leafTexts) {
+    if (!isShortOverlayLabelText(text)) return false;
+  }
+  return (
+    leafTexts.length >= 2 ||
+    ariaHidden ||
+    hasPositionStyle ||
+    hasDataLabelAttribute(el)
+  );
+}
+
+function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {
+  let changed = false;
+  const canvases = [...document.querySelectorAll("canvas")];
+  for (const canvas of canvases) {
+    if (canvas.getAttribute("aria-hidden") !== "true") continue;
+    let subject: CleanupDomElement = canvas;
+    let host = canvas.parentElement;
+    if (host === null) continue;
+    const hostTag = host.tagName.toLowerCase();
+    if (CANVAS_OVERLAY_SKIP_PARENTS.has(hostTag)) continue;
+    if (
+      (hostTag === "div" || hostTag === "span") &&
+      [...host.children].length === 1 &&
+      (host.textContent ?? "").trim().length === 0 &&
+      host.parentElement !== null &&
+      !CANVAS_OVERLAY_SKIP_PARENTS.has(host.parentElement.tagName.toLowerCase())
+    ) {
+      subject = host;
+      host = host.parentElement;
+    }
+    const siblings = [...host.children];
+    for (const sibling of siblings) {
+      if (sibling === subject) continue;
+      if (sibling.tagName.toLowerCase() === "canvas") continue;
+      if (isDecorativeCanvasOverlayContainer(sibling)) {
+        sibling.remove();
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function normalizeDlLabel(dt: CleanupDomElement): string {
+  return (dt.textContent ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+    .replace(/:$/, "")
+    .trim();
+}
+
+function hasShareDataAttribute(el: CleanupDomNode): boolean {
+  const names = el.getAttributeNames?.() ?? [];
+  for (const name of names) {
+    if (/^data-.*share/i.test(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isShareElement(
+  el: CleanupDomNode,
+  withinShareContext: boolean,
+): boolean {
+  if (el.nodeType !== 1) return false;
+  const tag = (el.tagName ?? "").toLowerCase();
+  const ariaLabel = el.getAttribute?.("aria-label") ?? "";
+  const titleAttr = el.getAttribute?.("title") ?? "";
+  if (
+    hasShareDataAttribute(el) ||
+    SHARE_CONTROL_TEXT_RE.test(ariaLabel) ||
+    SHARE_CONTROL_TEXT_RE.test(titleAttr)
+  ) {
+    return true;
+  }
+  if (tag === "a") {
+    const href = el.getAttribute?.("href") ?? "";
+    if (SHARE_INTENT_HREF_RE.test(href)) {
+      return true;
+    }
+  }
+  if (tag === "button") {
+    if (withinShareContext) return true;
+    let text = "";
+    const collect = (node: CleanupDomNode) => {
+      if (node.nodeType === 3) {
+        text += node.nodeValue ?? "";
+      } else if (node.childNodes !== undefined) {
+        for (const child of node.childNodes) {
+          collect(child);
+        }
+      }
+    };
+    collect(el);
+    if (SHARE_CONTROL_TEXT_RE.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inspectDdContent(
+  dd: CleanupDomElement,
+  withinShareLabel: boolean,
+): {
+  readonly nonShareText: string;
+  readonly visibleText: string;
+  readonly hasShareSignal: boolean;
+  readonly hasVisibleMedia: boolean;
+} {
+  let nonShareText = "";
+  let visibleText = "";
+  let hasShareSignal = false;
+  let hasVisibleMedia = false;
+
+  const walk = (
+    node: CleanupDomNode,
+    insideHidden: boolean,
+    insideShare: boolean,
+  ): void => {
+    if (node.nodeType === 3) {
+      const value = node.nodeValue ?? "";
+      if (!insideHidden) {
+        visibleText += value;
+        if (!insideShare) {
+          nonShareText += value;
+        }
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node.tagName ?? "").toLowerCase();
+    const ariaHidden = node.getAttribute?.("aria-hidden") === "true";
+    const roleStatus =
+      (node.getAttribute?.("role") ?? "").toLowerCase() === "status";
+    const nextHidden =
+      insideHidden || ariaHidden || roleStatus || tag === "svg";
+    const shareNode = isShareElement(node, insideShare || withinShareLabel);
+    if (shareNode) {
+      hasShareSignal = true;
+    }
+    const nextShare = insideShare || shareNode;
+    if (
+      !nextHidden &&
+      (tag === "img" || tag === "picture" || tag === "video" || tag === "audio")
+    ) {
+      hasVisibleMedia = true;
+    }
+    if (node.childNodes !== undefined) {
+      for (const child of node.childNodes) {
+        walk(child, nextHidden, nextShare);
+      }
+    }
+  };
+
+  walk(dd, false, false);
+  return {
+    nonShareText: nonShareText.replace(/\s+/g, " ").trim(),
+    visibleText: visibleText.replace(/\s+/g, " ").trim(),
+    hasShareSignal,
+    hasVisibleMedia,
+  };
+}
+
+function isShareControlDd(
+  dd: CleanupDomElement,
+  withinShareLabel: boolean,
+): boolean {
+  const info = inspectDdContent(dd, withinShareLabel);
+  return info.hasShareSignal && info.nonShareText.length === 0;
+}
+
+function isEmptyDd(dd: CleanupDomElement): boolean {
+  const info = inspectDdContent(dd, false);
+  return (
+    info.visibleText.length === 0 &&
+    !info.hasVisibleMedia &&
+    !info.hasShareSignal
+  );
+}
+
+function isMetadataValueDd(
+  dd: CleanupDomElement,
+  withinShareLabel: boolean,
+): boolean {
+  const info = inspectDdContent(dd, withinShareLabel);
+  if (info.hasShareSignal && info.nonShareText.length === 0) {
+    return true;
+  }
+  if (info.visibleText.length === 0 && !info.hasVisibleMedia) {
+    return true;
+  }
+  if (dd.querySelector("time") !== null && info.visibleText.length <= 80) {
+    return true;
+  }
+  if (
+    dd.querySelector(
+      "p, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6",
+    ) !== null
+  ) {
+    return false;
+  }
+  if (info.visibleText.length > 80) {
+    return false;
+  }
+  const words = info.visibleText.split(/\s+/).filter((word) => word.length > 0);
+  if (words.length > 6) {
+    return false;
+  }
+  if (words.length >= 4 && /[.!?]$/.test(info.visibleText)) {
+    return false;
+  }
+  return true;
+}
+
+interface DlGroup {
+  readonly wrapper: CleanupDomElement | null;
+  readonly dts: readonly CleanupDomElement[];
+  readonly dds: readonly CleanupDomElement[];
+}
+
+function parseDlGroups(dl: CleanupDomElement): readonly DlGroup[] | null {
+  const groups: DlGroup[] = [];
+  let currentDts: CleanupDomElement[] = [];
+  let currentDds: CleanupDomElement[] = [];
+
+  const flush = () => {
+    if (currentDts.length > 0 || currentDds.length > 0) {
+      groups.push({ wrapper: null, dts: currentDts, dds: currentDds });
+      currentDts = [];
+      currentDds = [];
+    }
+  };
+
+  for (const child of dl.children) {
+    const tag = child.tagName.toLowerCase();
+    if (tag === "dt") {
+      if (currentDds.length > 0) {
+        flush();
+      }
+      currentDts.push(child);
+      continue;
+    }
+    if (tag === "dd") {
+      currentDds.push(child);
+      continue;
+    }
+    if (tag === "div" && child.querySelector("dl") === null) {
+      flush();
+      const dts: CleanupDomElement[] = [];
+      const dds: CleanupDomElement[] = [];
+      for (const inner of child.children) {
+        const innerTag = inner.tagName.toLowerCase();
+        if (innerTag === "dt") {
+          dts.push(inner);
+        } else if (innerTag === "dd") {
+          dds.push(inner);
+        } else {
+          return null;
+        }
+      }
+      if (dts.length === 0 && dds.length === 0) {
+        return null;
+      }
+      groups.push({ wrapper: child, dts, dds });
+      continue;
+    }
+    return null;
+  }
+  flush();
+  return groups.length > 0 ? groups : null;
+}
+
+function hasDocumentAuthorMetadata(document: CleanupDomDocument): boolean {
+  for (const meta of document.querySelectorAll("meta")) {
+    const name = (meta.getAttribute("name") ?? "").trim().toLowerCase();
+    const prop = (meta.getAttribute("property") ?? "").trim().toLowerCase();
+    const content = (meta.getAttribute("content") ?? "").trim();
+    if (content.length === 0) continue;
+    if (name === "author") {
+      return true;
+    }
+    if (prop === "article:author" && !/^https?:\/\//i.test(content)) {
+      return true;
+    }
+  }
+  for (const script of document.querySelectorAll(
+    'script[type="application/ld+json"]',
+  )) {
+    if (/"author"\s*:/i.test(script.textContent ?? "")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function preserveAuthorMetaFromDlGroups(
+  document: CleanupDomDocument,
+  groups: readonly DlGroup[],
+): void {
+  if (hasDocumentAuthorMetadata(document)) return;
+  for (const group of groups) {
+    const hasAuthorLabel = group.dts.some((dt) =>
+      AUTHOR_DL_LABELS.has(normalizeDlLabel(dt)),
+    );
+    if (!hasAuthorLabel) continue;
+    for (const dd of group.dds) {
+      const authorText = inspectDdContent(dd, false).visibleText;
+      if (authorText.length > 0 && authorText.length <= 120) {
+        const meta = document.createElement("meta");
+        meta.setAttribute("name", "author");
+        meta.setAttribute("content", authorText);
+        const target =
+          document.querySelector("head") ?? document.documentElement;
+        if (target !== null) {
+          target.appendChild(meta);
+        }
+        return;
+      }
+    }
+  }
+}
+
+function hasCodeAncestor(el: CleanupDomElement): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    const tag = parent.tagName.toLowerCase();
+    if (tag === "pre" || tag === "code") {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+function removeDlGroup(group: DlGroup): void {
+  if (group.wrapper !== null) {
+    group.wrapper.remove();
+    return;
+  }
+  for (const dt of group.dts) {
+    dt.remove();
+  }
+  for (const dd of group.dds) {
+    dd.remove();
+  }
+}
+
+function stripArticleMetadataDefinitionLists(
+  document: CleanupDomDocument,
+): boolean {
+  let changed = false;
+  const dls = [...document.querySelectorAll("dl")];
+  for (const dl of dls) {
+    if (hasCodeAncestor(dl)) continue;
+    const groups = parseDlGroups(dl);
+    if (groups === null) continue;
+
+    let totalDts = 0;
+    let allDtsMetadata = true;
+    let allDdsMetadataShaped = true;
+    let hasEmptyOrMissingDd = false;
+    let hasShareDd = false;
+    let hasTimeSignal = false;
+
+    for (const group of groups) {
+      const labels = group.dts.map(normalizeDlLabel);
+      totalDts += labels.length;
+      const isShareGroup =
+        labels.length > 0 &&
+        labels.every((label) => SHARE_DL_LABELS.has(label));
+      if (
+        labels.length === 0 ||
+        !labels.every((label) => METADATA_DL_LABELS.has(label))
+      ) {
+        allDtsMetadata = false;
+      }
+      if (group.dds.length === 0) {
+        hasEmptyOrMissingDd = true;
+      }
+      for (const dd of group.dds) {
+        if (!isMetadataValueDd(dd, isShareGroup)) {
+          allDdsMetadataShaped = false;
+        }
+        if (isEmptyDd(dd)) {
+          hasEmptyOrMissingDd = true;
+        }
+        if (isShareControlDd(dd, isShareGroup)) {
+          hasShareDd = true;
+        }
+        if (dd.querySelector("time") !== null) {
+          hasTimeSignal = true;
+        }
+      }
+    }
+
+    if (
+      totalDts > 0 &&
+      allDtsMetadata &&
+      allDdsMetadataShaped &&
+      (hasEmptyOrMissingDd ||
+        hasShareDd ||
+        (hasTimeSignal && groups.length >= 2))
+    ) {
+      preserveAuthorMetaFromDlGroups(document, groups);
+      dl.remove();
+      changed = true;
+      continue;
+    }
+
+    let removedCount = 0;
+    for (const group of groups) {
+      const labels = group.dts.map(normalizeDlLabel);
+      const isShareGroup =
+        labels.length > 0 &&
+        labels.every((label) => SHARE_DL_LABELS.has(label));
+      const isMetadataGroup =
+        labels.length > 0 &&
+        labels.every((label) => METADATA_DL_LABELS.has(label));
+      const allDdsShare =
+        group.dds.length > 0 &&
+        group.dds.every((dd) => isShareControlDd(dd, isShareGroup));
+      const allDdsEmptyOrShare =
+        group.dds.length === 0 ||
+        group.dds.every(
+          (dd) => isEmptyDd(dd) || isShareControlDd(dd, isShareGroup),
+        );
+      const allDdsEmpty =
+        group.dds.length === 0 || group.dds.every((dd) => isEmptyDd(dd));
+
+      if (
+        allDdsShare ||
+        (isShareGroup && allDdsEmptyOrShare) ||
+        (isMetadataGroup && allDdsEmpty)
+      ) {
+        removeDlGroup(group);
+        removedCount += 1;
+        changed = true;
+      }
+    }
+    if (removedCount === groups.length) {
+      dl.remove();
+    }
+  }
+  return changed;
+}
+
 async function normalizeHtmlImagesForDefuddle(
   html: string,
   baseUrl: string,
@@ -4097,13 +4733,21 @@ async function normalizeHtmlImagesForDefuddle(
     !/<img\b/i.test(html) &&
     !/<base\b/i.test(html) &&
     !/<svg\b/i.test(html) &&
-    !/<pre\b/i.test(html)
+    !/<pre\b/i.test(html) &&
+    !/<canvas\b/i.test(html) &&
+    !/<dl\b/i.test(html)
   ) {
     return { html, effectiveBaseUrl: baseUrl, embeddedByPlaceholder };
   }
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
   let changed = false;
+  if (stripDecorativeCanvasOverlays(document)) {
+    changed = true;
+  }
+  if (stripArticleMetadataDefinitionLists(document)) {
+    changed = true;
+  }
   for (const img of document.querySelectorAll("img")) {
     const existingSrc = resolveSafeHttpUrlForDefuddle(
       img.getAttribute("src"),

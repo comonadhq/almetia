@@ -4878,4 +4878,134 @@ describe("@almetia/domain-ingestion", () => {
     }
     expect(darkTextPixels).toBeGreaterThan(50);
   });
+
+  test("[control:strip-canvas-overlay] strips decorative overlay label containers paired with aria-hidden canvas elements while keeping captions and prose intact [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>What every Agent Harness is missing</title></head>
+        <body>
+          <article>
+            <h1>What every Agent Harness is missing</h1>
+            <div data-live-cover="" class="sc-hKFxhv dTexbu">
+              <canvas data-news-cover="plugins" aria-hidden="true"></canvas>
+              <div data-news-labels="true" class="sc-eCAofS fMaQqf"><span data-large="" style="left:4%;top:40%;--beam:#e4f222">Harness</span><span data-centered="" style="left:34%;top:24%;--beam:#7b9ee8">Sessions</span><span data-centered="" style="left:47%;top:76%;--beam:#d9809a">Tools</span><span data-centered="" style="left:60%;top:24%;--beam:#f0883e">LlmRuntime</span><span data-centered="" style="left:73%;top:76%;--beam:#b78ad0">Loops</span><span data-centered="" style="left:86%;top:24%;--beam:#6fc7b5">Swarms</span></div>
+            </div>
+            <div class="hero-stage">
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels"><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
+            </div>
+            <div>
+              <p>DeepSeek released one of the most important papers of 2026 and none of the major harnesses have taken its central idea seriously.</p>
+              <figure>
+                <canvas aria-hidden="true"></canvas>
+                <figcaption>Figure 1: Live simulation of particle flow.</figcaption>
+              </figure>
+              <div class="backdrop-wrapper">
+                <canvas aria-hidden="true"></canvas>
+                <div class="prose-layer">
+                  <p>Real article paragraph next to a decorative canvas stays preserved.</p>
+                </div>
+              </div>
+            </div>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://glass.ramp.com/news/what-every-agent-harness-is-missing",
+      html,
+    });
+
+    expect(doc.markdown).not.toContain("HarnessSessionsTools");
+    expect(doc.markdown).not.toContain("AlphaBetaGamma");
+    expect(doc.sanitizedHtml).not.toContain("HarnessSessionsTools");
+    expect(doc.markdown.trimStart().startsWith("DeepSeek released")).toBe(true);
+    expect(doc.markdown).toContain(
+      "Figure 1: Live simulation of particle flow.",
+    );
+    expect(doc.markdown).toContain(
+      "Real article paragraph next to a decorative canvas stays preserved.",
+    );
+  });
+
+  test("[control:strip-metadata-dl-footer] strips article metadata and share dl footers while preserving author extraction and legitimate definition lists [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>What every Agent Harness is missing</title>
+        </head>
+        <body>
+          <article class="sc-cOieHo hqIjed">
+            <div class="sc-ArinF eXPyVN">
+              <div class="sc-khIiyK kTNNEo">
+                <header class="sc-hTRmfb dUFnsd">
+                  <nav aria-label="Breadcrumb"><a href="/news">News</a><span aria-hidden="true">/</span><a href="/news/category/engineering">Engineering</a></nav>
+                  <h1>What every Agent Harness is missing</h1>
+                </header>
+                <div class="sc-hBMWDO fwHJDo">
+                  <p>DeepSeek released one of the most important papers of 2026 introducing spatiotemporal composability for agent harnesses across modern production teams.</p>
+                  <p>The paper shows how every capability in an agent harness can live as an isolated plugin with clean lifecycle boundaries, predictable permissions, and full observability.</p>
+                  <p>When many engineering teams share one core runtime, custom approval rules, escalation logic, and storage compliance plugins must remain isolated without forking the harness.</p>
+                  <dl>
+                    <dt>Spatiotemporal composability</dt>
+                    <dd>A programming paradigm where every capability in the agent harness is modeled as an isolated plugin.</dd>
+                    <dt>Harness</dt>
+                    <dd>The shared runtime handling sessions, tool execution, permissions, and tracing.</dd>
+                  </dl>
+                  <dl>
+                    <dt>Author</dt>
+                    <dd>The HTTP header field or JSON property that identifies the service that created the commit record.</dd>
+                    <dt>Date</dt>
+                    <dd>An RFC 3339 timestamp recorded in UTC when the snapshot was signed by the ingestion pipeline.</dd>
+                  </dl>
+                  <h2>Product vs. Harness</h2>
+                  <p>If you want to talk agents, reach out on X or connect on LinkedIn.</p>
+                </div>
+              </div>
+            </div>
+            <dl class="sc-oeeib jPNOpC">
+              <dt>Author</dt>
+              <dd><div class="sc-laZKXu bNTHSl"><span aria-hidden="true"><img src="/news/authors/alexosmonov.jpg" alt=""></span><a href="https://x.com/alexosmonov">Alexander Osmonov</a></div></dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">Wednesday<span>, December 9, 2026</span></time></dd>
+              <dt>Category</dt>
+              <dd><a href="/news/category/engineering">Engineering</a></dd>
+              <dt data-beside="true">Share</dt>
+              <dd data-beside="true">
+                <span role="group" aria-label="Share this post" data-news-share-links="true">
+                  <a href="https://x.com/intent/post?url=https%3A%2F%2Fglass.ramp.com%2Fnews%2Fpost" aria-label="Share on X"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 1 L23 23"/></svg></a>
+                  <button type="button" data-news-share="copy" aria-label="Copy link"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 1 L15 15"/></svg></button>
+                </span>
+              </dd>
+            </dl>
+            <dl>
+              <div><dt>Published</dt><dd></dd></div>
+              <div><dt>Share</dt><dd><button type="button">Copy link</button></dd></div>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://glass.ramp.com/news/what-every-agent-harness-is-missing",
+      html,
+    });
+
+    expect(doc.markdown).not.toContain("Category");
+    expect(doc.markdown).not.toContain("[Engineering](");
+    expect(doc.markdown).not.toContain("\nShare");
+    expect(doc.markdown).not.toContain("Published");
+    expect(doc.markdown.trimEnd().endsWith("connect on LinkedIn.")).toBe(true);
+    expect(doc.author).toBe("Alexander Osmonov");
+    expect(doc.markdown).toContain("Spatiotemporal composability");
+    expect(doc.markdown).toContain(
+      "A programming paradigm where every capability in the agent harness is modeled as an isolated plugin.",
+    );
+    expect(doc.markdown).toContain(
+      "The HTTP header field or JSON property that identifies the service that created the commit record.",
+    );
+    expect(doc.markdown).toContain(
+      "An RFC 3339 timestamp recorded in UTC when the snapshot was signed by the ingestion pipeline.",
+    );
+  });
 });
