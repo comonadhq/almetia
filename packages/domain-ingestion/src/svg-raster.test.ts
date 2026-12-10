@@ -3,12 +3,108 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { inflateSync } from "node:zlib";
 import { verifyRehostImageBytes } from "@almetia/connectors";
 import {
   humanizeSvgAltText,
   rasterizeInlineSvgToPng,
   resolveBundledSvgFontFiles,
 } from "./svg-raster";
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodeRgbaPng(bytes: Uint8Array): {
+  readonly width: number;
+  readonly height: number;
+  readonly pixels: Uint8Array;
+} {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  const idatChunks: Uint8Array[] = [];
+  while (offset + 12 <= bytes.byteLength) {
+    const length = view.getUint32(offset);
+    const type = new TextDecoder().decode(
+      bytes.subarray(offset + 4, offset + 8),
+    );
+    const data = bytes.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = view.getUint32(offset + 8);
+      height = view.getUint32(offset + 12);
+    } else if (type === "IDAT") {
+      idatChunks.push(data);
+    }
+    offset += 12 + length;
+  }
+  const inflated = new Uint8Array(inflateSync(Buffer.concat(idatChunks)));
+  const stride = width * 4;
+  const pixels = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (stride + 1);
+    const filter = inflated[rowStart] ?? 0;
+    const dstStart = y * stride;
+    for (let x = 0; x < stride; x += 1) {
+      const rawByte = inflated[rowStart + 1 + x] ?? 0;
+      const left = x >= 4 ? (pixels[dstStart + x - 4] ?? 0) : 0;
+      const up = y > 0 ? (pixels[dstStart - stride + x] ?? 0) : 0;
+      const upLeft =
+        x >= 4 && y > 0 ? (pixels[dstStart - stride + x - 4] ?? 0) : 0;
+      let decoded = rawByte;
+      if (filter === 1) {
+        decoded = (rawByte + left) & 0xff;
+      } else if (filter === 2) {
+        decoded = (rawByte + up) & 0xff;
+      } else if (filter === 3) {
+        decoded = (rawByte + ((left + up) >> 1)) & 0xff;
+      } else if (filter === 4) {
+        decoded = (rawByte + paethPredictor(left, up, upLeft)) & 0xff;
+      }
+      pixels[dstStart + x] = decoded;
+    }
+  }
+  return { width, height, pixels };
+}
+
+function readPixelRgb(
+  decoded: { readonly width: number; readonly pixels: Uint8Array },
+  x: number,
+  y: number,
+): readonly [number, number, number] {
+  const idx = (y * decoded.width + x) * 4;
+  return [
+    decoded.pixels[idx] ?? 0,
+    decoded.pixels[idx + 1] ?? 0,
+    decoded.pixels[idx + 2] ?? 0,
+  ];
+}
+
+function countDarkPixelsInRect(
+  decoded: { readonly width: number; readonly pixels: Uint8Array },
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): number {
+  let count = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const [r, g, b] = readPixelRgb(decoded, x, y);
+      if (r < 120 && g < 120 && b < 120) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
 
 describe("svg-raster pure-WASM SVG diagram rasterization", () => {
   test("rasterizes content SVG diagrams with currentColor and scoped styles into verified high-DPI PNGs [criterion:B08-MEDIA-1] [prop:b08-inline-svg-media] [control:b08-svg-raster]", async () => {
@@ -158,5 +254,82 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     } finally {
       rmSync(emptyFontDir, { recursive: true, force: true });
     }
+  });
+
+  test("[control:svg-css-resolution] resolves CSS custom properties, Color 4 alpha syntax, and light-surface rules while ignoring dark-mode and motion-reveal overrides [criterion:BUG-177-1]", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" width="240" height="160">`,
+      `<style>`,
+      `:root, svg { --surface: #f7f7f7; --ink: #000; --ink-muted: rgb(0 0 0 / 60%); }`,
+      `@media (prefers-color-scheme: dark) { :root, svg { --surface: #101010; --ink: #fff; } }`,
+      `@media screen and (prefers-reduced-motion: no-preference) { .step { opacity: 0; } }`,
+      `.box { fill: var(--surface); stroke: transparent; }`,
+      `.tone-strong .box { stroke: var(--ink); stroke-width: 2; }`,
+      `.label { fill: var(--ink); font-size: 16px; font-weight: 600; }`,
+      `.line { fill: none; stroke: var(--ink-muted); stroke-width: 4; }`,
+      `</style>`,
+      `<g class="step tone-strong"><rect class="box" x="10" y="10" width="220" height="70" /><text class="label" x="28" y="52">Support</text></g>`,
+      `<g class="step"><path class="line" d="M120 82 L120 148" /></g>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 400, 90)).toEqual([247, 247, 247]);
+    expect(readPixelRgb(decoded, 240, 230)).toEqual([102, 102, 102]);
+    expect(countDarkPixelsInRect(decoded, 40, 60, 220, 120)).toBeGreaterThan(
+      100,
+    );
+  });
+
+  test("applies safe light-surface fallback colors when CSS rules or custom properties are absent and neutralizes hazardous var() payloads [criterion:BUG-177-1]", async () => {
+    const unstyledClassedSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" width="240" height="160">`,
+      `<rect class="box" x="10" y="10" width="220" height="70" />`,
+      `<text class="label" x="28" y="52">Support</text>`,
+      `<path class="line" d="M120 82 L120 148" />`,
+      `</svg>`,
+    ].join("");
+
+    const fallbackResult = await rasterizeInlineSvgToPng(unstyledClassedSvg);
+    expect(fallbackResult).not.toBeNull();
+    if (fallbackResult === null) return;
+    const fallbackDecoded = decodeRgbaPng(fallbackResult.bytes);
+    const [boxR, boxG, boxB] = readPixelRgb(fallbackDecoded, 400, 90);
+    expect(boxR).toBeGreaterThanOrEqual(230);
+    expect(boxG).toBeGreaterThanOrEqual(230);
+    expect(boxB).toBeGreaterThanOrEqual(230);
+    const [lineR, lineG, lineB] = readPixelRgb(fallbackDecoded, 240, 230);
+    expect(lineR).toBeLessThan(200);
+    expect(lineG).toBeLessThan(200);
+    expect(lineB).toBeLessThan(200);
+    expect(
+      countDarkPixelsInRect(fallbackDecoded, 40, 60, 220, 120),
+    ).toBeGreaterThan(100);
+
+    const unresolvedVarSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120">`,
+      `<style>`,
+      `svg { --evil: \\75 rl(https://attacker.example/x.svg#p); }`,
+      `.box { fill: var(--missing-surface); }`,
+      `.attack { fill: var(--evil); stroke: #111; }`,
+      `</style>`,
+      `<rect class="box" x="10" y="10" width="100" height="100" />`,
+      `<rect class="attack" x="130" y="10" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const unresolvedResult = await rasterizeInlineSvgToPng(unresolvedVarSvg);
+    expect(unresolvedResult).not.toBeNull();
+    if (unresolvedResult === null) return;
+    const unresolvedDecoded = decodeRgbaPng(unresolvedResult.bytes);
+    const [uR, uG, uB] = readPixelRgb(unresolvedDecoded, 120, 120);
+    expect(uR).toBeGreaterThanOrEqual(230);
+    expect(uG).toBeGreaterThanOrEqual(230);
+    expect(uB).toBeGreaterThanOrEqual(230);
+    expect(readPixelRgb(unresolvedDecoded, 360, 120)).toEqual([255, 255, 255]);
   });
 });

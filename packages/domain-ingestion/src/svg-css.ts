@@ -1,0 +1,1927 @@
+const MAX_CSS_INPUT_CHARS = 512 * 1024;
+const MAX_CSS_RULES = 4_000;
+const MAX_SELECTOR_LEN = 512;
+const MAX_CSS_NESTING_DEPTH = 12;
+const MAX_VAR_DEPTH = 16;
+
+export const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+export const CSS_HAZARD_RE =
+  /(?:url|-webkit-image-set|image-set)\s*\(|@import/i;
+
+const SVG_CASCADE_PROPERTIES = new Set([
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-opacity",
+  "opacity",
+  "color",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "letter-spacing",
+  "word-spacing",
+  "text-anchor",
+  "text-decoration",
+  "dominant-baseline",
+  "alignment-baseline",
+  "paint-order",
+  "visibility",
+  "display",
+  "stop-color",
+  "stop-opacity",
+  "vector-effect",
+  "shape-rendering",
+  "clip-rule",
+  "clip-path",
+  "mask",
+  "marker",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+  "mix-blend-mode",
+]);
+
+const COLOR_PROPERTIES = new Set(["fill", "stroke", "color", "stop-color"]);
+const REM_LENGTH_PROPERTIES = new Set([
+  "font-size",
+  "stroke-width",
+  "letter-spacing",
+  "word-spacing",
+]);
+
+const PRESENTATION_ATTR_NAMES = new Set([
+  "fill",
+  "stroke",
+  "color",
+  "stop-color",
+  "font-size",
+  "stroke-width",
+  "letter-spacing",
+  "word-spacing",
+]);
+
+const SKIPPED_AT_RULES = new Set([
+  "keyframes",
+  "-webkit-keyframes",
+  "-moz-keyframes",
+  "font-face",
+  "page",
+  "container",
+  "property",
+  "counter-style",
+  "starting-style",
+  "font-palette-values",
+  "font-feature-values",
+  "position-try",
+  "view-transition",
+]);
+
+const UNSUPPORTED_PSEUDO_RE =
+  /::|:(?:before|after|first-line|first-letter|hover|active|focus|focus-visible|focus-within|visited|target|checked|disabled|enabled|placeholder-shown|autofill|fullscreen|modal|popover-open|open|selection|marker|backdrop)\b/i;
+
+const DARK_VAR_HINT_RE =
+  /(?:ink|text|fg|foreground|dark|black|strong|accent|head|arrow|border|line|stroke)/i;
+const CANVAS_VAR_HINT_RE = /(?:canvas|white|paper|page)/i;
+const SURFACE_VAR_HINT_RE = /(?:surface|bg|background|box|card|panel|fill)/i;
+
+const NAMED_BASIC_COLORS = new Map<
+  string,
+  readonly [number, number, number, number]
+>([
+  ["transparent", [0, 0, 0, 0]],
+  ["black", [0, 0, 0, 1]],
+  ["white", [255, 255, 255, 1]],
+  ["gray", [128, 128, 128, 1]],
+  ["grey", [128, 128, 128, 1]],
+  ["red", [255, 0, 0, 1]],
+  ["green", [0, 128, 0, 1]],
+  ["blue", [0, 0, 255, 1]],
+  ["yellow", [255, 255, 0, 1]],
+  ["cyan", [0, 255, 255, 1]],
+  ["magenta", [255, 0, 255, 1]],
+  ["orange", [255, 165, 0, 1]],
+  ["purple", [128, 0, 128, 1]],
+  ["silver", [192, 192, 192, 1]],
+]);
+
+export function decodeCssEscapesAndComments(raw: string): string {
+  let current = raw;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = current
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(
+        /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
+        (_match, hex: string | undefined, literal: string | undefined) => {
+          if (literal !== undefined) return literal;
+          const code = Number.parseInt(hex ?? "0", 16);
+          if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
+            return "\uFFFD";
+          }
+          return String.fromCodePoint(code);
+        },
+      );
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return current.replace(/\\|\/\*|\*\//g, "");
+}
+
+export function skipBalancedCssArgs(
+  input: string,
+  openParenIdx: number,
+): number {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  let quote: string | null = null;
+  while (i < input.length && depth > 0) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+export function stripCssAtImports(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    if (
+      css[i] === "@" &&
+      css.slice(i, i + 7).toLowerCase() === "@import" &&
+      (i === 0 || !/[A-Za-z0-9_-]/.test(css[i - 1] ?? "")) &&
+      !/[A-Za-z0-9_-]/.test(css[i + 7] ?? "")
+    ) {
+      let j = i + 7;
+      let quote: string | null = null;
+      let parenDepth = 0;
+      while (j < css.length) {
+        const ch = css[j];
+        if (quote !== null) {
+          if (ch === "\\" && j + 1 < css.length) {
+            j += 2;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          j += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")" && parenDepth > 0) {
+          parenDepth -= 1;
+        } else if (parenDepth === 0 && (ch === ";" || ch === "\n")) {
+          if (ch === ";") j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    out += css[i];
+    i += 1;
+  }
+  return out;
+}
+
+export function sanitizeSvgCssText(css: string): string {
+  const normalized = stripCssAtImports(decodeCssEscapesAndComments(css));
+  let out = "";
+  let i = 0;
+  while (i < normalized.length) {
+    const rest = normalized.slice(i);
+    const prevCh = i > 0 ? (normalized[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const imgSetMatch = boundaryOk
+      ? /^(?:-webkit-)?image-set\s*\(/i.exec(rest)
+      : null;
+    if (imgSetMatch !== null) {
+      const openIdx = i + imgSetMatch[0].length - 1;
+      out += "none";
+      i = skipBalancedCssArgs(normalized, openIdx);
+      continue;
+    }
+    const urlMatch = boundaryOk ? /^url\s*\(/i.exec(rest) : null;
+    if (urlMatch !== null) {
+      const openIdx = i + urlMatch[0].length - 1;
+      const closeAfter = skipBalancedCssArgs(normalized, openIdx);
+      const hasClosingParen = normalized[closeAfter - 1] === ")";
+      let inner = normalized
+        .slice(openIdx + 1, hasClosingParen ? closeAfter - 1 : closeAfter)
+        .trim();
+      if (
+        inner.length >= 2 &&
+        ((inner.startsWith('"') && inner.endsWith('"')) ||
+          (inner.startsWith("'") && inner.endsWith("'")))
+      ) {
+        inner = inner.slice(1, -1).trim();
+      }
+      out +=
+        hasClosingParen && SAFE_FRAGMENT_REF_RE.test(inner)
+          ? `url(${inner})`
+          : "none";
+      i = closeAfter;
+      continue;
+    }
+    out += normalized[i];
+    i += 1;
+  }
+  return out;
+}
+
+interface CssDeclaration {
+  readonly name: string;
+  readonly value: string;
+  readonly important: boolean;
+  readonly isCustom: boolean;
+}
+
+interface ParsedCssRule {
+  readonly selector: string;
+  readonly specificity: readonly [number, number, number];
+  readonly order: number;
+  readonly unlayered: boolean;
+  readonly declarations: readonly CssDeclaration[];
+  readonly hasAncestorRelevantProp: boolean;
+}
+
+export interface ParsedSvgStylesheet {
+  readonly rules: readonly ParsedCssRule[];
+  readonly ancestorRules: readonly ParsedCssRule[];
+  readonly nextOrder: number;
+}
+
+interface CssParseState {
+  readonly rules: ParsedCssRule[];
+  nextOrder: number;
+}
+
+interface CascadePriority {
+  readonly important: boolean;
+  readonly inline: boolean;
+  readonly unlayered: boolean;
+  readonly specificity: readonly [number, number, number];
+  readonly order: number;
+}
+
+interface CascadedValue {
+  readonly value: string;
+  readonly priority: CascadePriority;
+}
+
+function compareCascadePriority(
+  candidate: CascadePriority,
+  current: CascadePriority,
+): number {
+  if (candidate.important !== current.important) {
+    return candidate.important ? 1 : -1;
+  }
+  if (candidate.inline !== current.inline) {
+    return candidate.inline ? 1 : -1;
+  }
+  if (candidate.unlayered !== current.unlayered) {
+    if (candidate.important) {
+      return candidate.unlayered ? -1 : 1;
+    }
+    return candidate.unlayered ? 1 : -1;
+  }
+  for (let idx = 0; idx < 3; idx += 1) {
+    const c = candidate.specificity[idx] ?? 0;
+    const cur = current.specificity[idx] ?? 0;
+    if (c !== cur) return c - cur;
+  }
+  return candidate.order - current.order;
+}
+
+function stripCssCommentsPreservingStrings(css: string): string {
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  while (i < css.length) {
+    const ch = css[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < css.length) {
+        out += css.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const closeIdx = css.indexOf("*/", i + 2);
+      if (closeIdx === -1) break;
+      out += " ";
+      i = closeIdx + 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function splitTopLevelCssList(input: string, delimiter: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0 && ch === delimiter) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function parseMediaLengthPx(raw: string): number | null {
+  const match = /^([0-9]+(?:\.[0-9]+)?)(px|rem|em|pt|cm|mm|in)?$/i.exec(
+    raw.trim(),
+  );
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  if (!Number.isFinite(num)) return null;
+  const unit = (match[2] ?? "px").toLowerCase();
+  if (unit === "rem" || unit === "em") return num * 16;
+  if (unit === "pt") return num * (4 / 3);
+  if (unit === "in") return num * 96;
+  if (unit === "cm") return num * (96 / 2.54);
+  if (unit === "mm") return num * (96 / 25.4);
+  return num;
+}
+
+function evaluateMediaFeature(featureExpr: string): boolean {
+  const trimmed = featureExpr.trim().toLowerCase();
+  if (trimmed.length === 0) return true;
+  if (/^prefers-color-scheme\s*:\s*dark$/.test(trimmed)) return false;
+  if (/^prefers-color-scheme\s*:\s*light$/.test(trimmed)) return true;
+  if (/^prefers-reduced-motion\s*:\s*no-preference$/.test(trimmed)) {
+    return false;
+  }
+  if (/^prefers-reduced-motion\s*:\s*reduce$/.test(trimmed)) return true;
+  if (/^inverted-colors\s*:\s*inverted$/.test(trimmed)) return false;
+  if (/^forced-colors\s*:\s*active$/.test(trimmed)) return false;
+  if (/^hover\s*:\s*none$/.test(trimmed)) return false;
+  if (/^pointer\s*:\s*coarse$/.test(trimmed)) return false;
+
+  const maxMatch =
+    /^(?:max-width|max-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(trimmed) ??
+    /^(?:width|inline-size)\s*<=?\s*([0-9.]+[a-z]*)$/.exec(trimmed);
+  if (maxMatch !== null) {
+    const px = parseMediaLengthPx(maxMatch[1] ?? "");
+    return px !== null ? px >= 900 : false;
+  }
+
+  const minMatch =
+    /^(?:min-width|min-inline-size)\s*:\s*([0-9.]+[a-z]*)$/.exec(trimmed) ??
+    /^(?:width|inline-size)\s*>=?\s*([0-9.]+[a-z]*)$/.exec(trimmed);
+  if (minMatch !== null) {
+    const px = parseMediaLengthPx(minMatch[1] ?? "");
+    return px !== null ? px <= 1024 : true;
+  }
+
+  return true;
+}
+
+function evaluateSingleMediaQuery(query: string): boolean {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return true;
+  let rest = trimmed;
+  let negateAll = false;
+  if (/^not\s+/i.test(rest) && !/^not\s*\(/i.test(rest)) {
+    negateAll = true;
+    rest = rest.replace(/^not\s+/i, "");
+  } else if (/^only\s+/i.test(rest)) {
+    rest = rest.replace(/^only\s+/i, "");
+  }
+
+  let result = true;
+  const typeMatch = /^([a-z][a-z0-9_-]*)(?:\s|$)/i.exec(rest);
+  if (typeMatch !== null) {
+    const mediaType = (typeMatch[1] ?? "").toLowerCase();
+    if (
+      mediaType !== "all" &&
+      mediaType !== "screen" &&
+      mediaType !== "and" &&
+      mediaType !== "not" &&
+      mediaType !== "or"
+    ) {
+      result = false;
+    }
+  }
+
+  let i = 0;
+  while (i < rest.length && result) {
+    if (rest[i] === "(") {
+      const closeAfter = skipBalancedCssArgs(rest, i);
+      const inner = rest.slice(i + 1, closeAfter - 1).trim();
+      const before = rest.slice(0, i).trimEnd();
+      const negatedFeature = /\bnot$/i.test(before);
+      const featureVal = inner.includes("(")
+        ? evaluateSingleMediaQuery(inner)
+        : evaluateMediaFeature(inner);
+      const effective = negatedFeature ? !featureVal : featureVal;
+      if (!effective) {
+        result = false;
+      }
+      i = closeAfter;
+      continue;
+    }
+    i += 1;
+  }
+
+  return negateAll ? !result : result;
+}
+
+function shouldIncludeMediaQuery(prelude: string): boolean {
+  const queries = splitTopLevelCssList(prelude, ",");
+  for (const query of queries) {
+    if (evaluateSingleMediaQuery(query)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSupportedStaticSelector(selector: string): boolean {
+  if (selector.length === 0 || selector.length > MAX_SELECTOR_LEN) {
+    return false;
+  }
+  if (UNSUPPORTED_PSEUDO_RE.test(selector)) {
+    return false;
+  }
+  return true;
+}
+
+function maxSpecificity(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): readonly [number, number, number] {
+  for (let i = 0; i < 3; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av > bv ? a : b;
+  }
+  return a;
+}
+
+function computeSelectorSpecificity(
+  selector: string,
+): readonly [number, number, number] {
+  let ids = 0;
+  let classes = 0;
+  let tags = 0;
+  let i = 0;
+  while (i < selector.length) {
+    const ch = selector[i] ?? "";
+    if (ch === "\\" && i + 1 < selector.length) {
+      i += 2;
+      continue;
+    }
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === ">" ||
+      ch === "+" ||
+      ch === "~" ||
+      ch === "*"
+    ) {
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      classes += 1;
+      let quote: string | null = null;
+      i += 1;
+      while (i < selector.length) {
+        const c = selector[i];
+        if (quote !== null) {
+          if (c === "\\" && i + 1 < selector.length) {
+            i += 2;
+            continue;
+          }
+          if (c === quote) quote = null;
+        } else if (c === '"' || c === "'") {
+          quote = c;
+        } else if (c === "]") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "#") {
+      ids += 1;
+      i += 1;
+      while (i < selector.length) {
+        const c = selector[i] ?? "";
+        if (c === "\\" && i + 1 < selector.length) {
+          i += 2;
+          continue;
+        }
+        if (!/[A-Za-z0-9_-]/.test(c)) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === ".") {
+      classes += 1;
+      i += 1;
+      while (i < selector.length) {
+        const c = selector[i] ?? "";
+        if (c === "\\" && i + 1 < selector.length) {
+          i += 2;
+          continue;
+        }
+        if (!/[A-Za-z0-9_-]/.test(c)) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === ":") {
+      const isDouble = selector[i + 1] === ":";
+      i += isDouble ? 2 : 1;
+      const nameStart = i;
+      while (i < selector.length && /[A-Za-z0-9_-]/.test(selector[i] ?? "")) {
+        i += 1;
+      }
+      const pseudoName = selector.slice(nameStart, i).toLowerCase();
+      if (selector[i] === "(") {
+        const closeAfter = skipBalancedCssArgs(selector, i);
+        const inner = selector.slice(i + 1, closeAfter - 1).trim();
+        i = closeAfter;
+        if (pseudoName === "where") {
+          continue;
+        }
+        if (
+          pseudoName === "is" ||
+          pseudoName === "not" ||
+          pseudoName === "has"
+        ) {
+          let best: readonly [number, number, number] = [0, 0, 0];
+          for (const item of splitTopLevelCssList(inner, ",")) {
+            best = maxSpecificity(
+              best,
+              computeSelectorSpecificity(item.trim()),
+            );
+          }
+          ids += best[0];
+          classes += best[1];
+          tags += best[2];
+          continue;
+        }
+        classes += 1;
+        continue;
+      }
+      if (isDouble) {
+        tags += 1;
+      } else {
+        classes += 1;
+      }
+      continue;
+    }
+    if (/[A-Za-z_-]/.test(ch)) {
+      tags += 1;
+      while (i < selector.length) {
+        const c = selector[i] ?? "";
+        if (c === "\\" && i + 1 < selector.length) {
+          i += 2;
+          continue;
+        }
+        if (!/[A-Za-z0-9_|-]/.test(c)) break;
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return [ids, classes, tags];
+}
+
+function stripTrailingInjectedDeclarations(value: string): string {
+  const parts = splitTopLevelCssList(value, ";");
+  return (parts[0] ?? "").trim();
+}
+
+function parseCssDeclarations(rawBlock: string): readonly CssDeclaration[] {
+  const decls: CssDeclaration[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let quote: string | null = null;
+  const segments: string[] = [];
+
+  for (let i = 0; i < rawBlock.length; i += 1) {
+    const ch = rawBlock[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < rawBlock.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < rawBlock.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (ch === "{") {
+      if (braceDepth === 0) {
+        start = i + 1;
+      }
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth > 0) {
+        braceDepth -= 1;
+        if (braceDepth === 0) {
+          start = i + 1;
+        }
+      }
+    } else if (
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      braceDepth === 0 &&
+      ch === ";"
+    ) {
+      segments.push(rawBlock.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (braceDepth === 0 && start < rawBlock.length) {
+    segments.push(rawBlock.slice(start));
+  }
+
+  for (const entry of segments) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const rawName = trimmed.slice(0, colonIdx).trim();
+    let rawValue = trimmed.slice(colonIdx + 1).trim();
+    if (rawName.length === 0 || rawValue.length === 0) continue;
+    let important = false;
+    if (/\s*!important\s*$/i.test(rawValue)) {
+      important = true;
+      rawValue = rawValue.replace(/\s*!important\s*$/i, "").trim();
+    }
+    if (rawValue.length === 0) continue;
+    if (rawName.startsWith("--")) {
+      decls.push({
+        name: rawName,
+        value: rawValue,
+        important,
+        isCustom: true,
+      });
+      continue;
+    }
+    const lowerName = rawName.toLowerCase();
+    if (SVG_CASCADE_PROPERTIES.has(lowerName)) {
+      decls.push({
+        name: lowerName,
+        value: rawValue,
+        important,
+        isCustom: false,
+      });
+    }
+  }
+  return decls;
+}
+
+function expandNestedSelector(
+  parentSelectors: readonly string[],
+  rawChildSelector: string,
+): string[] {
+  const child = rawChildSelector.trim();
+  if (child.length === 0) return [];
+  if (parentSelectors.length === 0) return [child];
+  const expanded: string[] = [];
+  for (const parent of parentSelectors) {
+    const combined = child.includes("&")
+      ? child.replace(/&/g, parent)
+      : `${parent} ${child}`;
+    if (combined.length <= MAX_SELECTOR_LEN) {
+      expanded.push(combined);
+    }
+  }
+  return expanded;
+}
+
+function findMatchingBrace(input: string, openBraceIdx: number): number {
+  let depth = 1;
+  let i = openBraceIdx + 1;
+  let quote: string | null = null;
+  while (i < input.length && depth > 0) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function findNextRuleDelimiter(input: string, start: number): number {
+  let quote: string | null = null;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = start; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0) {
+      if (ch === "{" || ch === ";") {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function parseCssBlock(
+  css: string,
+  state: CssParseState,
+  unlayered: boolean,
+  depth: number,
+  parentSelectors: readonly string[] = [],
+): void {
+  if (depth > MAX_CSS_NESTING_DEPTH || state.rules.length >= MAX_CSS_RULES) {
+    return;
+  }
+  let pos = 0;
+  while (pos < css.length && state.rules.length < MAX_CSS_RULES) {
+    while (
+      pos < css.length &&
+      (/\s/.test(css[pos] ?? "") || css[pos] === "}" || css[pos] === ";")
+    ) {
+      pos += 1;
+    }
+    if (pos >= css.length) break;
+
+    const delimIdx = findNextRuleDelimiter(css, pos);
+    if (delimIdx === -1) break;
+    const header = css.slice(pos, delimIdx).trim();
+    const delimChar = css[delimIdx];
+
+    if (delimChar === ";") {
+      pos = delimIdx + 1;
+      continue;
+    }
+
+    const closeAfter = findMatchingBrace(css, delimIdx);
+    const body = css.slice(
+      delimIdx + 1,
+      Math.max(delimIdx + 1, closeAfter - 1),
+    );
+    pos = closeAfter;
+
+    if (header.length === 0) continue;
+
+    if (header.startsWith("@")) {
+      const atMatch = /^@([a-zA-Z_-][a-zA-Z0-9_-]*)\b([\s\S]*)$/.exec(header);
+      if (atMatch === null) continue;
+      const atName = (atMatch[1] ?? "").toLowerCase();
+      const prelude = (atMatch[2] ?? "").trim();
+      if (SKIPPED_AT_RULES.has(atName)) {
+        continue;
+      }
+      if (atName === "media") {
+        if (shouldIncludeMediaQuery(prelude)) {
+          parseCssBlock(body, state, unlayered, depth + 1, parentSelectors);
+        }
+        continue;
+      }
+      if (atName === "layer") {
+        parseCssBlock(body, state, false, depth + 1, parentSelectors);
+        continue;
+      }
+      if (atName === "supports") {
+        if (!/^not\s*\(/i.test(prelude)) {
+          parseCssBlock(body, state, unlayered, depth + 1, parentSelectors);
+        }
+        continue;
+      }
+      continue;
+    }
+
+    const selectors: string[] = [];
+    for (const rawSelector of splitTopLevelCssList(header, ",")) {
+      if (selectors.length >= 64) break;
+      for (const expanded of expandNestedSelector(
+        parentSelectors,
+        rawSelector,
+      )) {
+        if (selectors.length >= 64) break;
+        if (isSupportedStaticSelector(expanded)) {
+          selectors.push(expanded);
+        }
+      }
+    }
+    if (selectors.length === 0) continue;
+
+    const declarations = parseCssDeclarations(body);
+    if (declarations.length > 0) {
+      const hasAncestorRelevantProp = declarations.some(
+        (decl) => decl.isCustom || decl.name === "color",
+      );
+      for (const selector of selectors) {
+        if (state.rules.length >= MAX_CSS_RULES) break;
+        state.rules.push({
+          selector,
+          specificity: computeSelectorSpecificity(selector),
+          order: state.nextOrder,
+          unlayered,
+          declarations,
+          hasAncestorRelevantProp,
+        });
+        state.nextOrder += 1;
+      }
+    }
+    if (body.includes("{")) {
+      parseCssBlock(body, state, unlayered, depth + 1, selectors);
+    }
+  }
+}
+
+function parseStylesheetText(
+  cssText: string,
+  startOrder: number,
+): ParsedSvgStylesheet {
+  const state: CssParseState = { rules: [], nextOrder: startOrder };
+  const stripped = stripCssCommentsPreservingStrings(
+    cssText.slice(0, MAX_CSS_INPUT_CHARS),
+  );
+  parseCssBlock(stripped, state, true, 0);
+  return {
+    rules: state.rules,
+    ancestorRules: state.rules.filter((rule) => rule.hasAncestorRelevantProp),
+    nextOrder: state.nextOrder,
+  };
+}
+
+export interface CssDomElement {
+  readonly tagName: string;
+  readonly parentElement: CssDomElement | null;
+  readonly children: Iterable<CssDomElement>;
+  readonly outerHTML: string;
+  textContent: string | null;
+  getAttribute(name: string): string | null;
+  getAttributeNames(): readonly string[];
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+  hasAttribute(name: string): boolean;
+  matches(selector: string): boolean;
+  querySelector(selector: string): CssDomElement | null;
+  querySelectorAll(selector: string): Iterable<CssDomElement>;
+  cloneNode(deep?: boolean): unknown;
+  remove(): void;
+}
+
+export interface CssDomDocument {
+  querySelectorAll(selector: string): Iterable<CssDomElement>;
+  getElementById(id: string): { readonly textContent: string | null } | null;
+}
+
+function hasSvgAncestor(el: CssDomElement): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    if (parent.tagName.toLowerCase() === "svg") {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+export function parsePageSvgStylesheets(
+  document: CssDomDocument,
+): ParsedSvgStylesheet {
+  const chunks: string[] = [];
+  let remaining = MAX_CSS_INPUT_CHARS;
+  for (const styleEl of document.querySelectorAll("style")) {
+    if (remaining <= 0) break;
+    if (hasSvgAncestor(styleEl)) continue;
+    const text = styleEl.textContent ?? "";
+    if (text.length === 0) continue;
+    const slice = text.slice(0, remaining);
+    chunks.push(slice);
+    remaining -= slice.length;
+  }
+  if (chunks.length === 0) {
+    return { rules: [], ancestorRules: [], nextOrder: 0 };
+  }
+  return parseStylesheetText(chunks.join("\n"), 0);
+}
+
+function resolveVarFunctions(
+  rawValue: string,
+  vars: ReadonlyMap<string, string>,
+  depth: number,
+  visited: ReadonlySet<string>,
+): { readonly value: string; readonly unresolvedVarName: string | null } {
+  if (!/var\s*\(/i.test(rawValue)) {
+    return { value: rawValue, unresolvedVarName: null };
+  }
+  if (depth >= MAX_VAR_DEPTH) {
+    return { value: rawValue, unresolvedVarName: "--depth-limit" };
+  }
+  let out = "";
+  let unresolvedVarName: string | null = null;
+  let i = 0;
+  while (i < rawValue.length) {
+    const rest = rawValue.slice(i);
+    const prevCh = i > 0 ? (rawValue[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const varMatch = boundaryOk ? /^var\s*\(/i.exec(rest) : null;
+    if (varMatch === null) {
+      out += rawValue[i];
+      i += 1;
+      continue;
+    }
+    const openIdx = i + varMatch[0].length - 1;
+    const closeAfter = skipBalancedCssArgs(rawValue, openIdx);
+    const hasClosingParen = rawValue[closeAfter - 1] === ")";
+    const inner = rawValue.slice(
+      openIdx + 1,
+      hasClosingParen ? closeAfter - 1 : closeAfter,
+    );
+    i = closeAfter;
+
+    const commaSplit = splitFirstTopLevelComma(inner);
+    const varName = commaSplit.head.trim();
+    const fallback = commaSplit.tail;
+    const lookedUp =
+      varName.startsWith("--") && !visited.has(varName)
+        ? vars.get(varName)
+        : undefined;
+    const trimmedLookup = lookedUp?.trim();
+    if (
+      trimmedLookup !== undefined &&
+      trimmedLookup.length > 0 &&
+      trimmedLookup.toLowerCase() !== "initial"
+    ) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(varName);
+      const resolved = resolveVarFunctions(
+        trimmedLookup,
+        vars,
+        depth + 1,
+        nextVisited,
+      );
+      out += resolved.value;
+      if (resolved.unresolvedVarName !== null && unresolvedVarName === null) {
+        unresolvedVarName = resolved.unresolvedVarName;
+      }
+      continue;
+    }
+    if (fallback !== null) {
+      const resolvedFallback = resolveVarFunctions(
+        fallback.trim(),
+        vars,
+        depth + 1,
+        visited,
+      );
+      out += resolvedFallback.value;
+      if (
+        resolvedFallback.unresolvedVarName !== null &&
+        unresolvedVarName === null
+      ) {
+        unresolvedVarName = resolvedFallback.unresolvedVarName;
+      }
+      continue;
+    }
+    if (unresolvedVarName === null) {
+      unresolvedVarName = varName.length > 0 ? varName : "--unknown";
+    }
+  }
+  return { value: out.trim(), unresolvedVarName };
+}
+
+function splitFirstTopLevelComma(input: string): {
+  readonly head: string;
+  readonly tail: string | null;
+} {
+  let parenDepth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (parenDepth === 0 && ch === ",") {
+      return { head: input.slice(0, i), tail: input.slice(i + 1) };
+    }
+  }
+  return { head: input, tail: null };
+}
+
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+function clampByte(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(255, Math.round(value)));
+}
+
+function formatAlpha(alpha: number): string {
+  const clamped = clampUnit(alpha);
+  const rounded = Math.round(clamped * 10_000) / 10_000;
+  return String(rounded);
+}
+
+function formatRgbaCss(
+  rgba: readonly [number, number, number, number],
+): string {
+  const r = clampByte(rgba[0]);
+  const g = clampByte(rgba[1]);
+  const b = clampByte(rgba[2]);
+  const a = clampUnit(rgba[3]);
+  if (a >= 0.9999) {
+    return `rgb(${String(r)}, ${String(g)}, ${String(b)})`;
+  }
+  return `rgba(${String(r)}, ${String(g)}, ${String(b)}, ${formatAlpha(a)})`;
+}
+
+function parseAlphaToken(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "none") return 0;
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed.slice(0, -1));
+    return Number.isFinite(pct) ? clampUnit(pct / 100) : null;
+  }
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) ? clampUnit(num) : null;
+}
+
+function parseRgbChannel(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "none") return 0;
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed.slice(0, -1));
+    return Number.isFinite(pct) ? clampByte((pct / 100) * 255) : null;
+  }
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) ? clampByte(num) : null;
+}
+
+function parseHueDegrees(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "none") return 0;
+  const match = /^(-?[0-9]+(?:\.[0-9]+)?)(deg|rad|grad|turn)?$/.exec(trimmed);
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  if (!Number.isFinite(num)) return null;
+  const unit = match[2] ?? "deg";
+  if (unit === "rad") return (num * 180) / Math.PI;
+  if (unit === "grad") return num * 0.9;
+  if (unit === "turn") return num * 360;
+  return num;
+}
+
+function hslToRgb(
+  hueDeg: number,
+  satPct: number,
+  lightPct: number,
+): readonly [number, number, number] {
+  const h = ((hueDeg % 360) + 360) % 360;
+  const s = clampUnit(satPct / 100);
+  const l = clampUnit(lightPct / 100);
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h < 60) {
+    [r1, g1, b1] = [c, x, 0];
+  } else if (h < 120) {
+    [r1, g1, b1] = [x, c, 0];
+  } else if (h < 180) {
+    [r1, g1, b1] = [0, c, x];
+  } else if (h < 240) {
+    [r1, g1, b1] = [0, x, c];
+  } else if (h < 300) {
+    [r1, g1, b1] = [x, 0, c];
+  } else {
+    [r1, g1, b1] = [c, 0, x];
+  }
+  return [
+    clampByte((r1 + m) * 255),
+    clampByte((g1 + m) * 255),
+    clampByte((b1 + m) * 255),
+  ];
+}
+
+function linearToSrgbByte(linear: number): number {
+  const clamped = clampUnit(linear);
+  const srgb =
+    clamped <= 0.0031308
+      ? 12.92 * clamped
+      : 1.055 * clamped ** (1 / 2.4) - 0.055;
+  return clampByte(srgb * 255);
+}
+
+function oklchToRgb(
+  lVal: number,
+  cVal: number,
+  hDeg: number,
+): readonly [number, number, number] {
+  const rad = (hDeg * Math.PI) / 180;
+  const a = cVal * Math.cos(rad);
+  const b = cVal * Math.sin(rad);
+  const lPrime = lVal + 0.3963377774 * a + 0.2158037573 * b;
+  const mPrime = lVal - 0.1055613458 * a - 0.0638541728 * b;
+  const sPrime = lVal - 0.0894841775 * a - 1.291485548 * b;
+  const l = lPrime * lPrime * lPrime;
+  const m = mPrime * mPrime * mPrime;
+  const s = sPrime * sPrime * sPrime;
+  const rLin = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const gLin = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const bLin = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+  return [
+    linearToSrgbByte(rLin),
+    linearToSrgbByte(gLin),
+    linearToSrgbByte(bLin),
+  ];
+}
+
+function parseHexColor(
+  raw: string,
+): readonly [number, number, number, number] | null {
+  const hex = raw.slice(1);
+  if (hex.length === 3 || hex.length === 4) {
+    const r = Number.parseInt(`${hex[0] ?? ""}${hex[0] ?? ""}`, 16);
+    const g = Number.parseInt(`${hex[1] ?? ""}${hex[1] ?? ""}`, 16);
+    const b = Number.parseInt(`${hex[2] ?? ""}${hex[2] ?? ""}`, 16);
+    const a =
+      hex.length === 4
+        ? Number.parseInt(`${hex[3] ?? ""}${hex[3] ?? ""}`, 16) / 255
+        : 1;
+    if (
+      Number.isNaN(r) ||
+      Number.isNaN(g) ||
+      Number.isNaN(b) ||
+      Number.isNaN(a)
+    ) {
+      return null;
+    }
+    return [r, g, b, a];
+  }
+  if (hex.length === 6 || hex.length === 8) {
+    const r = Number.parseInt(hex.slice(0, 2), 16);
+    const g = Number.parseInt(hex.slice(2, 4), 16);
+    const b = Number.parseInt(hex.slice(4, 6), 16);
+    const a = hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) / 255 : 1;
+    if (
+      Number.isNaN(r) ||
+      Number.isNaN(g) ||
+      Number.isNaN(b) ||
+      Number.isNaN(a)
+    ) {
+      return null;
+    }
+    return [r, g, b, a];
+  }
+  return null;
+}
+
+function parseRgbFunctionArgs(
+  inner: string,
+): readonly [number, number, number, number] | null {
+  if (inner.includes(",")) {
+    const parts = inner.split(",").map((part) => part.trim());
+    if (parts.length !== 3 && parts.length !== 4) return null;
+    const r = parseRgbChannel(parts[0] ?? "");
+    const g = parseRgbChannel(parts[1] ?? "");
+    const b = parseRgbChannel(parts[2] ?? "");
+    const a = parts[3] !== undefined ? parseAlphaToken(parts[3]) : 1;
+    if (r === null || g === null || b === null || a === null) return null;
+    return [r, g, b, a];
+  }
+  const slashParts = inner.split("/");
+  if (slashParts.length > 2) return null;
+  const channels = (slashParts[0] ?? "").trim().split(/\s+/);
+  if (channels.length !== 3) return null;
+  const r = parseRgbChannel(channels[0] ?? "");
+  const g = parseRgbChannel(channels[1] ?? "");
+  const b = parseRgbChannel(channels[2] ?? "");
+  const a = slashParts[1] !== undefined ? parseAlphaToken(slashParts[1]) : 1;
+  if (r === null || g === null || b === null || a === null) return null;
+  return [r, g, b, a];
+}
+
+function parseHslFunctionArgs(
+  inner: string,
+): readonly [number, number, number, number] | null {
+  const parsePct = (raw: string): number | null => {
+    const t = raw.trim().toLowerCase();
+    if (t === "none") return 0;
+    const stripped = t.endsWith("%") ? t.slice(0, -1) : t;
+    const num = Number.parseFloat(stripped);
+    return Number.isFinite(num) ? num : null;
+  };
+  if (inner.includes(",")) {
+    const parts = inner.split(",").map((part) => part.trim());
+    if (parts.length !== 3 && parts.length !== 4) return null;
+    const h = parseHueDegrees(parts[0] ?? "");
+    const s = parsePct(parts[1] ?? "");
+    const l = parsePct(parts[2] ?? "");
+    const a = parts[3] !== undefined ? parseAlphaToken(parts[3]) : 1;
+    if (h === null || s === null || l === null || a === null) return null;
+    const [r, g, b] = hslToRgb(h, s, l);
+    return [r, g, b, a];
+  }
+  const slashParts = inner.split("/");
+  if (slashParts.length > 2) return null;
+  const channels = (slashParts[0] ?? "").trim().split(/\s+/);
+  if (channels.length !== 3) return null;
+  const h = parseHueDegrees(channels[0] ?? "");
+  const s = parsePct(channels[1] ?? "");
+  const l = parsePct(channels[2] ?? "");
+  const a = slashParts[1] !== undefined ? parseAlphaToken(slashParts[1]) : 1;
+  if (h === null || s === null || l === null || a === null) return null;
+  const [r, g, b] = hslToRgb(h, s, l);
+  return [r, g, b, a];
+}
+
+function parseOklchFunctionArgs(
+  inner: string,
+): readonly [number, number, number, number] | null {
+  const slashParts = inner.split("/");
+  if (slashParts.length > 2) return null;
+  const channels = (slashParts[0] ?? "").trim().split(/\s+/);
+  if (channels.length !== 3) return null;
+  const rawL = (channels[0] ?? "").trim().toLowerCase();
+  const rawC = (channels[1] ?? "").trim().toLowerCase();
+  const h = parseHueDegrees(channels[2] ?? "");
+  const l =
+    rawL === "none"
+      ? 0
+      : rawL.endsWith("%")
+        ? Number.parseFloat(rawL.slice(0, -1)) / 100
+        : Number.parseFloat(rawL);
+  const c =
+    rawC === "none"
+      ? 0
+      : rawC.endsWith("%")
+        ? (Number.parseFloat(rawC.slice(0, -1)) / 100) * 0.4
+        : Number.parseFloat(rawC);
+  const a = slashParts[1] !== undefined ? parseAlphaToken(slashParts[1]) : 1;
+  if (!Number.isFinite(l) || !Number.isFinite(c) || h === null || a === null) {
+    return null;
+  }
+  const [r, g, b] = oklchToRgb(l, c, h);
+  return [r, g, b, a];
+}
+
+function parseColorMixComponent(raw: string): {
+  readonly color: readonly [number, number, number, number];
+  readonly pct: number | null;
+} | null {
+  const trimmed = raw.trim();
+  const trailingPct = /^(.*?)\s+([0-9]+(?:\.[0-9]+)?)%$/.exec(trimmed);
+  if (trailingPct !== null) {
+    const color = parseColorToRgba(trailingPct[1] ?? "");
+    const pct = Number.parseFloat(trailingPct[2] ?? "");
+    if (color !== null && Number.isFinite(pct)) {
+      return { color, pct: clampUnit(pct / 100) };
+    }
+  }
+  const leadingPct = /^([0-9]+(?:\.[0-9]+)?)%\s+(.*)$/.exec(trimmed);
+  if (leadingPct !== null) {
+    const color = parseColorToRgba(leadingPct[2] ?? "");
+    const pct = Number.parseFloat(leadingPct[1] ?? "");
+    if (color !== null && Number.isFinite(pct)) {
+      return { color, pct: clampUnit(pct / 100) };
+    }
+  }
+  const color = parseColorToRgba(trimmed);
+  return color !== null ? { color, pct: null } : null;
+}
+
+function parseColorMixFunctionArgs(
+  inner: string,
+): readonly [number, number, number, number] | null {
+  const parts = splitTopLevelCssList(inner, ",").map((part) => part.trim());
+  if (parts.length !== 3) return null;
+  if (
+    !/^in\s+(?:srgb|srgb-linear|oklab|oklch|lab|lch|hsl)\b/i.test(
+      parts[0] ?? "",
+    )
+  ) {
+    return null;
+  }
+  const first = parseColorMixComponent(parts[1] ?? "");
+  const second = parseColorMixComponent(parts[2] ?? "");
+  if (first === null || second === null) return null;
+
+  let p1 = first.pct;
+  let p2 = second.pct;
+  if (p1 === null && p2 === null) {
+    p1 = 0.5;
+    p2 = 0.5;
+  } else if (p1 === null && p2 !== null) {
+    p1 = 1 - p2;
+  } else if (p1 !== null && p2 === null) {
+    p2 = 1 - p1;
+  }
+  if (p1 === null || p2 === null) return null;
+  const sum = p1 + p2;
+  if (sum <= 0) return [0, 0, 0, 0];
+  const alphaMultiplier = sum < 1 ? sum : 1;
+  const w1 = p1 / sum;
+  const w2 = p2 / sum;
+  const a1 = first.color[3];
+  const a2 = second.color[3];
+  const mixedAlpha = w1 * a1 + w2 * a2;
+  const finalAlpha = mixedAlpha * alphaMultiplier;
+  if (mixedAlpha <= 0) {
+    return [0, 0, 0, 0];
+  }
+  const r = (w1 * a1 * first.color[0] + w2 * a2 * second.color[0]) / mixedAlpha;
+  const g = (w1 * a1 * first.color[1] + w2 * a2 * second.color[1]) / mixedAlpha;
+  const b = (w1 * a1 * first.color[2] + w2 * a2 * second.color[2]) / mixedAlpha;
+  return [clampByte(r), clampByte(g), clampByte(b), clampUnit(finalAlpha)];
+}
+
+function parseColorToRgba(
+  raw: string,
+): readonly [number, number, number, number] | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  const named = NAMED_BASIC_COLORS.get(lower);
+  if (named !== undefined) return named;
+  if (trimmed.startsWith("#")) {
+    return parseHexColor(trimmed);
+  }
+  const fnMatch = /^(rgba?|hsla?|oklch|color-mix)\s*\(/i.exec(trimmed);
+  if (fnMatch === null || !trimmed.endsWith(")")) return null;
+  const fnName = (fnMatch[1] ?? "").toLowerCase();
+  const openIdx = fnMatch[0].length - 1;
+  const closeAfter = skipBalancedCssArgs(trimmed, openIdx);
+  if (closeAfter !== trimmed.length) return null;
+  const inner = trimmed.slice(openIdx + 1, closeAfter - 1).trim();
+  if (fnName === "rgb" || fnName === "rgba") {
+    return parseRgbFunctionArgs(inner);
+  }
+  if (fnName === "hsl" || fnName === "hsla") {
+    return parseHslFunctionArgs(inner);
+  }
+  if (fnName === "oklch") {
+    return parseOklchFunctionArgs(inner);
+  }
+  if (fnName === "color-mix") {
+    return parseColorMixFunctionArgs(inner);
+  }
+  return null;
+}
+
+function normalizeCssColorsForResvg(rawValue: string): string {
+  if (!/(?:rgba?|hsla?|oklch|color-mix)\s*\(/i.test(rawValue)) {
+    return rawValue;
+  }
+  let out = "";
+  let i = 0;
+  while (i < rawValue.length) {
+    const rest = rawValue.slice(i);
+    const prevCh = i > 0 ? (rawValue[i - 1] ?? "") : "";
+    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
+    const fnMatch = boundaryOk
+      ? /^(rgba?|hsla?|oklch|color-mix)\s*\(/i.exec(rest)
+      : null;
+    if (fnMatch === null) {
+      out += rawValue[i];
+      i += 1;
+      continue;
+    }
+    const openIdx = i + fnMatch[0].length - 1;
+    const closeAfter = skipBalancedCssArgs(rawValue, openIdx);
+    const fullCall = rawValue.slice(i, closeAfter);
+    const parsed = parseColorToRgba(fullCall);
+    out += parsed !== null ? formatRgbaCss(parsed) : fullCall;
+    i = closeAfter;
+  }
+  return out;
+}
+
+function normalizeRemLength(value: string): string {
+  return value.replace(
+    /\b([0-9]+(?:\.[0-9]+)?)rem\b/gi,
+    (_match, rawNum: string) => {
+      const num = Number.parseFloat(rawNum);
+      if (!Number.isFinite(num)) return _match;
+      const px = Math.round(num * 16 * 100) / 100;
+      return `${String(px)}px`;
+    },
+  );
+}
+
+function safeLightSurfaceFallbackColor(
+  propName: string,
+  tagName: string,
+  varName: string,
+): string {
+  if (propName === "stroke") return "#4b5563";
+  if (propName === "color") return "#111827";
+  if (propName === "stop-color") return "#9ca3af";
+  if (tagName === "text" || tagName === "tspan" || tagName === "textpath") {
+    return "#111827";
+  }
+  if (CANVAS_VAR_HINT_RE.test(varName)) return "#ffffff";
+  if (DARK_VAR_HINT_RE.test(varName)) return "#111827";
+  if (tagName === "rect" || tagName === "circle" || tagName === "ellipse") {
+    return "#f3f4f6";
+  }
+  return SURFACE_VAR_HINT_RE.test(varName) ? "#f3f4f6" : "#4b5563";
+}
+
+function resolvePropertyValue(
+  rawValue: string,
+  propName: string,
+  tagName: string,
+  vars: ReadonlyMap<string, string>,
+): string | null {
+  const expanded = resolveVarFunctions(rawValue, vars, 0, new Set());
+  if (expanded.unresolvedVarName !== null) {
+    if (COLOR_PROPERTIES.has(propName)) {
+      return safeLightSurfaceFallbackColor(
+        propName,
+        tagName,
+        expanded.unresolvedVarName,
+      );
+    }
+    return null;
+  }
+  const sanitized = stripTrailingInjectedDeclarations(
+    sanitizeSvgCssText(expanded.value),
+  );
+  if (sanitized.length === 0) return null;
+  const colorNormalized = normalizeCssColorsForResvg(sanitized);
+  return REM_LENGTH_PROPERTIES.has(propName)
+    ? normalizeRemLength(colorNormalized)
+    : colorNormalized;
+}
+
+function elementMatchesSelector(el: CssDomElement, selector: string): boolean {
+  try {
+    return el.matches(selector);
+  } catch {
+    return false;
+  }
+}
+
+function cascadeElementDeclarations(
+  el: CssDomElement,
+  rules: readonly ParsedCssRule[],
+  onlyAncestorRelevant: boolean,
+): {
+  readonly customProps: ReadonlyMap<string, string>;
+  readonly svgProps: ReadonlyMap<string, string>;
+} {
+  const customWins = new Map<string, CascadedValue>();
+  const svgWins = new Map<string, CascadedValue>();
+
+  const recordDecl = (decl: CssDeclaration, priority: CascadePriority) => {
+    if (onlyAncestorRelevant && !decl.isCustom && decl.name !== "color") {
+      return;
+    }
+    const target = decl.isCustom ? customWins : svgWins;
+    const prev = target.get(decl.name);
+    if (
+      prev === undefined ||
+      compareCascadePriority(priority, prev.priority) >= 0
+    ) {
+      target.set(decl.name, { value: decl.value, priority });
+    }
+  };
+
+  for (const rule of rules) {
+    if (!elementMatchesSelector(el, rule.selector)) continue;
+    for (const decl of rule.declarations) {
+      recordDecl(decl, {
+        important: decl.important,
+        inline: false,
+        unlayered: rule.unlayered,
+        specificity: rule.specificity,
+        order: rule.order,
+      });
+    }
+  }
+
+  const inlineStyle = el.getAttribute("style");
+  if (inlineStyle !== null && inlineStyle.trim().length > 0) {
+    const inlineDecls = parseCssDeclarations(
+      stripCssCommentsPreservingStrings(inlineStyle),
+    );
+    let inlineOrder = 0;
+    for (const decl of inlineDecls) {
+      recordDecl(decl, {
+        important: decl.important,
+        inline: true,
+        unlayered: true,
+        specificity: [0, 0, 0],
+        order: inlineOrder,
+      });
+      inlineOrder += 1;
+    }
+  }
+
+  const customProps = new Map<string, string>();
+  for (const [name, entry] of customWins.entries()) {
+    customProps.set(name, entry.value);
+  }
+  const svgProps = new Map<string, string>();
+  for (const [name, entry] of svgWins.entries()) {
+    svgProps.set(name, entry.value);
+  }
+  return { customProps, svgProps };
+}
+
+function isReadableOnWhite(color: string): boolean {
+  const parsed = parseColorToRgba(color);
+  if (parsed === null) return true;
+  const [r, g, b, a] = parsed;
+  if (a < 0.15) return false;
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance < 0.85;
+}
+
+function isOpenPathElement(el: CssDomElement): boolean {
+  const d = el.getAttribute("d")?.trim();
+  if (d === undefined || d.length === 0) return false;
+  return !/[zZ]\s*$/.test(d);
+}
+
+function hasUsableColorAttr(value: string | null): boolean {
+  return value !== null && value.trim().length > 0;
+}
+
+function resolveSvgTreeRecursive(
+  origEl: CssDomElement,
+  cloneEl: CssDomElement,
+  rules: readonly ParsedCssRule[],
+  parentVars: ReadonlyMap<string, string>,
+  inheritedFill: string | null,
+  inheritedStroke: string | null,
+  inheritedColor: string | null,
+  svgHasText: boolean,
+  isRootSvg: boolean,
+): void {
+  const tag = origEl.tagName.toLowerCase();
+  if (tag === "style") {
+    return;
+  }
+
+  const cascaded = cascadeElementDeclarations(origEl, rules, false);
+  const elVars = new Map(parentVars);
+  for (const [name, val] of cascaded.customProps.entries()) {
+    elVars.set(name, val);
+  }
+
+  const resolvedSvgProps = new Map<string, string>();
+  for (const [propName, rawVal] of cascaded.svgProps.entries()) {
+    const resolved = resolvePropertyValue(rawVal, propName, tag, elVars);
+    if (resolved !== null) {
+      resolvedSvgProps.set(propName, resolved);
+    }
+  }
+
+  for (const attrName of cloneEl.getAttributeNames()) {
+    const lowerAttr = attrName.toLowerCase();
+    if (!PRESENTATION_ATTR_NAMES.has(lowerAttr)) continue;
+    const rawAttr = cloneEl.getAttribute(attrName);
+    if (rawAttr === null || rawAttr.trim().length === 0) continue;
+    if (
+      /var\s*\(/i.test(rawAttr) ||
+      /(?:rgba?|hsla?|oklch|color-mix)\s*\(/i.test(rawAttr) ||
+      (REM_LENGTH_PROPERTIES.has(lowerAttr) && /rem\b/i.test(rawAttr))
+    ) {
+      const resolvedAttr = resolvePropertyValue(
+        rawAttr,
+        lowerAttr,
+        tag,
+        elVars,
+      );
+      if (resolvedAttr !== null) {
+        cloneEl.setAttribute(attrName, resolvedAttr);
+      } else {
+        cloneEl.removeAttribute(attrName);
+      }
+    }
+  }
+
+  const attrFill = cloneEl.getAttribute("fill");
+  const attrStroke = cloneEl.getAttribute("stroke");
+  const attrColor = cloneEl.getAttribute("color");
+
+  const effectiveFill =
+    resolvedSvgProps.get("fill") ??
+    (hasUsableColorAttr(attrFill) ? attrFill : null) ??
+    inheritedFill;
+  const effectiveStroke =
+    resolvedSvgProps.get("stroke") ??
+    (hasUsableColorAttr(attrStroke) ? attrStroke : null) ??
+    inheritedStroke;
+
+  const hasClass = (origEl.getAttribute("class") ?? "").trim().length > 0;
+  if (hasClass) {
+    if (
+      (tag === "rect" || tag === "circle" || tag === "ellipse") &&
+      svgHasText &&
+      effectiveFill === null
+    ) {
+      resolvedSvgProps.set("fill", "#f3f4f6");
+      if (effectiveStroke === null) {
+        resolvedSvgProps.set("stroke", "#d1d5db");
+      }
+    } else if (
+      (tag === "line" ||
+        tag === "polyline" ||
+        (tag === "path" && isOpenPathElement(origEl))) &&
+      effectiveFill === null &&
+      effectiveStroke === null
+    ) {
+      resolvedSvgProps.set("fill", "none");
+      resolvedSvgProps.set("stroke", "#4b5563");
+    } else if ((tag === "text" || tag === "tspan") && effectiveFill === null) {
+      resolvedSvgProps.set("fill", "#111827");
+    }
+  }
+
+  const nextColor =
+    resolvedSvgProps.get("color") ??
+    (hasUsableColorAttr(attrColor) ? attrColor : null) ??
+    inheritedColor;
+
+  if (
+    isRootSvg &&
+    !hasUsableColorAttr(attrColor) &&
+    !resolvedSvgProps.has("color") &&
+    inheritedColor !== null &&
+    isReadableOnWhite(inheritedColor)
+  ) {
+    cloneEl.setAttribute("color", inheritedColor);
+  }
+
+  if (resolvedSvgProps.size > 0) {
+    const serialized = Array.from(resolvedSvgProps.entries())
+      .map(([name, val]) => `${name}: ${val}`)
+      .join("; ");
+    cloneEl.setAttribute("style", serialized);
+  } else if (cloneEl.hasAttribute("style")) {
+    cloneEl.removeAttribute("style");
+  }
+
+  const nextFill =
+    resolvedSvgProps.get("fill") ??
+    (hasUsableColorAttr(attrFill) ? attrFill : null) ??
+    inheritedFill;
+  const nextStroke =
+    resolvedSvgProps.get("stroke") ??
+    (hasUsableColorAttr(attrStroke) ? attrStroke : null) ??
+    inheritedStroke;
+
+  const origChildren: CssDomElement[] = [];
+  for (const child of origEl.children) {
+    origChildren.push(child);
+  }
+  const cloneChildren: CssDomElement[] = [];
+  for (const child of cloneEl.children) {
+    cloneChildren.push(child);
+  }
+  const count = Math.min(origChildren.length, cloneChildren.length);
+  for (let i = 0; i < count; i += 1) {
+    const origChild = origChildren[i];
+    const cloneChild = cloneChildren[i];
+    if (origChild === undefined || cloneChild === undefined) continue;
+    resolveSvgTreeRecursive(
+      origChild,
+      cloneChild,
+      rules,
+      elVars,
+      nextFill,
+      nextStroke,
+      nextColor,
+      svgHasText,
+      false,
+    );
+  }
+}
+
+function isCssDomElement(node: unknown): node is CssDomElement {
+  return (
+    typeof node === "object" &&
+    node !== null &&
+    "outerHTML" in node &&
+    "tagName" in node &&
+    "children" in node &&
+    "querySelectorAll" in node
+  );
+}
+
+export function resolveInlineSvgMarkupInDocument(
+  svg: CssDomElement,
+  pageStylesheet: ParsedSvgStylesheet,
+): string {
+  const localCssChunks: string[] = [];
+  let localRemaining = MAX_CSS_INPUT_CHARS;
+  for (const styleEl of svg.querySelectorAll("style")) {
+    if (localRemaining <= 0) break;
+    const text = styleEl.textContent ?? "";
+    if (text.length === 0) continue;
+    const slice = text.slice(0, localRemaining);
+    localCssChunks.push(slice);
+    localRemaining -= slice.length;
+  }
+  const localSheet =
+    localCssChunks.length > 0
+      ? parseStylesheetText(localCssChunks.join("\n"), pageStylesheet.nextOrder)
+      : { rules: [], ancestorRules: [], nextOrder: pageStylesheet.nextOrder };
+
+  const combinedRules =
+    localSheet.rules.length > 0
+      ? [...pageStylesheet.rules, ...localSheet.rules]
+      : pageStylesheet.rules;
+  const ancestorRules =
+    localSheet.ancestorRules.length > 0
+      ? [...pageStylesheet.ancestorRules, ...localSheet.ancestorRules]
+      : pageStylesheet.ancestorRules;
+
+  const ancestors: CssDomElement[] = [];
+  let cursor = svg.parentElement;
+  while (cursor !== null) {
+    ancestors.push(cursor);
+    cursor = cursor.parentElement;
+  }
+  ancestors.reverse();
+
+  const vars = new Map<string, string>();
+  let inheritedColor: string | null = null;
+  for (const anc of ancestors) {
+    const cascaded = cascadeElementDeclarations(anc, ancestorRules, true);
+    for (const [name, val] of cascaded.customProps.entries()) {
+      vars.set(name, val);
+    }
+    const rawColor = cascaded.svgProps.get("color");
+    if (rawColor !== undefined) {
+      const resolved = resolvePropertyValue(
+        rawColor,
+        "color",
+        anc.tagName.toLowerCase(),
+        vars,
+      );
+      if (resolved !== null) {
+        inheritedColor = resolved;
+      }
+    }
+  }
+
+  const cloneNode = svg.cloneNode(true);
+  if (!isCssDomElement(cloneNode)) {
+    return svg.outerHTML;
+  }
+  const svgHasText = svg.querySelector("text, tspan") !== null;
+  resolveSvgTreeRecursive(
+    svg,
+    cloneNode,
+    combinedRules,
+    vars,
+    null,
+    null,
+    inheritedColor,
+    svgHasText,
+    true,
+  );
+  const styleNodes: CssDomElement[] = [];
+  for (const styleEl of cloneNode.querySelectorAll("style")) {
+    styleNodes.push(styleEl);
+  }
+  for (const styleEl of styleNodes) {
+    styleEl.remove();
+  }
+  return cloneNode.outerHTML;
+}

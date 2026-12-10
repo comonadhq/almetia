@@ -4735,4 +4735,147 @@ describe("@almetia/domain-ingestion", () => {
       "11111111-1111-4111-8111-111111111111",
     ]);
   });
+
+  test("[control:svg-aria-label] resolves ancestor-scoped page CSS rules and CSS custom properties for inline SVGs and falls back to aria-label or aria-labelledby when title is absent [criterion:BUG-177-1] [criterion:BUG-177-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>What every Agent Harness is missing</title>
+          <style data-styled="true">
+            html{--news-canvas:#fff;--news-surface:#f7f7f7;--news-ink:#000;--news-ink-muted:rgb(0 0 0 / 60%);--news-ink-faint:rgb(0 0 0 / 30%);}
+            @media (prefers-color-scheme: dark){html:not([data-ryu-theme]){--news-canvas:#000;--news-surface:#101010;--news-ink:#fff;--news-ink-muted:rgb(255 255 255 / 60%);}}
+            .fFaKBK .box{fill:var(--news-surface);stroke:transparent;}
+            .fFaKBK .label{fill:var(--news-ink);font-size:13px;font-weight:400;}
+            .fFaKBK .item{fill:var(--news-ink-muted);font-size:11px;font-weight:300;}
+            .fFaKBK .line{fill:none;stroke:var(--news-ink-muted);stroke-width:2;}
+            .fFaKBK .head{fill:var(--news-ink-muted);}
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>What every Agent Harness is missing</h1>
+            <p>DeepSeek released a paper introducing spatiotemporal composability, showing how every capability in an agent harness can live as an isolated plugin.</p>
+            <figure class="sc-jrsLdz fFaKBK">
+              <svg viewBox="0 0 638 194" role="img" aria-label="Hundreds of teams, one agent platform">
+                <g class="step"><path class="line" d="M67 77L67 133" /><polygon class="head" points="67,133 64,127 70,127" /></g>
+                <g class="step"><rect class="box" x="1" y="1" width="132" height="76" /><text class="label" x="15" y="27">Support</text><text class="item" x="15" y="47">Resolution agent</text></g>
+                <g class="step"><rect class="box" x="1" y="133" width="636" height="60" /><text class="label" x="15" y="159">Shared harness</text></g>
+              </svg>
+              <figcaption>Teams running custom plugins on one shared harness.</figcaption>
+            </figure>
+            <figure class="sc-jrsLdz fFaKBK">
+              <svg viewBox="0 0 240 120" role="img" aria-label="Fallback label">
+                <title>Explicit SVG title</title>
+                <rect class="box" x="1" y="1" width="238" height="118" />
+                <text class="label" x="20" y="60">Preferred title</text>
+              </svg>
+            </figure>
+            <p id="labelled-diagram-heading">Plugin isolation architecture</p>
+            <figure class="sc-jrsLdz fFaKBK">
+              <svg viewBox="0 0 240 120" role="img" aria-labelledby="labelled-diagram-heading">
+                <rect class="box" x="1" y="1" width="238" height="118" />
+                <text class="label" x="20" y="60">Labelled by heading</text>
+              </svg>
+            </figure>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://glass.ramp.com/news/what-every-agent-harness-is-missing",
+      html,
+    });
+
+    expect(doc.markdown).toContain(
+      "![Hundreds of teams, one agent platform](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown).toContain(
+      "![Explicit SVG title](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown).toContain(
+      "![Plugin isolation architecture](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown).not.toContain("![Diagram](");
+
+    expect(doc.embeddedMedia).toHaveLength(3);
+    const firstSvgPng = doc.embeddedMedia?.[0]?.bytes;
+    expect(firstSvgPng).toBeDefined();
+    if (firstSvgPng === undefined) return;
+
+    const view = new DataView(
+      firstSvgPng.buffer,
+      firstSvgPng.byteOffset,
+      firstSvgPng.byteLength,
+    );
+    let offset = 8;
+    let width = 0;
+    let height = 0;
+    const idatChunks: Uint8Array[] = [];
+    while (offset + 12 <= firstSvgPng.byteLength) {
+      const length = view.getUint32(offset);
+      const chunkType = new TextDecoder().decode(
+        firstSvgPng.subarray(offset + 4, offset + 8),
+      );
+      const data = firstSvgPng.subarray(offset + 8, offset + 8 + length);
+      if (chunkType === "IHDR") {
+        width = view.getUint32(offset + 8);
+        height = view.getUint32(offset + 12);
+      } else if (chunkType === "IDAT") {
+        idatChunks.push(data);
+      }
+      offset += 12 + length;
+    }
+    const inflated = new Uint8Array(
+      zlib.inflateSync(Buffer.concat(idatChunks)),
+    );
+    const stride = width * 4;
+    const pixels = new Uint8Array(height * stride);
+    for (let y = 0; y < height; y += 1) {
+      const rowStart = y * (stride + 1);
+      const filter = inflated[rowStart] ?? 0;
+      const dstStart = y * stride;
+      for (let x = 0; x < stride; x += 1) {
+        const rawByte = inflated[rowStart + 1 + x] ?? 0;
+        const left = x >= 4 ? (pixels[dstStart + x - 4] ?? 0) : 0;
+        const up = y > 0 ? (pixels[dstStart - stride + x] ?? 0) : 0;
+        const upLeft =
+          x >= 4 && y > 0 ? (pixels[dstStart - stride + x - 4] ?? 0) : 0;
+        let decoded = rawByte;
+        if (filter === 1) {
+          decoded = (rawByte + left) & 0xff;
+        } else if (filter === 2) {
+          decoded = (rawByte + up) & 0xff;
+        } else if (filter === 3) {
+          decoded = (rawByte + ((left + up) >> 1)) & 0xff;
+        } else if (filter === 4) {
+          const p = left + up - upLeft;
+          const pa = Math.abs(p - left);
+          const pb = Math.abs(p - up);
+          const pc = Math.abs(p - upLeft);
+          const pred = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+          decoded = (rawByte + pred) & 0xff;
+        }
+        pixels[dstStart + x] = decoded;
+      }
+    }
+    const sampleRgb = (
+      x: number,
+      y: number,
+    ): readonly [number, number, number] => {
+      const idx = (y * width + x) * 4;
+      return [pixels[idx] ?? 0, pixels[idx + 1] ?? 0, pixels[idx + 2] ?? 0];
+    };
+    expect(sampleRgb(230, 120)).toEqual([247, 247, 247]);
+    expect(sampleRgb(134, 210)).toEqual([102, 102, 102]);
+    let darkTextPixels = 0;
+    for (let y = 25; y < 70; y += 1) {
+      for (let x = 25; x < 180; x += 1) {
+        const [r, g, b] = sampleRgb(x, y);
+        if (r < 120 && g < 120 && b < 120) {
+          darkTextPixels += 1;
+        }
+      }
+    }
+    expect(darkTextPixels).toBeGreaterThan(50);
+  });
 });

@@ -32,7 +32,17 @@ import {
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
 import { parseHTML } from "linkedom";
-import { humanizeSvgAltText, rasterizeInlineSvgToPng } from "./svg-raster";
+import {
+  type CssDomDocument,
+  type CssDomElement,
+  parsePageSvgStylesheets,
+  resolveInlineSvgMarkupInDocument,
+} from "./svg-css";
+import {
+  humanizeSvgAltText,
+  isEligibleInlineSvgElement,
+  rasterizeInlineSvgToPng,
+} from "./svg-raster";
 
 export const MAX_FETCH_BODY_BYTES = 5 * 1024 * 1024;
 export const MAX_FETCH_REDIRECTS = 5;
@@ -4038,6 +4048,41 @@ function hasNonContentSvgAncestor(element: SvgDomElement): boolean {
   return false;
 }
 
+function extractSvgAccessibleName(
+  svg: CssDomElement,
+  document: CssDomDocument,
+): string | null {
+  for (const child of svg.children) {
+    if (child.tagName.toLowerCase() === "title") {
+      const text = (child.textContent ?? "").trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+  }
+  const ariaLabel = (svg.getAttribute("aria-label") ?? "").trim();
+  if (ariaLabel.length > 0) {
+    return ariaLabel;
+  }
+  const labelledBy = (svg.getAttribute("aria-labelledby") ?? "").trim();
+  if (labelledBy.length > 0) {
+    const parts: string[] = [];
+    for (const id of labelledBy.split(/\s+/)) {
+      if (id.length === 0) continue;
+      const target = document.getElementById(id);
+      const labelText = (target?.textContent ?? "").trim();
+      if (labelText.length > 0) {
+        parts.push(labelText);
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join(" ");
+    }
+  }
+  const nestedTitle = (svg.querySelector("title")?.textContent ?? "").trim();
+  return nestedTitle.length > 0 ? nestedTitle : null;
+}
+
 async function normalizeHtmlImagesForDefuddle(
   html: string,
   baseUrl: string,
@@ -4230,7 +4275,11 @@ async function normalizeHtmlImagesForDefuddle(
     }
   }
 
-  for (const svg of document.querySelectorAll("svg")) {
+  const svgs = [...document.querySelectorAll("svg")];
+  const pageSvgStylesheet =
+    svgs.length > 0 ? parsePageSvgStylesheets(document) : null;
+
+  for (const svg of svgs) {
     if (embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA) {
       break;
     }
@@ -4241,7 +4290,14 @@ async function normalizeHtmlImagesForDefuddle(
     if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
       continue;
     }
-    const rasterized = await rasterizeInlineSvgToPng(svg.outerHTML);
+    if (!isEligibleInlineSvgElement(svg)) {
+      continue;
+    }
+    const resolvedSvgMarkup =
+      pageSvgStylesheet !== null
+        ? resolveInlineSvgMarkupInDocument(svg, pageSvgStylesheet)
+        : svg.outerHTML;
+    const rasterized = await rasterizeInlineSvgToPng(resolvedSvgMarkup);
     if (rasterized === null) {
       continue;
     }
@@ -4260,7 +4316,10 @@ async function normalizeHtmlImagesForDefuddle(
     }
     const replacement = document.createElement("img");
     replacement.setAttribute("src", placeholderUri);
-    replacement.setAttribute("alt", humanizeSvgAltText(titleEl?.textContent));
+    replacement.setAttribute(
+      "alt",
+      humanizeSvgAltText(extractSvgAccessibleName(svg, document)),
+    );
     const figureParent = svg.parentElement;
     const isCaptionlessSoleSvgFigure =
       figureParent !== null &&
