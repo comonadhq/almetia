@@ -992,6 +992,115 @@ function evaluateSingleMediaQuery(query: string): boolean {
   );
 }
 
+const CSS_WIDE_KEYWORDS = new Set([
+  "inherit",
+  "initial",
+  "revert",
+  "revert-layer",
+  "unset",
+]);
+
+const EXTRA_SUPPORTS_NAMED_COLORS = new Set([
+  "aqua",
+  "brown",
+  "coral",
+  "crimson",
+  "darkgray",
+  "darkgrey",
+  "fuchsia",
+  "gold",
+  "indigo",
+  "lightgray",
+  "lightgrey",
+  "lime",
+  "maroon",
+  "navy",
+  "olive",
+  "pink",
+  "rebeccapurple",
+  "slategray",
+  "slategrey",
+  "steelblue",
+  "teal",
+  "tomato",
+  "violet",
+]);
+
+const SUPPORTS_COLOR_ONLY_PROPERTIES = new Set([
+  "accent-color",
+  "background-color",
+  "border-color",
+  "color",
+  "flood-color",
+  "lighting-color",
+  "stop-color",
+]);
+
+const SUPPORTS_OPACITY_PROPERTIES = new Set([
+  "fill-opacity",
+  "flood-opacity",
+  "opacity",
+  "stop-opacity",
+  "stroke-opacity",
+]);
+
+const SUPPORTS_ENUM_VALUES = new Map<string, ReadonlySet<string>>([
+  ["clip-rule", new Set(["evenodd", "nonzero"])],
+  ["display", KNOWN_DISPLAY_VALUES],
+  ["fill-rule", new Set(["evenodd", "nonzero"])],
+  ["stroke-linecap", new Set(["butt", "round", "square"])],
+  [
+    "stroke-linejoin",
+    new Set(["arcs", "bevel", "miter", "miter-clip", "round"]),
+  ],
+  ["text-anchor", new Set(["end", "middle", "start"])],
+  ["visibility", new Set(["collapse", "hidden", "visible"])],
+]);
+
+function isSupportedCssColorValue(rawVal: string): boolean {
+  const lower = rawVal.toLowerCase();
+  if (
+    CSS_WIDE_KEYWORDS.has(lower) ||
+    lower === "currentcolor" ||
+    EXTRA_SUPPORTS_NAMED_COLORS.has(lower)
+  ) {
+    return true;
+  }
+  return parseColorToRgba(rawVal) !== null;
+}
+
+function isSupportedSvgPaintValue(rawVal: string): boolean {
+  const lower = rawVal.toLowerCase();
+  if (
+    lower === "none" ||
+    lower === "context-fill" ||
+    lower === "context-stroke" ||
+    isSupportedCssColorValue(rawVal)
+  ) {
+    return true;
+  }
+  const urlMatch = /^url\s*\(/i.exec(rawVal);
+  if (urlMatch !== null) {
+    const closeAfter = skipBalancedCssArgs(rawVal, urlMatch[0].length - 1);
+    if (rawVal[closeAfter - 1] !== ")") return false;
+    let inner = rawVal.slice(urlMatch[0].length, closeAfter - 1).trim();
+    if (
+      inner.length >= 2 &&
+      ((inner.startsWith('"') && inner.endsWith('"')) ||
+        (inner.startsWith("'") && inner.endsWith("'")))
+    ) {
+      inner = inner.slice(1, -1).trim();
+    }
+    if (!SAFE_FRAGMENT_REF_RE.test(inner)) return false;
+    const trailing = rawVal.slice(closeAfter).trim();
+    if (trailing.length === 0) return true;
+    return (
+      trailing.toLowerCase() === "none" || isSupportedCssColorValue(trailing)
+    );
+  }
+  return false;
+}
+
 function evaluateSupportsLeaf(expr: string): boolean {
   const colonIdx = findTopLevelColonIndex(expr);
   if (colonIdx <= 0) return false;
@@ -1012,10 +1121,27 @@ function evaluateSupportsLeaf(expr: string): boolean {
   if (/\blight-dark\s*\(/i.test(rawVal)) {
     return false;
   }
-  if (prop === "display" && !/var\s*\(/i.test(rawVal)) {
-    return KNOWN_DISPLAY_VALUES.has(rawVal.toLowerCase());
+  if (/var\s*\(/i.test(rawVal)) {
+    return true;
   }
-  if (/^(?:color-mix|oklch)\s*\(/i.test(rawVal) && !/var\s*\(/i.test(rawVal)) {
+  const lowerVal = rawVal.toLowerCase();
+  if (CSS_WIDE_KEYWORDS.has(lowerVal)) {
+    return true;
+  }
+  if (prop === "fill" || prop === "stroke") {
+    return isSupportedSvgPaintValue(rawVal);
+  }
+  if (SUPPORTS_COLOR_ONLY_PROPERTIES.has(prop)) {
+    return isSupportedCssColorValue(rawVal);
+  }
+  if (SUPPORTS_OPACITY_PROPERTIES.has(prop)) {
+    return /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)%?$/.test(rawVal);
+  }
+  const enumSet = SUPPORTS_ENUM_VALUES.get(prop);
+  if (enumSet !== undefined) {
+    return enumSet.has(lowerVal);
+  }
+  if (/^(?:color-mix|oklch)\s*\(/i.test(rawVal)) {
     return parseColorToRgba(rawVal) !== null;
   }
   return true;
