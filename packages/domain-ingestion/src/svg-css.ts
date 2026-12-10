@@ -140,28 +140,88 @@ const NAMED_BASIC_COLORS = new Map<
   ["silver", [192, 192, 192, 1]],
 ]);
 
+function findClosedCssStringEnd(input: string, quoteIdx: number): number {
+  const quote = input[quoteIdx];
+  if (quote !== '"' && quote !== "'") return -1;
+  let i = quoteIdx + 1;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === "\f") {
+      return -1;
+    }
+    if (ch === quote) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function decodeCssPassOutsideStrings(raw: string): string {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(raw, i);
+      if (closeIdx !== -1) {
+        out += raw.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (ch === "/" && raw[i + 1] === "*") {
+      const closeIdx = raw.indexOf("*/", i + 2);
+      i = closeIdx !== -1 ? closeIdx + 2 : i + 2;
+      continue;
+    }
+    if (ch === "*" && raw[i + 1] === "/") {
+      i += 2;
+      continue;
+    }
+    if (ch === "\\") {
+      const match =
+        /^\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/.exec(
+          raw.slice(i),
+        );
+      if (match !== null) {
+        const hex = match[1];
+        const literal = match[2];
+        if (literal !== undefined) {
+          out += literal;
+        } else {
+          const code = Number.parseInt(hex ?? "0", 16);
+          out +=
+            !Number.isFinite(code) || code <= 0 || code > 0x10ffff
+              ? "\uFFFD"
+              : String.fromCodePoint(code);
+        }
+        i += match[0].length;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 export function decodeCssEscapesAndComments(raw: string): string {
   let current = raw;
   for (let pass = 0; pass < 8; pass += 1) {
-    const next = current
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(
-        /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
-        (_match, hex: string | undefined, literal: string | undefined) => {
-          if (literal !== undefined) return literal;
-          const code = Number.parseInt(hex ?? "0", 16);
-          if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
-            return "\uFFFD";
-          }
-          return String.fromCodePoint(code);
-        },
-      );
+    const next = decodeCssPassOutsideStrings(current);
     if (next === current) {
       break;
     }
     current = next;
   }
-  return current.replace(/\\|\/\*|\*\//g, "");
+  return decodeCssPassOutsideStrings(current);
 }
 
 export function skipBalancedCssArgs(
@@ -198,8 +258,17 @@ export function stripCssAtImports(css: string): string {
   let out = "";
   let i = 0;
   while (i < css.length) {
+    const ch = css[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(css, i);
+      if (closeIdx !== -1) {
+        out += css.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
     if (
-      css[i] === "@" &&
+      ch === "@" &&
       css.slice(i, i + 7).toLowerCase() === "@import" &&
       (i === 0 || !/[A-Za-z0-9_-]/.test(css[i - 1] ?? "")) &&
       !/[A-Za-z0-9_-]/.test(css[i + 7] ?? "")
@@ -244,6 +313,15 @@ export function sanitizeSvgCssText(css: string): string {
   let out = "";
   let i = 0;
   while (i < normalized.length) {
+    const ch = normalized[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(normalized, i);
+      if (closeIdx !== -1) {
+        out += normalized.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
     const rest = normalized.slice(i);
     const prevCh = i > 0 ? (normalized[i - 1] ?? "") : "";
     const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
@@ -1188,7 +1266,10 @@ function expandNestedSelector(
   return expanded;
 }
 
-function findMatchingBrace(input: string, openBraceIdx: number): number {
+function findMatchingBrace(
+  input: string,
+  openBraceIdx: number,
+): { readonly end: number; readonly closed: boolean } {
   let depth = 1;
   let i = openBraceIdx + 1;
   let quote: string | null = null;
@@ -1216,7 +1297,7 @@ function findMatchingBrace(input: string, openBraceIdx: number): number {
     }
     i += 1;
   }
-  return i;
+  return { end: i, closed: depth === 0 };
 }
 
 function findNextRuleDelimiter(input: string, start: number): number {
@@ -1296,12 +1377,14 @@ function parseCssBlock(
       continue;
     }
 
-    const closeAfter = findMatchingBrace(css, delimIdx);
+    const braceMatch = findMatchingBrace(css, delimIdx);
     const body = css.slice(
       delimIdx + 1,
-      Math.max(delimIdx + 1, closeAfter - 1),
+      braceMatch.closed
+        ? Math.max(delimIdx + 1, braceMatch.end - 1)
+        : braceMatch.end,
     );
-    pos = closeAfter;
+    pos = braceMatch.end;
 
     if (header.length === 0) continue;
 
@@ -1372,7 +1455,8 @@ function parseCssBlock(
     const declarations = parseCssDeclarations(body);
     if (declarations.length > 0) {
       const hasAncestorRelevantProp = declarations.some(
-        (decl) => decl.isCustom || decl.name === "color",
+        (decl) =>
+          decl.isCustom || decl.name === "color" || decl.name === "font-size",
       );
       for (const selector of selectors) {
         if (state.rules.length >= MAX_CSS_RULES) break;
@@ -2265,13 +2349,33 @@ function normalizeCssColorsForResvg(rawValue: string): string {
   return out;
 }
 
-function normalizeRemLength(value: string): string {
+function parseRootFontSizePx(raw: string): number | null {
+  const match = /^([0-9]+(?:\.[0-9]+)?)(px|pt|pc|in|cm|mm|%|em|rem)$/i.exec(
+    raw.trim(),
+  );
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = (match[2] ?? "px").toLowerCase();
+  let px = num;
+  if (unit === "pt") px = num * (4 / 3);
+  else if (unit === "pc") px = num * 16;
+  else if (unit === "in") px = num * 96;
+  else if (unit === "cm") px = num * (96 / 2.54);
+  else if (unit === "mm") px = num * (96 / 25.4);
+  else if (unit === "%") px = (num / 100) * 16;
+  else if (unit === "em" || unit === "rem") px = num * 16;
+  if (!Number.isFinite(px) || px <= 0 || px > 512) return null;
+  return px;
+}
+
+function normalizeRemLength(value: string, rootFontSizePx: number): string {
   return value.replace(
     /\b([0-9]+(?:\.[0-9]+)?)rem\b/gi,
     (_match, rawNum: string) => {
       const num = Number.parseFloat(rawNum);
       if (!Number.isFinite(num)) return _match;
-      const px = Math.round(num * 16 * 100) / 100;
+      const px = Math.round(num * rootFontSizePx * 100) / 100;
       return `${String(px)}px`;
     },
   );
@@ -2322,6 +2426,7 @@ function resolvePropertyValue(
   propName: string,
   tagName: string,
   vars: ReadonlyMap<string, string>,
+  rootFontSizePx: number,
 ): string | null {
   const expanded = resolveVarFunctions(rawValue, vars, 0, new Set());
   if (expanded.unresolvedVarName !== null) {
@@ -2343,7 +2448,7 @@ function resolvePropertyValue(
     return normalizeTransformForResvg(colorNormalized);
   }
   return REM_LENGTH_PROPERTIES.has(propName)
-    ? normalizeRemLength(colorNormalized)
+    ? normalizeRemLength(colorNormalized, rootFontSizePx)
     : colorNormalized;
 }
 
@@ -2367,7 +2472,12 @@ function cascadeElementDeclarations(
   const svgWins = new Map<string, CascadedValue>();
 
   const recordDecl = (decl: CssDeclaration, priority: CascadePriority) => {
-    if (onlyAncestorRelevant && !decl.isCustom && decl.name !== "color") {
+    if (
+      onlyAncestorRelevant &&
+      !decl.isCustom &&
+      decl.name !== "color" &&
+      decl.name !== "font-size"
+    ) {
       return;
     }
     const target = decl.isCustom ? customWins : svgWins;
@@ -2494,6 +2604,7 @@ function resolveSvgTreeRecursive(
   inheritedFill: string | null,
   inheritedStroke: string | null,
   inheritedColor: string | null,
+  rootFontSizePx: number,
   svgHasText: boolean,
   isRootSvg: boolean,
 ): void {
@@ -2510,7 +2621,13 @@ function resolveSvgTreeRecursive(
 
   const resolvedSvgProps = new Map<string, string>();
   for (const [propName, rawVal] of cascaded.svgProps.entries()) {
-    const resolved = resolvePropertyValue(rawVal, propName, tag, elVars);
+    const resolved = resolvePropertyValue(
+      rawVal,
+      propName,
+      tag,
+      elVars,
+      rootFontSizePx,
+    );
     if (resolved !== null) {
       resolvedSvgProps.set(propName, resolved);
     }
@@ -2531,6 +2648,7 @@ function resolveSvgTreeRecursive(
         lowerAttr,
         tag,
         elVars,
+        rootFontSizePx,
       );
       if (resolvedAttr !== null) {
         cloneEl.setAttribute(attrName, resolvedAttr);
@@ -2632,6 +2750,7 @@ function resolveSvgTreeRecursive(
       nextFill,
       nextStroke,
       nextColor,
+      rootFontSizePx,
       svgHasText,
       false,
     );
@@ -2917,16 +3036,37 @@ export function resolveInlineSvgMarkupInDocument(
 
   let vars = new Map<string, string>();
   let inheritedColor: string | null = null;
+  let rootFontSizePx = 16;
   for (const anc of ancestors) {
+    const ancTag = anc.tagName.toLowerCase();
     const cascaded = cascadeElementDeclarations(anc, ancestorRules, true);
     vars = computeElementCustomProperties(vars, cascaded.customProps);
+    if (ancTag === "html" || anc.parentElement === null) {
+      const rawRootFontSize = cascaded.svgProps.get("font-size");
+      if (rawRootFontSize !== undefined) {
+        const resolvedSize = resolvePropertyValue(
+          rawRootFontSize,
+          "font-size",
+          ancTag,
+          vars,
+          16,
+        );
+        if (resolvedSize !== null) {
+          const parsedRootPx = parseRootFontSizePx(resolvedSize);
+          if (parsedRootPx !== null) {
+            rootFontSizePx = parsedRootPx;
+          }
+        }
+      }
+    }
     const rawColor = cascaded.svgProps.get("color");
     if (rawColor !== undefined) {
       const resolved = resolvePropertyValue(
         rawColor,
         "color",
-        anc.tagName.toLowerCase(),
+        ancTag,
         vars,
+        rootFontSizePx,
       );
       if (resolved !== null) {
         inheritedColor = resolved;
@@ -2947,6 +3087,7 @@ export function resolveInlineSvgMarkupInDocument(
     null,
     null,
     inheritedColor,
+    rootFontSizePx,
     svgHasText,
     true,
   );

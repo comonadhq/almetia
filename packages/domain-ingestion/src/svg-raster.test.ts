@@ -552,4 +552,59 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 900, 100)).toEqual([0x12, 0x34, 0x56]);
     expect(readPixelRgb(decoded, 1100, 100)).toEqual([0x12, 0x34, 0x56]);
   });
+
+  test("recovers unclosed EOF CSS blocks, preserves quoted comment text, and resolves rem against root html font-size", async () => {
+    const { parseHTML } = await import("linkedom");
+    const {
+      parsePageSvgStylesheets,
+      resolveInlineSvgMarkupInDocument,
+      sanitizeSvgCssText,
+    } = await import("./svg-css");
+
+    expect(sanitizeSvgCssText('font-family: "Family {; /* quoted */"')).toBe(
+      'font-family: "Family {; /* quoted */"',
+    );
+
+    const eofSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">`,
+      `<style>.box{fill:#123456</style>`,
+      `<rect class="box" x="0" y="0" width="200" height="100" />`,
+      `</svg>`,
+    ].join("");
+    const eofResult = await rasterizeInlineSvgToPng(eofSvg);
+    expect(eofResult).not.toBeNull();
+    if (eofResult !== null) {
+      const decoded = decodeRgbaPng(eofResult.bytes);
+      expect(readPixelRgb(decoded, 200, 100)).toEqual([0x12, 0x34, 0x56]);
+    }
+
+    const { document } = parseHTML(`<!doctype html><html><head><style>
+      html { font-size: 20px; }
+      .label { font-family: "Family {; /* quoted */"; font-size: 1rem; fill: #123456; }
+      .sub { font-size: 1.5rem; fill: #123456; }
+      @media screen { .nested { fill: #654321 }
+    </style></head><body>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">
+        <rect class="nested" x="0" y="0" width="200" height="100" />
+        <text class="label" x="10" y="40">Hello</text>
+        <text class="sub" x="10" y="80">World</text>
+      </svg>
+    </body></html>`);
+    const svg = document.querySelector("svg");
+    expect(svg).not.toBeNull();
+    if (svg === null) return;
+    const resolved = resolveInlineSvgMarkupInDocument(
+      svg,
+      parsePageSvgStylesheets(document),
+    );
+    expect(resolved).toContain("Family {; /* quoted */");
+    expect(resolved).toContain("font-size: 20px");
+    expect(resolved).toContain("font-size: 30px");
+    const nestedResult = await rasterizeInlineSvgToPng(resolved);
+    expect(nestedResult).not.toBeNull();
+    if (nestedResult !== null) {
+      const decoded = decodeRgbaPng(nestedResult.bytes);
+      expect(readPixelRgb(decoded, 380, 10)).toEqual([0x65, 0x43, 0x21]);
+    }
+  });
 });
