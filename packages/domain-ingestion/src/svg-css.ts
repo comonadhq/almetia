@@ -547,54 +547,350 @@ function evaluateMediaFeature(featureExpr: string): boolean {
   return true;
 }
 
-function evaluateSingleMediaQuery(query: string): boolean {
-  const trimmed = query.trim();
-  if (trimmed.length === 0) return true;
-  let rest = trimmed;
-  let negateAll = false;
-  if (/^not\s+/i.test(rest) && !/^not\s*\(/i.test(rest)) {
-    negateAll = true;
-    rest = rest.replace(/^not\s+/i, "");
-  } else if (/^only\s+/i.test(rest)) {
-    rest = rest.replace(/^only\s+/i, "");
-  }
+const KNOWN_SUPPORTS_PROPERTIES = new Set([
+  "accent-color",
+  "align-items",
+  "animation",
+  "appearance",
+  "aspect-ratio",
+  "backdrop-filter",
+  "background",
+  "background-color",
+  "background-image",
+  "border",
+  "border-color",
+  "border-radius",
+  "bottom",
+  "box-shadow",
+  "box-sizing",
+  "color-scheme",
+  "column-gap",
+  "container-type",
+  "content-visibility",
+  "flex",
+  "flex-direction",
+  "font",
+  "gap",
+  "grid",
+  "grid-template-columns",
+  "grid-template-rows",
+  "height",
+  "inset",
+  "justify-content",
+  "left",
+  "line-height",
+  "margin",
+  "mask-image",
+  "max-height",
+  "max-width",
+  "min-height",
+  "min-width",
+  "outline",
+  "overflow-wrap",
+  "overscroll-behavior",
+  "padding",
+  "pointer-events",
+  "position",
+  "right",
+  "row-gap",
+  "scroll-behavior",
+  "text-align",
+  "text-wrap",
+  "top",
+  "touch-action",
+  "transition",
+  "user-select",
+  "vertical-align",
+  "white-space",
+  "width",
+  "will-change",
+  "word-break",
+  "z-index",
+]);
 
-  let result = true;
-  const typeMatch = /^([a-z][a-z0-9_-]*)(?:\s|$)/i.exec(rest);
-  if (typeMatch !== null) {
-    const mediaType = (typeMatch[1] ?? "").toLowerCase();
-    if (
-      mediaType !== "all" &&
-      mediaType !== "screen" &&
-      mediaType !== "and" &&
-      mediaType !== "not" &&
-      mediaType !== "or"
-    ) {
-      result = false;
+const KNOWN_DISPLAY_VALUES = new Set([
+  "block",
+  "contents",
+  "flex",
+  "flow-root",
+  "grid",
+  "inline",
+  "inline-block",
+  "inline-flex",
+  "inline-grid",
+  "list-item",
+  "none",
+  "subgrid",
+  "table",
+  "table-cell",
+  "table-row",
+]);
+
+type CssConditionToken =
+  | { readonly kind: "word"; readonly value: string }
+  | { readonly kind: "paren"; readonly inner: string }
+  | { readonly kind: "func"; readonly name: string; readonly inner: string };
+
+function findTopLevelColonIndex(input: string): number {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0 && ch === ":") {
+      return i;
     }
   }
+  return -1;
+}
 
+function tokenizeCssCondition(
+  expr: string,
+): readonly CssConditionToken[] | null {
+  const tokens: CssConditionToken[] = [];
   let i = 0;
-  while (i < rest.length && result) {
-    if (rest[i] === "(") {
-      const closeAfter = skipBalancedCssArgs(rest, i);
-      const inner = rest.slice(i + 1, closeAfter - 1).trim();
-      const before = rest.slice(0, i).trimEnd();
-      const negatedFeature = /\bnot$/i.test(before);
-      const featureVal = inner.includes("(")
-        ? evaluateSingleMediaQuery(inner)
-        : evaluateMediaFeature(inner);
-      const effective = negatedFeature ? !featureVal : featureVal;
-      if (!effective) {
-        result = false;
-      }
+  while (i < expr.length) {
+    while (i < expr.length && /\s/.test(expr[i] ?? "")) {
+      i += 1;
+    }
+    if (i >= expr.length) break;
+    const ch = expr[i] ?? "";
+    if (ch === "(") {
+      const closeAfter = skipBalancedCssArgs(expr, i);
+      if (expr[closeAfter - 1] !== ")") return null;
+      tokens.push({
+        kind: "paren",
+        inner: expr.slice(i + 1, closeAfter - 1).trim(),
+      });
       i = closeAfter;
       continue;
     }
-    i += 1;
+    if (/[A-Za-z_-]/.test(ch)) {
+      const start = i;
+      while (i < expr.length && /[A-Za-z0-9_-]/.test(expr[i] ?? "")) {
+        i += 1;
+      }
+      const word = expr.slice(start, i).toLowerCase();
+      if (expr[i] === "(") {
+        const closeAfter = skipBalancedCssArgs(expr, i);
+        if (expr[closeAfter - 1] !== ")") return null;
+        tokens.push({
+          kind: "func",
+          name: word,
+          inner: expr.slice(i + 1, closeAfter - 1).trim(),
+        });
+        i = closeAfter;
+      } else {
+        tokens.push({ kind: "word", value: word });
+      }
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+function evaluateCssBooleanCondition(
+  expr: string,
+  evalLeaf: (leaf: string) => boolean,
+  evalFunc: (name: string, inner: string) => boolean,
+  depth = 0,
+): boolean {
+  if (depth > 16) return false;
+  const tokens = tokenizeCssCondition(expr);
+  if (tokens === null || tokens.length === 0) return false;
+
+  const evalToken = (tok: CssConditionToken): boolean => {
+    switch (tok.kind) {
+      case "func":
+        return evalFunc(tok.name, tok.inner);
+      case "paren": {
+        if (tok.inner.length === 0) return false;
+        if (findTopLevelColonIndex(tok.inner) === -1) {
+          const subTokens = tokenizeCssCondition(tok.inner);
+          const firstSub = subTokens?.[0];
+          const isGrouped =
+            subTokens !== null &&
+            subTokens.length > 0 &&
+            (firstSub?.kind === "paren" ||
+              firstSub?.kind === "func" ||
+              (firstSub?.kind === "word" && firstSub.value === "not") ||
+              subTokens.some(
+                (t) =>
+                  t.kind === "word" && (t.value === "and" || t.value === "or"),
+              ));
+          if (isGrouped) {
+            return evaluateCssBooleanCondition(
+              tok.inner,
+              evalLeaf,
+              evalFunc,
+              depth + 1,
+            );
+          }
+        }
+        return evalLeaf(tok.inner);
+      }
+      case "word":
+        return false;
+      default: {
+        const _exhaustive: never = tok;
+        return _exhaustive;
+      }
+    }
+  };
+
+  let idx = 0;
+  let combinator: "and" | "or" | null = null;
+  const values: boolean[] = [];
+  while (idx < tokens.length) {
+    let negated = false;
+    const maybeNot = tokens[idx];
+    if (
+      maybeNot !== undefined &&
+      maybeNot.kind === "word" &&
+      maybeNot.value === "not"
+    ) {
+      negated = true;
+      idx += 1;
+    }
+    const term = tokens[idx];
+    if (term === undefined || term.kind === "word") {
+      return false;
+    }
+    const val = evalToken(term);
+    values.push(negated ? !val : val);
+    idx += 1;
+
+    if (idx < tokens.length) {
+      const op = tokens[idx];
+      if (
+        op === undefined ||
+        op.kind !== "word" ||
+        (op.value !== "and" && op.value !== "or")
+      ) {
+        return false;
+      }
+      if (combinator !== null && combinator !== op.value) {
+        return false;
+      }
+      combinator = op.value;
+      idx += 1;
+      if (idx >= tokens.length) {
+        return false;
+      }
+    }
   }
 
-  return negateAll ? !result : result;
+  if (values.length === 0) return false;
+  return combinator === "or" ? values.some(Boolean) : values.every(Boolean);
+}
+
+function evaluateSingleMediaQuery(query: string): boolean {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return true;
+
+  const mediaTypeMatch =
+    /^(?:(not|only)\s+)?([a-z][a-z0-9_-]*)(?:\s+and\s+([\s\S]+)|\s*$)/i.exec(
+      trimmed,
+    );
+  if (mediaTypeMatch !== null) {
+    const qualifier = (mediaTypeMatch[1] ?? "").toLowerCase();
+    const mediaType = (mediaTypeMatch[2] ?? "").toLowerCase();
+    const restCondition = mediaTypeMatch[3];
+    if (
+      mediaType !== "not" &&
+      mediaType !== "and" &&
+      mediaType !== "or" &&
+      mediaType !== "only"
+    ) {
+      const typeMatches = mediaType === "all" || mediaType === "screen";
+      const bodyMatches =
+        restCondition !== undefined
+          ? typeMatches &&
+            evaluateCssBooleanCondition(
+              restCondition,
+              evaluateMediaFeature,
+              () => false,
+            )
+          : typeMatches;
+      return qualifier === "not" ? !bodyMatches : bodyMatches;
+    }
+  }
+
+  return evaluateCssBooleanCondition(
+    trimmed,
+    evaluateMediaFeature,
+    () => false,
+  );
+}
+
+function evaluateSupportsLeaf(expr: string): boolean {
+  const colonIdx = findTopLevelColonIndex(expr);
+  if (colonIdx <= 0) return false;
+  const rawProp = expr.slice(0, colonIdx).trim();
+  const rawVal = expr
+    .slice(colonIdx + 1)
+    .replace(/\s*!important\s*$/i, "")
+    .trim();
+  if (rawProp.length === 0 || rawVal.length === 0) return false;
+  if (rawProp.startsWith("--")) return true;
+  const prop = rawProp.toLowerCase();
+  if (
+    !SVG_CASCADE_PROPERTIES.has(prop) &&
+    !KNOWN_SUPPORTS_PROPERTIES.has(prop)
+  ) {
+    return false;
+  }
+  if (/\blight-dark\s*\(/i.test(rawVal)) {
+    return false;
+  }
+  if (prop === "display" && !/var\s*\(/i.test(rawVal)) {
+    return KNOWN_DISPLAY_VALUES.has(rawVal.toLowerCase());
+  }
+  if (/^(?:color-mix|oklch)\s*\(/i.test(rawVal) && !/var\s*\(/i.test(rawVal)) {
+    return parseColorToRgba(rawVal) !== null;
+  }
+  return true;
+}
+
+function evaluateSupportsFunc(name: string, inner: string): boolean {
+  if (name === "selector") {
+    const trimmed = inner.trim();
+    return trimmed.length > 0 && isSupportedStaticSelector(trimmed);
+  }
+  return false;
+}
+
+function shouldIncludeSupportsCondition(prelude: string): boolean {
+  const trimmed = prelude.trim();
+  if (trimmed.length === 0) return false;
+  return evaluateCssBooleanCondition(
+    trimmed,
+    evaluateSupportsLeaf,
+    evaluateSupportsFunc,
+  );
 }
 
 function shouldIncludeMediaQuery(prelude: string): boolean {
@@ -1043,7 +1339,7 @@ function parseCssBlock(
         continue;
       }
       if (atName === "supports") {
-        if (!/^not\s*\(/i.test(prelude)) {
+        if (shouldIncludeSupportsCondition(prelude)) {
           parseCssBlock(
             body,
             state,
