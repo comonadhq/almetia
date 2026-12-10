@@ -1289,4 +1289,46 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       37, 99, 235,
     ]);
   });
+
+  test("preserves local inline SVG styles even when preceding page CSS exhausts page rule or character budgets", async () => {
+    const { parseHTML } = await import("linkedom");
+    const { parsePageSvgStylesheets, resolveInlineSvgMarkupInDocument } =
+      await import("./svg-css");
+    const headRules = Array.from(
+      { length: 4_000 },
+      (_, i) => `.x${String(i)}{fill:green}`,
+    ).join("");
+    const htmlWithManyRules = `<!doctype html><html><head><style>${headRules}</style></head><body><svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><style>.ink{fill:red}</style><rect class="ink" width="160" height="100"/></svg></body></html>`;
+    const parsedManyRules = parseHTML(htmlWithManyRules);
+    const svgManyRules = parsedManyRules.document.querySelector("svg");
+    expect(svgManyRules).not.toBeNull();
+    if (svgManyRules === null) return;
+    const styledManyRules = resolveInlineSvgMarkupInDocument(
+      svgManyRules,
+      parsePageSvgStylesheets(parsedManyRules.document),
+    );
+    const pngManyRules = await rasterizeInlineSvgToPng(styledManyRules);
+    expect(pngManyRules).not.toBeNull();
+    if (pngManyRules === null) return;
+    expect(readPixelRgb(decodeRgbaPng(pngManyRules.bytes), 100, 100)).toEqual([
+      255, 0, 0,
+    ]);
+
+    const hugePageCss = `.pad{margin:0}${" ".repeat(520 * 1024)}`;
+    const htmlWithHugeCss = `<!doctype html><html><head><style>${hugePageCss}</style></head><body><svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><style>.ink{fill:#2563eb}</style><rect class="ink" width="160" height="100"/></svg></body></html>`;
+    const parsedHugeCss = parseHTML(htmlWithHugeCss);
+    const svgHugeCss = parsedHugeCss.document.querySelector("svg");
+    expect(svgHugeCss).not.toBeNull();
+    if (svgHugeCss === null) return;
+    const styledHugeCss = resolveInlineSvgMarkupInDocument(
+      svgHugeCss,
+      parsePageSvgStylesheets(parsedHugeCss.document),
+    );
+    const pngHugeCss = await rasterizeInlineSvgToPng(styledHugeCss);
+    expect(pngHugeCss).not.toBeNull();
+    if (pngHugeCss === null) return;
+    expect(readPixelRgb(decodeRgbaPng(pngHugeCss.bytes), 100, 100)).toEqual([
+      37, 99, 235,
+    ]);
+  });
 });

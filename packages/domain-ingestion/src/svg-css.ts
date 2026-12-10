@@ -1,5 +1,8 @@
 const MAX_CSS_INPUT_CHARS = 512 * 1024;
 const MAX_CSS_RULES = 4_000;
+const MAX_SVG_LOCAL_CSS_INPUT_CHARS = 256 * 1024;
+const MAX_SVG_LOCAL_CSS_RULES = 2_000;
+const MAX_TOTAL_SVG_LOCAL_RULES = 16_000;
 const MAX_SELECTOR_LEN = 512;
 const MAX_CSS_NESTING_DEPTH = 12;
 const MAX_VAR_DEPTH = 16;
@@ -532,6 +535,7 @@ interface CssParseState {
   nextOrder: number;
   readonly layerTree: LayerTreeNode;
   nextAnonLayerId: number;
+  maxRules: number;
 }
 
 interface CascadePriority {
@@ -2660,7 +2664,7 @@ function emitDeclarationRun(
       decl.name === "font",
   );
   for (const selector of selectors) {
-    if (state.rules.length >= MAX_CSS_RULES) break;
+    if (state.rules.length >= state.maxRules) break;
     state.rules.push({
       selector,
       specificity: computeSelectorSpecificity(selector),
@@ -2681,7 +2685,7 @@ function parseCssBlock(
   depth: number,
   parentSelectors: readonly string[] = [],
 ): void {
-  if (depth > MAX_CSS_NESTING_DEPTH || state.rules.length >= MAX_CSS_RULES) {
+  if (depth > MAX_CSS_NESTING_DEPTH || state.rules.length >= state.maxRules) {
     return;
   }
   const pendingDecls: string[] = [];
@@ -2691,7 +2695,7 @@ function parseCssBlock(
     pendingDecls.length = 0;
   };
   let pos = 0;
-  while (pos < css.length && state.rules.length < MAX_CSS_RULES) {
+  while (pos < css.length && state.rules.length < state.maxRules) {
     while (
       pos < css.length &&
       (/\s/.test(css[pos] ?? "") || css[pos] === "}" || css[pos] === ";")
@@ -2825,6 +2829,7 @@ function parseStylesheetChunks(
   startOrder: number,
   parsedStyleElements: ReadonlySet<CssDomElement>,
   initialLayerTree?: LayerTreeNode,
+  maxRules = MAX_CSS_RULES,
 ): ParsedSvgStylesheet {
   const layerTree =
     initialLayerTree !== undefined
@@ -2835,9 +2840,10 @@ function parseStylesheetChunks(
     nextOrder: startOrder,
     layerTree,
     nextAnonLayerId: 0,
+    maxRules,
   };
   for (const chunk of chunks) {
-    if (state.rules.length >= MAX_CSS_RULES) break;
+    if (state.rules.length >= state.maxRules) break;
     const stripped = stripCssCommentsPreservingStrings(
       chunk.slice(0, MAX_CSS_INPUT_CHARS),
     );
@@ -2909,38 +2915,100 @@ function isStyleElementApplicable(styleEl: CssDomElement): boolean {
   return true;
 }
 
+function findEnclosingSvgElement(el: CssDomElement): CssDomElement | null {
+  let cursor = el.parentElement;
+  while (cursor !== null) {
+    if (cursor.tagName.toLowerCase() === "svg") {
+      return cursor;
+    }
+    cursor = cursor.parentElement;
+  }
+  return null;
+}
+
 export function parsePageSvgStylesheets(
   document: CssDomDocument,
 ): ParsedSvgStylesheet {
-  const chunks: string[] = [];
   const parsedStyleElements = new Set<CssDomElement>();
-  let remaining = MAX_CSS_INPUT_CHARS;
+  const state: CssParseState = {
+    rules: [],
+    nextOrder: 0,
+    layerTree: createLayerTreeRoot(),
+    nextAnonLayerId: 0,
+    maxRules: MAX_CSS_RULES,
+  };
+  let pageRemainingChars = MAX_CSS_INPUT_CHARS;
+  let pageRemainingRules = MAX_CSS_RULES;
+  let totalSvgRemainingRules = MAX_TOTAL_SVG_LOCAL_RULES;
+  const svgBudgets = new Map<
+    CssDomElement,
+    { remainingChars: number; remainingRules: number }
+  >();
+
   for (const styleEl of document.querySelectorAll("style")) {
+    parsedStyleElements.add(styleEl);
     if (!isStyleElementApplicable(styleEl)) {
-      parsedStyleElements.add(styleEl);
       continue;
     }
     const text = styleEl.textContent ?? "";
     if (text.length === 0) {
-      parsedStyleElements.add(styleEl);
       continue;
     }
-    if (remaining <= 0) break;
-    parsedStyleElements.add(styleEl);
-    const slice = text.slice(0, remaining);
-    chunks.push(slice);
-    remaining -= slice.length;
+    const enclosingSvg = findEnclosingSvgElement(styleEl);
+    if (enclosingSvg === null) {
+      if (pageRemainingChars <= 0 || pageRemainingRules <= 0) {
+        continue;
+      }
+      const slice = text.slice(0, pageRemainingChars);
+      pageRemainingChars -= slice.length;
+      const rulesBefore = state.rules.length;
+      state.maxRules = rulesBefore + pageRemainingRules;
+      parseCssBlock(
+        stripCssCommentsPreservingStrings(slice),
+        state,
+        null,
+        [],
+        0,
+      );
+      pageRemainingRules = Math.max(
+        0,
+        pageRemainingRules - (state.rules.length - rulesBefore),
+      );
+      continue;
+    }
+
+    let budget = svgBudgets.get(enclosingSvg);
+    if (budget === undefined) {
+      budget = {
+        remainingChars: MAX_SVG_LOCAL_CSS_INPUT_CHARS,
+        remainingRules: MAX_SVG_LOCAL_CSS_RULES,
+      };
+      svgBudgets.set(enclosingSvg, budget);
+    }
+    const allowedRules = Math.min(
+      budget.remainingRules,
+      totalSvgRemainingRules,
+    );
+    if (budget.remainingChars <= 0 || allowedRules <= 0) {
+      continue;
+    }
+    const slice = text.slice(0, budget.remainingChars);
+    budget.remainingChars -= slice.length;
+    const rulesBefore = state.rules.length;
+    state.maxRules = rulesBefore + allowedRules;
+    parseCssBlock(stripCssCommentsPreservingStrings(slice), state, null, [], 0);
+    const addedRules = state.rules.length - rulesBefore;
+    budget.remainingRules = Math.max(0, budget.remainingRules - addedRules);
+    totalSvgRemainingRules = Math.max(0, totalSvgRemainingRules - addedRules);
   }
-  if (chunks.length === 0) {
-    return {
-      rules: [],
-      ancestorRules: [],
-      nextOrder: 0,
-      layerTree: createLayerTreeRoot(),
-      parsedStyleElements,
-    };
-  }
-  return parseStylesheetChunks(chunks, 0, parsedStyleElements);
+
+  return {
+    rules: state.rules,
+    ancestorRules: state.rules.filter((rule) => rule.hasAncestorRelevantProp),
+    nextOrder: state.nextOrder,
+    layerTree: state.layerTree,
+    parsedStyleElements,
+  };
 }
 
 function resolveVarFunctions(
