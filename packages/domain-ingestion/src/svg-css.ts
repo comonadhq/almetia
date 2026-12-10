@@ -5192,7 +5192,27 @@ function prepareAttrSelectorAliases(
   };
 }
 
+const SIMPLE_CLASS_SELECTOR_RE = /^\.([A-Za-z_-][A-Za-z0-9_-]*)$/;
+const SIMPLE_ID_SELECTOR_RE = /^#([A-Za-z_-][A-Za-z0-9_-]*)$/;
+const SIMPLE_TAG_SELECTOR_RE = /^([A-Za-z][A-Za-z0-9_-]*)$/;
+
 function elementMatchesSelector(el: CssDomElement, selector: string): boolean {
+  const simpleClass = SIMPLE_CLASS_SELECTOR_RE.exec(selector);
+  if (simpleClass !== null) {
+    const rawClass = el.getAttribute("class");
+    if (rawClass === null || rawClass.length === 0) return false;
+    const target = simpleClass[1] ?? "";
+    if (rawClass === target) return true;
+    return rawClass.trim().split(/\s+/).includes(target);
+  }
+  const simpleTag = SIMPLE_TAG_SELECTOR_RE.exec(selector);
+  if (simpleTag !== null) {
+    return el.tagName.toLowerCase() === (simpleTag[1] ?? "").toLowerCase();
+  }
+  const simpleId = SIMPLE_ID_SELECTOR_RE.exec(selector);
+  if (simpleId !== null) {
+    return el.getAttribute("id") === (simpleId[1] ?? "");
+  }
   try {
     return el.matches(selector);
   } catch {
@@ -5235,9 +5255,255 @@ function resolveCascadedWinner(
   return undefined;
 }
 
+interface RuleBucketIndex {
+  readonly byId: ReadonlyMap<string, readonly ParsedCssRule[]>;
+  readonly byClass: ReadonlyMap<string, readonly ParsedCssRule[]>;
+  readonly byTag: ReadonlyMap<string, readonly ParsedCssRule[]>;
+  readonly universal: readonly ParsedCssRule[];
+}
+
+type RuleBucketKey =
+  | { readonly kind: "id"; readonly key: string }
+  | { readonly kind: "class"; readonly key: string }
+  | { readonly kind: "tag"; readonly key: string }
+  | { readonly kind: "universal" };
+
+function extractRightmostRuleBucketKey(selector: string): RuleBucketKey {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  let compoundStart = 0;
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < selector.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < selector.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0) {
+      if (ch === ",") {
+        return { kind: "universal" };
+      }
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === "\r" ||
+        ch === "\f" ||
+        ch === ">" ||
+        ch === "+" ||
+        ch === "~"
+      ) {
+        compoundStart = i + 1;
+      }
+    }
+  }
+  const compound = selector.slice(compoundStart).trim();
+  if (compound.length === 0 || compound.includes("\\")) {
+    return { kind: "universal" };
+  }
+
+  let id: string | null = null;
+  let firstClass: string | null = null;
+  let tag: string | null = null;
+  let i = 0;
+  if (compound.startsWith("*|")) {
+    i = 2;
+  } else if (compound[0] === "|") {
+    i = 1;
+  }
+  if (i < compound.length && /[A-Za-z]/.test(compound[i] ?? "")) {
+    const start = i;
+    while (i < compound.length && /[A-Za-z0-9_-]/.test(compound[i] ?? "")) {
+      i += 1;
+    }
+    if (compound[i] === "|") {
+      i += 1;
+      if (i < compound.length && /[A-Za-z]/.test(compound[i] ?? "")) {
+        const localStart = i;
+        while (i < compound.length && /[A-Za-z0-9_-]/.test(compound[i] ?? "")) {
+          i += 1;
+        }
+        tag = compound.slice(localStart, i).toLowerCase();
+      } else if (compound[i] === "*") {
+        i += 1;
+      }
+    } else {
+      tag = compound.slice(start, i).toLowerCase();
+    }
+  }
+
+  while (i < compound.length) {
+    const ch = compound[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(compound, i);
+      i = closeIdx !== -1 ? closeIdx + 1 : compound.length;
+      continue;
+    }
+    if (ch === "[") {
+      const closeIdx = findClosingAttributeBracket(compound, i);
+      i = closeIdx !== -1 ? closeIdx + 1 : compound.length;
+      continue;
+    }
+    if (ch === "(") {
+      i = skipBalancedCssArgs(compound, i);
+      continue;
+    }
+    if (ch === ":") {
+      i += compound[i + 1] === ":" ? 2 : 1;
+      while (i < compound.length && /[A-Za-z0-9_-]/.test(compound[i] ?? "")) {
+        i += 1;
+      }
+      if (compound[i] === "(") {
+        i = skipBalancedCssArgs(compound, i);
+      }
+      continue;
+    }
+    if (ch === "#" || ch === ".") {
+      const prefix = ch;
+      i += 1;
+      const identStart = i;
+      while (
+        i < compound.length &&
+        /[A-Za-z0-9_\u00A0-\uFFFF-]/.test(compound[i] ?? "")
+      ) {
+        i += 1;
+      }
+      const ident = compound.slice(identStart, i);
+      if (ident.length > 0) {
+        if (prefix === "#" && id === null) {
+          id = ident;
+        } else if (prefix === "." && firstClass === null) {
+          firstClass = ident;
+        }
+      }
+      continue;
+    }
+    i += 1;
+  }
+
+  if (id !== null) return { kind: "id", key: id };
+  if (firstClass !== null) return { kind: "class", key: firstClass };
+  if (tag !== null) return { kind: "tag", key: tag };
+  return { kind: "universal" };
+}
+
+function buildRuleBucketIndex(
+  rules: readonly ParsedCssRule[],
+): RuleBucketIndex {
+  const byId = new Map<string, ParsedCssRule[]>();
+  const byClass = new Map<string, ParsedCssRule[]>();
+  const byTag = new Map<string, ParsedCssRule[]>();
+  const universal: ParsedCssRule[] = [];
+
+  const pushBucket = (
+    map: Map<string, ParsedCssRule[]>,
+    key: string,
+    rule: ParsedCssRule,
+  ) => {
+    const list = map.get(key);
+    if (list === undefined) {
+      map.set(key, [rule]);
+    } else {
+      list.push(rule);
+    }
+  };
+
+  for (const rule of rules) {
+    const bucket = extractRightmostRuleBucketKey(rule.selector);
+    switch (bucket.kind) {
+      case "id":
+        pushBucket(byId, bucket.key, rule);
+        break;
+      case "class":
+        pushBucket(byClass, bucket.key, rule);
+        break;
+      case "tag":
+        pushBucket(byTag, bucket.key, rule);
+        break;
+      case "universal":
+        universal.push(rule);
+        break;
+      default: {
+        const _exhaustive: never = bucket;
+        return _exhaustive;
+      }
+    }
+  }
+  return { byId, byClass, byTag, universal };
+}
+
+function collectCandidateRulesForElement(
+  el: CssDomElement,
+  index: RuleBucketIndex,
+): readonly ParsedCssRule[] {
+  const out: ParsedCssRule[] = [];
+  if (index.universal.length > 0) {
+    for (const rule of index.universal) {
+      out.push(rule);
+    }
+  }
+  if (index.byTag.size > 0) {
+    const tagRules = index.byTag.get(el.tagName.toLowerCase());
+    if (tagRules !== undefined) {
+      for (const rule of tagRules) {
+        out.push(rule);
+      }
+    }
+  }
+  if (index.byClass.size > 0) {
+    const rawClass = el.getAttribute("class");
+    if (rawClass !== null && rawClass.trim().length > 0) {
+      const tokens = rawClass.trim().split(/\s+/);
+      const seen = tokens.length > 1 ? new Set<string>() : null;
+      for (const cls of tokens) {
+        if (seen !== null) {
+          if (seen.has(cls)) continue;
+          seen.add(cls);
+        }
+        const classRules = index.byClass.get(cls);
+        if (classRules !== undefined) {
+          for (const rule of classRules) {
+            out.push(rule);
+          }
+        }
+      }
+    }
+  }
+  if (index.byId.size > 0) {
+    const rawId = el.getAttribute("id");
+    if (rawId !== null && rawId.length > 0) {
+      const idRules = index.byId.get(rawId);
+      if (idRules !== undefined) {
+        for (const rule of idRules) {
+          out.push(rule);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function cascadeElementDeclarations(
   el: CssDomElement,
-  rules: readonly ParsedCssRule[],
+  rules: readonly ParsedCssRule[] | RuleBucketIndex,
   onlyAncestorRelevant: boolean,
   allowedInlineProperties?: ReadonlySet<string>,
 ): {
@@ -5267,7 +5533,9 @@ function cascadeElementDeclarations(
     }
   };
 
-  for (const rule of rules) {
+  const candidateRules =
+    "universal" in rules ? collectCandidateRulesForElement(el, rules) : rules;
+  for (const rule of candidateRules) {
     if (!elementMatchesSelector(el, rule.selector)) continue;
     for (let declIdx = 0; declIdx < rule.declarations.length; declIdx += 1) {
       const decl = rule.declarations[declIdx];
@@ -5588,7 +5856,7 @@ function normalizeElementColorValue(
 function resolveSvgTreeRecursive(
   origEl: CssDomElement,
   cloneEl: CssDomElement,
-  rules: readonly ParsedCssRule[],
+  rules: RuleBucketIndex,
   parentVars: ReadonlyMap<string, string>,
   inheritedFill: string | null,
   inheritedStroke: string | null,
@@ -6281,10 +6549,11 @@ export function resolveInlineSvgMarkupInDocument(
       }
     }
 
+    const combinedRuleIndex = buildRuleBucketIndex(aliasContext.combinedRules);
     resolveSvgTreeRecursive(
       svg,
       cloneNode,
-      aliasContext.combinedRules,
+      combinedRuleIndex,
       vars,
       null,
       null,
