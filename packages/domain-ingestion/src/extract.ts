@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
@@ -32,7 +32,23 @@ import {
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
 import { parseHTML } from "linkedom";
-import { humanizeSvgAltText, rasterizeInlineSvgToPng } from "./svg-raster";
+import {
+  type CssDomDocument,
+  type CssDomElement,
+  mapLogicalInsetSides,
+  type ParsedSvgStylesheet,
+  parsePagePositionStylesheet,
+  parsePageSvgStylesheets,
+  resolveElementOverlayLayout,
+  resolveInlineSvgMarkupInDocument,
+  splitInlineCssDeclarations,
+} from "./svg-css";
+import {
+  humanizeSvgAltText,
+  isEligibleInlineSvgElement,
+  MAX_RAW_SVG_BYTES,
+  rasterizeInlineSvgToPng,
+} from "./svg-raster";
 
 export const MAX_FETCH_BODY_BYTES = 5 * 1024 * 1024;
 export const MAX_FETCH_REDIRECTS = 5;
@@ -3974,6 +3990,7 @@ function resolveDocumentBaseUrlForDefuddle(
 }
 
 const MAX_INLINE_EMBEDDED_MEDIA = 60;
+const MAX_INLINE_SVG_RESOLUTIONS = MAX_INLINE_EMBEDDED_MEDIA * 2;
 const INLINE_DATA_IMAGE_RE =
   /^data:(image\/(?:png|jpeg|jpg|webp|gif|avif))(?:;[^,;]*)?;base64,([A-Za-z0-9+/=\s]+)$/i;
 const MAX_INLINE_DATA_BASE64_CHARS = Math.ceil(MAX_MEDIA_BYTES * 1.4);
@@ -4038,27 +4055,2413 @@ function hasNonContentSvgAncestor(element: SvgDomElement): boolean {
   return false;
 }
 
+function extractSvgAccessibleName(
+  svg: CssDomElement,
+  document: CssDomDocument,
+): string | null {
+  for (const child of svg.children) {
+    if (child.tagName.toLowerCase() === "title") {
+      const text = (child.textContent ?? "").trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+  }
+  const ariaLabel = (svg.getAttribute("aria-label") ?? "").trim();
+  if (ariaLabel.length > 0) {
+    return ariaLabel;
+  }
+  const labelledBy = (svg.getAttribute("aria-labelledby") ?? "").trim();
+  if (labelledBy.length > 0) {
+    const parts: string[] = [];
+    for (const id of labelledBy.split(/\s+/)) {
+      if (id.length === 0) continue;
+      const target = document.getElementById(id);
+      const labelText = (target?.textContent ?? "").trim();
+      if (labelText.length > 0) {
+        parts.push(labelText);
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join(" ");
+    }
+  }
+  const nestedTitle = (svg.querySelector("title")?.textContent ?? "").trim();
+  return nestedTitle.length > 0 ? nestedTitle : null;
+}
+
+const CANVAS_OVERLAY_SKIP_PARENTS = new Set([
+  "html",
+  "body",
+  "main",
+  "article",
+  "ol",
+  "ul",
+  "table",
+  "tbody",
+  "thead",
+  "tfoot",
+  "tr",
+]);
+
+const CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS =
+  "p, h1, h2, h3, h4, h5, h6, article, section, main, blockquote, pre, code, table, ul, ol, li, dl, figure, figcaption, img, picture, video, audio, svg, a, form, input, textarea, select, iframe";
+
+const CANVAS_OVERLAY_ALLOWED_CHILD_TAGS = new Set(["span", "div", "label"]);
+
+const CSS_NOOP_STYLE_KEYWORDS = new Set([
+  "auto",
+  "inherit",
+  "initial",
+  "none",
+  "revert",
+  "revert-layer",
+  "unset",
+]);
+
+const CSS_ZERO_OFFSET_RE =
+  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|lh|rlh|cap|ic|%)?$/i;
+
+const CSS_ZERO_ANGLE_OR_LENGTH_RE =
+  /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?(?:px|rem|em|pt|pc|cm|mm|in|q|ex|ch|vw|vh|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|vi|vb|svmin|svmax|lvmin|lvmax|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|lh|rlh|cap|ic|%|deg|rad|grad|turn)?$/i;
+
+const CSS_STRICT_NUM_RE =
+  /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i;
+
+const CSS_VALID_TRANSFORM_FN_NAMES = new Set([
+  "translate",
+  "translatex",
+  "translatey",
+  "translatez",
+  "translate3d",
+  "scale",
+  "scalex",
+  "scaley",
+  "scalez",
+  "scale3d",
+  "rotate",
+  "rotatex",
+  "rotatey",
+  "rotatez",
+  "rotate3d",
+  "skew",
+  "skewx",
+  "skewy",
+  "matrix",
+  "matrix3d",
+  "perspective",
+]);
+
+interface CssEvaluatedMathValue {
+  readonly value: number;
+  readonly unit: string;
+}
+
+const CSS_ABS_LENGTH_TO_PX: Readonly<Record<string, number>> = {
+  px: 1,
+  pt: 96 / 72,
+  pc: 16,
+  in: 96,
+  cm: 96 / 2.54,
+  mm: 96 / 25.4,
+  q: 96 / 101.6,
+};
+
+const CSS_ANGLE_TO_DEG: Readonly<Record<string, number>> = {
+  deg: 1,
+  rad: 180 / Math.PI,
+  grad: 0.9,
+  turn: 360,
+};
+
+function splitTopLevelCommaArgs(raw: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")" && depth > 0) depth -= 1;
+    else if (ch === "," && depth === 0) {
+      const part = raw.slice(start, i).trim();
+      if (part.length > 0) parts.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+function normalizeCssMathUnit(
+  value: number,
+  rawUnit: string,
+): CssEvaluatedMathValue {
+  const unit = rawUnit.toLowerCase();
+  const absPx = CSS_ABS_LENGTH_TO_PX[unit];
+  if (absPx !== undefined) {
+    return { value: value * absPx, unit: "px" };
+  }
+  const angleDeg = CSS_ANGLE_TO_DEG[unit];
+  if (angleDeg !== undefined) {
+    return { value: value * angleDeg, unit: "deg" };
+  }
+  return { value, unit };
+}
+
+function combineAdditiveCssMath(
+  left: CssEvaluatedMathValue,
+  right: CssEvaluatedMathValue,
+  sign: 1 | -1,
+): CssEvaluatedMathValue | null {
+  if (left.unit === right.unit) {
+    return { value: left.value + sign * right.value, unit: left.unit };
+  }
+  if (Math.abs(left.value) < 1e-12 && left.unit === "") {
+    return { value: sign * right.value, unit: right.unit };
+  }
+  if (Math.abs(right.value) < 1e-12 && right.unit === "") {
+    return left;
+  }
+  return null;
+}
+
+function evaluateCssMathExpression(
+  raw: string,
+  depth = 0,
+): CssEvaluatedMathValue | null {
+  if (depth > 16) return null;
+  const input = raw.trim().toLowerCase();
+  if (input.length === 0) return null;
+  let pos = 0;
+
+  const skipWs = (): void => {
+    while (pos < input.length && /\s/.test(input[pos] ?? "")) {
+      pos += 1;
+    }
+  };
+
+  const parseExpr = (): CssEvaluatedMathValue | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (pos < input.length) {
+      const beforeWs = pos;
+      skipWs();
+      const ch = input[pos];
+      if (ch !== "+" && ch !== "-") {
+        pos = beforeWs;
+        break;
+      }
+      if (beforeWs === pos || !/\s/.test(input[pos + 1] ?? "")) {
+        pos = beforeWs;
+        break;
+      }
+      pos += 1;
+      const right = parseTerm();
+      if (right === null) return null;
+      const combined = combineAdditiveCssMath(left, right, ch === "+" ? 1 : -1);
+      if (combined === null) return null;
+      left = combined;
+    }
+    return left;
+  };
+
+  const parseTerm = (): CssEvaluatedMathValue | null => {
+    let left = parseFactor();
+    if (left === null) return null;
+    while (pos < input.length) {
+      const beforeWs = pos;
+      skipWs();
+      const ch = input[pos];
+      if (ch !== "*" && ch !== "/") {
+        pos = beforeWs;
+        break;
+      }
+      pos += 1;
+      const right = parseFactor();
+      if (right === null) return null;
+      if (ch === "*") {
+        if (left.unit === "") {
+          left = { value: left.value * right.value, unit: right.unit };
+        } else if (right.unit === "") {
+          left = { value: left.value * right.value, unit: left.unit };
+        } else {
+          return null;
+        }
+      } else {
+        if (right.unit !== "" || Math.abs(right.value) < 1e-12) return null;
+        left = { value: left.value / right.value, unit: left.unit };
+      }
+    }
+    return left;
+  };
+
+  const parseFactor = (): CssEvaluatedMathValue | null => {
+    skipWs();
+    if (pos >= input.length) return null;
+    const ch = input[pos];
+    if (
+      (ch === "+" || ch === "-") &&
+      (input[pos + 1] === "(" || /^[a-z]/.test(input[pos + 1] ?? ""))
+    ) {
+      pos += 1;
+      const inner = parseFactor();
+      if (inner === null) return null;
+      return {
+        value: ch === "-" ? -inner.value : inner.value,
+        unit: inner.unit,
+      };
+    }
+    if (ch === "(") {
+      pos += 1;
+      const inner = parseExpr();
+      skipWs();
+      if (inner === null || input[pos] !== ")") return null;
+      pos += 1;
+      return inner;
+    }
+    const fnMatch = /^(calc|min|max|clamp)\(/.exec(input.slice(pos));
+    if (fnMatch !== null) {
+      const fnName = fnMatch[1] ?? "";
+      const openIdx = pos + fnMatch[0].length - 1;
+      let parenDepth = 0;
+      let closeIdx = -1;
+      for (let i = openIdx; i < input.length; i += 1) {
+        if (input[i] === "(") parenDepth += 1;
+        else if (input[i] === ")") {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            closeIdx = i;
+            break;
+          }
+        }
+      }
+      if (closeIdx === -1) return null;
+      const innerStr = input.slice(openIdx + 1, closeIdx);
+      pos = closeIdx + 1;
+      if (fnName === "calc") {
+        return evaluateCssMathExpression(innerStr, depth + 1);
+      }
+      const argStrs = splitTopLevelCommaArgs(innerStr);
+      if (fnName === "clamp" && argStrs.length !== 3) return null;
+      if (argStrs.length === 0) return null;
+      const evaluated: CssEvaluatedMathValue[] = [];
+      let commonUnit: string | null = null;
+      for (const argStr of argStrs) {
+        const val = evaluateCssMathExpression(argStr, depth + 1);
+        if (val === null) return null;
+        if (val.unit !== "") {
+          if (commonUnit === null) commonUnit = val.unit;
+          else if (commonUnit !== val.unit) return null;
+        } else if (Math.abs(val.value) >= 1e-12) {
+          if (commonUnit === null) commonUnit = "";
+          else if (commonUnit !== "") return null;
+        }
+        evaluated.push(val);
+      }
+      const resolvedUnit = commonUnit ?? "";
+      if (fnName === "min") {
+        return {
+          value: Math.min(...evaluated.map((v) => v.value)),
+          unit: resolvedUnit,
+        };
+      }
+      if (fnName === "max") {
+        return {
+          value: Math.max(...evaluated.map((v) => v.value)),
+          unit: resolvedUnit,
+        };
+      }
+      const lo = evaluated[0]?.value ?? 0;
+      const mid = evaluated[1]?.value ?? 0;
+      const hi = evaluated[2]?.value ?? 0;
+      return {
+        value: Math.max(lo, Math.min(mid, hi)),
+        unit: resolvedUnit,
+      };
+    }
+    const numMatch =
+      /^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)([a-z%]*)/.exec(
+        input.slice(pos),
+      );
+    if (numMatch === null) return null;
+    const parsedNum = Number.parseFloat(numMatch[1] ?? "");
+    if (!Number.isFinite(parsedNum)) return null;
+    const rawUnit = numMatch[2] ?? "";
+    pos += numMatch[0].length;
+    return normalizeCssMathUnit(parsedNum, rawUnit);
+  };
+
+  const result = parseExpr();
+  skipWs();
+  if (result === null || pos !== input.length) return null;
+  return result;
+}
+
+function isZeroCssOffsetOrAngleToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (CSS_ZERO_ANGLE_OR_LENGTH_RE.test(trimmed)) return true;
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    const evaluated = evaluateCssMathExpression(trimmed);
+    return evaluated !== null && Math.abs(evaluated.value) < 1e-9;
+  }
+  return false;
+}
+
+function isCssUnitScaleToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("%")) {
+    const numStr = trimmed.slice(0, -1);
+    return (
+      CSS_STRICT_NUM_RE.test(numStr) &&
+      Math.abs(Number.parseFloat(numStr) - 100) < 1e-9
+    );
+  }
+  if (CSS_STRICT_NUM_RE.test(trimmed)) {
+    return Math.abs(Number.parseFloat(trimmed) - 1) < 1e-9;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    const evaluated = evaluateCssMathExpression(trimmed);
+    if (evaluated === null) return false;
+    if (evaluated.unit === "%") return Math.abs(evaluated.value - 100) < 1e-9;
+    return evaluated.unit === "" && Math.abs(evaluated.value - 1) < 1e-9;
+  }
+  return false;
+}
+
+function evaluateCssPlainNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (CSS_STRICT_NUM_RE.test(trimmed)) {
+    const num = Number.parseFloat(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(trimmed)) {
+    const evaluated = evaluateCssMathExpression(trimmed);
+    return evaluated !== null && evaluated.unit === "" ? evaluated.value : null;
+  }
+  return null;
+}
+
+function isIdentityTransformFn(name: string, rawArgs: string): boolean {
+  const args = splitTopLevelCommaArgs(rawArgs);
+  if (args.length === 0) return true;
+  if (
+    name === "translate" ||
+    name === "translatex" ||
+    name === "translatey" ||
+    name === "translatez" ||
+    name === "translate3d" ||
+    name === "rotate" ||
+    name === "rotatex" ||
+    name === "rotatey" ||
+    name === "rotatez" ||
+    name === "skew" ||
+    name === "skewx" ||
+    name === "skewy"
+  ) {
+    return args.every((arg) => isZeroCssOffsetOrAngleToken(arg));
+  }
+  if (name === "rotate3d") {
+    if (args.length !== 4) return false;
+    const angle = args[3];
+    if (angle !== undefined && isZeroCssOffsetOrAngleToken(angle)) {
+      return true;
+    }
+    const axis = args.slice(0, 3).map(evaluateCssPlainNumber);
+    return axis.every((coord) => coord !== null && Math.abs(coord) < 1e-9);
+  }
+  if (
+    name === "scale" ||
+    name === "scalex" ||
+    name === "scaley" ||
+    name === "scalez" ||
+    name === "scale3d"
+  ) {
+    return args.every((arg) => isCssUnitScaleToken(arg));
+  }
+  if (name === "matrix") {
+    if (args.length !== 6) return false;
+    const expected = [1, 0, 0, 1, 0, 0];
+    return args.every((arg, idx) => {
+      const num = evaluateCssPlainNumber(arg);
+      return num !== null && Math.abs(num - (expected[idx] ?? 0)) < 1e-9;
+    });
+  }
+  if (name === "matrix3d") {
+    if (args.length !== 16) return false;
+    const expected = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    return args.every((arg, idx) => {
+      const num = evaluateCssPlainNumber(arg);
+      return num !== null && Math.abs(num - (expected[idx] ?? 0)) < 1e-9;
+    });
+  }
+  if (name === "perspective") {
+    return args.length === 1 && args[0] === "none";
+  }
+  return false;
+}
+
+function isZeroOrAutoCssOffset(val: string): boolean {
+  if (CSS_NOOP_STYLE_KEYWORDS.has(val) || CSS_ZERO_OFFSET_RE.test(val)) {
+    return true;
+  }
+  if (/^(?:calc|min|max|clamp)\(/i.test(val)) {
+    const evaluated = evaluateCssMathExpression(val);
+    return evaluated !== null && Math.abs(evaluated.value) < 1e-9;
+  }
+  return false;
+}
+
+function parseCssTransformLengthPx(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (CSS_ZERO_ANGLE_OR_LENGTH_RE.test(trimmed)) return 0;
+  const evaluated = evaluateCssMathExpression(trimmed);
+  if (evaluated === null) return null;
+  if (evaluated.unit === "px") return evaluated.value;
+  if (evaluated.unit === "" && Math.abs(evaluated.value) < 1e-12) return 0;
+  return null;
+}
+
+function parseCssTransformAngleRad(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (CSS_ZERO_ANGLE_OR_LENGTH_RE.test(trimmed)) return 0;
+  const evaluated = evaluateCssMathExpression(trimmed);
+  if (evaluated === null) return null;
+  if (evaluated.unit === "deg") return (evaluated.value * Math.PI) / 180;
+  if (evaluated.unit === "" && Math.abs(evaluated.value) < 1e-12) return 0;
+  return null;
+}
+
+function parseCssTransformScaleNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  const evaluated = evaluateCssMathExpression(trimmed);
+  if (evaluated === null) return null;
+  if (evaluated.unit === "%") return evaluated.value / 100;
+  return evaluated.unit === "" ? evaluated.value : null;
+}
+
+function createIdentityMat4(): number[] {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+
+function multiplyMat4(a: readonly number[], b: readonly number[]): number[] {
+  const out = Array.from<number>({ length: 16 }).fill(0);
+  for (let row = 0; row < 4; row += 1) {
+    for (let col = 0; col < 4; col += 1) {
+      let sum = 0;
+      for (let k = 0; k < 4; k += 1) {
+        sum += (a[row * 4 + k] ?? 0) * (b[k * 4 + col] ?? 0);
+      }
+      out[row * 4 + col] = sum;
+    }
+  }
+  return out;
+}
+
+function isIdentityMat4(m: readonly number[]): boolean {
+  const expected = createIdentityMat4();
+  for (let i = 0; i < 16; i += 1) {
+    if (Math.abs((m[i] ?? 0) - (expected[i] ?? 0)) > 1e-5) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildTransformFnMat4(name: string, rawArgs: string): number[] | null {
+  const args = splitTopLevelCommaArgs(rawArgs);
+  if (args.length === 0) return createIdentityMat4();
+  const m = createIdentityMat4();
+  switch (name) {
+    case "translate": {
+      if (args.length < 1 || args.length > 2) return null;
+      const tx = parseCssTransformLengthPx(args[0] ?? "");
+      const ty =
+        args.length === 2 ? parseCssTransformLengthPx(args[1] ?? "") : 0;
+      if (tx === null || ty === null) return null;
+      m[3] = tx;
+      m[7] = ty;
+      return m;
+    }
+    case "translatex": {
+      if (args.length !== 1) return null;
+      const tx = parseCssTransformLengthPx(args[0] ?? "");
+      if (tx === null) return null;
+      m[3] = tx;
+      return m;
+    }
+    case "translatey": {
+      if (args.length !== 1) return null;
+      const ty = parseCssTransformLengthPx(args[0] ?? "");
+      if (ty === null) return null;
+      m[7] = ty;
+      return m;
+    }
+    case "translatez": {
+      if (args.length !== 1) return null;
+      const tz = parseCssTransformLengthPx(args[0] ?? "");
+      if (tz === null) return null;
+      m[11] = tz;
+      return m;
+    }
+    case "translate3d": {
+      if (args.length !== 3) return null;
+      const tx = parseCssTransformLengthPx(args[0] ?? "");
+      const ty = parseCssTransformLengthPx(args[1] ?? "");
+      const tz = parseCssTransformLengthPx(args[2] ?? "");
+      if (tx === null || ty === null || tz === null) return null;
+      m[3] = tx;
+      m[7] = ty;
+      m[11] = tz;
+      return m;
+    }
+    case "scale": {
+      if (args.length < 1 || args.length > 2) return null;
+      const sx = parseCssTransformScaleNumber(args[0] ?? "");
+      const sy =
+        args.length === 2 ? parseCssTransformScaleNumber(args[1] ?? "") : sx;
+      if (sx === null || sy === null) return null;
+      m[0] = sx;
+      m[5] = sy;
+      return m;
+    }
+    case "scalex": {
+      if (args.length !== 1) return null;
+      const sx = parseCssTransformScaleNumber(args[0] ?? "");
+      if (sx === null) return null;
+      m[0] = sx;
+      return m;
+    }
+    case "scaley": {
+      if (args.length !== 1) return null;
+      const sy = parseCssTransformScaleNumber(args[0] ?? "");
+      if (sy === null) return null;
+      m[5] = sy;
+      return m;
+    }
+    case "scalez": {
+      if (args.length !== 1) return null;
+      const sz = parseCssTransformScaleNumber(args[0] ?? "");
+      if (sz === null) return null;
+      m[10] = sz;
+      return m;
+    }
+    case "scale3d": {
+      if (args.length !== 3) return null;
+      const sx = parseCssTransformScaleNumber(args[0] ?? "");
+      const sy = parseCssTransformScaleNumber(args[1] ?? "");
+      const sz = parseCssTransformScaleNumber(args[2] ?? "");
+      if (sx === null || sy === null || sz === null) return null;
+      m[0] = sx;
+      m[5] = sy;
+      m[10] = sz;
+      return m;
+    }
+    case "rotate":
+    case "rotatez": {
+      if (args.length !== 1) return null;
+      const rad = parseCssTransformAngleRad(args[0] ?? "");
+      if (rad === null) return null;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      m[0] = c;
+      m[1] = -s;
+      m[4] = s;
+      m[5] = c;
+      return m;
+    }
+    case "rotatex": {
+      if (args.length !== 1) return null;
+      const rad = parseCssTransformAngleRad(args[0] ?? "");
+      if (rad === null) return null;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      m[5] = c;
+      m[6] = -s;
+      m[9] = s;
+      m[10] = c;
+      return m;
+    }
+    case "rotatey": {
+      if (args.length !== 1) return null;
+      const rad = parseCssTransformAngleRad(args[0] ?? "");
+      if (rad === null) return null;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      m[0] = c;
+      m[2] = s;
+      m[8] = -s;
+      m[10] = c;
+      return m;
+    }
+    case "rotate3d": {
+      if (args.length !== 4) return null;
+      const x = evaluateCssPlainNumber(args[0] ?? "");
+      const y = evaluateCssPlainNumber(args[1] ?? "");
+      const z = evaluateCssPlainNumber(args[2] ?? "");
+      const rad = parseCssTransformAngleRad(args[3] ?? "");
+      if (x === null || y === null || z === null || rad === null) return null;
+      const norm = Math.hypot(x, y, z);
+      if (norm < 1e-12) return m;
+      const ux = x / norm;
+      const uy = y / norm;
+      const uz = z / norm;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      const t = 1 - c;
+      m[0] = t * ux * ux + c;
+      m[1] = t * ux * uy - s * uz;
+      m[2] = t * ux * uz + s * uy;
+      m[4] = t * ux * uy + s * uz;
+      m[5] = t * uy * uy + c;
+      m[6] = t * uy * uz - s * ux;
+      m[8] = t * ux * uz - s * uy;
+      m[9] = t * uy * uz + s * ux;
+      m[10] = t * uz * uz + c;
+      return m;
+    }
+    case "skew": {
+      if (args.length < 1 || args.length > 2) return null;
+      const ax = parseCssTransformAngleRad(args[0] ?? "");
+      const ay =
+        args.length === 2 ? parseCssTransformAngleRad(args[1] ?? "") : 0;
+      if (ax === null || ay === null) return null;
+      m[1] = Math.tan(ax);
+      m[4] = Math.tan(ay);
+      return m;
+    }
+    case "skewx": {
+      if (args.length !== 1) return null;
+      const ax = parseCssTransformAngleRad(args[0] ?? "");
+      if (ax === null) return null;
+      m[1] = Math.tan(ax);
+      return m;
+    }
+    case "skewy": {
+      if (args.length !== 1) return null;
+      const ay = parseCssTransformAngleRad(args[0] ?? "");
+      if (ay === null) return null;
+      m[4] = Math.tan(ay);
+      return m;
+    }
+    case "matrix": {
+      if (args.length !== 6) return null;
+      const nums = args.map(evaluateCssPlainNumber);
+      if (nums.some((n) => n === null)) return null;
+      m[0] = nums[0] ?? 1;
+      m[1] = nums[2] ?? 0;
+      m[3] = nums[4] ?? 0;
+      m[4] = nums[1] ?? 0;
+      m[5] = nums[3] ?? 1;
+      m[7] = nums[5] ?? 0;
+      return m;
+    }
+    case "matrix3d": {
+      if (args.length !== 16) return null;
+      const nums = args.map(evaluateCssPlainNumber);
+      if (nums.some((n) => n === null)) return null;
+      for (let row = 0; row < 4; row += 1) {
+        for (let col = 0; col < 4; col += 1) {
+          m[row * 4 + col] = nums[col * 4 + row] ?? 0;
+        }
+      }
+      return m;
+    }
+    case "perspective": {
+      if (args.length !== 1) return null;
+      if ((args[0] ?? "").trim().toLowerCase() === "none") return m;
+      const d = parseCssTransformLengthPx(args[0] ?? "");
+      if (d === null || d <= 0) return null;
+      m[14] = -1 / d;
+      return m;
+    }
+    default:
+      return null;
+  }
+}
+
+function isCancellingPureTranslationChain(
+  fns: readonly { readonly name: string; readonly inner: string }[],
+): boolean {
+  const xByUnit = new Map<string, number>();
+  const yByUnit = new Map<string, number>();
+  const zByUnit = new Map<string, number>();
+  const addAxis = (map: Map<string, number>, rawArg: string): boolean => {
+    const val = evaluateCssMathExpression(rawArg);
+    if (val === null) return false;
+    if (Math.abs(val.value) < 1e-12) return true;
+    map.set(val.unit, (map.get(val.unit) ?? 0) + val.value);
+    return true;
+  };
+  for (const fn of fns) {
+    if (isIdentityTransformFn(fn.name, fn.inner)) continue;
+    const args = splitTopLevelCommaArgs(fn.inner);
+    if (fn.name === "translate") {
+      if (args.length < 1 || args.length > 2) return false;
+      if (!addAxis(xByUnit, args[0] ?? "")) return false;
+      if (args.length === 2 && !addAxis(yByUnit, args[1] ?? "")) return false;
+    } else if (fn.name === "translatex") {
+      if (args.length !== 1 || !addAxis(xByUnit, args[0] ?? "")) return false;
+    } else if (fn.name === "translatey") {
+      if (args.length !== 1 || !addAxis(yByUnit, args[0] ?? "")) return false;
+    } else if (fn.name === "translatez") {
+      if (args.length !== 1 || !addAxis(zByUnit, args[0] ?? "")) return false;
+    } else if (fn.name === "translate3d") {
+      if (
+        args.length !== 3 ||
+        !addAxis(xByUnit, args[0] ?? "") ||
+        !addAxis(yByUnit, args[1] ?? "") ||
+        !addAxis(zByUnit, args[2] ?? "")
+      ) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  for (const axisMap of [xByUnit, yByUnit, zByUnit]) {
+    for (const total of axisMap.values()) {
+      if (Math.abs(total) > 1e-5) return false;
+    }
+  }
+  return true;
+}
+
+function isNoopTransformValue(rawTransform: string): boolean {
+  const trimmed = rawTransform.trim().toLowerCase();
+  if (trimmed.length === 0 || CSS_NOOP_STYLE_KEYWORDS.has(trimmed)) {
+    return true;
+  }
+  let pos = 0;
+  const fns: { readonly name: string; readonly inner: string }[] = [];
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && /\s/.test(trimmed[pos] ?? "")) {
+      pos += 1;
+    }
+    if (pos >= trimmed.length) break;
+    const rest = trimmed.slice(pos);
+    const fnMatch = /^([a-z][a-z0-9-]*)\(/.exec(rest);
+    if (fnMatch === null) return true;
+    const fnName = fnMatch[1] ?? "";
+    if (!CSS_VALID_TRANSFORM_FN_NAMES.has(fnName)) return true;
+    const openIdx = pos + fnMatch[0].length - 1;
+    let depth = 0;
+    let endIdx = -1;
+    for (let i = openIdx; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx === -1) return true;
+    fns.push({ name: fnName, inner: trimmed.slice(openIdx + 1, endIdx) });
+    pos = endIdx + 1;
+  }
+  if (fns.length === 0) return true;
+  if (fns.every((fn) => isIdentityTransformFn(fn.name, fn.inner))) {
+    return true;
+  }
+  let composed = createIdentityMat4();
+  let allDeterministicPx = true;
+  for (const fn of fns) {
+    const fnMat = buildTransformFnMat4(fn.name, fn.inner);
+    if (fnMat === null) {
+      allDeterministicPx = false;
+      break;
+    }
+    composed = multiplyMat4(composed, fnMat);
+  }
+  if (allDeterministicPx) {
+    return isIdentityMat4(composed);
+  }
+  return isCancellingPureTranslationChain(fns);
+}
+
+function inspectEffectiveOverlayPositionStyle(
+  el: CleanupDomElement,
+  positionSheet: ParsedSvgStylesheet | null,
+): boolean {
+  if (positionSheet === null) return false;
+  const layout = resolveElementOverlayLayout(el, positionSheet);
+  if (layout.display === "contents") {
+    return false;
+  }
+  const hasActiveTransform =
+    layout.transformable &&
+    layout.transform !== "none" &&
+    !isNoopTransformValue(layout.transform);
+  if (layout.position === "static") {
+    return hasActiveTransform;
+  }
+  if (
+    layout.position === "absolute" ||
+    layout.position === "fixed" ||
+    hasActiveTransform
+  ) {
+    return true;
+  }
+  if (layout.position === "relative") {
+    const sides = mapLogicalInsetSides(
+      layout.containingBlockWritingMode,
+      layout.containingBlockDirection,
+    );
+    const blockOffset =
+      layout[sides.blockStart] !== "auto"
+        ? layout[sides.blockStart]
+        : layout[sides.blockEnd];
+    const inlineOffset =
+      layout[sides.inlineStart] !== "auto"
+        ? layout[sides.inlineStart]
+        : layout[sides.inlineEnd];
+    return (
+      !isZeroOrAutoCssOffset(blockOffset) ||
+      !isZeroOrAutoCssOffset(inlineOffset)
+    );
+  }
+  return false;
+}
+
+const SHARE_DL_LABELS = new Set([
+  "share",
+  "share this",
+  "share this post",
+  "share this article",
+  "share on",
+  "copy link",
+]);
+
+const AUTHOR_DL_LABELS = new Set([
+  "author",
+  "authors",
+  "by",
+  "written by",
+  "byline",
+]);
+
+const DATE_DL_LABELS = new Set([
+  "date",
+  "published",
+  "published on",
+  "publish date",
+  "updated",
+  "updated on",
+  "last updated",
+  "posted",
+  "posted on",
+]);
+
+const METADATA_TRAILING_ABBREV_RE =
+  /(?:^|\s)(?:jr|sr|inc|ltd|llc|corp|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|min|mins|sec|secs|est|edt|pst|pdt|cst|cdt|mst|mdt|utc|gmt)\.$/i;
+
+const METADATA_DL_LABELS = new Set([
+  ...AUTHOR_DL_LABELS,
+  ...SHARE_DL_LABELS,
+  "date",
+  "published",
+  "published on",
+  "publish date",
+  "updated",
+  "updated on",
+  "last updated",
+  "posted",
+  "posted on",
+  "posted in",
+  "category",
+  "categories",
+  "topic",
+  "topics",
+  "tag",
+  "tags",
+  "section",
+  "filed under",
+  "reading time",
+  "read time",
+  "time to read",
+  "min read",
+]);
+
+const SHARE_INTENT_HOST_PATH_PREFIXES: readonly (readonly [
+  readonly string[],
+  readonly string[],
+])[] = [
+  [
+    [
+      "x.com",
+      "www.x.com",
+      "twitter.com",
+      "www.twitter.com",
+      "mobile.twitter.com",
+    ],
+    ["/intent/"],
+  ],
+  [["linkedin.com", "www.linkedin.com"], ["/sharing/"]],
+  [["facebook.com", "www.facebook.com", "m.facebook.com"], ["/sharer"]],
+  [["reddit.com", "www.reddit.com", "old.reddit.com"], ["/submit"]],
+  [["news.ycombinator.com"], ["/submit"]],
+  [["bsky.app"], ["/intent/compose"]],
+  [["threads.net", "www.threads.net"], ["/intent/post"]],
+];
+
+function isShareIntentHref(rawHref: string): boolean {
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0) return false;
+  if (/^mailto:\?(?:.*&)?(?:subject|body)=/i.test(trimmed)) {
+    return true;
+  }
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("//")) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed.startsWith("//") ? `https:${trimmed}` : trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+  for (const [hosts, prefixes] of SHARE_INTENT_HOST_PATH_PREFIXES) {
+    if (!hosts.includes(host)) continue;
+    for (const prefix of prefixes) {
+      if (pathname.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const SHARE_CONTROL_ACTION_RE =
+  /^\s*(?:(?:share(?:\s+(?:this(?:\s+(?:article|post|page|story|link))?|article|post|page|story|link|it|via\s+[a-z0-9.+-]+|on\s+[a-z0-9.+-]+|to\s+[a-z0-9.+-]+))?)|(?:copy(?:\s+(?:this\s+)?(?:article\s+|post\s+|page\s+)?(?:link|url|permalink))|copied(?:\s+(?:link|url))?)|(?:tweet(?:\s+this)?)|(?:post\s+(?:this\s+)?to\s+[a-z0-9.+-]+)|(?:email\s+(?:this\s+)?(?:article|post|page|link)))\s*$/i;
+
+const SHARE_PLATFORM_LABEL_RE =
+  /^\s*(?:x|twitter|linkedin|facebook|reddit|bluesky|threads|hacker\s*news|hn|email|mail|copy|link)\s*$/i;
+
+interface CleanupDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly textContent?: string | null;
+  readonly tagName?: string;
+  readonly childNodes?: Iterable<CleanupDomNode>;
+  getAttribute?(name: string): string | null;
+  getAttributeNames?(): readonly string[];
+}
+
+interface CleanupDomElement extends CssDomElement {
+  readonly nodeType: number;
+  readonly childNodes: Iterable<CleanupDomNode>;
+  readonly children: Iterable<CleanupDomElement>;
+  readonly parentElement: CleanupDomElement | null;
+  querySelector(selector: string): CleanupDomElement | null;
+  querySelectorAll(selector: string): Iterable<CleanupDomElement>;
+}
+
+interface CleanupDomDocument extends CssDomDocument {
+  readonly documentElement: CleanupDomElement | null;
+  querySelector(selector: string): CleanupDomElement | null;
+  querySelectorAll(selector: string): Iterable<CleanupDomElement>;
+}
+
+function hasDirectNonWhitespaceText(el: CleanupDomElement): boolean {
+  for (const child of el.childNodes) {
+    if (child.nodeType === 3 && (child.nodeValue ?? "").trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isShortOverlayLabelText(text: string): boolean {
+  if (text.length === 0 || text.length > 40) return false;
+  if (/[.!?:;]$/.test(text)) return false;
+  const words = text.split(/\s+/).filter((word) => word.length > 0);
+  if (words.length > 4) return false;
+  return true;
+}
+
+function hasSemanticAriaRole(el: CleanupDomElement): boolean {
+  if (el.getAttribute("aria-hidden") === "true") return false;
+  const rawRole = (el.getAttribute("role") ?? "").trim().toLowerCase();
+  if (rawRole.length === 0) return false;
+  const tokens = rawRole.split(/\s+/).filter((tok) => tok.length > 0);
+  return tokens.some((tok) => tok !== "presentation" && tok !== "none");
+}
+
+function collectAriaReferenceIds(
+  elements: readonly CleanupDomElement[],
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const el of elements) {
+    for (const attr of ["aria-labelledby", "aria-describedby"]) {
+      const raw = el.getAttribute(attr);
+      if (raw === null || raw.trim().length === 0) continue;
+      for (const token of raw.trim().split(/\s+/)) {
+        if (token.length > 0) ids.add(token);
+      }
+    }
+  }
+  return ids;
+}
+
+function containsReferencedElementId(
+  el: CleanupDomElement,
+  referencedIds: ReadonlySet<string>,
+): boolean {
+  if (referencedIds.size === 0) return false;
+  const ownId = el.getAttribute("id");
+  if (ownId !== null && referencedIds.has(ownId)) return true;
+  for (const desc of el.querySelectorAll("[id]")) {
+    const descId = desc.getAttribute("id");
+    if (descId !== null && referencedIds.has(descId)) return true;
+  }
+  return false;
+}
+
+function isDecorativeCanvasOverlayContainer(
+  el: CleanupDomElement,
+  positionSheet: ParsedSvgStylesheet | null,
+): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag !== "div" && tag !== "span") {
+    return false;
+  }
+  if (hasSemanticAriaRole(el)) {
+    return false;
+  }
+  if (el.querySelector(CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS) !== null) {
+    return false;
+  }
+  const ariaHidden = el.getAttribute("aria-hidden") === "true";
+  const selfPositioned = inspectEffectiveOverlayPositionStyle(
+    el,
+    positionSheet,
+  );
+  const descendants = [...el.querySelectorAll("*")];
+  if (descendants.length === 0) {
+    const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+    return isShortOverlayLabelText(text) && (ariaHidden || selfPositioned);
+  }
+  if (!ariaHidden && hasDirectNonWhitespaceText(el)) {
+    return false;
+  }
+  const leafTexts: string[] = [];
+  let hasNormalFlowVisibleLeaf = false;
+  let hasPositionedOrHiddenLeaf = false;
+  const walkChildren = (
+    parent: CleanupDomElement,
+    inPositioned: boolean,
+    inHidden: boolean,
+  ): boolean => {
+    for (const child of parent.children) {
+      if (!CANVAS_OVERLAY_ALLOWED_CHILD_TAGS.has(child.tagName.toLowerCase())) {
+        return false;
+      }
+      const childHidden =
+        inHidden || child.getAttribute("aria-hidden") === "true";
+      if (!childHidden && hasSemanticAriaRole(child)) {
+        return false;
+      }
+      const childPositioned =
+        inPositioned ||
+        inspectEffectiveOverlayPositionStyle(child, positionSheet);
+      const grandChildren = [...child.children];
+      if (grandChildren.length > 0) {
+        if (!childHidden && hasDirectNonWhitespaceText(child)) {
+          return false;
+        }
+        if (!walkChildren(child, childPositioned, childHidden)) {
+          return false;
+        }
+        continue;
+      }
+      const text = (child.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (text.length > 0) {
+        leafTexts.push(text);
+        if (childPositioned || childHidden) {
+          hasPositionedOrHiddenLeaf = true;
+        } else {
+          hasNormalFlowVisibleLeaf = true;
+        }
+      }
+    }
+    return true;
+  };
+  if (!walkChildren(el, selfPositioned, ariaHidden)) {
+    return false;
+  }
+  if (leafTexts.length === 0) {
+    return false;
+  }
+  const totalChars = leafTexts.reduce((sum, text) => sum + text.length, 0);
+  if (totalChars > 240) {
+    return false;
+  }
+  for (const text of leafTexts) {
+    if (!isShortOverlayLabelText(text)) return false;
+  }
+  if (ariaHidden || selfPositioned) {
+    return true;
+  }
+  return !hasNormalFlowVisibleLeaf && hasPositionedOrHiddenLeaf;
+}
+
+function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {
+  const canvases = [...document.querySelectorAll("canvas")];
+  let positionSheet: ParsedSvgStylesheet | null | undefined;
+  const getPositionSheet = (): ParsedSvgStylesheet | null => {
+    if (positionSheet === undefined) {
+      positionSheet = parsePagePositionStylesheet(document);
+    }
+    return positionSheet;
+  };
+  const toRemove = new Set<CleanupDomElement>();
+  for (const canvas of canvases) {
+    if (canvas.getAttribute("aria-hidden") !== "true") continue;
+    let subject: CleanupDomElement = canvas;
+    let host = canvas.parentElement;
+    if (host === null) continue;
+    const hostTag = host.tagName.toLowerCase();
+    if (CANVAS_OVERLAY_SKIP_PARENTS.has(hostTag)) continue;
+    if (
+      (hostTag === "div" || hostTag === "span") &&
+      [...host.children].length === 1 &&
+      (host.textContent ?? "").trim().length === 0 &&
+      host.parentElement !== null &&
+      !CANVAS_OVERLAY_SKIP_PARENTS.has(host.parentElement.tagName.toLowerCase())
+    ) {
+      subject = host;
+      host = host.parentElement;
+    }
+    const referencedIds = collectAriaReferenceIds([host, canvas]);
+    const siblings = [...host.children];
+    for (const sibling of siblings) {
+      if (sibling === subject) continue;
+      if (sibling.tagName.toLowerCase() === "canvas") continue;
+      if (containsReferencedElementId(sibling, referencedIds)) continue;
+      if (isDecorativeCanvasOverlayContainer(sibling, getPositionSheet())) {
+        toRemove.add(sibling);
+      }
+    }
+  }
+  for (const overlay of toRemove) {
+    overlay.remove();
+  }
+  return toRemove.size > 0;
+}
+
+function normalizeDlLabel(dt: CleanupDomElement): string {
+  return (dt.textContent ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+    .replace(/:$/, "")
+    .trim();
+}
+
+function hasShareDataAttribute(el: CleanupDomNode): boolean {
+  const names = el.getAttributeNames?.() ?? [];
+  for (const name of names) {
+    if (/^data-.*share/i.test(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectVisibleControlText(el: CleanupDomNode): string {
+  let text = "";
+  const walk = (node: CleanupDomNode): void => {
+    if (node.nodeType === 3) {
+      text += node.nodeValue ?? "";
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node.tagName ?? "").toLowerCase();
+    if (
+      tag === "svg" ||
+      node.getAttribute?.("aria-hidden") === "true" ||
+      (node.getAttribute?.("hidden") !== null &&
+        node.getAttribute?.("hidden") !== undefined)
+    ) {
+      return;
+    }
+    if (node.childNodes !== undefined) {
+      for (const child of node.childNodes) {
+        walk(child);
+      }
+    }
+  };
+  walk(el);
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function isShareElement(
+  el: CleanupDomNode,
+  withinShareContext: boolean,
+): boolean {
+  if (el.nodeType !== 1) return false;
+  const tag = (el.tagName ?? "").toLowerCase();
+  const role = (el.getAttribute?.("role") ?? "").trim().toLowerCase();
+  const ariaLabel = (el.getAttribute?.("aria-label") ?? "").trim();
+  const titleAttr = (el.getAttribute?.("title") ?? "").trim();
+  const isButtonControl =
+    tag === "button" ||
+    role === "button" ||
+    (tag === "input" &&
+      /^(?:button|submit)$/i.test(el.getAttribute?.("type") ?? ""));
+  const isLinkControl = tag === "a" || role === "link";
+  if (!isButtonControl && !isLinkControl) {
+    return false;
+  }
+
+  const visibleText =
+    tag === "input"
+      ? (el.getAttribute?.("value") ?? "").trim()
+      : collectVisibleControlText(el);
+
+  if (tag === "a") {
+    const href = (el.getAttribute?.("href") ?? "").trim();
+    if (isShareIntentHref(href)) {
+      return (
+        visibleText.length === 0 ||
+        SHARE_CONTROL_ACTION_RE.test(visibleText) ||
+        SHARE_PLATFORM_LABEL_RE.test(visibleText)
+      );
+    }
+    const isActionHref =
+      href.length === 0 ||
+      href === "#" ||
+      href.toLowerCase().startsWith("javascript:");
+    if (!isActionHref && !hasShareDataAttribute(el)) {
+      return false;
+    }
+  }
+
+  const hasShareLabel =
+    SHARE_CONTROL_ACTION_RE.test(ariaLabel) ||
+    SHARE_CONTROL_ACTION_RE.test(titleAttr) ||
+    hasShareDataAttribute(el);
+
+  if (visibleText.length === 0) {
+    if (hasShareLabel) return true;
+    return (
+      withinShareContext && ariaLabel.length === 0 && titleAttr.length === 0
+    );
+  }
+  if (SHARE_CONTROL_ACTION_RE.test(visibleText)) {
+    return true;
+  }
+  if (withinShareContext && SHARE_PLATFORM_LABEL_RE.test(visibleText)) {
+    return true;
+  }
+  return false;
+}
+
+function parsePositiveHtmlDimension(
+  raw: string | null | undefined,
+): number | null {
+  if (raw === null || raw === undefined) return null;
+  const match = /^\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*$/i.exec(raw);
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function parseInlineCssPxLength(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "0") return 0;
+  const match =
+    /^((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(px|rem|em|pt|pc|cm|mm|in|q)$/i.exec(
+      trimmed,
+    );
+  if (match === null) return null;
+  const num = Number.parseFloat(match[1] ?? "");
+  if (!Number.isFinite(num) || num < 0) return null;
+  const unit = (match[2] ?? "px").toLowerCase();
+  if (unit === "rem" || unit === "em") return num * 16;
+  if (unit === "pt") return num * (4 / 3);
+  if (unit === "pc") return num * 16;
+  if (unit === "in") return num * 96;
+  if (unit === "cm") return num * (96 / 2.54);
+  if (unit === "mm") return num * (96 / 25.4);
+  if (unit === "q") return num * (96 / 101.6);
+  return num;
+}
+
+function isTinyIconOrAvatarMediaNode(
+  node: CleanupDomNode,
+  tag: string,
+): boolean {
+  if (tag !== "img" && tag !== "svg") return false;
+  const maxDim = tag === "svg" ? 32 : 48;
+  let width = parsePositiveHtmlDimension(node.getAttribute?.("width"));
+  let height = parsePositiveHtmlDimension(node.getAttribute?.("height"));
+
+  const rawStyle = node.getAttribute?.("style") ?? "";
+  if (rawStyle.trim().length > 0) {
+    const decls = splitInlineCssDeclarations(rawStyle);
+    let writingMode = "horizontal-tb";
+    let writingModeImportant = false;
+    for (const decl of decls) {
+      if (decl.name !== "writing-mode") continue;
+      if (writingModeImportant && !decl.important) continue;
+      writingMode = decl.value.toLowerCase();
+      writingModeImportant = decl.important;
+    }
+    const isVertical =
+      writingMode === "vertical-rl" ||
+      writingMode === "vertical-lr" ||
+      writingMode === "sideways-rl" ||
+      writingMode === "sideways-lr";
+
+    const canonicalizeSizeProp = (name: string): string => {
+      if (name === "inline-size") return isVertical ? "height" : "width";
+      if (name === "block-size") return isVertical ? "width" : "height";
+      if (name === "min-inline-size") {
+        return isVertical ? "min-height" : "min-width";
+      }
+      if (name === "min-block-size") {
+        return isVertical ? "min-width" : "min-height";
+      }
+      return name;
+    };
+
+    const effective = new Map<
+      string,
+      { readonly value: string; readonly important: boolean }
+    >();
+    for (const decl of decls) {
+      const prop = canonicalizeSizeProp(decl.name);
+      const prev = effective.get(prop);
+      if (prev !== undefined && prev.important && !decl.important) {
+        continue;
+      }
+      effective.set(prop, {
+        value: decl.value.toLowerCase(),
+        important: decl.important,
+      });
+    }
+    const cssWidthVal = effective.get("width")?.value;
+    if (cssWidthVal !== undefined) {
+      const px = parseInlineCssPxLength(cssWidthVal);
+      if (px === null || px > maxDim) return false;
+      width = px;
+    }
+    const cssHeightVal = effective.get("height")?.value;
+    if (cssHeightVal !== undefined) {
+      const px = parseInlineCssPxLength(cssHeightVal);
+      if (px === null || px > maxDim) return false;
+      height = px;
+    }
+    for (const minProp of ["min-width", "min-height"]) {
+      const minVal = effective.get(minProp)?.value;
+      if (
+        minVal === undefined ||
+        minVal === "0" ||
+        CSS_NOOP_STYLE_KEYWORDS.has(minVal)
+      ) {
+        continue;
+      }
+      const px = parseInlineCssPxLength(minVal);
+      if (px === null || px > maxDim) return false;
+    }
+  }
+
+  if (
+    width !== null &&
+    height !== null &&
+    width > 0 &&
+    height > 0 &&
+    width <= maxDim &&
+    height <= maxDim
+  ) {
+    return true;
+  }
+  if (tag === "svg" && width === null && height === null) {
+    const viewBox = (node.getAttribute?.("viewBox") ?? "").trim();
+    const vbMatch =
+      /^-?[0-9.]+[\s,]+-?[0-9.]+[\s,]+([0-9]+(?:\.[0-9]+)?)[\s,]+([0-9]+(?:\.[0-9]+)?)$/.exec(
+        viewBox,
+      );
+    if (vbMatch !== null) {
+      const vbW = Number.parseFloat(vbMatch[1] ?? "");
+      const vbH = Number.parseFloat(vbMatch[2] ?? "");
+      if (vbW > 0 && vbH > 0 && vbW <= maxDim && vbH <= maxDim) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const DD_VISIBLE_MEDIA_TAGS = new Set([
+  "img",
+  "picture",
+  "video",
+  "audio",
+  "svg",
+  "iframe",
+  "embed",
+  "object",
+  "canvas",
+  "math",
+]);
+
+function inspectDdContent(
+  dd: CleanupDomElement,
+  withinShareLabel: boolean,
+): {
+  readonly nonShareText: string;
+  readonly visibleText: string;
+  readonly hasShareSignal: boolean;
+  readonly hasVisibleMedia: boolean;
+  readonly hasSubstantiveMedia: boolean;
+} {
+  let nonShareText = "";
+  let visibleText = "";
+  let hasShareSignal = false;
+  let hasVisibleMedia = false;
+  let hasSubstantiveMedia = false;
+
+  const walk = (
+    node: CleanupDomNode,
+    insideHidden: boolean,
+    insideShare: boolean,
+    inShareContainer: boolean,
+  ): void => {
+    if (node.nodeType === 3) {
+      const value = node.nodeValue ?? "";
+      if (!insideHidden) {
+        visibleText += value;
+        if (!insideShare) {
+          nonShareText += value;
+        }
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node.tagName ?? "").toLowerCase();
+    const ariaHidden = node.getAttribute?.("aria-hidden") === "true";
+    const hiddenAttr =
+      node.getAttribute?.("hidden") !== null &&
+      node.getAttribute?.("hidden") !== undefined;
+    const elementHidden = insideHidden || ariaHidden || hiddenAttr;
+    const nextHidden = elementHidden || tag === "svg";
+    const nextShareContainer =
+      inShareContainer ||
+      hasShareDataAttribute(node) ||
+      SHARE_CONTROL_ACTION_RE.test(
+        (node.getAttribute?.("aria-label") ?? "").trim(),
+      );
+    const shareNode = isShareElement(
+      node,
+      insideShare || withinShareLabel || nextShareContainer,
+    );
+    if (shareNode) {
+      hasShareSignal = true;
+    }
+    const nextShare = insideShare || shareNode;
+    if (!elementHidden && !nextShare && DD_VISIBLE_MEDIA_TAGS.has(tag)) {
+      hasVisibleMedia = true;
+      if (!isTinyIconOrAvatarMediaNode(node, tag)) {
+        hasSubstantiveMedia = true;
+      }
+    }
+    if (node.childNodes !== undefined) {
+      for (const child of node.childNodes) {
+        walk(child, nextHidden, nextShare, nextShareContainer);
+      }
+    }
+  };
+
+  walk(dd, false, false, false);
+  return {
+    nonShareText: nonShareText.replace(/\s+/g, " ").trim(),
+    visibleText: visibleText.replace(/\s+/g, " ").trim(),
+    hasShareSignal,
+    hasVisibleMedia,
+    hasSubstantiveMedia,
+  };
+}
+
+function isShareControlDd(
+  dd: CleanupDomElement,
+  withinShareLabel: boolean,
+): boolean {
+  const info = inspectDdContent(dd, withinShareLabel);
+  return (
+    info.hasShareSignal &&
+    info.nonShareText.length === 0 &&
+    !info.hasVisibleMedia
+  );
+}
+
+function isEmptyDd(dd: CleanupDomElement): boolean {
+  const info = inspectDdContent(dd, false);
+  return (
+    info.visibleText.length === 0 &&
+    !info.hasVisibleMedia &&
+    !info.hasShareSignal
+  );
+}
+
+const DATE_VALUE_TEXT_RE =
+  /^\s*(?:(?:published|updated|posted|edited|modified|created|last\s+updated)(?:\s+on)?[:\s]+)?(?:(?:mon|tue(?:s)?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\.?,?\s+)?(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)?\d{2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:\d{1,2}(?:st|nd|rd|th)?(?:,?\s+(?:19|20)\d{2})?|(?:19|20)\d{2})|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:,?\s+(?:19|20)\d{2})?|today|yesterday|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)(?:(?:[T\s,]+|\s+at\s+)\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT|[A-Z]{2,4}T))?)?\s*$/i;
+
+const AUTHOR_HANDLE_RE = /^@[\p{L}\p{N}._-]{2,}$/u;
+const AUTHOR_SINGLE_LINKED_NAME_RE = /^[\p{Lu}][\p{Ll}'’.-]+$/u;
+const AUTHOR_INITIAL_TOKEN_RE = /^[\p{Lu}]\.?$/u;
+const AUTHOR_PROPER_WORD_RE = /^[\p{Lu}][\p{L}'’.-]*\p{Ll}[\p{L}'’.-]*$/u;
+const TECHNICAL_MARKUP_SELECTOR = "code, kbd, samp, var, dfn";
+
+const AUTHOR_NAME_PARTICLES = new Set([
+  "de",
+  "da",
+  "del",
+  "della",
+  "der",
+  "van",
+  "von",
+  "la",
+  "le",
+  "di",
+  "du",
+  "al",
+  "el",
+  "bin",
+  "ibn",
+  "of",
+  "the",
+  "and",
+  "&",
+  "by",
+]);
+
+function isLikelyDateMetadataText(text: string): boolean {
+  return DATE_VALUE_TEXT_RE.test(text);
+}
+
+function isLikelyAuthorMetadataDd(
+  dd: CleanupDomElement,
+  visibleText: string,
+): boolean {
+  const tokens = visibleText
+    .split(/[\s,;|]+/)
+    .map((tok) => tok.trim())
+    .filter((tok) => tok.length > 0);
+  if (tokens.length === 0 || tokens.length > 6) return false;
+  if (tokens.length === 1) {
+    const only = tokens[0] ?? "";
+    if (AUTHOR_HANDLE_RE.test(only)) {
+      return true;
+    }
+    return (
+      dd.querySelector("a[href]") !== null &&
+      AUTHOR_SINGLE_LINKED_NAME_RE.test(only)
+    );
+  }
+  let sawNamedWord = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] ?? "";
+    const lower = tok.toLowerCase();
+    if (AUTHOR_HANDLE_RE.test(tok) || AUTHOR_PROPER_WORD_RE.test(tok)) {
+      sawNamedWord = true;
+      continue;
+    }
+    if (AUTHOR_INITIAL_TOKEN_RE.test(tok)) {
+      continue;
+    }
+    if (i > 0 && i < tokens.length - 1 && AUTHOR_NAME_PARTICLES.has(lower)) {
+      continue;
+    }
+    if (i === tokens.length - 1 && /^(?:jr|sr|ii|iii|iv)\.?$/i.test(tok)) {
+      continue;
+    }
+    return false;
+  }
+  return sawNamedWord;
+}
+
+type DlMetadataGroupKind = "share" | "date" | "author" | "other";
+
+function isMetadataValueDd(
+  dd: CleanupDomElement,
+  groupKind: DlMetadataGroupKind,
+): boolean {
+  const info = inspectDdContent(dd, groupKind === "share");
+  if (info.hasSubstantiveMedia) {
+    return false;
+  }
+  if (
+    info.hasShareSignal &&
+    info.nonShareText.length === 0 &&
+    !info.hasVisibleMedia
+  ) {
+    return true;
+  }
+  if (info.visibleText.length === 0) {
+    return !info.hasVisibleMedia;
+  }
+  if (
+    dd.querySelector(
+      "p, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6, code, kbd, samp, var, dfn, dl, figure",
+    ) !== null
+  ) {
+    return false;
+  }
+  if (info.visibleText.length > 80) {
+    return false;
+  }
+  if (groupKind === "date") {
+    return isLikelyDateMetadataText(info.visibleText);
+  }
+  if (groupKind === "author") {
+    return isLikelyAuthorMetadataDd(dd, info.visibleText);
+  }
+  if (dd.querySelector("time") !== null) {
+    return isLikelyDateMetadataText(info.visibleText);
+  }
+  const words = info.visibleText.split(/\s+/).filter((word) => word.length > 0);
+  if (words.length > 6) {
+    return false;
+  }
+  if (words.length >= 2 && /[!?]$/.test(info.visibleText)) {
+    return false;
+  }
+  if (
+    words.length >= 2 &&
+    /[a-z]{3,}\.$/.test(info.visibleText) &&
+    !METADATA_TRAILING_ABBREV_RE.test(info.visibleText)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+interface DlGroup {
+  readonly wrapper: CleanupDomElement | null;
+  readonly dts: readonly CleanupDomElement[];
+  readonly dds: readonly CleanupDomElement[];
+}
+
+function parseDlGroups(dl: CleanupDomElement): readonly DlGroup[] | null {
+  const groups: DlGroup[] = [];
+  let currentDts: CleanupDomElement[] = [];
+  let currentDds: CleanupDomElement[] = [];
+
+  const flush = () => {
+    if (currentDts.length > 0 || currentDds.length > 0) {
+      groups.push({ wrapper: null, dts: currentDts, dds: currentDds });
+      currentDts = [];
+      currentDds = [];
+    }
+  };
+
+  for (const child of dl.children) {
+    const tag = child.tagName.toLowerCase();
+    if (tag === "dt") {
+      if (currentDds.length > 0) {
+        flush();
+      }
+      currentDts.push(child);
+      continue;
+    }
+    if (tag === "dd") {
+      currentDds.push(child);
+      continue;
+    }
+    if (tag === "div" && child.querySelector("dl") === null) {
+      flush();
+      const dts: CleanupDomElement[] = [];
+      const dds: CleanupDomElement[] = [];
+      for (const inner of child.children) {
+        const innerTag = inner.tagName.toLowerCase();
+        if (innerTag === "dt") {
+          dts.push(inner);
+        } else if (innerTag === "dd") {
+          dds.push(inner);
+        } else {
+          return null;
+        }
+      }
+      if (dts.length === 0 && dds.length === 0) {
+        return null;
+      }
+      groups.push({ wrapper: child, dts, dds });
+      continue;
+    }
+    return null;
+  }
+  flush();
+  return groups.length > 0 ? groups : null;
+}
+
+function extractAuthorFromDlGroups(groups: readonly DlGroup[]): string | null {
+  for (const group of groups) {
+    const hasAuthorLabel = group.dts.some(
+      (dt) =>
+        dt.querySelector(TECHNICAL_MARKUP_SELECTOR) === null &&
+        AUTHOR_DL_LABELS.has(normalizeDlLabel(dt)),
+    );
+    if (!hasAuthorLabel) continue;
+    for (const dd of group.dds) {
+      if (!isMetadataValueDd(dd, "author")) continue;
+      const authorText = inspectDdContent(dd, false).visibleText;
+      if (authorText.length > 0 && authorText.length <= 120) {
+        return authorText;
+      }
+    }
+  }
+  return null;
+}
+
+const BODY_PROSE_TAGS = new Set([
+  "p",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "pre",
+  "ul",
+  "ol",
+  "table",
+]);
+const PROSE_FLOW_STOP_ANCESTORS = new Set(["article", "main", "body", "html"]);
+const CHROME_CONTAINER_TAGS = new Set(["footer", "header", "aside", "nav"]);
+const NON_PROSE_FLOW_TAGS = new Set([
+  "footer",
+  "header",
+  "aside",
+  "nav",
+  "script",
+  "style",
+  "noscript",
+  "template",
+  "svg",
+  "canvas",
+  "button",
+  "form",
+  "select",
+  "option",
+  "textarea",
+  "input",
+  "h1",
+  "time",
+  "dl",
+]);
+
+function isSubstantialProseText(raw: string): boolean {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (normalized.length === 0) return false;
+  if (normalized.length >= 30) return true;
+  const words = normalized.split(" ").filter((word) => word.length > 0);
+  return words.length >= 4;
+}
+
+function collectVisibleNodeText(node: CleanupDomNode): string {
+  if (node.nodeType === 3) {
+    return node.nodeValue ?? "";
+  }
+  if (node.nodeType !== 1) return "";
+  const tag = (node.tagName ?? "").toLowerCase();
+  if (NON_PROSE_FLOW_TAGS.has(tag)) {
+    return "";
+  }
+  if (node.getAttribute?.("aria-hidden") === "true") return "";
+  if (
+    node.getAttribute?.("hidden") !== null &&
+    node.getAttribute?.("hidden") !== undefined
+  ) {
+    return "";
+  }
+  let out = "";
+  if (node.childNodes !== undefined) {
+    for (const child of node.childNodes) {
+      out += ` ${collectVisibleNodeText(child)}`;
+    }
+  }
+  return out;
+}
+
+function nodeContainsBodyProse(node: CleanupDomNode): boolean {
+  if (node.nodeType === 3) {
+    return isSubstantialProseText(node.nodeValue ?? "");
+  }
+  if (node.nodeType !== 1) return false;
+  let hasSemanticProse = false;
+  let collected = "";
+
+  const walk = (cur: CleanupDomNode): void => {
+    if (hasSemanticProse) return;
+    if (cur.nodeType === 3) {
+      collected += ` ${cur.nodeValue ?? ""}`;
+      return;
+    }
+    if (cur.nodeType !== 1) return;
+    const tag = (cur.tagName ?? "").toLowerCase();
+    if (CHROME_CONTAINER_TAGS.has(tag)) return;
+    if (cur.getAttribute?.("aria-hidden") === "true") return;
+    if (
+      cur.getAttribute?.("hidden") !== null &&
+      cur.getAttribute?.("hidden") !== undefined
+    ) {
+      return;
+    }
+    if (BODY_PROSE_TAGS.has(tag)) {
+      if (collectVisibleNodeText(cur).trim().length > 0) {
+        hasSemanticProse = true;
+      }
+      return;
+    }
+    if (NON_PROSE_FLOW_TAGS.has(tag)) return;
+    if (cur.childNodes !== undefined) {
+      for (const child of cur.childNodes) {
+        walk(child);
+        if (hasSemanticProse) return;
+      }
+    }
+  };
+
+  walk(node);
+  return hasSemanticProse || isSubstantialProseText(collected);
+}
+
+function isEmbeddedBetweenBodyProse(el: CleanupDomElement): boolean {
+  let hasBefore = false;
+  let hasAfter = false;
+  let cursor: CleanupDomElement = el;
+  while (cursor.parentElement !== null) {
+    const parent = cursor.parentElement;
+    let seenCursor = false;
+    for (const sibling of parent.childNodes) {
+      if (sibling === cursor) {
+        seenCursor = true;
+        continue;
+      }
+      if (!seenCursor) {
+        if (!hasBefore && nodeContainsBodyProse(sibling)) {
+          hasBefore = true;
+        }
+      } else if (!hasAfter && nodeContainsBodyProse(sibling)) {
+        hasAfter = true;
+      }
+      if (hasBefore && hasAfter) {
+        return true;
+      }
+    }
+    if (PROSE_FLOW_STOP_ANCESTORS.has(parent.tagName.toLowerCase())) {
+      break;
+    }
+    cursor = parent;
+  }
+  return hasBefore && hasAfter;
+}
+
+const CONTENT_DL_MARKER_RE =
+  /(?:^|[\s_-])(?:glossary|dictionary|lexicon|terminology|schema|fields?|params?|parameters?|properties|definitions?|payload|attributes?|variables?|arguments?)(?:$|[\s_-])/i;
+
+const METADATA_CONTAINER_MARKER_RE =
+  /(?:^|[\s_-])(?:post-meta|article-meta|entry-meta|story-meta|page-meta|author-meta|byline|meta-bar|metadata-bar|article-footer|post-footer|entry-footer|article-header|post-header|entry-header)(?:$|[\s_-])/i;
+
+function elementMatchesMarkerPattern(
+  el: CleanupDomElement,
+  pattern: RegExp,
+  includeDataAttrs: boolean,
+): boolean {
+  for (const attr of ["role", "aria-label", "class", "id"]) {
+    const val = el.getAttribute(attr);
+    if (val !== null && pattern.test(val)) {
+      return true;
+    }
+  }
+  if (includeDataAttrs) {
+    for (const attr of el.getAttributeNames()) {
+      const lowerAttr = attr.toLowerCase();
+      if (!lowerAttr.startsWith("data-")) continue;
+      if (pattern.test(lowerAttr.slice(5))) {
+        return true;
+      }
+      const val = el.getAttribute(attr);
+      if (val !== null && pattern.test(val)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasContentGlossaryMarker(dl: CleanupDomElement): boolean {
+  let cursor: CleanupDomElement | null = dl;
+  while (cursor !== null) {
+    if (elementMatchesMarkerPattern(cursor, CONTENT_DL_MARKER_RE, true)) {
+      return true;
+    }
+    const parent: CleanupDomElement | null = cursor.parentElement;
+    if (parent === null) break;
+    const parentTag = parent.tagName.toLowerCase();
+    if (
+      PROSE_FLOW_STOP_ANCESTORS.has(parentTag) ||
+      parentTag === "footer" ||
+      parentTag === "header"
+    ) {
+      break;
+    }
+    cursor = parent;
+  }
+  return false;
+}
+
+function hasMetadataContainerMarker(dl: CleanupDomElement): boolean {
+  let cursor: CleanupDomElement | null = dl;
+  for (let depth = 0; cursor !== null && depth < 3; depth += 1) {
+    if (
+      elementMatchesMarkerPattern(cursor, METADATA_CONTAINER_MARKER_RE, false)
+    ) {
+      return true;
+    }
+    const parent: CleanupDomElement | null = cursor.parentElement;
+    if (parent === null) break;
+    if (PROSE_FLOW_STOP_ANCESTORS.has(parent.tagName.toLowerCase())) {
+      break;
+    }
+    cursor = parent;
+  }
+  return false;
+}
+
+function isVisuallyHiddenElementWithin(
+  el: CleanupDomElement,
+  stopEl: CleanupDomElement,
+): boolean {
+  let cursor: CleanupDomElement | null = el;
+  while (cursor !== null && cursor !== stopEl) {
+    if (cursor.hasAttribute("hidden")) {
+      return true;
+    }
+    const style = cursor.getAttribute("style");
+    if (style !== null && style.trim().length > 0) {
+      let displayVal: string | null = null;
+      let visibilityVal: string | null = null;
+      for (const decl of splitInlineCssDeclarations(style)) {
+        const lowerName = decl.name.toLowerCase();
+        const lowerVal = decl.value.trim().toLowerCase();
+        if (lowerName === "display") displayVal = lowerVal;
+        else if (lowerName === "visibility") visibilityVal = lowerVal;
+      }
+      if (
+        displayVal === "none" ||
+        visibilityVal === "hidden" ||
+        visibilityVal === "collapse"
+      ) {
+        return true;
+      }
+    }
+    const parent: CleanupDomElement | null = cursor.parentElement;
+    cursor = parent;
+  }
+  return false;
+}
+
+function hasVisibleDateTimeElement(dd: CleanupDomElement): boolean {
+  for (const timeEl of dd.querySelectorAll("time")) {
+    if (isVisuallyHiddenElementWithin(timeEl, dd)) continue;
+    let hiddenOrInteractive = false;
+    let cursor: CleanupDomElement | null = timeEl;
+    while (cursor !== null && cursor !== dd) {
+      if (
+        cursor.getAttribute("aria-hidden") === "true" ||
+        cursor.tagName.toLowerCase() === "button"
+      ) {
+        hiddenOrInteractive = true;
+        break;
+      }
+      const parent: CleanupDomElement | null = cursor.parentElement;
+      cursor = parent;
+    }
+    if (hiddenOrInteractive) continue;
+    const visibleText = inspectDdContent(timeEl, false).visibleText;
+    if (visibleText.length > 0 && isLikelyDateMetadataText(visibleText)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasVisibleAvatarImg(dd: CleanupDomElement): boolean {
+  for (const img of dd.querySelectorAll("img")) {
+    if (!isVisuallyHiddenElementWithin(img, dd)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAncestorTag(el: CleanupDomElement, tagName: string): boolean {
+  let parent: CleanupDomElement | null = el.parentElement;
+  while (parent !== null) {
+    if (parent.tagName.toLowerCase() === tagName) {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+function hasNonChromeContainerTag(
+  document: CleanupDomDocument,
+  tagName: "article" | "main",
+): boolean {
+  for (const el of document.querySelectorAll(tagName)) {
+    if (!hasAncestorTag(el, "aside") && !hasAncestorTag(el, "nav")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsidePageLandmarkChrome(el: CleanupDomElement): boolean {
+  let parent: CleanupDomElement | null = el.parentElement;
+  while (parent !== null) {
+    const tag = parent.tagName.toLowerCase();
+    if (tag === "article" || tag === "main") {
+      return false;
+    }
+    const role = (parent.getAttribute("role") ?? "").trim().toLowerCase();
+    if (role === "banner" || role === "contentinfo") {
+      return true;
+    }
+    if (tag === "header" || tag === "footer") {
+      const grandParent: CleanupDomElement | null = parent.parentElement;
+      const gpTag =
+        grandParent !== null ? grandParent.tagName.toLowerCase() : "";
+      if (gpTag === "body" || gpTag === "html") {
+        return true;
+      }
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+function isOutsidePrimaryArticleContent(
+  dl: CleanupDomElement,
+  hasPrimaryArticle: boolean,
+  hasPrimaryMain: boolean,
+): boolean {
+  if (hasAncestorTag(dl, "aside") || hasAncestorTag(dl, "nav")) {
+    return true;
+  }
+  if (hasPrimaryArticle && !hasAncestorTag(dl, "article")) {
+    return true;
+  }
+  if (!hasPrimaryArticle && hasPrimaryMain && !hasAncestorTag(dl, "main")) {
+    return true;
+  }
+  return isInsidePageLandmarkChrome(dl);
+}
+
+function hasMetadataChromeAncestor(el: CleanupDomElement): boolean {
+  let parent: CleanupDomElement | null = el.parentElement;
+  while (parent !== null) {
+    const tag = parent.tagName.toLowerCase();
+    if (tag === "aside" || tag === "nav") {
+      return false;
+    }
+    if (tag === "footer" || tag === "header") {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+function hasCodeAncestor(el: CleanupDomElement): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    const tag = parent.tagName.toLowerCase();
+    if (tag === "pre" || tag === "code") {
+      return true;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+function removeDlGroup(group: DlGroup): void {
+  if (group.wrapper !== null) {
+    group.wrapper.remove();
+    return;
+  }
+  for (const dt of group.dts) {
+    dt.remove();
+  }
+  for (const dd of group.dds) {
+    dd.remove();
+  }
+}
+
+function stripArticleMetadataDefinitionLists(document: CleanupDomDocument): {
+  readonly changed: boolean;
+  readonly fallbackAuthor: string | null;
+} {
+  let changed = false;
+  let fallbackAuthor: string | null = null;
+  const hasPrimaryArticle = hasNonChromeContainerTag(document, "article");
+  const hasPrimaryMain = hasNonChromeContainerTag(document, "main");
+  const dls = [...document.querySelectorAll("dl")];
+  for (const dl of dls) {
+    if (hasCodeAncestor(dl)) continue;
+    const groups = parseDlGroups(dl);
+    if (groups === null) continue;
+
+    let totalDts = 0;
+    let allDtsMetadata = true;
+    let allDdsMetadataShaped = true;
+    let hasShareDd = false;
+    let hasTimeSignal = false;
+    let hasAuthorOrDateSignal = false;
+    let hasAuthorAvatarSignal = false;
+    let hasAuthorHandleSignal = false;
+
+    for (const group of groups) {
+      const labels = group.dts.map(normalizeDlLabel);
+      totalDts += labels.length;
+      const isShareGroup =
+        labels.length > 0 &&
+        labels.every((label) => SHARE_DL_LABELS.has(label));
+      const isDateGroup =
+        labels.length > 0 && labels.every((label) => DATE_DL_LABELS.has(label));
+      const isAuthorGroup =
+        labels.length > 0 &&
+        labels.every((label) => AUTHOR_DL_LABELS.has(label));
+      const groupKind: DlMetadataGroupKind = isShareGroup
+        ? "share"
+        : isDateGroup
+          ? "date"
+          : isAuthorGroup
+            ? "author"
+            : "other";
+      const hasTechnicalDt = group.dts.some(
+        (dt) => dt.querySelector(TECHNICAL_MARKUP_SELECTOR) !== null,
+      );
+      if (
+        hasTechnicalDt ||
+        labels.length === 0 ||
+        !labels.every((label) => METADATA_DL_LABELS.has(label))
+      ) {
+        allDtsMetadata = false;
+      }
+      for (const dd of group.dds) {
+        const isMetaDd = isMetadataValueDd(dd, groupKind);
+        if (!isMetaDd) {
+          allDdsMetadataShaped = false;
+        }
+        if (isShareControlDd(dd, isShareGroup)) {
+          hasShareDd = true;
+        }
+        if (!isShareGroup && isMetaDd && hasVisibleDateTimeElement(dd)) {
+          hasTimeSignal = true;
+          hasAuthorOrDateSignal = true;
+        }
+        if ((isAuthorGroup || isDateGroup) && isMetaDd && !isEmptyDd(dd)) {
+          hasAuthorOrDateSignal = true;
+          if (isAuthorGroup) {
+            if (hasVisibleAvatarImg(dd)) {
+              hasAuthorAvatarSignal = true;
+            }
+            const visible = inspectDdContent(dd, false).visibleText;
+            if (AUTHOR_HANDLE_RE.test(visible)) {
+              hasAuthorHandleSignal = true;
+            }
+          }
+        }
+      }
+    }
+
+    const outsidePrimaryContent = isOutsidePrimaryArticleContent(
+      dl,
+      hasPrimaryArticle,
+      hasPrimaryMain,
+    );
+    const inMetadataChrome =
+      !outsidePrimaryContent && hasMetadataChromeAncestor(dl);
+    const hasCorroboratedMetaSignal =
+      hasMetadataContainerMarker(dl) ||
+      hasTimeSignal ||
+      hasAuthorAvatarSignal ||
+      hasAuthorHandleSignal;
+    if (
+      !outsidePrimaryContent &&
+      !hasContentGlossaryMarker(dl) &&
+      totalDts > 0 &&
+      allDtsMetadata &&
+      allDdsMetadataShaped &&
+      ((hasShareDd &&
+        (inMetadataChrome ||
+          (!isEmbeddedBetweenBodyProse(dl) &&
+            hasAuthorOrDateSignal &&
+            hasCorroboratedMetaSignal))) ||
+        (inMetadataChrome && hasTimeSignal && groups.length >= 2))
+    ) {
+      if (fallbackAuthor === null) {
+        fallbackAuthor = extractAuthorFromDlGroups(groups);
+      }
+      dl.remove();
+      changed = true;
+      continue;
+    }
+
+    let removedCount = 0;
+    for (const group of groups) {
+      const labels = group.dts.map(normalizeDlLabel);
+      const hasTechnicalDt = group.dts.some(
+        (dt) => dt.querySelector(TECHNICAL_MARKUP_SELECTOR) !== null,
+      );
+      const isShareGroup =
+        !hasTechnicalDt &&
+        labels.length > 0 &&
+        labels.every((label) => SHARE_DL_LABELS.has(label));
+      const isMetadataGroup =
+        !hasTechnicalDt &&
+        labels.length > 0 &&
+        labels.every((label) => METADATA_DL_LABELS.has(label));
+      const allDdsShare =
+        group.dds.length > 0 &&
+        group.dds.every((dd) => isShareControlDd(dd, isShareGroup));
+      const allDdsEmptyOrShare =
+        group.dds.length === 0 ||
+        group.dds.every(
+          (dd) => isEmptyDd(dd) || isShareControlDd(dd, isShareGroup),
+        );
+      const allDdsEmpty =
+        group.dds.length === 0 || group.dds.every((dd) => isEmptyDd(dd));
+
+      if (
+        allDdsShare ||
+        (isShareGroup && allDdsEmptyOrShare) ||
+        (isMetadataGroup && allDdsEmpty)
+      ) {
+        removeDlGroup(group);
+        removedCount += 1;
+        changed = true;
+      }
+    }
+    if (removedCount === groups.length) {
+      dl.remove();
+    }
+  }
+  return { changed, fallbackAuthor };
+}
+
+function escapeLinkedomAttributesForHtmlSerialization(root: {
+  querySelectorAll(selector: string): Iterable<{
+    getAttributeNames(): readonly string[];
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+  }>;
+}): void {
+  for (const el of root.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      const val = el.getAttribute(name);
+      if (val !== null && val.includes("&")) {
+        el.setAttribute(name, val.replace(/&/g, "&amp;"));
+      }
+    }
+  }
+}
+
+function stripUntrustedInternalMediaFromDocument(root: {
+  querySelectorAll(selector: string): Iterable<{
+    getAttributeNames(): readonly string[];
+    getAttribute(name: string): string | null;
+    removeAttribute(name: string): void;
+  }>;
+}): boolean {
+  let removed = false;
+  for (const el of root.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "data-almetia-media" ||
+        lower === "data-almetia-retry-url"
+      ) {
+        el.removeAttribute(name);
+        removed = true;
+        continue;
+      }
+      if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
+        const val = el.getAttribute(name) ?? "";
+        if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
+          el.removeAttribute(name);
+          removed = true;
+        }
+      }
+    }
+  }
+  return removed;
+}
+
 async function normalizeHtmlImagesForDefuddle(
   html: string,
   baseUrl: string,
   preferredUploadedUrls?: ReadonlySet<string>,
+  stripUntrustedInternalMedia = false,
 ): Promise<{
   readonly html: string;
   readonly effectiveBaseUrl: string;
   readonly embeddedByPlaceholder: ReadonlyMap<string, ExtractedEmbeddedMedia>;
+  readonly svgAltDedupeTokens: readonly string[];
+  readonly dlFallbackAuthor: string | null;
 }> {
   const embeddedByPlaceholder = new Map<string, ExtractedEmbeddedMedia>();
+  const svgAltDedupeTokens: string[] = [];
   if (
+    !stripUntrustedInternalMedia &&
     !/<img\b/i.test(html) &&
     !/<base\b/i.test(html) &&
     !/<svg\b/i.test(html) &&
-    !/<pre\b/i.test(html)
+    !/<pre\b/i.test(html) &&
+    !/<canvas\b/i.test(html) &&
+    !/<dl\b/i.test(html)
   ) {
-    return { html, effectiveBaseUrl: baseUrl, embeddedByPlaceholder };
+    return {
+      html,
+      effectiveBaseUrl: baseUrl,
+      embeddedByPlaceholder,
+      svgAltDedupeTokens,
+      dlFallbackAuthor: null,
+    };
   }
   const { document } = parseHTML(html);
   const effectiveBaseUrl = resolveDocumentBaseUrlForDefuddle(document, baseUrl);
+  const initialSvgIndex = new Map<unknown, number>();
+  const initialSvgs = document.querySelectorAll("svg");
+  for (let idx = 0; idx < initialSvgs.length; idx += 1) {
+    initialSvgIndex.set(initialSvgs[idx], idx);
+  }
   let changed = false;
+  if (
+    stripUntrustedInternalMedia &&
+    stripUntrustedInternalMediaFromDocument(document)
+  ) {
+    changed = true;
+  }
+  if (stripDecorativeCanvasOverlays(document)) {
+    changed = true;
+  }
+  const dlCleanup = stripArticleMetadataDefinitionLists(document);
+  if (dlCleanup.changed) {
+    changed = true;
+  }
   for (const img of document.querySelectorAll("img")) {
     const existingSrc = resolveSafeHttpUrlForDefuddle(
       img.getAttribute("src"),
@@ -4230,59 +6633,160 @@ async function normalizeHtmlImagesForDefuddle(
     }
   }
 
-  for (const svg of document.querySelectorAll("svg")) {
-    if (embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA) {
-      break;
-    }
-    if (hasNonContentSvgAncestor(svg)) {
-      continue;
-    }
-    const titleEl = svg.querySelector("title");
-    if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
-      continue;
-    }
-    const rasterized = await rasterizeInlineSvgToPng(svg.outerHTML);
-    if (rasterized === null) {
-      continue;
-    }
-    const hashPrefix = createHash("sha256")
-      .update(rasterized.bytes)
-      .digest("hex")
-      .slice(0, 16);
-    const placeholderUri = `almetia-inline-media:svg-${hashPrefix}`;
-    if (!embeddedByPlaceholder.has(placeholderUri)) {
-      embeddedByPlaceholder.set(placeholderUri, {
+  const svgs = [...document.querySelectorAll("svg")];
+  const pendingSvgReplacements: {
+    readonly svg: (typeof svgs)[number];
+    readonly placeholderUri: string;
+    readonly altText: string;
+  }[] = [];
+
+  if (
+    svgs.length > 0 &&
+    embeddedByPlaceholder.size < MAX_INLINE_EMBEDDED_MEDIA
+  ) {
+    let snapshotDocument: ReturnType<typeof parseHTML>["document"] | null =
+      null;
+    let snapshotSvgs: readonly (typeof svgs)[number][] | null = null;
+    let pageSvgStylesheet: ParsedSvgStylesheet | null = null;
+    let resolvedSvgCandidates = 0;
+
+    for (const svg of svgs) {
+      if (
+        embeddedByPlaceholder.size >= MAX_INLINE_EMBEDDED_MEDIA ||
+        resolvedSvgCandidates >= MAX_INLINE_SVG_RESOLUTIONS
+      ) {
+        break;
+      }
+      if (hasNonContentSvgAncestor(svg)) continue;
+      const titleEl = svg.querySelector("title");
+      if (svg.getAttribute("aria-hidden") === "true" && titleEl === null) {
+        continue;
+      }
+      if (!isEligibleInlineSvgElement(svg)) continue;
+
+      let sourceDocument = document;
+      let sourceSvg = svg;
+      if (changed) {
+        if (snapshotDocument === null) {
+          snapshotDocument = parseHTML(html).document;
+          snapshotSvgs = [...snapshotDocument.querySelectorAll("svg")];
+        }
+        const originalIndex = initialSvgIndex.get(svg);
+        const matched =
+          originalIndex !== undefined && snapshotSvgs !== null
+            ? snapshotSvgs[originalIndex]
+            : undefined;
+        if (matched === undefined) {
+          continue;
+        }
+        sourceDocument = snapshotDocument;
+        sourceSvg = matched;
+      }
+      const sourceSvgBytes = Buffer.byteLength(sourceSvg.outerHTML, "utf8");
+      if (sourceSvgBytes === 0 || sourceSvgBytes > MAX_RAW_SVG_BYTES) continue;
+
+      if (pageSvgStylesheet === null) {
+        pageSvgStylesheet = parsePageSvgStylesheets(sourceDocument);
+      }
+      resolvedSvgCandidates += 1;
+      const resolvedSvgMarkup = resolveInlineSvgMarkupInDocument(
+        sourceSvg,
+        pageSvgStylesheet,
+      );
+      const rasterized = await rasterizeInlineSvgToPng(resolvedSvgMarkup, {
+        preResolved: true,
+      });
+      if (rasterized === null) {
+        continue;
+      }
+      const altText = humanizeSvgAltText(
+        extractSvgAccessibleName(sourceSvg, sourceDocument),
+      );
+      const hashPrefix = createHash("sha256")
+        .update(rasterized.bytes)
+        .digest("hex")
+        .slice(0, 16);
+      const placeholderUri = `almetia-inline-media:svg-${hashPrefix}`;
+      if (!embeddedByPlaceholder.has(placeholderUri)) {
+        embeddedByPlaceholder.set(placeholderUri, {
+          placeholderUri,
+          bytes: rasterized.bytes,
+          mimeType: rasterized.mimeType,
+          sourceUrl: null,
+        });
+      }
+      pendingSvgReplacements.push({
+        svg,
         placeholderUri,
-        bytes: rasterized.bytes,
-        mimeType: rasterized.mimeType,
-        sourceUrl: null,
+        altText,
       });
     }
+  }
+
+  const altOccurrences = new Map<string, number>();
+  if (pendingSvgReplacements.length > 0) {
+    for (const existingImg of document.querySelectorAll("img")) {
+      const existingAlt = (existingImg.getAttribute("alt") ?? "").trim();
+      if (existingAlt.length > 0) {
+        altOccurrences.set(
+          existingAlt,
+          (altOccurrences.get(existingAlt) ?? 0) + 1,
+        );
+      }
+    }
+    for (const item of pendingSvgReplacements) {
+      const normalizedAlt = item.altText.trim();
+      if (normalizedAlt.length > 0) {
+        altOccurrences.set(
+          normalizedAlt,
+          (altOccurrences.get(normalizedAlt) ?? 0) + 1,
+        );
+      }
+    }
+  }
+  const dedupeNonce =
+    pendingSvgReplacements.length > 0 ? randomBytes(8).toString("hex") : "";
+
+  for (let idx = 0; idx < pendingSvgReplacements.length; idx += 1) {
+    const item = pendingSvgReplacements[idx];
+    if (item === undefined || item.svg.parentElement === null) continue;
     const replacement = document.createElement("img");
-    replacement.setAttribute("src", placeholderUri);
-    replacement.setAttribute("alt", humanizeSvgAltText(titleEl?.textContent));
-    const figureParent = svg.parentElement;
+    replacement.setAttribute("src", item.placeholderUri);
+    let encodedAlt = item.altText.replace(/&/g, "&amp;");
+    if ((altOccurrences.get(item.altText.trim()) ?? 0) > 1) {
+      const token = ` ALMETIASVGDEDUPE${dedupeNonce}X${String(idx)}`;
+      encodedAlt += token;
+      svgAltDedupeTokens.push(token);
+    }
+    replacement.setAttribute("alt", encodedAlt);
+    const figureParent = item.svg.parentElement;
     const isCaptionlessSoleSvgFigure =
       figureParent !== null &&
       figureParent.tagName.toLowerCase() === "figure" &&
       figureParent.querySelector("figcaption") === null &&
       figureParent.children.length === 1 &&
       (figureParent.textContent ?? "").trim() ===
-        (svg.textContent ?? "").trim();
+        (item.svg.textContent ?? "").trim();
     if (isCaptionlessSoleSvgFigure) {
       const paragraph = document.createElement("p");
       paragraph.appendChild(replacement);
       figureParent.replaceWith(paragraph);
     } else {
-      svg.replaceWith(replacement);
+      item.svg.replaceWith(replacement);
     }
     changed = true;
+  }
+
+  if (changed) {
+    escapeLinkedomAttributesForHtmlSerialization(document);
   }
 
   return {
     html: changed ? document.toString() : html,
     effectiveBaseUrl,
     embeddedByPlaceholder,
+    svgAltDedupeTokens,
+    dlFallbackAuthor: dlCleanup.fallbackAuthor,
   };
 }
 
@@ -4290,17 +6794,31 @@ async function runDefuddle(
   html: string,
   url: string,
   preferredUploadedUrls?: ReadonlySet<string>,
+  stripUntrustedInternalMedia = false,
 ) {
   const {
     html: normalizedHtml,
     effectiveBaseUrl,
     embeddedByPlaceholder,
-  } = await normalizeHtmlImagesForDefuddle(html, url, preferredUploadedUrls);
+    svgAltDedupeTokens,
+    dlFallbackAuthor,
+  } = await normalizeHtmlImagesForDefuddle(
+    html,
+    url,
+    preferredUploadedUrls,
+    stripUntrustedInternalMedia,
+  );
   const result = await Defuddle(normalizedHtml, url, {
     separateMarkdown: true,
   });
+  let rawMarkdown = result.contentMarkdown ?? "";
+  let rawContentHtml = result.content;
+  for (const token of svgAltDedupeTokens) {
+    rawMarkdown = rawMarkdown.replaceAll(token, "");
+    rawContentHtml = rawContentHtml.replaceAll(token, "");
+  }
   const allowEmbeddedPlaceholders = embeddedByPlaceholder.size > 0;
-  let markdown = sanitizeMarkdown(result.contentMarkdown ?? "", {
+  let markdown = sanitizeMarkdown(rawMarkdown, {
     allowEmbeddedPlaceholders,
   });
   const usedEmbedded: ExtractedEmbeddedMedia[] = [];
@@ -4320,11 +6838,12 @@ async function runDefuddle(
       markdown = stripUnresolvedEmbeddedImagePlaceholders(markdown);
     }
   }
+  const defuddleAuthor = (result.author ?? "").trim();
   return {
     title: result.title || url,
-    author: result.author || null,
+    author: defuddleAuthor.length > 0 ? defuddleAuthor : dlFallbackAuthor,
     markdown,
-    sanitizedHtml: sanitize(result.content),
+    sanitizedHtml: sanitize(rawContentHtml),
     wordCount: result.wordCount,
     effectiveBaseUrl,
     embeddedMedia: usedEmbedded,
@@ -4365,29 +6884,6 @@ const UNTRUSTED_DOM_URL_ATTRS = new Set([
   "xlink:href",
 ]);
 
-function stripUntrustedInternalMediaFromDom(html: string): string {
-  const { document } = parseHTML(html);
-  for (const el of document.querySelectorAll("*")) {
-    for (const name of el.getAttributeNames()) {
-      const lower = name.toLowerCase();
-      if (
-        lower === "data-almetia-media" ||
-        lower === "data-almetia-retry-url"
-      ) {
-        el.removeAttribute(name);
-        continue;
-      }
-      if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
-        const val = el.getAttribute(name) ?? "";
-        if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
-          el.removeAttribute(name);
-        }
-      }
-    }
-  }
-  return document.toString();
-}
-
 function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
   if (html.trim().length === 0) return html;
   const { document } = parseHTML(
@@ -4395,6 +6891,7 @@ function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
   );
   const body = document.body;
   if (body === null) return "";
+  let changed = false;
   const elementsToRemove: { remove(): void }[] = [];
   for (const el of body.querySelectorAll("*")) {
     let removedImgSource = false;
@@ -4406,12 +6903,14 @@ function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
       ) {
         el.removeAttribute(name);
         removedImgSource = true;
+        changed = true;
         continue;
       }
       if (UNTRUSTED_DOM_URL_ATTRS.has(lower)) {
         const val = el.getAttribute(name) ?? "";
         if (UNTRUSTED_INTERNAL_MEDIA_URI_RE.test(val)) {
           el.removeAttribute(name);
+          changed = true;
           if (lower === "src") {
             removedImgSource = true;
           }
@@ -4428,9 +6927,13 @@ function stripUntrustedInternalMediaFromSanitizedHtml(html: string): string {
       elementsToRemove.push(el);
     }
   }
+  if (!changed) {
+    return html;
+  }
   for (const el of elementsToRemove) {
     el.remove();
   }
+  escapeLinkedomAttributesForHtmlSerialization(body);
   return body.innerHTML.trim();
 }
 
@@ -4563,7 +7066,6 @@ export async function extractHtml(
   parsedUrl.password = "";
   const extractionBaseUrl = parsedUrl.href;
   const canonicalUrl = canonicalizeUrl(extractionBaseUrl);
-  const cleanedDom = stripUntrustedInternalMediaFromDom(input.html);
 
   const uploadedEntries = input.uploadedMedia ?? [];
   const preferredUploadedUrls = new Set<string>();
@@ -4578,9 +7080,10 @@ export async function extractHtml(
   }
 
   const extracted = await runDefuddle(
-    cleanedDom,
+    input.html,
     extractionBaseUrl,
     preferredUploadedUrls.size > 0 ? preferredUploadedUrls : undefined,
+    true,
   );
 
   let markdown = stripUntrustedMediaRefsFromMarkdown(extracted.markdown);

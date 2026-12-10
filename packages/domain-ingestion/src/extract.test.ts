@@ -18,8 +18,6 @@ import {
 } from "@almetia/schemas";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
-import { prepareFeedEntrySnapshotContent } from "./feeds";
-import { rewriteMarkdownPreservingParity } from "./media-rehost";
 import {
   buildPinnedTlsConnectOptions,
   buildYouTubeOEmbedUrl,
@@ -49,6 +47,9 @@ import {
   stripUnresolvedEmbeddedImagePlaceholders,
   WebFetchService,
 } from "./extract";
+import { prepareFeedEntrySnapshotContent } from "./feeds";
+import { rewriteMarkdownPreservingParity } from "./media-rehost";
+import * as svgCss from "./svg-css";
 
 const SAMPLE_ARTICLE_HTML = `<!doctype html>
 <html>
@@ -4734,5 +4735,2706 @@ describe("@almetia/domain-ingestion", () => {
     expect(afterProj.media.map((entry) => entry.mediaId)).toEqual([
       "11111111-1111-4111-8111-111111111111",
     ]);
+  });
+
+  test("[control:svg-aria-label] resolves ancestor-scoped page CSS rules and CSS custom properties for inline SVGs and falls back to aria-label or aria-labelledby when title is absent [criterion:BUG-177-1] [criterion:BUG-177-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>What every Agent Harness is missing</title>
+          <style data-styled="true">
+            html{--news-canvas:#fff;--news-surface:#f7f7f7;--news-ink:#000;--news-ink-muted:rgb(0 0 0 / 60%);--news-ink-faint:rgb(0 0 0 / 30%);}
+            @media (prefers-color-scheme: dark){html:not([data-ryu-theme]){--news-canvas:#000;--news-surface:#101010;--news-ink:#fff;--news-ink-muted:rgb(255 255 255 / 60%);}}
+            .fFaKBK .box{fill:var(--news-surface);stroke:transparent;}
+            .fFaKBK .label{fill:var(--news-ink);font-size:13px;font-weight:400;}
+            .fFaKBK .item{fill:var(--news-ink-muted);font-size:11px;font-weight:300;}
+            .fFaKBK .line{fill:none;stroke:var(--news-ink-muted);stroke-width:2;}
+            .fFaKBK .head{fill:var(--news-ink-muted);}
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>What every Agent Harness is missing</h1>
+            <p>DeepSeek released a paper introducing spatiotemporal composability, showing how every capability in an agent harness can live as an isolated plugin.</p>
+            <figure class="sc-jrsLdz fFaKBK">
+              <svg viewBox="0 0 638 194" role="img" aria-label="Hundreds of teams, one agent platform">
+                <g class="step"><path class="line" d="M67 77L67 133" /><polygon class="head" points="67,133 64,127 70,127" /></g>
+                <g class="step"><rect class="box" x="1" y="1" width="132" height="76" /><text class="label" x="15" y="27">Support</text><text class="item" x="15" y="47">Resolution agent</text></g>
+                <g class="step"><rect class="box" x="1" y="133" width="636" height="60" /><text class="label" x="15" y="159">Shared harness</text></g>
+              </svg>
+              <figcaption>Teams running custom plugins on one shared harness.</figcaption>
+            </figure>
+            <figure class="sc-jrsLdz fFaKBK">
+              <svg viewBox="0 0 240 120" role="img" aria-label="Fallback label">
+                <title>Explicit SVG title</title>
+                <rect class="box" x="1" y="1" width="238" height="118" />
+                <text class="label" x="20" y="60">Preferred title</text>
+              </svg>
+            </figure>
+            <p id="labelled-diagram-heading">Plugin isolation architecture</p>
+            <figure class="sc-jrsLdz fFaKBK">
+              <svg viewBox="0 0 240 120" role="img" aria-labelledby="labelled-diagram-heading">
+                <rect class="box" x="1" y="1" width="238" height="118" />
+                <text class="label" x="20" y="60">Labelled by heading</text>
+              </svg>
+            </figure>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://glass.ramp.com/news/what-every-agent-harness-is-missing",
+      html,
+    });
+
+    expect(doc.markdown).toContain(
+      "![Hundreds of teams, one agent platform](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown).toContain(
+      "![Explicit SVG title](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown).toContain(
+      "![Plugin isolation architecture](almetia-inline-media:svg-",
+    );
+    expect(doc.markdown).not.toContain("![Diagram](");
+
+    expect(doc.embeddedMedia).toHaveLength(3);
+    const firstSvgPng = doc.embeddedMedia?.[0]?.bytes;
+    expect(firstSvgPng).toBeDefined();
+    if (firstSvgPng === undefined) return;
+
+    const view = new DataView(
+      firstSvgPng.buffer,
+      firstSvgPng.byteOffset,
+      firstSvgPng.byteLength,
+    );
+    let offset = 8;
+    let width = 0;
+    let height = 0;
+    const idatChunks: Uint8Array[] = [];
+    while (offset + 12 <= firstSvgPng.byteLength) {
+      const length = view.getUint32(offset);
+      const chunkType = new TextDecoder().decode(
+        firstSvgPng.subarray(offset + 4, offset + 8),
+      );
+      const data = firstSvgPng.subarray(offset + 8, offset + 8 + length);
+      if (chunkType === "IHDR") {
+        width = view.getUint32(offset + 8);
+        height = view.getUint32(offset + 12);
+      } else if (chunkType === "IDAT") {
+        idatChunks.push(data);
+      }
+      offset += 12 + length;
+    }
+    const inflated = new Uint8Array(
+      zlib.inflateSync(Buffer.concat(idatChunks)),
+    );
+    const stride = width * 4;
+    const pixels = new Uint8Array(height * stride);
+    for (let y = 0; y < height; y += 1) {
+      const rowStart = y * (stride + 1);
+      const filter = inflated[rowStart] ?? 0;
+      const dstStart = y * stride;
+      for (let x = 0; x < stride; x += 1) {
+        const rawByte = inflated[rowStart + 1 + x] ?? 0;
+        const left = x >= 4 ? (pixels[dstStart + x - 4] ?? 0) : 0;
+        const up = y > 0 ? (pixels[dstStart - stride + x] ?? 0) : 0;
+        const upLeft =
+          x >= 4 && y > 0 ? (pixels[dstStart - stride + x - 4] ?? 0) : 0;
+        let decoded = rawByte;
+        if (filter === 1) {
+          decoded = (rawByte + left) & 0xff;
+        } else if (filter === 2) {
+          decoded = (rawByte + up) & 0xff;
+        } else if (filter === 3) {
+          decoded = (rawByte + ((left + up) >> 1)) & 0xff;
+        } else if (filter === 4) {
+          const p = left + up - upLeft;
+          const pa = Math.abs(p - left);
+          const pb = Math.abs(p - up);
+          const pc = Math.abs(p - upLeft);
+          const pred = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+          decoded = (rawByte + pred) & 0xff;
+        }
+        pixels[dstStart + x] = decoded;
+      }
+    }
+    const sampleRgb = (
+      x: number,
+      y: number,
+    ): readonly [number, number, number] => {
+      const idx = (y * width + x) * 4;
+      return [pixels[idx] ?? 0, pixels[idx + 1] ?? 0, pixels[idx + 2] ?? 0];
+    };
+    expect(sampleRgb(230, 120)).toEqual([247, 247, 247]);
+    expect(sampleRgb(134, 210)).toEqual([102, 102, 102]);
+    let darkTextPixels = 0;
+    for (let y = 25; y < 70; y += 1) {
+      for (let x = 25; x < 180; x += 1) {
+        const [r, g, b] = sampleRgb(x, y);
+        if (r < 120 && g < 120 && b < 120) {
+          darkTextPixels += 1;
+        }
+      }
+    }
+    expect(darkTextPixels).toBeGreaterThan(50);
+  });
+
+  test("[control:strip-canvas-overlay] strips decorative overlay label containers paired with aria-hidden canvas elements while keeping captions and prose intact [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>What every Agent Harness is missing</title>
+          <style>
+            .fMaQqf{position:absolute;top:50%;right:0;left:0;transform:translateY(-50%);}
+            .fMaQqf span{position:absolute;}
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>What every Agent Harness is missing</h1>
+            <div data-live-cover="" class="sc-hKFxhv dTexbu">
+              <canvas data-news-cover="plugins" aria-hidden="true"></canvas>
+              <div data-news-labels="true" class="sc-eCAofS fMaQqf"><span data-large="" style="left:4%;top:40%;--beam:#e4f222">Harness</span><span data-centered="" style="left:34%;top:24%;--beam:#7b9ee8">Sessions</span><span data-centered="" style="left:47%;top:76%;--beam:#d9809a">Tools</span><span data-centered="" style="left:60%;top:24%;--beam:#f0883e">LlmRuntime</span><span data-centered="" style="left:73%;top:76%;--beam:#b78ad0">Loops</span><span data-centered="" style="left:86%;top:24%;--beam:#6fc7b5">Swarms</span></div>
+            </div>
+            <div class="hero-stage">
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" aria-hidden="true"><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
+            </div>
+            <div>
+              <p>DeepSeek released one of the most important papers of 2026 and none of the major harnesses have taken its central idea seriously.</p>
+              <figure>
+                <canvas aria-hidden="true"></canvas>
+                <figcaption>Figure 1: Live simulation of particle flow.</figcaption>
+              </figure>
+              <div class="backdrop-wrapper">
+                <canvas aria-hidden="true"></canvas>
+                <div class="prose-layer">
+                  <p>Real article paragraph next to a decorative canvas stays preserved.</p>
+                </div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><strong>Expected result:</strong> <span>Payment succeeds.</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><span>Status</span> <span>Ready to deploy</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><div>First detail line</div><div>Second detail line</div></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><span>Inter</span><span>operability</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><span>Type</span><span>Script</span><span>5</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div style="margin-top:1em; padding-left:8px; text-transform:uppercase"><span>Margin</span><span>Safe</span></div>
+              </div>
+            </div>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://glass.ramp.com/news/what-every-agent-harness-is-missing",
+      html,
+    });
+
+    expect(doc.markdown).not.toContain("HarnessSessionsTools");
+    expect(doc.markdown).not.toContain("AlphaBetaGamma");
+    expect(doc.sanitizedHtml).not.toContain("HarnessSessionsTools");
+    expect(doc.markdown.trimStart().startsWith("DeepSeek released")).toBe(true);
+    expect(doc.markdown).toContain(
+      "Figure 1: Live simulation of particle flow.",
+    );
+    expect(doc.markdown).toContain(
+      "Real article paragraph next to a decorative canvas stays preserved.",
+    );
+    expect(doc.markdown).toContain("Expected result:");
+    expect(doc.markdown).toContain("Payment succeeds.");
+    expect(doc.sanitizedHtml).toContain("Payment succeeds.");
+    expect(doc.markdown).toContain("Ready to deploy");
+    expect(doc.markdown).toContain("First detail line");
+    expect(doc.markdown).toContain("Second detail line");
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.sanitizedHtml).toContain("Inter");
+    expect(doc.sanitizedHtml).toContain("operability");
+    expect(doc.markdown).toContain("TypeScript5");
+    expect(doc.markdown).toContain("MarginSafe");
+    expect(doc.sanitizedHtml).toContain("Margin");
+  });
+
+  test("[control:strip-metadata-dl-footer] strips article metadata and share dl footers while preserving author extraction and legitimate definition lists [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>What every Agent Harness is missing</title>
+        </head>
+        <body>
+          <article class="sc-cOieHo hqIjed">
+            <div class="sc-ArinF eXPyVN">
+              <div class="sc-khIiyK kTNNEo">
+                <header class="sc-hTRmfb dUFnsd">
+                  <nav aria-label="Breadcrumb"><a href="/news">News</a><span aria-hidden="true">/</span><a href="/news/category/engineering">Engineering</a></nav>
+                  <h1>What every Agent Harness is missing</h1>
+                </header>
+                <div class="sc-hBMWDO fwHJDo">
+                  <p>DeepSeek released one of the most important papers of 2026 introducing spatiotemporal composability for agent harnesses across modern production teams.</p>
+                  <p>The paper shows how every capability in an agent harness can live as an isolated plugin with clean lifecycle boundaries, predictable permissions, and full observability.</p>
+                  <p>When many engineering teams share one core runtime, custom approval rules, escalation logic, and storage compliance plugins must remain isolated without forking the harness.</p>
+                  <dl>
+                    <dt>Spatiotemporal composability</dt>
+                    <dd>A programming paradigm where every capability in the agent harness is modeled as an isolated plugin.</dd>
+                    <dt>Harness</dt>
+                    <dd>The shared runtime handling sessions, tool execution, permissions, and tracing.</dd>
+                  </dl>
+                  <dl>
+                    <dt>Author</dt>
+                    <dd>The HTTP header field or JSON property that identifies the service that created the commit record.</dd>
+                    <dt>Date</dt>
+                    <dd>An RFC 3339 timestamp recorded in UTC when the snapshot was signed by the ingestion pipeline.</dd>
+                  </dl>
+                  <h2>Product vs. Harness</h2>
+                  <p>If you want to talk agents, reach out on X or connect on LinkedIn.</p>
+                </div>
+              </div>
+            </div>
+            <dl class="sc-oeeib jPNOpC">
+              <dt>Author</dt>
+              <dd><div class="sc-laZKXu bNTHSl"><span aria-hidden="true"><img src="/news/authors/alexosmonov.jpg" alt=""></span><a href="https://x.com/alexosmonov">Alexander Osmonov</a></div></dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">Wednesday<span>, December 9, 2026</span></time></dd>
+              <dt>Category</dt>
+              <dd><a href="/news/category/engineering">Engineering</a></dd>
+              <dt data-beside="true">Share</dt>
+              <dd data-beside="true">
+                <span role="group" aria-label="Share this post" data-news-share-links="true">
+                  <a href="https://x.com/intent/post?url=https%3A%2F%2Fglass.ramp.com%2Fnews%2Fpost" aria-label="Share on X"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 1 L23 23"/></svg></a>
+                  <button type="button" data-news-share="copy" aria-label="Copy link"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 1 L15 15"/></svg></button>
+                </span>
+              </dd>
+            </dl>
+            <dl>
+              <div><dt>Published</dt><dd></dd></div>
+              <div><dt>Share</dt><dd><button type="button">Copy link</button></dd></div>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://glass.ramp.com/news/what-every-agent-harness-is-missing",
+      html,
+    });
+
+    expect(doc.markdown).not.toContain("Category");
+    expect(doc.markdown).not.toContain("[Engineering](");
+    expect(doc.markdown).not.toContain("\nShare");
+    expect(doc.markdown).not.toContain("Published");
+    expect(doc.markdown.trimEnd().endsWith("connect on LinkedIn.")).toBe(true);
+    expect(doc.author).toBe("Alexander Osmonov");
+    expect(doc.markdown).toContain("Spatiotemporal composability");
+    expect(doc.markdown).toContain(
+      "A programming paradigm where every capability in the agent harness is modeled as an isolated plugin.",
+    );
+    expect(doc.markdown).toContain(
+      "The HTTP header field or JSON property that identifies the service that created the commit record.",
+    );
+    expect(doc.markdown).toContain(
+      "An RFC 3339 timestamp recorded in UTC when the snapshot was signed by the ingestion pipeline.",
+    );
+  });
+
+  test("preserves inline SVGs whose attributes contain HTML-escaped ampersand or less-than characters [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Comparison charts</title></head>
+        <body>
+          <article>
+            <h1>Comparison charts</h1>
+            <p>Each inline diagram below uses HTML entities inside aria-label attributes and text nodes so XML serialization must escape them cleanly before rasterization.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Costs &amp; benefits">
+              <rect width="100" height="50" fill="#2563eb" />
+            </svg>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Values &lt; 5">
+              <rect width="100" height="50" fill="#16a34a" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/comparison",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(2);
+    expect(doc.markdown).toContain("![Costs & benefits](");
+    expect(doc.markdown).toContain("![Values \\< 5](");
+  });
+
+  test("does not double-decode literal HTML entities in inline SVG aria-label during extractHtml [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Entity preservation</title></head>
+        <body>
+          <article>
+            <h1>Entity preservation</h1>
+            <p>Client HTML extraction must preserve literal entity strings inside inline SVG labels without double-decoding them during DOM preprocessing.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Values &amp;lt; 5">
+              <rect width="100" height="50" fill="#2563eb" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/entities",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(1);
+    expect(doc.markdown).toContain("![Values &amp;lt; 5](");
+    expect(doc.sanitizedHtml).toContain('alt="Values &amp;lt; 5"');
+  });
+
+  test("preserves body API field definition lists containing time elements without overwriting article author [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Audit Record Schema</title></head>
+        <body>
+          <article>
+            <h1>Audit Record Schema</h1>
+            <p>Each audit payload documents the fields returned by the ingestion endpoint so downstream callers can validate schema changes accurately.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">2026-12-09</time></dd>
+              <dt>Category</dt>
+              <dd>Type of content</dd>
+            </dl>
+            <dl>
+              <dt>Author</dt>
+              <dd>Service identity string</dd>
+              <dt>Date</dt>
+              <dd>2026-12-09</dd>
+              <dt>Category</dt>
+              <dd>Event payload type</dd>
+            </dl>
+            <p>All three fields appear in every webhook event so clients can index records without extra lookups.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/audit-schema",
+      html,
+    });
+
+    expect(doc.author).toBeNull();
+    expect(doc.markdown).toContain("Service identity string");
+    expect(doc.markdown).toContain("2026-12-09");
+    expect(doc.markdown).toContain("Event payload type");
+  });
+
+  test("resolves styles for adjacent inline SVGs before mutating earlier SVG elements [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Sibling SVG selectors</title>
+          <style>
+            svg { fill: #ef4444; }
+            svg + svg { fill: #2563eb; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Sibling SVG selectors</h1>
+            <p>Two adjacent inline SVG diagrams rely on sibling combinators so both must resolve against the unmodified document before replacement.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="First diagram">
+              <rect width="100" height="50" />
+            </svg>
+            <svg width="100" height="50" viewBox="0 0 100 50" aria-label="Second diagram">
+              <rect width="100" height="50" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://diagrams.example/siblings",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(2);
+    const first = doc.embeddedMedia?.[0];
+    const second = doc.embeddedMedia?.[1];
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    if (first === undefined || second === undefined) return;
+    expect(first.placeholderUri).not.toBe(second.placeholderUri);
+    expect(Buffer.compare(first.bytes, second.bytes)).not.toBe(0);
+  });
+
+  test("preserves both adjacent inline SVGs when both share identical default Diagram alt text [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Adjacent untitled SVGs</title>
+          <style>
+            svg { fill: #ef4444; }
+            svg + svg { fill: #2563eb; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Adjacent untitled SVGs</h1>
+            <p>Two adjacent untitled SVG diagrams render with different colors and share the fallback Diagram alt text so Defuddle must keep both images.</p>
+            <svg width="100" height="50" viewBox="0 0 100 50">
+              <rect width="100" height="50" />
+            </svg>
+            <svg width="100" height="50" viewBox="0 0 100 50">
+              <rect width="100" height="50" />
+            </svg>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://diagrams.example/adjacent-untitled",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(2);
+    const matches = [
+      ...doc.markdown.matchAll(
+        /!\[Diagram\]\(almetia-inline-media:svg-[0-9a-f]+\)/g,
+      ),
+    ];
+    expect(matches.length).toBe(2);
+    expect(matches[0]?.[0]).not.toBe(matches[1]?.[0]);
+    const imgTags =
+      doc.sanitizedHtml.match(/<img\b[^>]*alt="Diagram"[^>]*>/g) ?? [];
+    expect(imgTags.length).toBe(2);
+  });
+
+  test("keeps non-empty body definitions intact and does not extract a false author when another dd is empty [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Record Schema</title></head>
+        <body>
+          <article>
+            <h1>Record Schema</h1>
+            <p>Each stored record includes fields documented below so ingestion clients can map payloads without guesswork.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Category</dt>
+              <dd></dd>
+            </dl>
+            <p>Fields left blank are populated by downstream enrichment workers after validation completes.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/record-schema",
+      html,
+    });
+
+    expect(doc.author).toBeNull();
+    expect(doc.markdown).toContain("Identity of record owner");
+    expect(doc.markdown).not.toContain("Category");
+  });
+
+  test("preserves author metadata from dated article footer definition lists without share controls [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Footer Metadata Article</title>
+          <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","author":null}</script>
+        </head>
+        <body>
+          <article>
+            <h1>Footer Metadata Article</h1>
+            <p>Modern engineering essays frequently place author and publication dates inside a semantic footer definition list with no social share buttons.</p>
+            <p>When extraction removes footer chrome, it should preserve the author name in document metadata rather than dropping the byline completely.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Reader</dd>
+                <dt>Date</dt>
+                <dd><time datetime="2026-12-09">2026-12-09</time></dd>
+              </dl>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/footer-metadata",
+      html,
+    });
+
+    expect(doc.author).toBe("Ada Reader");
+    expect(doc.markdown).not.toContain("Ada Reader");
+    expect(doc.markdown).toContain("Modern engineering essays");
+  });
+
+  test("keeps non-empty body definitions between paragraphs and avoids false author extraction when a sibling dt holds a share button [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Record Schema Share Field</title></head>
+        <body>
+          <article>
+            <h1>Record Schema Share Field</h1>
+            <p>Each stored record includes fields documented below so ingestion clients can map payloads without guesswork.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p>Fields left blank are populated by downstream enrichment workers after validation completes.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/record-schema-share",
+      html,
+    });
+
+    expect(doc.author).toBeNull();
+    expect(doc.markdown).toContain("Identity of record owner");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
+
+  test("strips trailing share metadata dl before a semantic footer without treating footer text as body prose [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Share Metadata</title></head>
+        <body>
+          <article>
+            <h1>Trailing Share Metadata</h1>
+            <p>First body paragraph discussing distributed systems reliability and observability patterns in production environments.</p>
+            <p>Second body paragraph closing the technical discussion before the article metadata bar and site footer.</p>
+            <div class="post-meta">
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Reader</dd>
+                <dt>Share</dt>
+                <dd><button aria-label="Copy link">Copy link</button></dd>
+              </dl>
+            </div>
+            <footer>
+              <p>Copyright 2026 Engineering Blog</p>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/trailing-share-meta",
+      html,
+    });
+
+    expect(doc.author).toBe("Ada Reader");
+    expect(doc.markdown).not.toContain("Ada Reader");
+    expect(doc.markdown).toContain("First body paragraph");
+  });
+
+  test("preserves visible inline SVG diagrams inside metadata-labeled dd elements while stripping hidden icon SVGs and share icon buttons [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Diagram Definition List</title></head>
+        <body>
+          <article>
+            <h1>Diagram Definition List</h1>
+            <p>Each taxonomy level is illustrated directly inside the specification definition list below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>
+                <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80" aria-label="Category taxonomy diagram">
+                  <rect width="120" height="80" fill="#2563eb" />
+                </svg>
+              </dd>
+              <dt>Published</dt>
+              <dd>
+                <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+                  <path d="M0 0h16v16z" />
+                </svg>
+              </dd>
+              <dt>Share</dt>
+              <dd>
+                <button aria-label="Copy link">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+                    <path d="M0 0h16v16z" />
+                  </svg>
+                </button>
+              </dd>
+            </dl>
+            <p>Downstream renderers display each diagram alongside the surrounding prose.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/diagram-dl",
+      html,
+    });
+
+    expect(doc.embeddedMedia?.length).toBe(1);
+    expect(doc.markdown).toContain("Category");
+    expect(doc.markdown).toMatch(
+      /!\[Category taxonomy diagram\]\(almetia-inline-media:svg-[0-9a-f]+\)/,
+    );
+    expect(doc.markdown).not.toContain("Published");
+    expect(doc.markdown).not.toContain("Share");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
+
+  test("ignores semicolons inside quoted CSS strings or parentheses when detecting canvas overlay position styles [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Quoted Canvas Style</title></head>
+        <body>
+          <article>
+            <h1>Quoted Canvas Style</h1>
+            <p>First article paragraph explaining how decorative canvas backgrounds can appear next to ordinary content blocks.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="--foo:&quot;example;position:absolute;end&quot;">
+                <span>Inter</span><span>operability</span>
+              </div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="--bar:'a;position:static;b'; position: absolute">
+                <span>Overlay</span><span>Badge</span>
+              </div>
+            </div>
+            <p>Closing paragraph confirming that non-overlay prose survives while real positioned overlays are removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/quoted-canvas-style",
+      html,
+    });
+
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.sanitizedHtml).toContain("Interoperability");
+    expect(doc.markdown).not.toContain("OverlayBadge");
+    expect(doc.markdown).not.toContain("Overlay");
+  });
+
+  test("keeps body definition lists embedded between text-bearing prose divs while still stripping leading share metadata bars [criterion:BUG-178-2]", async () => {
+    const bodyHtml = `<!doctype html>
+      <html>
+        <head><title>Protocol Schema Div Prose</title></head>
+        <body>
+          <article>
+            <h1>Protocol Schema Div Prose</h1>
+            <div>Each record stores a unique customer identifier and timestamps for each event.</div>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <div>Each row maps to a field in the protocol schema before downstream validation.</div>
+          </article>
+        </body>
+      </html>`;
+
+    const bodyDoc = await extractHtml({
+      url: "https://docs.example/div-prose-dl",
+      html: bodyHtml,
+    });
+
+    expect(bodyDoc.author).toBeNull();
+    expect(bodyDoc.markdown).toContain("Identity of record owner");
+    expect(bodyDoc.markdown).not.toContain("Copy link");
+
+    const leadingMetaHtml = `<!doctype html>
+      <html>
+        <head><title>Leading Meta Div Article</title></head>
+        <body>
+          <article>
+            <div><h1>Leading Meta Div Article</h1><time datetime="2026-12-10">Dec 10, 2026</time></div>
+            <dl>
+              <dt>Author</dt>
+              <dd>Ada Reader</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-10">Dec 10, 2026</time></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <div>Each record stores a unique customer identifier and timestamps for each event before downstream validation completes.</div>
+          </article>
+        </body>
+      </html>`;
+
+    const leadingDoc = await extractHtml({
+      url: "https://essays.example/leading-meta-div",
+      html: leadingMetaHtml,
+    });
+
+    expect(leadingDoc.author).toBe("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("applies stripped footer dl fallback author whenever Defuddle yields no author even with non-extracted JSON-LD author shapes [criterion:BUG-178-2]", async () => {
+    const buildHtml = (headExtra: string) => `<!doctype html>
+      <html>
+        <head>
+          <title>JSON-LD Fallback Author</title>
+          ${headExtra}
+        </head>
+        <body>
+          <article>
+            <h1>JSON-LD Fallback Author</h1>
+            <p>Modern engineering essays frequently place author and publication dates inside a semantic footer definition list with no social share buttons.</p>
+            <p>When Defuddle extracts no author from page metadata, extraction preserves the stripped footer author instead of returning null.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Reader</dd>
+                <dt>Date</dt>
+                <dd><time datetime="2026-12-09">2026-12-09</time></dd>
+              </dl>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const stringAuthorDoc = await extractHtml({
+      url: "https://essays.example/jsonld-string-author",
+      html: buildHtml(
+        `<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","author":"Robin Writer"}</script>`,
+      ),
+    });
+    expect(stringAuthorDoc.author).toBe("Ada Reader");
+
+    const altNameDoc = await extractHtml({
+      url: "https://essays.example/jsonld-altname-author",
+      html: buildHtml(
+        `<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","author":{"alternateName":"Robin Writer"}}</script>`,
+      ),
+    });
+    expect(altNameDoc.author).toBe("Ada Reader");
+
+    const metaWinsDoc = await extractHtml({
+      url: "https://essays.example/meta-author-wins",
+      html: buildHtml(`<meta name="author" content="Meta Author">`),
+    });
+    expect(metaWinsDoc.author).toBe("Meta Author");
+  });
+
+  test("preserves captioned visible SVG diagrams inside trailing dl definitions while still stripping tiny avatar or icon metadata footers [criterion:BUG-178-2]", async () => {
+    const captionedSvgHtml = `<!doctype html>
+      <html>
+        <head><title>Captioned SVG Definition</title></head>
+        <body>
+          <article>
+            <h1>Captioned SVG Definition</h1>
+            <p>First article paragraph introducing the taxonomy classification model used across ingestion pipelines.</p>
+            <p>Second article paragraph describing the final visual summary diagram below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" aria-label="Taxonomy diagram"><rect width="120" height="80" fill="red" /></svg></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const captionedDoc = await extractHtml({
+      url: "https://docs.example/captioned-svg-dl",
+      html: captionedSvgHtml,
+    });
+
+    expect(captionedDoc.embeddedMedia?.length).toBe(1);
+    expect(captionedDoc.markdown).toContain("Taxonomy");
+    expect(captionedDoc.markdown).toMatch(
+      /!\[Taxonomy diagram\]\(almetia-inline-media:svg-[0-9a-f]+\)/,
+    );
+    expect(captionedDoc.markdown).not.toContain("Copy link");
+
+    const tinyIconFooterHtml = `<!doctype html>
+      <html>
+        <head><title>Tiny Icon Footer</title></head>
+        <body>
+          <article>
+            <h1>Tiny Icon Footer</h1>
+            <p>First article paragraph explaining how engineering essays present compact author and date footers.</p>
+            <p>Second article paragraph closing the essay cleanly before the footer metadata bar.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd><img src="https://cdn.example/avatar.png" width="24" height="24" alt="" /> Ada Reader</dd>
+              <dt>Published</dt>
+              <dd><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M0 0h16v16z" /></svg> <time datetime="2026-12-09">2026-12-09</time></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const footerDoc = await extractHtml({
+      url: "https://essays.example/tiny-icon-footer",
+      html: tinyIconFooterHtml,
+    });
+
+    expect(footerDoc.author).toBe("Ada Reader");
+    expect(footerDoc.markdown).not.toContain("Ada Reader");
+    expect(footerDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("honors effective inline CSS cascade and ignores position:static, left:auto, and transform:none in canvas overlay checks [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Normal Flow Canvas Sibling</title></head>
+        <body>
+          <article>
+            <h1>Normal Flow Canvas Sibling</h1>
+            <p>First article paragraph describing visual backgrounds beside normal flow text containers.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:absolute;position:static"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="left:auto;transform:none"><span>Static</span><span>Label</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:static;left:20px"><span>Normal</span><span>Flow</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:absolute !important;position:static"><span>Pinned</span><span>Overlay</span></div>
+            </div>
+            <p>Closing paragraph confirming that static or auto-offset siblings remain intact while active overlays are removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/normal-flow-canvas",
+      html,
+    });
+
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.markdown).toContain("StaticLabel");
+    expect(doc.markdown).toContain("NormalFlow");
+    expect(doc.markdown).not.toContain("PinnedOverlay");
+    expect(doc.markdown).not.toContain("Pinned");
+  });
+
+  test("ignores time-only and button-only paragraphs when checking whether a share dl is embedded between body prose [criterion:BUG-178-2]", async () => {
+    const leadingTimeParaHtml = `<!doctype html>
+      <html>
+        <head><title>Leading Time Paragraph</title></head>
+        <body>
+          <article>
+            <h1>Leading Time Paragraph</h1>
+            <p><time datetime="2026-12-09">Wednesday, December 9, 2026</time></p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Ada Reader</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">Dec 9, 2026</time></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p>First real article paragraph explaining distributed indexing architecture in production systems.</p>
+            <p>Second real article paragraph detailing replication checkpoints and fault tolerance.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const leadingDoc = await extractHtml({
+      url: "https://essays.example/leading-time-para",
+      html: leadingTimeParaHtml,
+    });
+    expect(leadingDoc.author).toBe("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Copy link");
+
+    const trailingButtonParaHtml = `<!doctype html>
+      <html>
+        <head><title>Trailing Button Paragraph</title></head>
+        <body>
+          <article>
+            <h1>Trailing Button Paragraph</h1>
+            <p>First real article paragraph explaining distributed indexing architecture in production systems.</p>
+            <p>Second real article paragraph detailing replication checkpoints and fault tolerance.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Ada Reader</dd>
+              <dt>Date</dt>
+              <dd><time datetime="2026-12-09">Dec 9, 2026</time></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p><button>Read more engineering articles</button></p>
+          </article>
+        </body>
+      </html>`;
+
+    const trailingDoc = await extractHtml({
+      url: "https://essays.example/trailing-button-para",
+      html: trailingButtonParaHtml,
+    });
+    expect(trailingDoc.author).toBe("Ada Reader");
+    expect(trailingDoc.markdown).not.toContain("Ada Reader");
+    expect(trailingDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("handles spaced ! important and inset shorthand overrides when checking canvas overlay styles [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Inset And Important Canvas Siblings</title></head>
+        <body>
+          <article>
+            <h1>Inset And Important Canvas Siblings</h1>
+            <p>First article paragraph describing normal flow content beside decorative canvas layers.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:absolute;position:static ! important"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;top:20px;inset:auto"><span>Reset</span><span>Inset</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset:20px auto auto;top:auto"><span>Reset</span><span>Top</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset:20px 10px auto;top:auto"><span>Active</span><span>Right</span></div>
+            </div>
+            <p>Closing paragraph confirming superseded offsets keep prose while active inset offsets strip overlays.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/inset-important-canvas",
+      html,
+    });
+
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.markdown).toContain("ResetInset");
+    expect(doc.markdown).toContain("ResetTop");
+    expect(doc.markdown).not.toContain("ActiveRight");
+    expect(doc.markdown).not.toContain("Active");
+  });
+
+  test("respects inline CSS width and height overrides when classifying tiny icons vs captioned figures in dl elements [criterion:BUG-178-2]", async () => {
+    const cssUpscaledImgHtml = `<!doctype html>
+      <html>
+        <head><title>CSS Sized Figure In DL</title></head>
+        <body>
+          <article>
+            <h1>CSS Sized Figure In DL</h1>
+            <p>First article paragraph describing the system taxonomy and domain boundaries in detail.</p>
+            <p>Second article paragraph pointing readers to the visual taxonomy figure below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <img src="https://assets.example/taxonomy.png" alt="Taxonomy figure" width="40" height="40" style="width:240px;height:100px" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const imgDoc = await extractHtml({
+      url: "https://docs.example/css-sized-dl-img",
+      html: cssUpscaledImgHtml,
+    });
+    expect(imgDoc.markdown).toContain("Taxonomy");
+    expect(imgDoc.markdown).toContain("https://assets.example/taxonomy.png");
+    expect(imgDoc.markdown).not.toContain("Copy link");
+
+    const pctSizedImgHtml = `<!doctype html>
+      <html>
+        <head><title>Percent Sized Figure In DL</title></head>
+        <body>
+          <article>
+            <h1>Percent Sized Figure In DL</h1>
+            <p>First article paragraph describing responsive figures rendered inside definition lists.</p>
+            <p>Second article paragraph concluding the layout note before the diagram below.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Layout <img src="https://assets.example/layout.png" alt="Layout figure" width="40" height="40" style="width:100%;height:auto" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const pctDoc = await extractHtml({
+      url: "https://docs.example/pct-sized-dl-img",
+      html: pctSizedImgHtml,
+    });
+    expect(pctDoc.markdown).toContain("Layout");
+    expect(pctDoc.markdown).toContain("https://assets.example/layout.png");
+    expect(pctDoc.markdown).not.toContain("Copy link");
+
+    const cssTinyAvatarHtml = `<!doctype html>
+      <html>
+        <head><title>CSS Sized Avatar Footer</title></head>
+        <body>
+          <article>
+            <h1>CSS Sized Avatar Footer</h1>
+            <p>First article paragraph explaining footer author avatars styled with inline dimensions.</p>
+            <p>Second article paragraph finishing the essay before the author metadata bar.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd><img src="https://cdn.example/avatar.png" width="40" height="40" style="width:24px;height:24px" alt="" /> Ada Reader</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const avatarDoc = await extractHtml({
+      url: "https://essays.example/css-avatar-footer",
+      html: cssTinyAvatarHtml,
+    });
+    expect(avatarDoc.author).toBe("Ada Reader");
+    expect(avatarDoc.markdown).not.toContain("Ada Reader");
+    expect(avatarDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("preserves ordinary definition-list terms whose non-control titles or links mention copy or share [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>C++ and Finance Glossary</title></head>
+        <body>
+          <article>
+            <h1>C++ and Finance Glossary</h1>
+            <p>Technical articles frequently define programming and equity terms inside semantic definition lists.</p>
+            <dl>
+              <dt>Copy constructor</dt>
+              <dd><code title="Copy constructor">A constructor that copies an existing object.</code></dd>
+              <dt>Share price</dt>
+              <dd><a href="/finance/share-price" title="Share price">Share price</a></dd>
+              <dt>Copy</dt>
+              <dd><button title="Copy constructor">Copy constructor</button></dd>
+              <dt>Share</dt>
+              <dd><a href="/docs/share-price">Share price</a></dd>
+            </dl>
+            <p>Each term remains intact because none of those definitions are interactive sharing widgets.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/glossary-copy-share",
+      html,
+    });
+    expect(doc.markdown).toContain("Copy constructor");
+    expect(doc.markdown).toContain(
+      "A constructor that copies an existing object.",
+    );
+    expect(doc.markdown).toContain("Share price");
+    expect(doc.markdown).toContain("/finance/share-price");
+    expect(doc.markdown).toContain("/docs/share-price");
+  });
+
+  test("preserves static offset styles and zero-offset relative spans beside decorative canvases [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Static And Zero Offset Canvas Siblings</title></head>
+        <body>
+          <article>
+            <h1>Static And Zero Offset Canvas Siblings</h1>
+            <p>First article paragraph describing performance charts with inline captions next to decorative canvases.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="top:20px">Latency in milliseconds</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:relative;top:0">Throughput per second</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:relative;inset:0px 0%">Zero inset label</span>
+            </div>
+            <p>Closing paragraph confirming that static offsets and zero relative offsets stay in normal flow.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/static-zero-canvas",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency in milliseconds");
+    expect(doc.sanitizedHtml).toContain("Latency in milliseconds");
+    expect(doc.markdown).toContain("Throughput per second");
+    expect(doc.markdown).toContain("Zero inset label");
+  });
+
+  test("resolves physical and logical inline CSS media dimensions by cascade order and !important [criterion:BUG-178-2]", async () => {
+    const importantPhysicalHtml = `<!doctype html>
+      <html>
+        <head><title>Important Physical Figure Size</title></head>
+        <body>
+          <article>
+            <h1>Important Physical Figure Size</h1>
+            <p>First article paragraph describing architecture figures styled with mixed physical and logical CSS sizing.</p>
+            <p>Second article paragraph finishing the walkthrough before the trailing figure definition list.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <img width="40" height="40" src="https://assets.example/figure.png" alt="Taxonomy figure" style="width:240px!important;height:100px!important;inline-size:24px;block-size:24px" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const importantDoc = await extractHtml({
+      url: "https://essays.example/important-physical-figure",
+      html: importantPhysicalHtml,
+    });
+    expect(importantDoc.markdown).toContain("Taxonomy");
+    expect(importantDoc.markdown).toContain(
+      "https://assets.example/figure.png",
+    );
+    expect(importantDoc.markdown).not.toContain("Copy link");
+
+    const laterPhysicalHtml = `<!doctype html>
+      <html>
+        <head><title>Later Physical Figure Size</title></head>
+        <body>
+          <article>
+            <h1>Later Physical Figure Size</h1>
+            <p>First article paragraph describing figures where physical CSS dimensions appear after logical defaults.</p>
+            <p>Second article paragraph finishing the walkthrough before the trailing figure definition list.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Taxonomy <img width="40" height="40" src="https://assets.example/figure-later.png" alt="Taxonomy figure" style="inline-size:24px;block-size:24px;width:240px;height:100px" /></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const laterDoc = await extractHtml({
+      url: "https://essays.example/later-physical-figure",
+      html: laterPhysicalHtml,
+    });
+    expect(laterDoc.markdown).toContain("Taxonomy");
+    expect(laterDoc.markdown).toContain(
+      "https://assets.example/figure-later.png",
+    );
+    expect(laterDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("preserves identity transforms beside decorative canvases while stripping non-zero transforms [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Identity Transform Canvas Sibling</title></head>
+        <body>
+          <article>
+            <h1>Identity Transform Canvas Sibling</h1>
+            <p>First article paragraph introducing timing metrics beside an illustrative canvas.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translateY(0)">Latency in milliseconds</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translate(0px, 0%) scale(1) rotate(0deg)">Throughput in ops</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:matrix(1, 0, 0, 1, 0, 0)">Memory footprint</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="display:inline-block;transform:translateY(-50%)">Floating Badge</span>
+            </div>
+            <p>Closing paragraph confirming identity transforms stay intact while shifted badges are removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/identity-transform-canvas",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency in milliseconds");
+    expect(doc.sanitizedHtml).toContain("Latency in milliseconds");
+    expect(doc.markdown).toContain("Throughput in ops");
+    expect(doc.markdown).toContain("Memory footprint");
+    expect(doc.markdown).not.toContain("Floating Badge");
+  });
+
+  test("preserves local documentation links whose path mentions share-intent hostnames [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>API Endpoint Reference</title></head>
+        <body>
+          <article>
+            <h1>API Endpoint Reference</h1>
+            <p>Documentation pages sometimes mirror third-party endpoint paths inside local reference links.</p>
+            <dl>
+              <dt>API endpoint</dt>
+              <dd><a href="/docs/x.com/intent/tweet">X</a></dd>
+              <dt>Mirror link</dt>
+              <dd><a href="https://docs.example/x.com/intent/tweet">X</a></dd>
+            </dl>
+            <p>Neither link points at a live social share intent host so both entries stay intact.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/api-endpoints",
+      html,
+    });
+    expect(doc.markdown).toContain("API endpoint");
+    expect(doc.markdown).toContain("/docs/x.com/intent/tweet");
+    expect(doc.markdown).toContain("https://docs.example/x.com/intent/tweet");
+  });
+
+  test("preserves visible definition values marked with role=status [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Incident Status Summary</title></head>
+        <body>
+          <article>
+            <h1>Incident Status Summary</h1>
+            <p>Operations reports display live incident categories inside definition lists with accessible status roles.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd role="status">Persistent connection failures</dd>
+            </dl>
+            <p>Following remediation, traffic recovered across all edge clusters.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://status.example/incident-42",
+      html,
+    });
+    expect(doc.markdown).toContain("Category");
+    expect(doc.markdown).toContain("Persistent connection failures");
+  });
+
+  test("resolves inline SVG styles before canvas overlay cleanup mutates adjacent sibling selectors [criterion:BUG-177-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Sibling SVG Style Order</title>
+          <style>canvas + svg rect { display: none; }</style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Sibling SVG Style Order</h1>
+            <p>First article paragraph describing a live chart next to a decorative canvas header.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:absolute">Overlay</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+                <title>Chart legend</title>
+                <rect width="160" height="100" fill="red" />
+              </svg>
+            </div>
+            <p>Closing paragraph confirming the legend chart keeps its original non-adjacent styling.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://essays.example/canvas-sibling-svg",
+      html,
+    });
+    expect(doc.markdown).not.toContain("Overlay");
+    expect(doc.markdown).toContain("Chart legend");
+    expect(doc.embeddedMedia?.length).toBe(1);
+    const pngBytes = doc.embeddedMedia?.[0]?.bytes;
+    expect(pngBytes).toBeDefined();
+    if (pngBytes === undefined) return;
+    const { rasterizeInlineSvgToPng } = await import("./svg-raster");
+    const redControl = await rasterizeInlineSvgToPng(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><title>Chart legend</title><rect width="160" height="100" fill="red" /></svg>`,
+    );
+    expect(redControl).not.toBeNull();
+    if (redControl === null) return;
+    expect(Buffer.from(pngBytes).equals(Buffer.from(redControl.bytes))).toBe(
+      true,
+    );
+  });
+
+  test("checks the raw SVG byte limit on source markup rather than CSS-expanded XML [criterion:BUG-177-1]", async () => {
+    const points = Array.from(
+      { length: 4173 },
+      (_, i) =>
+        `<rect class="point" x="${String(i % 100)}" y="${String(Math.floor(i / 100))}" width="1" height="1"/>`,
+    ).join("");
+    const svg = `<svg width="160" height="100"><style>.point{fill:royalblue;stroke:navy;stroke-width:.5;opacity:.8}</style>${points}</svg>`;
+    const html = `<!doctype html>
+      <html>
+        <head><title>Dense Scatter Chart</title></head>
+        <body>
+          <article>
+            <h1>Dense Scatter Chart</h1>
+            <p>First article paragraph describing latency percentiles across thousands of requests.</p>
+            <figure>${svg}</figure>
+            <p>Closing paragraph analyzing tail latency outliers after deployment.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/dense-scatter",
+      html,
+    });
+    expect(doc.embeddedMedia?.length).toBe(1);
+
+    const oversizedPoints = Array.from(
+      { length: 12000 },
+      (_, i) =>
+        `<rect class="point" x="${String(i % 100)}" y="${String(Math.floor(i / 100))}" width="1" height="1"/>`,
+    ).join("");
+    const oversizedHtml = `<!doctype html>
+      <html>
+        <head><title>Oversized Chart</title></head>
+        <body>
+          <article>
+            <h1>Oversized Chart</h1>
+            <p>First article paragraph introducing a raw SVG larger than the source byte limit.</p>
+            <figure><svg width="160" height="100">${oversizedPoints}</svg></figure>
+            <p>Closing paragraph confirming oversized raw SVGs stay skipped.</p>
+          </article>
+        </body>
+      </html>`;
+    const oversizedDoc = await extractHtml({
+      url: "https://charts.example/oversized-scatter",
+      html: oversizedHtml,
+    });
+    expect(oversizedDoc.embeddedMedia?.length ?? 0).toBe(0);
+  });
+
+  test("preserves normal-flow data-label captions beside decorative canvases while stripping positioned chips [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Canvas Normal Flow Captions</title></head>
+        <body>
+          <article>
+            <h1>Canvas Normal Flow Captions</h1>
+            <p>First article paragraph describing latency measurements across regions.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="position:static" data-label="series">Median latency</span>
+              <span data-label="unit">Milliseconds</span>
+              <span style="position:absolute">Decorative chip</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:static" data-news-labels="true"><span>Static</span><span>Caption</span></div>
+            </div>
+            <p>Closing paragraph explaining tail latency recovery after failover.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-normal-flow-captions",
+      html,
+    });
+    expect(doc.markdown).toContain("Median latency");
+    expect(doc.sanitizedHtml).toContain("Median latency");
+    expect(doc.markdown).toContain("Milliseconds");
+    expect(doc.markdown).toContain("StaticCaption");
+    expect(doc.markdown).not.toContain("Decorative chip");
+    expect(doc.sanitizedHtml).not.toContain("Decorative chip");
+  });
+
+  test("preserves normal-flow captions with intra-span spaces, stylesheet position:static, or positioned child badges beside decorative canvases [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Caption Normal Flow Variants</title>
+          <style>
+            .static-labels { position: static; }
+            .labels { position: static; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Caption Normal Flow Variants</h1>
+            <p>First article paragraph introducing latency distributions across edge nodes.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels"><span>Median</span><span> latency</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="static-labels"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:static">
+                <span>P99 latency</span>
+                <span style="position:absolute" aria-hidden="true">Live</span>
+              </div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div>
+                <span style="position:absolute">Floating A</span>
+                <span style="position:absolute">Floating B</span>
+              </div>
+            </div>
+            <p>Closing paragraph confirming normal-flow captions stay visible while floating chips strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-caption-normal-flow",
+      html,
+    });
+    expect(doc.markdown).toContain("Median latency");
+    expect(doc.sanitizedHtml).toContain("Median");
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.markdown).toContain("P99 latency");
+    expect(doc.markdown).not.toContain("Floating A");
+    expect(doc.markdown).not.toContain("Floating B");
+  });
+
+  test("resolves CSS var() custom properties and fallbacks for canvas caption position rules [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Caption Variable Position</title>
+          <style>
+            :root { --caption-position: static; }
+            .labels-from-var { position: var(--caption-position); }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Caption Variable Position</h1>
+            <p>First article paragraph describing CSS variable driven layout rules.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels labels-from-var"><span>Inter</span><span>operability</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" style="position: var(--absent, static)"><span>Fallback</span><span>Static</span></div>
+            </div>
+            <div style="--flow-pos: static">
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" style="position: var(--flow-pos)"><span>Inline</span><span>Inherited</span></div>
+            </div>
+            <div style="--chip-pos: absolute">
+              <canvas aria-hidden="true"></canvas>
+              <span style="position: var(--chip-pos)">DynamicChip</span>
+            </div>
+            <div style="position: static">
+              <canvas aria-hidden="true"></canvas>
+              <div class="labels" style="position: inherit"><span>Inherit</span><span>Static</span></div>
+            </div>
+            <p>Closing paragraph verifying variable-resolved positions match browser flow.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-caption-var-position",
+      html,
+    });
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.sanitizedHtml).toContain("Inter");
+    expect(doc.markdown).toContain("FallbackStatic");
+    expect(doc.markdown).toContain("InlineInherited");
+    expect(doc.markdown).toContain("InheritStatic");
+    expect(doc.markdown).not.toContain("DynamicChip");
+    expect(doc.sanitizedHtml).not.toContain("DynamicChip");
+  });
+
+  test("preserves unpositioned default-static label containers beside decorative canvases while stripping stylesheet-positioned overlays [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Default Static Chart Labels</title>
+          <style>
+            .positioned-overlay { position: absolute; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Default Static Chart Labels</h1>
+            <p>First article paragraph describing tail latency percentiles measured across production clusters.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="chart-labels"><span>p</span><span>99</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div data-news-labels="true"><span>p</span><span>95</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="positioned-overlay"><span>Floating</span><span>Overlay</span></div>
+            </div>
+            <p>Closing paragraph confirming unpositioned default-static labels stay visible in Markdown and sanitized HTML.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/default-static-chart-labels",
+      html,
+    });
+    expect(doc.markdown).toContain("p99");
+    expect(doc.sanitizedHtml).toContain("p99");
+    expect(doc.markdown).toContain("p95");
+    expect(doc.sanitizedHtml).toContain("p95");
+    expect(doc.markdown).not.toContain("FloatingOverlay");
+    expect(doc.sanitizedHtml).not.toContain("Floating");
+  });
+
+  test("resolves stylesheet transform and offset rules across cascade and !important in canvas cleanup [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Stylesheet Transform And Offset Canvas</title>
+          <style>
+            :root { --cancel-shift: none; }
+            .caption { transform: none !important; }
+            .var-cancelled { transform: var(--cancel-shift) !important; }
+            .css-overlay { transform: translateY(-50%); }
+            .rel-overlay { position: relative; top: -24px; }
+            .rel-cancelled { position: relative; top: auto !important; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Stylesheet Transform And Offset Canvas</h1>
+            <p>First article paragraph describing chart telemetry captured across edge regions.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="transform:translateX(8px)"><span>Measured</span><span> latency</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="var-cancelled" style="transform:translateY(-12px)"><span>Variable</span><span> cleared</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="rel-cancelled" style="top:24px"><span>Offset</span><span> cleared</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="css-overlay"><span>Stylesheet</span><span>Chip</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="rel-overlay"><span>Relative</span><span>Chip</span></div>
+            </div>
+            <p>Closing paragraph confirming stylesheet overrides match rendered browser layout.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/stylesheet-transform-canvas",
+      html,
+    });
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+    expect(doc.markdown).toContain("Variable cleared");
+    expect(doc.markdown).toContain("Offset cleared");
+    expect(doc.markdown).not.toContain("StylesheetChip");
+    expect(doc.sanitizedHtml).not.toContain("Stylesheet");
+    expect(doc.markdown).not.toContain("RelativeChip");
+    expect(doc.sanitizedHtml).not.toContain("Relative");
+  });
+
+  test("preserves embedded iframe, canvas, and object media inside metadata-labeled dl definitions [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Embedded Media Definition List</title></head>
+        <body>
+          <article>
+            <h1>Embedded Media Definition List</h1>
+            <p>First article paragraph describing interactive system traces embedded in documentation.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd><iframe title="Interactive legend" src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe></dd>
+              <dt>Owner</dt>
+              <dd>Assigned team.</dd>
+            </dl>
+            <dl>
+              <dt>Published</dt>
+              <dd><canvas width="120" height="80"></canvas></dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <p>Closing paragraph confirming embedded media terms stay intact while share widgets strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/embedded-media-dl",
+      html,
+    });
+    expect(doc.markdown).toContain("Category");
+    expect(doc.sanitizedHtml).toContain("Category");
+    expect(doc.markdown).toContain("dQw4w9WgXcQ");
+    expect(doc.markdown).toContain("Owner");
+    expect(doc.markdown).toContain("Assigned team.");
+    expect(doc.markdown).toContain("Published");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
+
+  test("preserves captions left in place by relative axis precedence, zero calc expressions, inline display, or all:unset [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Stationary Canvas Captions</title>
+          <style>
+            .reset-all { all: unset !important; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Stationary Canvas Captions</h1>
+            <p>First article paragraph introducing stationary chart labels beside decorative canvases.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="position:relative;top:0;bottom:24px"><span>Measured</span><span> latency</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="position:relative;left:0;right:24px"><span>Left</span><span> zero</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="position:relative;top:calc(4px - 4px)"><span>Calc</span><span> zero</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="transform:translateX(calc(4px - 4px))"><span>Transform</span><span> zero</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="display:inline;transform:translateX(8px)"><span>Inline</span><span> box</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <span style="transform:translateX(8px)">Inline span label</span>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption reset-all" style="transform:translateX(8px)"><span>Reset</span><span> caption</span></div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="caption" style="display:inline-block;transform:translateX(8px)"><span>Moved</span><span>Badge</span></div>
+            </div>
+            <p>Closing paragraph confirming stationary labels stay intact while moved badges strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/stationary-canvas-captions",
+      html,
+    });
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+    expect(doc.markdown).toContain("Left zero");
+    expect(doc.markdown).toContain("Calc zero");
+    expect(doc.markdown).toContain("Transform zero");
+    expect(doc.markdown).toContain("Inline box");
+    expect(doc.markdown).toContain("Inline span label");
+    expect(doc.markdown).toContain("Reset caption");
+    expect(doc.markdown).not.toContain("MovedBadge");
+    expect(doc.sanitizedHtml).not.toContain("Moved");
+  });
+
+  test("evaluates all decorative canvas siblings before removing overlays so :first-of-type does not shift onto captions [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Canvas Sibling Selector Order</title>
+          <style>
+            .chip:first-of-type { position: absolute; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Canvas Sibling Selector Order</h1>
+            <p>First article paragraph describing latency metrics beside an interactive canvas.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div class="chip"><span>Overlay</span><span> chip</span></div>
+              <div class="chip"><span>Measured</span><span> latency</span></div>
+            </div>
+            <p>Closing paragraph confirming that only the original first-of-type overlay is removed.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/canvas-sibling-selector-order",
+      html,
+    });
+    expect(doc.markdown).not.toContain("Overlay chip");
+    expect(doc.sanitizedHtml).not.toContain("Overlay chip");
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+  });
+
+  test("preserves trailing article definition terms beside a share button while removing only the share group [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Packet Telemetry Definitions</title></head>
+        <body>
+          <article>
+            <h1>Packet Telemetry Definitions</h1>
+            <p>Network telemetry pipelines classify every incoming frame before forwarding metrics downstream.</p>
+            <p>The final term below defines the primary classification label used in queue reports.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd>Packet arrival classification.</dd>
+              <dt>Share</dt>
+              <dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/packet-telemetry-dl",
+      html,
+    });
+    expect(doc.markdown).toContain("Category");
+    expect(doc.sanitizedHtml).toContain("Category");
+    expect(doc.markdown).toContain("Packet arrival classification.");
+    expect(doc.sanitizedHtml).toContain("Packet arrival classification.");
+    expect(doc.markdown).not.toContain("Copy link");
+  });
+
+  test("does not extract a false article author from a definition list inside an article aside sidebar [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Protocol Sidebar Reference</title></head>
+        <body>
+          <article>
+            <h1>Protocol Sidebar Reference</h1>
+            <p>Each protocol revision records maintainer notes inside an embedded callout sidebar between sections.</p>
+            <aside>
+              <dl>
+                <dt>Author</dt>
+                <dd>Protocol maintainer</dd>
+                <dt>Date</dt>
+                <dd><time datetime="2026-11-09">Patch release</time></dd>
+              </dl>
+            </aside>
+            <p>Subsequent paragraphs continue describing wire compatibility guarantees across versions.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/protocol-sidebar",
+      html,
+    });
+    expect(doc.author).toBeNull();
+  });
+
+  test("preserves stationary captions under CSS direction:rtl, display:contents, and cancelling transform chains [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>RTL Contents And Cancelling Transforms</title>
+          <style>
+            .rtl-wrap { direction: rtl; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>RTL Contents And Cancelling Transforms</h1>
+            <p>First article paragraph describing visual layout edge cases beside decorative canvases.</p>
+            <div style="direction:rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;left:24px;right:0">Measured latency</div>
+            </div>
+            <div class="rtl-wrap">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;left:12px;right:0">Stylesheet RTL</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="display:contents;position:absolute">Contents box</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:translateX(8px) translateX(-8px)">Cancelled shift</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:rotate(45deg) rotate(-45deg) scale(2) scale(0.5)">Cancelled matrix</div>
+            </div>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:translateY(50%) translateY(-50%)">Cancelled percent</div>
+            </div>
+            <div style="direction:ltr">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;left:24px;right:0">MovedLTR</div>
+            </div>
+            <p>Closing paragraph confirming stationary captions stay intact while shifted overlays strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://charts.example/rtl-contents-cancelling-transforms",
+      html,
+    });
+    expect(doc.markdown).toContain("Measured latency");
+    expect(doc.sanitizedHtml).toContain("Measured latency");
+    expect(doc.markdown).toContain("Stylesheet RTL");
+    expect(doc.markdown).toContain("Contents box");
+    expect(doc.markdown).toContain("Cancelled shift");
+    expect(doc.markdown).toContain("Cancelled matrix");
+    expect(doc.markdown).toContain("Cancelled percent");
+    expect(doc.markdown).not.toContain("MovedLTR");
+    expect(doc.sanitizedHtml).not.toContain("MovedLTR");
+  });
+
+  test("preserves trailing glossary Date and Author descriptions beside a share button [criterion:BUG-178-2]", async () => {
+    const dateGlossaryHtml = `<!doctype html>
+      <html>
+        <head><title>Packet Queue Fields</title></head>
+        <body>
+          <article>
+            <h1>Packet Queue Fields</h1>
+            <p>Each queued packet records header metadata for downstream scheduler metrics.</p>
+            <p>The glossary entry below explains the timestamp field used by queue workers.</p>
+            <dl>
+              <dt>Date</dt>
+              <dd>Packet enqueue time</dd>
+              <dt>Share</dt>
+              <dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const dateDoc = await extractHtml({
+      url: "https://docs.example/packet-queue-fields",
+      html: dateGlossaryHtml,
+    });
+    expect(dateDoc.markdown).toContain("Date");
+    expect(dateDoc.sanitizedHtml).toContain("Date");
+    expect(dateDoc.markdown).toContain("Packet enqueue time");
+    expect(dateDoc.sanitizedHtml).toContain("Packet enqueue time");
+    expect(dateDoc.markdown).not.toContain("Copy link");
+
+    const authorGlossaryHtml = `<!doctype html>
+      <html>
+        <head><title>Packet Owner Fields</title></head>
+        <body>
+          <article>
+            <h1>Packet Owner Fields</h1>
+            <p>Each queued packet records ownership metadata for downstream audit logs.</p>
+            <p>The glossary entry below explains the author field stored on every record.</p>
+            <dl>
+              <dt>Author</dt>
+              <dd>Packet creator identity</dd>
+              <dt>Share</dt>
+              <dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const authorDoc = await extractHtml({
+      url: "https://docs.example/packet-owner-fields",
+      html: authorGlossaryHtml,
+    });
+    expect(authorDoc.author).toBeNull();
+    expect(authorDoc.markdown).toContain("Author");
+    expect(authorDoc.markdown).toContain("Packet creator identity");
+    expect(authorDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("never promotes a fallback article author from a trailing aside sidebar containing a share button [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Trailing Sidebar With Share</title></head>
+        <body>
+          <article>
+            <h1>Trailing Sidebar With Share</h1>
+            <p>First article paragraph describing distributed consensus checkpoints in production clusters.</p>
+            <p>Final article paragraph concluding the architecture specification.</p>
+            <aside>
+              <dl>
+                <dt>Author</dt>
+                <dd>Ada Maintainer</dd>
+                <dt>Share</dt>
+                <dd><button>Copy link</button></dd>
+              </dl>
+            </aside>
+            <aside>
+              <dl>
+                <dt>Author</dt>
+                <dd>Protocol maintainer</dd>
+                <dt>Share</dt>
+                <dd><button>Copy link</button></dd>
+              </dl>
+            </aside>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/trailing-sidebar-share",
+      html,
+    });
+    expect(doc.author).toBeNull();
+  });
+
+  test("maps logical inset offsets and over-constrained relative edges using direction and writing-mode [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Logical Insets And Writing Modes</title>
+          <style>
+            .vrl { writing-mode: vertical-rl; }
+            .vrl-rtl { writing-mode: vertical-rl; direction: rtl; }
+            .reset-wm { writing-mode: vertical-rl; all: initial; position: relative; inset-inline: 0 12px; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <div style="direction:rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-inline:0 12px">Latency legend</div>
+              <div style="position:relative;inset-inline-start:0;inset-inline-end:12px">Start zero RTL</div>
+              <div style="position:relative;inset-inline-start:12px;inset-inline-end:0">MovedRTL</div>
+            </div>
+            <div class="vrl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-block:0 12px">Vertical block zero</div>
+              <div style="position:relative;right:0;left:12px">Vertical physical right zero</div>
+              <div style="position:relative;inset-block:12px 0">MovedVRL</div>
+            </div>
+            <div class="vrl-rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-inline:0 12px">Vertical RTL inline zero</div>
+            </div>
+            <div style="direction:ltr">
+              <canvas aria-hidden="true"></canvas>
+              <div style="direction:rtl;position:relative;inset-inline:12px 0">Child RTL left zero</div>
+              <div style="direction:rtl;position:relative;inset-inline:0 12px">MovedChildRTL</div>
+            </div>
+            <div style="direction:rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div class="reset-wm">Reset writing mode keeps RTL</div>
+            </div>
+            <div style="direction:rtl;--rtl-inset:0 12px">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-inline:var(--rtl-inset)">Dynamic var RTL inset</div>
+              <div style="display:contents;direction:ltr">
+                <span style="position:relative;inset-inline:12px 0">Contents skipped CB RTL</span>
+              </div>
+            </div>
+            <p>Closing paragraph confirming stationary logical captions stay intact while shifted overlays strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/logical-insets-writing-mode",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency legend");
+    expect(doc.sanitizedHtml).toContain("Latency legend");
+    expect(doc.markdown).toContain("Start zero RTL");
+    expect(doc.sanitizedHtml).toContain("Start zero RTL");
+    expect(doc.markdown).toContain("Vertical block zero");
+    expect(doc.markdown).toContain("Vertical physical right zero");
+    expect(doc.markdown).toContain("Vertical RTL inline zero");
+    expect(doc.markdown).toContain("Child RTL left zero");
+    expect(doc.markdown).toContain("Reset writing mode keeps RTL");
+    expect(doc.markdown).toContain("Dynamic var RTL inset");
+    expect(doc.markdown).toContain("Contents skipped CB RTL");
+    expect(doc.markdown).not.toContain("MovedRTL");
+    expect(doc.sanitizedHtml).not.toContain("MovedRTL");
+    expect(doc.markdown).not.toContain("MovedVRL");
+    expect(doc.sanitizedHtml).not.toContain("MovedVRL");
+    expect(doc.markdown).not.toContain("MovedChildRTL");
+    expect(doc.sanitizedHtml).not.toContain("MovedChildRTL");
+  });
+
+  test("preserves trailing glossary inline-code, acronym, and prose-date entries beside a share button [criterion:BUG-178-2]", async () => {
+    const codeAuthorHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Author</dt><dd><code>UUID</code></dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const codeAuthorDoc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html: codeAuthorHtml,
+    });
+    expect(codeAuthorDoc.author).toBeNull();
+    expect(codeAuthorDoc.markdown).toContain("Author");
+    expect(codeAuthorDoc.markdown).toContain("UUID");
+    expect(codeAuthorDoc.sanitizedHtml).toContain("Author");
+    expect(codeAuthorDoc.sanitizedHtml).toContain("UUID");
+    expect(codeAuthorDoc.markdown).not.toContain("Copy link");
+
+    const codeDateHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Date</dt><dd><code>2026-12-10</code></dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const codeDateDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-date",
+      html: codeDateHtml,
+    });
+    expect(codeDateDoc.markdown).toContain("Date");
+    expect(codeDateDoc.markdown).toContain("2026-12-10");
+    expect(codeDateDoc.sanitizedHtml).toContain("Date");
+    expect(codeDateDoc.sanitizedHtml).toContain("2026-12-10");
+    expect(codeDateDoc.markdown).not.toContain("Copy link");
+
+    const plainAcronymHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Author</dt><dd>UUID</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const plainAcronymDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-acronym",
+      html: plainAcronymHtml,
+    });
+    expect(plainAcronymDoc.author).toBeNull();
+    expect(plainAcronymDoc.markdown).toContain("Author");
+    expect(plainAcronymDoc.markdown).toContain("UUID");
+    expect(plainAcronymDoc.markdown).not.toContain("Copy link");
+
+    const proseDateHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt>Date</dt><dd>ISO 8601 format like 2026-12-10</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const proseDateDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-prose-date",
+      html: proseDateHtml,
+    });
+    expect(proseDateDoc.markdown).toContain("Date");
+    expect(proseDateDoc.markdown).toContain("ISO 8601 format like 2026-12-10");
+    expect(proseDateDoc.markdown).not.toContain("Copy link");
+
+    const codeDtHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <dl>
+              <dt><code>Author</code></dt><dd>Ada Reader</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </article>
+        </body>
+      </html>`;
+
+    const codeDtDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-code-dt",
+      html: codeDtHtml,
+    });
+    expect(codeDtDoc.author).toBeNull();
+    expect(codeDtDoc.markdown).toContain("Author");
+    expect(codeDtDoc.markdown).toContain("Ada Reader");
+    expect(codeDtDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("preserves position:sticky captions beside decorative canvases while stripping transformed sticky overlays [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:sticky;top:1rem">Latency legend</div>
+              <div style="position:sticky;inset-block-start:16px">Sticky logical caption</div>
+              <div style="position:sticky;top:1rem;transform:translateY(-20px)">StickyMoved</div>
+            </div>
+            <p>A final paragraph documents which configuration settings operators must apply before starting the service or moving the archive to a different region.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency legend");
+    expect(doc.sanitizedHtml).toContain("Latency legend");
+    expect(doc.markdown).toContain("Sticky logical caption");
+    expect(doc.sanitizedHtml).toContain("Sticky logical caption");
+    expect(doc.markdown).not.toContain("StickyMoved");
+    expect(doc.sanitizedHtml).not.toContain("StickyMoved");
+  });
+
+  test("preserves trailing glossary and uncorroborated body dl definitions beside share controls without promoting false authors [criterion:BUG-178-2]", async () => {
+    const buildArticle = (dlHtml: string) => `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            ${dlHtml}
+          </article>
+        </body>
+      </html>`;
+
+    const glossaryDoc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html: buildArticle(`
+        <dl class="glossary">
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(glossaryDoc.author).toBeNull();
+    expect(glossaryDoc.markdown).toContain("Author");
+    expect(glossaryDoc.markdown).toContain("Current User");
+    expect(glossaryDoc.sanitizedHtml).toContain("Author");
+    expect(glossaryDoc.sanitizedHtml).toContain("Current User");
+    expect(glossaryDoc.markdown).not.toContain("Copy link");
+
+    const bareDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-bare",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(bareDoc.author).toBeNull();
+    expect(bareDoc.markdown).toContain("Author");
+    expect(bareDoc.markdown).toContain("Current User");
+    expect(bareDoc.markdown).not.toContain("Copy link");
+
+    const glossaryWithTimeDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-glossary-time",
+      html: buildArticle(`
+        <dl class="glossary">
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">Dec 10</time></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(glossaryWithTimeDoc.author).toBeNull();
+    expect(glossaryWithTimeDoc.markdown).toContain("Current User");
+    expect(glossaryWithTimeDoc.markdown).toContain("Dec 10");
+    expect(glossaryWithTimeDoc.sanitizedHtml).toContain("Current User");
+    expect(glossaryWithTimeDoc.sanitizedHtml).toContain("Dec 10");
+    expect(glossaryWithTimeDoc.markdown).not.toContain("Copy link");
+
+    const dataGlossaryDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-data-glossary",
+      html: buildArticle(`
+        <dl data-glossary>
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">Dec 10</time></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(dataGlossaryDoc.author).toBeNull();
+    expect(dataGlossaryDoc.markdown).toContain("Current User");
+    expect(dataGlossaryDoc.markdown).toContain("Dec 10");
+    expect(dataGlossaryDoc.sanitizedHtml).toContain("Current User");
+    expect(dataGlossaryDoc.sanitizedHtml).toContain("Dec 10");
+    expect(dataGlossaryDoc.markdown).not.toContain("Copy link");
+
+    const dataKindSchemaDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-data-kind",
+      html: buildArticle(`
+        <dl data-kind="schema">
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Date</dt><dd><time datetime="2026-12-10">Dec 10</time></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(dataKindSchemaDoc.author).toBeNull();
+    expect(dataKindSchemaDoc.markdown).toContain("Current User");
+    expect(dataKindSchemaDoc.markdown).toContain("Dec 10");
+    expect(dataKindSchemaDoc.markdown).not.toContain("Copy link");
+
+    const hiddenTimeShareDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-hidden-time",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd>Current User</dd>
+          <dt>Share</dt><dd><button aria-label="Copy link"><time hidden></time></button></dd>
+        </dl>
+      `),
+    });
+    expect(hiddenTimeShareDoc.author).toBeNull();
+    expect(hiddenTimeShareDoc.markdown).toContain("Current User");
+    expect(hiddenTimeShareDoc.sanitizedHtml).toContain("Current User");
+    expect(hiddenTimeShareDoc.markdown).not.toContain("Copy link");
+
+    const hiddenAvatarDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-hidden-avatar",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd><img hidden src="https://docs.example/a.png" width="20" height="20" alt="" /> Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(hiddenAvatarDoc.author).toBeNull();
+    expect(hiddenAvatarDoc.markdown).toContain("Current User");
+    expect(hiddenAvatarDoc.markdown).not.toContain("Copy link");
+
+    const glossaryWithIconDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-glossary-icon",
+      html: buildArticle(`
+        <dl class="glossary">
+          <dt>Author</dt><dd><img src="https://docs.example/icon.png" width="20" height="20" alt="" /> Current User</dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(glossaryWithIconDoc.author).toBeNull();
+    expect(glossaryWithIconDoc.markdown).toContain("Current User");
+    expect(glossaryWithIconDoc.sanitizedHtml).toContain("Current User");
+    expect(glossaryWithIconDoc.markdown).not.toContain("Copy link");
+
+    const linkedBareDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-linked-bare",
+      html: buildArticle(`
+        <dl>
+          <dt>Author</dt><dd><a href="/docs/fields#author">Current User</a></dd>
+          <dt>Share</dt><dd><button>Copy link</button></dd>
+        </dl>
+      `),
+    });
+    expect(linkedBareDoc.author).toBeNull();
+    expect(linkedBareDoc.markdown).not.toContain("Copy link");
+  });
+
+  test("preserves semantic ARIA caption and labelledby elements beside decorative canvases while still stripping presentation overlays [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <figure>
+              <canvas aria-hidden="true"></canvas>
+              <div role="caption" style="position:sticky;top:1rem;transform:translateY(1px)">Median request latency</div>
+              <div role="presentation" style="position:absolute">OverlayChip</div>
+            </figure>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:translateY(1px)"><span role="note">Sampled hourly</span></div>
+            </div>
+            <figure aria-labelledby="latency-cap">
+              <canvas aria-hidden="true"></canvas>
+              <div id="latency-cap" style="transform:translateY(1px)">Latency distribution</div>
+            </figure>
+            <p>A final paragraph documents which configuration settings operators must apply before starting the service or moving the archive to a different region.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html,
+    });
+    expect(doc.markdown).toContain("Median request latency");
+    expect(doc.sanitizedHtml).toContain("Median request latency");
+    expect(doc.markdown).toContain("Sampled hourly");
+    expect(doc.sanitizedHtml).toContain("Sampled hourly");
+    expect(doc.markdown).toContain("Latency distribution");
+    expect(doc.sanitizedHtml).toContain("Latency distribution");
+    expect(doc.markdown).not.toContain("OverlayChip");
+    expect(doc.sanitizedHtml).not.toContain("OverlayChip");
+  });
+
+  test("ignores page-level header and nav metadata lists when resolving article fallback author [criterion:BUG-178-2]", async () => {
+    const headerBeforeArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <header>
+            <dl>
+              <dt>Author</dt><dd>Site Publisher</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </header>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt><dd>Ada Reader</dd>
+                <dt>Share</dt><dd><button>Copy link</button></dd>
+              </dl>
+            </footer>
+          </article>
+        </body>
+      </html>`;
+
+    const docWithFooter = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html: headerBeforeArticleHtml,
+    });
+    expect(docWithFooter.author).toBe("Ada Reader");
+    expect(docWithFooter.markdown).not.toContain("Ada Reader");
+    expect(docWithFooter.markdown).not.toContain("Site Publisher");
+
+    const headerOnlyHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <header>
+            <dl>
+              <dt>Author</dt><dd>Site Publisher</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </header>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const headerOnlyDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-header-only",
+      html: headerOnlyHtml,
+    });
+    expect(headerOnlyDoc.author).toBeNull();
+
+    const navInsideArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <nav>
+              <dl>
+                <dt>Author</dt><dd>Nav Owner</dd>
+                <dt>Share</dt><dd><button>Copy link</button></dd>
+              </dl>
+            </nav>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const navDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-nav",
+      html: navInsideArticleHtml,
+    });
+    expect(navDoc.author).toBeNull();
+
+    const bodyBannerNoArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <header>
+            <dl>
+              <dt>Author</dt><dd>Site Publisher</dd>
+              <dt>Share</dt><dd><button>Copy link</button></dd>
+            </dl>
+          </header>
+          <div class="post">
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <footer>
+              <dl>
+                <dt>Author</dt><dd>Ada Reader</dd>
+                <dt>Share</dt><dd><button>Copy link</button></dd>
+              </dl>
+            </footer>
+          </div>
+        </body>
+      </html>`;
+
+    const noArticleDoc = await extractHtml({
+      url: "https://docs.example/queue-reference-no-article",
+      html: bodyBannerNoArticleHtml,
+    });
+    expect(noArticleDoc.author).toBe("Ada Reader");
+  });
+
+  test("skips inline ancestors when resolving the containing block for relative canvas captions [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Inline Wrapper Containing Block</title></head>
+        <body>
+          <article>
+            <h1>Inline Wrapper Containing Block</h1>
+            <p>First article paragraph describing inline wrappers inside right-to-left containers around decorative canvases.</p>
+            <div dir="rtl">
+              <span dir="ltr">
+                <canvas aria-hidden="true"></canvas>
+                <span style="position:relative;left:12px;right:0">Latency legend</span>
+              </span>
+            </div>
+            <div dir="rtl" style="display:flex">
+              <span dir="ltr">
+                <canvas aria-hidden="true"></canvas>
+                <span style="position:relative;left:12px;right:0">MovedFlexItem</span>
+              </span>
+            </div>
+            <p>Closing paragraph confirming inline wrappers inherit the enclosing block direction while blockified flex items establish their own containing block.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/inline-wrapper-cb",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency legend");
+    expect(doc.sanitizedHtml).toContain("Latency legend");
+    expect(doc.markdown).not.toContain("MovedFlexItem");
+    expect(doc.sanitizedHtml).not.toContain("MovedFlexItem");
+  });
+
+  test("resolves inline SVG CSS lazily within the embedded media budget [criterion:BUG-177-1]", async () => {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      crcTable[n] = c >>> 0;
+    }
+    const pngChunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const typeBuf = Buffer.from(type, "ascii");
+      let crc = 0xffffffff;
+      for (const buf of [typeBuf, data]) {
+        for (const byte of buf) {
+          crc = (crcTable[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
+        }
+      }
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([len, typeBuf, data, crcBuf]);
+    };
+    const makeDistinctInlinePngImg = (idx: number): string => {
+      const width = 64;
+      const height = 64;
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const row = Buffer.alloc(1 + width * 3);
+      const r = (idx * 41) % 256;
+      const g = (idx * 79) % 256;
+      const b = (idx * 127) % 256;
+      for (let x = 0; x < width; x += 1) {
+        row[1 + x * 3] = r;
+        row[1 + x * 3 + 1] = g;
+        row[1 + x * 3 + 2] = b;
+      }
+      const raw = Buffer.concat(Array.from({ length: height }, () => row));
+      const png = Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", zlib.deflateSync(raw)),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+      return `<figure><img src="data:image/png;base64,${png.toString("base64")}" width="64" height="64" alt="Inline chart ${String(idx)}"></figure>`;
+    };
+    const makeDistinctSvg = (idx: number): string => {
+      const r = (idx * 37) % 256;
+      const g = (idx * 73) % 256;
+      const b = (idx * 113) % 256;
+      const color = `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+      return `<figure><svg xmlns="http://www.w3.org/2000/svg" width="100" height="60" viewBox="0 0 100 60" aria-label="Chart ${String(idx)}"><rect width="100" height="60" fill="${color}"/></svg></figure>`;
+    };
+
+    const parseSpy = spyOn(svgCss, "parsePageSvgStylesheets");
+    const resolveSpy = spyOn(svgCss, "resolveInlineSvgMarkupInDocument");
+    try {
+      const imageBudgetHtml = `<!doctype html>
+        <html>
+          <head>
+            <title>Exhausted Inline Budget</title>
+            <style>rect { stroke: #111111; }</style>
+          </head>
+          <body>
+            <article>
+              <h1>Exhausted Inline Budget</h1>
+              <p>Article containing sixty inline raster images before any inline SVG diagram appears in the prose body.</p>
+              ${Array.from({ length: 60 }, (_, idx) => makeDistinctInlinePngImg(idx)).join("\n")}
+              ${Array.from({ length: 5 }, (_, idx) => makeDistinctSvg(idx)).join("\n")}
+              <p>Closing paragraph ensuring the article preserves all sixty inline raster figures and skips SVG preprocessing.</p>
+            </article>
+          </body>
+        </html>`;
+
+      const imageBudgetDoc = await extractHtml({
+        url: "https://docs.example/inline-budget-images",
+        html: imageBudgetHtml,
+      });
+      expect(imageBudgetDoc.embeddedMedia).toHaveLength(60);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+      expect(resolveSpy).toHaveBeenCalledTimes(0);
+
+      parseSpy.mockClear();
+      resolveSpy.mockClear();
+
+      const manySvgHtml = `<!doctype html>
+        <html>
+          <head>
+            <title>Bounded Inline SVGs</title>
+            <style>.overlay + figure svg rect { fill: #2563eb; }</style>
+          </head>
+          <body>
+            <article>
+              <h1>Bounded Inline SVGs</h1>
+              <p>Article containing more eligible inline SVG diagrams than the embedded media cap allows.</p>
+              <div class="diagram-gallery">
+                <canvas aria-hidden="true"></canvas>
+                <span class="overlay" style="position:absolute;top:0;left:0">Hero overlay</span>
+                ${Array.from({ length: 65 }, (_, idx) => makeDistinctSvg(idx)).join("\n")}
+              </div>
+              <p>Closing paragraph confirming sixty diagrams are rasterized lazily while hero overlays stay stripped.</p>
+            </article>
+          </body>
+        </html>`;
+
+      const manySvgDoc = await extractHtml({
+        url: "https://docs.example/inline-budget-svgs",
+        html: manySvgHtml,
+      });
+      expect(manySvgDoc.embeddedMedia).toHaveLength(60);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(60);
+      expect(String(resolveSpy.mock.results[0]?.value ?? "")).toContain(
+        "#2563eb",
+      );
+      expect(manySvgDoc.markdown).not.toContain("Hero overlay");
+
+      parseSpy.mockClear();
+      resolveSpy.mockClear();
+
+      const identicalSvg = makeDistinctSvg(1);
+      const duplicateSvgHtml = `<!doctype html>
+        <html>
+          <head><title>Repeated Inline SVGs</title></head>
+          <body>
+            <article>
+              <h1>Repeated Inline SVGs</h1>
+              <p>Article repeating the same eligible inline SVG diagram past the lazy resolution cap.</p>
+              ${Array.from({ length: 130 }, () => identicalSvg).join("\n")}
+            </article>
+          </body>
+        </html>`;
+
+      const duplicateSvgDoc = await extractHtml({
+        url: "https://docs.example/inline-budget-duplicate-svgs",
+        html: duplicateSvgHtml,
+      });
+      expect(duplicateSvgDoc.embeddedMedia).toHaveLength(1);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(120);
+    } finally {
+      parseSpy.mockRestore();
+      resolveSpy.mockRestore();
+    }
   });
 });

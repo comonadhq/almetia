@@ -147,6 +147,7 @@
     "tooling/e2e/ui-smoke-experience-m2.spec.ts": [
       "tooling/e2e/ui-smoke-experience-m2.spec.ts",
       "packages/schemas/src/reader-text.ts",
+      "packages/domain-ingestion/src/svg-css.ts",
       "packages/domain-ingestion/src/svg-raster.ts",
       "packages/domain-ingestion/src/extract.ts",
       "packages/ui/src/components/math-formula.tsx",

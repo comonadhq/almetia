@@ -6,8 +6,18 @@ import { verifyRehostImageBytes } from "@almetia/connectors";
 import { MAX_MEDIA_BYTES } from "@almetia/schemas";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import { parseHTML } from "linkedom";
+import {
+  CSS_HAZARD_RE,
+  decodeCssEscapesAndComments,
+  parsePageSvgStylesheets,
+  resolveInlineSvgMarkupInDocument,
+  SAFE_FRAGMENT_REF_RE,
+  sanitizeSvgCssText,
+  serializeSvgElementToXml,
+} from "./svg-css";
 
-const MAX_RAW_SVG_BYTES = 512 * 1024;
+export const MAX_RAW_SVG_BYTES = 512 * 1024;
+const MAX_RESOLVED_SVG_BYTES = 4 * 1024 * 1024;
 const MIN_DIAGRAM_LONG_SIDE = 80;
 const MIN_DIAGRAM_SHORT_SIDE = 32;
 const MAX_RASTER_SIDE = 3200;
@@ -32,8 +42,9 @@ const DISALLOWED_SVG_TAGS = new Set([
 const VECTOR_CONTENT_SELECTOR =
   "path, rect, circle, ellipse, line, polyline, polygon, text";
 
-const SAFE_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
-const CSS_HAZARD_RE = /(?:url|-webkit-image-set|image-set)\s*\(|@import/i;
+export interface RasterizeInlineSvgOptions {
+  readonly preResolved?: boolean;
+}
 
 export interface RasterizedSvgResult {
   readonly bytes: Uint8Array;
@@ -226,145 +237,22 @@ function resolveSvgIntrinsicSize(svgEl: {
   return null;
 }
 
-function decodeCssEscapesAndComments(raw: string): string {
-  let current = raw;
-  for (let pass = 0; pass < 8; pass += 1) {
-    const next = current
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(
-        /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f0-9a-fA-F]))/g,
-        (_match, hex: string | undefined, literal: string | undefined) => {
-          if (literal !== undefined) return literal;
-          const code = Number.parseInt(hex ?? "0", 16);
-          if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) {
-            return "\uFFFD";
-          }
-          return String.fromCodePoint(code);
-        },
-      );
-    if (next === current) {
-      break;
-    }
-    current = next;
+export function isEligibleInlineSvgElement(svgEl: {
+  getAttribute(name: string): string | null;
+  querySelector(selector: string): unknown;
+}): boolean {
+  if (svgEl.querySelector(VECTOR_CONTENT_SELECTOR) === null) {
+    return false;
   }
-  return current.replace(/\\|\/\*|\*\//g, "");
-}
-
-function skipBalancedCssArgs(input: string, openParenIdx: number): number {
-  let depth = 1;
-  let i = openParenIdx + 1;
-  let quote: string | null = null;
-  while (i < input.length && depth > 0) {
-    const ch = input[i];
-    if (quote !== null) {
-      if (ch === "\\" && i + 1 < input.length) {
-        i += 2;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")") {
-      depth -= 1;
-    }
-    i += 1;
+  const size = resolveSvgIntrinsicSize(svgEl);
+  if (size === null) {
+    return false;
   }
-  return i;
-}
-
-function stripCssAtImports(css: string): string {
-  let out = "";
-  let i = 0;
-  while (i < css.length) {
-    if (
-      css[i] === "@" &&
-      css.slice(i, i + 7).toLowerCase() === "@import" &&
-      (i === 0 || !/[A-Za-z0-9_-]/.test(css[i - 1] ?? "")) &&
-      !/[A-Za-z0-9_-]/.test(css[i + 7] ?? "")
-    ) {
-      let j = i + 7;
-      let quote: string | null = null;
-      let parenDepth = 0;
-      while (j < css.length) {
-        const ch = css[j];
-        if (quote !== null) {
-          if (ch === "\\" && j + 1 < css.length) {
-            j += 2;
-            continue;
-          }
-          if (ch === quote) quote = null;
-          j += 1;
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === "(") {
-          parenDepth += 1;
-        } else if (ch === ")" && parenDepth > 0) {
-          parenDepth -= 1;
-        } else if (parenDepth === 0 && (ch === ";" || ch === "\n")) {
-          if (ch === ";") j += 1;
-          break;
-        }
-        j += 1;
-      }
-      i = j;
-      continue;
-    }
-    out += css[i];
-    i += 1;
-  }
-  return out;
-}
-
-function sanitizeSvgCssText(css: string): string {
-  const normalized = stripCssAtImports(decodeCssEscapesAndComments(css));
-  let out = "";
-  let i = 0;
-  while (i < normalized.length) {
-    const rest = normalized.slice(i);
-    const prevCh = i > 0 ? (normalized[i - 1] ?? "") : "";
-    const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
-    const imgSetMatch = boundaryOk
-      ? /^(?:-webkit-)?image-set\s*\(/i.exec(rest)
-      : null;
-    if (imgSetMatch !== null) {
-      const openIdx = i + imgSetMatch[0].length - 1;
-      out += "none";
-      i = skipBalancedCssArgs(normalized, openIdx);
-      continue;
-    }
-    const urlMatch = boundaryOk ? /^url\s*\(/i.exec(rest) : null;
-    if (urlMatch !== null) {
-      const openIdx = i + urlMatch[0].length - 1;
-      const closeAfter = skipBalancedCssArgs(normalized, openIdx);
-      const hasClosingParen = normalized[closeAfter - 1] === ")";
-      let inner = normalized
-        .slice(openIdx + 1, hasClosingParen ? closeAfter - 1 : closeAfter)
-        .trim();
-      if (
-        inner.length >= 2 &&
-        ((inner.startsWith('"') && inner.endsWith('"')) ||
-          (inner.startsWith("'") && inner.endsWith("'")))
-      ) {
-        inner = inner.slice(1, -1).trim();
-      }
-      out +=
-        hasClosingParen && SAFE_FRAGMENT_REF_RE.test(inner)
-          ? `url(${inner})`
-          : "none";
-      i = closeAfter;
-      continue;
-    }
-    out += normalized[i];
-    i += 1;
-  }
-  return out;
+  const longSide = Math.max(size.width, size.height);
+  const shortSide = Math.min(size.width, size.height);
+  return (
+    longSide >= MIN_DIAGRAM_LONG_SIDE && shortSide >= MIN_DIAGRAM_SHORT_SIDE
+  );
 }
 
 function sanitizeSvgElementAttributes(el: {
@@ -397,26 +285,77 @@ function sanitizeSvgElementAttributes(el: {
   }
 }
 
-function sanitizeInlineSvgMarkup(rawSvg: string): {
+function sanitizeInlineSvgMarkup(
+  rawSvg: string,
+  preResolved = false,
+): {
   readonly svgMarkup: string;
   readonly width: number;
   readonly height: number;
 } | null {
+  const maxInputBytes = preResolved
+    ? MAX_RESOLVED_SVG_BYTES
+    : MAX_RAW_SVG_BYTES;
   if (
     rawSvg.length === 0 ||
-    Buffer.byteLength(rawSvg, "utf8") > MAX_RAW_SVG_BYTES
+    Buffer.byteLength(rawSvg, "utf8") > maxInputBytes
   ) {
     return null;
   }
   const { document } = parseHTML(
     `<!doctype html><html><body>${rawSvg}</body></html>`,
   );
-  const svg = document.querySelector("svg");
-  if (svg === null) {
+  const initialSvg = document.querySelector("svg");
+  if (initialSvg === null) {
     return null;
   }
 
-  for (const el of svg.querySelectorAll("*")) {
+  const initialElements = [...initialSvg.querySelectorAll("*")];
+  for (const el of initialElements) {
+    const tag = el.tagName.toLowerCase();
+    if (DISALLOWED_SVG_TAGS.has(tag)) {
+      el.remove();
+    }
+  }
+
+  if (initialSvg.querySelector(VECTOR_CONTENT_SELECTOR) === null) {
+    return null;
+  }
+
+  const size = resolveSvgIntrinsicSize(initialSvg);
+  if (size === null) {
+    return null;
+  }
+  const longSide = Math.max(size.width, size.height);
+  const shortSide = Math.min(size.width, size.height);
+  if (longSide < MIN_DIAGRAM_LONG_SIDE || shortSide < MIN_DIAGRAM_SHORT_SIDE) {
+    return null;
+  }
+
+  let svg = initialSvg;
+  if (!preResolved) {
+    const resolvedMarkup = resolveInlineSvgMarkupInDocument(
+      initialSvg,
+      parsePageSvgStylesheets(document),
+    );
+    if (
+      resolvedMarkup.length === 0 ||
+      Buffer.byteLength(resolvedMarkup, "utf8") > MAX_RESOLVED_SVG_BYTES
+    ) {
+      return null;
+    }
+    const { document: resolvedDoc } = parseHTML(
+      `<!doctype html><html><body>${resolvedMarkup}</body></html>`,
+    );
+    const parsedSvg = resolvedDoc.querySelector("svg");
+    if (parsedSvg === null) {
+      return null;
+    }
+    svg = parsedSvg;
+  }
+
+  const resolvedElements = [...svg.querySelectorAll("*")];
+  for (const el of resolvedElements) {
     const tag = el.tagName.toLowerCase();
     if (DISALLOWED_SVG_TAGS.has(tag)) {
       el.remove();
@@ -430,20 +369,6 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
 
   sanitizeSvgElementAttributes(svg);
 
-  if (svg.querySelector(VECTOR_CONTENT_SELECTOR) === null) {
-    return null;
-  }
-
-  const size = resolveSvgIntrinsicSize(svg);
-  if (size === null) {
-    return null;
-  }
-  const longSide = Math.max(size.width, size.height);
-  const shortSide = Math.min(size.width, size.height);
-  if (longSide < MIN_DIAGRAM_LONG_SIDE || shortSide < MIN_DIAGRAM_SHORT_SIDE) {
-    return null;
-  }
-
   if (!svg.hasAttribute("xmlns")) {
     svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
   }
@@ -456,7 +381,7 @@ function sanitizeInlineSvgMarkup(rawSvg: string): {
   svg.setAttribute("height", String(normalizedHeight));
 
   return {
-    svgMarkup: svg.outerHTML,
+    svgMarkup: serializeSvgElementToXml(svg),
     width: normalizedWidth,
     height: normalizedHeight,
   };
@@ -488,8 +413,12 @@ export function humanizeSvgAltText(
 /** Sanitizes and rasterizes an eligible inline SVG diagram into a verified high-DPI PNG via pure-WASM resvg. */
 export async function rasterizeInlineSvgToPng(
   rawSvg: string,
+  options?: RasterizeInlineSvgOptions,
 ): Promise<RasterizedSvgResult | null> {
-  const sanitized = sanitizeInlineSvgMarkup(rawSvg);
+  const sanitized = sanitizeInlineSvgMarkup(
+    rawSvg,
+    options?.preResolved === true,
+  );
   if (sanitized === null) {
     return null;
   }

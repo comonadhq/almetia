@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "change": "ingestion-bugs-177-178",
+  "base": "c318a6bf7038759d86058f3da5d990eb04c4c09a",
+  "scope": [
+    {
+      "path": "packages/domain-ingestion/src/svg-css.ts",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/svg-raster.ts",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/svg-raster.test.ts",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "obligation": "BUG-177-2"
+    },
+    {
+      "path": "packages/domain-ingestion/src/extract.test.ts",
+      "obligation": "BUG-178-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "formal/IngestionSvgAndExtraction.tla",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "formal/IngestionSvgAndExtraction.cfg",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "formal/ingestion-bugs-177-178-contract.md",
+      "obligation": "BUG-177-1"
+    },
+    {
+      "path": "formal/ingestion-bugs-177-178-links.json",
+      "obligation": "BUG-177-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "symbol": "extractHtml"
+    },
+    "terms": ["Document", "Snapshot", "Document Media"],
+    "invariants": [
+      {
+        "name": "Page-styled inline SVG diagrams resolve matching CSS rules, custom properties, and safe light-surface fallbacks before rasterization",
+        "modelRef": "SvgNeverBlackOnRasterize"
+      },
+      {
+        "name": "Inline SVG extraction uses aria-label or aria-labelledby when direct title is absent",
+        "modelRef": "SvgAltPreservedWhenLabelled"
+      },
+      {
+        "name": "Decorative canvas overlays and metadata or share dl footers do not leak into extracted Document content while legitimate content stays intact",
+        "modelRef": "NoOverlayOrMetadataLeak"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ingestion-bugs-177-178-links.json",
+      "criteria": ["BUG-177-1", "BUG-177-2", "BUG-178-1", "BUG-178-2"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ParsedSvgStylesheet",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-css.ts",
+          "symbol": "ParsedSvgStylesheet"
+        }
+      },
+      {
+        "name": "RasterizedSvgResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-raster.ts",
+          "symbol": "RasterizedSvgResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parsePageSvgStylesheets",
+        "from": "ParsedSvgStylesheet",
+        "to": "ParsedSvgStylesheet",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-css.ts",
+          "symbol": "parsePageSvgStylesheets"
+        },
+        "effects": []
+      },
+      {
+        "name": "resolveInlineSvgMarkupInDocument",
+        "from": "ParsedSvgStylesheet",
+        "to": "RasterizedSvgResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/svg-css.ts",
+          "symbol": "resolveInlineSvgMarkupInDocument"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Resolved inline SVG presentation styles, sanitized PNG pixels, descriptive alt text, and clean extracted Markdown",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:svg-css-resolution"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:strip-metadata-dl-footer"
+      }
+    ],
+    "typedWitness": "packages/domain-ingestion/src/extract.ts"
+  },
+  "abstraction": {
+    "hides": "CSS stylesheet tokenization, media-query filtering, specificity cascade, custom-property expansion, Color 4 conversion, and pre-Defuddle DOM noise stripping behind pure ingestion helpers.",
+    "callersKnow": [
+      "Inline SVG diagrams styled by ancestor or SVG CSS rasterize with readable light-surface contrast and sanitized values.",
+      "Inline SVG images keep title, aria-label, or aria-labelledby alt text before falling back to Diagram.",
+      "Decorative aria-hidden canvas overlays and article metadata or share dl footers do not leak into extracted Snapshots."
+    ],
+    "deletionTest": "Removing these helpers reintroduces black-filled SVG diagrams, generic Diagram alt text, hero canvas overlay text leaks, and orphaned metadata footer labels.",
+    "alternatives": [
+      {
+        "name": "Strip orphaned dt elements only after Defuddle runs on sanitizedHtml",
+        "rejectedBecause": "Defuddle generates contentMarkdown and wordCount inside the same call, so post-Defuddle HTML cleanup leaves Markdown and wordCount out of sync."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/svg-css.ts",
+          "symbol": "resolveInlineSvgMarkupInDocument"
+        },
+        "modelAction": "ResolvePageCssAndVars"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/svg-raster.ts",
+          "symbol": "rasterizeInlineSvgToPng"
+        },
+        "modelAction": "RasterizeInlineSvg"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "extractHtml"
+        },
+        "modelAction": "RunDefuddleExtraction"
+      }
+    ],
+    "omitted": [
+      "WASM PNG rasterization pixels and live Defuddle heuristics are verified by Bun unit tests in svg-raster.test.ts and extract.test.ts."
+    ]
+  },
+  "model": {
+    "module": "formal/IngestionSvgAndExtraction.tla",
+    "config": "formal/IngestionSvgAndExtraction.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single inline SVG diagram lifecycle, single decorative canvas overlay, and single article metadata dl footer alongside preserved prose and legitimate dl."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "SvgNeverBlackOnRasterize",
+      "SvgAltPreservedWhenLabelled",
+      "NoOverlayOrMetadataLeak"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/IngestionSvgAndExtraction.tla",
+    "action": "RunDefuddleExtraction",
+    "original": "  /\\ canvasOverlayPresent = FALSE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the canvas-overlay cleanup precondition lets Defuddle extract decorative canvas labels into Snapshot prose.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoOverlayOrMetadataLeak"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks safety invariants across SVG CSS resolution, accessible alt text selection, and DOM noise stripping.",
+    "Concrete runtime behavior is verified by pixel-level PNG assertions and Defuddle HTML/Markdown extraction tests in packages/domain-ingestion."
+  ]
+}
