@@ -7104,4 +7104,44 @@ describe("@almetia/domain-ingestion", () => {
     expect(linkedBareDoc.author).toBeNull();
     expect(linkedBareDoc.markdown).not.toContain("Copy link");
   });
+
+  test("preserves semantic ARIA caption and labelledby elements beside decorative canvases while still stripping presentation overlays [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Queue Reference</title></head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <figure>
+              <canvas aria-hidden="true"></canvas>
+              <div role="caption" style="position:sticky;top:1rem;transform:translateY(1px)">Median request latency</div>
+              <div role="presentation" style="position:absolute">OverlayChip</div>
+            </figure>
+            <div>
+              <canvas aria-hidden="true"></canvas>
+              <div style="transform:translateY(1px)"><span role="note">Sampled hourly</span></div>
+            </div>
+            <figure aria-labelledby="latency-cap">
+              <canvas aria-hidden="true"></canvas>
+              <div id="latency-cap" style="transform:translateY(1px)">Latency distribution</div>
+            </figure>
+            <p>A final paragraph documents which configuration settings operators must apply before starting the service or moving the archive to a different region.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/queue-reference",
+      html,
+    });
+    expect(doc.markdown).toContain("Median request latency");
+    expect(doc.sanitizedHtml).toContain("Median request latency");
+    expect(doc.markdown).toContain("Sampled hourly");
+    expect(doc.sanitizedHtml).toContain("Sampled hourly");
+    expect(doc.markdown).toContain("Latency distribution");
+    expect(doc.sanitizedHtml).toContain("Latency distribution");
+    expect(doc.markdown).not.toContain("OverlayChip");
+    expect(doc.sanitizedHtml).not.toContain("OverlayChip");
+  });
 });

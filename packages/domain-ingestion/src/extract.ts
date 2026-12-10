@@ -5085,12 +5085,53 @@ function isShortOverlayLabelText(text: string): boolean {
   return true;
 }
 
+function hasSemanticAriaRole(el: CleanupDomElement): boolean {
+  if (el.getAttribute("aria-hidden") === "true") return false;
+  const rawRole = (el.getAttribute("role") ?? "").trim().toLowerCase();
+  if (rawRole.length === 0) return false;
+  const tokens = rawRole.split(/\s+/).filter((tok) => tok.length > 0);
+  return tokens.some((tok) => tok !== "presentation" && tok !== "none");
+}
+
+function collectAriaReferenceIds(
+  elements: readonly CleanupDomElement[],
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const el of elements) {
+    for (const attr of ["aria-labelledby", "aria-describedby"]) {
+      const raw = el.getAttribute(attr);
+      if (raw === null || raw.trim().length === 0) continue;
+      for (const token of raw.trim().split(/\s+/)) {
+        if (token.length > 0) ids.add(token);
+      }
+    }
+  }
+  return ids;
+}
+
+function containsReferencedElementId(
+  el: CleanupDomElement,
+  referencedIds: ReadonlySet<string>,
+): boolean {
+  if (referencedIds.size === 0) return false;
+  const ownId = el.getAttribute("id");
+  if (ownId !== null && referencedIds.has(ownId)) return true;
+  for (const desc of el.querySelectorAll("[id]")) {
+    const descId = desc.getAttribute("id");
+    if (descId !== null && referencedIds.has(descId)) return true;
+  }
+  return false;
+}
+
 function isDecorativeCanvasOverlayContainer(
   el: CleanupDomElement,
   positionSheet: ParsedSvgStylesheet | null,
 ): boolean {
   const tag = el.tagName.toLowerCase();
   if (tag !== "div" && tag !== "span") {
+    return false;
+  }
+  if (hasSemanticAriaRole(el)) {
     return false;
   }
   if (el.querySelector(CANVAS_OVERLAY_FORBIDDEN_DESCENDANTS) !== null) {
@@ -5123,6 +5164,9 @@ function isDecorativeCanvasOverlayContainer(
       }
       const childHidden =
         inHidden || child.getAttribute("aria-hidden") === "true";
+      if (!childHidden && hasSemanticAriaRole(child)) {
+        return false;
+      }
       const childPositioned =
         inPositioned ||
         inspectEffectiveOverlayPositionStyle(child, positionSheet);
@@ -5194,10 +5238,12 @@ function stripDecorativeCanvasOverlays(document: CleanupDomDocument): boolean {
       subject = host;
       host = host.parentElement;
     }
+    const referencedIds = collectAriaReferenceIds([host, canvas]);
     const siblings = [...host.children];
     for (const sibling of siblings) {
       if (sibling === subject) continue;
       if (sibling.tagName.toLowerCase() === "canvas") continue;
+      if (containsReferencedElementId(sibling, referencedIds)) continue;
       if (isDecorativeCanvasOverlayContainer(sibling, getPositionSheet())) {
         toRemove.add(sibling);
       }
