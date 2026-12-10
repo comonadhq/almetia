@@ -6340,6 +6340,30 @@ function normalizeElementColorValue(
   return rawColor;
 }
 
+const SVG_NON_RENDERED_DEF_TAGS = new Set([
+  "defs",
+  "symbol",
+  "clippath",
+  "mask",
+  "marker",
+  "pattern",
+]);
+
+function collectSvgUseTargetIds(svg: CssDomElement): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const useEl of svg.querySelectorAll("use")) {
+    for (const attrName of useEl.getAttributeNames()) {
+      const lowerAttr = attrName.toLowerCase();
+      if (lowerAttr !== "href" && lowerAttr !== "xlink:href") continue;
+      const rawRef = (useEl.getAttribute(attrName) ?? "").trim();
+      if (rawRef.startsWith("#") && rawRef.length > 1) {
+        ids.add(rawRef.slice(1));
+      }
+    }
+  }
+  return ids;
+}
+
 function resolveSvgTreeRecursive(
   origEl: CssDomElement,
   cloneEl: CssDomElement,
@@ -6352,6 +6376,8 @@ function resolveSvgTreeRecursive(
   svgHasText: boolean,
   isRootSvg: boolean,
   fallbackCollector: SvgClassFallbackCollector,
+  useTargetIds: ReadonlySet<string>,
+  inDefinitionOrUseTarget: boolean,
 ): void {
   const tag = origEl.tagName.toLowerCase();
   if (
@@ -6362,6 +6388,11 @@ function resolveSvgTreeRecursive(
   ) {
     return;
   }
+  const elId = (origEl.getAttribute("id") ?? "").trim();
+  const nextInDefOrUse =
+    inDefinitionOrUseTarget ||
+    SVG_NON_RENDERED_DEF_TAGS.has(tag) ||
+    (elId.length > 0 && useTargetIds.has(elId));
 
   const cascaded = cascadeElementDeclarations(origEl, rules, false);
   const elVars = computeElementCustomProperties(
@@ -6588,7 +6619,7 @@ function resolveSvgTreeRecursive(
   }
 
   const hasClass = (origEl.getAttribute("class") ?? "").trim().length > 0;
-  if (hasClass) {
+  if (hasClass && !nextInDefOrUse) {
     if (
       (tag === "rect" || tag === "circle" || tag === "ellipse") &&
       svgHasText &&
@@ -6671,6 +6702,8 @@ function resolveSvgTreeRecursive(
       svgHasText,
       false,
       fallbackCollector,
+      useTargetIds,
+      nextInDefOrUse,
     );
   }
 }
@@ -7037,6 +7070,7 @@ export function resolveInlineSvgMarkupInDocument(
     }
 
     const combinedRuleIndex = buildRuleBucketIndex(aliasContext.combinedRules);
+    const useTargetIds = collectSvgUseTargetIds(svg);
     resolveSvgTreeRecursive(
       svg,
       cloneNode,
@@ -7049,6 +7083,8 @@ export function resolveInlineSvgMarkupInDocument(
       svgHasText,
       true,
       fallbackCollector,
+      useTargetIds,
+      false,
     );
   } finally {
     aliasContext.cleanup();

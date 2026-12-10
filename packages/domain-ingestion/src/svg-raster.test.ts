@@ -1641,4 +1641,41 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
       37, 99, 235,
     ]);
   });
+
+  test("preserves inherited fill on SVG use instances without stamping unmatched-class fallback fills inside defs, symbol, or use targets", async () => {
+    const defsUseSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" role="img" width="120" height="60" viewBox="0 0 120 60">`,
+      `<title>Reference panel</title>`,
+      `<defs><rect id="chip" class="symbol" x="2" y="2" width="37" height="24"/></defs>`,
+      `<use href="#chip" fill="#d61717"/>`,
+      `<text x="70" y="25">Key</text>`,
+      `</svg>`,
+    ].join("");
+    const defsRes = await rasterizeInlineSvgToPng(defsUseSvg);
+    expect(defsRes).not.toBeNull();
+    if (defsRes === null) return;
+    expect(readPixelRgb(decodeRgbaPng(defsRes.bytes), 20, 20)).toEqual([
+      214, 23, 23,
+    ]);
+
+    const symbolAndProtoSvg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="160" height="60" viewBox="0 0 160 60">`,
+      `<style>.styled { fill: #2563eb; }</style>`,
+      `<symbol id="sym"><rect class="symbol" x="2" y="2" width="36" height="24"/></symbol>`,
+      `<defs><rect id="blueChip" class="styled" x="2" y="2" width="36" height="24"/></defs>`,
+      `<g id="proto"><rect class="symbol" x="2" y="32" width="36" height="24"/></g>`,
+      `<use xlink:href="#sym" x="0" y="0" fill="#d61717"/>`,
+      `<use href="#blueChip" x="50" y="0" fill="#d61717"/>`,
+      `<use href="#proto" x="50" y="0" fill="#16a34a"/>`,
+      `<text x="110" y="25">Key</text>`,
+      `</svg>`,
+    ].join("");
+    const symbolRes = await rasterizeInlineSvgToPng(symbolAndProtoSvg);
+    expect(symbolRes).not.toBeNull();
+    if (symbolRes === null) return;
+    const symDecoded = decodeRgbaPng(symbolRes.bytes);
+    expect(readPixelRgb(symDecoded, 20, 20)).toEqual([214, 23, 23]);
+    expect(readPixelRgb(symDecoded, 120, 20)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(symDecoded, 120, 80)).toEqual([22, 163, 74]);
+  });
 });
