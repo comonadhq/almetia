@@ -701,13 +701,43 @@ function evaluateMediaFeature(featureExpr: string): boolean {
   }
 
   if (
-    /^(?:min-|max-)?(?:width|inline-size)\s*[:<>=]/.test(trimmed) ||
-    /[<>=]\s*(?:width|inline-size)\b/.test(trimmed)
+    trimmed.includes(";") ||
+    (/\b(?:min-|max-)?(?:width|inline-size)\b/.test(trimmed) &&
+      trimmed !== "width" &&
+      trimmed !== "inline-size")
   ) {
     return false;
   }
 
-  return true;
+  if (trimmed.includes(":")) {
+    const colonIdx = trimmed.indexOf(":");
+    const featName = trimmed.slice(0, colonIdx).trim();
+    const featVal = trimmed.slice(colonIdx + 1).trim();
+    return /^[a-z][a-z0-9-]*$/.test(featName) && featVal.length > 0;
+  }
+
+  if (/[<>=]/.test(trimmed)) {
+    const ops = trimmed.match(/<=|>=|[<>=]/g) ?? [];
+    if (ops.length === 1) {
+      return /^[^<>=]+\s*(?:<=|>=|<|>|=)\s*[^<>=]+$/.test(trimmed);
+    }
+    if (ops.length === 2) {
+      const [op1, op2] = ops;
+      const bothLess =
+        (op1 === "<" || op1 === "<=") && (op2 === "<" || op2 === "<=");
+      const bothGreater =
+        (op1 === ">" || op1 === ">=") && (op2 === ">" || op2 === ">=");
+      return (
+        (bothLess || bothGreater) &&
+        /^[^<>=]+\s*(?:<=|>=|<|>)\s*[a-z][a-z0-9-]*\s*(?:<=|>=|<|>)\s*[^<>=]+$/.test(
+          trimmed,
+        )
+      );
+    }
+    return false;
+  }
+
+  return /^[a-z][a-z0-9-]*$/.test(trimmed);
 }
 
 const KNOWN_SUPPORTS_PROPERTIES = new Set([
@@ -1207,7 +1237,7 @@ function isSupportedSvgPaintValue(rawVal: string): boolean {
   ) {
     return true;
   }
-  const urlMatch = /^url\s*\(/i.exec(rawVal);
+  const urlMatch = /^url\(/i.exec(rawVal);
   if (urlMatch !== null) {
     const closeAfter = skipBalancedCssArgs(rawVal, urlMatch[0].length - 1);
     if (rawVal[closeAfter - 1] !== ")") return false;
@@ -1246,7 +1276,7 @@ function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
     const rest = rawVal.slice(i);
     const prevCh = i > 0 ? (rawVal[i - 1] ?? "") : "";
     const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
-    const varMatch = boundaryOk ? /^var\s*\(/i.exec(rest) : null;
+    const varMatch = boundaryOk ? /^var\(/i.exec(rest) : null;
     if (varMatch === null) {
       i += 1;
       continue;
@@ -1263,7 +1293,7 @@ function hasValidCssVarSyntax(rawVal: string, depth = 0): boolean {
     }
     if (
       commaSplit.tail !== null &&
-      /var\s*\(/i.test(commaSplit.tail) &&
+      /var\(/i.test(commaSplit.tail) &&
       !hasValidCssVarSyntax(commaSplit.tail, depth + 1)
     ) {
       return false;
@@ -1531,15 +1561,62 @@ function expandFontShorthand(
   ];
 }
 
+function hasValidCssDeclarationValue(rawVal: string): boolean {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let i = 0;
+  while (i < rawVal.length) {
+    const ch = rawVal[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(rawVal, i);
+      if (closeIdx === -1) return false;
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < rawVal.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) return false;
+      parenDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      if (bracketDepth === 0) return false;
+      bracketDepth -= 1;
+    } else if (ch === "{") {
+      if (parenDepth === 0 && bracketDepth === 0) return false;
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth === 0) return false;
+      braceDepth -= 1;
+    } else if (
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      braceDepth === 0 &&
+      ch === ";"
+    ) {
+      return false;
+    }
+    i += 1;
+  }
+  return parenDepth === 0 && bracketDepth === 0 && braceDepth === 0;
+}
+
 function evaluateSupportsLeaf(expr: string): boolean {
   const colonIdx = findTopLevelColonIndex(expr);
   if (colonIdx <= 0) return false;
   const rawProp = expr.slice(0, colonIdx).trim();
-  const rawVal = expr
-    .slice(colonIdx + 1)
-    .replace(/\s*!important\s*$/i, "")
-    .trim();
-  if (rawProp.length === 0) return false;
+  const afterColon = expr.slice(colonIdx + 1).trim();
+  const rawVal = afterColon.replace(/\s*!important$/i, "").trim();
+  if (/\s*!important$/i.test(rawVal)) return false;
+  if (rawProp.length === 0 || !hasValidCssDeclarationValue(rawVal)) {
+    return false;
+  }
   if (rawProp.startsWith("--")) {
     return CUSTOM_PROPERTY_NAME_RE.test(rawProp);
   }
@@ -1551,10 +1628,10 @@ function evaluateSupportsLeaf(expr: string): boolean {
   ) {
     return false;
   }
-  if (/\blight-dark\s*\(/i.test(rawVal)) {
+  if (/\blight-dark\(/i.test(rawVal)) {
     return false;
   }
-  if (/var\s*\(/i.test(rawVal)) {
+  if (/var\(/i.test(rawVal)) {
     return hasValidCssVarSyntax(rawVal);
   }
   const lowerVal = rawVal.toLowerCase();
@@ -1579,7 +1656,7 @@ function evaluateSupportsLeaf(expr: string): boolean {
   if (enumSet !== undefined) {
     return enumSet.has(lowerVal);
   }
-  if (/^(?:color-mix|oklch)\s*\(/i.test(rawVal)) {
+  if (/^(?:color-mix|oklch)\(/i.test(rawVal)) {
     return parseColorToRgba(rawVal) !== null;
   }
   return true;
@@ -2287,7 +2364,7 @@ function resolveVarFunctions(
   readonly unresolvedVarName: string | null;
   readonly activeCycleVars: ReadonlySet<string>;
 } {
-  if (!/var\s*\(/i.test(rawValue)) {
+  if (!/var\(/i.test(rawValue)) {
     return {
       value: rawValue,
       unresolvedVarName: null,
@@ -2309,7 +2386,7 @@ function resolveVarFunctions(
     const rest = rawValue.slice(i);
     const prevCh = i > 0 ? (rawValue[i - 1] ?? "") : "";
     const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
-    const varMatch = boundaryOk ? /^var\s*\(/i.exec(rest) : null;
+    const varMatch = boundaryOk ? /^var\(/i.exec(rest) : null;
     if (varMatch === null) {
       out += rawValue[i];
       i += 1;
@@ -3006,7 +3083,7 @@ function parseColorToRgba(
   if (trimmed.startsWith("#")) {
     return parseHexColor(trimmed);
   }
-  const fnMatch = /^(rgba?|hsla?|oklch|color-mix)\s*\(/i.exec(trimmed);
+  const fnMatch = /^(rgba?|hsla?|oklch|color-mix)\(/i.exec(trimmed);
   if (fnMatch === null || !trimmed.endsWith(")")) return null;
   const fnName = (fnMatch[1] ?? "").toLowerCase();
   const openIdx = fnMatch[0].length - 1;
@@ -3029,7 +3106,7 @@ function parseColorToRgba(
 }
 
 function normalizeCssColorsForResvg(rawValue: string): string {
-  if (!/(?:rgba?|hsla?|oklch|color-mix)\s*\(/i.test(rawValue)) {
+  if (!/(?:rgba?|hsla?|oklch|color-mix)\(/i.test(rawValue)) {
     return rawValue;
   }
   let out = "";
@@ -3039,7 +3116,7 @@ function normalizeCssColorsForResvg(rawValue: string): string {
     const prevCh = i > 0 ? (rawValue[i - 1] ?? "") : "";
     const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
     const fnMatch = boundaryOk
-      ? /^(rgba?|hsla?|oklch|color-mix)\s*\(/i.exec(rest)
+      ? /^(rgba?|hsla?|oklch|color-mix)\(/i.exec(rest)
       : null;
     if (fnMatch === null) {
       out += rawValue[i];
@@ -3294,7 +3371,7 @@ function collectStaticVarRefs(
   rawValue: string,
   out = new Set<string>(),
 ): Set<string> {
-  if (!/var\s*\(/i.test(rawValue)) {
+  if (!/var\(/i.test(rawValue)) {
     return out;
   }
   let i = 0;
@@ -3310,7 +3387,7 @@ function collectStaticVarRefs(
     const rest = rawValue.slice(i);
     const prevCh = i > 0 ? (rawValue[i - 1] ?? "") : "";
     const boundaryOk = prevCh.length === 0 || !/[A-Za-z0-9_-]/.test(prevCh);
-    const varMatch = boundaryOk ? /^var\s*\(/i.exec(rest) : null;
+    const varMatch = boundaryOk ? /^var\(/i.exec(rest) : null;
     if (varMatch === null) {
       i += 1;
       continue;
@@ -3475,8 +3552,8 @@ function resolveSvgTreeRecursive(
     const rawAttr = cloneEl.getAttribute(attrName);
     if (rawAttr === null || rawAttr.trim().length === 0) continue;
     if (
-      /var\s*\(/i.test(rawAttr) ||
-      /(?:rgba?|hsla?|oklch|color-mix)\s*\(/i.test(rawAttr) ||
+      /var\(/i.test(rawAttr) ||
+      /(?:rgba?|hsla?|oklch|color-mix)\(/i.test(rawAttr) ||
       (REM_LENGTH_PROPERTIES.has(lowerAttr) && /rem\b/i.test(rawAttr))
     ) {
       const resolvedAttr = resolvePropertyValue(

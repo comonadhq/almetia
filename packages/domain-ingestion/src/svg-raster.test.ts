@@ -825,4 +825,40 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 100, 50)).toEqual([37, 99, 235]);
     expect(readPixelRgb(decoded, 300, 50)).toEqual([0x12, 0x34, 0x56]);
   });
+
+  test("rejects malformed @supports and @media feature conditions with function whitespace, semicolons, or missing operators", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 100" width="600" height="100">`,
+      `<style>`,
+      `@supports (fill: var (--ok)) { .bad-var-space { fill: #aabbcc; } }`,
+      `@supports (fill: rgb (12 34 56)) { .bad-rgb-space { fill: #aabbcc; } }`,
+      `@supports (--ok:1; color:red) { .bad-semi { fill: #aabbcc; } }`,
+      `@supports (fill: var(--ok); color:red) { .bad-semi { fill: #aabbcc; } }`,
+      `@media (width 1024px) { .bad-media { fill: #aabbcc; } }`,
+      `@media (min-width 800px) { .bad-media { fill: #aabbcc; } }`,
+      `.ok-quoted { fill: #ef4444; }`,
+      `@supports (--ok: "a;b") { .ok-quoted { fill: #2563eb; } }`,
+      `.ok-bool-media { fill: #ef4444; }`,
+      `@media (width) { .ok-bool-media { fill: #16a34a; } }`,
+      `</style>`,
+      `<rect class="bad-var-space" fill="#123456" x="0" y="0" width="100" height="100" />`,
+      `<rect class="bad-rgb-space" fill="#123456" x="100" y="0" width="100" height="100" />`,
+      `<rect class="bad-semi" fill="#123456" x="200" y="0" width="100" height="100" />`,
+      `<rect class="bad-media" fill="#123456" x="300" y="0" width="100" height="100" />`,
+      `<rect class="ok-quoted" x="400" y="0" width="100" height="100" />`,
+      `<rect class="ok-bool-media" x="500" y="0" width="100" height="100" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 700, 100)).toEqual([0x12, 0x34, 0x56]);
+    expect(readPixelRgb(decoded, 900, 100)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 1100, 100)).toEqual([22, 163, 74]);
+  });
 });
