@@ -28,10 +28,14 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 import {
   type AnchoredHighlightSpan,
   buildBlockSegments,
@@ -766,7 +770,7 @@ export function ReaderSurface({
     setPendingAnchor(built.value);
   }, [projection, snapshotId]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const isInsideSelectionPopover = (target: EventTarget | null): boolean => {
       const element =
         target instanceof Element
