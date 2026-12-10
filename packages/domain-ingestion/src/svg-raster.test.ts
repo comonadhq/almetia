@@ -430,4 +430,22 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     expect(readPixelRgb(decoded, 300, 100)).toEqual([22, 163, 74]);
     expect(readPixelRgb(decoded, 500, 100)).toEqual([37, 99, 235]);
   });
+
+  test("honors the declared color-mix interpolation space across srgb-linear, oklab, and hsl", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" width="300" height="100">`,
+      `<rect x="0" y="0" width="100" height="100" style="fill: color-mix(in srgb-linear, black, white)" />`,
+      `<rect x="100" y="0" width="100" height="100" style="fill: color-mix(in oklab, black, white)" />`,
+      `<rect x="200" y="0" width="100" height="100" style="fill: color-mix(in hsl, #ff0000, #0000ff)" />`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([188, 188, 188]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([99, 99, 99]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([255, 0, 255]);
+  });
 });

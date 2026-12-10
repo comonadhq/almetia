@@ -1411,6 +1411,11 @@ function hslToRgb(
   ];
 }
 
+function srgbByteToLinear(byteVal: number): number {
+  const c = clampUnit(byteVal / 255);
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
 function linearToSrgbByte(linear: number): number {
   const clamped = clampUnit(linear);
   const srgb =
@@ -1420,17 +1425,32 @@ function linearToSrgbByte(linear: number): number {
   return clampByte(srgb * 255);
 }
 
-function oklchToRgb(
-  lVal: number,
-  cVal: number,
-  hDeg: number,
+function rgbToOklab(
+  rByte: number,
+  gByte: number,
+  bByte: number,
 ): readonly [number, number, number] {
-  const rad = (hDeg * Math.PI) / 180;
-  const a = cVal * Math.cos(rad);
-  const b = cVal * Math.sin(rad);
-  const lPrime = lVal + 0.3963377774 * a + 0.2158037573 * b;
-  const mPrime = lVal - 0.1055613458 * a - 0.0638541728 * b;
-  const sPrime = lVal - 0.0894841775 * a - 1.291485548 * b;
+  const r = srgbByteToLinear(rByte);
+  const g = srgbByteToLinear(gByte);
+  const b = srgbByteToLinear(bByte);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+}
+
+function oklabToRgb(
+  lVal: number,
+  aVal: number,
+  bVal: number,
+): readonly [number, number, number] {
+  const lPrime = lVal + 0.3963377774 * aVal + 0.2158037573 * bVal;
+  const mPrime = lVal - 0.1055613458 * aVal - 0.0638541728 * bVal;
+  const sPrime = lVal - 0.0894841775 * aVal - 1.291485548 * bVal;
   const l = lPrime * lPrime * lPrime;
   const m = mPrime * mPrime * mPrime;
   const s = sPrime * sPrime * sPrime;
@@ -1442,6 +1462,70 @@ function oklchToRgb(
     linearToSrgbByte(gLin),
     linearToSrgbByte(bLin),
   ];
+}
+
+function oklchToRgb(
+  lVal: number,
+  cVal: number,
+  hDeg: number,
+): readonly [number, number, number] {
+  const rad = (hDeg * Math.PI) / 180;
+  return oklabToRgb(lVal, cVal * Math.cos(rad), cVal * Math.sin(rad));
+}
+
+function rgbToHsl(
+  rByte: number,
+  gByte: number,
+  bByte: number,
+): readonly [number | null, number, number] {
+  const r = clampUnit(rByte / 255);
+  const g = clampUnit(gByte / 255);
+  const b = clampUnit(bByte / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  const l = (max + min) / 2;
+  if (d < 1e-7) {
+    return [null, 0, l * 100];
+  }
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === r) {
+    h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  } else if (max === g) {
+    h = ((b - r) / d + 2) * 60;
+  } else {
+    h = ((r - g) / d + 4) * 60;
+  }
+  return [h, s * 100, l * 100];
+}
+
+type HueInterpolationMethod =
+  "shorter" | "longer" | "increasing" | "decreasing";
+
+function interpolateHue(
+  h1: number | null,
+  h2: number | null,
+  t: number,
+  method: HueInterpolationMethod,
+): number {
+  if (h1 === null && h2 === null) return 0;
+  if (h1 === null && h2 !== null) return ((h2 % 360) + 360) % 360;
+  if (h2 === null && h1 !== null) return ((h1 % 360) + 360) % 360;
+  let a = (((h1 ?? 0) % 360) + 360) % 360;
+  let b = (((h2 ?? 0) % 360) + 360) % 360;
+  if (method === "shorter") {
+    if (b - a > 180) a += 360;
+    else if (b - a < -180) b += 360;
+  } else if (method === "longer") {
+    if (b - a > 0 && b - a < 180) a += 360;
+    else if (b - a > -180 && b - a <= 0) b += 360;
+  } else if (method === "increasing") {
+    if (b < a) b += 360;
+  } else if (method === "decreasing") {
+    if (a < b) a += 360;
+  }
+  return (((a + (b - a) * t) % 360) + 360) % 360;
 }
 
 function parseHexColor(
@@ -1598,18 +1682,47 @@ function parseColorMixComponent(raw: string): {
   return color !== null ? { color, pct: null } : null;
 }
 
+type ColorMixSpace =
+  | { readonly kind: "srgb" }
+  | { readonly kind: "srgb-linear" }
+  | { readonly kind: "oklab" }
+  | { readonly kind: "oklch"; readonly hueMethod: HueInterpolationMethod }
+  | { readonly kind: "hsl"; readonly hueMethod: HueInterpolationMethod };
+
+function parseColorMixSpace(raw: string): ColorMixSpace | null {
+  const rectMatch = /^in\s+(srgb|srgb-linear|oklab)$/i.exec(raw.trim());
+  if (rectMatch !== null) {
+    const space = (rectMatch[1] ?? "").toLowerCase();
+    if (space === "srgb") return { kind: "srgb" };
+    if (space === "srgb-linear") return { kind: "srgb-linear" };
+    if (space === "oklab") return { kind: "oklab" };
+  }
+  const polarMatch =
+    /^in\s+(oklch|hsl)(?:\s+(shorter|longer|increasing|decreasing)\s+hue)?$/i.exec(
+      raw.trim(),
+    );
+  if (polarMatch !== null) {
+    const space = (polarMatch[1] ?? "").toLowerCase();
+    const rawMethod = (polarMatch[2] ?? "shorter").toLowerCase();
+    const hueMethod: HueInterpolationMethod =
+      rawMethod === "longer" ||
+      rawMethod === "increasing" ||
+      rawMethod === "decreasing"
+        ? rawMethod
+        : "shorter";
+    if (space === "oklch") return { kind: "oklch", hueMethod };
+    if (space === "hsl") return { kind: "hsl", hueMethod };
+  }
+  return null;
+}
+
 function parseColorMixFunctionArgs(
   inner: string,
 ): readonly [number, number, number, number] | null {
   const parts = splitTopLevelCssList(inner, ",").map((part) => part.trim());
   if (parts.length !== 3) return null;
-  if (
-    !/^in\s+(?:srgb|srgb-linear|oklab|oklch|lab|lch|hsl)\b/i.test(
-      parts[0] ?? "",
-    )
-  ) {
-    return null;
-  }
+  const space = parseColorMixSpace(parts[0] ?? "");
+  if (space === null) return null;
   const first = parseColorMixComponent(parts[1] ?? "");
   const second = parseColorMixComponent(parts[2] ?? "");
   if (first === null || second === null) return null;
@@ -1633,14 +1746,109 @@ function parseColorMixFunctionArgs(
   const a1 = first.color[3];
   const a2 = second.color[3];
   const mixedAlpha = w1 * a1 + w2 * a2;
-  const finalAlpha = mixedAlpha * alphaMultiplier;
+  const finalAlpha = clampUnit(mixedAlpha * alphaMultiplier);
   if (mixedAlpha <= 0) {
     return [0, 0, 0, 0];
   }
-  const r = (w1 * a1 * first.color[0] + w2 * a2 * second.color[0]) / mixedAlpha;
-  const g = (w1 * a1 * first.color[1] + w2 * a2 * second.color[1]) / mixedAlpha;
-  const b = (w1 * a1 * first.color[2] + w2 * a2 * second.color[2]) / mixedAlpha;
-  return [clampByte(r), clampByte(g), clampByte(b), clampUnit(finalAlpha)];
+
+  switch (space.kind) {
+    case "srgb": {
+      const r =
+        (w1 * a1 * first.color[0] + w2 * a2 * second.color[0]) / mixedAlpha;
+      const g =
+        (w1 * a1 * first.color[1] + w2 * a2 * second.color[1]) / mixedAlpha;
+      const b =
+        (w1 * a1 * first.color[2] + w2 * a2 * second.color[2]) / mixedAlpha;
+      return [clampByte(r), clampByte(g), clampByte(b), finalAlpha];
+    }
+    case "srgb-linear": {
+      const rLin =
+        (w1 * a1 * srgbByteToLinear(first.color[0]) +
+          w2 * a2 * srgbByteToLinear(second.color[0])) /
+        mixedAlpha;
+      const gLin =
+        (w1 * a1 * srgbByteToLinear(first.color[1]) +
+          w2 * a2 * srgbByteToLinear(second.color[1])) /
+        mixedAlpha;
+      const bLin =
+        (w1 * a1 * srgbByteToLinear(first.color[2]) +
+          w2 * a2 * srgbByteToLinear(second.color[2])) /
+        mixedAlpha;
+      return [
+        linearToSrgbByte(rLin),
+        linearToSrgbByte(gLin),
+        linearToSrgbByte(bLin),
+        finalAlpha,
+      ];
+    }
+    case "oklab": {
+      const [l1, oa1, ob1] = rgbToOklab(
+        first.color[0],
+        first.color[1],
+        first.color[2],
+      );
+      const [l2, oa2, ob2] = rgbToOklab(
+        second.color[0],
+        second.color[1],
+        second.color[2],
+      );
+      const l = (w1 * a1 * l1 + w2 * a2 * l2) / mixedAlpha;
+      const oa = (w1 * a1 * oa1 + w2 * a2 * oa2) / mixedAlpha;
+      const ob = (w1 * a1 * ob1 + w2 * a2 * ob2) / mixedAlpha;
+      const [r, g, b] = oklabToRgb(l, oa, ob);
+      return [r, g, b, finalAlpha];
+    }
+    case "oklch": {
+      const [l1, oa1, ob1] = rgbToOklab(
+        first.color[0],
+        first.color[1],
+        first.color[2],
+      );
+      const [l2, oa2, ob2] = rgbToOklab(
+        second.color[0],
+        second.color[1],
+        second.color[2],
+      );
+      const c1 = Math.hypot(oa1, ob1);
+      const c2 = Math.hypot(oa2, ob2);
+      const h1 =
+        a1 === 0 || c1 < 1e-6
+          ? null
+          : ((Math.atan2(ob1, oa1) * 180) / Math.PI + 360) % 360;
+      const h2 =
+        a2 === 0 || c2 < 1e-6
+          ? null
+          : ((Math.atan2(ob2, oa2) * 180) / Math.PI + 360) % 360;
+      const l = (w1 * a1 * l1 + w2 * a2 * l2) / mixedAlpha;
+      const c = (w1 * a1 * c1 + w2 * a2 * c2) / mixedAlpha;
+      const h = interpolateHue(h1, h2, w2, space.hueMethod);
+      const [r, g, b] = oklchToRgb(l, c, h);
+      return [r, g, b, finalAlpha];
+    }
+    case "hsl": {
+      const [rawH1, s1, l1] = rgbToHsl(
+        first.color[0],
+        first.color[1],
+        first.color[2],
+      );
+      const [rawH2, s2, l2] = rgbToHsl(
+        second.color[0],
+        second.color[1],
+        second.color[2],
+      );
+      const h1 = a1 === 0 ? null : rawH1;
+      const h2 = a2 === 0 ? null : rawH2;
+      const s = (w1 * a1 * s1 + w2 * a2 * s2) / mixedAlpha;
+      const l = (w1 * a1 * l1 + w2 * a2 * l2) / mixedAlpha;
+      const h = interpolateHue(h1, h2, w2, space.hueMethod);
+      const [r, g, b] = hslToRgb(h, s, l);
+      return [r, g, b, finalAlpha];
+    }
+    default: {
+      const _exhaustive: never = space;
+      return _exhaustive;
+    }
+  }
 }
 
 function parseColorToRgba(
