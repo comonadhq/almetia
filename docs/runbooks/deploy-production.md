@@ -89,6 +89,8 @@ vercel deploy --prod --scope comonad --yes
 vercel domains add app.almetia.com --scope comonad
 ```
 
+Marketing pageviews (`apps/web` only). On the Production environment of `comonad/almetia-web`, set `NEXT_PUBLIC_PLAUSIBLE_DOMAIN=almetia.com`. Leave it unset on Preview and locally so the script stays off. The default script is `https://plausible.io/js/script.js` (events: `https://plausible.io/api/event`). Set `NEXT_PUBLIC_PLAUSIBLE_SCRIPT_SRC` only when the tracker is self-hosted. Add `almetia.com` in Plausible before expecting a dashboard.
+
 ## 5. Trigger.dev v4 (`apps/tasks`) and EAS Mobile (`apps/mobile`)
 
 - Trigger.dev (`Comonad`): project `proj_usbktuyehwitdsfclzbx` (`apps/tasks/trigger.config.ts`).

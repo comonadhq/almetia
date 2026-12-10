@@ -16,7 +16,7 @@ export default function PrivacyPage() {
     <article className="mx-auto max-w-3xl px-6 py-16 sm:py-20">
       <header className="border-b border-border pb-8">
         <p className="font-mono text-xs uppercase tracking-wider text-evergreen">
-          Legal · Updated December 9, 2026
+          Legal · Updated December 10, 2026
         </p>
         <h1 className="mt-3 font-serif text-4xl font-medium tracking-tight text-foreground">
           Privacy Policy
@@ -52,7 +52,7 @@ export default function PrivacyPage() {
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            2. Local-First, Zero Analytics &amp; Kindle Credentials
+            2. Local-First, Kindle Credentials &amp; Analytics
           </h2>
           <p>
             Almetia never asks for or stores your Amazon password on our
@@ -63,8 +63,14 @@ export default function PrivacyPage() {
           <p>
             Weekly reading loop progress is derived directly from your own Space
             tables (captures, document reading progress, highlights, and review
-            events). Almetia runs zero third-party behavioral analytics or
+            events). The signed-in app, desktop companion, mobile app, and
+            browser extensions run zero third-party behavioral analytics or
             advertising trackers.
+          </p>
+          <p>
+            The public marketing site at almetia.com uses Plausible to count
+            pageviews. Plausible is cookieless analytics: it does not set a
+            cookie, and it does not follow visitors across other websites.
           </p>
         </section>
 
@@ -116,6 +122,11 @@ export default function PrivacyPage() {
               Background document caching and enrichment tasks (receiving opaque
               IDs only).
             </li>
+            <li>
+              <strong className="text-foreground">Plausible</strong> (EU):
+              cookieless pageview counts for the public marketing site (
+              <code>almetia.com</code>) only.
+            </li>
           </ul>
         </section>
 
@@ -127,6 +138,8 @@ export default function PrivacyPage() {
             Almetia uses essential HttpOnly cookies solely to maintain your
             signed-in session and remember your preferred sign-in method. We do
             not sell personal data or run third-party advertising trackers.
+            Plausible on the marketing site is cookieless analytics and does not
+            set a cookie.
           </p>
         </section>
 

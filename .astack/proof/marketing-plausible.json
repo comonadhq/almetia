@@ -1,0 +1,128 @@
+{
+  "version": 1,
+  "change": "marketing-plausible",
+  "base": "c318a6bf7038759d86058f3da5d990eb04c4c09a",
+  "scope": [
+    { "path": "apps/web/**", "obligation": "WEB-PLAUSIBLE-1" },
+    { "path": ".env.example", "obligation": "WEB-PLAUSIBLE-1" },
+    {
+      "path": "docs/runbooks/deploy-production.md",
+      "obligation": "WEB-PLAUSIBLE-1"
+    },
+    {
+      "path": "formal/MarketingPlausible.tla",
+      "obligation": "WEB-PLAUSIBLE-1"
+    },
+    {
+      "path": "formal/MarketingPlausible.cfg",
+      "obligation": "WEB-PLAUSIBLE-1"
+    },
+    {
+      "path": "formal/marketing-plausible-contract.md",
+      "obligation": "WEB-PLAUSIBLE-1"
+    },
+    {
+      "path": "formal/marketing-plausible-links.json",
+      "obligation": "WEB-PLAUSIBLE-1"
+    },
+    { "path": ".astack/proof/*", "obligation": "WEB-PLAUSIBLE-1" }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/web/src/lib/plausible.ts",
+      "symbol": "plausibleSnippetFromEnv"
+    },
+    "terms": ["Space"],
+    "invariants": [
+      {
+        "name": "The marketing script is present exactly when a Plausible domain is configured",
+        "modelRef": "ScriptFollowsDomain"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/marketing-plausible-links.json",
+      "criteria": ["WEB-PLAUSIBLE-1"]
+    }
+  },
+  "category": {
+    "carrier": { "kind": "pure" },
+    "objects": [
+      {
+        "name": "PlausibleSnippet",
+        "link": {
+          "path": "apps/web/src/lib/plausible.ts",
+          "symbol": "PlausibleSnippet"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "plausibleSnippetFromEnv",
+        "from": "PlausibleSnippet",
+        "to": "PlausibleSnippet",
+        "link": {
+          "path": "apps/web/src/lib/plausible.ts",
+          "symbol": "plausibleSnippetFromEnv"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Same domain and hosted script URL",
+    "laws": [],
+    "typedWitness": "apps/web/src/lib/plausible.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Hostname checks and the hosted script URL stay inside plausibleSnippetFromEnv.",
+    "callersKnow": [
+      "An empty NEXT_PUBLIC_PLAUSIBLE_DOMAIN leaves the marketing site without a Plausible script."
+    ],
+    "deletionTest": "Removing the domain check would load the script on local and preview builds.",
+    "alternatives": [
+      {
+        "name": "Always load the script with a hardcoded almetia.com domain",
+        "rejectedBecause": "Local dev and preview deploys would send pageviews unless the env var is the switch."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/web/src/lib/plausible.ts",
+          "symbol": "plausibleSnippetFromEnv"
+        },
+        "modelAction": "EnableDomain"
+      }
+    ],
+    "omitted": [
+      "The hosted script's pushState listener is the pageview mechanism for client navigations."
+    ]
+  },
+  "model": {
+    "module": "formal/MarketingPlausible.tla",
+    "config": "formal/MarketingPlausible.cfg",
+    "dependencies": [],
+    "bounds": ["One domain flag, one script flag, and two marketing paths."],
+    "fairness": [],
+    "invariants": ["TypeOK", "ScriptFollowsDomain"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/MarketingPlausible.tla",
+    "action": "EnableDomain",
+    "original": "scriptOn' = TRUE",
+    "replacement": "scriptOn' = FALSE",
+    "defect": "Setting the domain leaves the script off, so production would not count pageviews.",
+    "expect": { "kind": "invariant", "name": "ScriptFollowsDomain" }
+  },
+  "limits": [
+    "The finite model checks only that the script flag follows the domain flag. Browser pageviews were observed separately."
+  ]
+}

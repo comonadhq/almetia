@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "specs": ["formal/marketing-plausible-contract.md"],
+  "tests": ["apps/web/src/lib/plausible.test.tsx"],
+  "links": [
+    {
+      "criterion": "WEB-PLAUSIBLE-1",
+      "controls": ["web-plausible-snippet"]
+    }
+  ]
+}
