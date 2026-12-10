@@ -4198,6 +4198,17 @@ function hasDataLabelAttribute(el: CleanupDomElement): boolean {
   return false;
 }
 
+const OVERLAY_MARKER_TOKEN_RE =
+  /(?:^|[\s_-])(?:overlay|labels?|badges?|chips?|callouts?)(?:$|[\s_-])/i;
+
+function hasOverlayLabelMarker(el: CleanupDomElement): boolean {
+  const className = el.getAttribute("class") ?? "";
+  const id = el.getAttribute("id") ?? "";
+  return (
+    OVERLAY_MARKER_TOKEN_RE.test(className) || OVERLAY_MARKER_TOKEN_RE.test(id)
+  );
+}
+
 function isShortOverlayLabelText(text: string): boolean {
   if (text.length === 0 || text.length > 40) return false;
   if (/[.!?:;]$/.test(text)) return false;
@@ -4297,7 +4308,9 @@ function isDecorativeCanvasOverlayContainer(el: CleanupDomElement): boolean {
     ariaHidden ||
     hasPositionStyle ||
     hasDataLabelAttribute(el) ||
-    (leafTexts.length >= 2 && hasAdjacentUnspacedInlineLabels(el))
+    (hasOverlayLabelMarker(el) &&
+      leafTexts.length >= 2 &&
+      hasAdjacentUnspacedInlineLabels(el))
   );
 }
 

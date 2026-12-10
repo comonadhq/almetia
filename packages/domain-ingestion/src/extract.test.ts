@@ -4918,6 +4918,14 @@ describe("@almetia/domain-ingestion", () => {
                 <canvas aria-hidden="true"></canvas>
                 <div><div>First detail line</div><div>Second detail line</div></div>
               </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><span>Inter</span><span>operability</span></div>
+              </div>
+              <div>
+                <canvas aria-hidden="true"></canvas>
+                <div><span>Type</span><span>Script</span><span>5</span></div>
+              </div>
             </div>
           </article>
         </body>
@@ -4944,6 +4952,10 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("Ready to deploy");
     expect(doc.markdown).toContain("First detail line");
     expect(doc.markdown).toContain("Second detail line");
+    expect(doc.markdown).toContain("Interoperability");
+    expect(doc.sanitizedHtml).toContain("Inter");
+    expect(doc.sanitizedHtml).toContain("operability");
+    expect(doc.markdown).toContain("TypeScript5");
   });
 
   test("[control:strip-metadata-dl-footer] strips article metadata and share dl footers while preserving author extraction and legitimate definition lists [criterion:BUG-178-2]", async () => {
