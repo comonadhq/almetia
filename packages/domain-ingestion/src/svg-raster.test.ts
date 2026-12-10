@@ -942,4 +942,29 @@ describe("svg-raster pure-WASM SVG diagram rasterization", () => {
     );
     expect(customResolved).toContain("font-size: 24px");
   });
+
+  test("preserves cross-parent selector combinations in CSS nesting with multiple & references", async () => {
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" width="300" height="100">`,
+      `<style>`,
+      `rect { fill: #ef4444; }`,
+      `.a, .b { & + & { fill: #2563eb; } }`,
+      `.panel { [data-tag="a&b"] { fill: #16a34a; } }`,
+      `</style>`,
+      `<g class="panel">`,
+      `<rect class="a" x="0" y="0" width="100" height="100" />`,
+      `<rect class="b" x="100" y="0" width="100" height="100" />`,
+      `<rect data-tag="a&amp;b" x="200" y="0" width="100" height="100" />`,
+      `</g>`,
+      `</svg>`,
+    ].join("");
+
+    const result = await rasterizeInlineSvgToPng(svg);
+    expect(result).not.toBeNull();
+    if (result === null) return;
+    const decoded = decodeRgbaPng(result.bytes);
+    expect(readPixelRgb(decoded, 100, 100)).toEqual([239, 68, 68]);
+    expect(readPixelRgb(decoded, 300, 100)).toEqual([37, 99, 235]);
+    expect(readPixelRgb(decoded, 500, 100)).toEqual([22, 163, 74]);
+  });
 });

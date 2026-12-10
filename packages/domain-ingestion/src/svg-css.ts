@@ -1992,6 +1992,40 @@ function parseCssDeclarations(
   return decls;
 }
 
+function replaceAmpersandOutsideStrings(
+  selector: string,
+  replacement: string,
+): { readonly replaced: string; readonly found: boolean } {
+  let out = "";
+  let found = false;
+  let i = 0;
+  while (i < selector.length) {
+    const ch = selector[i];
+    if (ch === '"' || ch === "'") {
+      const closeIdx = findClosedCssStringEnd(selector, i);
+      if (closeIdx !== -1) {
+        out += selector.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (ch === "\\" && i + 1 < selector.length) {
+      out += selector.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "&") {
+      out += replacement;
+      found = true;
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return { replaced: out, found };
+}
+
 function expandNestedSelector(
   parentSelectors: readonly string[],
   rawChildSelector: string,
@@ -1999,13 +2033,23 @@ function expandNestedSelector(
   const child = rawChildSelector.trim();
   if (child.length === 0) return [];
   if (parentSelectors.length === 0) return [child];
+  const parentRef = `:is(${parentSelectors.join(", ")})`;
+  const substituted = replaceAmpersandOutsideStrings(child, parentRef);
+  const combined = substituted.found
+    ? substituted.replaced
+    : `${parentRef} ${child}`;
+  if (combined.length <= MAX_SELECTOR_LEN) {
+    return [combined];
+  }
   const expanded: string[] = [];
   for (const parent of parentSelectors) {
-    const combined = child.includes("&")
-      ? child.replace(/&/g, parent)
-      : `${parent} ${child}`;
-    if (combined.length <= MAX_SELECTOR_LEN) {
-      expanded.push(combined);
+    const singleRef = `:is(${parent})`;
+    const singleSub = replaceAmpersandOutsideStrings(child, singleRef);
+    const singleCombined = singleSub.found
+      ? singleSub.replaced
+      : `${singleRef} ${child}`;
+    if (singleCombined.length <= MAX_SELECTOR_LEN) {
+      expanded.push(singleCombined);
     }
   }
   return expanded;
