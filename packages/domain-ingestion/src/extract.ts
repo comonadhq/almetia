@@ -35,6 +35,7 @@ import { parseHTML } from "linkedom";
 import {
   type CssDomDocument,
   type CssDomElement,
+  mapLogicalInsetSides,
   type ParsedSvgStylesheet,
   parsePagePositionStylesheet,
   parsePageSvgStylesheets,
@@ -4904,18 +4905,21 @@ function inspectEffectiveOverlayPositionStyle(
     return true;
   }
   if (layout.position === "relative") {
-    const verticalOffset = layout.top !== "auto" ? layout.top : layout.bottom;
-    const horizontalOffset =
-      layout.containingBlockDirection === "rtl"
-        ? layout.right !== "auto"
-          ? layout.right
-          : layout.left
-        : layout.left !== "auto"
-          ? layout.left
-          : layout.right;
+    const sides = mapLogicalInsetSides(
+      layout.containingBlockWritingMode,
+      layout.containingBlockDirection,
+    );
+    const blockOffset =
+      layout[sides.blockStart] !== "auto"
+        ? layout[sides.blockStart]
+        : layout[sides.blockEnd];
+    const inlineOffset =
+      layout[sides.inlineStart] !== "auto"
+        ? layout[sides.inlineStart]
+        : layout[sides.inlineEnd];
     return (
-      !isZeroOrAutoCssOffset(verticalOffset) ||
-      !isZeroOrAutoCssOffset(horizontalOffset)
+      !isZeroOrAutoCssOffset(blockOffset) ||
+      !isZeroOrAutoCssOffset(inlineOffset)
     );
   }
   if (layout.position === "sticky") {

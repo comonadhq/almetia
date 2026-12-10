@@ -6722,4 +6722,79 @@ describe("@almetia/domain-ingestion", () => {
     });
     expect(doc.author).toBeNull();
   });
+
+  test("maps logical inset offsets and over-constrained relative edges using direction and writing-mode [criterion:BUG-178-1]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <title>Logical Insets And Writing Modes</title>
+          <style>
+            .vrl { writing-mode: vertical-rl; }
+            .vrl-rtl { writing-mode: vertical-rl; direction: rtl; }
+            .reset-wm { writing-mode: vertical-rl; all: initial; position: relative; inset-inline: 0 12px; }
+          </style>
+        </head>
+        <body>
+          <article>
+            <h1>Queue Reference</h1>
+            <p>Each packet records ownership and timing fields that operators can use to inspect distributed queues, reproduce scheduler decisions, and verify the provenance of old entries in the archive.</p>
+            <div style="direction:rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-inline:0 12px">Latency legend</div>
+              <div style="position:relative;inset-inline-start:0;inset-inline-end:12px">Start zero RTL</div>
+              <div style="position:relative;inset-inline-start:12px;inset-inline-end:0">MovedRTL</div>
+            </div>
+            <div class="vrl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-block:0 12px">Vertical block zero</div>
+              <div style="position:relative;right:0;left:12px">Vertical physical right zero</div>
+              <div style="position:relative;inset-block:12px 0">MovedVRL</div>
+            </div>
+            <div class="vrl-rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-inline:0 12px">Vertical RTL inline zero</div>
+            </div>
+            <div style="direction:ltr">
+              <canvas aria-hidden="true"></canvas>
+              <div style="direction:rtl;position:relative;inset-inline:12px 0">Child RTL left zero</div>
+              <div style="direction:rtl;position:relative;inset-inline:0 12px">MovedChildRTL</div>
+            </div>
+            <div style="direction:rtl">
+              <canvas aria-hidden="true"></canvas>
+              <div class="reset-wm">Reset writing mode keeps RTL</div>
+            </div>
+            <div style="direction:rtl;--rtl-inset:0 12px">
+              <canvas aria-hidden="true"></canvas>
+              <div style="position:relative;inset-inline:var(--rtl-inset)">Dynamic var RTL inset</div>
+              <div style="display:contents;direction:ltr">
+                <span style="position:relative;inset-inline:12px 0">Contents skipped CB RTL</span>
+              </div>
+            </div>
+            <p>Closing paragraph confirming stationary logical captions stay intact while shifted overlays strip.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://docs.example/logical-insets-writing-mode",
+      html,
+    });
+    expect(doc.markdown).toContain("Latency legend");
+    expect(doc.sanitizedHtml).toContain("Latency legend");
+    expect(doc.markdown).toContain("Start zero RTL");
+    expect(doc.sanitizedHtml).toContain("Start zero RTL");
+    expect(doc.markdown).toContain("Vertical block zero");
+    expect(doc.markdown).toContain("Vertical physical right zero");
+    expect(doc.markdown).toContain("Vertical RTL inline zero");
+    expect(doc.markdown).toContain("Child RTL left zero");
+    expect(doc.markdown).toContain("Reset writing mode keeps RTL");
+    expect(doc.markdown).toContain("Dynamic var RTL inset");
+    expect(doc.markdown).toContain("Contents skipped CB RTL");
+    expect(doc.markdown).not.toContain("MovedRTL");
+    expect(doc.sanitizedHtml).not.toContain("MovedRTL");
+    expect(doc.markdown).not.toContain("MovedVRL");
+    expect(doc.sanitizedHtml).not.toContain("MovedVRL");
+    expect(doc.markdown).not.toContain("MovedChildRTL");
+    expect(doc.sanitizedHtml).not.toContain("MovedChildRTL");
+  });
 });

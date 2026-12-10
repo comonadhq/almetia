@@ -3326,6 +3326,17 @@ function parseCssDeclarations(
           }
           continue;
         }
+        if (lowerAllowedName === "writing-mode") {
+          if (isValidOverlayWritingModeDeclValue(normalizedAllowedVal)) {
+            decls.push({
+              name: "writing-mode",
+              value: normalizedAllowedVal,
+              important,
+              isCustom: false,
+            });
+          }
+          continue;
+        }
         if (lowerAllowedName === "display") {
           if (isValidOverlayDisplayDeclValue(normalizedAllowedVal)) {
             decls.push({
@@ -3369,15 +3380,13 @@ function parseCssDeclarations(
           }
           continue;
         }
-        const mappedOffsetName =
-          OVERLAY_LOGICAL_OFFSET_MAP.get(lowerAllowedName) ??
-          (OVERLAY_PHYSICAL_OFFSETS.has(lowerAllowedName)
-            ? lowerAllowedName
-            : null);
-        if (mappedOffsetName !== null) {
+        if (
+          OVERLAY_PHYSICAL_OFFSETS.has(lowerAllowedName) ||
+          OVERLAY_LOGICAL_OFFSET_PROPS.has(lowerAllowedName)
+        ) {
           if (isValidOverlayOffsetDeclValue(normalizedAllowedVal)) {
             decls.push({
-              name: mappedOffsetName,
+              name: lowerAllowedName,
               value: normalizedAllowedVal,
               important,
               isCustom: false,
@@ -3914,6 +3923,95 @@ function findEnclosingSvgElement(el: CssDomElement): CssDomElement | null {
 }
 
 type OverlayOffsetProp = "top" | "right" | "bottom" | "left";
+type LogicalOverlayOffsetProp =
+  | "inset-block-start"
+  | "inset-block-end"
+  | "inset-inline-start"
+  | "inset-inline-end";
+type AnyOverlayOffsetProp = OverlayOffsetProp | LogicalOverlayOffsetProp;
+
+export type OverlayWritingMode =
+  | "horizontal-tb"
+  | "vertical-rl"
+  | "vertical-lr"
+  | "sideways-rl"
+  | "sideways-lr";
+
+export interface LogicalInsetPhysicalSides {
+  readonly blockStart: OverlayOffsetProp;
+  readonly blockEnd: OverlayOffsetProp;
+  readonly inlineStart: OverlayOffsetProp;
+  readonly inlineEnd: OverlayOffsetProp;
+}
+
+export function mapLogicalInsetSides(
+  writingMode: OverlayWritingMode,
+  direction: "ltr" | "rtl",
+): LogicalInsetPhysicalSides {
+  switch (writingMode) {
+    case "horizontal-tb":
+      return direction === "rtl"
+        ? {
+            blockStart: "top",
+            blockEnd: "bottom",
+            inlineStart: "right",
+            inlineEnd: "left",
+          }
+        : {
+            blockStart: "top",
+            blockEnd: "bottom",
+            inlineStart: "left",
+            inlineEnd: "right",
+          };
+    case "vertical-rl":
+    case "sideways-rl":
+      return direction === "rtl"
+        ? {
+            blockStart: "right",
+            blockEnd: "left",
+            inlineStart: "bottom",
+            inlineEnd: "top",
+          }
+        : {
+            blockStart: "right",
+            blockEnd: "left",
+            inlineStart: "top",
+            inlineEnd: "bottom",
+          };
+    case "vertical-lr":
+      return direction === "rtl"
+        ? {
+            blockStart: "left",
+            blockEnd: "right",
+            inlineStart: "bottom",
+            inlineEnd: "top",
+          }
+        : {
+            blockStart: "left",
+            blockEnd: "right",
+            inlineStart: "top",
+            inlineEnd: "bottom",
+          };
+    case "sideways-lr":
+      return direction === "rtl"
+        ? {
+            blockStart: "left",
+            blockEnd: "right",
+            inlineStart: "top",
+            inlineEnd: "bottom",
+          }
+        : {
+            blockStart: "left",
+            blockEnd: "right",
+            inlineStart: "bottom",
+            inlineEnd: "top",
+          };
+    default: {
+      const exhaustive: never = writingMode;
+      return exhaustive;
+    }
+  }
+}
 
 const OVERLAY_OFFSET_PROPS: readonly OverlayOffsetProp[] = [
   "top",
@@ -3924,26 +4022,32 @@ const OVERLAY_OFFSET_PROPS: readonly OverlayOffsetProp[] = [
 
 const OVERLAY_PHYSICAL_OFFSETS = new Set<string>(OVERLAY_OFFSET_PROPS);
 
-const OVERLAY_LOGICAL_OFFSET_MAP = new Map<string, OverlayOffsetProp>([
-  ["inset-block-start", "top"],
-  ["inset-block-end", "bottom"],
-  ["inset-inline-start", "left"],
-  ["inset-inline-end", "right"],
+const OVERLAY_LOGICAL_OFFSET_PROPS = new Set<string>([
+  "inset-block-start",
+  "inset-block-end",
+  "inset-inline-start",
+  "inset-inline-end",
 ]);
 
 const OVERLAY_ALL_RESET_PROPS = [
   "position",
   "transform",
   "display",
+  "writing-mode",
   "top",
   "right",
   "bottom",
   "left",
+  "inset-block-start",
+  "inset-block-end",
+  "inset-inline-start",
+  "inset-inline-end",
 ] as const;
 
 const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
   "all",
   "direction",
+  "writing-mode",
   "display",
   "position",
   "transform",
@@ -3959,6 +4063,40 @@ const OVERLAY_LAYOUT_CASCADE_PROPERTIES = new Set([
   "inset-inline-start",
   "inset-inline-end",
 ]);
+
+function normalizeOverlayWritingMode(
+  rawVal: string,
+): OverlayWritingMode | null {
+  switch (rawVal.trim().toLowerCase()) {
+    case "horizontal-tb":
+    case "lr":
+    case "lr-tb":
+    case "rl":
+    case "rl-tb":
+      return "horizontal-tb";
+    case "vertical-rl":
+    case "tb":
+    case "tb-rl":
+      return "vertical-rl";
+    case "vertical-lr":
+      return "vertical-lr";
+    case "sideways-rl":
+      return "sideways-rl";
+    case "sideways-lr":
+      return "sideways-lr";
+    default:
+      return null;
+  }
+}
+
+function isValidOverlayWritingModeDeclValue(rawVal: string): boolean {
+  if (!hasValidCssDeclarationValue(rawVal)) return false;
+  if (/var\(/i.test(rawVal)) return hasValidCssVarSyntax(rawVal);
+  const lower = rawVal.toLowerCase();
+  return (
+    normalizeOverlayWritingMode(lower) !== null || CSS_WIDE_KEYWORDS.has(lower)
+  );
+}
 
 function isValidOverlayDirectionDeclValue(rawVal: string): boolean {
   if (!hasValidCssDeclarationValue(rawVal)) return false;
@@ -4109,7 +4247,7 @@ function isValidOverlayOffsetDeclValue(rawVal: string): boolean {
 function expandOverlayInsetShorthand(
   name: "inset" | "inset-block" | "inset-inline",
   rawVal: string,
-): readonly (readonly [OverlayOffsetProp, string])[] | null {
+): readonly (readonly [AnyOverlayOffsetProp, string])[] | null {
   const lowerVal = rawVal.toLowerCase();
   if (CSS_WIDE_KEYWORDS.has(lowerVal)) {
     if (name === "inset") {
@@ -4122,23 +4260,23 @@ function expandOverlayInsetShorthand(
     }
     if (name === "inset-block") {
       return [
-        ["top", lowerVal],
-        ["bottom", lowerVal],
+        ["inset-block-start", lowerVal],
+        ["inset-block-end", lowerVal],
       ];
     }
     return [
-      ["left", lowerVal],
-      ["right", lowerVal],
+      ["inset-inline-start", lowerVal],
+      ["inset-inline-end", lowerVal],
     ];
   }
   const tokens = splitTopLevelCssWhitespaceTokens(rawVal);
   if (tokens === null || tokens.length === 0) return null;
   if (!tokens.every((tok) => isValidOverlayOffsetToken(tok))) return null;
   if (name === "inset-block" || name === "inset-inline") {
-    const firstProp: OverlayOffsetProp =
-      name === "inset-block" ? "top" : "left";
-    const secondProp: OverlayOffsetProp =
-      name === "inset-block" ? "bottom" : "right";
+    const firstProp: LogicalOverlayOffsetProp =
+      name === "inset-block" ? "inset-block-start" : "inset-inline-start";
+    const secondProp: LogicalOverlayOffsetProp =
+      name === "inset-block" ? "inset-block-end" : "inset-inline-end";
     if (tokens.length === 1) {
       const v = tokens[0] ?? "";
       return [
@@ -4322,6 +4460,7 @@ export interface ResolvedElementOverlayLayout {
   readonly display: string;
   readonly transformable: boolean;
   readonly containingBlockDirection: "ltr" | "rtl";
+  readonly containingBlockWritingMode: OverlayWritingMode;
   readonly top: string;
   readonly right: string;
   readonly bottom: string;
@@ -4338,11 +4477,48 @@ function defaultOverlayLayoutForElement(
     display,
     transformable: !isNonTransformableDisplayValue(display),
     containingBlockDirection: "ltr",
+    containingBlockWritingMode: "horizontal-tb",
     top: "auto",
     right: "auto",
     bottom: "auto",
     left: "auto",
   };
+}
+
+function resolveOverlayElementVars(
+  el: CssDomElement,
+  sheet: ParsedSvgStylesheet,
+  ownCustomProps: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const ancestors: CssDomElement[] = [];
+  let cursor = el.parentElement;
+  while (cursor !== null) {
+    ancestors.push(cursor);
+    cursor = cursor.parentElement;
+  }
+  ancestors.reverse();
+  let vars = new Map<string, string>();
+  for (const anc of ancestors) {
+    const ancCascaded = cascadeElementDeclarations(
+      anc,
+      sheet.ancestorRules,
+      true,
+      OVERLAY_LAYOUT_CASCADE_PROPERTIES,
+    );
+    vars = computeElementCustomProperties(vars, ancCascaded.customProps);
+  }
+  return computeElementCustomProperties(vars, ownCustomProps);
+}
+
+const STRONG_RTL_CHAR_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/u;
+const UNICODE_LETTER_RE = /\p{L}/u;
+
+function resolveAutoDirFromText(text: string): "ltr" | "rtl" {
+  for (const ch of text) {
+    if (STRONG_RTL_CHAR_RE.test(ch)) return "rtl";
+    if (UNICODE_LETTER_RE.test(ch)) return "ltr";
+  }
+  return "ltr";
 }
 
 function resolveElementCssDirection(
@@ -4362,25 +4538,9 @@ function resolveElementCssDirection(
     const rawDir = cascaded.svgProps.get("direction");
     if (rawDir !== undefined) {
       let resolvedDir: string | null = rawDir;
-      if (/var\(/i.test(rawDir)) {
-        const ancestors: CssDomElement[] = [];
-        let cursor = el.parentElement;
-        while (cursor !== null) {
-          ancestors.push(cursor);
-          cursor = cursor.parentElement;
-        }
-        ancestors.reverse();
-        let vars = new Map<string, string>();
-        for (const anc of ancestors) {
-          const ancCascaded = cascadeElementDeclarations(
-            anc,
-            sheet.ancestorRules,
-            true,
-            OVERLAY_LAYOUT_CASCADE_PROPERTIES,
-          );
-          vars = computeElementCustomProperties(vars, ancCascaded.customProps);
-        }
-        vars = computeElementCustomProperties(vars, cascaded.customProps);
+      const hadVar = /var\(/i.test(rawDir);
+      if (hadVar) {
+        const vars = resolveOverlayElementVars(el, sheet, cascaded.customProps);
         const expanded = resolveVarFunctions(rawDir, vars, 0, new Set());
         resolvedDir =
           expanded.unresolvedVarName === null
@@ -4394,12 +4554,112 @@ function resolveElementCssDirection(
         if (lower === "inherit" || lower === "unset") {
           return resolveElementCssDirection(el.parentElement, sheet, depth + 1);
         }
+        if (lower === "revert" || lower === "revert-layer") {
+          const revertAttrDir = (el.getAttribute("dir") ?? "")
+            .trim()
+            .toLowerCase();
+          if (revertAttrDir === "rtl" || revertAttrDir === "ltr") {
+            return revertAttrDir;
+          }
+          if (revertAttrDir === "auto") {
+            return resolveAutoDirFromText(el.textContent ?? "");
+          }
+          return resolveElementCssDirection(el.parentElement, sheet, depth + 1);
+        }
+      }
+      if (hadVar) {
+        return resolveElementCssDirection(el.parentElement, sheet, depth + 1);
       }
     }
   }
   const attrDir = (el.getAttribute("dir") ?? "").trim().toLowerCase();
   if (attrDir === "rtl" || attrDir === "ltr") return attrDir;
+  if (attrDir === "auto") {
+    return resolveAutoDirFromText(el.textContent ?? "");
+  }
   return resolveElementCssDirection(el.parentElement, sheet, depth + 1);
+}
+
+function resolveElementWritingMode(
+  el: CssDomElement | null,
+  sheet: ParsedSvgStylesheet,
+  depth = 0,
+): OverlayWritingMode {
+  if (el === null || depth > 64) return "horizontal-tb";
+  const hasStyle = (el.getAttribute("style") ?? "").trim().length > 0;
+  if (sheet.rules.length > 0 || hasStyle) {
+    const cascaded = cascadeElementDeclarations(
+      el,
+      sheet.rules,
+      false,
+      OVERLAY_LAYOUT_CASCADE_PROPERTIES,
+    );
+    const wmEntry = cascaded.svgEntries.get("writing-mode");
+    const allEntry = cascaded.svgEntries.get("all");
+    const winningEntry =
+      allEntry !== undefined &&
+      (wmEntry === undefined ||
+        compareCascadePriority(allEntry.priority, wmEntry.priority) > 0)
+        ? { isAll: true, value: allEntry.value }
+        : wmEntry !== undefined
+          ? { isAll: false, value: wmEntry.value }
+          : null;
+    if (winningEntry !== null) {
+      let resolved: string | null = winningEntry.value;
+      const hadVar = /var\(/i.test(winningEntry.value);
+      if (hadVar) {
+        const vars = resolveOverlayElementVars(el, sheet, cascaded.customProps);
+        const expanded = resolveVarFunctions(
+          winningEntry.value,
+          vars,
+          0,
+          new Set(),
+        );
+        resolved =
+          expanded.unresolvedVarName === null
+            ? unescapeCssIdentCharsOutsideStrings(expanded.value).trim()
+            : null;
+      }
+      if (resolved !== null) {
+        const lower = resolved.toLowerCase();
+        if (lower === "initial") return "horizontal-tb";
+        if (
+          lower === "inherit" ||
+          lower === "unset" ||
+          lower === "revert" ||
+          lower === "revert-layer"
+        ) {
+          return resolveElementWritingMode(el.parentElement, sheet, depth + 1);
+        }
+        if (!winningEntry.isAll) {
+          const normalized = normalizeOverlayWritingMode(lower);
+          if (normalized !== null) return normalized;
+        }
+      }
+      if (hadVar || winningEntry.isAll) {
+        return resolveElementWritingMode(el.parentElement, sheet, depth + 1);
+      }
+    }
+  }
+  return resolveElementWritingMode(el.parentElement, sheet, depth + 1);
+}
+
+function findContainingBoxElement(
+  el: CssDomElement | null,
+  sheet: ParsedSvgStylesheet,
+  depth: number,
+): CssDomElement | null {
+  let cursor = el;
+  let steps = 0;
+  while (cursor !== null && steps < 32) {
+    const layout = resolveElementOverlayLayout(cursor, sheet, depth + steps);
+    if (layout.display !== "contents") {
+      return cursor;
+    }
+    cursor = cursor.parentElement;
+    steps += 1;
+  }
+  return cursor;
 }
 
 export function parsePagePositionStylesheet(
@@ -4470,26 +4730,8 @@ export function resolveElementOverlayLayout(
   let cachedVars: Map<string, string> | null = null;
   const getVars = (): Map<string, string> => {
     if (cachedVars !== null) return cachedVars;
-    const ancestors: CssDomElement[] = [];
-    let cursor = el.parentElement;
-    while (cursor !== null) {
-      ancestors.push(cursor);
-      cursor = cursor.parentElement;
-    }
-    ancestors.reverse();
-    let vars = new Map<string, string>();
-    for (const anc of ancestors) {
-      const ancCascaded = cascadeElementDeclarations(
-        anc,
-        sheet.ancestorRules,
-        true,
-        OVERLAY_LAYOUT_CASCADE_PROPERTIES,
-      );
-      vars = computeElementCustomProperties(vars, ancCascaded.customProps);
-    }
-    vars = computeElementCustomProperties(vars, cascaded.customProps);
-    cachedVars = vars;
-    return vars;
+    cachedVars = resolveOverlayElementVars(el, sheet, cascaded.customProps);
+    return cachedVars;
   };
 
   let cachedParent: ResolvedElementOverlayLayout | null = null;
@@ -4591,12 +4833,12 @@ export function resolveElementOverlayLayout(
 
   const expandedDynamicShorthands = new Map<
     string,
-    ReadonlyMap<OverlayOffsetProp, string> | null
+    ReadonlyMap<AnyOverlayOffsetProp, string> | null
   >();
   const getDynamicShorthandMap = (
     name: "inset" | "inset-block" | "inset-inline",
     entry: CascadedValue,
-  ): ReadonlyMap<OverlayOffsetProp, string> | null => {
+  ): ReadonlyMap<AnyOverlayOffsetProp, string> | null => {
     if (expandedDynamicShorthands.has(name)) {
       return expandedDynamicShorthands.get(name) ?? null;
     }
@@ -4608,21 +4850,78 @@ export function resolveElementOverlayLayout(
     return map;
   };
 
+  const hasLogicalInsetDecl =
+    cascaded.svgEntries.has("inset-block-start") ||
+    cascaded.svgEntries.has("inset-block-end") ||
+    cascaded.svgEntries.has("inset-inline-start") ||
+    cascaded.svgEntries.has("inset-inline-end") ||
+    cascaded.svgEntries.has("inset-block") ||
+    cascaded.svgEntries.has("inset-inline");
+
+  let physicalToLogicalMap: ReadonlyMap<
+    OverlayOffsetProp,
+    {
+      readonly logicalProp: LogicalOverlayOffsetProp;
+      readonly axisShorthand: "inset-block" | "inset-inline";
+    }
+  > | null = null;
+  if (hasLogicalInsetDecl) {
+    const elDirection = resolveElementCssDirection(el, sheet, depth);
+    const elWritingMode = resolveElementWritingMode(el, sheet, depth);
+    const mapped = mapLogicalInsetSides(elWritingMode, elDirection);
+    physicalToLogicalMap = new Map<
+      OverlayOffsetProp,
+      {
+        readonly logicalProp: LogicalOverlayOffsetProp;
+        readonly axisShorthand: "inset-block" | "inset-inline";
+      }
+    >([
+      [
+        mapped.blockStart,
+        { logicalProp: "inset-block-start", axisShorthand: "inset-block" },
+      ],
+      [
+        mapped.blockEnd,
+        { logicalProp: "inset-block-end", axisShorthand: "inset-block" },
+      ],
+      [
+        mapped.inlineStart,
+        { logicalProp: "inset-inline-start", axisShorthand: "inset-inline" },
+      ],
+      [
+        mapped.inlineEnd,
+        { logicalProp: "inset-inline-end", axisShorthand: "inset-inline" },
+      ],
+    ]);
+  }
+
   const resolveSide = (side: OverlayOffsetProp): string => {
-    const axisShorthand: "inset-block" | "inset-inline" =
-      side === "top" || side === "bottom" ? "inset-block" : "inset-inline";
-    const candidates: readonly (readonly [
-      "direct" | "inset-block" | "inset-inline" | "inset" | "all",
+    const logicalInfo = physicalToLogicalMap?.get(side);
+    const candidates: (readonly [
+      "physical" | "logical" | "inset-block" | "inset-inline" | "inset" | "all",
       CascadedValue | undefined,
     ])[] = [
-      ["direct", cascaded.svgEntries.get(side)],
-      [axisShorthand, cascaded.svgEntries.get(axisShorthand)],
+      ["physical", cascaded.svgEntries.get(side)],
       ["inset", cascaded.svgEntries.get("inset")],
       ["all", allEntry],
     ];
+    if (logicalInfo !== undefined) {
+      candidates.push(
+        ["logical", cascaded.svgEntries.get(logicalInfo.logicalProp)],
+        [
+          logicalInfo.axisShorthand,
+          cascaded.svgEntries.get(logicalInfo.axisShorthand),
+        ],
+      );
+    }
     let best: {
       readonly kind:
-        "direct" | "inset-block" | "inset-inline" | "inset" | "all";
+        | "physical"
+        | "logical"
+        | "inset-block"
+        | "inset-inline"
+        | "inset"
+        | "all";
       readonly entry: CascadedValue;
     } | null = null;
     for (const [kind, entry] of candidates) {
@@ -4635,12 +4934,20 @@ export function resolveElementOverlayLayout(
       }
     }
     if (best === null) return "auto";
-    const resolvedVal =
-      best.kind === "all"
-        ? getDynamicAllKeyword()
-        : best.kind === "direct"
-          ? expandRawVar(best.entry.value)
-          : (getDynamicShorthandMap(best.kind, best.entry)?.get(side) ?? null);
+    let resolvedVal: string | null = null;
+    if (best.kind === "all") {
+      resolvedVal = getDynamicAllKeyword();
+    } else if (best.kind === "physical" || best.kind === "logical") {
+      resolvedVal = expandRawVar(best.entry.value);
+    } else if (best.kind === "inset") {
+      resolvedVal =
+        getDynamicShorthandMap("inset", best.entry)?.get(side) ?? null;
+    } else if (logicalInfo !== undefined) {
+      resolvedVal =
+        getDynamicShorthandMap(best.kind, best.entry)?.get(
+          logicalInfo.logicalProp,
+        ) ?? null;
+    }
     if (resolvedVal === null) return "auto";
     const lower = resolvedVal.toLowerCase();
     if (lower === "inherit") return getParent()[side];
@@ -4656,6 +4963,17 @@ export function resolveElementOverlayLayout(
     return isValidOverlayOffsetToken(resolvedVal) ? lower : "auto";
   };
 
+  let cachedContainingBox: CssDomElement | null | undefined;
+  const getContainingBox = (): CssDomElement | null => {
+    if (cachedContainingBox !== undefined) return cachedContainingBox;
+    cachedContainingBox = findContainingBoxElement(
+      el.parentElement,
+      sheet,
+      depth + 1,
+    );
+    return cachedContainingBox;
+  };
+
   let transformable =
     display !== "contents" &&
     (position === "absolute" ||
@@ -4665,16 +4983,36 @@ export function resolveElementOverlayLayout(
     !transformable &&
     transform !== "none" &&
     display !== "contents" &&
-    el.parentElement !== null &&
-    isFlexOrGridContainerDisplay(getParent().display)
+    el.parentElement !== null
   ) {
-    transformable = true;
+    const containingBox = getContainingBox();
+    const containerDisplay =
+      containingBox === null
+        ? defaultLayout.display
+        : containingBox === el.parentElement
+          ? getParent().display
+          : resolveElementOverlayLayout(containingBox, sheet, depth + 1)
+              .display;
+    if (isFlexOrGridContainerDisplay(containerDisplay)) {
+      transformable = true;
+    }
   }
 
-  const containingBlockDirection =
-    position === "relative"
-      ? resolveElementCssDirection(el.parentElement, sheet, depth + 1)
-      : "ltr";
+  let containingBlockDirection: "ltr" | "rtl" = "ltr";
+  let containingBlockWritingMode: OverlayWritingMode = "horizontal-tb";
+  if (position === "relative") {
+    const containingBox = getContainingBox();
+    containingBlockDirection = resolveElementCssDirection(
+      containingBox,
+      sheet,
+      depth + 1,
+    );
+    containingBlockWritingMode = resolveElementWritingMode(
+      containingBox,
+      sheet,
+      depth + 1,
+    );
+  }
 
   return {
     position,
@@ -4682,6 +5020,7 @@ export function resolveElementOverlayLayout(
     display,
     transformable,
     containingBlockDirection,
+    containingBlockWritingMode,
     top: resolveSide("top"),
     right: resolveSide("right"),
     bottom: resolveSide("bottom"),
