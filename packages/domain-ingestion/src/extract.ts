@@ -5032,10 +5032,7 @@ function inspectDdContent(
     const hiddenAttr =
       node.getAttribute?.("hidden") !== null &&
       node.getAttribute?.("hidden") !== undefined;
-    const roleStatus =
-      (node.getAttribute?.("role") ?? "").toLowerCase() === "status";
-    const elementHidden =
-      insideHidden || ariaHidden || hiddenAttr || roleStatus;
+    const elementHidden = insideHidden || ariaHidden || hiddenAttr;
     const nextHidden = elementHidden || tag === "svg";
     const nextShareContainer =
       inShareContainer ||

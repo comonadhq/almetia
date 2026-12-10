@@ -6008,4 +6008,29 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).toContain("/docs/x.com/intent/tweet");
     expect(doc.markdown).toContain("https://docs.example/x.com/intent/tweet");
   });
+
+  test("preserves visible definition values marked with role=status [criterion:BUG-178-2]", async () => {
+    const html = `<!doctype html>
+      <html>
+        <head><title>Incident Status Summary</title></head>
+        <body>
+          <article>
+            <h1>Incident Status Summary</h1>
+            <p>Operations reports display live incident categories inside definition lists with accessible status roles.</p>
+            <dl>
+              <dt>Category</dt>
+              <dd role="status">Persistent connection failures</dd>
+            </dl>
+            <p>Following remediation, traffic recovered across all edge clusters.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const doc = await extractHtml({
+      url: "https://status.example/incident-42",
+      html,
+    });
+    expect(doc.markdown).toContain("Category");
+    expect(doc.markdown).toContain("Persistent connection failures");
+  });
 });
