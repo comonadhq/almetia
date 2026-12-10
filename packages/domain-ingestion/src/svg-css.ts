@@ -42,6 +42,24 @@ const SVG_CASCADE_PROPERTIES = new Set([
   "clip-rule",
   "clip-path",
   "mask",
+  "filter",
+  "transform",
+  "transform-origin",
+  "isolation",
+  "overflow",
+  "baseline-shift",
+  "direction",
+  "unicode-bidi",
+  "writing-mode",
+  "font-variant",
+  "font-stretch",
+  "text-rendering",
+  "image-rendering",
+  "color-interpolation",
+  "color-interpolation-filters",
+  "flood-color",
+  "flood-opacity",
+  "lighting-color",
   "marker",
   "marker-start",
   "marker-mid",
@@ -49,7 +67,17 @@ const SVG_CASCADE_PROPERTIES = new Set([
   "mix-blend-mode",
 ]);
 
-const COLOR_PROPERTIES = new Set(["fill", "stroke", "color", "stop-color"]);
+const COLOR_PROPERTIES = new Set([
+  "fill",
+  "stroke",
+  "color",
+  "stop-color",
+  "flood-color",
+  "lighting-color",
+]);
+
+const SKIPPED_INLINE_SVG_PROPERTIES =
+  /^(?:animation(?:-|$)|transition(?:-|$)|cursor$|pointer-events$|will-change$)/i;
 const REM_LENGTH_PROPERTIES = new Set([
   "font-size",
   "stroke-width",
@@ -667,7 +695,10 @@ function stripTrailingInjectedDeclarations(value: string): string {
   return (parts[0] ?? "").trim();
 }
 
-function parseCssDeclarations(rawBlock: string): readonly CssDeclaration[] {
+function parseCssDeclarations(
+  rawBlock: string,
+  preserveOtherInlineProps = false,
+): readonly CssDeclaration[] {
   const decls: CssDeclaration[] = [];
   let start = 0;
   let parenDepth = 0;
@@ -750,7 +781,12 @@ function parseCssDeclarations(rawBlock: string): readonly CssDeclaration[] {
       continue;
     }
     const lowerName = rawName.toLowerCase();
-    if (SVG_CASCADE_PROPERTIES.has(lowerName)) {
+    if (
+      SVG_CASCADE_PROPERTIES.has(lowerName) ||
+      (preserveOtherInlineProps &&
+        /^[a-z][a-z0-9-]*$/i.test(lowerName) &&
+        !SKIPPED_INLINE_SVG_PROPERTIES.test(lowerName))
+    ) {
       decls.push({
         name: lowerName,
         value: rawValue,
@@ -1559,6 +1595,27 @@ function safeLightSurfaceFallbackColor(
   return SURFACE_VAR_HINT_RE.test(varName) ? "#f3f4f6" : "#4b5563";
 }
 
+function normalizeTransformForResvg(value: string): string {
+  return value
+    .replace(
+      /\btranslateX\(\s*(-?[0-9]+(?:\.[0-9]+)?)(?:px)?\s*\)/gi,
+      "translate($1, 0)",
+    )
+    .replace(
+      /\btranslateY\(\s*(-?[0-9]+(?:\.[0-9]+)?)(?:px)?\s*\)/gi,
+      "translate(0, $1)",
+    )
+    .replace(
+      /\btranslate\(\s*(-?[0-9]+(?:\.[0-9]+)?)(?:px)?(?:\s*[,\s]\s*(-?[0-9]+(?:\.[0-9]+)?)(?:px)?)?\s*\)/gi,
+      (_match, x: string, y: string | undefined) =>
+        y !== undefined ? `translate(${x}, ${y})` : `translate(${x})`,
+    )
+    .replace(
+      /\b(rotate|skewX|skewY)\(\s*(-?[0-9]+(?:\.[0-9]+)?)deg(?=\s*[,)])/gi,
+      "$1($2",
+    );
+}
+
 function resolvePropertyValue(
   rawValue: string,
   propName: string,
@@ -1581,6 +1638,9 @@ function resolvePropertyValue(
   );
   if (sanitized.length === 0) return null;
   const colorNormalized = normalizeCssColorsForResvg(sanitized);
+  if (propName === "transform") {
+    return normalizeTransformForResvg(colorNormalized);
+  }
   return REM_LENGTH_PROPERTIES.has(propName)
     ? normalizeRemLength(colorNormalized)
     : colorNormalized;
@@ -1636,6 +1696,7 @@ function cascadeElementDeclarations(
   if (inlineStyle !== null && inlineStyle.trim().length > 0) {
     const inlineDecls = parseCssDeclarations(
       stripCssCommentsPreservingStrings(inlineStyle),
+      !onlyAncestorRelevant,
     );
     let inlineOrder = 0;
     for (const decl of inlineDecls) {
