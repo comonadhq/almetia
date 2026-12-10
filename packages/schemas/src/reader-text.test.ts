@@ -2934,16 +2934,14 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       });
       expect(anchor.ok).toBe(true);
       if (anchor.ok) {
-        for (const snap of [SNAPSHOT_V1, SNAPSHOT_V2] as const) {
-          const resolved = resolveHighlightAnchor(
-            projected.plainText,
-            anchor.value,
-            snap,
-          );
-          expect(resolved.status).toBe("reanchored");
-          if (resolved.status !== "unanchored") {
-            expect(resolved.exact).toBe(openerSpanCase.expectedExact);
-          }
+        const resolved = resolveHighlightAnchor(
+          projected.plainText,
+          anchor.value,
+          SNAPSHOT_V1,
+        );
+        expect(resolved.status).toBe("reanchored");
+        if (resolved.status !== "unanchored") {
+          expect(resolved.exact).toBe(openerSpanCase.expectedExact);
         }
       }
     }
@@ -2956,16 +2954,36 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     });
     expect(deletedOpenerSpanAnchor.ok).toBe(true);
     if (deletedOpenerSpanAnchor.ok) {
-      const unrelatedDoc = projectMarkdownToReaderText(
-        "Different notes\n\nintro\n\necho hello\n\nOther tail.",
+      const unchangedLiteralFenceDoc = projectMarkdownToReaderText(
+        "~~~~\nPrior notes\n\nintro\n\n~~~sh\n\necho hello\n\nOther tail.\n~~~~",
       );
       expect(
         resolveHighlightAnchor(
-          unrelatedDoc.plainText,
+          unchangedLiteralFenceDoc.plainText,
           deletedOpenerSpanAnchor.value,
-          SNAPSHOT_V2,
+          SNAPSHOT_V1,
         ).status,
-      ).toBe("unanchored");
+      ).toBe("exact");
+
+      for (const refreshedDoc of [
+        projectMarkdownToReaderText(
+          "~~~~\nPrior notes\n\nintro\n\necho hello\n\nOther tail.\n~~~~",
+        ),
+        projectMarkdownToReaderText(
+          "Prior notes\n\nintro\n\necho hello\n\nOther tail.",
+        ),
+        projectMarkdownToReaderText(
+          "Different notes\n\nintro\n\necho hello\n\nOther tail.",
+        ),
+      ]) {
+        expect(
+          resolveHighlightAnchor(
+            refreshedDoc.plainText,
+            deletedOpenerSpanAnchor.value,
+            SNAPSHOT_V2,
+          ).status,
+        ).toBe("unanchored");
+      }
     }
 
     const nestedListNoIntroDoc = projectMarkdownToReaderText(

@@ -3856,6 +3856,7 @@ export function resolveHighlightAnchor(
 
   const legacyExactVariants: string[] = [];
   if (
+    snapshotMatches &&
     !hasPerfectDirectCandidate &&
     (anchor.exact.includes("~") || anchor.exact.includes("`"))
   ) {
