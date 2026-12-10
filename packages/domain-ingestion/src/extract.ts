@@ -4710,8 +4710,6 @@ function extractAuthorFromDlGroups(
   return null;
 }
 
-const BODY_PROSE_SELECTOR =
-  "p, h2, h3, h4, h5, h6, blockquote, pre, ul, ol, table";
 const BODY_PROSE_TAGS = new Set([
   "p",
   "h2",
@@ -4727,41 +4725,108 @@ const BODY_PROSE_TAGS = new Set([
 ]);
 const PROSE_FLOW_STOP_ANCESTORS = new Set(["article", "main", "body", "html"]);
 const CHROME_CONTAINER_TAGS = new Set(["footer", "header", "aside", "nav"]);
+const NON_PROSE_FLOW_TAGS = new Set([
+  "footer",
+  "header",
+  "aside",
+  "nav",
+  "script",
+  "style",
+  "noscript",
+  "template",
+  "svg",
+  "canvas",
+  "button",
+  "form",
+  "select",
+  "option",
+  "textarea",
+  "input",
+  "h1",
+  "time",
+  "dl",
+]);
 
-function hasChromeContainerWithin(
-  el: CleanupDomElement,
-  stopAt: CleanupDomElement,
-): boolean {
-  let cursor: CleanupDomElement | null = el;
-  while (cursor !== null) {
-    if (CHROME_CONTAINER_TAGS.has(cursor.tagName.toLowerCase())) {
-      return true;
-    }
-    if (cursor === stopAt) break;
-    cursor = cursor.parentElement;
-  }
-  return false;
+function isSubstantialProseText(raw: string): boolean {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (normalized.length === 0) return false;
+  if (normalized.length >= 30) return true;
+  const words = normalized.split(" ").filter((word) => word.length > 0);
+  return words.length >= 4;
 }
 
-function elementContainsBodyProse(el: CleanupDomElement): boolean {
-  if (CHROME_CONTAINER_TAGS.has(el.tagName.toLowerCase())) {
-    return false;
+function collectVisibleNodeText(node: CleanupDomNode): string {
+  if (node.nodeType === 3) {
+    return node.nodeValue ?? "";
   }
+  if (node.nodeType !== 1) return "";
+  const tag = (node.tagName ?? "").toLowerCase();
   if (
-    BODY_PROSE_TAGS.has(el.tagName.toLowerCase()) &&
-    (el.textContent ?? "").trim().length > 0
+    CHROME_CONTAINER_TAGS.has(tag) ||
+    tag === "script" ||
+    tag === "style" ||
+    tag === "noscript" ||
+    tag === "template"
   ) {
-    return true;
+    return "";
   }
-  for (const desc of el.querySelectorAll(BODY_PROSE_SELECTOR)) {
-    if (
-      (desc.textContent ?? "").trim().length > 0 &&
-      !hasChromeContainerWithin(desc, el)
-    ) {
-      return true;
+  if (node.getAttribute?.("aria-hidden") === "true") return "";
+  if (
+    node.getAttribute?.("hidden") !== null &&
+    node.getAttribute?.("hidden") !== undefined
+  ) {
+    return "";
+  }
+  let out = "";
+  if (node.childNodes !== undefined) {
+    for (const child of node.childNodes) {
+      out += ` ${collectVisibleNodeText(child)}`;
     }
   }
-  return false;
+  return out;
+}
+
+function nodeContainsBodyProse(node: CleanupDomNode): boolean {
+  if (node.nodeType === 3) {
+    return isSubstantialProseText(node.nodeValue ?? "");
+  }
+  if (node.nodeType !== 1) return false;
+  let hasSemanticProse = false;
+  let collected = "";
+
+  const walk = (cur: CleanupDomNode): void => {
+    if (hasSemanticProse) return;
+    if (cur.nodeType === 3) {
+      collected += ` ${cur.nodeValue ?? ""}`;
+      return;
+    }
+    if (cur.nodeType !== 1) return;
+    const tag = (cur.tagName ?? "").toLowerCase();
+    if (CHROME_CONTAINER_TAGS.has(tag)) return;
+    if (cur.getAttribute?.("aria-hidden") === "true") return;
+    if (
+      cur.getAttribute?.("hidden") !== null &&
+      cur.getAttribute?.("hidden") !== undefined
+    ) {
+      return;
+    }
+    if (BODY_PROSE_TAGS.has(tag)) {
+      if (collectVisibleNodeText(cur).trim().length > 0) {
+        hasSemanticProse = true;
+      }
+      return;
+    }
+    if (NON_PROSE_FLOW_TAGS.has(tag)) return;
+    if (cur.childNodes !== undefined) {
+      for (const child of cur.childNodes) {
+        walk(child);
+        if (hasSemanticProse) return;
+      }
+    }
+  };
+
+  walk(node);
+  return hasSemanticProse || isSubstantialProseText(collected);
 }
 
 function isEmbeddedBetweenBodyProse(el: CleanupDomElement): boolean {
@@ -4771,16 +4836,16 @@ function isEmbeddedBetweenBodyProse(el: CleanupDomElement): boolean {
   while (cursor.parentElement !== null) {
     const parent = cursor.parentElement;
     let seenCursor = false;
-    for (const sibling of parent.children) {
+    for (const sibling of parent.childNodes) {
       if (sibling === cursor) {
         seenCursor = true;
         continue;
       }
       if (!seenCursor) {
-        if (!hasBefore && elementContainsBodyProse(sibling)) {
+        if (!hasBefore && nodeContainsBodyProse(sibling)) {
           hasBefore = true;
         }
-      } else if (!hasAfter && elementContainsBodyProse(sibling)) {
+      } else if (!hasAfter && nodeContainsBodyProse(sibling)) {
         hasAfter = true;
       }
       if (hasBefore && hasAfter) {

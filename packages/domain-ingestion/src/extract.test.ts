@@ -5430,4 +5430,59 @@ describe("@almetia/domain-ingestion", () => {
     expect(doc.markdown).not.toContain("OverlayBadge");
     expect(doc.markdown).not.toContain("Overlay");
   });
+
+  test("keeps body definition lists embedded between text-bearing prose divs while still stripping leading share metadata bars [criterion:BUG-178-2]", async () => {
+    const bodyHtml = `<!doctype html>
+      <html>
+        <head><title>Protocol Schema Div Prose</title></head>
+        <body>
+          <article>
+            <h1>Protocol Schema Div Prose</h1>
+            <div>Each record stores a unique customer identifier and timestamps for each event.</div>
+            <dl>
+              <dt>Author</dt>
+              <dd>Identity of record owner</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <div>Each row maps to a field in the protocol schema before downstream validation.</div>
+          </article>
+        </body>
+      </html>`;
+
+    const bodyDoc = await extractHtml({
+      url: "https://docs.example/div-prose-dl",
+      html: bodyHtml,
+    });
+
+    expect(bodyDoc.author).toBeNull();
+    expect(bodyDoc.markdown).toContain("Identity of record owner");
+    expect(bodyDoc.markdown).not.toContain("Copy link");
+
+    const leadingMetaHtml = `<!doctype html>
+      <html>
+        <head><title>Leading Meta Div Article</title></head>
+        <body>
+          <article>
+            <div><h1>Leading Meta Div Article</h1><time datetime="2026-12-10">Dec 10, 2026</time></div>
+            <dl>
+              <dt>Author</dt>
+              <dd>Ada Reader</dd>
+              <dt>Share</dt>
+              <dd><button aria-label="Copy link">Copy link</button></dd>
+            </dl>
+            <div>Each record stores a unique customer identifier and timestamps for each event before downstream validation completes.</div>
+          </article>
+        </body>
+      </html>`;
+
+    const leadingDoc = await extractHtml({
+      url: "https://essays.example/leading-meta-div",
+      html: leadingMetaHtml,
+    });
+
+    expect(leadingDoc.author).toBe("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Ada Reader");
+    expect(leadingDoc.markdown).not.toContain("Copy link");
+  });
 });
