@@ -19,6 +19,7 @@ import {
   reciprocalRankFusion,
 } from "./rrf";
 import { hybridSearch } from "./search";
+import { RawSignalScoreSchema } from "./sql-score";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -290,6 +291,27 @@ describe("@almetia/domain-retrieval pure ranking", () => {
     expect(
       reciprocalRankFusion([list], { limit: 1.9 }).map((r) => r.id),
     ).toEqual(["first"]);
+  });
+
+  test("parses valid SQL scores and rejects corrupt or infinite score payloads", () => {
+    expect(RawSignalScoreSchema.parse(null)).toBeNull();
+    expect(RawSignalScoreSchema.parse(0)).toBe(0);
+    expect(RawSignalScoreSchema.parse(0.1)).toBe(0.1);
+    expect(RawSignalScoreSchema.parse("0.25")).toBe(0.25);
+    expect(RawSignalScoreSchema.parse(" 1e-4 ")).toBe(1e-4);
+    expect(RawSignalScoreSchema.parse("NaN")).toBeNull();
+    expect(RawSignalScoreSchema.parse(Number.NaN)).toBeNull();
+
+    expect(RawSignalScoreSchema.safeParse("").success).toBe(false);
+    expect(RawSignalScoreSchema.safeParse("   ").success).toBe(false);
+    expect(RawSignalScoreSchema.safeParse("corrupt").success).toBe(false);
+    expect(RawSignalScoreSchema.safeParse("Infinity").success).toBe(false);
+    expect(
+      RawSignalScoreSchema.safeParse(Number.POSITIVE_INFINITY).success,
+    ).toBe(false);
+    expect(
+      RawSignalScoreSchema.safeParse(Number.NEGATIVE_INFINITY).success,
+    ).toBe(false);
   });
 
   test("caps chunks per Document and diversifies near-duplicate text with MMR", () => {
