@@ -125,10 +125,13 @@ function resolveListEntries(list: RankedList): readonly RankedEntry[] {
 }
 
 export function compareFusedRows(a: FusedRow, b: FusedRow): number {
-  if (a.score !== b.score) {
-    return b.score > a.score ? 1 : -1;
-  }
-  return compareStrings(a.id, b.id);
+  return (
+    compareNullableScores(
+      normalizeScore(a.score),
+      normalizeScore(b.score),
+      "desc",
+    ) || compareStrings(a.id, b.id)
+  );
 }
 
 export function reciprocalRankFusion(

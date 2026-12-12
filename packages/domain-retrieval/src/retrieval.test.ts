@@ -190,6 +190,41 @@ describe("@almetia/domain-retrieval pure ranking", () => {
     }
   });
 
+  test("maintains a strict total order in compareFusedRows across NaN, Infinity, and signed zero", () => {
+    const rows = [
+      { id: "nan-b", score: Number.NaN, contributions: [] },
+      { id: "nan-a", score: Number.NaN, contributions: [] },
+      { id: "inf", score: Number.POSITIVE_INFINITY, contributions: [] },
+      { id: "neg-inf", score: Number.NEGATIVE_INFINITY, contributions: [] },
+      { id: "neg-zero", score: -0, contributions: [] },
+      { id: "pos-zero", score: 0, contributions: [] },
+      { id: "finite", score: 0.5, contributions: [] },
+    ];
+
+    for (const a of rows) {
+      expect(compareFusedRows(a, a)).toBe(0);
+      for (const b of rows) {
+        expect(compareFusedRows(a, b) + compareFusedRows(b, a)).toBe(0);
+        for (const c of rows) {
+          if (compareFusedRows(a, b) <= 0 && compareFusedRows(b, c) <= 0) {
+            expect(compareFusedRows(a, c)).toBeLessThanOrEqual(0);
+          }
+        }
+      }
+    }
+
+    const sorted = [...rows].sort(compareFusedRows);
+    expect(sorted.map((r) => r.id)).toEqual([
+      "finite",
+      "neg-zero",
+      "pos-zero",
+      "inf",
+      "nan-a",
+      "nan-b",
+      "neg-inf",
+    ]);
+  });
+
   test("caps chunks per Document and diversifies near-duplicate text with MMR", () => {
     const capped = capPerDocument(
       [
