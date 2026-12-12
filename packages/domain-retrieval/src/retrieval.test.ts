@@ -539,14 +539,6 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
           await tx.insert(chunks).values([
             {
               spaceId: tieSpace.id,
-              noteId: zeroVecNote.id,
-              chunkIndex: 0,
-              content:
-                "Metis observation stored with an unnormalized zero vector.",
-              embedding: Array.from({ length: 1536 }, () => 0),
-            },
-            {
-              spaceId: tieSpace.id,
               noteId: evergreenNote.id,
               chunkIndex: 0,
               content:
@@ -560,6 +552,14 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
               content:
                 "Metis is practical cunning intelligence forged through craft and navigation.",
               embedding: unitVector(0),
+            },
+            {
+              spaceId: tieSpace.id,
+              noteId: zeroVecNote.id,
+              chunkIndex: 0,
+              content:
+                "Metis observation stored with an unnormalized zero vector.",
+              embedding: Array.from({ length: 1536 }, () => 0),
             },
             {
               spaceId: tieSpace.id,
