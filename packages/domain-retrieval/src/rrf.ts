@@ -1,15 +1,134 @@
-export interface RankedList {
+export type ScoreDirection = "desc" | "asc";
+
+export interface ScoredRankItem {
+  readonly id: string;
+  readonly score: number | null;
+}
+
+export interface RankedEntry {
+  readonly id: string;
+  readonly rank: number;
+}
+
+export type RankedList =
+  | {
+      readonly kind: "ordered";
+      readonly source: string;
+      readonly ids: readonly string[];
+    }
+  | {
+      readonly kind: "scored";
+      readonly source: string;
+      readonly direction: ScoreDirection;
+      readonly items: readonly ScoredRankItem[];
+    };
+
+export interface RankContribution {
   readonly source: string;
-  readonly ids: readonly string[];
+  readonly rank: number;
 }
 
 export interface FusedRow {
   readonly id: string;
   readonly score: number;
-  readonly contributions: readonly {
-    readonly source: string;
-    readonly rank: number;
-  }[];
+  readonly contributions: readonly RankContribution[];
+}
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function normalizeScore(score: number | null): number | null {
+  if (score === null || !Number.isFinite(score)) {
+    return null;
+  }
+  return score === 0 ? 0 : score;
+}
+
+function compareNullableScores(
+  a: number | null,
+  b: number | null,
+  direction: ScoreDirection,
+): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  switch (direction) {
+    case "desc":
+      return b > a ? 1 : -1;
+    case "asc":
+      return a > b ? 1 : -1;
+    default: {
+      const unhandled: never = direction;
+      return unhandled;
+    }
+  }
+}
+
+export function assignCompetitionRanks(
+  items: readonly ScoredRankItem[],
+  direction: ScoreDirection,
+): readonly RankedEntry[] {
+  const bestById = new Map<string, number | null>();
+  for (const item of items) {
+    const score = normalizeScore(item.score);
+    const existing = bestById.get(item.id);
+    if (
+      existing === undefined ||
+      compareNullableScores(score, existing, direction) < 0
+    ) {
+      bestById.set(item.id, score);
+    }
+  }
+
+  const ordered = [...bestById.entries()].sort(
+    ([idA, scoreA], [idB, scoreB]) =>
+      compareNullableScores(scoreA, scoreB, direction) ||
+      compareStrings(idA, idB),
+  );
+
+  const ranked: RankedEntry[] = [];
+  let currentRank = 0;
+  let previousScore: number | null | undefined;
+  for (let index = 0; index < ordered.length; index += 1) {
+    const entry = ordered[index];
+    if (entry === undefined) continue;
+    const [id, score] = entry;
+    if (index === 0 || score !== previousScore) {
+      currentRank = index + 1;
+      previousScore = score;
+    }
+    ranked.push({ id, rank: currentRank });
+  }
+  return ranked;
+}
+
+function resolveListEntries(list: RankedList): readonly RankedEntry[] {
+  switch (list.kind) {
+    case "ordered": {
+      const seen = new Set<string>();
+      const ranked: RankedEntry[] = [];
+      for (const id of list.ids) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        ranked.push({ id, rank: ranked.length + 1 });
+      }
+      return ranked;
+    }
+    case "scored":
+      return assignCompetitionRanks(list.items, list.direction);
+    default: {
+      const unhandled: never = list;
+      return unhandled;
+    }
+  }
+}
+
+export function compareFusedRows(a: FusedRow, b: FusedRow): number {
+  if (a.score !== b.score) {
+    return b.score > a.score ? 1 : -1;
+  }
+  return compareStrings(a.id, b.id);
 }
 
 export function reciprocalRankFusion(
@@ -17,36 +136,37 @@ export function reciprocalRankFusion(
   options: { readonly k?: number; readonly limit?: number } = {},
 ): readonly FusedRow[] {
   const k = options.k ?? 60;
-  const tally = new Map<
-    string,
-    { score: number; contributions: { source: string; rank: number }[] }
-  >();
+  const contributionsById = new Map<string, RankContribution[]>();
 
   for (const list of lists) {
-    list.ids.forEach((id, index) => {
-      const rank = index + 1;
-      const contribution = 1 / (k + rank);
-      const existing = tally.get(id);
+    for (const entry of resolveListEntries(list)) {
+      const existing = contributionsById.get(entry.id);
+      const contribution: RankContribution = {
+        source: list.source,
+        rank: entry.rank,
+      };
       if (existing !== undefined) {
-        existing.score += contribution;
-        existing.contributions.push({ source: list.source, rank });
+        existing.push(contribution);
       } else {
-        tally.set(id, {
-          score: contribution,
-          contributions: [{ source: list.source, rank }],
-        });
+        contributionsById.set(entry.id, [contribution]);
       }
-    });
+    }
   }
 
   const fused: FusedRow[] = [];
-  for (const [id, entry] of tally) {
-    fused.push({
-      id,
-      score: entry.score,
-      contributions: entry.contributions,
-    });
+  for (const [id, rawContributions] of contributionsById) {
+    const contributions = [...rawContributions].sort(
+      (a, b) => compareStrings(a.source, b.source) || a.rank - b.rank,
+    );
+    let score = 0;
+    for (const contribution of contributions) {
+      score += 1 / (k + contribution.rank);
+    }
+    fused.push({ id, score, contributions });
   }
-  fused.sort((a, b) => b.score - a.score);
-  return options.limit !== undefined ? fused.slice(0, options.limit) : fused;
+
+  fused.sort(compareFusedRows);
+  return options.limit !== undefined
+    ? fused.slice(0, Math.max(0, options.limit))
+    : fused;
 }

@@ -587,4 +587,126 @@ describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () =
       false,
     );
   });
+
+  test("ranks an exact vector related Highlight first when FTS scores tie regardless of insertion order [criterion:BUG-172-2] [control:related-highlights-tie-order]", async () => {
+    const tieUser = "e5553333-3333-4333-8333-333333333333";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${tieUser}, 'related-tie-172@almetia.test')
+      on conflict (id) do nothing
+    `;
+    try {
+      const spaceRows = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, tieUser));
+      const tieSpace = spaceRows[0];
+      if (tieSpace === undefined) {
+        throw new Error("Expected Space for related tie test");
+      }
+
+      let currentDocId = "";
+      let exactHlId = "";
+      let orthogonalHlId = "";
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: tieUser, role: "authenticated" },
+        async (tx) => {
+          const [currentDoc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: tieSpace.id,
+              kind: "book",
+              title: "Active Reading Document",
+              readingStatus: "later",
+              brainStatus: "evergreen",
+            })
+            .returning({ id: documents.id });
+          const [sourceDoc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: tieSpace.id,
+              kind: "book",
+              title: "Navigation Treatise",
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+            })
+            .returning({ id: documents.id });
+          if (currentDoc === undefined || sourceDoc === undefined) {
+            throw new Error("Expected seed documents");
+          }
+          currentDocId = currentDoc.id;
+
+          const [orthogonalHl] = await tx
+            .insert(highlights)
+            .values({
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              text: "Sextant observation note recorded during calm weather.",
+              contentHash: "related-tie-orthogonal-172",
+            })
+            .returning({ id: highlights.id });
+          const [exactHl] = await tx
+            .insert(highlights)
+            .values({
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              text: "Sextant calibration rule verified against horizon sights.",
+              contentHash: "related-tie-exact-172",
+            })
+            .returning({ id: highlights.id });
+          if (orthogonalHl === undefined || exactHl === undefined) {
+            throw new Error("Expected seed highlights");
+          }
+          orthogonalHlId = orthogonalHl.id;
+          exactHlId = exactHl.id;
+
+          await tx.insert(chunks).values([
+            {
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              highlightId: orthogonalHl.id,
+              chunkIndex: 0,
+              content: "Sextant observation note recorded during calm weather.",
+              embedding: unitVector(4),
+            },
+            {
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              highlightId: exactHl.id,
+              chunkIndex: 0,
+              content:
+                "Sextant calibration rule verified against horizon sights.",
+              embedding: unitVector(3),
+            },
+          ]);
+        },
+      );
+
+      const layer = makeSpaceDbLayer(spaceDb);
+      const related = await Effect.runPromise(
+        Effect.provide(
+          findRelatedHighlights({
+            userId: tieUser,
+            spaceId: tieSpace.id,
+            excludeDocumentId: currentDocId,
+            queryText: "sextant",
+            queryEmbedding: unitVector(3),
+            limit: 6,
+          }),
+          layer,
+        ),
+      );
+
+      expect(related.map((h) => h.highlightId)).toEqual([
+        exactHlId,
+        orthogonalHlId,
+      ]);
+      expect(related[0]?.score).toBeGreaterThan(
+        related[1]?.score ?? Number.POSITIVE_INFINITY,
+      );
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${tieUser}`;
+    }
+  });
 });

@@ -9,6 +9,7 @@ import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
 import { type RankedList, reciprocalRankFusion } from "./rrf";
 import { RetrievalError } from "./search";
+import { RawSignalScoreSchema } from "./sql-score";
 
 export interface RelatedHighlightsInput {
   readonly userId: string;
@@ -110,6 +111,7 @@ const RawRelatedRowSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   content: z.string(),
+  signal_score: RawSignalScoreSchema,
 });
 
 function formatPgVector(values: readonly number[]): string {
@@ -192,7 +194,8 @@ export function findRelatedHighlights(
                 ${sourceKind} as source_kind,
                 h.text as text,
                 h.note as note,
-                c.content as content
+                c.content as content,
+                ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) as signal_score
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -202,7 +205,7 @@ export function findRelatedHighlights(
                 ${parentEligiblePredicate}
                 ${projectPredicate}
                 and c.tsv @@ to_tsquery('english', ${orQuery})
-              order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc
+              order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc, c.id asc
               limit ${candidateLimit}
             `);
             ftsRows = Array.from(ftsRaw).map((row) =>
@@ -225,7 +228,11 @@ export function findRelatedHighlights(
                 ${sourceKind} as source_kind,
                 h.text as text,
                 h.note as note,
-                c.content as content
+                c.content as content,
+                nullif(
+                  (c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector),
+                  'NaN'::double precision
+                ) as signal_score
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -235,7 +242,7 @@ export function findRelatedHighlights(
                 ${parentEligiblePredicate}
                 ${projectPredicate}
                 and c.embedding is not null
-              order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
+              order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc, c.id asc
               limit ${candidateLimit}
             `);
             vectorRows = Array.from(vecRaw).map((row) =>
@@ -247,7 +254,11 @@ export function findRelatedHighlights(
             string,
             z.infer<typeof RawRelatedRowSchema>
           >();
-          for (const row of ftsRows) byHighlightId.set(row.highlight_id, row);
+          for (const row of ftsRows) {
+            if (!byHighlightId.has(row.highlight_id)) {
+              byHighlightId.set(row.highlight_id, row);
+            }
+          }
           for (const row of vectorRows) {
             if (!byHighlightId.has(row.highlight_id)) {
               byHighlightId.set(row.highlight_id, row);
@@ -257,14 +268,24 @@ export function findRelatedHighlights(
           const rankedLists: RankedList[] = [];
           if (ftsRows.length > 0) {
             rankedLists.push({
+              kind: "scored",
               source: "fts",
-              ids: ftsRows.map((row) => row.highlight_id),
+              direction: "desc",
+              items: ftsRows.map((row) => ({
+                id: row.highlight_id,
+                score: row.signal_score,
+              })),
             });
           }
           if (vectorRows.length > 0) {
             rankedLists.push({
+              kind: "scored",
               source: "vector",
-              ids: vectorRows.map((row) => row.highlight_id),
+              direction: "asc",
+              items: vectorRows.map((row) => ({
+                id: row.highlight_id,
+                score: row.signal_score,
+              })),
             });
           }
 

@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "change": "retrieval-bug-172",
+  "base": "a3bda1223abe598e58cb4730ac73dab0809c660f",
+  "scope": [
+    {
+      "path": "packages/domain-retrieval/src/rrf.ts",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/search.ts",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/related.ts",
+      "obligation": "BUG-172-2"
+    },
+    {
+      "path": "packages/domain-retrieval/src/sql-score.ts",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/retrieval.test.ts",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/search.test.ts",
+      "obligation": "BUG-172-2"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "formal/RetrievalHybridRanking.tla",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "formal/RetrievalHybridRanking.cfg",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "formal/retrieval-bug-172-contract.md",
+      "obligation": "BUG-172-1"
+    },
+    {
+      "path": "formal/retrieval-bug-172-links.json",
+      "obligation": "BUG-172-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-retrieval/src/rrf.ts",
+      "symbol": "reciprocalRankFusion"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Evergreen Note",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "A record that ties on one retrieval signal and strictly leads on the other signal always achieves a strictly higher fused RRF score and ranks ahead regardless of SQL scan order",
+        "modelRef": "DominatedRecordNeverWins"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/retrieval-bug-172-links.json",
+      "criteria": ["BUG-172-1", "BUG-172-2"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ScoredRankItem",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "ScoredRankItem"
+        }
+      },
+      {
+        "name": "RankedEntry",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "RankedEntry"
+        }
+      },
+      {
+        "name": "RankedList",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "RankedList"
+        }
+      },
+      {
+        "name": "FusedRow",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "FusedRow"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "assignCompetitionRanks",
+        "from": "ScoredRankItem",
+        "to": "RankedEntry",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "assignCompetitionRanks"
+        },
+        "effects": []
+      },
+      {
+        "name": "reciprocalRankFusion",
+        "from": "RankedList",
+        "to": "FusedRow",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "reciprocalRankFusion"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Deep equality of FusedRow arrays by id, exact IEEE-754 RRF score, and canonically sorted contributions",
+    "laws": [
+      {
+        "law": "monoid-id",
+        "status": "witnessed",
+        "witness": "control:rrf-algebraic-laws"
+      },
+      {
+        "law": "monoid-assoc",
+        "status": "witnessed",
+        "witness": "control:rrf-algebraic-laws"
+      }
+    ],
+    "typedWitness": "packages/domain-retrieval/src/retrieval.test.ts"
+  },
+  "abstraction": {
+    "hides": "Tie-group competition rank computation, duplicate-id best-score deduplication, null/NaN score fallback ordering, and canonical contribution sorting stay inside rrf.ts.",
+    "callersKnow": [
+      "Scored retrieval lists pass SQL scores with explicit direction ('desc' for FTS rank, 'asc' for vector distance) and receive permutation-invariant fused hits.",
+      "Ordered lists without scores pass kind 'ordered' and deduplicate duplicate ids in first-seen order."
+    ],
+    "deletionTest": "Removing competition ranking from rrf.ts forces each SQL caller to either fabricate positional ranks on ties (breaking exact vector matches) or add window functions that block pgvector HNSW index scans.",
+    "alternatives": [
+      {
+        "name": "Add ORDER BY ts_rank_cd(...) DESC, c.id ASC without competition ranking",
+        "rejectedBecause": "Whenever the worse-vector record has a lexicographically smaller UUID than the exact-vector record, positional RRF still produces identical scores and ranks the worse-vector record first."
+      },
+      {
+        "name": "Compute SQL RANK() OVER (...) window functions inside the vector query",
+        "rejectedBecause": "Adding a WindowAgg over the vector distance sort defeats pgvector HNSW top-K early exit."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "assignCompetitionRanks"
+        },
+        "modelAction": "AssignCompetitionRanks"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "reciprocalRankFusion"
+        },
+        "modelAction": "FuseRanks"
+      }
+    ],
+    "omitted": [
+      "PostgreSQL incremental sort tie-breaking on c.id asc for candidateLimit cutoffs beyond two records is verified by live Postgres EXPLAIN and integration tests rather than bounded into the 2-record TLA+ state space."
+    ]
+  },
+  "model": {
+    "module": "formal/RetrievalHybridRanking.tla",
+    "config": "formal/RetrievalHybridRanking.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two records (doc and note), FTS scores in {1, 2}, vector distances in {0, 1, 2}, and all scan permutations valid for those scores."
+    ],
+    "fairness": [],
+    "invariants": ["TypeOK", "DominatedRecordNeverWins"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/RetrievalHybridRanking.tla",
+    "action": "AssignCompetitionRanks",
+    "original": "ftsRank' = [r \\in Records |->\n       1 + Cardinality({ other \\in Records : ftsScore[other] > ftsScore[r] })]",
+    "replacement": "ftsRank' = [r \\in Records |-> IF ftsOrder[1] = r THEN 1 ELSE 2]",
+    "defect": "Assigning positional 1-based FTS ranks instead of competition ranks breaks FTS ties arbitrarily by SQL scan order, letting an orthogonal Evergreen Note tie or outrank an exact-vector Evergreen Document.",
+    "expect": {
+      "kind": "invariant",
+      "name": "DominatedRecordNeverWins"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model exhaustively checks two records over discrete FTS scores and vector distances; live PostgreSQL tests verify real pgvector cosine distances, zero-vector NaN handling, and ts_rank_cd ties."
+  ]
+}

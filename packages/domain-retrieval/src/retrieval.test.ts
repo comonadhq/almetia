@@ -11,7 +11,12 @@ import {
 import { makeSpaceDbLayer } from "@almetia/runtime";
 import { Effect } from "effect";
 import { capPerDocument, mmrDiversify } from "./diversify";
-import { reciprocalRankFusion } from "./rrf";
+import {
+  assignCompetitionRanks,
+  compareFusedRows,
+  type RankedList,
+  reciprocalRankFusion,
+} from "./rrf";
 import { hybridSearch } from "./search";
 
 const DB_URL =
@@ -28,16 +33,161 @@ function unitVector(hotIndex: number): number[] {
 describe("@almetia/domain-retrieval pure ranking", () => {
   test("fuses FTS and vector lists with RRF so dual-signal hits outrank single-signal hits", () => {
     const fused = reciprocalRankFusion([
-      { source: "fts", ids: ["a", "b", "c"] },
-      { source: "vector", ids: ["c", "b", "d"] },
+      { kind: "ordered", source: "fts", ids: ["a", "b", "c"] },
+      { kind: "ordered", source: "vector", ids: ["c", "b", "d"] },
     ]);
-    // b is rank 2 in both (2/62), c is rank 3 + rank 1 (1/63 + 1/61 ≈ 0.032266 vs 0.032258)
     expect(fused[0]?.id).toBe("c");
     expect(fused[1]?.id).toBe("b");
     expect(fused[0]?.contributions).toEqual([
       { source: "fts", rank: 3 },
       { source: "vector", rank: 1 },
     ]);
+  });
+
+  test("assigns competition ranks across score ties and stays invariant to tied input order [criterion:BUG-172-1] [control:rrf-competition-rank]", () => {
+    expect(
+      assignCompetitionRanks(
+        [
+          { id: "note", score: 0.1 },
+          { id: "doc", score: 0.1 },
+          { id: "tail", score: 0.05 },
+          { id: "unscored", score: null },
+        ],
+        "desc",
+      ),
+    ).toEqual([
+      { id: "doc", rank: 1 },
+      { id: "note", rank: 1 },
+      { id: "tail", rank: 3 },
+      { id: "unscored", rank: 4 },
+    ]);
+
+    expect(
+      assignCompetitionRanks(
+        [
+          { id: "dup", score: 1 },
+          { id: "dup", score: 0 },
+          { id: "mid", score: 0.5 },
+          { id: "zero-vec", score: Number.NaN },
+        ],
+        "asc",
+      ),
+    ).toEqual([
+      { id: "dup", rank: 1 },
+      { id: "mid", rank: 2 },
+      { id: "zero-vec", rank: 3 },
+    ]);
+
+    const ftsNoteFirst: RankedList = {
+      kind: "scored",
+      source: "fts",
+      direction: "desc",
+      items: [
+        { id: "note", score: 0.1 },
+        { id: "doc", score: 0.1 },
+      ],
+    };
+    const ftsDocFirst: RankedList = {
+      kind: "scored",
+      source: "fts",
+      direction: "desc",
+      items: [
+        { id: "doc", score: 0.1 },
+        { id: "note", score: 0.1 },
+      ],
+    };
+    const vectorList: RankedList = {
+      kind: "scored",
+      source: "vector",
+      direction: "asc",
+      items: [
+        { id: "doc", score: 0 },
+        { id: "note", score: 1 },
+      ],
+    };
+
+    const noteFirstFused = reciprocalRankFusion([ftsNoteFirst, vectorList]);
+    const docFirstFused = reciprocalRankFusion([ftsDocFirst, vectorList]);
+
+    expect(noteFirstFused).toEqual(docFirstFused);
+    expect(noteFirstFused.map((r) => r.id)).toEqual(["doc", "note"]);
+    expect(noteFirstFused[0]?.score).toBe(2 / 61);
+    expect(noteFirstFused[1]?.score).toBe(1 / 61 + 1 / 62);
+    expect(noteFirstFused[0]?.contributions).toEqual([
+      { source: "fts", rank: 1 },
+      { source: "vector", rank: 1 },
+    ]);
+    expect(noteFirstFused[1]?.contributions).toEqual([
+      { source: "fts", rank: 1 },
+      { source: "vector", rank: 2 },
+    ]);
+  });
+
+  test("satisfies identity, list commutativity, and total-order comparator laws [criterion:BUG-172-1] [control:rrf-algebraic-laws]", () => {
+    const ftsList: RankedList = {
+      kind: "scored",
+      source: "fts",
+      direction: "desc",
+      items: [
+        { id: "b", score: 0.2 },
+        { id: "a", score: 0.2 },
+        { id: "c", score: 0.1 },
+      ],
+    };
+    const vecList: RankedList = {
+      kind: "scored",
+      source: "vector",
+      direction: "asc",
+      items: [
+        { id: "c", score: 0.1 },
+        { id: "b", score: 0.4 },
+        { id: "a", score: 0.4 },
+      ],
+    };
+    const emptyList: RankedList = {
+      kind: "scored",
+      source: "empty",
+      direction: "desc",
+      items: [],
+    };
+
+    expect(reciprocalRankFusion([])).toEqual([]);
+    expect(reciprocalRankFusion([ftsList, emptyList])).toEqual(
+      reciprocalRankFusion([ftsList]),
+    );
+    expect(reciprocalRankFusion([emptyList, ftsList])).toEqual(
+      reciprocalRankFusion([ftsList]),
+    );
+
+    const ftsThenVec = reciprocalRankFusion([ftsList, vecList]);
+    const vecThenFts = reciprocalRankFusion([vecList, ftsList]);
+    expect(ftsThenVec).toEqual(vecThenFts);
+
+    const thirdList: RankedList = {
+      kind: "ordered",
+      source: "boost",
+      ids: ["a", "c"],
+    };
+    const firstPair: readonly RankedList[] = [ftsList, vecList];
+    const secondPair: readonly RankedList[] = [vecList, thirdList];
+    const groupedLeft = reciprocalRankFusion([...firstPair, thirdList]);
+    const groupedRight = reciprocalRankFusion([ftsList, ...secondPair]);
+    expect(groupedLeft).toEqual(groupedRight);
+    expect(reciprocalRankFusion([thirdList, vecList, ftsList])).toEqual(
+      groupedLeft,
+    );
+
+    for (const a of ftsThenVec) {
+      expect(compareFusedRows(a, a)).toBe(0);
+      for (const b of ftsThenVec) {
+        expect(compareFusedRows(a, b) + compareFusedRows(b, a)).toBe(0);
+        for (const c of ftsThenVec) {
+          if (compareFusedRows(a, b) <= 0 && compareFusedRows(b, c) <= 0) {
+            expect(compareFusedRows(a, c)).toBeLessThanOrEqual(0);
+          }
+        }
+      }
+    }
   });
 
   test("caps chunks per Document and diversifies near-duplicate text with MMR", () => {
@@ -228,5 +378,184 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
       ),
     );
     expect(otherSpaceRes.hits).toEqual([]);
+  });
+
+  test("ranks an exact vector Document above an Evergreen Note on an FTS tie regardless of insertion order [criterion:BUG-172-1] [control:hybrid-search-tie-order]", async () => {
+    const tieUser = "e1720001-1720-4172-8172-172000000001";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${tieUser}, 'retrieval-tie-172@almetia.test')
+      on conflict (id) do nothing
+    `;
+    try {
+      const rows = await spaceDb.db
+        .select({ id: spaces.id, ownerId: spaces.ownerId })
+        .from(spaces);
+      const tieSpace = rows.find((r) => r.ownerId === tieUser);
+      if (tieSpace === undefined) {
+        throw new Error("Expected Space for tieUser");
+      }
+
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: tieUser, role: "authenticated" },
+        async (tx) => {
+          const [evergreenNote] = await tx
+            .insert(notes)
+            .values({
+              spaceId: tieSpace.id,
+              title: "Metis Synthesis Note",
+              slug: "metis-synthesis-note-tie",
+              bodyMarkdown: "Metis links adaptive judgment to practical craft.",
+            })
+            .returning({ id: notes.id });
+
+          const [evergreenDoc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: tieSpace.id,
+              kind: "book",
+              title: "The Odyssey of Metis",
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+            })
+            .returning({ id: documents.id });
+
+          const [strongFtsDoc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: tieSpace.id,
+              kind: "book",
+              title: "Double Astrolabe Manual",
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+            })
+            .returning({ id: documents.id });
+
+          const [weakFtsNote] = await tx
+            .insert(notes)
+            .values({
+              spaceId: tieSpace.id,
+              title: "Single Astrolabe Note",
+              slug: "single-astrolabe-note-tie",
+              bodyMarkdown: "Astrolabe note with one occurrence.",
+            })
+            .returning({ id: notes.id });
+
+          const [zeroVecNote] = await tx
+            .insert(notes)
+            .values({
+              spaceId: tieSpace.id,
+              title: "Zero Vector Metis Note",
+              slug: "zero-vector-metis-note-tie",
+              bodyMarkdown: "Metis note with a zero embedding vector.",
+            })
+            .returning({ id: notes.id });
+
+          if (
+            evergreenNote === undefined ||
+            evergreenDoc === undefined ||
+            strongFtsDoc === undefined ||
+            weakFtsNote === undefined ||
+            zeroVecNote === undefined
+          ) {
+            throw new Error("Failed to seed tie regression records");
+          }
+
+          await tx.insert(chunks).values([
+            {
+              spaceId: tieSpace.id,
+              noteId: zeroVecNote.id,
+              chunkIndex: 0,
+              content:
+                "Metis observation stored with an unnormalized zero vector.",
+              embedding: Array.from({ length: 1536 }, () => 0),
+            },
+            {
+              spaceId: tieSpace.id,
+              noteId: evergreenNote.id,
+              chunkIndex: 0,
+              content:
+                "Evergreen note synthesizing metis and Odysseus navigation principles.",
+              embedding: unitVector(1),
+            },
+            {
+              spaceId: tieSpace.id,
+              documentId: evergreenDoc.id,
+              chunkIndex: 0,
+              content:
+                "Metis is practical cunning intelligence forged through craft and navigation.",
+              embedding: unitVector(0),
+            },
+            {
+              spaceId: tieSpace.id,
+              noteId: weakFtsNote.id,
+              chunkIndex: 0,
+              content: "Astrolabe note referencing a single instrument term.",
+              embedding: unitVector(2),
+            },
+            {
+              spaceId: tieSpace.id,
+              documentId: strongFtsDoc.id,
+              chunkIndex: 0,
+              content:
+                "Astrolabe calibration astrolabe guide astrolabe measurements.",
+              embedding: unitVector(2),
+            },
+          ]);
+        },
+      );
+
+      const layer = makeSpaceDbLayer(spaceDb);
+      const ftsTieRes = await Effect.runPromise(
+        Effect.provide(
+          hybridSearch({
+            userId: tieUser,
+            spaceId: tieSpace.id,
+            query: "metis",
+            queryEmbedding: unitVector(0),
+            scope: "evergreen",
+          }),
+          layer,
+        ),
+      );
+
+      expect(ftsTieRes.hits.slice(0, 3).map((h) => h.title)).toEqual([
+        "The Odyssey of Metis",
+        "Metis Synthesis Note",
+        "Zero Vector Metis Note",
+      ]);
+      expect(ftsTieRes.hits[0]?.score).toBeGreaterThan(
+        ftsTieRes.hits[1]?.score ?? Number.POSITIVE_INFINITY,
+      );
+      expect(ftsTieRes.hits[1]?.score).toBeGreaterThan(
+        ftsTieRes.hits[2]?.score ?? Number.POSITIVE_INFINITY,
+      );
+
+      const vecTieRes = await Effect.runPromise(
+        Effect.provide(
+          hybridSearch({
+            userId: tieUser,
+            spaceId: tieSpace.id,
+            query: "astrolabe",
+            queryEmbedding: unitVector(2),
+            scope: "evergreen",
+          }),
+          layer,
+        ),
+      );
+
+      expect(vecTieRes.hits.slice(0, 2).map((h) => h.title)).toEqual([
+        "Double Astrolabe Manual",
+        "Single Astrolabe Note",
+      ]);
+      expect(vecTieRes.hits[0]?.score).toBeGreaterThan(
+        vecTieRes.hits[1]?.score ?? Number.POSITIVE_INFINITY,
+      );
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${tieUser}`;
+    }
   });
 });

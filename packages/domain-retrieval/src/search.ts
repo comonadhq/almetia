@@ -8,6 +8,7 @@ import { Data, Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
 import { type RankedList, reciprocalRankFusion } from "./rrf";
+import { RawSignalScoreSchema } from "./sql-score";
 
 export class RetrievalError extends Data.TaggedError("RetrievalError")<{
   readonly message: string;
@@ -51,6 +52,7 @@ const RawChunkRowSchema = z.object({
   note_id: z.string().nullable(),
   title: z.string().nullable(),
   content: z.string(),
+  signal_score: RawSignalScoreSchema,
 });
 
 function formatPgVector(values: readonly number[]): string {
@@ -125,7 +127,8 @@ export function hybridSearch(
             c.highlight_id::text as highlight_id,
             c.note_id::text as note_id,
             coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
-            c.content as content
+            c.content as content,
+            ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) as signal_score
           from public.chunks c
           left join public.documents d on d.id = c.document_id
           left join public.highlights h on h.id = c.highlight_id
@@ -135,7 +138,7 @@ export function hybridSearch(
             ${activeSubjectPredicate}
             ${projectPredicate}
             and c.tsv @@ websearch_to_tsquery('english', ${query})
-          order by ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) desc
+          order by ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) desc, c.id asc
           limit ${candidateLimit}
         `);
 
@@ -156,7 +159,11 @@ export function hybridSearch(
               c.highlight_id::text as highlight_id,
               c.note_id::text as note_id,
               coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
-              c.content as content
+              c.content as content,
+              nullif(
+                (c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector),
+                'NaN'::double precision
+              ) as signal_score
             from public.chunks c
             left join public.documents d on d.id = c.document_id
             left join public.highlights h on h.id = c.highlight_id
@@ -166,7 +173,7 @@ export function hybridSearch(
               ${scopePredicate}
               ${activeSubjectPredicate}
               ${projectPredicate}
-            order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
+            order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc, c.id asc
             limit ${candidateLimit}
           `);
             vectorRows = Array.from(vecRaw).map((row) =>
@@ -183,14 +190,24 @@ export function hybridSearch(
           const rankedLists: RankedList[] = [];
           if (ftsRows.length > 0) {
             rankedLists.push({
+              kind: "scored",
               source: "fts",
-              ids: ftsRows.map((r) => r.chunk_id),
+              direction: "desc",
+              items: ftsRows.map((r) => ({
+                id: r.chunk_id,
+                score: r.signal_score,
+              })),
             });
           }
           if (vectorRows.length > 0) {
             rankedLists.push({
+              kind: "scored",
               source: "vector",
-              ids: vectorRows.map((r) => r.chunk_id),
+              direction: "asc",
+              items: vectorRows.map((r) => ({
+                id: r.chunk_id,
+                score: r.signal_score,
+              })),
             });
           }
 
