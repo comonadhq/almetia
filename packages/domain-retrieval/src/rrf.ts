@@ -158,29 +158,26 @@ function applyLimit<T>(
   return rows.slice(0, Math.floor(limit));
 }
 
-export function reciprocalRankFusion(
-  lists: readonly RankedList[],
-  options: { readonly k?: number; readonly limit?: number } = {},
+export function mergeFusedRows(
+  left: readonly FusedRow[],
+  right: readonly FusedRow[],
+  options: { readonly k?: number } = {},
 ): readonly FusedRow[] {
   const k = resolveK(options.k);
   const contributionsById = new Map<string, RankContribution[]>();
 
-  for (const list of lists) {
-    for (const entry of resolveListEntries(list)) {
-      const existing = contributionsById.get(entry.id);
-      const contribution: RankContribution = {
-        source: list.source,
-        rank: entry.rank,
-      };
+  for (const rows of [left, right]) {
+    for (const row of rows) {
+      const existing = contributionsById.get(row.id);
       if (existing !== undefined) {
-        existing.push(contribution);
+        existing.push(...row.contributions);
       } else {
-        contributionsById.set(entry.id, [contribution]);
+        contributionsById.set(row.id, [...row.contributions]);
       }
     }
   }
 
-  const fused: FusedRow[] = [];
+  const merged: FusedRow[] = [];
   for (const [id, rawContributions] of contributionsById) {
     const contributions = [...rawContributions].sort(
       (a, b) => compareStrings(a.source, b.source) || a.rank - b.rank,
@@ -189,9 +186,28 @@ export function reciprocalRankFusion(
     for (const contribution of contributions) {
       score += 1 / (k + contribution.rank);
     }
-    fused.push({ id, score, contributions });
+    merged.push({ id, score, contributions });
   }
 
-  fused.sort(compareFusedRows);
+  merged.sort(compareFusedRows);
+  return merged;
+}
+
+export function reciprocalRankFusion(
+  lists: readonly RankedList[],
+  options: { readonly k?: number; readonly limit?: number } = {},
+): readonly FusedRow[] {
+  const k = resolveK(options.k);
+  let fused: readonly FusedRow[] = [];
+
+  for (const list of lists) {
+    const single: FusedRow[] = resolveListEntries(list).map((entry) => ({
+      id: entry.id,
+      score: 1 / (k + entry.rank),
+      contributions: [{ source: list.source, rank: entry.rank }],
+    }));
+    fused = mergeFusedRows(fused, single, { k });
+  }
+
   return applyLimit(fused, options.limit);
 }

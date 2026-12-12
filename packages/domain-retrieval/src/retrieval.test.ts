@@ -14,6 +14,7 @@ import { capPerDocument, mmrDiversify } from "./diversify";
 import {
   assignCompetitionRanks,
   compareFusedRows,
+  mergeFusedRows,
   type RankedList,
   reciprocalRankFusion,
 } from "./rrf";
@@ -168,13 +169,30 @@ describe("@almetia/domain-retrieval pure ranking", () => {
       source: "boost",
       ids: ["a", "c"],
     };
-    const firstPair: readonly RankedList[] = [ftsList, vecList];
-    const secondPair: readonly RankedList[] = [vecList, thirdList];
-    const groupedLeft = reciprocalRankFusion([...firstPair, thirdList]);
-    const groupedRight = reciprocalRankFusion([ftsList, ...secondPair]);
-    expect(groupedLeft).toEqual(groupedRight);
+    const fusedFts = reciprocalRankFusion([ftsList]);
+    const fusedVec = reciprocalRankFusion([vecList]);
+    const fusedThird = reciprocalRankFusion([thirdList]);
+
+    expect(mergeFusedRows([], fusedFts)).toEqual(fusedFts);
+    expect(mergeFusedRows(fusedFts, [])).toEqual(fusedFts);
+    expect(mergeFusedRows(fusedFts, fusedVec)).toEqual(
+      mergeFusedRows(fusedVec, fusedFts),
+    );
+
+    const leftGrouped = mergeFusedRows(
+      mergeFusedRows(fusedFts, fusedVec),
+      fusedThird,
+    );
+    const rightGrouped = mergeFusedRows(
+      fusedFts,
+      mergeFusedRows(fusedVec, fusedThird),
+    );
+    expect(leftGrouped).toEqual(rightGrouped);
+    expect(leftGrouped).toEqual(
+      reciprocalRankFusion([ftsList, vecList, thirdList]),
+    );
     expect(reciprocalRankFusion([thirdList, vecList, ftsList])).toEqual(
-      groupedLeft,
+      leftGrouped,
     );
 
     for (const a of ftsThenVec) {

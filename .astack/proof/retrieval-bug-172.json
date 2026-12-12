@@ -129,6 +129,16 @@
         "effects": []
       },
       {
+        "name": "mergeFusedRows",
+        "from": "FusedRow",
+        "to": "FusedRow",
+        "link": {
+          "path": "packages/domain-retrieval/src/rrf.ts",
+          "symbol": "mergeFusedRows"
+        },
+        "effects": []
+      },
+      {
         "name": "reciprocalRankFusion",
         "from": "RankedList",
         "to": "FusedRow",
