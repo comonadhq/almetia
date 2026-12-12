@@ -1,4 +1,11 @@
+import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import {
+  type FusedRow,
+  type RankedList,
+  reciprocalRankFusion,
+  type ScoredRankItem,
+} from "./rrf";
 
 const NUMERIC_SCORE_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 
@@ -34,3 +41,26 @@ export const RawSignalScoreSchema = z
     }
     return parsed;
   });
+
+export function vectorDistanceScoreSql(vectorLiteral: string): SQL {
+  return sql`nullif((c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector), 'NaN'::double precision) as signal_score`;
+}
+
+export function fuseHybridSignals(
+  ftsItems: readonly ScoredRankItem[],
+  vectorItems: readonly ScoredRankItem[],
+  options: { readonly k?: number; readonly limit?: number } = {},
+): readonly FusedRow[] {
+  const rankedLists: RankedList[] = [];
+  if (ftsItems.length > 0) {
+    rankedLists.push({ source: "fts", direction: "desc", items: ftsItems });
+  }
+  if (vectorItems.length > 0) {
+    rankedLists.push({
+      source: "vector",
+      direction: "asc",
+      items: vectorItems,
+    });
+  }
+  return reciprocalRankFusion(rankedLists, options);
+}

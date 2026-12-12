@@ -7,9 +7,12 @@ import { sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
-import { type RankedList, reciprocalRankFusion } from "./rrf";
 import { RetrievalError } from "./search";
-import { RawSignalScoreSchema } from "./sql-score";
+import {
+  fuseHybridSignals,
+  RawSignalScoreSchema,
+  vectorDistanceScoreSql,
+} from "./sql-score";
 
 export interface RelatedHighlightsInput {
   readonly userId: string;
@@ -229,10 +232,7 @@ export function findRelatedHighlights(
                 h.text as text,
                 h.note as note,
                 c.content as content,
-                nullif(
-                  (c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector),
-                  'NaN'::double precision
-                ) as signal_score
+                ${vectorDistanceScoreSql(vectorLiteral)}
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -265,32 +265,17 @@ export function findRelatedHighlights(
             }
           }
 
-          const rankedLists: RankedList[] = [];
-          if (ftsRows.length > 0) {
-            rankedLists.push({
-              source: "fts",
-              direction: "desc",
-              items: ftsRows.map((row) => ({
-                id: row.highlight_id,
-                score: row.signal_score,
-              })),
-            });
-          }
-          if (vectorRows.length > 0) {
-            rankedLists.push({
-              source: "vector",
-              direction: "asc",
-              items: vectorRows.map((row) => ({
-                id: row.highlight_id,
-                score: row.signal_score,
-              })),
-            });
-          }
-
-          const fused = reciprocalRankFusion(rankedLists, {
-            k: 60,
-            limit: candidateLimit,
-          });
+          const fused = fuseHybridSignals(
+            ftsRows.map((row) => ({
+              id: row.highlight_id,
+              score: row.signal_score,
+            })),
+            vectorRows.map((row) => ({
+              id: row.highlight_id,
+              score: row.signal_score,
+            })),
+            { k: 60, limit: candidateLimit },
+          );
 
           const hydrated: RelatedHighlightHit[] = [];
           for (const item of fused) {

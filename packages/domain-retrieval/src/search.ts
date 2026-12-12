@@ -7,8 +7,11 @@ import { sql } from "drizzle-orm";
 import { Data, Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
-import { type RankedList, reciprocalRankFusion } from "./rrf";
-import { RawSignalScoreSchema } from "./sql-score";
+import {
+  fuseHybridSignals,
+  RawSignalScoreSchema,
+  vectorDistanceScoreSql,
+} from "./sql-score";
 
 export class RetrievalError extends Data.TaggedError("RetrievalError")<{
   readonly message: string;
@@ -160,10 +163,7 @@ export function hybridSearch(
               c.note_id::text as note_id,
               coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
               c.content as content,
-              nullif(
-                (c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector),
-                'NaN'::double precision
-              ) as signal_score
+              ${vectorDistanceScoreSql(vectorLiteral)}
             from public.chunks c
             left join public.documents d on d.id = c.document_id
             left join public.highlights h on h.id = c.highlight_id
@@ -187,32 +187,11 @@ export function hybridSearch(
             if (!byId.has(row.chunk_id)) byId.set(row.chunk_id, row);
           }
 
-          const rankedLists: RankedList[] = [];
-          if (ftsRows.length > 0) {
-            rankedLists.push({
-              source: "fts",
-              direction: "desc",
-              items: ftsRows.map((r) => ({
-                id: r.chunk_id,
-                score: r.signal_score,
-              })),
-            });
-          }
-          if (vectorRows.length > 0) {
-            rankedLists.push({
-              source: "vector",
-              direction: "asc",
-              items: vectorRows.map((r) => ({
-                id: r.chunk_id,
-                score: r.signal_score,
-              })),
-            });
-          }
-
-          const fused = reciprocalRankFusion(rankedLists, {
-            k: 60,
-            limit: candidateLimit,
-          });
+          const fused = fuseHybridSignals(
+            ftsRows.map((r) => ({ id: r.chunk_id, score: r.signal_score })),
+            vectorRows.map((r) => ({ id: r.chunk_id, score: r.signal_score })),
+            { k: 60, limit: candidateLimit },
+          );
 
           const hydrated: SearchHit[] = [];
           for (const row of fused) {
