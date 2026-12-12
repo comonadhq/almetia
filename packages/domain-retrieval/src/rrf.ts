@@ -134,11 +134,35 @@ export function compareFusedRows(a: FusedRow, b: FusedRow): number {
   );
 }
 
+function resolveK(rawK: number | undefined): number {
+  if (rawK === undefined || !Number.isFinite(rawK) || rawK < 0) {
+    return 60;
+  }
+  return rawK;
+}
+
+function applyLimit<T>(
+  rows: readonly T[],
+  limit: number | undefined,
+): readonly T[] {
+  if (
+    limit === undefined ||
+    Number.isNaN(limit) ||
+    limit === Number.POSITIVE_INFINITY
+  ) {
+    return rows;
+  }
+  if (limit <= 0) {
+    return [];
+  }
+  return rows.slice(0, Math.floor(limit));
+}
+
 export function reciprocalRankFusion(
   lists: readonly RankedList[],
   options: { readonly k?: number; readonly limit?: number } = {},
 ): readonly FusedRow[] {
-  const k = options.k ?? 60;
+  const k = resolveK(options.k);
   const contributionsById = new Map<string, RankContribution[]>();
 
   for (const list of lists) {
@@ -169,7 +193,5 @@ export function reciprocalRankFusion(
   }
 
   fused.sort(compareFusedRows);
-  return options.limit !== undefined
-    ? fused.slice(0, Math.max(0, options.limit))
-    : fused;
+  return applyLimit(fused, options.limit);
 }

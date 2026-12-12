@@ -225,6 +225,43 @@ describe("@almetia/domain-retrieval pure ranking", () => {
     ]);
   });
 
+  test("guards non-finite or negative k and non-finite limit options in reciprocalRankFusion", () => {
+    const list: RankedList = {
+      kind: "scored",
+      source: "fts",
+      direction: "desc",
+      items: [
+        { id: "first", score: 0.9 },
+        { id: "second", score: 0.2 },
+      ],
+    };
+
+    const baseline = reciprocalRankFusion([list]);
+    expect(reciprocalRankFusion([list], { k: Number.NaN })).toEqual(baseline);
+    expect(reciprocalRankFusion([list], { k: -1 })).toEqual(baseline);
+    expect(reciprocalRankFusion([list], { k: -10 })).toEqual(baseline);
+    expect(
+      reciprocalRankFusion([list], { k: Number.POSITIVE_INFINITY }),
+    ).toEqual(baseline);
+    expect(reciprocalRankFusion([list], { k: 0 }).map((r) => r.score)).toEqual([
+      1, 0.5,
+    ]);
+
+    expect(reciprocalRankFusion([list], { limit: Number.NaN })).toEqual(
+      baseline,
+    );
+    expect(
+      reciprocalRankFusion([list], { limit: Number.POSITIVE_INFINITY }),
+    ).toEqual(baseline);
+    expect(
+      reciprocalRankFusion([list], { limit: Number.NEGATIVE_INFINITY }),
+    ).toEqual([]);
+    expect(reciprocalRankFusion([list], { limit: -1 })).toEqual([]);
+    expect(
+      reciprocalRankFusion([list], { limit: 1.9 }).map((r) => r.id),
+    ).toEqual(["first"]);
+  });
+
   test("caps chunks per Document and diversifies near-duplicate text with MMR", () => {
     const capped = capPerDocument(
       [
