@@ -268,7 +268,6 @@ export function findRelatedHighlights(
           const rankedLists: RankedList[] = [];
           if (ftsRows.length > 0) {
             rankedLists.push({
-              kind: "scored",
               source: "fts",
               direction: "desc",
               items: ftsRows.map((row) => ({
@@ -279,7 +278,6 @@ export function findRelatedHighlights(
           }
           if (vectorRows.length > 0) {
             rankedLists.push({
-              kind: "scored",
               source: "vector",
               direction: "asc",
               items: vectorRows.map((row) => ({

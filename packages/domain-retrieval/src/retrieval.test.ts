@@ -34,8 +34,24 @@ function unitVector(hotIndex: number): number[] {
 describe("@almetia/domain-retrieval pure ranking", () => {
   test("fuses FTS and vector lists with RRF so dual-signal hits outrank single-signal hits", () => {
     const fused = reciprocalRankFusion([
-      { kind: "ordered", source: "fts", ids: ["a", "b", "c"] },
-      { kind: "ordered", source: "vector", ids: ["c", "b", "d"] },
+      {
+        source: "fts",
+        direction: "desc",
+        items: [
+          { id: "a", score: 0.9 },
+          { id: "b", score: 0.5 },
+          { id: "c", score: 0.1 },
+        ],
+      },
+      {
+        source: "vector",
+        direction: "asc",
+        items: [
+          { id: "c", score: 0.1 },
+          { id: "b", score: 0.4 },
+          { id: "d", score: 0.8 },
+        ],
+      },
     ]);
     expect(fused[0]?.id).toBe("c");
     expect(fused[1]?.id).toBe("b");
@@ -80,7 +96,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
     ]);
 
     const ftsNoteFirst: RankedList = {
-      kind: "scored",
       source: "fts",
       direction: "desc",
       items: [
@@ -89,7 +104,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
       ],
     };
     const ftsDocFirst: RankedList = {
-      kind: "scored",
       source: "fts",
       direction: "desc",
       items: [
@@ -98,7 +112,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
       ],
     };
     const vectorList: RankedList = {
-      kind: "scored",
       source: "vector",
       direction: "asc",
       items: [
@@ -126,7 +139,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
 
   test("satisfies identity, list commutativity, and total-order comparator laws [criterion:BUG-172-1] [control:rrf-algebraic-laws]", () => {
     const ftsList: RankedList = {
-      kind: "scored",
       source: "fts",
       direction: "desc",
       items: [
@@ -136,7 +148,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
       ],
     };
     const vecList: RankedList = {
-      kind: "scored",
       source: "vector",
       direction: "asc",
       items: [
@@ -146,7 +157,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
       ],
     };
     const emptyList: RankedList = {
-      kind: "scored",
       source: "empty",
       direction: "desc",
       items: [],
@@ -165,9 +175,12 @@ describe("@almetia/domain-retrieval pure ranking", () => {
     expect(ftsThenVec).toEqual(vecThenFts);
 
     const thirdList: RankedList = {
-      kind: "ordered",
       source: "boost",
-      ids: ["a", "c"],
+      direction: "desc",
+      items: [
+        { id: "a", score: 2 },
+        { id: "c", score: 1 },
+      ],
     };
     const fusedFts = reciprocalRankFusion([ftsList]);
     const fusedVec = reciprocalRankFusion([vecList]);
@@ -245,7 +258,6 @@ describe("@almetia/domain-retrieval pure ranking", () => {
 
   test("guards non-finite or negative k and non-finite limit options in reciprocalRankFusion", () => {
     const list: RankedList = {
-      kind: "scored",
       source: "fts",
       direction: "desc",
       items: [

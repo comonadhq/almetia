@@ -10,18 +10,11 @@ export interface RankedEntry {
   readonly rank: number;
 }
 
-export type RankedList =
-  | {
-      readonly kind: "ordered";
-      readonly source: string;
-      readonly ids: readonly string[];
-    }
-  | {
-      readonly kind: "scored";
-      readonly source: string;
-      readonly direction: ScoreDirection;
-      readonly items: readonly ScoredRankItem[];
-    };
+export interface RankedList {
+  readonly source: string;
+  readonly direction: ScoreDirection;
+  readonly items: readonly ScoredRankItem[];
+}
 
 export interface RankContribution {
   readonly source: string;
@@ -103,27 +96,6 @@ export function assignCompetitionRanks(
   return ranked;
 }
 
-function resolveListEntries(list: RankedList): readonly RankedEntry[] {
-  switch (list.kind) {
-    case "ordered": {
-      const seen = new Set<string>();
-      const ranked: RankedEntry[] = [];
-      for (const id of list.ids) {
-        if (seen.has(id)) continue;
-        seen.add(id);
-        ranked.push({ id, rank: ranked.length + 1 });
-      }
-      return ranked;
-    }
-    case "scored":
-      return assignCompetitionRanks(list.items, list.direction);
-    default: {
-      const unhandled: never = list;
-      return unhandled;
-    }
-  }
-}
-
 export function compareFusedRows(a: FusedRow, b: FusedRow): number {
   return (
     compareNullableScores(
@@ -201,7 +173,10 @@ export function reciprocalRankFusion(
   let fused: readonly FusedRow[] = [];
 
   for (const list of lists) {
-    const single: FusedRow[] = resolveListEntries(list).map((entry) => ({
+    const single: FusedRow[] = assignCompetitionRanks(
+      list.items,
+      list.direction,
+    ).map((entry) => ({
       id: entry.id,
       score: 1 / (k + entry.rank),
       contributions: [{ source: list.source, rank: entry.rank }],

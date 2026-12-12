@@ -190,7 +190,6 @@ export function hybridSearch(
           const rankedLists: RankedList[] = [];
           if (ftsRows.length > 0) {
             rankedLists.push({
-              kind: "scored",
               source: "fts",
               direction: "desc",
               items: ftsRows.map((r) => ({
@@ -201,7 +200,6 @@ export function hybridSearch(
           }
           if (vectorRows.length > 0) {
             rankedLists.push({
-              kind: "scored",
               source: "vector",
               direction: "asc",
               items: vectorRows.map((r) => ({
