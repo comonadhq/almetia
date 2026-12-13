@@ -150,6 +150,87 @@ describe("B07 portal M2 regression guards", () => {
     ).toBeTruthy();
   });
 
+  test("Reader retries active Projects when recovering from a transient Document load error [control:reader-retry-reloads-projects]", async () => {
+    const user = userEvent.setup();
+    const docId = "30000000-0000-4000-8000-000000000003";
+    const project1 = makeProjectSummary(1);
+    let outage = true;
+    let projectsListCalls = 0;
+
+    testNavigation.params = { id: docId };
+    testNavigation.pathname = `/documents/${docId}`;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        projectsListCalls += 1;
+      }
+      if (outage) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Temporary upstream outage",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: docId,
+            spaceId: "20000000-0000-4000-8000-000000000001",
+            kind: "web",
+            title: "Recovered Reader Doc",
+            author: null,
+            canonicalUrl: "https://almetia.com/recovered",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: null,
+          highlights: [],
+          projectIds: [project1.id],
+        });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [project1] });
+      }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    await screen.findByText("Could not load Document");
+    expect(projectsListCalls).toBe(1);
+
+    outage = false;
+    await user.click(screen.getByRole("button", { name: "Retry Document" }));
+
+    await screen.findByText("Project 1");
+    expect(projectsListCalls).toBe(2);
+    expect(
+      screen.getByRole("button", { name: "Remove from Project 1" }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No active Projects yet/i)).toBeNull();
+  });
+
   test("Reader starts loading active Projects in parallel before documents.get resolves [control:reader-projects-parallel-load]", async () => {
     const docId = "30000000-0000-4000-8000-000000000002";
     const projects = Array.from({ length: 30 }, (_, idx) =>

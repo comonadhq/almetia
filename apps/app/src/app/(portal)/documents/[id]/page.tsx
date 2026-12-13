@@ -1188,7 +1188,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
           title="Could not load Document"
           message={loadState.message}
           retryLabel="Retry Document"
-          onRetry={() => void loadDocument()}
+          onRetry={() => {
+            void loadDocument();
+            void loadProjects();
+          }}
         />
       ) : (
         <div
