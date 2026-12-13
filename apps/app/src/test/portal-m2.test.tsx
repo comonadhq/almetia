@@ -91,7 +91,7 @@ afterEach(() => {
 });
 
 describe("B07 portal M2 regression guards", () => {
-  test("Reader classifies existing Project membership past project 25 without dropping Remove control", async () => {
+  test("Reader classifies existing Project membership past project 25 without dropping Remove control [control:reader-project-26-membership]", async () => {
     const docId = "30000000-0000-4000-8000-000000000001";
     const projects = Array.from({ length: 30 }, (_, idx) =>
       makeProjectSummary(idx + 1),
@@ -131,6 +131,58 @@ describe("B07 portal M2 regression guards", () => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects });
       }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    await screen.findByText("Project 26");
+    expect(
+      screen.getByRole("button", { name: "Remove from Project 26" }),
+    ).toBeTruthy();
+  });
+
+  test("Reader starts loading active Projects in parallel before documents.get resolves [control:reader-projects-parallel-load]", async () => {
+    const docId = "30000000-0000-4000-8000-000000000002";
+    const projects = Array.from({ length: 30 }, (_, idx) =>
+      makeProjectSummary(idx + 1),
+    );
+    const project26 = projects[25];
+    if (project26 === undefined) {
+      throw new Error("Expected project 26");
+    }
+
+    const pendingDoc = createDeferred<Response>();
+    let projectsListCalls = 0;
+
+    testNavigation.params = { id: docId };
+    testNavigation.pathname = `/documents/${docId}`;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return pendingDoc.promise;
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        projectsListCalls += 1;
+        return trpcOk({ projects });
+      }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
       throw new Error(`Unexpected request: ${url}`);
     });
 
@@ -139,10 +191,37 @@ describe("B07 portal M2 regression guards", () => {
     render(<DocumentReaderPage />);
 
     await waitFor(() => {
-      expect(
-        screen.getByRole("button", { name: "Remove from Project 26" }),
-      ).toBeTruthy();
+      expect(projectsListCalls).toBe(1);
     });
+
+    await act(async () => {
+      pendingDoc.resolve(
+        trpcOk({
+          document: {
+            id: docId,
+            spaceId: "20000000-0000-4000-8000-000000000001",
+            kind: "web",
+            title: "Parallel Project List Reader Doc",
+            author: null,
+            canonicalUrl: "https://almetia.com/doc",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: null,
+          highlights: [],
+          projectIds: [project26.id],
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await screen.findByText("Project 26");
+    expect(
+      screen.getByRole("button", { name: "Remove from Project 26" }),
+    ).toBeTruthy();
   });
 
   test("Search drops pending results when query is cleared and Project filter changes", async () => {
@@ -834,6 +913,15 @@ describe("B07 portal M2 regression guards", () => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: topHundredProjects });
       }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
       if (url.includes("/trpc/ghostreader.related")) {
         return trpcOk({ related: [] });
       }
@@ -844,7 +932,8 @@ describe("B07 portal M2 regression guards", () => {
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
 
-    const removeButton = await screen.findByRole("button", {
+    await screen.findByText("Project 101");
+    const removeButton = screen.getByRole("button", {
       name: "Remove from Project 101",
     });
     expect(removeButton).toBeTruthy();
