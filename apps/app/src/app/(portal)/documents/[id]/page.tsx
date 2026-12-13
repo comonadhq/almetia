@@ -751,6 +751,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     if (!projectsGuard.isCurrent(token, documentId)) {
       return;
     }
+    setActiveProjects([]);
+    setProjectSuggestions([]);
     setProjectsLoading(true);
     try {
       const client = createApiClient();

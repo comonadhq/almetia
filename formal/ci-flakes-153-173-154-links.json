@@ -17,7 +17,8 @@
       "controls": [
         "reader-project-26-membership",
         "reader-projects-parallel-load",
-        "reader-retry-reloads-projects"
+        "reader-retry-reloads-projects",
+        "reader-retry-clears-stale-suggestions"
       ]
     },
     {
