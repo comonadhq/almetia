@@ -97,7 +97,8 @@
         "daily-quote-failed-write-read-race",
         "daily-quote-space-recovery-write",
         "daily-quote-browser-offline",
-        "daily-quote-recheck-overlap"
+        "daily-quote-recheck-overlap",
+        "daily-quote-review-newer-pin-refresh"
       ]
     },
     {

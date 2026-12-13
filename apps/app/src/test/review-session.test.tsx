@@ -5520,4 +5520,187 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review preserves a newer pin returned by Refresh in both response orders during Pin and Clear [criterion:QOTD-RACE-2] [control:daily-quote-review-newer-pin-refresh]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666612";
+
+    const highlightT1 = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight for Refresh vs write race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Race",
+      author: "Author R",
+      attributedTo: "Author R",
+      attributedWork: "Book Race",
+      provenance: "verified" as const,
+    };
+    const highlightT2 = {
+      ...highlightT1,
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+    };
+    const newerNoteT2 = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Newer Note During Pin",
+      bodyMarkdown: "Pinned via REST while Highlight Pin was in flight.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      recall: [],
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightT1.text,
+          note: null,
+          title: "Book Race",
+          author: "Author R",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      reflect: [],
+    };
+
+    const runScenario = async (
+      mode: "pin" | "clear",
+      order: "write-first" | "refresh-first",
+    ) => {
+      let quoteCalls = 0;
+      const writeDeferred = Promise.withResolvers<Response>();
+      const refreshQuoteDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({ quote: mode === "clear" ? highlightT1 : null });
+          }
+          return refreshQuoteDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightT1.text);
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", {
+              name: mode === "clear" ? "Pinned for Today" : "Quote of the Day",
+            })
+            .getAttribute("aria-pressed"),
+        ).toBe(mode === "clear" ? "true" : "false");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", {
+              name: mode === "clear" ? "Unpinning..." : "Pinning...",
+            })
+            .hasAttribute("disabled"),
+        ).toBe(true);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      const writePayload =
+        mode === "pin"
+          ? trpcOk({ quote: highlightT1 })
+          : trpcOk({ cleared: true });
+      const refreshPayload = trpcOk({
+        quote: mode === "pin" ? newerNoteT2 : highlightT2,
+      });
+
+      if (order === "write-first") {
+        await act(async () => {
+          writeDeferred.resolve(writePayload);
+        });
+        await act(async () => {
+          refreshQuoteDeferred.resolve(refreshPayload);
+        });
+      } else {
+        await act(async () => {
+          refreshQuoteDeferred.resolve(refreshPayload);
+        });
+        await act(async () => {
+          writeDeferred.resolve(writePayload);
+        });
+      }
+
+      const expectedLabel =
+        mode === "pin" ? "Quote of the Day" : "Pinned for Today";
+      const expectedPressed = mode === "pin" ? "false" : "true";
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: expectedLabel })
+            .getAttribute("aria-pressed"),
+        ).toBe(expectedPressed);
+      });
+      cleanup();
+    };
+
+    try {
+      await runScenario("pin", "write-first");
+      await runScenario("pin", "refresh-first");
+      await runScenario("clear", "write-first");
+      await runScenario("clear", "refresh-first");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });
