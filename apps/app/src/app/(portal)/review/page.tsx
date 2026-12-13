@@ -2216,7 +2216,15 @@ function DailyReviewWorkspace() {
         quote: finalQuote,
       };
       applyPinnedQuote(finalQuote, finalStartedAtMs);
-      toast.success("Pinned as Quote of the Day.");
+      const pinnedTargetWon =
+        !bufferedWins &&
+        finalQuote !== null &&
+        isSameLearningSubject(finalQuote.subject, targetSubject);
+      if (pinnedTargetWon) {
+        toast.success("Pinned as Quote of the Day.");
+      } else {
+        toast.info("Quote of the Day changed. Updated to the latest pin.");
+      }
     } catch (err) {
       if (
         !mountedRef.current ||

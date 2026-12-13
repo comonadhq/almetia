@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   act,
   cleanup,
@@ -17,6 +17,7 @@ import {
   type ReviewEventInput,
   type SyncPushOpInput,
 } from "@almetia/schemas";
+import { toast } from "@almetia/ui";
 import { z } from "zod";
 import type {
   ReflectDraftInput,
@@ -5700,6 +5701,143 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       await runScenario("clear", "write-first");
       await runScenario("clear", "refresh-first");
     } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review reports change notice instead of Pinned success when another pin wins a Pin race [criterion:QOTD-1] [criterion:QOTD-RACE-2] [control:daily-quote-review-pin-superseded-toast]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const successSpy = spyOn(toast, "success");
+    const infoSpy = spyOn(toast, "info");
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666613";
+    let pinCall = 0;
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight that loses a Pin race to a Note.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Toast",
+      author: "Author T",
+      attributedTo: "Author T",
+      attributedWork: "Book Toast",
+      provenance: "verified" as const,
+    };
+    const winningNoteQuote = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Winning Concurrent Note",
+      bodyMarkdown: "Won the SQL pin race while Highlight waited for a lock.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      recall: [],
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Toast",
+          author: "Author T",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCall += 1;
+          if (pinCall === 1) {
+            return trpcOk({ quote: winningNoteQuote });
+          }
+          return trpcOk({ quote: highlightQuote });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCall).toBe(1);
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(successSpy).not.toHaveBeenCalledWith(
+        "Pinned as Quote of the Day.",
+      );
+      expect(infoSpy).toHaveBeenCalledWith(
+        "Quote of the Day changed. Updated to the latest pin.",
+      );
+
+      successSpy.mockClear();
+      infoSpy.mockClear();
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCall).toBe(2);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(successSpy).toHaveBeenCalledWith("Pinned as Quote of the Day.");
+      expect(infoSpy).not.toHaveBeenCalled();
+    } finally {
+      successSpy.mockRestore();
+      infoSpy.mockRestore();
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });

@@ -18,6 +18,7 @@
         "daily-quote-fsrs-neutral",
         "daily-quote-review-hotkeys",
         "daily-quote-review-midnight",
+        "daily-quote-review-pin-superseded-toast",
         "daily-quote-e2e"
       ]
     },
@@ -98,7 +99,8 @@
         "daily-quote-space-recovery-write",
         "daily-quote-browser-offline",
         "daily-quote-recheck-overlap",
-        "daily-quote-review-newer-pin-refresh"
+        "daily-quote-review-newer-pin-refresh",
+        "daily-quote-review-pin-superseded-toast"
       ]
     },
     {
