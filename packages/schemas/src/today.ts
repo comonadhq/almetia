@@ -88,6 +88,7 @@ export type TodayQuoteQueryInput = z.infer<typeof TodayQuoteQueryInputSchema>;
 
 export const TodayQuoteResultSchema = z.strictObject({
   quote: TodayQuoteSchema.nullable(),
+  observedAt: IsoDateTimeSchema.optional(),
 });
 export type TodayQuoteResult = z.infer<typeof TodayQuoteResultSchema>;
 
@@ -104,6 +105,7 @@ export type ClearTodayQuoteInput = z.infer<typeof ClearTodayQuoteInputSchema>;
 
 export const ClearTodayQuoteResultSchema = z.strictObject({
   cleared: z.boolean(),
+  observedAt: IsoDateTimeSchema.optional(),
 });
 export type ClearTodayQuoteResult = z.infer<typeof ClearTodayQuoteResultSchema>;
 
@@ -168,6 +170,40 @@ export function isTodayQuoteExpired(
   return Number.isFinite(expiresMs) && nowMs >= expiresMs;
 }
 
+const FRACTIONAL_SECONDS_RE = /\.([0-9]+)/;
+
+function extractSubMillisecondMicros(iso: string): number {
+  const match = FRACTIONAL_SECONDS_RE.exec(iso);
+  if (match === null) {
+    return 0;
+  }
+  const digits = (match[1] ?? "").slice(0, 6).padEnd(6, "0");
+  return Number.parseInt(digits.slice(3, 6), 10);
+}
+
+export function compareQuoteObservedAt(
+  candidate: string | undefined,
+  baseline: string | undefined,
+): -1 | 0 | 1 | null {
+  if (candidate === undefined || baseline === undefined) {
+    return null;
+  }
+  const candidateMs = Date.parse(candidate);
+  const baselineMs = Date.parse(baseline);
+  if (!Number.isFinite(candidateMs) || !Number.isFinite(baselineMs)) {
+    return null;
+  }
+  if (candidateMs !== baselineMs) {
+    return candidateMs > baselineMs ? 1 : -1;
+  }
+  const candidateSubMs = extractSubMillisecondMicros(candidate);
+  const baselineSubMs = extractSubMillisecondMicros(baseline);
+  if (candidateSubMs !== baselineSubMs) {
+    return candidateSubMs > baselineSubMs ? 1 : -1;
+  }
+  return 0;
+}
+
 export const TodayReviewSchema = z.strictObject({
   seed: z.number().int(),
   totalDueRecall: z.number().int().nonnegative(),
@@ -224,6 +260,7 @@ export type TodayProject = z.infer<typeof TodayProjectSchema>;
 export const TodaySummarySchema = z.strictObject({
   generatedAt: IsoDateTimeSchema,
   quoteOfTheDay: TodayQuoteSchema.nullable(),
+  quoteObservedAt: IsoDateTimeSchema.optional(),
   review: TodayReviewSchema,
   inbox: z.strictObject({
     count: z.number().int().nonnegative(),

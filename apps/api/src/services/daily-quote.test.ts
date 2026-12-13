@@ -11,7 +11,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { API_SCOPES } from "@almetia/schemas";
+import { API_SCOPES, compareQuoteObservedAt } from "@almetia/schemas";
 import { eq } from "drizzle-orm";
 import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
 import {
@@ -217,7 +217,8 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     expect(rowCount[0]?.c).toBe(1);
 
     const otherSpaceRead = await fetchTodayQuote(spaceDb, principalB, now);
-    expect(otherSpaceRead).toEqual({ quote: null });
+    expect(otherSpaceRead.quote).toBeNull();
+    expect(typeof otherSpaceRead.observedAt).toBe("string");
     const crossSpacePin = await pinTodayQuote(
       spaceDb,
       principalB,
@@ -235,17 +236,21 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     expect(repinnedNote.kind).toBe("ok");
 
     expect(
-      await clearTodayQuote(spaceDb, principalA, {
-        expectedSubject: { kind: "highlight", highlightId: hlId },
-        expectedPinnedDate: "2026-12-13",
-      }),
-    ).toEqual({ cleared: false });
+      (
+        await clearTodayQuote(spaceDb, principalA, {
+          expectedSubject: { kind: "highlight", highlightId: hlId },
+          expectedPinnedDate: "2026-12-13",
+        })
+      ).cleared,
+    ).toBe(false);
     expect(
-      await clearTodayQuote(spaceDb, principalA, {
-        expectedSubject: { kind: "note", noteId },
-        expectedPinnedDate: "2026-12-12",
-      }),
-    ).toEqual({ cleared: false });
+      (
+        await clearTodayQuote(spaceDb, principalA, {
+          expectedSubject: { kind: "note", noteId },
+          expectedPinnedDate: "2026-12-12",
+        })
+      ).cleared,
+    ).toBe(false);
     expect((await fetchTodayQuote(spaceDb, principalA, now)).quote?.kind).toBe(
       "note",
     );
@@ -254,16 +259,32 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
       expectedSubject: { kind: "note", noteId },
       expectedPinnedDate: "2026-12-13",
     });
-    expect(cleared1).toEqual({ cleared: true });
+    expect(cleared1.cleared).toBe(true);
+    if (repinnedNote.kind === "ok") {
+      expect(
+        compareQuoteObservedAt(cleared1.observedAt, repinnedNote.observedAt),
+      ).toBe(1);
+    }
     const [cleared2, cleared3] = await Promise.all([
       clearTodayQuote(spaceDb, principalA),
       clearTodayQuote(spaceDb, principalA),
     ]);
-    expect(cleared2).toEqual({ cleared: false });
-    expect(cleared3).toEqual({ cleared: false });
+    expect(cleared2.cleared).toBe(false);
+    expect(cleared3.cleared).toBe(false);
 
     const afterClear = await fetchTodayQuote(spaceDb, principalA, now);
-    expect(afterClear).toEqual({ quote: null });
+    expect(afterClear.quote).toBeNull();
+    expect(
+      compareQuoteObservedAt(afterClear.observedAt, cleared1.observedAt),
+    ).toBe(1);
+    const summaryAfterClear = await fetchTodaySummary(spaceDb, principalA, now);
+    expect(summaryAfterClear.quoteOfTheDay).toBeNull();
+    expect(
+      compareQuoteObservedAt(
+        summaryAfterClear.quoteObservedAt,
+        afterClear.observedAt,
+      ),
+    ).toBe(1);
 
     const cardAfter = await spaceDb.client`
       select state, reps, lapses, stability, difficulty, due_at, last_review_at
@@ -330,7 +351,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
       principalA,
       new Date("2026-12-13T08:00:00.000Z"),
     );
-    expect(afterMidnightPt).toEqual({ quote: null });
+    expect(afterMidnightPt.quote).toBeNull();
 
     const stillLive = await spaceDb.client<{ c: number }[]>`
       select count(*)::int as c from public.highlights where id = ${hlId} and deleted_at is null
@@ -370,9 +391,9 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
           .where(eq(spaces.id, spaceA));
       },
     );
-    expect(await fetchTodayQuote(spaceDb, principalA, utcMorning)).toEqual({
-      quote: null,
-    });
+    expect(
+      (await fetchTodayQuote(spaceDb, principalA, utcMorning)).quote,
+    ).toBeNull();
 
     const rePinned = await pinTodayQuote(
       spaceDb,
@@ -461,9 +482,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
       sessionClaimsForPrincipal(principalA),
       (tx) => deleteHighlightById(tx, spaceA, docHlId),
     );
-    expect(await fetchTodayQuote(spaceDb, principalA, now)).toEqual({
-      quote: null,
-    });
+    expect((await fetchTodayQuote(spaceDb, principalA, now)).quote).toBeNull();
     expect(
       await pinTodayQuote(
         spaceDb,

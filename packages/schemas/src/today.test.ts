@@ -3,6 +3,7 @@ import {
   CalendarDateSchema,
   ClearTodayQuoteInputSchema,
   ClearTodayQuoteResultSchema,
+  compareQuoteObservedAt,
   countTodayReview,
   decodeDocumentListCursor,
   encodeDocumentListCursor,
@@ -438,5 +439,56 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
         ),
       ).toBe(true);
     }
+  });
+
+  test("compareQuoteObservedAt orders microsecond PostgreSQL timestamps accurately and returns null when omitted", () => {
+    expect(
+      compareQuoteObservedAt(undefined, "2026-12-13T10:00:00Z"),
+    ).toBeNull();
+    expect(
+      compareQuoteObservedAt("2026-12-13T10:00:00Z", undefined),
+    ).toBeNull();
+    expect(
+      compareQuoteObservedAt(
+        "2026-12-13T10:00:00.123456Z",
+        "2026-12-13T10:00:00.123100Z",
+      ),
+    ).toBe(1);
+    expect(
+      compareQuoteObservedAt(
+        "2026-12-13T10:00:00.123100Z",
+        "2026-12-13T10:00:00.123456Z",
+      ),
+    ).toBe(-1);
+    expect(
+      compareQuoteObservedAt(
+        "2026-12-13T10:00:00.123Z",
+        "2026-12-13T10:00:00.123000Z",
+      ),
+    ).toBe(0);
+    expect(
+      compareQuoteObservedAt(
+        "2026-12-13T10:00:00.123456Z",
+        "2026-12-13T10:00:00.123Z",
+      ),
+    ).toBe(1);
+    expect(
+      TodayQuoteResultSchema.parse({
+        quote: null,
+        observedAt: "2026-12-13T10:00:00.123456Z",
+      }),
+    ).toEqual({
+      quote: null,
+      observedAt: "2026-12-13T10:00:00.123456Z",
+    });
+    expect(
+      ClearTodayQuoteResultSchema.parse({
+        cleared: true,
+        observedAt: "2026-12-13T10:00:00.123456Z",
+      }),
+    ).toEqual({
+      cleared: true,
+      observedAt: "2026-12-13T10:00:00.123456Z",
+    });
   });
 });

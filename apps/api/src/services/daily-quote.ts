@@ -27,23 +27,47 @@ import { sessionClaimsForPrincipal } from "../auth/jwks";
 import type { CaptureActor } from "./captures";
 
 export type PinTodayQuoteOutcome =
-  | { readonly kind: "ok"; readonly value: TodayQuote | null }
+  | {
+      readonly kind: "ok";
+      readonly value: TodayQuote | null;
+      readonly observedAt: string;
+    }
   | { readonly kind: "not_found"; readonly message: string };
+
+const DB_CLOCK_TIMESTAMP_SQL = sql<string>`to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+
+async function readDbClockTimestamp(tx: AlmetiaDb): Promise<string> {
+  const rows = await tx.execute<{ readonly observed_at: string }>(
+    sql`select ${DB_CLOCK_TIMESTAMP_SQL} as observed_at`,
+  );
+  const ts = rows[0]?.observed_at;
+  return typeof ts === "string" ? ts : new Date().toISOString();
+}
 
 async function loadSpaceDayWindow(
   tx: AlmetiaDb,
   spaceId: string,
   now: Date,
-): Promise<{ readonly todayDate: CalendarDate; readonly expiresAt: string }> {
+): Promise<{
+  readonly todayDate: CalendarDate;
+  readonly expiresAt: string;
+  readonly observedAt: string;
+}> {
   const rows = await tx
-    .select({ settings: spaces.settings })
+    .select({
+      settings: spaces.settings,
+      observedAt: DB_CLOCK_TIMESTAMP_SQL,
+    })
     .from(spaces)
     .where(eq(spaces.id, spaceId))
     .limit(1);
-  const settings = rows[0]?.settings;
+  const row = rows[0];
+  const settings = row?.settings;
+  const observedAt = row?.observedAt ?? (await readDbClockTimestamp(tx));
   return {
     todayDate: resolveSpaceCalendarDate(settings, now),
     expiresAt: resolveNextSpaceMidnight(settings, now).toISOString(),
+    observedAt,
   };
 }
 
@@ -158,8 +182,12 @@ export async function loadActiveTodayQuote(
   tx: AlmetiaDb,
   spaceId: string,
   now: Date,
-): Promise<TodayQuote | null> {
-  const { todayDate, expiresAt } = await loadSpaceDayWindow(tx, spaceId, now);
+): Promise<{ readonly quote: TodayQuote | null; readonly observedAt: string }> {
+  const { todayDate, expiresAt, observedAt } = await loadSpaceDayWindow(
+    tx,
+    spaceId,
+    now,
+  );
   const rows = await tx
     .select({
       pinnedDate: dailyQuotes.pinnedDate,
@@ -178,35 +206,41 @@ export async function loadActiveTodayQuote(
 
   const pin = rows[0];
   if (pin === undefined) {
-    return null;
+    return { quote: null, observedAt };
   }
   if (pin.highlightId !== null) {
-    return loadHighlightQuote(
-      tx,
-      spaceId,
-      pin.highlightId,
-      pin.pinnedDate,
-      pin.pinnedAt,
-      expiresAt,
-    );
+    return {
+      quote: await loadHighlightQuote(
+        tx,
+        spaceId,
+        pin.highlightId,
+        pin.pinnedDate,
+        pin.pinnedAt,
+        expiresAt,
+      ),
+      observedAt,
+    };
   }
   if (pin.noteId !== null) {
-    return loadNoteQuote(
-      tx,
-      spaceId,
-      pin.noteId,
-      pin.pinnedDate,
-      pin.pinnedAt,
-      expiresAt,
-    );
+    return {
+      quote: await loadNoteQuote(
+        tx,
+        spaceId,
+        pin.noteId,
+        pin.pinnedDate,
+        pin.pinnedAt,
+        expiresAt,
+      ),
+      observedAt,
+    };
   }
-  return null;
+  return { quote: null, observedAt };
 }
 
 async function loadCurrentStoredQuote(
   tx: AlmetiaDb,
   spaceId: string,
-): Promise<TodayQuote | null> {
+): Promise<{ readonly quote: TodayQuote | null; readonly observedAt: string }> {
   const rows = await tx
     .select({
       pinnedDate: dailyQuotes.pinnedDate,
@@ -220,37 +254,43 @@ async function loadCurrentStoredQuote(
 
   const pin = rows[0];
   if (pin === undefined) {
-    return null;
+    return { quote: null, observedAt: await readDbClockTimestamp(tx) };
   }
-  const { todayDate, expiresAt } = await loadSpaceDayWindow(
+  const { todayDate, expiresAt, observedAt } = await loadSpaceDayWindow(
     tx,
     spaceId,
     pin.pinnedAt,
   );
   if (pin.pinnedDate !== todayDate) {
-    return null;
+    return { quote: null, observedAt };
   }
   if (pin.highlightId !== null) {
-    return loadHighlightQuote(
-      tx,
-      spaceId,
-      pin.highlightId,
-      pin.pinnedDate,
-      pin.pinnedAt,
-      expiresAt,
-    );
+    return {
+      quote: await loadHighlightQuote(
+        tx,
+        spaceId,
+        pin.highlightId,
+        pin.pinnedDate,
+        pin.pinnedAt,
+        expiresAt,
+      ),
+      observedAt,
+    };
   }
   if (pin.noteId !== null) {
-    return loadNoteQuote(
-      tx,
-      spaceId,
-      pin.noteId,
-      pin.pinnedDate,
-      pin.pinnedAt,
-      expiresAt,
-    );
+    return {
+      quote: await loadNoteQuote(
+        tx,
+        spaceId,
+        pin.noteId,
+        pin.pinnedDate,
+        pin.pinnedAt,
+        expiresAt,
+      ),
+      observedAt,
+    };
   }
-  return null;
+  return { quote: null, observedAt };
 }
 
 export async function fetchTodayQuote(
@@ -262,8 +302,12 @@ export async function fetchTodayQuote(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
-      const quote = await loadActiveTodayQuote(tx, actor.spaceId, now);
-      return TodayQuoteResultSchema.parse({ quote });
+      const { quote, observedAt } = await loadActiveTodayQuote(
+        tx,
+        actor.spaceId,
+        now,
+      );
+      return TodayQuoteResultSchema.parse({ quote, observedAt });
     },
   );
 }
@@ -319,10 +363,18 @@ export async function pinTodayQuote(
               },
               setWhere: sql`(${lt(dailyQuotes.pinnedDate, todayDate)} or ${lte(dailyQuotes.pinnedAt, now)})`,
             })
-            .returning({ spaceId: dailyQuotes.spaceId });
-          if (written.length === 0) {
+            .returning({
+              spaceId: dailyQuotes.spaceId,
+              observedAt: DB_CLOCK_TIMESTAMP_SQL,
+            });
+          const writtenRow = written[0];
+          if (writtenRow === undefined) {
             const current = await loadCurrentStoredQuote(tx, actor.spaceId);
-            return { kind: "ok", value: current };
+            return {
+              kind: "ok",
+              value: current.quote,
+              observedAt: current.observedAt,
+            };
           }
           const resolved = await loadHighlightQuote(
             tx,
@@ -335,7 +387,11 @@ export async function pinTodayQuote(
           if (resolved === null) {
             return { kind: "not_found", message: "Highlight not found" };
           }
-          return { kind: "ok", value: resolved };
+          return {
+            kind: "ok",
+            value: resolved,
+            observedAt: writtenRow.observedAt,
+          };
         }
         case "note": {
           const locked = await tx
@@ -377,10 +433,18 @@ export async function pinTodayQuote(
               },
               setWhere: sql`(${lt(dailyQuotes.pinnedDate, todayDate)} or ${lte(dailyQuotes.pinnedAt, now)})`,
             })
-            .returning({ spaceId: dailyQuotes.spaceId });
-          if (written.length === 0) {
+            .returning({
+              spaceId: dailyQuotes.spaceId,
+              observedAt: DB_CLOCK_TIMESTAMP_SQL,
+            });
+          const writtenRow = written[0];
+          if (writtenRow === undefined) {
             const current = await loadCurrentStoredQuote(tx, actor.spaceId);
-            return { kind: "ok", value: current };
+            return {
+              kind: "ok",
+              value: current.quote,
+              observedAt: current.observedAt,
+            };
           }
           const resolved = await loadNoteQuote(
             tx,
@@ -393,7 +457,11 @@ export async function pinTodayQuote(
           if (resolved === null) {
             return { kind: "not_found", message: "Evergreen Note not found" };
           }
-          return { kind: "ok", value: resolved };
+          return {
+            kind: "ok",
+            value: resolved,
+            observedAt: writtenRow.observedAt,
+          };
         }
         default: {
           const unhandled: never = subject;
@@ -438,8 +506,17 @@ export async function clearTodayQuote(
       const deleted = await tx
         .delete(dailyQuotes)
         .where(and(...predicates))
-        .returning({ spaceId: dailyQuotes.spaceId });
-      return ClearTodayQuoteResultSchema.parse({ cleared: deleted.length > 0 });
+        .returning({
+          spaceId: dailyQuotes.spaceId,
+          observedAt: DB_CLOCK_TIMESTAMP_SQL,
+        });
+      const deletedRow = deleted[0];
+      const observedAt =
+        deletedRow?.observedAt ?? (await readDbClockTimestamp(tx));
+      return ClearTodayQuoteResultSchema.parse({
+        cleared: deletedRow !== undefined,
+        observedAt,
+      });
     },
   );
 }

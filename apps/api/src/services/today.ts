@@ -133,7 +133,8 @@ export async function fetchTodaySummary(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
-      const quoteOfTheDay = await loadActiveTodayQuote(tx, actor.spaceId, now);
+      const { quote: quoteOfTheDay, observedAt: quoteObservedAt } =
+        await loadActiveTodayQuote(tx, actor.spaceId, now);
       const reviewOutcome = await getDailyReviewPlan(
         tx,
         actor.spaceId,
@@ -162,6 +163,7 @@ export async function fetchTodaySummary(
       return TodaySummarySchema.parse({
         generatedAt: now.toISOString(),
         quoteOfTheDay,
+        quoteObservedAt,
         review: {
           seed: plan.seed,
           totalDueRecall: plan.totalDueRecall,

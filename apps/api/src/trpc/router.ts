@@ -6476,7 +6476,7 @@ export const appRouter = createTRPCRouter({
         );
         switch (outcome.kind) {
           case "ok":
-            return { quote: outcome.value };
+            return { quote: outcome.value, observedAt: outcome.observedAt };
           case "not_found":
             throw new TRPCError({
               code: "NOT_FOUND",

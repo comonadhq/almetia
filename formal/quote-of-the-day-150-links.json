@@ -100,7 +100,8 @@
         "daily-quote-browser-offline",
         "daily-quote-recheck-overlap",
         "daily-quote-review-newer-pin-refresh",
-        "daily-quote-review-pin-superseded-toast"
+        "daily-quote-review-pin-superseded-toast",
+        "daily-quote-review-newer-clear"
       ]
     },
     {
