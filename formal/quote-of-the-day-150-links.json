@@ -29,6 +29,7 @@
         "daily-quote-today-refresh-race",
         "daily-quote-today-resume-feedback",
         "daily-quote-today-clear-newer-pin",
+        "daily-quote-today-stale-mismatch-reload",
         "daily-quote-e2e"
       ]
     },
@@ -39,6 +40,8 @@
         "daily-quote-today-stale-clear",
         "daily-quote-review-stale-clear",
         "daily-quote-today-clear-newer-pin",
+        "daily-quote-today-stale-mismatch-reload",
+        "daily-quote-review-stale-mismatch-reload",
         "daily-quote-e2e"
       ]
     },
@@ -101,7 +104,8 @@
         "daily-quote-recheck-overlap",
         "daily-quote-review-newer-pin-refresh",
         "daily-quote-review-pin-superseded-toast",
-        "daily-quote-review-newer-clear"
+        "daily-quote-review-newer-clear",
+        "daily-quote-review-stale-mismatch-reload"
       ]
     },
     {

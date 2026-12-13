@@ -6012,4 +6012,197 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review does not restore a cleared Note from a held Clear mismatch reload when Refresh observes null in either delivery order [criterion:QOTD-3] [criterion:QOTD-RACE-2] [control:daily-quote-review-stale-mismatch-reload]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666614";
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight replaced before Clear mismatch reload.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Mismatch",
+      author: "Author X",
+      attributedTo: "Author X",
+      attributedWork: "Book Mismatch",
+      provenance: "verified" as const,
+    };
+    const clearedNoteQuote = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:01:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Cleared Recall Note",
+      bodyMarkdown: "Already cleared via REST before Refresh.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Mismatch",
+          author: "Author X",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for cleared Note.",
+          back: "Recall answer for cleared Note.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Cleared Recall Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const runOrder = async (order: "reload-first" | "refresh-first") => {
+      let quoteCalls = 0;
+      const reloadDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          if (quoteCalls === 2) {
+            return reloadDeferred.promise;
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return trpcOk({
+            cleared: false,
+            observedAt: "2026-12-13T10:01:00.200000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(3);
+      });
+
+      const reloadResponse = trpcOk({
+        quote: clearedNoteQuote,
+        observedAt: "2026-12-13T10:01:00.300000Z",
+      });
+      const refreshResponse = trpcOk({
+        quote: null,
+        observedAt: "2026-12-13T10:02:00.400000Z",
+      });
+
+      if (order === "reload-first") {
+        await act(async () => {
+          reloadDeferred.resolve(reloadResponse);
+        });
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+        await act(async () => {
+          reloadDeferred.resolve(reloadResponse);
+        });
+      }
+
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for cleared Note.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      cleanup();
+    };
+
+    try {
+      await runOrder("reload-first");
+      await runOrder("refresh-first");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

@@ -3,6 +3,7 @@
 import {
   type BillingStatus,
   type CaptureEventSummary,
+  compareQuoteObservedAt,
   isSameLearningSubject,
   isTodayQuoteExpired,
   type ReviewEventInput,
@@ -692,17 +693,20 @@ type TodayQuoteOverride =
       readonly kind: "cleared";
       readonly epoch: number;
       readonly clearedTarget: TodayQuote;
+      readonly observedAt: string | undefined;
     }
   | {
       readonly kind: "reloaded";
       readonly epoch: number;
       readonly quote: TodayQuote | null;
       readonly clearedTarget: TodayQuote;
+      readonly observedAt: string | undefined;
     }
   | {
       readonly kind: "expired";
       readonly epoch: number;
       readonly expiredQuote: TodayQuote;
+      readonly observedAt: undefined;
     };
 
 type LatestTodaySummaryView =
@@ -741,8 +745,16 @@ function isQuoteNewerThanClearedTarget(
 
 function isQuoteNewerThanOverride(
   candidate: TodayQuote | null,
+  candidateObservedAt: string | undefined,
   override: TodayQuoteOverride,
 ): boolean {
+  const observedCmp = compareQuoteObservedAt(
+    candidateObservedAt,
+    override.observedAt,
+  );
+  if (observedCmp !== null) {
+    return observedCmp > 0;
+  }
   if (candidate === null) {
     return false;
   }
@@ -806,6 +818,7 @@ export default function TodayPage() {
     kind: "loading",
   });
   const lastQuoteOverrideRef = useRef<TodayQuoteOverride | null>(null);
+  const lastAppliedQuoteObservedAtRef = useRef<string | undefined>(undefined);
   const lastClearErrorRef = useRef<{
     readonly epoch: number;
     readonly targetQuote: TodayQuote;
@@ -858,6 +871,7 @@ export default function TodayPage() {
         kind: "expired",
         epoch: expiredEpoch,
         expiredQuote,
+        observedAt: undefined,
       };
       latestSummaryViewRef.current = { kind: "ready", quote: null };
       lastClearErrorRef.current = null;
@@ -898,7 +912,11 @@ export default function TodayPage() {
         !mountedRef.current ||
         recheckSeq !== quoteRecheckSeqRef.current ||
         summarySeqAtStart !== summarySeqRef.current ||
-        clearingQuoteRef.current
+        clearingQuoteRef.current ||
+        compareQuoteObservedAt(
+          refreshed.observedAt,
+          lastAppliedQuoteObservedAtRef.current,
+        ) === -1
       ) {
         return;
       }
@@ -906,10 +924,23 @@ export default function TodayPage() {
         const override = lastQuoteOverrideRef.current;
         if (
           override === null ||
-          !isQuoteNewerThanOverride(refreshed.quote, override)
+          !isQuoteNewerThanOverride(
+            refreshed.quote,
+            refreshed.observedAt,
+            override,
+          )
         ) {
           return;
         }
+      }
+      if (
+        refreshed.observedAt !== undefined &&
+        compareQuoteObservedAt(
+          refreshed.observedAt,
+          lastAppliedQuoteObservedAtRef.current,
+        ) !== -1
+      ) {
+        lastAppliedQuoteObservedAtRef.current = refreshed.observedAt;
       }
       recordServerQuoteClockSkew(refreshed.quote, startedAtMs);
       const nextQuote =
@@ -999,7 +1030,11 @@ export default function TodayPage() {
             quoteOverride !== null && quoteOverride.epoch > clearEpochAtStart;
           const incomingSupersedesOverride =
             overriddenSinceStart &&
-            isQuoteNewerThanOverride(normalized.quoteOfTheDay, quoteOverride);
+            isQuoteNewerThanOverride(
+              normalized.quoteOfTheDay,
+              summary.quoteObservedAt,
+              quoteOverride,
+            );
           const applyOverride =
             overriddenSinceStart && !incomingSupersedesOverride;
           if (incomingSupersedesOverride) {
@@ -1008,6 +1043,15 @@ export default function TodayPage() {
           }
           if (!applyOverride) {
             recordServerQuoteClockSkew(normalized.quoteOfTheDay, startedAtMs);
+            if (
+              summary.quoteObservedAt !== undefined &&
+              compareQuoteObservedAt(
+                summary.quoteObservedAt,
+                lastAppliedQuoteObservedAtRef.current,
+              ) !== -1
+            ) {
+              lastAppliedQuoteObservedAtRef.current = summary.quoteObservedAt;
+            }
           }
           const overrideQuote =
             quoteOverride !== null && quoteOverride.kind === "reloaded"
@@ -1107,6 +1151,14 @@ export default function TodayPage() {
           if (!mountedRef.current) {
             return;
           }
+          if (
+            compareQuoteObservedAt(
+              refreshed.observedAt,
+              lastAppliedQuoteObservedAtRef.current,
+            ) === -1
+          ) {
+            return;
+          }
           recordServerQuoteClockSkew(refreshed.quote, reloadStartedAtMs);
           const nextQuote =
             refreshed.quote !== null &&
@@ -1132,11 +1184,21 @@ export default function TodayPage() {
           if (latestQuoteBeatsNext) {
             return;
           }
+          if (
+            refreshed.observedAt !== undefined &&
+            compareQuoteObservedAt(
+              refreshed.observedAt,
+              lastAppliedQuoteObservedAtRef.current,
+            ) !== -1
+          ) {
+            lastAppliedQuoteObservedAtRef.current = refreshed.observedAt;
+          }
           lastQuoteOverrideRef.current = {
             kind: "reloaded",
             epoch: overrideEpoch,
             quote: nextQuote,
             clearedTarget: targetQuote,
+            observedAt: refreshed.observedAt,
           };
           if (latestViewOnMismatch.kind === "ready") {
             latestSummaryViewRef.current = {
@@ -1175,6 +1237,14 @@ export default function TodayPage() {
           }
           return;
         }
+        if (
+          compareQuoteObservedAt(
+            result.observedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          ) === -1
+        ) {
+          return;
+        }
         const latestViewOnClear = latestSummaryViewRef.current;
         if (
           latestViewOnClear.kind === "ready" &&
@@ -1186,10 +1256,20 @@ export default function TodayPage() {
         const succeededEpoch = ++quoteClearEpochRef.current;
         serverSkewExpiresAtRef.current = null;
         setServerSkewExpiresAt(null);
+        if (
+          result.observedAt !== undefined &&
+          compareQuoteObservedAt(
+            result.observedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          ) !== -1
+        ) {
+          lastAppliedQuoteObservedAtRef.current = result.observedAt;
+        }
         lastQuoteOverrideRef.current = {
           kind: "cleared",
           epoch: succeededEpoch,
           clearedTarget: targetQuote,
+          observedAt: result.observedAt,
         };
         if (latestViewOnClear.kind === "ready") {
           latestSummaryViewRef.current = { kind: "ready", quote: null };

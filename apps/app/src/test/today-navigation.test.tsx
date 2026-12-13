@@ -2107,4 +2107,155 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runOrder("error-first");
     await runOrder("refresh-first");
   });
+
+  test("Today does not restore a cleared Note from a held Clear mismatch reload when Refresh observes null in either delivery order [criterion:QOTD-2] [criterion:QOTD-3] [control:daily-quote-today-stale-mismatch-reload]", async () => {
+    const noteId = "b0200000-0000-4000-8000-000000000064";
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight replaced before Clear mismatch reload.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const clearedNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:01:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Cleared Note From Stale Reload",
+      bodyMarkdown: "Already cleared via REST before Refresh.",
+    };
+
+    const runOrder = async (order: "reload-first" | "refresh-first") => {
+      let summaryCall = 0;
+      let reloadStarted = false;
+      const reloadDeferred = createDeferred<Response>();
+      const refreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCall += 1;
+          if (summaryCall === 1) {
+            return trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+              }),
+            );
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return trpcOk({
+            cleared: false,
+            observedAt: "2026-12-13T10:01:00.200000Z",
+          });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          reloadStarted = true;
+          return reloadDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const { default: TodayPage } = await import("@/app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText(
+        "Highlight replaced before Clear mismatch reload.",
+      );
+
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Clear Quote of the Day" }),
+        );
+      });
+      await waitFor(() => {
+        expect(reloadStarted).toBe(true);
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      });
+      await waitFor(() => {
+        expect(summaryCall).toBe(2);
+      });
+
+      const reloadResponse = trpcOk({
+        quote: clearedNoteQuote,
+        observedAt: "2026-12-13T10:01:00.300000Z",
+      });
+      const refreshResponse = trpcOk(
+        makeTodaySummary({
+          quoteOfTheDay: null,
+          quoteObservedAt: "2026-12-13T10:02:00.400000Z",
+        }),
+      );
+
+      if (order === "reload-first") {
+        await act(async () => {
+          reloadDeferred.resolve(reloadResponse);
+        });
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+        await act(async () => {
+          reloadDeferred.resolve(reloadResponse);
+        });
+      }
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+        expect(
+          screen.queryByText("Cleared Note From Stale Reload") === null,
+        ).toBe(true);
+      });
+      cleanup();
+    };
+
+    await runOrder("reload-first");
+    await runOrder("refresh-first");
+  });
 });
