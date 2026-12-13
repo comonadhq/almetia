@@ -6506,9 +6506,9 @@ export const appRouter = createTRPCRouter({
         inputSchema: ClearTodayQuoteInputSchema,
       })
       .input(ClearTodayQuoteInputSchema.default({}))
-      .mutation(async ({ ctx }) => {
+      .mutation(async ({ ctx, input }) => {
         try {
-          return await clearTodayQuote(ctx.spaceDb, ctx.principal);
+          return await clearTodayQuote(ctx.spaceDb, ctx.principal, input);
         } catch (error) {
           logError("today.clear_quote_failed", {
             spaceId: ctx.principal.spaceId,

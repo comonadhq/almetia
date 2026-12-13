@@ -224,7 +224,34 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     );
     expect(crossSpacePin.kind).toBe("not_found");
 
-    const cleared1 = await clearTodayQuote(spaceDb, principalA);
+    const repinnedNote = await pinTodayQuote(
+      spaceDb,
+      principalA,
+      { kind: "note", noteId },
+      now,
+    );
+    expect(repinnedNote.kind).toBe("ok");
+
+    expect(
+      await clearTodayQuote(spaceDb, principalA, {
+        expectedSubject: { kind: "highlight", highlightId: hlId },
+        expectedPinnedDate: "2026-12-13",
+      }),
+    ).toEqual({ cleared: false });
+    expect(
+      await clearTodayQuote(spaceDb, principalA, {
+        expectedSubject: { kind: "note", noteId },
+        expectedPinnedDate: "2026-12-12",
+      }),
+    ).toEqual({ cleared: false });
+    expect((await fetchTodayQuote(spaceDb, principalA, now)).quote?.kind).toBe(
+      "note",
+    );
+
+    const cleared1 = await clearTodayQuote(spaceDb, principalA, {
+      expectedSubject: { kind: "note", noteId },
+      expectedPinnedDate: "2026-12-13",
+    });
     expect(cleared1).toEqual({ cleared: true });
     const [cleared2, cleared3] = await Promise.all([
       clearTodayQuote(spaceDb, principalA),

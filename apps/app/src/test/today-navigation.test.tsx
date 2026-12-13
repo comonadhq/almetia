@@ -1350,4 +1350,133 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       "Clear failed during Refresh",
     );
   });
+
+  test("Today Clear matches the displayed pin and reloads a newer pin instead of clearing it [criterion:QOTD-3] [control:daily-quote-today-stale-clear]", async () => {
+    const user = userEvent.setup();
+    const staleHighlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      text: "Displayed Highlight before another tab pinned a Note.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const newerNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId: DOC_2_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      title: "Newer Pinned Recall Note",
+      bodyMarkdown: "Pinned in Daily Review after Today loaded.",
+    };
+    const clearInputs: unknown[] = [];
+    const deferredClear = createDeferred<Response>();
+    const deferredStaleRefresh = createDeferred<Response>();
+    let summaryCalls = 0;
+    let clearCalls = 0;
+    let quoteReloadCalls = 0;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        summaryCalls += 1;
+        if (summaryCalls === 1) {
+          return trpcOk(
+            makeTodaySummary({ quoteOfTheDay: staleHighlightQuote }),
+          );
+        }
+        return deferredStaleRefresh.promise;
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        clearCalls += 1;
+        clearInputs.push(readTrpcInput(url, init));
+        return clearCalls === 1
+          ? deferredClear.promise
+          : trpcOk({ cleared: false });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        quoteReloadCalls += 1;
+        return trpcOk({
+          quote: quoteReloadCalls === 1 ? newerNoteQuote : null,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    render(<TodayPage />);
+    await screen.findByText(
+      "Displayed Highlight before another tab pinned a Note.",
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Clear Quote of the Day" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+
+    await act(async () => {
+      deferredClear.resolve(trpcOk({ cleared: false }));
+    });
+    await act(async () => {
+      deferredStaleRefresh.resolve(
+        trpcOk(makeTodaySummary({ quoteOfTheDay: staleHighlightQuote })),
+      );
+    });
+
+    await screen.findByText("Newer Pinned Recall Note");
+    expect(clearInputs).toEqual([
+      {
+        expectedSubject: { kind: "highlight", highlightId: HL_1_ID },
+        expectedPinnedDate: "2026-12-13",
+      },
+    ]);
+    expect(screen.queryByText("Quote of the Day cleared.") === null).toBe(true);
+
+    await user.click(
+      screen.getByRole("button", { name: "Clear Quote of the Day" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+      ).toBe(true);
+    });
+    expect(clearInputs[1]).toEqual({
+      expectedSubject: { kind: "note", noteId: DOC_2_ID },
+      expectedPinnedDate: "2026-12-13",
+    });
+    expect(document.activeElement?.id).toBe("today-review-heading");
+  });
 });

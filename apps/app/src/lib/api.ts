@@ -19,6 +19,7 @@ import {
   type CaptureProvider,
   type CaptureUploadProvider,
   CaptureUploadSummarySchema,
+  type ClearTodayQuoteInput,
   type ClearTodayQuoteResult,
   ClearTodayQuoteResultSchema,
   type ClientEventId,
@@ -927,9 +928,10 @@ export function pinTodayQuote(
 
 export function clearTodayQuote(
   client: AlmetiaApiClient,
+  input: ClearTodayQuoteInput = {},
 ): Promise<ClearTodayQuoteResult> {
   return runTrpc(
-    () => client.trpc.today.clearQuote.mutate({}),
+    () => client.trpc.today.clearQuote.mutate(input),
     ClearTodayQuoteResultSchema,
   );
 }

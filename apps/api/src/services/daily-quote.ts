@@ -10,6 +10,7 @@ import {
 } from "@almetia/db";
 import {
   type CalendarDate,
+  type ClearTodayQuoteInput,
   type ClearTodayQuoteResult,
   ClearTodayQuoteResultSchema,
   HighlightProvenanceSchema,
@@ -316,14 +317,37 @@ export async function pinTodayQuote(
 export async function clearTodayQuote(
   spaceDb: SpaceDb,
   actor: CaptureActor,
+  input: ClearTodayQuoteInput = {},
 ): Promise<ClearTodayQuoteResult> {
   return withSpaceTransaction(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
+      const predicates = [eq(dailyQuotes.spaceId, actor.spaceId)];
+      if (input.expectedPinnedDate !== undefined) {
+        predicates.push(eq(dailyQuotes.pinnedDate, input.expectedPinnedDate));
+      }
+      if (input.expectedSubject !== undefined) {
+        switch (input.expectedSubject.kind) {
+          case "highlight":
+            predicates.push(
+              eq(dailyQuotes.highlightId, input.expectedSubject.highlightId),
+            );
+            break;
+          case "note":
+            predicates.push(
+              eq(dailyQuotes.noteId, input.expectedSubject.noteId),
+            );
+            break;
+          default: {
+            const unhandled: never = input.expectedSubject;
+            return unhandled;
+          }
+        }
+      }
       const deleted = await tx
         .delete(dailyQuotes)
-        .where(eq(dailyQuotes.spaceId, actor.spaceId))
+        .where(and(...predicates))
         .returning({ spaceId: dailyQuotes.spaceId });
       return ClearTodayQuoteResultSchema.parse({ cleared: deleted.length > 0 });
     },

@@ -94,7 +94,10 @@ export const PinTodayQuoteInputSchema = z.strictObject({
 });
 export type PinTodayQuoteInput = z.infer<typeof PinTodayQuoteInputSchema>;
 
-export const ClearTodayQuoteInputSchema = z.strictObject({});
+export const ClearTodayQuoteInputSchema = z.strictObject({
+  expectedSubject: LearningSubjectSchema.optional(),
+  expectedPinnedDate: CalendarDateSchema.optional(),
+});
 export type ClearTodayQuoteInput = z.infer<typeof ClearTodayQuoteInputSchema>;
 
 export const ClearTodayQuoteResultSchema = z.strictObject({

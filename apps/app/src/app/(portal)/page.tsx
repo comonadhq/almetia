@@ -7,6 +7,7 @@ import type {
   TodayDocument,
   TodayHighlight,
   TodayProject,
+  TodayQuote,
   WeeklyLoopMetrics,
 } from "@almetia/schemas";
 import {
@@ -54,6 +55,7 @@ import {
   clearTodayQuote,
   createApiClient,
   fetchBillingStatus,
+  fetchTodayQuote,
   fetchTodaySummary,
   fetchWeeklyLoopMetrics,
   updateSpaceSettings,
@@ -687,7 +689,10 @@ export default function TodayPage() {
   const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const clearingQuoteRef = useRef(false);
   const quoteClearEpochRef = useRef(0);
-  const lastClearSucceededEpochRef = useRef(0);
+  const lastQuoteOverrideRef = useRef<{
+    readonly epoch: number;
+    readonly quote: TodayQuote | null;
+  } | null>(null);
   const lastClearErrorEpochRef = useRef(0);
   const pendingClearFocusRef = useRef(false);
   const [clearingQuote, setClearingQuote] = useState(false);
@@ -738,17 +743,18 @@ export default function TodayPage() {
         ]);
         if (mountedRef.current && seq === summarySeqRef.current) {
           const normalized = normalizeTodayView(summary, offlineQueue.events);
-          const clearedSinceStart =
-            lastClearSucceededEpochRef.current > clearEpochAtStart;
+          const quoteOverride = lastQuoteOverrideRef.current;
+          const overriddenSinceStart =
+            quoteOverride !== null && quoteOverride.epoch > clearEpochAtStart;
           const clearErroredSinceStart =
             lastClearErrorEpochRef.current > clearEpochAtStart;
-          const nextData = clearedSinceStart
-            ? { ...normalized, quoteOfTheDay: null }
+          const nextData = overriddenSinceStart
+            ? { ...normalized, quoteOfTheDay: quoteOverride.quote }
             : normalized;
           if (!clearErroredSinceStart) {
             setQuoteClearError(null);
           }
-          if (!clearedSinceStart) {
+          if (!overriddenSinceStart) {
             setQuoteStatusMessage(null);
           }
           setSummaryState({
@@ -792,7 +798,7 @@ export default function TodayPage() {
     }
   }, []);
 
-  const handleClearQuote = useCallback(async () => {
+  const handleClearQuote = useCallback(async (targetQuote: TodayQuote) => {
     if (clearingQuoteRef.current) {
       return;
     }
@@ -803,12 +809,59 @@ export default function TodayPage() {
     setQuoteStatusMessage(null);
     try {
       const client = createApiClient();
-      await clearTodayQuote(client);
+      const result = await clearTodayQuote(client, {
+        expectedSubject: targetQuote.subject,
+        expectedPinnedDate: targetQuote.pinnedDate,
+      });
       if (!mountedRef.current) {
         return;
       }
+      if (!result.cleared) {
+        const refreshed = await fetchTodayQuote(client);
+        if (!mountedRef.current) {
+          return;
+        }
+        const overrideEpoch = ++quoteClearEpochRef.current;
+        lastQuoteOverrideRef.current = {
+          epoch: overrideEpoch,
+          quote: refreshed.quote,
+        };
+        setSummaryState((prev) =>
+          prev.kind === "ready"
+            ? {
+                ...prev,
+                data: { ...prev.data, quoteOfTheDay: refreshed.quote },
+              }
+            : prev,
+        );
+        if (refreshed.quote === null) {
+          pendingClearFocusRef.current = true;
+          setQuoteStatusMessage("Quote of the Day cleared.");
+          toast.success("Quote of the Day cleared.");
+          queueMicrotask(() => {
+            if (
+              mountedRef.current &&
+              pendingClearFocusRef.current &&
+              reviewHeadingRef.current !== null
+            ) {
+              pendingClearFocusRef.current = false;
+              reviewHeadingRef.current.focus();
+            }
+          });
+        } else {
+          pendingClearFocusRef.current = false;
+          setQuoteStatusMessage(
+            "Quote of the Day changed. Showing the latest pin.",
+          );
+          toast.info("Quote of the Day changed. Showing the latest pin.");
+        }
+        return;
+      }
       const succeededEpoch = ++quoteClearEpochRef.current;
-      lastClearSucceededEpochRef.current = succeededEpoch;
+      lastQuoteOverrideRef.current = {
+        epoch: succeededEpoch,
+        quote: null,
+      };
       pendingClearFocusRef.current = true;
       setSummaryState((prev) =>
         prev.kind === "ready"
@@ -978,7 +1031,11 @@ export default function TodayPage() {
               quote={summaryState.data.quoteOfTheDay}
               clearing={clearingQuote}
               errorMessage={quoteClearError}
-              onClear={() => void handleClearQuote()}
+              onClear={() => {
+                if (summaryState.data.quoteOfTheDay !== null) {
+                  void handleClearQuote(summaryState.data.quoteOfTheDay);
+                }
+              }}
             />
           ) : null}
 

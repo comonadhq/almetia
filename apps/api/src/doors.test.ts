@@ -4030,9 +4030,77 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       });
       expect(repinWithPat.status).toBe(200);
 
+      const staleSubjectClearRest = await app.request("/v1/today/quote", {
+        method: "DELETE",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recallWritePat}`,
+        },
+        body: JSON.stringify({
+          expectedSubject: { kind: "note", noteId },
+          expectedPinnedDate: "2026-12-14",
+        }),
+      });
+      expect(staleSubjectClearRest.status).toBe(200);
+      expect(
+        z
+          .object({ cleared: z.literal(false) })
+          .parse(await staleSubjectClearRest.json()),
+      ).toEqual({ cleared: false });
+
+      const staleDateClearMcp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 403,
+          method: "tools/call",
+          params: {
+            name: "today_clear_quote",
+            arguments: {
+              expectedSubject: { kind: "highlight", highlightId: hlId },
+              expectedPinnedDate: "2026-12-13",
+            },
+          },
+        }),
+      });
+      expect(staleDateClearMcp.status).toBe(200);
+      expect(
+        z
+          .object({
+            result: z.object({
+              structuredContent: z.object({ cleared: z.literal(false) }),
+            }),
+          })
+          .parse(await staleDateClearMcp.json()).result.structuredContent
+          .cleared,
+      ).toBe(false);
+
+      const stillPinnedRest = await app.request("/v1/today/quote", {
+        headers: { authorization: `Bearer ${jwtOwner}` },
+      });
+      expect(stillPinnedRest.status).toBe(200);
+      expect(
+        z
+          .object({
+            quote: z.object({
+              kind: z.literal("highlight"),
+              pinnedDate: z.literal("2026-12-14"),
+            }),
+          })
+          .parse(await stillPinnedRest.json()).quote.pinnedDate,
+      ).toBe("2026-12-14");
+
       const clearRest = await app.request("/v1/today/quote", {
         method: "DELETE",
-        headers: { authorization: `Bearer ${recallWritePat}` },
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recallWritePat}`,
+        },
+        body: JSON.stringify({
+          expectedSubject: { kind: "highlight", highlightId: hlId },
+          expectedPinnedDate: "2026-12-14",
+        }),
       });
       expect(clearRest.status).toBe(200);
       expect(

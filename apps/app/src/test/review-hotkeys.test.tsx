@@ -13,7 +13,10 @@ import {
   within,
 } from "./setup";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseNoteReferences } from "@almetia/schemas";
+import {
+  parseNoteReferences,
+  PinTodayQuoteInputSchema,
+} from "@almetia/schemas";
 import { z } from "zod";
 import type { DailyReviewPlan } from "@/lib/api";
 import { safePostAuthPath } from "@/lib/auth/internal-path";
@@ -1146,10 +1149,23 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         if (deferredPin !== null) {
           return deferredPin.promise;
         }
+        const parsed = PinTodayQuoteInputSchema.parse(input);
+        if (parsed.subject.kind === "note") {
+          return trpcOk({
+            quote: {
+              kind: "note",
+              subject: parsed.subject,
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              title: "Pinned Note",
+              bodyMarkdown: "Body",
+            },
+          });
+        }
         return trpcOk({
           quote: {
             kind: "highlight",
-            subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+            subject: parsed.subject,
             pinnedDate: "2026-12-13",
             pinnedAt: "2026-12-13T10:00:00.000Z",
             text: "Spaced retrieval builds durable memory traces.",

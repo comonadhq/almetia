@@ -4806,4 +4806,170 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review Clear matches the displayed pin and reloads a newer pin on mismatch [criterion:QOTD-3] [control:daily-quote-review-stale-clear]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666610";
+    const clearInputs: unknown[] = [];
+    let quoteCalls = 0;
+
+    const initialHighlightQuote = {
+      quote: {
+        kind: "highlight" as const,
+        subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:00:00.000Z",
+        text: "Rediscover Highlight before another tab pinned a Note.",
+        note: null,
+        documentId: null,
+        sourceTitle: "Book A",
+        author: "Author A",
+        attributedTo: "Author A",
+        attributedWork: "Book A",
+        provenance: "verified" as const,
+      },
+    };
+    const newerNoteQuote = {
+      quote: {
+        kind: "note" as const,
+        subject: { kind: "note" as const, noteId: NOTE_PIN },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:05:00.000Z",
+        title: "Newer Recall Note",
+        bodyMarkdown: "Pinned in another tab.",
+      },
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight before another tab pinned a Note.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note" as const, noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for newer Note pin.",
+          back: "Answer for newer Note pin.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Newer Recall Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 2,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          return trpcOk(
+            quoteCalls === 1 ? initialHighlightQuote : newerNoteQuote,
+          );
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearInputs.push(readTrpcInput(url, init));
+          return trpcOk({ cleared: false });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight before another tab pinned a Note.",
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.click(
+        screen.getByRole("button", { name: "Pinned for Today" }),
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(clearInputs).toEqual([
+        {
+          expectedSubject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          expectedPinnedDate: "2026-12-13",
+        },
+      ]);
+
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for newer Note pin.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

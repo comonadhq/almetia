@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CalendarDateSchema,
+  ClearTodayQuoteInputSchema,
   ClearTodayQuoteResultSchema,
   countTodayReview,
   decodeDocumentListCursor,
@@ -242,6 +243,16 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
       }),
     ).toEqual({
       subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+    });
+    expect(ClearTodayQuoteInputSchema.parse({})).toEqual({});
+    expect(
+      ClearTodayQuoteInputSchema.parse({
+        expectedSubject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+        expectedPinnedDate: "2026-12-13",
+      }),
+    ).toEqual({
+      expectedSubject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+      expectedPinnedDate: "2026-12-13",
     });
     expect(ClearTodayQuoteResultSchema.parse({ cleared: true })).toEqual({
       cleared: true,

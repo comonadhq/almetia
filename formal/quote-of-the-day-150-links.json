@@ -30,7 +30,12 @@
     },
     {
       "criterion": "QOTD-3",
-      "controls": ["daily-quote-idempotent", "daily-quote-e2e"]
+      "controls": [
+        "daily-quote-idempotent",
+        "daily-quote-today-stale-clear",
+        "daily-quote-review-stale-clear",
+        "daily-quote-e2e"
+      ]
     },
     {
       "criterion": "QOTD-4",
