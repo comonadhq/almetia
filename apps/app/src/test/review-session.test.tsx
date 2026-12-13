@@ -3273,4 +3273,203 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review preserves delayed today.quote response after Rediscover Continue and reloads quote on Space switch [criterion:QOTD-RACE-2] [control:daily-quote-review-submit-race]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredInitialQuote = Promise.withResolvers<Response>();
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666601";
+    const SPACE_B = "22222222-2222-4222-8222-222222222222";
+    const OWNER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let activeSpace: "A" | "B" = "A";
+    let recordEventsCalls = 0;
+    let spaceBQuoteCalls = 0;
+
+    const spaceAPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "First Rediscover card before slow quote settles.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for pinned Evergreen Note.",
+          back: "Pinned Note answer.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Pinned Focus Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const spaceBPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Space B Rediscover card after Space change.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: activeSpace === "A" ? SPACE_A : SPACE_B,
+            ownerId: activeSpace === "A" ? OWNER_A : OWNER_B,
+            name: activeSpace === "A" ? "Personal A" : "Personal B",
+            inboxSlug: activeSpace === "A" ? "almetia001" : "almetia002",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(activeSpace === "A" ? spaceAPlan : spaceBPlan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          recordEventsCalls += 1;
+          const body = readTrpcInput(url, init);
+          const parsed = z
+            .object({
+              events: z.array(z.object({ clientEventId: z.string() })),
+            })
+            .parse(body);
+          return trpcOk({
+            outcomes: parsed.events.map((e) => ({
+              clientEventId: e.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888881",
+            })),
+          });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          if (activeSpace === "A") {
+            return deferredInitialQuote.promise;
+          }
+          spaceBQuoteCalls += 1;
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              text: "Space B Rediscover card after Space change.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book B",
+              author: "Author B",
+              attributedTo: "Author B",
+              attributedWork: "Book B",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "First Rediscover card before slow quote settles.",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Recall prompt for pinned Evergreen Note.");
+
+      await act(async () => {
+        deferredInitialQuote.resolve(
+          trpcOk({
+            quote: {
+              kind: "note",
+              subject: { kind: "note", noteId: NOTE_PIN },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              title: "Pinned Focus Note",
+              bodyMarkdown: "Focus note body.",
+            },
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      activeSpace = "B";
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("Space B Rediscover card after Space change.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(recordEventsCalls).toBe(1);
+      expect(spaceBQuoteCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

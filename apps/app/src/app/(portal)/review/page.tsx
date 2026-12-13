@@ -905,6 +905,7 @@ function DailyReviewWorkspace() {
   const pinInFlightRef = useRef(false);
   const pinSeqRef = useRef(0);
   const quoteEpochRef = useRef(0);
+  const quoteReadSeqRef = useRef(0);
   const lastUrlProjectRef = useRef(normalizedUrlProject);
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
@@ -1021,41 +1022,50 @@ function DailyReviewWorkspace() {
         pendingSubmissionsRef.current > 0;
       setLoading(true);
       setLoadError(null);
-      const quoteEpochAtStart = quoteEpochRef.current;
+      const startQuoteLoad = (
+        quoteClient: ReturnType<typeof createApiClient>,
+      ) => {
+        if (pinInFlightRef.current) {
+          return;
+        }
+        const readSeq = ++quoteReadSeqRef.current;
+        const epochAtStart = quoteEpochRef.current;
+        void fetchTodayQuote(quoteClient).then(
+          (quoteResult) => {
+            if (
+              !mountedRef.current ||
+              storeGeneration !== getOfflineStoreGeneration() ||
+              readSeq !== quoteReadSeqRef.current ||
+              pinInFlightRef.current ||
+              quoteEpochRef.current !== epochAtStart
+            ) {
+              return;
+            }
+            setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
+            setPinError(null);
+          },
+          (err: unknown) => {
+            if (
+              !mountedRef.current ||
+              storeGeneration !== getOfflineStoreGeneration() ||
+              readSeq !== quoteReadSeqRef.current ||
+              pinInFlightRef.current ||
+              quoteEpochRef.current !== epochAtStart ||
+              offlineModeRef.current
+            ) {
+              return;
+            }
+            setPinError(
+              err instanceof Error
+                ? err.message
+                : "Could not load Quote of the Day.",
+            );
+          },
+        );
+      };
       try {
         const client = createApiClient();
-        if (!pinInFlightRef.current) {
-          void fetchTodayQuote(client).then(
-            (quoteResult) => {
-              if (
-                !mountedRef.current ||
-                isStaleLoad() ||
-                pinInFlightRef.current ||
-                quoteEpochRef.current !== quoteEpochAtStart
-              ) {
-                return;
-              }
-              setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
-              setPinError(null);
-            },
-            (err: unknown) => {
-              if (
-                !mountedRef.current ||
-                isStaleLoad() ||
-                pinInFlightRef.current ||
-                quoteEpochRef.current !== quoteEpochAtStart ||
-                offlineModeRef.current
-              ) {
-                return;
-              }
-              setPinError(
-                err instanceof Error
-                  ? err.message
-                  : "Could not load Quote of the Day.",
-              );
-            },
-          );
-        }
+        startQuoteLoad(client);
         const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
           fetchSpaceMe(client),
           getDailyReview(client, {
@@ -1119,10 +1129,16 @@ function DailyReviewWorkspace() {
           setReflectDrafts({});
           pinSeqRef.current += 1;
           quoteEpochRef.current += 1;
+          quoteReadSeqRef.current += 1;
           pinInFlightRef.current = false;
           setPinBusy(false);
           setPinnedQuoteSubject(null);
           setPinError(null);
+          if (resolvedSpaceId !== null) {
+            startQuoteLoad(
+              createApiClient({ expectedOwnerId: resolvedOwnerId }),
+            );
+          }
         }
         draftOwnerScopeRef.current = nextDraftOwnerScope;
         setSpaceId(resolvedSpaceId);
@@ -1233,6 +1249,7 @@ function DailyReviewWorkspace() {
     inFlightKeyRef.current = null;
     pinSeqRef.current += 1;
     quoteEpochRef.current += 1;
+    quoteReadSeqRef.current += 1;
     pinInFlightRef.current = false;
     resetMentions();
     setLoadedProjectScope(null);
