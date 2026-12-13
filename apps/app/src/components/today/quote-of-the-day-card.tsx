@@ -60,6 +60,7 @@ export function QuoteOfTheDayCard({
               variant="ghost"
               size="sm"
               className="shrink-0 data-disabled:opacity-50"
+              data-quote-action="clear"
               disabled={clearing}
               focusableWhenDisabled
               aria-label={`${clearVisibleLabel} Quote of the Day`}
@@ -116,6 +117,7 @@ export function QuoteOfTheDayCard({
             )}
             <Link
               href={card.href}
+              data-quote-action="source"
               className="inline-flex max-w-full min-w-0 items-center gap-1 text-xs font-medium text-accent hover:underline"
             >
               <span className="truncate">{card.linkLabel}</span>

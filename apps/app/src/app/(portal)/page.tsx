@@ -677,7 +677,14 @@ async function readQueuedOfflineReviewEvents(): Promise<{
 const QUOTE_MIDNIGHT_MAX_STEP_MS = 60_000;
 const QUOTE_SKEW_RECHECK_DELAY_MS = 5_000;
 
-type TodayQuoteFocusTarget = "clear" | "link";
+type TodayQuoteFocusTarget =
+  | { readonly kind: "clear" }
+  | { readonly kind: "source" }
+  | {
+      readonly kind: "content-link";
+      readonly href: string | null;
+      readonly index: number;
+    };
 
 type PendingQuoteRefreshFocus =
   | {
@@ -694,10 +701,88 @@ function readQuoteFocusTarget(): TodayQuoteFocusTarget | null {
   if (!(active instanceof HTMLElement)) {
     return null;
   }
-  if (active.closest('[aria-labelledby="today-quote-heading"]') === null) {
+  const quoteSection = active.closest(
+    '[aria-labelledby="today-quote-heading"]',
+  );
+  if (quoteSection === null) {
     return null;
   }
-  return active.tagName === "A" ? "link" : "clear";
+  if (active.getAttribute("data-quote-action") === "source") {
+    return { kind: "source" };
+  }
+  if (active.getAttribute("data-quote-action") === "clear") {
+    return { kind: "clear" };
+  }
+  const anchor = active.closest("a");
+  if (anchor instanceof HTMLAnchorElement && quoteSection.contains(anchor)) {
+    const contentLinks = Array.from(
+      quoteSection.querySelectorAll<HTMLAnchorElement>(
+        'a:not([data-quote-action="source"])',
+      ),
+    );
+    const index = contentLinks.indexOf(anchor);
+    if (index >= 0) {
+      return {
+        kind: "content-link",
+        href: anchor.getAttribute("href"),
+        index,
+      };
+    }
+  }
+  return { kind: "clear" };
+}
+
+function findQuoteFocusTargetElement(
+  target: TodayQuoteFocusTarget,
+): HTMLElement | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const quoteSection = document.querySelector<HTMLElement>(
+    '[aria-labelledby="today-quote-heading"]',
+  );
+  if (quoteSection === null) {
+    return null;
+  }
+  switch (target.kind) {
+    case "clear":
+      return quoteSection.querySelector<HTMLElement>(
+        '[data-quote-action="clear"]',
+      );
+    case "source":
+      return quoteSection.querySelector<HTMLElement>(
+        '[data-quote-action="source"]',
+      );
+    case "content-link": {
+      const contentLinks = Array.from(
+        quoteSection.querySelectorAll<HTMLAnchorElement>(
+          'a:not([data-quote-action="source"])',
+        ),
+      );
+      const atIndex = contentLinks[target.index];
+      if (
+        atIndex !== undefined &&
+        (target.href === null || atIndex.getAttribute("href") === target.href)
+      ) {
+        return atIndex;
+      }
+      if (target.href !== null) {
+        const byHref = contentLinks.find(
+          (link) => link.getAttribute("href") === target.href,
+        );
+        if (byHref !== undefined) {
+          return byHref;
+        }
+      }
+      return quoteSection.querySelector<HTMLElement>(
+        '[data-quote-action="clear"]',
+      );
+    }
+    default: {
+      const unhandled: never = target;
+      return unhandled;
+    }
+  }
 }
 
 function isFocusInsideQuoteSection(): boolean {
@@ -1659,11 +1744,9 @@ export default function TodayPage() {
         reviewHeadingRef.current?.focus();
         return;
       case "restore-quote": {
-        const selector =
-          pendingRefreshFocus.target === "link"
-            ? '[aria-labelledby="today-quote-heading"] a'
-            : '[aria-labelledby="today-quote-heading"] button';
-        const targetEl = document.querySelector<HTMLElement>(selector);
+        const targetEl = findQuoteFocusTargetElement(
+          pendingRefreshFocus.target,
+        );
         if (targetEl !== null) {
           targetEl.focus();
         } else {

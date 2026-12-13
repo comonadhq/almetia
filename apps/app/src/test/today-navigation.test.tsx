@@ -4006,4 +4006,160 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runScenario("empty-online-refresh-keeps-moved-focus");
     await runScenario("empty-online-refresh-unmoved-focus-returns-to-review");
   });
+
+  test("Today online refresh restores exact focus on Open Highlight, second Markdown link, first Markdown link, and falls back when replaced [criterion:QOTD-A11Y-3] [control:daily-quote-today-online-refresh-link-focus]", async () => {
+    const { Toaster, toast } = await import("@almetia/ui");
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    const noteId = "b0200000-0000-4000-8000-000000000071";
+    const highlightWithLinks: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Standalone Highlight with two Markdown links in note.",
+      note: "See [First External](https://example.com/first) and [Second External](https://example.com/second).",
+      documentId: null,
+      sourceTitle: null,
+      author: null,
+      attributedTo: "Ada Lovelace",
+      attributedWork: "Notes",
+      provenance: null,
+    };
+    const replacementNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:02:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Replacement Note Without Markdown Links",
+      bodyMarkdown: "Plain body without links.",
+    };
+
+    const runScenario = async (
+      scenario:
+        | "open-highlight-link"
+        | "second-markdown-link"
+        | "first-markdown-link"
+        | "replaced-pin-without-markdown-link",
+    ) => {
+      toast.dismiss();
+      let summaryCalls = 0;
+      const onlineRefreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCalls += 1;
+          if (summaryCalls === 1) {
+            return trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightWithLinks,
+                quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+              }),
+            );
+          }
+          return onlineRefreshDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      render(
+        <>
+          <TodayPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(
+        "Standalone Highlight with two Markdown links in note.",
+      );
+
+      const initialTargetName =
+        scenario === "open-highlight-link"
+          ? "Open Highlight"
+          : scenario === "first-markdown-link"
+            ? "First External"
+            : "Second External";
+      const initialLink = screen.getByRole("link", { name: initialTargetName });
+      initialLink.focus();
+      expect(document.activeElement).toBe(initialLink);
+
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(summaryCalls).toBe(2);
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+      });
+
+      await act(async () => {
+        onlineRefreshDeferred.resolve(
+          trpcOk(
+            makeTodaySummary({
+              quoteOfTheDay:
+                scenario === "replaced-pin-without-markdown-link"
+                  ? replacementNoteQuote
+                  : highlightWithLinks,
+              quoteObservedAt: "2026-12-13T10:02:00.100000Z",
+            }),
+          ),
+        );
+      });
+
+      if (scenario === "replaced-pin-without-markdown-link") {
+        await screen.findByText("Replacement Note Without Markdown Links");
+        await waitFor(() => {
+          expect(document.activeElement).toBe(
+            screen.getByRole("button", { name: "Clear Quote of the Day" }),
+          );
+        });
+      } else {
+        await screen.findByText(
+          "Standalone Highlight with two Markdown links in note.",
+        );
+        await waitFor(() => {
+          expect(document.activeElement).toBe(
+            screen.getByRole("link", { name: initialTargetName }),
+          );
+        });
+      }
+
+      toast.dismiss();
+      cleanup();
+    };
+
+    await runScenario("open-highlight-link");
+    await runScenario("second-markdown-link");
+    await runScenario("first-markdown-link");
+    await runScenario("replaced-pin-without-markdown-link");
+  });
 });
