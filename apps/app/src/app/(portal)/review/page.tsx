@@ -1188,7 +1188,7 @@ function DailyReviewWorkspace() {
   );
 
   const applyPinnedQuote = useCallback(
-    (next: TodayQuote | null, startedAtMs?: number) => {
+    (next: TodayQuote | null, startedAtMs?: number): TodayQuote | null => {
       const previous = pinnedQuoteRef.current;
       const nowMs = Date.now();
       if (
@@ -1213,6 +1213,7 @@ function DailyReviewWorkspace() {
       }
       pinnedQuoteRef.current = resolved;
       setPinnedQuote(resolved);
+      return resolved;
     },
     [dismissQuoteToast],
   );
@@ -2325,8 +2326,8 @@ function DailyReviewWorkspace() {
           ) {
             lastAppliedQuoteObservedAtRef.current = finalObservedAt;
           }
-          applyPinnedQuote(finalQuote, finalStartedAtMs);
-          if (finalQuote === null) {
+          const appliedQuote = applyPinnedQuote(finalQuote, finalStartedAtMs);
+          if (appliedQuote === null) {
             showQuoteToast("success", "Cleared Quote of the Day.");
           } else {
             showQuoteToast(
@@ -2372,8 +2373,11 @@ function DailyReviewWorkspace() {
             startedAtMs: buffered.startedAtMs,
             observedAt: buffered.observedAt,
           };
-          applyPinnedQuote(buffered.quote, buffered.startedAtMs);
-          if (buffered.quote === null) {
+          const appliedQuote = applyPinnedQuote(
+            buffered.quote,
+            buffered.startedAtMs,
+          );
+          if (appliedQuote === null) {
             showQuoteToast("success", "Cleared Quote of the Day.");
           } else {
             showQuoteToast(
@@ -2434,22 +2438,35 @@ function DailyReviewWorkspace() {
       ) {
         lastAppliedQuoteObservedAtRef.current = finalObservedAt;
       }
+      const appliedQuote = applyPinnedQuote(finalQuote, finalStartedAtMs);
       lastQuoteWriteRef.current = {
         kind: "pin",
         epoch: nextEpoch,
-        quote: finalQuote,
+        quote: appliedQuote,
         startedAtMs: finalStartedAtMs,
         observedAt: finalObservedAt,
       };
-      applyPinnedQuote(finalQuote, finalStartedAtMs);
       const pinnedTargetWon =
-        finalQuote !== null &&
-        isSameLearningSubject(finalQuote.subject, targetSubject) &&
-        (!bufferedWins || isSameActiveReviewQuote(pinResult.quote, finalQuote));
+        appliedQuote !== null &&
+        isSameLearningSubject(appliedQuote.subject, targetSubject) &&
+        (!bufferedWins ||
+          isSameActiveReviewQuote(pinResult.quote, appliedQuote));
       if (pinnedTargetWon) {
         showQuoteToast("success", "Pinned as Quote of the Day.");
-      } else if (finalQuote === null) {
-        showQuoteToast("info", "Quote of the Day changed.");
+      } else if (appliedQuote === null) {
+        if (
+          !bufferedWins &&
+          finalQuote !== null &&
+          isSameLearningSubject(finalQuote.subject, targetSubject) &&
+          isTodayQuoteExpired(finalQuote, Date.now())
+        ) {
+          showQuoteToast(
+            "info",
+            "Quote of the Day expired at midnight. Pin again for today.",
+          );
+        } else {
+          showQuoteToast("info", "Quote of the Day changed.");
+        }
       } else {
         showQuoteToast(
           "info",

@@ -6800,4 +6800,165 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review does not announce Pinned success when Space midnight expires the pin before settlement [criterion:QOTD-1] [criterion:QOTD-4] [control:daily-quote-review-midnight-pin-toast]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalDateNow = Date.now;
+    const utcMidnightIso = "2026-12-14T00:00:00.000Z";
+    let nowMs = Date.parse("2026-12-13T23:59:59.500Z");
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T23:59:59.500Z",
+      expiresAt: utcMidnightIso,
+      text: "Highlight pinned right before UTC midnight.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Midnight Book",
+      author: "Author M",
+      attributedTo: "Author M",
+      attributedWork: "Midnight Book",
+      provenance: "verified" as const,
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Midnight Book",
+          author: "Author M",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const readVisibleToastTitles = () =>
+      Array.from(document.querySelectorAll('[data-slot="toast-title"]')).map(
+        (node) => node.textContent ?? "",
+      );
+
+    try {
+      Date.now = () => nowMs;
+
+      const pinDeferred = Promise.withResolvers<Response>();
+      let pinCalls = 0;
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({
+            quote: null,
+            observedAt: "2026-12-13T23:59:59.100000Z",
+          });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1) {
+            return pinDeferred.promise;
+          }
+          return trpcOk({
+            quote: highlightQuote,
+            observedAt: "2026-12-13T23:59:59.900000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(
+        <>
+          <DailyReviewPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(highlightQuote.text);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+      });
+
+      nowMs = Date.parse("2026-12-14T00:00:00.250Z");
+      await act(async () => {
+        pinDeferred.resolve(
+          trpcOk({
+            quote: highlightQuote,
+            observedAt: "2026-12-13T23:59:59.600000Z",
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+        expect(readVisibleToastTitles()).toContain(
+          "Quote of the Day expired at midnight. Pin again for today.",
+        );
+      });
+      expect(readVisibleToastTitles()).not.toContain(
+        "Pinned as Quote of the Day.",
+      );
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+        expect(readVisibleToastTitles()).toContain(
+          "Pinned as Quote of the Day.",
+        );
+      });
+    } finally {
+      cleanup();
+      await act(async () => {
+        toast.dismiss();
+      });
+      Date.now = originalDateNow;
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

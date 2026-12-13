@@ -19,6 +19,7 @@
         "daily-quote-review-hotkeys",
         "daily-quote-review-midnight",
         "daily-quote-review-pin-superseded-toast",
+        "daily-quote-review-midnight-pin-toast",
         "daily-quote-e2e"
       ]
     },
@@ -55,6 +56,7 @@
         "daily-quote-isolation-expiry",
         "daily-quote-today-midnight",
         "daily-quote-review-midnight",
+        "daily-quote-review-midnight-pin-toast",
         "daily-quote-today-skew-rearm",
         "daily-quote-review-skew-rearm",
         "daily-quote-delayed-pin-race"
