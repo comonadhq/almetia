@@ -136,6 +136,10 @@
       "obligation": "QOTD-A11Y-1"
     },
     {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "QOTD-UI-1"
+    },
+    {
       "path": ".astack/proof/*",
       "obligation": "QOTD-1"
     },
