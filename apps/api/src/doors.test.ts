@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
@@ -302,6 +303,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/telegram/link",
       "/telegram/link-token",
       "/telegram/status",
+      "/today/quote",
       "/today/summary",
     ]);
 
@@ -3622,6 +3624,442 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       ).toEqual([saved.document.id]);
     } finally {
       await spaceDb.client`delete from auth.users where id in (${USER_URL}, ${USER_OTHER})`;
+    }
+  });
+
+  test("serves Quote of the Day across /trpc, /v1, and /mcp with owner_only, scopes, lapsed 402, expiry, and deletion [criterion:QOTD-AUTH-1] [criterion:QOTD-6] [control:daily-quote-rls-and-doors]", async () => {
+    const userOwner = randomUUID();
+    const userOther = randomUUID();
+    const uniq = randomUUID().slice(0, 8);
+    let currentNowMs = Date.parse("2026-12-13T10:00:00.000Z");
+
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values
+        (${userOwner}, ${`qotd-doors-owner-${uniq}@almetia.test`}),
+        (${userOther}, ${`qotd-doors-other-${uniq}@almetia.test`})
+    `;
+
+    try {
+      const spaceRows = await spaceDb.client<
+        { id: string; owner_id: string }[]
+      >`
+        select id, owner_id from public.spaces where owner_id in (${userOwner}, ${userOther})
+      `;
+      const ownerSpaceId = spaceRows.find((r) => r.owner_id === userOwner)?.id;
+      if (ownerSpaceId === undefined) {
+        throw new Error("Expected owner Space for Quote of the Day doors test");
+      }
+
+      const jwtOwner = await signUserJwt(userOwner);
+      const jwtOther = await signUserJwt(userOther);
+      const app = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: createInMemoryJobTransport(),
+        billing: { nowMs: () => currentNowMs },
+      });
+
+      const hlResp = await app.request("/v1/highlights/standalone", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          text: "Clarity precedes mastery.",
+          attributedTo: "Ada",
+          attributedWork: "Field Notes",
+          provenance: "verified",
+        }),
+      });
+      expect(hlResp.status).toBe(200);
+      const hlId = z
+        .object({ highlight: z.object({ id: z.uuid() }) })
+        .parse(await hlResp.json()).highlight.id;
+
+      const noteResp = await app.request("/v1/notes/create", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          title: "Daily Synthesis Note",
+          bodyMarkdown: "Focus on one deep problem today.",
+        }),
+      });
+      expect(noteResp.status).toBe(200);
+      const noteId = z
+        .object({ note: z.object({ id: z.uuid() }) })
+        .parse(await noteResp.json()).note.id;
+
+      const initialRest = await app.request("/v1/today/quote", {
+        headers: { authorization: `Bearer ${jwtOwner}` },
+      });
+      expect(initialRest.status).toBe(200);
+      expect(
+        z.object({ quote: z.null() }).parse(await initialRest.json()),
+      ).toEqual({ quote: null });
+
+      const pinRest = await app.request("/v1/today/quote", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          subject: { kind: "highlight", highlightId: hlId },
+        }),
+      });
+      expect(pinRest.status).toBe(200);
+      const pinRestBody = z
+        .object({
+          quote: z.object({
+            kind: z.literal("highlight"),
+            pinnedDate: z.literal("2026-12-13"),
+            text: z.literal("Clarity precedes mastery."),
+          }),
+        })
+        .parse(await pinRest.json());
+      expect(pinRestBody.quote.text).toBe("Clarity precedes mastery.");
+
+      const trpcQuoteResp = await app.request("/trpc/today.quote", {
+        headers: { authorization: `Bearer ${jwtOwner}` },
+      });
+      expect(trpcQuoteResp.status).toBe(200);
+      const trpcQuote = z
+        .object({
+          result: z.object({
+            data: z.object({
+              json: z.object({
+                quote: z.object({
+                  kind: z.literal("highlight"),
+                  subject: z.object({ highlightId: z.uuid() }),
+                }),
+              }),
+            }),
+          }),
+        })
+        .parse(await trpcQuoteResp.json());
+      expect(trpcQuote.result.data.json.quote.subject.highlightId).toBe(hlId);
+
+      const mcpPinNote = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 401,
+          method: "tools/call",
+          params: {
+            name: "today_pin_quote",
+            arguments: { subject: { kind: "note", noteId } },
+          },
+        }),
+      });
+      expect(mcpPinNote.status).toBe(200);
+      const mcpPinBody = z
+        .object({
+          result: z.object({
+            structuredContent: z.object({
+              quote: z.object({
+                kind: z.literal("note"),
+                title: z.literal("Daily Synthesis Note"),
+              }),
+            }),
+          }),
+        })
+        .parse(await mcpPinNote.json());
+      expect(mcpPinBody.result.structuredContent.quote.title).toBe(
+        "Daily Synthesis Note",
+      );
+
+      const ownerToolsResp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 402,
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      expect(ownerToolsResp.status).toBe(200);
+      const ownerTools = z
+        .object({
+          result: z.object({
+            tools: z.array(
+              z.object({
+                name: z.string(),
+                annotations: z
+                  .object({
+                    readOnlyHint: z.boolean().optional(),
+                    idempotentHint: z.boolean().optional(),
+                  })
+                  .optional(),
+              }),
+            ),
+          }),
+        })
+        .parse(await ownerToolsResp.json()).result.tools;
+      const pinTool = ownerTools.find((t) => t.name === "today_pin_quote");
+      const clearTool = ownerTools.find((t) => t.name === "today_clear_quote");
+      expect(pinTool?.annotations?.idempotentHint).toBe(true);
+      expect(clearTool?.annotations?.idempotentHint).toBe(true);
+
+      const todayScopes = [
+        "recall:read",
+        "documents:read",
+        "highlights:read",
+        "projects:read",
+        "capture:read",
+      ];
+      const recallReadPat = `alm_pat_qotd_rread_${uniq}`;
+      const recallWritePat = `alm_pat_qotd_rwrite_${uniq}`;
+      const todayScopesPat = `alm_pat_qotd_today_${uniq}`;
+      const agentPat = `alm_pat_qotd_agent_${uniq}`;
+      await spaceDb.client`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values
+          (${ownerSpaceId}, ${`qotd-rread-${uniq}`}, ${sha256Hex(recallReadPat)}, ${["recall:read"]}),
+          (${ownerSpaceId}, ${`qotd-rwrite-${uniq}`}, ${sha256Hex(recallWritePat)}, ${["recall:read", "recall:write"]}),
+          (${ownerSpaceId}, ${`qotd-today-${uniq}`}, ${sha256Hex(todayScopesPat)}, ${todayScopes})
+      `;
+      const [agentTok] = await spaceDb.client<{ id: string }[]>`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${ownerSpaceId}, ${`qotd-agent-${uniq}`}, ${sha256Hex(agentPat)}, ${["recall:read", "recall:write", "projects:read"]})
+        returning id
+      `;
+      const [proj] = await spaceDb.client<{ id: string }[]>`
+        insert into public.projects (space_id, name)
+        values (${ownerSpaceId}, ${`Qotd Agent Project ${uniq}`})
+        returning id
+      `;
+      const grantResp = await app.request("/v1/grants", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          projectIds: [proj?.id],
+          operations: ["recall:read", "recall:write", "projects:read"],
+          label: "QOTD Agent",
+          expiresAt: new Date(currentNowMs + 86_400_000).toISOString(),
+          credential: { kind: "pat", apiTokenId: agentTok?.id },
+        }),
+      });
+      expect(grantResp.status).toBe(200);
+
+      const summaryWithTodayScopes = await app.request("/v1/today/summary", {
+        headers: { authorization: `Bearer ${todayScopesPat}` },
+      });
+      expect(summaryWithTodayScopes.status).toBe(200);
+      const summaryBody = z
+        .object({
+          quoteOfTheDay: z.object({
+            kind: z.literal("note"),
+            subject: z.object({ noteId: z.uuid() }),
+          }),
+        })
+        .parse(await summaryWithTodayScopes.json());
+      expect(summaryBody.quoteOfTheDay.subject.noteId).toBe(noteId);
+
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            headers: { authorization: `Bearer ${recallReadPat}` },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${recallReadPat}`,
+            },
+            body: JSON.stringify({
+              subject: { kind: "highlight", highlightId: hlId },
+            }),
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${recallReadPat}` },
+          })
+        ).status,
+      ).toBe(403);
+
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            headers: { authorization: `Bearer ${agentPat}` },
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${agentPat}`,
+            },
+            body: JSON.stringify({
+              subject: { kind: "highlight", highlightId: hlId },
+            }),
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${agentPat}` },
+          })
+        ).status,
+      ).toBe(403);
+
+      const agentToolsResp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${agentPat}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 403,
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      expect(agentToolsResp.status).toBe(200);
+      const agentToolNames = z
+        .object({
+          result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+        })
+        .parse(await agentToolsResp.json())
+        .result.tools.map((t) => t.name);
+      expect(agentToolNames).not.toContain("today_quote");
+      expect(agentToolNames).not.toContain("today_pin_quote");
+      expect(agentToolNames).not.toContain("today_clear_quote");
+
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${jwtOther}`,
+            },
+            body: JSON.stringify({
+              subject: { kind: "highlight", highlightId: hlId },
+            }),
+          })
+        ).status,
+      ).toBe(404);
+      const otherRead = await app.request("/v1/today/quote", {
+        headers: { authorization: `Bearer ${jwtOther}` },
+      });
+      expect(otherRead.status).toBe(200);
+      expect(
+        z.object({ quote: z.null() }).parse(await otherRead.json()),
+      ).toEqual({ quote: null });
+
+      await spaceDb.client`
+        update public.spaces
+        set plan = 'trial', trial_ends_at = ${new Date(currentNowMs - 60_000).toISOString()}
+        where id = ${ownerSpaceId}
+      `;
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            headers: { authorization: `Bearer ${jwtOwner}` },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${jwtOwner}`,
+            },
+            body: JSON.stringify({
+              subject: { kind: "highlight", highlightId: hlId },
+            }),
+          })
+        ).status,
+      ).toBe(402);
+      expect(
+        (
+          await app.request("/v1/today/quote", {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${jwtOwner}` },
+          })
+        ).status,
+      ).toBe(402);
+
+      await spaceDb.client`
+        update public.spaces
+        set plan = 'pro', trial_ends_at = null
+        where id = ${ownerSpaceId}
+      `;
+
+      currentNowMs = Date.parse("2026-12-14T00:00:01.000Z");
+      const nextDayRest = await app.request("/v1/today/quote", {
+        headers: { authorization: `Bearer ${jwtOwner}` },
+      });
+      expect(nextDayRest.status).toBe(200);
+      expect(
+        z.object({ quote: z.null() }).parse(await nextDayRest.json()),
+      ).toEqual({ quote: null });
+
+      const repinWithPat = await app.request("/v1/today/quote", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recallWritePat}`,
+        },
+        body: JSON.stringify({
+          subject: { kind: "highlight", highlightId: hlId },
+        }),
+      });
+      expect(repinWithPat.status).toBe(200);
+
+      const clearRest = await app.request("/v1/today/quote", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${recallWritePat}` },
+      });
+      expect(clearRest.status).toBe(200);
+      expect(
+        z.object({ cleared: z.literal(true) }).parse(await clearRest.json()),
+      ).toEqual({ cleared: true });
+
+      const mcpClearAgain = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 404,
+          method: "tools/call",
+          params: { name: "today_clear_quote", arguments: {} },
+        }),
+      });
+      expect(mcpClearAgain.status).toBe(200);
+      const mcpCleared = z
+        .object({
+          result: z.object({
+            structuredContent: z.object({ cleared: z.literal(false) }),
+          }),
+        })
+        .parse(await mcpClearAgain.json());
+      expect(mcpCleared.result.structuredContent.cleared).toBe(false);
+    } finally {
+      await spaceDb.client`delete from auth.users where id in (${userOwner}, ${userOther})`;
     }
   });
 });

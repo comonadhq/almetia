@@ -183,6 +183,7 @@ export type TodayProject = z.infer<typeof TodayProjectSchema>;
 
 export const TodaySummarySchema = z.strictObject({
   generatedAt: IsoDateTimeSchema,
+  quoteOfTheDay: TodayQuoteSchema.nullable(),
   review: TodayReviewSchema,
   inbox: z.strictObject({
     count: z.number().int().nonnegative(),

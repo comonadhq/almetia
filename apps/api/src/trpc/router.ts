@@ -147,11 +147,14 @@ import {
   SpaceDeleteInputSchema,
   SpaceSettingsUpdateInputSchema,
   StandaloneHighlightCreateInputSchema,
+  ClearTodayQuoteInputSchema,
+  PinTodayQuoteInputSchema,
   StandaloneHighlightUpdateInputSchema,
   SuggestForItemInputSchema,
   SuggestInboxItemsInputSchema,
   SYNC_PUSH_WRITE_SCOPES,
   SyncPushInputSchema,
+  TodayQuoteQueryInputSchema,
   TodaySummaryInputSchema,
   TriageStateSchema,
   validateAgentEvidence,
@@ -315,6 +318,11 @@ import {
   suggestInboxItemsForRouting,
   suggestProjectsForItem,
 } from "../services/routing";
+import {
+  clearTodayQuote,
+  fetchTodayQuote,
+  pinTodayQuote,
+} from "../services/daily-quote";
 import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
 import { fetchTodaySummary } from "../services/today";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
@@ -6393,7 +6401,7 @@ export const appRouter = createTRPCRouter({
           return await fetchTodaySummary(
             ctx.spaceDb,
             ctx.principal,
-            new Date(),
+            new Date((ctx.nowMs ?? Date.now)()),
           );
         } catch (error) {
           logError("today.summary_failed", {
@@ -6403,6 +6411,112 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Today summary query failed",
+          });
+        }
+      }),
+
+    quote: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/today/quote" },
+        mcp: {
+          tool: "today_quote",
+          title: "Get Today Quote of the Day",
+          description:
+            "Returns the Space's active Quote of the Day for the current local calendar day, or null when unpinned, expired, or deleted.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: TodayQuoteQueryInputSchema,
+      })
+      .input(TodayQuoteQueryInputSchema.default({}))
+      .query(async ({ ctx }) => {
+        try {
+          return await fetchTodayQuote(
+            ctx.spaceDb,
+            ctx.principal,
+            new Date((ctx.nowMs ?? Date.now)()),
+          );
+        } catch (error) {
+          logError("today.quote_failed", {
+            spaceId: ctx.principal.spaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Today quote query failed",
+          });
+        }
+      }),
+
+    pinQuote: scopedProcedure("recall:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/today/quote" },
+        mcp: {
+          tool: "today_pin_quote",
+          title: "Pin Today Quote of the Day",
+          description:
+            "Pins a live Highlight or Evergreen Note as the Space's Quote of the Day for the current local calendar day without modifying FSRS state.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: "recall:write",
+        lapsedAccess: "block",
+        inputSchema: PinTodayQuoteInputSchema,
+      })
+      .input(PinTodayQuoteInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await pinTodayQuote(
+          ctx.spaceDb,
+          ctx.principal,
+          input.subject,
+          new Date((ctx.nowMs ?? Date.now)()),
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return { quote: outcome.value };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
+      }),
+
+    clearQuote: scopedProcedure("recall:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "DELETE", path: "/today/quote" },
+        mcp: {
+          tool: "today_clear_quote",
+          title: "Clear Today Quote of the Day",
+          description:
+            "Clears the Space's active Quote of the Day without deleting or modifying the underlying Highlight or Evergreen Note.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: "recall:write",
+        lapsedAccess: "block",
+        inputSchema: ClearTodayQuoteInputSchema,
+      })
+      .input(ClearTodayQuoteInputSchema.default({}))
+      .mutation(async ({ ctx }) => {
+        try {
+          return await clearTodayQuote(ctx.spaceDb, ctx.principal);
+        } catch (error) {
+          logError("today.clear_quote_failed", {
+            spaceId: ctx.principal.spaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Today quote clear failed",
           });
         }
       }),

@@ -60,6 +60,7 @@ function createDeferred<T>() {
 function makeTodaySummary(overrides: Partial<TodaySummary> = {}): TodaySummary {
   return {
     generatedAt: "2026-12-06T12:00:00.000Z",
+    quoteOfTheDay: null,
     review: {
       seed: 20261206,
       totalDueRecall: 4,

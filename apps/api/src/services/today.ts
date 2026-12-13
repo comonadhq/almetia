@@ -14,6 +14,7 @@ import {
 import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import { sessionClaimsForPrincipal } from "../auth/jwks";
 import { type CaptureActor, listCaptureEvents } from "./captures";
+import { loadActiveTodayQuote } from "./daily-quote";
 import { getDailyReviewPlan } from "./learning";
 import { listProjects } from "./projects";
 
@@ -132,6 +133,7 @@ export async function fetchTodaySummary(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
+      const quoteOfTheDay = await loadActiveTodayQuote(tx, actor.spaceId, now);
       const reviewOutcome = await getDailyReviewPlan(
         tx,
         actor.spaceId,
@@ -159,6 +161,7 @@ export async function fetchTodaySummary(
 
       return TodaySummarySchema.parse({
         generatedAt: now.toISOString(),
+        quoteOfTheDay,
         review: {
           seed: plan.seed,
           totalDueRecall: plan.totalDueRecall,

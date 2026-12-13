@@ -76,6 +76,7 @@ describe("Highlights visibility and AppShell scroll layout", () => {
       if (url.includes("/trpc/today.summary")) {
         return trpcOk({
           generatedAt: "2026-12-02T00:00:00.000Z",
+          quoteOfTheDay: null,
           review: {
             seed: 20261202,
             totalDueRecall: 0,
