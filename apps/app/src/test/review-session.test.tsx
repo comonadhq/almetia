@@ -3472,4 +3472,119 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review shows today.quote HTTP 500 alert when refreshing from an offline cached plan even if quote fails before review.daily resolves [criterion:QOTD-ERR-1] [control:daily-quote-offline-refresh-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredOnlineReview = Promise.withResolvers<Response>();
+    let offline = true;
+
+    const cachedPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Cached offline passage for reconnect alert test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      await resetDefaultOfflineStoreForTests();
+      await ensureOfflineSpace(SPACE_A, OWNER_A);
+      await cacheDailyReviewPlan({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        projectId: null,
+        plan: cachedPlan,
+      });
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (offline) {
+          throw new TypeError("Failed to fetch");
+        }
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return deferredOnlineReview.promise;
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Quote service down after reconnect",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText("Reviewing offline from cached Space data");
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      offline = false;
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        deferredOnlineReview.resolve(trpcOk(cachedPlan));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.queryByText("Reviewing offline from cached Space data"),
+        ).toBeNull();
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote service down after reconnect",
+        );
+      });
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

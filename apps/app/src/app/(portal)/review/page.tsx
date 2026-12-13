@@ -893,7 +893,6 @@ function DailyReviewWorkspace() {
   );
 
   const mountedRef = useRef(true);
-  const offlineModeRef = useRef(false);
   const loadSeqRef = useRef(0);
   const activeLoadSeqRef = useRef<number | null>(null);
   const deferredScopeLoadRef = useRef<DeferredScopeLoad>({ pending: false });
@@ -1022,6 +1021,17 @@ function DailyReviewWorkspace() {
         pendingSubmissionsRef.current > 0;
       setLoading(true);
       setLoadError(null);
+      const quoteLoadState: {
+        outcome: "pending" | "online" | "offline";
+        pendingError: {
+          readonly readSeq: number;
+          readonly epochAtStart: number;
+          readonly message: string;
+        } | null;
+      } = {
+        outcome: "pending",
+        pendingError: null,
+      };
       const startQuoteLoad = (
         quoteClient: ReturnType<typeof createApiClient>,
       ) => {
@@ -1041,6 +1051,7 @@ function DailyReviewWorkspace() {
             ) {
               return;
             }
+            quoteLoadState.pendingError = null;
             setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
             setPinError(null);
           },
@@ -1051,15 +1062,19 @@ function DailyReviewWorkspace() {
               readSeq !== quoteReadSeqRef.current ||
               pinInFlightRef.current ||
               quoteEpochRef.current !== epochAtStart ||
-              offlineModeRef.current
+              quoteLoadState.outcome === "offline"
             ) {
               return;
             }
-            setPinError(
+            const message =
               err instanceof Error
                 ? err.message
-                : "Could not load Quote of the Day.",
-            );
+                : "Could not load Quote of the Day.";
+            if (quoteLoadState.outcome === "pending") {
+              quoteLoadState.pendingError = { readSeq, epochAtStart, message };
+              return;
+            }
+            setPinError(message);
           },
         );
       };
@@ -1134,6 +1149,7 @@ function DailyReviewWorkspace() {
           setPinBusy(false);
           setPinnedQuoteSubject(null);
           setPinError(null);
+          quoteLoadState.pendingError = null;
           if (resolvedSpaceId !== null) {
             startQuoteLoad(
               createApiClient({ expectedOwnerId: resolvedOwnerId }),
@@ -1175,8 +1191,18 @@ function DailyReviewWorkspace() {
               return;
             }
           }
-          offlineModeRef.current = false;
+          quoteLoadState.outcome = "online";
           setOfflineMode(false);
+          const pendingError = quoteLoadState.pendingError;
+          if (
+            pendingError !== null &&
+            pendingError.readSeq === quoteReadSeqRef.current &&
+            !pinInFlightRef.current &&
+            quoteEpochRef.current === pendingError.epochAtStart
+          ) {
+            setPinError(pendingError.message);
+            quoteLoadState.pendingError = null;
+          }
           setLoadedProjectScope(targetScope);
           dispatch({
             type: "load",
@@ -1194,7 +1220,8 @@ function DailyReviewWorkspace() {
             return;
           }
           if (cached !== null) {
-            offlineModeRef.current = true;
+            quoteLoadState.outcome = "offline";
+            quoteLoadState.pendingError = null;
             setOfflineMode(true);
             setPinError(null);
             setLoadedProjectScope(targetScope);
@@ -1209,6 +1236,8 @@ function DailyReviewWorkspace() {
         if (isStaleLoad()) {
           return;
         }
+        quoteLoadState.outcome = "offline";
+        quoteLoadState.pendingError = null;
         setLoadedProjectScope(null);
         const err = reviewRes.reason;
         setLoadError(
@@ -1257,7 +1286,6 @@ function DailyReviewWorkspace() {
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
-    offlineModeRef.current = false;
     setOfflineMode(false);
     setQueuedReviewCount(0);
     setQueuedNoteCount(0);
