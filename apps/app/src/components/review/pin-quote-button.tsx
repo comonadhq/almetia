@@ -31,7 +31,8 @@ export function ReviewPinQuoteButton({
       aria-pressed={pinned}
       aria-keyshortcuts={ariaKeyshortcuts("p")}
       disabled={busy || disabled}
-      className="group data-pressed:bg-evergreen-surface data-pressed:text-evergreen data-pressed:hover:bg-evergreen-surface/90"
+      focusableWhenDisabled={busy && !disabled}
+      className="group data-disabled:opacity-50 data-pressed:bg-evergreen-surface data-pressed:text-evergreen data-pressed:hover:bg-evergreen-surface/90"
       onClick={onToggle}
     >
       <Pin

@@ -5649,8 +5649,8 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
             .getByRole("button", {
               name: mode === "clear" ? "Unpinning..." : "Pinning...",
             })
-            .hasAttribute("disabled"),
-        ).toBe(true);
+            .getAttribute("aria-disabled"),
+        ).toBe("true");
       });
 
       await user.click(screen.getByRole("button", { name: "Refresh" }));
@@ -7239,5 +7239,225 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     await runScenario("clear-then-failed-pin-refresh");
     await runScenario("pin-then-failed-clear-focus");
     await runScenario("stale-read-dropped");
+  });
+
+  test("Daily Review keeps Pin button focusable while busy so repeated Enter during Clear or after failed Pin never triggers Rediscover Continue [criterion:QOTD-RACE-1] [criterion:QOTD-A11Y-1] [control:daily-quote-review-pin-button-enter-focus]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const { toast } = await import("@almetia/ui");
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for repeated Enter Pin button focus guard.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book A",
+      author: "Author A",
+      attributedTo: "Author A",
+      attributedWork: "Book A",
+      provenance: "verified" as const,
+    };
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    let clearCalls = 0;
+    let pinCalls = 0;
+    let recordEventCalls = 0;
+    const clearDeferred = Promise.withResolvers<Response>();
+    const firstPinDeferred = Promise.withResolvers<Response>();
+    const secondPinDeferred = Promise.withResolvers<Response>();
+
+    const mocked = async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Personal A",
+          inboxSlug: "almetia001",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(plan);
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({
+          quote: highlightQuote,
+          observedAt: "2026-12-13T10:00:00.100000Z",
+        });
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        clearCalls += 1;
+        return clearDeferred.promise;
+      }
+      if (url.includes("/trpc/today.pinQuote")) {
+        pinCalls += 1;
+        return pinCalls === 1
+          ? firstPinDeferred.promise
+          : secondPinDeferred.promise;
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        recordEventCalls += 1;
+        return trpcOk({ outcomes: [] });
+      }
+      if (url.includes("/trpc/review.listPendingAgentReviews")) {
+        return trpcOk({ items: [] });
+      }
+      return trpcOk({});
+    };
+
+    Reflect.set(globalThis, "fetch", mocked);
+    try {
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+
+      const pinnedButton = await screen.findByRole("button", {
+        name: "Pinned for Today",
+      });
+      pinnedButton.focus();
+      expect(document.activeElement).toBe(pinnedButton);
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(clearCalls).toBe(1);
+      });
+
+      const unpinningButton = screen.getByRole("button", {
+        name: "Unpinning...",
+      });
+      expect(unpinningButton.hasAttribute("disabled")).toBe(false);
+      expect(unpinningButton.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(unpinningButton);
+
+      await user.keyboard("{Enter}");
+      expect(clearCalls).toBe(1);
+      expect(recordEventCalls).toBe(0);
+      expect(screen.getByText(highlightQuote.text)).toBeTruthy();
+
+      await act(async () => {
+        clearDeferred.resolve(
+          trpcOk({
+            cleared: true,
+            observedAt: "2026-12-13T10:01:00.000000Z",
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        const unpinnedButton = screen.getByRole("button", {
+          name: "Quote of the Day",
+        });
+        expect(unpinnedButton.getAttribute("aria-pressed")).toBe("false");
+        expect(document.activeElement).toBe(unpinnedButton);
+      });
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+      });
+
+      const pinningButton = screen.getByRole("button", {
+        name: "Pinning...",
+      });
+      expect(pinningButton.hasAttribute("disabled")).toBe(false);
+      expect(pinningButton.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(pinningButton);
+
+      await user.keyboard("{Enter}");
+      expect(pinCalls).toBe(1);
+      expect(recordEventCalls).toBe(0);
+
+      await act(async () => {
+        firstPinDeferred.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Pin HTTP 500 during Enter focus test",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Pin HTTP 500 during Enter focus test",
+        );
+        expect(document.activeElement).toBe(
+          screen.getByRole("button", { name: "Quote of the Day" }),
+        );
+      });
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+      });
+      expect(recordEventCalls).toBe(0);
+
+      await act(async () => {
+        secondPinDeferred.resolve(
+          trpcOk({
+            quote: highlightQuote,
+            observedAt: "2026-12-13T10:02:00.000000Z",
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(recordEventCalls).toBe(0);
+    } finally {
+      cleanup();
+      await act(async () => {
+        toast.dismiss();
+      });
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
   });
 });

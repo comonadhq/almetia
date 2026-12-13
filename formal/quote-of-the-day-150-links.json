@@ -100,7 +100,10 @@
     },
     {
       "criterion": "QOTD-RACE-1",
-      "controls": ["daily-quote-review-hotkeys"]
+      "controls": [
+        "daily-quote-review-hotkeys",
+        "daily-quote-review-pin-button-enter-focus"
+      ]
     },
     {
       "criterion": "QOTD-RACE-2",
@@ -143,7 +146,11 @@
     },
     {
       "criterion": "QOTD-A11Y-1",
-      "controls": ["daily-quote-review-hotkeys", "daily-quote-e2e"]
+      "controls": [
+        "daily-quote-review-hotkeys",
+        "daily-quote-review-pin-button-enter-focus",
+        "daily-quote-e2e"
+      ]
     },
     {
       "criterion": "QOTD-A11Y-2",
