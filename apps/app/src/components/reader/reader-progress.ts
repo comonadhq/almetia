@@ -41,7 +41,6 @@ export interface ProgrammaticScrollOptions {
 }
 
 export interface ReadingProgressSyncResult {
-  readonly progress: number;
   readonly currentProgress: number;
   readonly savedProgress: number;
   readonly scrollable: boolean;
@@ -519,7 +518,6 @@ export function useReadingProgressSync({
   }, []);
 
   return {
-    progress: state.currentProgress,
     currentProgress: state.currentProgress,
     savedProgress: state.savedProgress,
     scrollable: state.scrollable,

@@ -18,7 +18,6 @@ import {
   CardTitle,
   Collapsible,
   CollapsiblePanel,
-  CollapsibleTrigger,
   EmptyState,
   Field,
   FieldLabel,
@@ -28,20 +27,9 @@ import {
   SelectTrigger,
   SelectValue,
   Skeleton,
-  Toggle,
-  ToggleGroup,
   toast,
 } from "@almetia/ui";
-import {
-  ArrowLeft,
-  FolderKanban,
-  PanelRightClose,
-  PanelRightOpen,
-  Plus,
-  RefreshCw,
-  Sprout,
-  X,
-} from "lucide-react";
+import { ArrowLeft, FolderKanban, Plus, X } from "lucide-react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import {
@@ -56,13 +44,16 @@ import { z } from "zod";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
-import { resolveHighlightsAgainstProjection } from "@/components/reader/reader-anchors";
-import { ReaderFindBar } from "@/components/reader/reader-find-bar";
+import {
+  captureTopVisibleBlockAnchor,
+  resolveHighlightsAgainstProjection,
+  type VisibleBlockAnchor,
+} from "@/components/reader/reader-anchors";
 import type { ResolvedReaderMediaItem } from "@/components/reader/reader-media-figure";
 import { READER_PREFERENCES } from "@/components/reader/reader-preferences";
 import { useReadingProgressSync } from "@/components/reader/reader-progress";
+import { ReaderStickyDock } from "@/components/reader/reader-sticky-dock";
 import { ReaderSurface } from "@/components/reader/reader-surface";
-import { ReaderToolbar } from "@/components/reader/reader-toolbar";
 import { YouTubeTranscriptCard } from "@/components/reader/youtube-transcript-card";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import {
@@ -144,19 +135,6 @@ const DEFAULT_BACK_ORIGIN: ReaderBackOrigin = {
   href: "/inbox",
   label: "Back to Inbox",
 };
-
-const READER_TRIAGE_STATES: readonly {
-  readonly value: TriageState;
-  readonly label: string;
-}[] = [
-  { value: "inbox", label: "Inbox" },
-  { value: "later", label: "Later" },
-  { value: "archived", label: "Archive" },
-];
-
-function isTriageState(value: string): value is TriageState {
-  return value === "inbox" || value === "later" || value === "archived";
-}
 
 function withOptionalQuery(
   base: StaticPortalRoute,
@@ -946,13 +924,46 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const safeActiveMatchIndex =
     findMatches.length === 0 ? 0 : activeMatchIndex % findMatches.length;
 
+  const readerRootRef = useRef<HTMLDivElement | null>(null);
   const readerProseRef = useRef<HTMLDivElement | null>(null);
-  const { progress: readingProgress } = useReadingProgressSync({
+  const dockHeightRef = useRef<number>(128);
+  const pendingTypographyAnchorRef = useRef<VisibleBlockAnchor | null>(null);
+  const {
+    currentProgress,
+    savedProgress,
+    scrollable,
+    isDiverged,
+    canMoveResumeHere,
+    jumpToSaved,
+    setSavedHere,
+    runProgrammaticScroll,
+    remeasureGeometry,
+  } = useReadingProgressSync({
     documentId: detail?.document.id ?? null,
     initialProgress: detail?.document.readingProgress,
     ready: detail !== null && detail.snapshot !== null,
     contentRef: readerProseRef,
   });
+
+  useEffect(() => {
+    pendingTypographyAnchorRef.current = null;
+  }, [documentId]);
+
+  const handleDockHeightChange = useCallback((height: number) => {
+    dockHeightRef.current = height;
+    readerRootRef.current?.style.setProperty(
+      "--reader-dock-clearance",
+      `${height + 16}px`,
+    );
+  }, []);
+
+  const handleBeforeTypographyChange = useCallback(() => {
+    pendingTypographyAnchorRef.current = captureTopVisibleBlockAnchor(
+      readerProseRef.current,
+      dockHeightRef.current,
+      window.scrollY,
+    );
+  }, []);
 
   async function handleTriageChange(nextStatus: TriageState) {
     if (
@@ -1093,283 +1104,250 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     setFindFocusSeq((prev) => prev + 1);
   }, []);
 
-  return (
-    <Collapsible
-      open={inspectorOpen}
-      onOpenChange={setInspectorOpen}
-      className="flex flex-col gap-6"
+  const backLink = (
+    <ReaderBackLink
+      origin={backOrigin}
+      className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground hover:underline"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <ReaderBackLink
-          origin={backOrigin}
-          className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground hover:underline"
-        >
-          <ArrowLeft className="size-4" aria-hidden="true" />
-          <span>{backOrigin.label}</span>
-        </ReaderBackLink>
+      <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
+      <span className="sr-only sm:not-sr-only">{backOrigin.label}</span>
+    </ReaderBackLink>
+  );
 
+  return (
+    <div ref={readerRootRef} data-slot="reader-root">
+      <Collapsible
+        open={inspectorOpen}
+        onOpenChange={setInspectorOpen}
+        className="flex flex-col gap-6"
+      >
         {detail !== null ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <ToggleGroup
-              aria-label="Document triage actions"
-              value={[detail.document.readingStatus]}
-              deselectable={false}
-              disabled={busyTriage}
-              onValueChange={(next) => {
-                const target = next[0];
-                if (target !== undefined && isTriageState(target)) {
-                  void handleTriageChange(target);
-                }
-              }}
-            >
-              {READER_TRIAGE_STATES.map((item) => (
-                <Toggle key={item.value} value={item.value}>
-                  {item.label}
-                </Toggle>
-              ))}
-            </ToggleGroup>
-
-            {detail.document.brainStatus !== "evergreen" ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="evergreen"
-                disabled={busyTriage}
-                onClick={() => void handlePromoteEvergreen()}
-              >
-                <Sprout className="size-4" aria-hidden="true" />
-                <span>Keep in Second Brain</span>
-              </Button>
-            ) : null}
-
-            {detail.document.kind === "web" &&
-            detail.document.canonicalUrl !== null ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busyRefresh}
-                onClick={() => void handleRefreshCopy()}
-              >
-                <RefreshCw className="size-3.5" aria-hidden="true" />
-                <span>{busyRefresh ? "Refreshing..." : "Refresh copy"}</span>
-              </Button>
-            ) : null}
-
-            <CollapsibleTrigger
-              className={buttonVariants({ variant: "outline", size: "sm" })}
-            >
-              {inspectorOpen ? (
-                <PanelRightClose className="size-3.5" aria-hidden="true" />
-              ) : (
-                <PanelRightOpen className="size-3.5" aria-hidden="true" />
-              )}
-              <span>{inspectorOpen ? "Hide inspector" : "Show inspector"}</span>
-            </CollapsibleTrigger>
+          <ReaderStickyDock
+            backLink={backLink}
+            readingStatus={detail.document.readingStatus}
+            brainStatus={detail.document.brainStatus}
+            busyTriage={busyTriage}
+            busyRefresh={busyRefresh}
+            canRefreshCopy={
+              detail.document.kind === "web" &&
+              detail.document.canonicalUrl !== null
+            }
+            inspectorOpen={inspectorOpen}
+            preferences={READER_PREFERENCES}
+            currentProgress={currentProgress}
+            savedProgress={savedProgress}
+            scrollable={scrollable}
+            isDiverged={isDiverged}
+            canMoveResumeHere={canMoveResumeHere}
+            findOpen={findOpen}
+            findQuery={findQuery}
+            findMatchCount={findMatches.length}
+            activeMatchIndex={safeActiveMatchIndex}
+            findFocusSeq={findFocusSeq}
+            onTriageChange={(target) => void handleTriageChange(target)}
+            onPromoteEvergreen={() => void handlePromoteEvergreen()}
+            onRefreshCopy={() => void handleRefreshCopy()}
+            onJumpToSaved={jumpToSaved}
+            onSetSavedHere={setSavedHere}
+            onBeforeTypographyChange={handleBeforeTypographyChange}
+            onFindRequest={handleFindRequest}
+            onFindOpenChange={(open) => {
+              setFindOpen(open);
+              if (open) {
+                setFindFocusSeq((prev) => prev + 1);
+              } else {
+                setFindQuery("");
+                setActiveMatchIndex(0);
+              }
+            }}
+            onFindQueryChange={(next) => {
+              setFindQuery(next);
+              setActiveMatchIndex(0);
+            }}
+            onFindPrevious={() => {
+              if (findMatches.length === 0) return;
+              setActiveMatchIndex(
+                (prev) => (prev - 1 + findMatches.length) % findMatches.length,
+              );
+            }}
+            onFindNext={() => {
+              if (findMatches.length === 0) return;
+              setActiveMatchIndex((prev) => (prev + 1) % findMatches.length);
+            }}
+            onFindClose={() => {
+              setFindOpen(false);
+              setFindQuery("");
+              setActiveMatchIndex(0);
+            }}
+            onDockHeightChange={handleDockHeightChange}
+          />
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {backLink}
           </div>
-        ) : null}
-      </div>
+        )}
 
-      {loadState.kind === "loading" || loadState.documentId !== documentId ? (
-        <ReaderLoadingSkeleton />
-      ) : loadState.kind === "not_found" ? (
-        <EmptyState
-          title="Document not found"
-          description="This Document may have been deleted or belongs to another Space."
-          action={
-            <ReaderBackLink
-              origin={backOrigin}
-              className={buttonVariants({ variant: "outline", size: "sm" })}
-            >
-              {backOrigin.label}
-            </ReaderBackLink>
-          }
-        />
-      ) : loadState.kind === "error" ? (
-        <PortalErrorCard
-          title="Could not load Document"
-          message={loadState.message}
-          retryLabel="Retry Document"
-          onRetry={() => {
-            void loadDocument();
-            void loadProjects();
-          }}
-        />
-      ) : (
-        <div
-          data-inspector-open={inspectorOpen ? "true" : "false"}
-          className="grid gap-8 data-[inspector-open=true]:lg:grid-cols-[minmax(0,1fr)_320px]"
-        >
-          <article className="flex min-w-0 flex-col gap-5">
-            <header className="border-b border-gray-alpha-100 pb-5">
-              <div className="flex flex-wrap items-center gap-2">
-                {formatBrainStatusLabel(
-                  loadState.detail.document.brainStatus,
-                ) !== null ? (
-                  <Badge
-                    variant={
-                      loadState.detail.document.brainStatus === "evergreen"
-                        ? "evergreen"
-                        : "primary"
-                    }
-                  >
-                    {formatBrainStatusLabel(
-                      loadState.detail.document.brainStatus,
+        {loadState.kind === "loading" || loadState.documentId !== documentId ? (
+          <ReaderLoadingSkeleton />
+        ) : loadState.kind === "not_found" ? (
+          <EmptyState
+            title="Document not found"
+            description="This Document may have been deleted or belongs to another Space."
+            action={
+              <ReaderBackLink
+                origin={backOrigin}
+                className={buttonVariants({ variant: "outline", size: "sm" })}
+              >
+                {backOrigin.label}
+              </ReaderBackLink>
+            }
+          />
+        ) : loadState.kind === "error" ? (
+          <PortalErrorCard
+            title="Could not load Document"
+            message={loadState.message}
+            retryLabel="Retry Document"
+            onRetry={() => {
+              void loadDocument();
+              void loadProjects();
+            }}
+          />
+        ) : (
+          <div
+            data-inspector-open={inspectorOpen ? "true" : "false"}
+            className="grid gap-8 data-[inspector-open=true]:lg:grid-cols-[minmax(0,1fr)_320px]"
+          >
+            <article className="flex min-w-0 flex-col gap-5">
+              <header className="border-b border-gray-alpha-100 pb-5">
+                <div className="flex flex-wrap items-center gap-2">
+                  {formatBrainStatusLabel(
+                    loadState.detail.document.brainStatus,
+                  ) !== null ? (
+                    <Badge
+                      variant={
+                        loadState.detail.document.brainStatus === "evergreen"
+                          ? "evergreen"
+                          : "primary"
+                      }
+                    >
+                      {formatBrainStatusLabel(
+                        loadState.detail.document.brainStatus,
+                      )}
+                    </Badge>
+                  ) : null}
+                  <Badge variant="outline">
+                    {formatReadingStatusLabel(
+                      loadState.detail.document.readingStatus,
                     )}
                   </Badge>
+                  <Badge variant="outline">
+                    {formatSourceLabel(loadState.detail.document.kind)}
+                  </Badge>
+                </div>
+                <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">
+                  {loadState.detail.document.title}
+                </h1>
+                {loadState.detail.document.author ? (
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    By {loadState.detail.document.author}
+                  </p>
                 ) : null}
-                <Badge variant="outline">
-                  {formatReadingStatusLabel(
-                    loadState.detail.document.readingStatus,
-                  )}
-                </Badge>
-                <Badge variant="outline">
-                  {formatSourceLabel(loadState.detail.document.kind)}
-                </Badge>
-              </div>
-              <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">
-                {loadState.detail.document.title}
-              </h1>
-              {loadState.detail.document.author ? (
-                <p className="mt-1 text-sm text-muted-foreground">
-                  By {loadState.detail.document.author}
-                </p>
+              </header>
+
+              {loadState.detail.snapshot !== null && projection !== null ? (
+                <ReaderSurface
+                  key={loadState.detail.snapshot.id}
+                  snapshotId={loadState.detail.snapshot.id}
+                  projection={projection}
+                  preferences={READER_PREFERENCES}
+                  highlightSpans={highlightSpans}
+                  findMatches={findMatches}
+                  activeMatchIndex={safeActiveMatchIndex}
+                  focusedHighlightId={locateRequest?.highlightId ?? null}
+                  locateRequestSeq={locateRequest?.seq ?? 0}
+                  proseContainerRef={readerProseRef}
+                  dockHeightRef={dockHeightRef}
+                  pendingTypographyAnchorRef={pendingTypographyAnchorRef}
+                  onProgrammaticScroll={runProgrammaticScroll}
+                  onTypographyReflow={remeasureGeometry}
+                  mediaById={mediaById}
+                  mediaLoading={mediaLoading}
+                  onRefreshMediaUrl={handleRefreshMediaUrl}
+                  savingSelection={savingSelection}
+                  onSaveSelectionHighlight={handleSaveSelectionHighlight}
+                />
+              ) : (
+                <EmptyState
+                  title="Snapshot pending"
+                  description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
+                />
+              )}
+
+              {loadState.detail.document.kind === "video" ||
+              loadState.detail.document.metadata.provider === "youtube" ? (
+                <YouTubeTranscriptCard
+                  documentId={loadState.detail.document.id}
+                  title={loadState.detail.document.title}
+                  canonicalUrl={loadState.detail.document.canonicalUrl}
+                  metadata={loadState.detail.document.metadata}
+                  onTranscriptAttached={reloadInBackground}
+                />
               ) : null}
-            </header>
+            </article>
 
-            <ReaderToolbar
-              preferences={READER_PREFERENCES}
-              readingProgress={readingProgress}
-              findOpen={findOpen}
-              onFindRequest={handleFindRequest}
-              onFindOpenChange={(open) => {
-                setFindOpen(open);
-                if (open) {
-                  setFindFocusSeq((prev) => prev + 1);
-                } else {
-                  setFindQuery("");
-                  setActiveMatchIndex(0);
-                }
-              }}
-            />
+            <CollapsiblePanel keepMounted>
+              <aside
+                aria-label="Document inspector"
+                className="flex flex-col gap-4"
+              >
+                <DocumentProjectsCard
+                  documentId={loadState.detail.document.id}
+                  assignedProjectIds={loadState.detail.projectIds}
+                  assignedProjectSummaries={loadState.detail.projects}
+                  projects={activeProjects}
+                  suggestions={projectSuggestions}
+                  loading={projectsLoading}
+                  onRemoveSuggestion={removeProjectSuggestion}
+                  onMembershipChanged={reloadInBackground}
+                />
 
-            {findOpen ? (
-              <ReaderFindBar
-                query={findQuery}
-                matchCount={findMatches.length}
-                activeMatchIndex={safeActiveMatchIndex}
-                focusRequestSeq={findFocusSeq}
-                onQueryChange={(next) => {
-                  setFindQuery(next);
-                  setActiveMatchIndex(0);
-                }}
-                onPrevious={() => {
-                  if (findMatches.length === 0) return;
-                  setActiveMatchIndex(
-                    (prev) =>
-                      (prev - 1 + findMatches.length) % findMatches.length,
-                  );
-                }}
-                onNext={() => {
-                  if (findMatches.length === 0) return;
-                  setActiveMatchIndex(
-                    (prev) => (prev + 1) % findMatches.length,
-                  );
-                }}
-                onClose={() => {
-                  setFindOpen(false);
-                  setFindQuery("");
-                  setActiveMatchIndex(0);
-                }}
-              />
-            ) : null}
+                <DocumentHighlightsSidebar
+                  documentId={loadState.detail.document.id}
+                  highlights={loadState.detail.highlights}
+                  resolvedByHighlightId={byHighlightId}
+                  enrolledHighlightIds={enrolledHighlightIds}
+                  busyEnrolmentId={busyEnrolmentId}
+                  onToggleEnrolment={(highlightId, nextEnrolled) =>
+                    void handleToggleHighlightEnrolment(
+                      highlightId,
+                      nextEnrolled,
+                    )
+                  }
+                  onHighlightEnrolled={(highlightId) =>
+                    setEnrolledHighlightIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(highlightId);
+                      return next;
+                    })
+                  }
+                  onLocateHighlight={(highlightId) =>
+                    setLocateRequest((prev) => ({
+                      highlightId,
+                      seq: (prev?.seq ?? 0) + 1,
+                    }))
+                  }
+                  onHighlightsChanged={reloadInBackground}
+                />
 
-            {loadState.detail.snapshot !== null && projection !== null ? (
-              <ReaderSurface
-                key={loadState.detail.snapshot.id}
-                snapshotId={loadState.detail.snapshot.id}
-                projection={projection}
-                preferences={READER_PREFERENCES}
-                highlightSpans={highlightSpans}
-                findMatches={findMatches}
-                activeMatchIndex={safeActiveMatchIndex}
-                focusedHighlightId={locateRequest?.highlightId ?? null}
-                locateRequestSeq={locateRequest?.seq ?? 0}
-                proseContainerRef={readerProseRef}
-                mediaById={mediaById}
-                mediaLoading={mediaLoading}
-                onRefreshMediaUrl={handleRefreshMediaUrl}
-                savingSelection={savingSelection}
-                onSaveSelectionHighlight={handleSaveSelectionHighlight}
-              />
-            ) : (
-              <EmptyState
-                title="Snapshot pending"
-                description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
-              />
-            )}
-
-            {loadState.detail.document.kind === "video" ||
-            loadState.detail.document.metadata.provider === "youtube" ? (
-              <YouTubeTranscriptCard
-                documentId={loadState.detail.document.id}
-                title={loadState.detail.document.title}
-                canonicalUrl={loadState.detail.document.canonicalUrl}
-                metadata={loadState.detail.document.metadata}
-                onTranscriptAttached={reloadInBackground}
-              />
-            ) : null}
-          </article>
-
-          <CollapsiblePanel keepMounted>
-            <aside
-              aria-label="Document inspector"
-              className="flex flex-col gap-4"
-            >
-              <DocumentProjectsCard
-                documentId={loadState.detail.document.id}
-                assignedProjectIds={loadState.detail.projectIds}
-                assignedProjectSummaries={loadState.detail.projects}
-                projects={activeProjects}
-                suggestions={projectSuggestions}
-                loading={projectsLoading}
-                onRemoveSuggestion={removeProjectSuggestion}
-                onMembershipChanged={reloadInBackground}
-              />
-
-              <DocumentHighlightsSidebar
-                documentId={loadState.detail.document.id}
-                highlights={loadState.detail.highlights}
-                resolvedByHighlightId={byHighlightId}
-                enrolledHighlightIds={enrolledHighlightIds}
-                busyEnrolmentId={busyEnrolmentId}
-                onToggleEnrolment={(highlightId, nextEnrolled) =>
-                  void handleToggleHighlightEnrolment(highlightId, nextEnrolled)
-                }
-                onHighlightEnrolled={(highlightId) =>
-                  setEnrolledHighlightIds((prev) => {
-                    const next = new Set(prev);
-                    next.add(highlightId);
-                    return next;
-                  })
-                }
-                onLocateHighlight={(highlightId) =>
-                  setLocateRequest((prev) => ({
-                    highlightId,
-                    seq: (prev?.seq ?? 0) + 1,
-                  }))
-                }
-                onHighlightsChanged={reloadInBackground}
-              />
-
-              <ReaderMarginIntelligence
-                documentId={loadState.detail.document.id}
-              />
-            </aside>
-          </CollapsiblePanel>
-        </div>
-      )}
-    </Collapsible>
+                <ReaderMarginIntelligence
+                  documentId={loadState.detail.document.id}
+                />
+              </aside>
+            </CollapsiblePanel>
+          </div>
+        )}
+      </Collapsible>
+    </div>
   );
 }
 

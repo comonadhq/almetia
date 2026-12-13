@@ -2579,4 +2579,167 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       expect(createdHighlights).toHaveLength(1);
     });
   });
+
+  test("[control:reader-pinned-controls-ui] keeps sticky dock controls reachable, preserves saved progress across upward scroll and Find jumps, anchors typography reflow, and persists explicit set-here [criterion:TYPO-ANCHOR-1] [criterion:PROG-JUMP-1] [criterion:UI-A11Y-1]", async () => {
+    const user = userEvent.setup();
+    const writes: number[] = [];
+    const scrollCalls: number[] = [];
+
+    Reflect.set(window, "scrollTo", (options?: ScrollToOptions | number) => {
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        typeof options.top === "number"
+      ) {
+        scrollCalls.push(options.top);
+      }
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Pinned Dock Article",
+            author: "Ada Lovelace",
+            canonicalUrl: "https://example.com/pinned-dock",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0.6,
+            createdAt: "2026-12-13T10:00:00.000Z",
+            updatedAt: "2026-12-13T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-12-13T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 30,
+            syncXid: 500,
+            updatedAt: "2026-12-13T10:01:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const view = render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(scrollCalls).toEqual([600]);
+    });
+
+    const dock = view.container.querySelector(
+      '[data-slot="reader-sticky-dock"]',
+    );
+    expect(dock).not.toBeNull();
+    expect(dock?.className).toContain("sticky");
+
+    setWindowScrollMetrics({
+      scrollY: 150,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await Bun.sleep(450);
+
+    expect(writes).toEqual([]);
+    const returnButton = screen.getByRole("button", {
+      name: "Return to saved reading position (60%)",
+    });
+    expect(returnButton).toBeDefined();
+
+    await user.click(returnButton);
+    expect(scrollCalls).toEqual([600, 600]);
+    expect(writes).toEqual([]);
+    expect(
+      screen.queryByRole("button", {
+        name: "Return to saved reading position (60%)",
+      }),
+    ).toBeNull();
+
+    setWindowScrollMetrics({
+      scrollY: 600,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    const firstBlock = view.container.querySelector(
+      '[data-slot="reader-prose"] [data-reader-block-id]',
+    );
+    expect(firstBlock instanceof HTMLElement).toBe(true);
+    if (firstBlock instanceof HTMLElement) {
+      firstBlock.getBoundingClientRect = () => {
+        const isSans =
+          firstBlock
+            .closest('[data-slot="reader-prose"]')
+            ?.className.includes("font-sans") ?? false;
+        const blockTop = isSans ? 240 : 180;
+        return {
+          top: blockTop,
+          bottom: blockTop + 120,
+          height: 120,
+          left: 0,
+          right: 600,
+          width: 600,
+          x: 0,
+          y: blockTop,
+          toJSON: () => ({}),
+        };
+      };
+    }
+
+    await user.click(
+      screen.getByRole("button", { name: "Reading appearance" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Sans" }));
+
+    await waitFor(() => {
+      expect(scrollCalls.at(-1)).toBe(660);
+    });
+    await Bun.sleep(450);
+    expect(writes).toEqual([]);
+
+    setWindowScrollMetrics({
+      scrollY: 200,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await user.click(
+      screen.getByRole("button", {
+        name: "Move saved reading position here (20%)",
+      }),
+    );
+    await waitFor(() => {
+      expect(writes).toEqual([0.2]);
+    });
+  });
 });

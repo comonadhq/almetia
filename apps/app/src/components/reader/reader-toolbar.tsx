@@ -6,11 +6,6 @@ import {
   PopoverContent,
   PopoverTitle,
   PopoverTrigger,
-  Progress,
-  ProgressIndicator,
-  ProgressLabel,
-  ProgressTrack,
-  ProgressValue,
   Slider,
   SliderControl,
   SliderIndicator,
@@ -19,13 +14,9 @@ import {
   SliderValue,
   Toggle,
   ToggleGroup,
-  Toolbar,
-  ToolbarSeparator,
-  useHotkeys,
   usePreference,
-  useShortcutHint,
 } from "@almetia/ui";
-import { Search, Type } from "lucide-react";
+import { Type } from "lucide-react";
 import {
   fontSizePresetToNumber,
   isReaderFontFamily,
@@ -179,70 +170,5 @@ export function ReaderAppearancePopover({
         </div>
       </PopoverContent>
     </Popover>
-  );
-}
-
-export function ReaderToolbar({
-  preferences,
-  readingProgress,
-  findOpen,
-  onFindOpenChange,
-  onFindRequest,
-}: {
-  readonly preferences: ReaderPreferenceSet;
-  readonly readingProgress: number;
-  readonly findOpen: boolean;
-  readonly onFindOpenChange: (open: boolean) => void;
-  readonly onFindRequest?: (() => void) | undefined;
-}) {
-  const findShortcut = useShortcutHint("mod+f");
-
-  useHotkeys(READER_TOOLBAR_HOTKEYS, {
-    findInDocument: () => {
-      if (onFindRequest !== undefined) {
-        onFindRequest();
-      } else {
-        onFindOpenChange(true);
-      }
-    },
-  });
-
-  const percent = Math.round(Math.min(1, Math.max(0, readingProgress)) * 100);
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-material-base bg-gray-alpha-100 px-3 py-2">
-      <div className="min-w-36 flex-1">
-        <Progress value={percent} max={100}>
-          <div className="flex items-center justify-between gap-2">
-            <ProgressLabel>Reading progress</ProgressLabel>
-            <ProgressValue />
-          </div>
-          <ProgressTrack>
-            <ProgressIndicator />
-          </ProgressTrack>
-        </Progress>
-      </div>
-
-      <Toolbar aria-label="Reader controls" className="bg-transparent p-0">
-        <Toggle
-          aria-keyshortcuts={findShortcut.ariaKeyshortcuts}
-          pressed={findOpen}
-          onPressedChange={onFindOpenChange}
-        >
-          <Search className="size-3.5" aria-hidden="true" />
-          <span>
-            Find <span className="sr-only">in Document</span>
-          </span>
-          <kbd
-            aria-hidden="true"
-            className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
-          >
-            {findShortcut.text}
-          </kbd>
-        </Toggle>
-        <ToolbarSeparator />
-        <ReaderAppearancePopover preferences={preferences} />
-      </Toolbar>
-    </div>
   );
 }
