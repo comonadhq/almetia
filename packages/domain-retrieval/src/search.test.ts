@@ -709,4 +709,197 @@ describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () =
       await spaceDb.client`delete from auth.users where id = ${tieUser}`;
     }
   });
+
+  test("preserves exact related Highlight winners when SQL candidate limits split 25-row FTS or vector ties across UUID orders [criterion:BUG-172-2] [control:related-highlights-tie-order]", async () => {
+    for (const [caseIndex, exactChunkId] of [
+      "ffffffff-ffff-4fff-8fff-fffffffffff5",
+      "00000000-0000-4000-8000-000000000005",
+    ].entries()) {
+      const splitUser = `e888888${caseIndex}-8888-4888-8888-888888888888`;
+      await spaceDb.client`delete from auth.users where id = ${splitUser}`;
+      await spaceDb.client`
+        insert into auth.users (id, email)
+        values (${splitUser}, ${`related-split-${caseIndex}@almetia.test`})
+      `;
+
+      try {
+        const ownedSpaces = await spaceDb.db
+          .select({ id: spaces.id })
+          .from(spaces)
+          .where(eq(spaces.ownerId, splitUser));
+        const ownedSpace = ownedSpaces[0];
+        if (ownedSpace === undefined) {
+          throw new Error("Expected auto-created related split-tie Space");
+        }
+
+        let currentDocId = "";
+        let exactFtsHlId = "";
+        let exactVecHlId = "";
+
+        await withSpaceTransaction(
+          spaceDb,
+          { userId: splitUser, role: "authenticated" },
+          async (tx) => {
+            const [currentDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Current Reading Book",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            const [sourceDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Navigation Corpus",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            if (currentDoc === undefined || sourceDoc === undefined) {
+              throw new Error("Expected seed documents");
+            }
+            currentDocId = currentDoc.id;
+
+            const [exactFtsHl] = await tx
+              .insert(highlights)
+              .values({
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                text: "Sextant calibration rule verified against horizon sights.",
+                contentHash: `related-split-exact-fts-${caseIndex}`,
+              })
+              .returning({ id: highlights.id });
+            if (exactFtsHl === undefined) {
+              throw new Error("Expected exact FTS Highlight");
+            }
+            exactFtsHlId = exactFtsHl.id;
+
+            const ftsDecoyHls = await tx
+              .insert(highlights)
+              .values(
+                Array.from({ length: 24 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  documentId: sourceDoc.id,
+                  text: `Sextant observation note ${idx + 1} in calm weather.`,
+                  contentHash: `related-split-decoy-fts-${caseIndex}-${idx + 1}`,
+                })),
+              )
+              .returning({ id: highlights.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: exactChunkId,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: exactFtsHl.id,
+                chunkIndex: 0,
+                content:
+                  "Sextant calibration rule verified against horizon sights.",
+                embedding: unitVector(8),
+              },
+              ...ftsDecoyHls.map((hl, idx) => ({
+                id: `7000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: hl.id,
+                chunkIndex: 0,
+                content: `Sextant observation note ${idx + 1} in calm weather.`,
+                embedding: unitVector(9),
+              })),
+            ]);
+
+            const [exactVecHl] = await tx
+              .insert(highlights)
+              .values({
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                text: "Chronometer drift chronometer table chronometer sight.",
+                contentHash: `related-split-exact-vec-${caseIndex}`,
+              })
+              .returning({ id: highlights.id });
+            if (exactVecHl === undefined) {
+              throw new Error("Expected exact vector Highlight");
+            }
+            exactVecHlId = exactVecHl.id;
+
+            const vecDecoyHls = await tx
+              .insert(highlights)
+              .values(
+                Array.from({ length: 24 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  documentId: sourceDoc.id,
+                  text: `Chronometer note ${idx + 1} logged once at noon.`,
+                  contentHash: `related-split-decoy-vec-${caseIndex}-${idx + 1}`,
+                })),
+              )
+              .returning({ id: highlights.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: `ffffffff-ffff-4fff-8fff-fffffffffff${caseIndex + 7}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: exactVecHl.id,
+                chunkIndex: 0,
+                content:
+                  "Chronometer drift chronometer table chronometer sight.",
+                embedding: unitVector(10),
+              },
+              ...vecDecoyHls.map((hl, idx) => ({
+                id: `8000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: hl.id,
+                chunkIndex: 0,
+                content: `Chronometer note ${idx + 1} logged once at noon.`,
+                embedding: unitVector(10),
+              })),
+            ]);
+          },
+        );
+
+        const layer = makeSpaceDbLayer(spaceDb);
+        const ftsSplitRelated = await Effect.runPromise(
+          Effect.provide(
+            findRelatedHighlights({
+              userId: splitUser,
+              spaceId: ownedSpace.id,
+              excludeDocumentId: currentDocId,
+              queryText: "sextant",
+              queryEmbedding: unitVector(8),
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(ftsSplitRelated[0]?.highlightId).toBe(exactFtsHlId);
+        expect(ftsSplitRelated[0]?.score).toBeCloseTo(2 / 61, 10);
+
+        const vecSplitRelated = await Effect.runPromise(
+          Effect.provide(
+            findRelatedHighlights({
+              userId: splitUser,
+              spaceId: ownedSpace.id,
+              excludeDocumentId: currentDocId,
+              queryText: "chronometer",
+              queryEmbedding: unitVector(10),
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(vecSplitRelated[0]?.highlightId).toBe(exactVecHlId);
+        expect(vecSplitRelated[0]?.score).toBeCloseTo(2 / 61, 10);
+      } finally {
+        await spaceDb.client`delete from auth.users where id = ${splitUser}`;
+      }
+    }
+  });
 });

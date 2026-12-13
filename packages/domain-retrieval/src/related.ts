@@ -9,9 +9,9 @@ import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
 import { RetrievalError } from "./search";
 import {
-  fuseHybridSignals,
+  fuseHybridCandidates,
   RawSignalScoreSchema,
-  vectorDistanceScoreSql,
+  vectorScoreSelectSql,
 } from "./sql-score";
 
 export interface RelatedHighlightsInput {
@@ -114,7 +114,8 @@ const RawRelatedRowSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   content: z.string(),
-  signal_score: RawSignalScoreSchema,
+  fts_score: RawSignalScoreSchema,
+  vector_score: RawSignalScoreSchema,
 });
 
 function formatPgVector(values: readonly number[]): string {
@@ -186,6 +187,12 @@ export function findRelatedHighlights(
                     )
                 )`
               : sql.empty();
+          const vectorLiteral =
+            input.queryEmbedding !== undefined &&
+            input.queryEmbedding.length === 1536
+              ? formatPgVector(input.queryEmbedding)
+              : null;
+
           let ftsRows: z.infer<typeof RawRelatedRowSchema>[] = [];
           if (orQuery.length > 0) {
             const ftsRaw = await tx.execute(sql`
@@ -198,7 +205,8 @@ export function findRelatedHighlights(
                 h.text as text,
                 h.note as note,
                 c.content as content,
-                ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) as signal_score
+                ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) as fts_score,
+                ${vectorScoreSelectSql(vectorLiteral)}
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -217,11 +225,11 @@ export function findRelatedHighlights(
           }
 
           let vectorRows: z.infer<typeof RawRelatedRowSchema>[] = [];
-          if (
-            input.queryEmbedding !== undefined &&
-            input.queryEmbedding.length === 1536
-          ) {
-            const vectorLiteral = formatPgVector(input.queryEmbedding);
+          if (vectorLiteral !== null) {
+            const relatedFtsScoreSelect =
+              orQuery.length > 0
+                ? sql`case when c.tsv @@ to_tsquery('english', ${orQuery}) then ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) else null end as fts_score`
+                : sql`null::double precision as fts_score`;
             const vecRaw = await tx.execute(sql`
               select
                 h.id::text as highlight_id,
@@ -232,7 +240,8 @@ export function findRelatedHighlights(
                 h.text as text,
                 h.note as note,
                 c.content as content,
-                ${vectorDistanceScoreSql(vectorLiteral)}
+                ${relatedFtsScoreSelect},
+                ${vectorScoreSelectSql(vectorLiteral)}
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -265,14 +274,16 @@ export function findRelatedHighlights(
             }
           }
 
-          const fused = fuseHybridSignals(
+          const fused = fuseHybridCandidates(
             ftsRows.map((row) => ({
               id: row.highlight_id,
-              score: row.signal_score,
+              ftsScore: row.fts_score,
+              vectorScore: row.vector_score,
             })),
             vectorRows.map((row) => ({
               id: row.highlight_id,
-              score: row.signal_score,
+              ftsScore: row.fts_score,
+              vectorScore: row.vector_score,
             })),
             { k: 60, limit: candidateLimit },
           );

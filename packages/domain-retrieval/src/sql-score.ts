@@ -42,15 +42,41 @@ export const RawSignalScoreSchema = z
     return parsed;
   });
 
-export function vectorDistanceScoreSql(vectorLiteral: string): SQL {
-  return sql`nullif((c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector), 'NaN'::double precision) as signal_score`;
+export interface HybridSignalCandidate {
+  readonly id: string;
+  readonly ftsScore: number | null;
+  readonly vectorScore: number | null;
 }
 
-export function fuseHybridSignals(
-  ftsItems: readonly ScoredRankItem[],
-  vectorItems: readonly ScoredRankItem[],
+export function vectorScoreSelectSql(vectorLiteral: string | null): SQL {
+  if (vectorLiteral === null) {
+    return sql`null::double precision as vector_score`;
+  }
+  return sql`case when c.embedding is not null then nullif((c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector), 'NaN'::double precision) else null end as vector_score`;
+}
+
+export function fuseHybridCandidates(
+  ftsCandidates: readonly HybridSignalCandidate[],
+  vectorCandidates: readonly HybridSignalCandidate[],
   options: { readonly k?: number; readonly limit?: number } = {},
 ): readonly FusedRow[] {
+  const ftsItems: ScoredRankItem[] = [];
+  const vectorItems: ScoredRankItem[] = [];
+
+  for (const row of ftsCandidates) {
+    ftsItems.push({ id: row.id, score: row.ftsScore });
+    if (row.vectorScore !== null) {
+      vectorItems.push({ id: row.id, score: row.vectorScore });
+    }
+  }
+
+  for (const row of vectorCandidates) {
+    vectorItems.push({ id: row.id, score: row.vectorScore });
+    if (row.ftsScore !== null) {
+      ftsItems.push({ id: row.id, score: row.ftsScore });
+    }
+  }
+
   const rankedLists: RankedList[] = [];
   if (ftsItems.length > 0) {
     rankedLists.push({ source: "fts", direction: "desc", items: ftsItems });

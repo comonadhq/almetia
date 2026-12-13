@@ -682,4 +682,162 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
       await spaceDb.client`delete from auth.users where id = ${tieUser}`;
     }
   });
+
+  test("preserves exact winners when SQL candidate limits split 31-row FTS or vector ties across UUID orders [criterion:BUG-172-1] [control:hybrid-search-tie-order]", async () => {
+    for (const [caseIndex, exactChunkId] of [
+      "ffffffff-ffff-4fff-8fff-fffffffffff1",
+      "00000000-0000-4000-8000-000000000001",
+    ].entries()) {
+      const splitUser = `e777777${caseIndex}-7777-4777-8777-777777777777`;
+      await spaceDb.client`delete from auth.users where id = ${splitUser}`;
+      await spaceDb.client`
+        insert into auth.users (id, email)
+        values (${splitUser}, ${`hybrid-split-${caseIndex}@almetia.test`})
+      `;
+
+      try {
+        const ownedSpaces = await spaceDb.client<{ id: string }[]>`
+          select id::text as id from public.spaces where owner_id = ${splitUser}::uuid
+        `;
+        const ownedSpace = ownedSpaces[0];
+        if (ownedSpace === undefined) {
+          throw new Error("Expected auto-created split-tie Space");
+        }
+
+        await withSpaceTransaction(
+          spaceDb,
+          { userId: splitUser, role: "authenticated" },
+          async (tx) => {
+            const [exactDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Exact Sextant Manual",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            if (exactDoc === undefined) {
+              throw new Error("Expected exact Document");
+            }
+
+            const decoyNotes = await tx
+              .insert(notes)
+              .values(
+                Array.from({ length: 30 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  title: `Sextant Decoy Note ${idx + 1}`,
+                  slug: `sextant-decoy-note-${caseIndex}-${idx + 1}`,
+                  bodyMarkdown: "Sextant decoy note.",
+                })),
+              )
+              .returning({ id: notes.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: exactChunkId,
+                spaceId: ownedSpace.id,
+                documentId: exactDoc.id,
+                chunkIndex: 0,
+                content: "Sextant calibration guide for clear skies.",
+                embedding: unitVector(5),
+              },
+              ...decoyNotes.map((note, idx) => ({
+                id: `5000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                noteId: note.id,
+                chunkIndex: 0,
+                content: "Sextant observation note for calm weather.",
+                embedding: unitVector(6),
+              })),
+            ]);
+
+            const [strongFtsDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Chronometer Exact Guide",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            if (strongFtsDoc === undefined) {
+              throw new Error("Expected strong FTS Document");
+            }
+
+            const vecDecoys = await tx
+              .insert(notes)
+              .values(
+                Array.from({ length: 30 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  title: `Chronometer Decoy Note ${idx + 1}`,
+                  slug: `chronometer-decoy-note-${caseIndex}-${idx + 1}`,
+                  bodyMarkdown: "Chronometer decoy note.",
+                })),
+              )
+              .returning({ id: notes.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: `ffffffff-ffff-4fff-8fff-fffffffffff${caseIndex + 3}`,
+                spaceId: ownedSpace.id,
+                documentId: strongFtsDoc.id,
+                chunkIndex: 0,
+                content:
+                  "Chronometer calibration chronometer log chronometer drift.",
+                embedding: unitVector(7),
+              },
+              ...vecDecoys.map((note, idx) => ({
+                id: `6000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                noteId: note.id,
+                chunkIndex: 0,
+                content: "Chronometer note recorded once at noon.",
+                embedding: unitVector(7),
+              })),
+            ]);
+          },
+        );
+
+        const layer = makeSpaceDbLayer(spaceDb);
+        const ftsSplitRes = await Effect.runPromise(
+          Effect.provide(
+            hybridSearch({
+              userId: splitUser,
+              spaceId: ownedSpace.id,
+              query: "sextant",
+              queryEmbedding: unitVector(5),
+              scope: "evergreen",
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(ftsSplitRes.hits[0]?.title).toBe("Exact Sextant Manual");
+        expect(ftsSplitRes.hits[0]?.score).toBeCloseTo(2 / 61, 10);
+
+        const vecSplitRes = await Effect.runPromise(
+          Effect.provide(
+            hybridSearch({
+              userId: splitUser,
+              spaceId: ownedSpace.id,
+              query: "chronometer",
+              queryEmbedding: unitVector(7),
+              scope: "evergreen",
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(vecSplitRes.hits[0]?.title).toBe("Chronometer Exact Guide");
+        expect(vecSplitRes.hits[0]?.score).toBeCloseTo(2 / 61, 10);
+      } finally {
+        await spaceDb.client`delete from auth.users where id = ${splitUser}`;
+      }
+    }
+  });
 });

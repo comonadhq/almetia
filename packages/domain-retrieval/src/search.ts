@@ -8,9 +8,9 @@ import { Data, Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
 import {
-  fuseHybridSignals,
+  fuseHybridCandidates,
   RawSignalScoreSchema,
-  vectorDistanceScoreSql,
+  vectorScoreSelectSql,
 } from "./sql-score";
 
 export class RetrievalError extends Data.TaggedError("RetrievalError")<{
@@ -55,7 +55,8 @@ const RawChunkRowSchema = z.object({
   note_id: z.string().nullable(),
   title: z.string().nullable(),
   content: z.string(),
-  signal_score: RawSignalScoreSchema,
+  fts_score: RawSignalScoreSchema,
+  vector_score: RawSignalScoreSchema,
 });
 
 function formatPgVector(values: readonly number[]): string {
@@ -123,6 +124,12 @@ export function hybridSearch(
                 )`
               : sql``;
 
+          const vectorLiteral =
+            input.queryEmbedding !== undefined &&
+            input.queryEmbedding.length === 1536
+              ? formatPgVector(input.queryEmbedding)
+              : null;
+
           const ftsRaw = await tx.execute(sql`
           select
             c.id::text as chunk_id,
@@ -131,7 +138,8 @@ export function hybridSearch(
             c.note_id::text as note_id,
             coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
             c.content as content,
-            ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) as signal_score
+            ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) as fts_score,
+            ${vectorScoreSelectSql(vectorLiteral)}
           from public.chunks c
           left join public.documents d on d.id = c.document_id
           left join public.highlights h on h.id = c.highlight_id
@@ -150,11 +158,7 @@ export function hybridSearch(
           );
 
           let vectorRows: z.infer<typeof RawChunkRowSchema>[] = [];
-          if (
-            input.queryEmbedding !== undefined &&
-            input.queryEmbedding.length === 1536
-          ) {
-            const vectorLiteral = formatPgVector(input.queryEmbedding);
+          if (vectorLiteral !== null) {
             const vecRaw = await tx.execute(sql`
             select
               c.id::text as chunk_id,
@@ -163,7 +167,12 @@ export function hybridSearch(
               c.note_id::text as note_id,
               coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
               c.content as content,
-              ${vectorDistanceScoreSql(vectorLiteral)}
+              case
+                when c.tsv @@ websearch_to_tsquery('english', ${query})
+                  then ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query}))
+                else null
+              end as fts_score,
+              ${vectorScoreSelectSql(vectorLiteral)}
             from public.chunks c
             left join public.documents d on d.id = c.document_id
             left join public.highlights h on h.id = c.highlight_id
@@ -187,9 +196,17 @@ export function hybridSearch(
             if (!byId.has(row.chunk_id)) byId.set(row.chunk_id, row);
           }
 
-          const fused = fuseHybridSignals(
-            ftsRows.map((r) => ({ id: r.chunk_id, score: r.signal_score })),
-            vectorRows.map((r) => ({ id: r.chunk_id, score: r.signal_score })),
+          const fused = fuseHybridCandidates(
+            ftsRows.map((r) => ({
+              id: r.chunk_id,
+              ftsScore: r.fts_score,
+              vectorScore: r.vector_score,
+            })),
+            vectorRows.map((r) => ({
+              id: r.chunk_id,
+              ftsScore: r.fts_score,
+              vectorScore: r.vector_score,
+            })),
             { k: 60, limit: candidateLimit },
           );
 
