@@ -4417,4 +4417,156 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review disables Pin button and p shortcut immediately when browser connectivity goes offline and re-enables online [criterion:QOTD-RACE-2] [control:daily-quote-browser-offline]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "onLine",
+    );
+    let browserOnline = true;
+    let pinCalls = 0;
+
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => browserOnline,
+    });
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight for browser offline connectivity test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              text: "Rediscover Highlight for browser offline connectivity test.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book A",
+              author: "Author A",
+              attributedTo: "Author A",
+              attributedWork: "Book A",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight for browser offline connectivity test.",
+      );
+      const pinButton = screen.getByRole("button", {
+        name: "Quote of the Day",
+      });
+      expect(pinButton.hasAttribute("disabled")).toBe(false);
+
+      browserOnline = false;
+      await act(async () => {
+        window.dispatchEvent(new Event("offline"));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .hasAttribute("disabled"),
+        ).toBe(true);
+      });
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.keyboard("p");
+      expect(pinCalls).toBe(0);
+      expect(screen.queryByRole("alert") === null).toBe(true);
+
+      browserOnline = true;
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+      });
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+    } finally {
+      if (originalOnLineDescriptor !== undefined) {
+        Object.defineProperty(navigator, "onLine", originalOnLineDescriptor);
+      } else {
+        Reflect.deleteProperty(navigator, "onLine");
+      }
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

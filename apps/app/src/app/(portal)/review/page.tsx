@@ -864,6 +864,7 @@ function DailyReviewWorkspace() {
   const [ownerId, setOwnerId] = useState<string | null>(null);
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
   const [offlineMode, setOfflineMode] = useState(false);
+  const [browserOffline, setBrowserOffline] = useState(false);
   const [queuedReviewCount, setQueuedReviewCount] = useState(0);
   const [queuedNoteCount, setQueuedNoteCount] = useState(0);
   const [failedReviewEvents, setFailedReviewEvents] = useState<
@@ -894,6 +895,7 @@ function DailyReviewWorkspace() {
 
   const mountedRef = useRef(true);
   const offlineModeRef = useRef(false);
+  const browserOfflineRef = useRef(false);
   const loadSeqRef = useRef(0);
   const activeLoadSeqRef = useRef<number | null>(null);
   const deferredScopeLoadRef = useRef<DeferredScopeLoad>({ pending: false });
@@ -922,6 +924,28 @@ function DailyReviewWorkspace() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const syncBrowserConnectivity = () => {
+      const nextOffline =
+        typeof navigator !== "undefined" && navigator.onLine === false;
+      browserOfflineRef.current = nextOffline;
+      setBrowserOffline(nextOffline);
+      if (nextOffline) {
+        setPinError(null);
+      }
+    };
+    syncBrowserConnectivity();
+    window.addEventListener("offline", syncBrowserConnectivity);
+    window.addEventListener("online", syncBrowserConnectivity);
+    return () => {
+      window.removeEventListener("offline", syncBrowserConnectivity);
+      window.removeEventListener("online", syncBrowserConnectivity);
     };
   }, []);
 
@@ -1010,6 +1034,14 @@ function DailyReviewWorkspace() {
     await refreshQueuedCounts(spaceId, storeGeneration);
   }, [failedReviewEvents, refreshQueuedCounts, spaceId]);
 
+  const isQuoteOffline = useCallback(
+    () =>
+      offlineModeRef.current ||
+      browserOfflineRef.current ||
+      (typeof navigator !== "undefined" && navigator.onLine === false),
+    [],
+  );
+
   const updateOfflineMode = useCallback((next: boolean) => {
     offlineModeRef.current = next;
     setOfflineMode(next);
@@ -1060,7 +1092,7 @@ function DailyReviewWorkspace() {
         if (
           pendingError !== null &&
           mountedRef.current &&
-          !offlineModeRef.current &&
+          !isQuoteOffline() &&
           storeGeneration === getOfflineStoreGeneration() &&
           pendingError.readSeq === quoteReadSeqRef.current &&
           !pinInFlightRef.current &&
@@ -1114,7 +1146,7 @@ function DailyReviewWorkspace() {
               quoteEpochRef.current !== epochAtStart ||
               quoteWriteErrorEpochRef.current !== writeErrorEpochAtStart ||
               quoteLoadState.outcome === "offline" ||
-              (quoteLoadState.outcome !== "pending" && offlineModeRef.current)
+              (quoteLoadState.outcome !== "pending" && isQuoteOffline())
             ) {
               return;
             }
@@ -1263,6 +1295,7 @@ function DailyReviewWorkspace() {
           const pendingError = quoteLoadState.pendingError;
           if (
             pendingError !== null &&
+            !isQuoteOffline() &&
             pendingError.readSeq === quoteReadSeqRef.current &&
             !pinInFlightRef.current &&
             quoteEpochRef.current === pendingError.epochAtStart &&
@@ -1328,7 +1361,7 @@ function DailyReviewWorkspace() {
         }
       }
     },
-    [refreshQueuedCounts, updateOfflineMode],
+    [isQuoteOffline, refreshQueuedCounts, updateOfflineMode],
   );
 
   const flushDeferredScopeLoad = useCallback(() => {
@@ -1710,14 +1743,15 @@ function DailyReviewWorkspace() {
   const canContinueRediscover = current?.kind === "rediscover" && !submitting;
   const canRevealRecall =
     current?.kind === "recall" && !session.revealed && !submitting;
+  const quoteOffline = offlineMode || browserOffline;
   const currentQuotePinned =
     current !== null &&
     pinnedQuoteSubject !== null &&
     isSameLearningSubject(pinnedQuoteSubject, current.item.subject);
-  const canToggleQuotePin = current !== null && !offlineMode && !pinBusy;
+  const canToggleQuotePin = current !== null && !quoteOffline && !pinBusy;
 
   const handleToggleQuotePin = useCallback(async () => {
-    if (current === null || offlineMode || pinInFlightRef.current) {
+    if (current === null || isQuoteOffline() || pinInFlightRef.current) {
       return;
     }
     const targetSubject = current.item.subject;
@@ -1779,7 +1813,7 @@ function DailyReviewWorkspace() {
           : wasPinned
             ? "Could not clear Quote of the Day."
             : "Could not pin Quote of the Day.";
-      if (!offlineModeRef.current) {
+      if (!isQuoteOffline()) {
         setPinError(message);
       }
       toast.error(message);
@@ -1789,7 +1823,7 @@ function DailyReviewWorkspace() {
         setPinBusy(false);
       }
     }
-  }, [current, offlineMode, ownerId, pinnedQuoteSubject]);
+  }, [current, isQuoteOffline, ownerId, pinnedQuoteSubject]);
 
   const canRateRecall =
     current?.kind === "recall" && session.revealed && !submitting;
@@ -1976,7 +2010,7 @@ function DailyReviewWorkspace() {
               lastSkippedKey={scopedSession.lastSkippedKey}
               onUndo={handleUndoSkip}
             />
-            {!offlineMode && pinError !== null ? (
+            {!quoteOffline && pinError !== null ? (
               <p
                 role="alert"
                 className="mx-auto w-full max-w-2xl text-xs text-destructive"
@@ -2000,7 +2034,7 @@ function DailyReviewWorkspace() {
               reflectErrors={reflectErrors}
               quotePinned={currentQuotePinned}
               quotePinBusy={pinBusy}
-              quotePinDisabled={offlineMode}
+              quotePinDisabled={quoteOffline}
               onToggleQuotePin={() => void handleToggleQuotePin()}
               onRetryLoad={() => void loadDailySession(activeProjectId)}
               onContinueRediscover={() => void handleRediscoverContinue()}
