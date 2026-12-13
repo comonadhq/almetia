@@ -1025,7 +1025,7 @@ describe("Web Reader mounted behavior", () => {
     expect(scrollCalls).toEqual([200]);
   });
 
-  test("reconciles scrolling back to previously saved progress while an earlier write is still in flight", async () => {
+  test("preserves saved progress on passive upward scroll while an earlier forward write is still in flight", async () => {
     const progressWrites: number[] = [];
     const firstWriteStarted = Promise.withResolvers<void>();
     const firstWriteGate = Promise.withResolvers<Response>();
@@ -1134,12 +1134,8 @@ describe("Web Reader mounted behavior", () => {
       }),
     );
 
-    await waitFor(
-      () => {
-        expect(progressWrites).toEqual([0.8, 0.2]);
-      },
-      { timeout: 1500 },
-    );
+    await Bun.sleep(450);
+    expect(progressWrites).toEqual([0.8]);
   });
 
   test("preserves a newer selection passage and note when an earlier Highlight save completes", async () => {
