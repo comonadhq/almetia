@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "specs": ["formal/reflect-mention-order-183-contract.md"],
+  "tests": [
+    "apps/app/src/test/review-session.test.tsx",
+    "apps/app/src/test/notes-editor.test.tsx",
+    "packages/ui/src/components/markdown.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "BUG-183-1",
+      "controls": [
+        "reflect-sequential-mentions",
+        "notes-append-order",
+        "markdown-sequential-mentions"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b03-reflect-autolink",
+      "kind": "regression",
+      "reason": "Preserves existing Reflect source autolink coverage verified in B03."
+    },
+    {
+      "control": "b03-skip-undo-counts",
+      "kind": "regression",
+      "reason": "Preserves existing daily review skip and undo count coverage verified in B03."
+    },
+    {
+      "control": "b14-web-review",
+      "kind": "regression",
+      "reason": "Preserves existing daily review offline queue and sync coverage verified in B14."
+    },
+    {
+      "control": "notes-offline-drafts",
+      "kind": "regression",
+      "reason": "Preserves existing Notes offline draft and flush coverage verified in B04."
+    },
+    {
+      "control": "b04-echo-queue-mentions",
+      "kind": "regression",
+      "reason": "Preserves existing MarkdownEditor echo-queue and single-mention coverage verified in B04."
+    },
+    {
+      "control": "b04-markdown-xss-gfm",
+      "kind": "regression",
+      "reason": "Preserves existing Markdown XSS and GFM sanitization coverage verified in B04."
+    },
+    {
+      "control": "b04-mention-adapter",
+      "kind": "regression",
+      "reason": "Preserves existing TriggerMenu mention adapter coverage verified in B04."
+    },
+    {
+      "control": "b04-tiptap-roundtrip",
+      "kind": "regression",
+      "reason": "Preserves existing Tiptap Markdown roundtrip coverage verified in B04."
+    }
+  ]
+}
