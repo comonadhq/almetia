@@ -36,25 +36,33 @@ const TERMINAL_JOB_CONCLUSIONS = new Set([
   "startup_failure",
 ]);
 
-function isObservedJobCompleted(job: ObservedJobTiming): boolean {
+function resolveCompletedJobDurationSeconds(
+  job: ObservedJobTiming,
+): number | null {
   if (job.status === "completed") {
-    return true;
+    return Number.isFinite(job.durationSeconds) && job.durationSeconds >= 0
+      ? job.durationSeconds
+      : null;
+  }
+  if (job.status !== "in_progress") {
+    return null;
   }
   if (
     job.conclusion === null ||
     !TERMINAL_JOB_CONCLUSIONS.has(job.conclusion)
   ) {
-    return false;
+    return null;
   }
   if (
     typeof job.startedAtMs !== "number" ||
     !Number.isFinite(job.startedAtMs) ||
     typeof job.completedAtMs !== "number" ||
-    !Number.isFinite(job.completedAtMs)
+    !Number.isFinite(job.completedAtMs) ||
+    job.completedAtMs < job.startedAtMs
   ) {
-    return false;
+    return null;
   }
-  return job.completedAtMs >= job.startedAtMs;
+  return (job.completedAtMs - job.startedAtMs) / 1000;
 }
 
 export interface BudgetCheckRow {
@@ -159,7 +167,8 @@ export function evaluateCiBudgets(
   for (const job of selectLatestJobAttempts(observed)) {
     const budgetKey = normalizeBudgetJobName(job.name);
     const rule = config.jobs[budgetKey];
-    if (!isObservedJobCompleted(job)) {
+    const durationSeconds = resolveCompletedJobDurationSeconds(job);
+    if (durationSeconds === null) {
       skippedJobs.push(job.name);
       if (rule !== undefined) {
         incompleteBudgetKeys.add(budgetKey);
@@ -180,9 +189,9 @@ export function evaluateCiBudgets(
     const row: BudgetCheckRow = {
       jobName: job.name,
       budgetKey,
-      actualSeconds: Math.round(job.durationSeconds * 10) / 10,
+      actualSeconds: Math.round(durationSeconds * 10) / 10,
       maxSeconds: rule.maxSeconds,
-      ok: job.durationSeconds <= rule.maxSeconds,
+      ok: durationSeconds <= rule.maxSeconds,
     };
     checked.push(row);
     if (!row.ok) {
