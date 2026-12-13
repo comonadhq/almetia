@@ -13,7 +13,7 @@ import {
   waitFor,
 } from "../../test/setup";
 
-const { Toaster } = await import("@almetia/ui");
+const { Button, Toaster } = await import("@almetia/ui");
 const { useReadingProgressSync } = await import("./reader-progress");
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -82,13 +82,13 @@ function ProgressHarness({
       <output data-testid="saved">{sync.savedProgress}</output>
       <output data-testid="scrollable">{String(sync.scrollable)}</output>
       <output data-testid="diverged">{String(sync.isDiverged)}</output>
-      <button type="button" onClick={sync.jumpToSaved}>
+      <Button type="button" onClick={sync.jumpToSaved}>
         Jump saved
-      </button>
-      <button type="button" onClick={sync.setSavedHere}>
+      </Button>
+      <Button type="button" onClick={sync.setSavedHere}>
         Set here
-      </button>
-      <button
+      </Button>
+      <Button
         type="button"
         onClick={() =>
           sync.runProgrammaticScroll(() => {
@@ -102,8 +102,8 @@ function ProgressHarness({
         }
       >
         Programmatic forward
-      </button>
-      <button
+      </Button>
+      <Button
         type="button"
         onClick={() =>
           sync.runProgrammaticScroll(() => {
@@ -112,10 +112,10 @@ function ProgressHarness({
         }
       >
         Programmatic no event
-      </button>
-      <button type="button" onClick={sync.remeasureGeometry}>
+      </Button>
+      <Button type="button" onClick={sync.remeasureGeometry}>
         Remeasure
-      </button>
+      </Button>
     </div>
   );
 }

@@ -148,27 +148,23 @@ export function ReaderDualProgress({
           isDiverged ? (
             <Tooltip>
               <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    data-reader-marker="saved"
-                    aria-label={`Jump to saved reading position (${savedPercent}%)`}
-                    style={{
-                      left: `clamp(10px, ${savedPercent}%, calc(100% - 10px))`,
-                    }}
-                    className="group absolute top-1/2 z-20 flex size-5 min-w-0 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => {
-                      onJumpToSaved();
-                      onReturnFocus?.();
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="h-3.5 w-1.5 rounded-full bg-evergreen ring-2 ring-background transition-transform group-hover:scale-125"
-                    />
-                  </button>
-                }
-              />
+                type="button"
+                data-reader-marker="saved"
+                aria-label={`Jump to saved reading position (${savedPercent}%)`}
+                style={{
+                  left: `clamp(10px, ${savedPercent}%, calc(100% - 10px))`,
+                }}
+                className="group absolute top-1/2 z-20 flex size-5 min-w-0 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={() => {
+                  onJumpToSaved();
+                  onReturnFocus?.();
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-3.5 w-1.5 rounded-full bg-evergreen ring-2 ring-background transition-transform group-hover:scale-125"
+                />
+              </TooltipTrigger>
               <TooltipContent side="bottom">
                 Saved reading position ({savedPercent}%)
               </TooltipContent>
