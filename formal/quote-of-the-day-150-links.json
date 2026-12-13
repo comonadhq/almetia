@@ -164,6 +164,7 @@
         "daily-quote-today-clear-error-focus",
         "daily-quote-today-online-refresh-focus",
         "daily-quote-today-online-refresh-link-focus",
+        "daily-quote-today-clear-respects-moved-focus",
         "daily-quote-e2e"
       ]
     },

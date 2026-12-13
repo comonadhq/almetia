@@ -796,8 +796,10 @@ function isFocusLostToDocument(): boolean {
   const active = document.activeElement;
   return (
     active === null ||
+    !active.isConnected ||
     active === document.body ||
-    active === document.documentElement
+    active === document.documentElement ||
+    (active instanceof HTMLButtonElement && active.disabled)
   );
 }
 
@@ -1004,16 +1006,45 @@ export default function TodayPage() {
     [],
   );
 
+  const shouldMoveFocusToReviewHeading = useCallback(
+    () => isFocusInsideQuoteSection() || isFocusLostToDocument(),
+    [],
+  );
+
+  const scheduleClearFocusReturn = useCallback(() => {
+    if (!shouldMoveFocusToReviewHeading()) {
+      pendingClearFocusRef.current = false;
+      return;
+    }
+    pendingClearFocusRef.current = true;
+    queueMicrotask(() => {
+      if (
+        mountedRef.current &&
+        pendingClearFocusRef.current &&
+        reviewHeadingRef.current !== null
+      ) {
+        pendingClearFocusRef.current = false;
+        if (shouldMoveFocusToReviewHeading()) {
+          reviewHeadingRef.current.focus();
+        }
+      }
+    });
+  }, [shouldMoveFocusToReviewHeading]);
+
   const moveFocusToReviewHeadingIfQuoteFocused = useCallback(() => {
     if (!isFocusInsideQuoteSection()) {
       return;
     }
     queueMicrotask(() => {
-      if (mountedRef.current && reviewHeadingRef.current !== null) {
+      if (
+        mountedRef.current &&
+        reviewHeadingRef.current !== null &&
+        shouldMoveFocusToReviewHeading()
+      ) {
         reviewHeadingRef.current.focus();
       }
     });
-  }, []);
+  }, [shouldMoveFocusToReviewHeading]);
 
   const expireLocalQuote = useCallback(
     (expectedExpiresAt: string) => {
@@ -1278,6 +1309,9 @@ export default function TodayPage() {
               pendingClearFocusRef.current = false;
             }
           }
+          if (!shouldMoveFocusToReviewHeading()) {
+            pendingClearFocusRef.current = false;
+          }
           const priorQuoteFocus = loadingQuoteFocusTargetRef.current;
           loadingQuoteFocusTargetRef.current = null;
           if (priorQuoteFocus !== null && isFocusLostToDocument()) {
@@ -1341,7 +1375,12 @@ export default function TodayPage() {
         }
       }
     },
-    [dismissQuoteErrorToast, dismissQuoteToast, recordServerQuoteClockSkew],
+    [
+      dismissQuoteErrorToast,
+      dismissQuoteToast,
+      recordServerQuoteClockSkew,
+      shouldMoveFocusToReviewHeading,
+    ],
   );
 
   const handleDismissOnboarding = useCallback(async () => {
@@ -1479,19 +1518,9 @@ export default function TodayPage() {
               : prev,
           );
           if (nextQuote === null) {
-            pendingClearFocusRef.current = true;
             setQuoteStatusMessage("Quote of the Day cleared.");
             showQuoteToast("success", "Quote of the Day cleared.");
-            queueMicrotask(() => {
-              if (
-                mountedRef.current &&
-                pendingClearFocusRef.current &&
-                reviewHeadingRef.current !== null
-              ) {
-                pendingClearFocusRef.current = false;
-                reviewHeadingRef.current.focus();
-              }
-            });
+            scheduleClearFocusReturn();
           } else {
             pendingClearFocusRef.current = false;
             setQuoteStatusMessage(
@@ -1549,19 +1578,9 @@ export default function TodayPage() {
                 : prev,
             );
             if (nextQuote === null) {
-              pendingClearFocusRef.current = true;
               setQuoteStatusMessage("Quote of the Day cleared.");
               showQuoteToast("success", "Quote of the Day cleared.");
-              queueMicrotask(() => {
-                if (
-                  mountedRef.current &&
-                  pendingClearFocusRef.current &&
-                  reviewHeadingRef.current !== null
-                ) {
-                  pendingClearFocusRef.current = false;
-                  reviewHeadingRef.current.focus();
-                }
-              });
+              scheduleClearFocusReturn();
             } else {
               pendingClearFocusRef.current = false;
               setQuoteStatusMessage(
@@ -1607,7 +1626,6 @@ export default function TodayPage() {
         if (latestViewOnClear.kind === "ready") {
           latestSummaryViewRef.current = { kind: "ready", quote: null };
         }
-        pendingClearFocusRef.current = true;
         setSummaryState((prev) =>
           prev.kind === "ready"
             ? {
@@ -1618,16 +1636,7 @@ export default function TodayPage() {
         );
         setQuoteStatusMessage("Quote of the Day cleared.");
         showQuoteToast("success", "Quote of the Day cleared.");
-        queueMicrotask(() => {
-          if (
-            mountedRef.current &&
-            pendingClearFocusRef.current &&
-            reviewHeadingRef.current !== null
-          ) {
-            pendingClearFocusRef.current = false;
-            reviewHeadingRef.current.focus();
-          }
-        });
+        scheduleClearFocusReturn();
       } catch (err) {
         if (
           !mountedRef.current ||
@@ -1704,6 +1713,7 @@ export default function TodayPage() {
       dismissQuoteToast,
       moveFocusToReviewHeadingIfQuoteFocused,
       recordServerQuoteClockSkew,
+      scheduleClearFocusReturn,
       showQuoteToast,
     ],
   );

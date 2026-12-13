@@ -4162,4 +4162,214 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runScenario("first-markdown-link");
     await runScenario("replaced-pin-without-markdown-link");
   });
+
+  test("Today Clear returns focus to Due for Review only when focus stays in Quote or unmoved and never steals focus from Open Settings [criterion:QOTD-A11Y-3] [control:daily-quote-today-clear-respects-moved-focus]", async () => {
+    const { Toaster, toast } = await import("@almetia/ui");
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for Clear focus-stealing guard.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+
+    const runScenario = async (
+      scenario:
+        | "online-clear-first-focus-moved-before-clear"
+        | "online-clear-first-focus-moved-after-clear"
+        | "online-refresh-first-focus-moved"
+        | "no-refresh-focus-moved-before-clear"
+        | "online-unmoved-focus-returns-to-review",
+    ) => {
+      toast.dismiss();
+      const user = userEvent.setup();
+      let summaryCalls = 0;
+      let clearCalls = 0;
+      const clearDeferred = createDeferred<Response>();
+      const onlineRefreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCalls += 1;
+          if (summaryCalls === 1) {
+            return trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+              }),
+            );
+          }
+          return onlineRefreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return clearDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      render(
+        <>
+          <a href="/settings">Open Settings</a>
+          <TodayPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText("Highlight for Clear focus-stealing guard.");
+
+      const settingsLink = screen.getByRole("link", { name: "Open Settings" });
+      const clearButton = screen.getByRole("button", {
+        name: "Clear Quote of the Day",
+      });
+      clearButton.focus();
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(clearCalls).toBe(1);
+      });
+
+      if (scenario === "no-refresh-focus-moved-before-clear") {
+        settingsLink.focus();
+        expect(document.activeElement === settingsLink).toBe(true);
+        await act(async () => {
+          clearDeferred.resolve(
+            trpcOk({
+              cleared: true,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+        expect(document.activeElement === settingsLink).toBe(true);
+      } else {
+        await act(async () => {
+          window.dispatchEvent(new Event("online"));
+        });
+        await waitFor(() => {
+          expect(summaryCalls).toBe(2);
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+
+        if (
+          scenario === "online-clear-first-focus-moved-before-clear" ||
+          scenario === "online-refresh-first-focus-moved"
+        ) {
+          settingsLink.focus();
+          expect(document.activeElement === settingsLink).toBe(true);
+        }
+
+        if (scenario === "online-refresh-first-focus-moved") {
+          await act(async () => {
+            onlineRefreshDeferred.resolve(
+              trpcOk(
+                makeTodaySummary({
+                  quoteOfTheDay: highlightQuote,
+                  quoteObservedAt: "2026-12-13T10:00:00.500000Z",
+                }),
+              ),
+            );
+          });
+          await screen.findByRole("heading", { name: "Quote of the Day" });
+          expect(document.activeElement === settingsLink).toBe(true);
+          await act(async () => {
+            clearDeferred.resolve(
+              trpcOk({
+                cleared: true,
+                observedAt: "2026-12-13T10:00:01.000000Z",
+              }),
+            );
+          });
+        } else {
+          await act(async () => {
+            clearDeferred.resolve(
+              trpcOk({
+                cleared: true,
+                observedAt: "2026-12-13T10:00:01.000000Z",
+              }),
+            );
+          });
+          if (scenario === "online-clear-first-focus-moved-after-clear") {
+            settingsLink.focus();
+            expect(document.activeElement === settingsLink).toBe(true);
+          }
+          await act(async () => {
+            onlineRefreshDeferred.resolve(
+              trpcOk(
+                makeTodaySummary({
+                  quoteOfTheDay: null,
+                  quoteObservedAt: "2026-12-13T10:00:02.000000Z",
+                }),
+              ),
+            );
+          });
+        }
+
+        await screen.findByRole("heading", { name: "Due for Review" });
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+        if (scenario === "online-unmoved-focus-returns-to-review") {
+          expect(document.activeElement?.id).toBe("today-review-heading");
+        } else {
+          expect(document.activeElement === settingsLink).toBe(true);
+        }
+      }
+
+      toast.dismiss();
+      cleanup();
+    };
+
+    await runScenario("online-clear-first-focus-moved-before-clear");
+    await runScenario("online-clear-first-focus-moved-after-clear");
+    await runScenario("online-refresh-first-focus-moved");
+    await runScenario("no-refresh-focus-moved-before-clear");
+    await runScenario("online-unmoved-focus-returns-to-review");
+  });
 });
