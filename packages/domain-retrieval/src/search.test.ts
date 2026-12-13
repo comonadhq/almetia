@@ -710,7 +710,7 @@ describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () =
     }
   });
 
-  test("preserves exact related Highlight winners when SQL candidate limits split 25-row FTS or vector ties across UUID orders [criterion:BUG-172-2] [control:related-highlights-tie-order]", async () => {
+  test("preserves exact related Highlight winners when SQL candidate limits split 25-row FTS or vector ties across UUID orders [criterion:BUG-172-2] [control:related-highlights-split-tie]", async () => {
     for (const [caseIndex, exactChunkId] of [
       "ffffffff-ffff-4fff-8fff-fffffffffff5",
       "00000000-0000-4000-8000-000000000005",

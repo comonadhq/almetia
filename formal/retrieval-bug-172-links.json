@@ -11,12 +11,16 @@
       "controls": [
         "rrf-competition-rank",
         "rrf-algebraic-laws",
-        "hybrid-search-tie-order"
+        "hybrid-search-tie-order",
+        "hybrid-search-split-tie"
       ]
     },
     {
       "criterion": "BUG-172-2",
-      "controls": ["related-highlights-tie-order"]
+      "controls": [
+        "related-highlights-tie-order",
+        "related-highlights-split-tie"
+      ]
     }
   ]
 }

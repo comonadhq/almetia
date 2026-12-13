@@ -683,7 +683,7 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
     }
   });
 
-  test("preserves exact winners when SQL candidate limits split 31-row FTS or vector ties across UUID orders [criterion:BUG-172-1] [control:hybrid-search-tie-order]", async () => {
+  test("preserves exact winners when SQL candidate limits split 31-row FTS or vector ties across UUID orders [criterion:BUG-172-1] [control:hybrid-search-split-tie]", async () => {
     for (const [caseIndex, exactChunkId] of [
       "ffffffff-ffff-4fff-8fff-fffffffffff1",
       "00000000-0000-4000-8000-000000000001",
