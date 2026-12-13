@@ -386,4 +386,92 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
       Reflect.set(window, "matchMedia", originalMatchMedia);
     }
   });
+
+  test("transfers focus cleanly when scroll convergence unmounts a focused divergence action", async () => {
+    const user = userEvent.setup();
+
+    function ConvergenceHarness({
+      currentProgress,
+      isDiverged,
+    }: {
+      readonly currentProgress: number;
+      readonly isDiverged: boolean;
+    }) {
+      return (
+        <Collapsible open onOpenChange={() => {}}>
+          <ReaderStickyDock
+            backLink={<a href="/inbox">Back to Inbox</a>}
+            readingStatus="inbox"
+            brainStatus="none"
+            busyTriage={false}
+            busyRefresh={false}
+            canRefreshCopy={false}
+            inspectorOpen
+            preferences={READER_PREFERENCES}
+            currentProgress={currentProgress}
+            savedProgress={0.6}
+            scrollable
+            isDiverged={isDiverged}
+            canMoveResumeHere={isDiverged}
+            findOpen={false}
+            findQuery=""
+            findMatchCount={0}
+            activeMatchIndex={0}
+            findFocusSeq={0}
+            onTriageChange={() => {}}
+            onPromoteEvergreen={() => {}}
+            onRefreshCopy={() => {}}
+            onJumpToSaved={() => {}}
+            onSetSavedHere={() => {}}
+            onFindRequest={() => {}}
+            onFindOpenChange={() => {}}
+            onFindQueryChange={() => {}}
+            onFindPrevious={() => {}}
+            onFindNext={() => {}}
+            onFindClose={() => {}}
+          />
+        </Collapsible>
+      );
+    }
+
+    const view = render(
+      <ConvergenceHarness currentProgress={0.54} isDiverged />,
+    );
+    const findBtn = screen.getByRole("button", { name: "Find in Document" });
+    const setHereBtn = screen.getByRole("button", {
+      name: "Set here (54% saved reading position)",
+    });
+    setHereBtn.focus();
+    expect(document.activeElement).toBe(setHereBtn);
+
+    view.rerender(
+      <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
+    );
+    expect(document.activeElement).toBe(findBtn);
+
+    const controlsToggle = screen.getByRole("button", { name: "Controls" });
+    await user.click(controlsToggle);
+    expect(controlsToggle.getAttribute("aria-expanded")).toBe("false");
+
+    view.rerender(<ConvergenceHarness currentProgress={0.54} isDiverged />);
+    const setHereCollapsed = screen.getByRole("button", {
+      name: "Set here (54% saved reading position)",
+    });
+    setHereCollapsed.focus();
+    expect(document.activeElement).toBe(setHereCollapsed);
+
+    view.rerender(
+      <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
+    );
+    expect(document.activeElement).toBe(controlsToggle);
+
+    await user.click(controlsToggle);
+    view.rerender(<ConvergenceHarness currentProgress={0.54} isDiverged />);
+    const laterBtn = screen.getByRole("button", { name: "Later" });
+    laterBtn.focus();
+    view.rerender(
+      <ConvergenceHarness currentProgress={0.59} isDiverged={false} />,
+    );
+    expect(document.activeElement).toBe(laterBtn);
+  });
 });

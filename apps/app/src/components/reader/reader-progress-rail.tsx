@@ -10,7 +10,12 @@ import {
   TooltipTrigger,
 } from "@almetia/ui";
 import { BookmarkCheck, Pin } from "lucide-react";
+import type * as React from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { toProgressPercent } from "./reader-dual-progress";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function ReaderDualProgress({
   currentProgress,
@@ -36,6 +41,33 @@ export function ReaderDualProgress({
   const currentPercent = toProgressPercent(currentProgress);
   const savedPercent = toProgressPercent(savedProgress);
   const showSavedMarker = scrollable && savedPercent > 0;
+  const focusedDivergenceNodeRef = useRef<HTMLElement | null>(null);
+
+  const handleDivergenceFocus = (event: React.FocusEvent<HTMLElement>) => {
+    focusedDivergenceNodeRef.current = event.currentTarget;
+  };
+
+  const handleDivergenceBlur = (event: React.FocusEvent<HTMLElement>) => {
+    if (
+      focusedDivergenceNodeRef.current === event.currentTarget &&
+      event.currentTarget.isConnected
+    ) {
+      focusedDivergenceNodeRef.current = null;
+    }
+  };
+
+  useIsomorphicLayoutEffect(() => {
+    const focused = focusedDivergenceNodeRef.current;
+    if (focused !== null && !focused.isConnected) {
+      focusedDivergenceNodeRef.current = null;
+      if (
+        document.activeElement === document.body ||
+        document.activeElement === null
+      ) {
+        onReturnFocus?.();
+      }
+    }
+  }, [canMoveResumeHere, isDiverged, onReturnFocus, showSavedMarker]);
 
   return (
     <div
@@ -69,6 +101,8 @@ export function ReaderDualProgress({
                   size="sm"
                   variant="ghost"
                   className="h-6 gap-1 rounded-full bg-evergreen-surface px-2 text-xs font-medium text-evergreen hover:bg-evergreen/15"
+                  onFocus={handleDivergenceFocus}
+                  onBlur={handleDivergenceBlur}
                   onClick={() => {
                     onJumpToSaved();
                     onReturnFocus?.();
@@ -90,6 +124,8 @@ export function ReaderDualProgress({
                     size="sm"
                     variant="ghost"
                     className="h-6 gap-1 rounded-full bg-gray-alpha-100 px-2 text-xs font-medium text-foreground hover:bg-gray-alpha-200"
+                    onFocus={handleDivergenceFocus}
+                    onBlur={handleDivergenceBlur}
                     onClick={() => {
                       onSetSavedHere();
                       onReturnFocus?.();
@@ -155,6 +191,8 @@ export function ReaderDualProgress({
                   left: `clamp(10px, ${savedPercent}%, calc(100% - 10px))`,
                 }}
                 className="group absolute top-1/2 z-20 flex size-5 min-w-0 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onFocus={handleDivergenceFocus}
+                onBlur={handleDivergenceBlur}
                 onClick={() => {
                   onJumpToSaved();
                   onReturnFocus?.();
