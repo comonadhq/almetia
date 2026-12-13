@@ -82,7 +82,8 @@
       "controls": [
         "daily-quote-idempotent",
         "daily-quote-concurrency-delete",
-        "daily-quote-delayed-pin-race"
+        "daily-quote-delayed-pin-race",
+        "daily-quote-observed-at-order"
       ]
     },
     {

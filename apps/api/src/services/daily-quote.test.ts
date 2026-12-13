@@ -760,4 +760,71 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
       expect(westwardPin.value?.subject).toEqual({ kind: "note", noteId });
     }
   });
+
+  test("linearizes observedAt across concurrent Pin, Clear, quote reads, and Today summaries [criterion:QOTD-CONC-2] [control:daily-quote-observed-at-order]", async () => {
+    const hlId = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      sessionClaimsForPrincipal(principalA),
+      async (tx) => {
+        await tx
+          .update(spaces)
+          .set({
+            settings: {
+              digest: { enabled: false, timezone: "UTC" },
+            },
+          })
+          .where(eq(spaces.id, spaceA));
+        await tx.insert(highlights).values({
+          id: hlId,
+          spaceId: spaceA,
+          documentId: null,
+          text: "Highlight for concurrent observedAt linearizability.",
+          provenance: "verified",
+          contentHash: `qotd-obs-hl-${hlId}`,
+        });
+      },
+    );
+
+    const now = new Date("2026-12-16T12:00:00.000Z");
+    for (let round = 0; round < 15; round += 1) {
+      await clearTodayQuote(spaceDb, principalA);
+      const [pinRes, quoteRes, summaryRes] = await Promise.all([
+        pinTodayQuote(
+          spaceDb,
+          principalA,
+          { kind: "highlight", highlightId: hlId },
+          now,
+        ),
+        fetchTodayQuote(spaceDb, principalA, now),
+        fetchTodaySummary(spaceDb, principalA, now),
+      ]);
+      expect(pinRes.kind).toBe("ok");
+      if (pinRes.kind !== "ok") {
+        throw new Error("Expected pinTodayQuote to succeed");
+      }
+      expect(
+        compareQuoteObservedAt(quoteRes.observedAt, pinRes.observedAt),
+      ).toBe(quoteRes.quote === null ? -1 : 1);
+      expect(
+        compareQuoteObservedAt(summaryRes.quoteObservedAt, pinRes.observedAt),
+      ).toBe(summaryRes.quoteOfTheDay === null ? -1 : 1);
+
+      const [clearRes, quoteAfterClear, summaryAfterClear] = await Promise.all([
+        clearTodayQuote(spaceDb, principalA),
+        fetchTodayQuote(spaceDb, principalA, now),
+        fetchTodaySummary(spaceDb, principalA, now),
+      ]);
+      expect(clearRes.cleared).toBe(true);
+      expect(
+        compareQuoteObservedAt(quoteAfterClear.observedAt, clearRes.observedAt),
+      ).toBe(quoteAfterClear.quote === null ? 1 : -1);
+      expect(
+        compareQuoteObservedAt(
+          summaryAfterClear.quoteObservedAt,
+          clearRes.observedAt,
+        ),
+      ).toBe(summaryAfterClear.quoteOfTheDay === null ? 1 : -1);
+    }
+  });
 });

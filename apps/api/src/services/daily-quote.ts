@@ -36,6 +36,30 @@ export type PinTodayQuoteOutcome =
 
 const DB_CLOCK_TIMESTAMP_SQL = sql<string>`to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
+async function lockSpaceDailyQuote(
+  tx: AlmetiaDb,
+  spaceId: string,
+  mode: "shared" | "exclusive",
+): Promise<void> {
+  const lockKey = `daily_quotes:${spaceId}`;
+  switch (mode) {
+    case "exclusive":
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`,
+      );
+      return;
+    case "shared":
+      await tx.execute(
+        sql`select pg_advisory_xact_lock_shared(hashtextextended(${lockKey}, 0))`,
+      );
+      return;
+    default: {
+      const unhandled: never = mode;
+      return unhandled;
+    }
+  }
+}
+
 async function readDbClockTimestamp(tx: AlmetiaDb): Promise<string> {
   const rows = await tx.execute<{ readonly observed_at: string }>(
     sql`select ${DB_CLOCK_TIMESTAMP_SQL} as observed_at`,
@@ -183,6 +207,7 @@ export async function loadActiveTodayQuote(
   spaceId: string,
   now: Date,
 ): Promise<{ readonly quote: TodayQuote | null; readonly observedAt: string }> {
+  await lockSpaceDailyQuote(tx, spaceId, "shared");
   const { todayDate, expiresAt, observedAt } = await loadSpaceDayWindow(
     tx,
     spaceId,
@@ -339,6 +364,7 @@ export async function pinTodayQuote(
           if (locked[0] === undefined) {
             return { kind: "not_found", message: "Highlight not found" };
           }
+          await lockSpaceDailyQuote(tx, actor.spaceId, "exclusive");
           const { todayDate, expiresAt } = await loadSpaceDayWindow(
             tx,
             actor.spaceId,
@@ -409,6 +435,7 @@ export async function pinTodayQuote(
           if (locked[0] === undefined) {
             return { kind: "not_found", message: "Evergreen Note not found" };
           }
+          await lockSpaceDailyQuote(tx, actor.spaceId, "exclusive");
           const { todayDate, expiresAt } = await loadSpaceDayWindow(
             tx,
             actor.spaceId,
@@ -481,6 +508,7 @@ export async function clearTodayQuote(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
+      await lockSpaceDailyQuote(tx, actor.spaceId, "exclusive");
       const predicates = [eq(dailyQuotes.spaceId, actor.spaceId)];
       if (input.expectedPinnedDate !== undefined) {
         predicates.push(eq(dailyQuotes.pinnedDate, input.expectedPinnedDate));
