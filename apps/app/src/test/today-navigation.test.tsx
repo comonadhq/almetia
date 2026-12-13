@@ -3748,4 +3748,262 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runScenario("clear-500-then-read-null");
     await runScenario("focus-outside-quote");
   });
+
+  test("Today restores Quote focus across online refresh only when the reader did not move focus elsewhere [criterion:QOTD-A11Y-3] [control:daily-quote-today-online-refresh-focus]", async () => {
+    const { Toaster, toast } = await import("@almetia/ui");
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for Today online refresh focus preservation.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+
+    const runScenario = async (
+      scenario:
+        | "same-pin-then-read-null-then-clear-500"
+        | "same-pin-then-clear-500-then-read-null"
+        | "empty-online-refresh-keeps-moved-focus"
+        | "empty-online-refresh-unmoved-focus-returns-to-review",
+    ) => {
+      toast.dismiss();
+      const user = userEvent.setup();
+      let summaryCalls = 0;
+      let focusStarted = false;
+      let clearCalls = 0;
+      const focusDeferred = createDeferred<Response>();
+      const clearDeferred = createDeferred<Response>();
+      const onlineRefreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCalls += 1;
+          if (summaryCalls === 1) {
+            return trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+              }),
+            );
+          }
+          return onlineRefreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.quote")) {
+          focusStarted = true;
+          return focusDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return clearDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      render(
+        <>
+          <a href="/settings">Open Settings</a>
+          <TodayPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(
+        "Highlight for Today online refresh focus preservation.",
+      );
+
+      const clearButton = screen.getByRole("button", {
+        name: "Clear Quote of the Day",
+      });
+
+      if (
+        scenario === "same-pin-then-read-null-then-clear-500" ||
+        scenario === "same-pin-then-clear-500-then-read-null"
+      ) {
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        await waitFor(() => {
+          expect(focusStarted).toBe(true);
+        });
+
+        clearButton.focus();
+        await user.keyboard("{Enter}");
+        await waitFor(() => {
+          expect(clearCalls).toBe(1);
+        });
+
+        await act(async () => {
+          window.dispatchEvent(new Event("online"));
+        });
+        await waitFor(() => {
+          expect(summaryCalls).toBe(2);
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+
+        await act(async () => {
+          onlineRefreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:01.000000Z",
+              }),
+            ),
+          );
+        });
+
+        await waitFor(() => {
+          expect(document.activeElement).toBe(
+            screen.getByRole("button", {
+              name: "Clearing... Quote of the Day",
+            }),
+          );
+        });
+
+        const clearErrorResponse = new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Clear failed after online refresh.",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          },
+        );
+
+        if (scenario === "same-pin-then-read-null-then-clear-500") {
+          await act(async () => {
+            focusDeferred.resolve(
+              trpcOk({
+                quote: null,
+                observedAt: "2026-12-13T10:00:03.000000Z",
+              }),
+            );
+          });
+          await act(async () => {
+            clearDeferred.resolve(clearErrorResponse);
+          });
+        } else {
+          await act(async () => {
+            clearDeferred.resolve(clearErrorResponse);
+          });
+          await waitFor(() => {
+            expect(document.activeElement).toBe(
+              screen.getByRole("button", { name: "Clear Quote of the Day" }),
+            );
+          });
+          await act(async () => {
+            focusDeferred.resolve(
+              trpcOk({
+                quote: null,
+                observedAt: "2026-12-13T10:00:03.000000Z",
+              }),
+            );
+          });
+        }
+
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+          expect(document.activeElement?.id).toBe("today-review-heading");
+        });
+      } else {
+        clearButton.focus();
+        expect(document.activeElement).toBe(clearButton);
+
+        await act(async () => {
+          window.dispatchEvent(new Event("online"));
+        });
+        await waitFor(() => {
+          expect(summaryCalls).toBe(2);
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+
+        const settingsLink = screen.getByRole("link", {
+          name: "Open Settings",
+        });
+        if (scenario === "empty-online-refresh-keeps-moved-focus") {
+          settingsLink.focus();
+          expect(document.activeElement).toBe(settingsLink);
+        }
+
+        await act(async () => {
+          onlineRefreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: null,
+                quoteObservedAt: "2026-12-13T10:00:01.000000Z",
+              }),
+            ),
+          );
+        });
+
+        await screen.findByRole("heading", { name: "Due for Review" });
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+        if (scenario === "empty-online-refresh-keeps-moved-focus") {
+          expect(document.activeElement).toBe(settingsLink);
+        } else {
+          expect(document.activeElement?.id).toBe("today-review-heading");
+        }
+      }
+
+      toast.dismiss();
+      cleanup();
+    };
+
+    await runScenario("same-pin-then-read-null-then-clear-500");
+    await runScenario("same-pin-then-clear-500-then-read-null");
+    await runScenario("empty-online-refresh-keeps-moved-focus");
+    await runScenario("empty-online-refresh-unmoved-focus-returns-to-review");
+  });
 });

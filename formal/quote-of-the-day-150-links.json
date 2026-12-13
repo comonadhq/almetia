@@ -162,6 +162,7 @@
         "daily-quote-today-ui",
         "daily-quote-today-refresh-race",
         "daily-quote-today-clear-error-focus",
+        "daily-quote-today-online-refresh-focus",
         "daily-quote-e2e"
       ]
     },

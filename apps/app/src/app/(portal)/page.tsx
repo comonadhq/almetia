@@ -677,14 +677,42 @@ async function readQueuedOfflineReviewEvents(): Promise<{
 const QUOTE_MIDNIGHT_MAX_STEP_MS = 60_000;
 const QUOTE_SKEW_RECHECK_DELAY_MS = 5_000;
 
-function isFocusInsideQuoteSection(): boolean {
+type TodayQuoteFocusTarget = "clear" | "link";
+
+type PendingQuoteRefreshFocus =
+  | {
+      readonly kind: "restore-quote";
+      readonly target: TodayQuoteFocusTarget;
+    }
+  | { readonly kind: "review-heading" };
+
+function readQuoteFocusTarget(): TodayQuoteFocusTarget | null {
   if (typeof document === "undefined") {
-    return false;
+    return null;
+  }
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) {
+    return null;
+  }
+  if (active.closest('[aria-labelledby="today-quote-heading"]') === null) {
+    return null;
+  }
+  return active.tagName === "A" ? "link" : "clear";
+}
+
+function isFocusInsideQuoteSection(): boolean {
+  return readQuoteFocusTarget() !== null;
+}
+
+function isFocusLostToDocument(): boolean {
+  if (typeof document === "undefined") {
+    return true;
   }
   const active = document.activeElement;
   return (
-    active instanceof HTMLElement &&
-    active.closest('[aria-labelledby="today-quote-heading"]') !== null
+    active === null ||
+    active === document.body ||
+    active === document.documentElement
   );
 }
 
@@ -832,6 +860,10 @@ export default function TodayPage() {
     readonly targetQuote: TodayQuote;
   } | null>(null);
   const pendingClearFocusRef = useRef(false);
+  const loadingQuoteFocusTargetRef = useRef<TodayQuoteFocusTarget | null>(null);
+  const pendingQuoteRefreshFocusRef = useRef<PendingQuoteRefreshFocus | null>(
+    null,
+  );
   const [clearingQuote, setClearingQuote] = useState(false);
   const [quoteClearError, setQuoteClearError] = useState<string | null>(null);
   const [quoteStatusMessage, setQuoteStatusMessage] = useState<string | null>(
@@ -1077,7 +1109,9 @@ export default function TodayPage() {
       const clearEpochAtStart = quoteClearEpochRef.current;
       const startedAtMs = Date.now();
       const includeOfflineQueue = options?.includeOfflineQueue ?? true;
-      const focusWasInQuote = isFocusInsideQuoteSection();
+      if (latestSummaryViewRef.current.kind === "ready") {
+        loadingQuoteFocusTargetRef.current = readQuoteFocusTarget();
+      }
       latestSummaryViewRef.current = { kind: "loading" };
       setSummaryState({ kind: "loading" });
       try {
@@ -1159,8 +1193,15 @@ export default function TodayPage() {
               pendingClearFocusRef.current = false;
             }
           }
-          if (focusWasInQuote && resolvedQuote === null) {
-            pendingClearFocusRef.current = true;
+          const priorQuoteFocus = loadingQuoteFocusTargetRef.current;
+          loadingQuoteFocusTargetRef.current = null;
+          if (priorQuoteFocus !== null && isFocusLostToDocument()) {
+            pendingQuoteRefreshFocusRef.current =
+              resolvedQuote === null
+                ? { kind: "review-heading" }
+                : { kind: "restore-quote", target: priorQuoteFocus };
+          } else {
+            pendingQuoteRefreshFocusRef.current = null;
           }
           const nextData = { ...normalized, quoteOfTheDay: resolvedQuote };
           const lastClearError = lastClearErrorRef.current;
@@ -1204,6 +1245,8 @@ export default function TodayPage() {
           scopeEpochAtStart === quoteScopeEpochRef.current
         ) {
           pendingClearFocusRef.current = false;
+          loadingQuoteFocusTargetRef.current = null;
+          pendingQuoteRefreshFocusRef.current = null;
           latestSummaryViewRef.current = { kind: "error" };
           setSummaryState({
             kind: "error",
@@ -1594,15 +1637,46 @@ export default function TodayPage() {
   }, [dismissQuoteToast, refreshAll]);
 
   useEffect(() => {
-    if (
-      summaryState.kind === "ready" &&
-      pendingClearFocusRef.current &&
-      reviewHeadingRef.current !== null
-    ) {
-      pendingClearFocusRef.current = false;
-      reviewHeadingRef.current.focus();
+    if (summaryState.kind !== "ready") {
+      return;
     }
-  }, [summaryState.kind]);
+    if (pendingClearFocusRef.current && reviewHeadingRef.current !== null) {
+      pendingClearFocusRef.current = false;
+      pendingQuoteRefreshFocusRef.current = null;
+      reviewHeadingRef.current.focus();
+      return;
+    }
+    const pendingRefreshFocus = pendingQuoteRefreshFocusRef.current;
+    if (pendingRefreshFocus === null) {
+      return;
+    }
+    pendingQuoteRefreshFocusRef.current = null;
+    if (!isFocusLostToDocument()) {
+      return;
+    }
+    switch (pendingRefreshFocus.kind) {
+      case "review-heading":
+        reviewHeadingRef.current?.focus();
+        return;
+      case "restore-quote": {
+        const selector =
+          pendingRefreshFocus.target === "link"
+            ? '[aria-labelledby="today-quote-heading"] a'
+            : '[aria-labelledby="today-quote-heading"] button';
+        const targetEl = document.querySelector<HTMLElement>(selector);
+        if (targetEl !== null) {
+          targetEl.focus();
+        } else {
+          reviewHeadingRef.current?.focus();
+        }
+        return;
+      }
+      default: {
+        const unhandled: never = pendingRefreshFocus;
+        return unhandled;
+      }
+    }
+  }, [summaryState]);
 
   useEffect(() => {
     return subscribeOfflineStoreClear(() => {
@@ -1614,6 +1688,8 @@ export default function TodayPage() {
       lastAppliedQuoteRef.current = null;
       lastQuoteOverrideRef.current = null;
       bufferedQuoteRecheckRef.current = null;
+      loadingQuoteFocusTargetRef.current = null;
+      pendingQuoteRefreshFocusRef.current = null;
       void loadToday({ includeOfflineQueue: false });
     });
   }, [loadToday]);
