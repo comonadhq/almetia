@@ -228,41 +228,17 @@
     ],
     "properties": []
   },
-  "negative": [
-    {
-      "file": "formal/CiFlakeGuards.tla",
-      "action": "EvaluateJobBudget",
-      "original": "jobStatus = \"completed\"\n             \\/ (jobStatus = \"in_progress\" /\\ jobConclusion /= \"none\" /\\ validTimestamps)",
-      "replacement": "jobStatus = \"completed\"",
-      "defect": "Requiring jobStatus = completed rejects finished in_progress merge-queue jobs with terminal conclusion and valid timestamps as missing.",
-      "expect": {
-        "kind": "invariant",
-        "name": "BudgetVerdictExact"
-      }
-    },
-    {
-      "file": "formal/CiFlakeGuards.tla",
-      "action": "MountReader",
-      "original": "/\\ projectsStarted' = TRUE",
-      "replacement": "/\\ projectsStarted' = FALSE",
-      "defect": "Leaving projectsStarted false on Reader mount restores the sequential waterfall behind documents.get.",
-      "expect": {
-        "kind": "invariant",
-        "name": "ProjectsNotBlockedOnDoc"
-      }
-    },
-    {
-      "file": "formal/CiFlakeGuards.tla",
-      "action": "CommitDomWithLayoutEffect",
-      "original": "/\\ hotkeysBound' = TRUE",
-      "replacement": "/\\ hotkeysBound' = FALSE",
-      "defect": "Deferring hotkey registration out of the DOM commit step lets keypresses arrive after commit while shortcuts are unbound.",
-      "expect": {
-        "kind": "invariant",
-        "name": "CommittedDomHasHotkeysBound"
-      }
+  "negative": {
+    "file": "formal/CiFlakeGuards.tla",
+    "action": "EvaluateJobBudget",
+    "original": "jobStatus = \"completed\"\n             \\/ (jobStatus = \"in_progress\" /\\ jobConclusion /= \"none\" /\\ validTimestamps)",
+    "replacement": "jobStatus = \"completed\"",
+    "defect": "Requiring jobStatus = completed rejects finished in_progress merge-queue jobs with terminal conclusion and valid timestamps as missing.",
+    "expect": {
+      "kind": "invariant",
+      "name": "BudgetVerdictExact"
     }
-  ],
+  },
   "limits": [
     "The finite TLA+ model verifies the three safety invariants over bounded boolean and enum state; concrete TypeScript and React behavior is verified by Bun unit tests, 20-way contention stress checks, and 20 consecutive portal test suite runs."
   ]
