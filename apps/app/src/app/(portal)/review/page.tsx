@@ -894,7 +894,6 @@ function DailyReviewWorkspace() {
 
   const mountedRef = useRef(true);
   const offlineModeRef = useRef(false);
-  const ownerIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const activeLoadSeqRef = useRef<number | null>(null);
   const deferredScopeLoadRef = useRef<DeferredScopeLoad>({ pending: false });
@@ -1225,7 +1224,6 @@ function DailyReviewWorkspace() {
           }
         }
         draftOwnerScopeRef.current = nextDraftOwnerScope;
-        ownerIdRef.current = resolvedOwnerId;
         setSpaceId(resolvedSpaceId);
         setOwnerId(resolvedOwnerId);
 
@@ -1350,7 +1348,6 @@ function DailyReviewWorkspace() {
     activeLoadSeqRef.current = null;
     deferredScopeLoadRef.current = { pending: false };
     draftOwnerScopeRef.current = null;
-    ownerIdRef.current = null;
     savingReflectKeysRef.current.clear();
     pendingSubmissionsRef.current = 0;
     submittingRef.current = false;
@@ -1743,78 +1740,25 @@ function DailyReviewWorkspace() {
         await pinTodayQuote(client, targetSubject);
       }
       if (
+        !mountedRef.current ||
         reqSeq !== pinSeqRef.current ||
-        storeGeneration !== getOfflineStoreGeneration()
+        storeGeneration !== getOfflineStoreGeneration() ||
+        (expectedScope !== null && draftOwnerScopeRef.current !== expectedScope)
       ) {
-        return;
-      }
-      const scopeRecovered =
-        expectedScope === null && draftOwnerScopeRef.current !== null;
-      if (!scopeRecovered && draftOwnerScopeRef.current !== expectedScope) {
         return;
       }
       quoteEpochRef.current += 1;
       bufferedQuoteReadRef.current = null;
-      if (scopeRecovered) {
-        const refreshedReadSeq = ++quoteReadSeqRef.current;
-        const refreshedScope = draftOwnerScopeRef.current;
-        try {
-          const refreshed = await fetchTodayQuote(
-            createApiClient({ expectedOwnerId: ownerIdRef.current }),
-          );
-          if (
-            !mountedRef.current ||
-            reqSeq !== pinSeqRef.current ||
-            refreshedReadSeq !== quoteReadSeqRef.current ||
-            storeGeneration !== getOfflineStoreGeneration() ||
-            draftOwnerScopeRef.current !== refreshedScope
-          ) {
-            return;
-          }
-          const nextSubject = refreshed.quote?.subject ?? null;
-          setPinnedQuoteSubject(nextSubject);
-          setPinError(null);
-          const matchesExpected = wasPinned
-            ? nextSubject === null
-            : nextSubject !== null &&
-              isSameLearningSubject(nextSubject, targetSubject);
-          if (matchesExpected) {
-            toast.success(
-              wasPinned
-                ? "Cleared Quote of the Day."
-                : "Pinned as Quote of the Day.",
-            );
-          }
-        } catch (refreshErr) {
-          if (
-            !mountedRef.current ||
-            reqSeq !== pinSeqRef.current ||
-            refreshedReadSeq !== quoteReadSeqRef.current ||
-            storeGeneration !== getOfflineStoreGeneration() ||
-            draftOwnerScopeRef.current !== refreshedScope ||
-            offlineModeRef.current
-          ) {
-            return;
-          }
-          const refreshMessage =
-            refreshErr instanceof Error
-              ? refreshErr.message
-              : "Could not load Quote of the Day.";
-          setPinError(refreshMessage);
-        }
-        return;
-      }
       setPinnedQuoteSubject(wasPinned ? null : targetSubject);
       toast.success(
         wasPinned ? "Cleared Quote of the Day." : "Pinned as Quote of the Day.",
       );
     } catch (err) {
-      const scopeRecovered =
-        expectedScope === null && draftOwnerScopeRef.current !== null;
       if (
+        !mountedRef.current ||
         reqSeq !== pinSeqRef.current ||
         storeGeneration !== getOfflineStoreGeneration() ||
-        (!scopeRecovered && draftOwnerScopeRef.current !== expectedScope)
+        (expectedScope !== null && draftOwnerScopeRef.current !== expectedScope)
       ) {
         return;
       }
@@ -1843,17 +1787,6 @@ function DailyReviewWorkspace() {
       if (reqSeq === pinSeqRef.current) {
         pinInFlightRef.current = false;
         setPinBusy(false);
-        const buffered = bufferedQuoteReadRef.current;
-        bufferedQuoteReadRef.current = null;
-        if (
-          buffered !== null &&
-          mountedRef.current &&
-          buffered.storeGeneration === getOfflineStoreGeneration() &&
-          buffered.readSeq === quoteReadSeqRef.current &&
-          buffered.epochAtStart === quoteEpochRef.current
-        ) {
-          setPinnedQuoteSubject(buffered.subject);
-        }
       }
     }
   }, [current, offlineMode, ownerId, pinnedQuoteSubject]);

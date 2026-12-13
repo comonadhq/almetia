@@ -4115,6 +4115,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         mode === "clear"
           ? { kind: "highlight", highlightId: HIGHLIGHT_1 }
           : null;
+      let failNextQuotes = false;
       const deferredWrite = mode === "pin" ? deferredPin : deferredClear;
 
       const mocked = async (input: string | URL | Request) => {
@@ -4156,6 +4157,20 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
           return trpcOk({ projects: [] });
         }
         if (url.includes("/trpc/today.quote")) {
+          if (failNextQuotes) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Follow-up quote read failed",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
           return trpcOk(makeQuoteBody(serverPinned));
         }
         if (url.includes("/trpc/today.pinQuote")) {
@@ -4208,6 +4223,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         expect(spaceMeCalls).toBe(2);
       });
 
+      failNextQuotes = true;
       serverPinned =
         mode === "pin" ? { kind: "highlight", highlightId: HIGHLIGHT_1 } : null;
       await act(async () => {
@@ -4245,6 +4261,13 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         });
         expect(clearCalls).toBe(1);
       }
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Follow-up quote read failed",
+        );
+      });
     };
 
     try {
