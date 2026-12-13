@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { YouTubeTranscriptCard } from "@/components/reader/youtube-transcript-card";
 import { cleanup, render, screen, userEvent, waitFor } from "./setup";
+
+const { YouTubeTranscriptCard } =
+  await import("@/components/reader/youtube-transcript-card");
 
 afterEach(cleanup);
 

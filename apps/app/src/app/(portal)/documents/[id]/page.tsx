@@ -373,76 +373,26 @@ function DocumentProjectsCard({
   documentId,
   assignedProjectIds,
   assignedProjectSummaries,
+  projects,
+  suggestions,
+  loading,
+  onRemoveSuggestion,
   onMembershipChanged,
 }: {
   readonly documentId: string;
   readonly assignedProjectIds: readonly string[];
   readonly assignedProjectSummaries: readonly DocumentAssignedProject[];
+  readonly projects: readonly ProjectSummary[];
+  readonly suggestions: readonly ProjectRoutingSuggestion[];
+  readonly loading: boolean;
+  readonly onRemoveSuggestion: (projectId: string) => void;
   readonly onMembershipChanged: () => Promise<void>;
 }) {
-  const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
-  const [suggestions, setSuggestions] = useState<
-    readonly ProjectRoutingSuggestion[]
-  >([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [busySuggestionProjectId, setBusySuggestionProjectId] = useState<
     string | null
   >(null);
-  const [guard] = useState(() => createLatestRequestGuard<string>(documentId));
-
-  const loadProjects = useCallback(
-    async (targetDocumentId: string) => {
-      const token = guard.begin(targetDocumentId);
-      if (!guard.isCurrent(token, targetDocumentId)) {
-        return;
-      }
-      setLoading(true);
-      try {
-        const client = createApiClient();
-        const [projectsRes, suggestionsRes] = await Promise.allSettled([
-          listProjects(client, {
-            status: "active",
-            limit: 100,
-          }),
-          suggestProjectsForItem(client, {
-            documentId: targetDocumentId,
-            limit: 3,
-          }),
-        ]);
-        if (!guard.isCurrent(token, targetDocumentId)) {
-          return;
-        }
-        setProjects(
-          projectsRes.status === "fulfilled" ? projectsRes.value.projects : [],
-        );
-        setSuggestions(
-          suggestionsRes.status === "fulfilled"
-            ? suggestionsRes.value.suggestions
-            : [],
-        );
-      } catch {
-        if (guard.isCurrent(token, targetDocumentId)) {
-          setProjects([]);
-          setSuggestions([]);
-        }
-      } finally {
-        setLoading((prev) =>
-          guard.isCurrent(token, targetDocumentId) ? false : prev,
-        );
-      }
-    },
-    [guard],
-  );
-
-  useEffect(() => {
-    guard.setActiveView(documentId);
-    void loadProjects(documentId);
-    return () => {
-      guard.invalidate();
-    };
-  }, [documentId, guard, loadProjects]);
 
   const assignedById = new Map<string, DocumentAssignedProject>();
   for (const project of assignedProjectSummaries) {
@@ -522,7 +472,7 @@ function DocumentProjectsCard({
         projectId,
         items: [{ kind: "document", documentId }],
       });
-      setSuggestions((prev) => prev.filter((s) => s.projectId !== projectId));
+      onRemoveSuggestion(projectId);
       toast.success("Document added to Project.");
       await onMembershipChanged();
     } catch (err) {
@@ -541,7 +491,7 @@ function DocumentProjectsCard({
     try {
       const client = createApiClient();
       await dismissProjectSuggestion(client, { projectId, documentId });
-      setSuggestions((prev) => prev.filter((s) => s.projectId !== projectId));
+      onRemoveSuggestion(projectId);
       toast.success("Suggestion dismissed.");
     } catch (err) {
       toast.error(
@@ -707,6 +657,16 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<string>(documentId),
   );
+  const [projectsGuard] = useState(() =>
+    createLatestRequestGuard<string>(documentId),
+  );
+  const [activeProjects, setActiveProjects] = useState<
+    readonly ProjectSummary[]
+  >([]);
+  const [projectSuggestions, setProjectSuggestions] = useState<
+    readonly ProjectRoutingSuggestion[]
+  >([]);
+  const [projectsLoading, setProjectsLoading] = useState(validDocumentId);
 
   const detail =
     loadState.kind === "ready" && loadState.documentId === documentId
@@ -780,13 +740,71 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     [loadDocument],
   );
 
+  const loadProjects = useCallback(async () => {
+    if (!validDocumentId) {
+      setActiveProjects([]);
+      setProjectSuggestions([]);
+      setProjectsLoading(false);
+      return;
+    }
+    const token = projectsGuard.begin(documentId);
+    if (!projectsGuard.isCurrent(token, documentId)) {
+      return;
+    }
+    setActiveProjects([]);
+    setProjectSuggestions([]);
+    setProjectsLoading(true);
+    try {
+      const client = createApiClient();
+      const [projectsRes, suggestionsRes] = await Promise.allSettled([
+        listProjects(client, {
+          status: "active",
+          limit: 100,
+        }),
+        suggestProjectsForItem(client, {
+          documentId,
+          limit: 3,
+        }),
+      ]);
+      if (!projectsGuard.isCurrent(token, documentId)) {
+        return;
+      }
+      setActiveProjects(
+        projectsRes.status === "fulfilled" ? projectsRes.value.projects : [],
+      );
+      setProjectSuggestions(
+        suggestionsRes.status === "fulfilled"
+          ? suggestionsRes.value.suggestions
+          : [],
+      );
+    } catch {
+      if (projectsGuard.isCurrent(token, documentId)) {
+        setActiveProjects([]);
+        setProjectSuggestions([]);
+      }
+    } finally {
+      setProjectsLoading((prev) =>
+        projectsGuard.isCurrent(token, documentId) ? false : prev,
+      );
+    }
+  }, [documentId, projectsGuard, validDocumentId]);
+
+  const removeProjectSuggestion = useCallback((projectId: string) => {
+    setProjectSuggestions((prev) =>
+      prev.filter((suggestion) => suggestion.projectId !== projectId),
+    );
+  }, []);
+
   useEffect(() => {
     requestGuard.setActiveView(documentId);
+    projectsGuard.setActiveView(documentId);
     void loadDocument();
+    void loadProjects();
     return () => {
       requestGuard.invalidate();
+      projectsGuard.invalidate();
     };
-  }, [documentId, loadDocument, requestGuard]);
+  }, [documentId, loadDocument, loadProjects, projectsGuard, requestGuard]);
 
   const projection = useMemo(() => {
     if (detail?.snapshot === null || detail?.snapshot === undefined) {
@@ -1172,7 +1190,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
           title="Could not load Document"
           message={loadState.message}
           retryLabel="Retry Document"
-          onRetry={() => void loadDocument()}
+          onRetry={() => {
+            void loadDocument();
+            void loadProjects();
+          }}
         />
       ) : (
         <div
@@ -1309,6 +1330,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 documentId={loadState.detail.document.id}
                 assignedProjectIds={loadState.detail.projectIds}
                 assignedProjectSummaries={loadState.detail.projects}
+                projects={activeProjects}
+                suggestions={projectSuggestions}
+                loading={projectsLoading}
+                onRemoveSuggestion={removeProjectSuggestion}
                 onMembershipChanged={reloadInBackground}
               />
 

@@ -91,7 +91,7 @@ afterEach(() => {
 });
 
 describe("B07 portal M2 regression guards", () => {
-  test("Reader classifies existing Project membership past project 25 without dropping Remove control", async () => {
+  test("Reader classifies existing Project membership past project 25 without dropping Remove control [control:reader-project-26-membership]", async () => {
     const docId = "30000000-0000-4000-8000-000000000001";
     const projects = Array.from({ length: 30 }, (_, idx) =>
       makeProjectSummary(idx + 1),
@@ -131,6 +131,191 @@ describe("B07 portal M2 regression guards", () => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects });
       }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    await screen.findByText("Project 26");
+    expect(
+      screen.getByRole("button", { name: "Remove from Project 26" }),
+    ).toBeTruthy();
+  });
+
+  test("Reader retries active Projects when recovering from a transient Document load error [control:reader-retry-reloads-projects]", async () => {
+    const user = userEvent.setup();
+    const docId = "30000000-0000-4000-8000-000000000003";
+    const project1 = makeProjectSummary(1);
+    let outage = true;
+    let projectsListCalls = 0;
+
+    testNavigation.params = { id: docId };
+    testNavigation.pathname = `/documents/${docId}`;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        projectsListCalls += 1;
+      }
+      if (outage) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Temporary upstream outage",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: docId,
+            spaceId: "20000000-0000-4000-8000-000000000001",
+            kind: "web",
+            title: "Recovered Reader Doc",
+            author: null,
+            canonicalUrl: "https://almetia.com/recovered",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: null,
+          highlights: [],
+          projectIds: [project1.id],
+        });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [project1] });
+      }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    await screen.findByText("Could not load Document");
+    expect(projectsListCalls).toBe(1);
+
+    outage = false;
+    await user.click(screen.getByRole("button", { name: "Retry Document" }));
+
+    await screen.findByText("Project 1");
+    expect(projectsListCalls).toBe(2);
+    expect(
+      screen.getByRole("button", { name: "Remove from Project 1" }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No active Projects yet/i)).toBeNull();
+  });
+
+  test("Retry Document clears stale Project suggestions before retry requests settle [control:reader-retry-clears-stale-suggestions]", async () => {
+    const user = userEvent.setup();
+    const docId = "30000000-0000-4000-8000-000000000004";
+    const project1 = makeProjectSummary(1);
+    const project2 = makeProjectSummary(2);
+    const initialDoc = createDeferred<Response>();
+    const retryProjectsList = createDeferred<Response>();
+    let docCalls = 0;
+    let projectsListCalls = 0;
+    let suggestCalls = 0;
+    let dismissCalls = 0;
+
+    testNavigation.params = { id: docId };
+    testNavigation.pathname = `/documents/${docId}`;
+
+    const suggestion = {
+      projectId: project2.id,
+      projectName: project2.name,
+      score: 0.91,
+      matchMode: "hybrid" as const,
+      reasonSnippet: "Matches Project 2 scope.",
+      citedSources: [
+        {
+          kind: "project_description" as const,
+          projectId: project2.id,
+          projectName: project2.name,
+          snippet: "Matches Project 2 scope.",
+        },
+      ],
+    };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        docCalls += 1;
+        if (docCalls === 1) {
+          return initialDoc.promise;
+        }
+        return trpcOk({
+          document: {
+            id: docId,
+            spaceId: "20000000-0000-4000-8000-000000000001",
+            kind: "web",
+            title: "Retry Suggestion Doc",
+            author: null,
+            canonicalUrl: "https://almetia.com/retry-suggestion",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: null,
+          highlights: [],
+          projectIds: [project1.id],
+          projects: [
+            { id: project1.id, name: project1.name, status: "active" },
+          ],
+        });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        projectsListCalls += 1;
+        if (projectsListCalls === 1) {
+          return trpcOk({ projects: [project1, project2] });
+        }
+        return retryProjectsList.promise;
+      }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        suggestCalls += 1;
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [suggestion],
+        });
+      }
+      if (url.includes("/trpc/projects.dismissSuggestion")) {
+        dismissCalls += 1;
+        return trpcOk({
+          dismissed: true,
+          alreadyDismissed: false,
+          projectId: project2.id,
+          target: { kind: "document", documentId: docId },
+        });
+      }
       throw new Error(`Unexpected request: ${url}`);
     });
 
@@ -139,10 +324,132 @@ describe("B07 portal M2 regression guards", () => {
     render(<DocumentReaderPage />);
 
     await waitFor(() => {
-      expect(
-        screen.getByRole("button", { name: "Remove from Project 26" }),
-      ).toBeTruthy();
+      expect(projectsListCalls).toBe(1);
+      expect(suggestCalls).toBe(1);
     });
+
+    await act(async () => {
+      initialDoc.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Temporary upstream outage",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    await screen.findByText("Could not load Document");
+    await user.click(screen.getByRole("button", { name: "Retry Document" }));
+
+    await screen.findByText("Project 1");
+    await waitFor(() => {
+      expect(projectsListCalls).toBe(2);
+      expect(suggestCalls).toBe(2);
+    });
+
+    expect(
+      screen.queryAllByRole("button", { name: "Dismiss Project 2 suggestion" }),
+    ).toHaveLength(0);
+    expect(
+      screen.queryAllByRole("combobox", { name: "Assign Project" }),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      retryProjectsList.resolve(trpcOk({ projects: [project1, project2] }));
+    });
+
+    const dismissButton = await screen.findByRole("button", {
+      name: "Dismiss Project 2 suggestion",
+    });
+    await user.click(dismissButton);
+
+    await waitFor(() => {
+      expect(dismissCalls).toBe(1);
+      expect(
+        screen.queryByRole("button", { name: "Dismiss Project 2 suggestion" }),
+      ).toBeNull();
+    });
+  });
+
+  test("Reader starts loading active Projects in parallel before documents.get resolves [control:reader-projects-parallel-load]", async () => {
+    const docId = "30000000-0000-4000-8000-000000000002";
+    const projects = Array.from({ length: 30 }, (_, idx) =>
+      makeProjectSummary(idx + 1),
+    );
+    const project26 = projects[25];
+    if (project26 === undefined) {
+      throw new Error("Expected project 26");
+    }
+
+    const pendingDoc = createDeferred<Response>();
+    let projectsListCalls = 0;
+
+    testNavigation.params = { id: docId };
+    testNavigation.pathname = `/documents/${docId}`;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return pendingDoc.promise;
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        projectsListCalls += 1;
+        return trpcOk({ projects });
+      }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    await waitFor(() => {
+      expect(projectsListCalls).toBe(1);
+    });
+
+    await act(async () => {
+      pendingDoc.resolve(
+        trpcOk({
+          document: {
+            id: docId,
+            spaceId: "20000000-0000-4000-8000-000000000001",
+            kind: "web",
+            title: "Parallel Project List Reader Doc",
+            author: null,
+            canonicalUrl: "https://almetia.com/doc",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: null,
+          highlights: [],
+          projectIds: [project26.id],
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await screen.findByText("Project 26");
+    expect(
+      screen.getByRole("button", { name: "Remove from Project 26" }),
+    ).toBeTruthy();
   });
 
   test("Search drops pending results when query is cleared and Project filter changes", async () => {
@@ -834,6 +1141,15 @@ describe("B07 portal M2 regression guards", () => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: topHundredProjects });
       }
+      if (url.includes("/trpc/projects.suggestForItem")) {
+        return trpcOk({
+          target: { kind: "document", documentId: docId },
+          suggestions: [],
+        });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: docId, related: [] });
+      }
       if (url.includes("/trpc/ghostreader.related")) {
         return trpcOk({ related: [] });
       }
@@ -844,7 +1160,8 @@ describe("B07 portal M2 regression guards", () => {
       await import("../app/(portal)/documents/[id]/page");
     render(<DocumentReaderPage />);
 
-    const removeButton = await screen.findByRole("button", {
+    await screen.findByText("Project 101");
+    const removeButton = screen.getByRole("button", {
       name: "Remove from Project 101",
     });
     expect(removeButton).toBeTruthy();

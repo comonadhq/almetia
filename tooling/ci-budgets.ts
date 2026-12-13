@@ -21,6 +21,48 @@ export interface ObservedJobTiming {
   readonly durationSeconds: number;
   readonly runAttempt?: number;
   readonly startedAtMs?: number;
+  readonly completedAtMs?: number | null;
+}
+
+const TERMINAL_JOB_CONCLUSIONS = new Set([
+  "success",
+  "failure",
+  "neutral",
+  "cancelled",
+  "skipped",
+  "timed_out",
+  "action_required",
+  "stale",
+  "startup_failure",
+]);
+
+function resolveCompletedJobDurationSeconds(
+  job: ObservedJobTiming,
+): number | null {
+  if (job.status === "completed") {
+    return Number.isFinite(job.durationSeconds) && job.durationSeconds >= 0
+      ? job.durationSeconds
+      : null;
+  }
+  if (job.status !== "in_progress") {
+    return null;
+  }
+  if (
+    job.conclusion === null ||
+    !TERMINAL_JOB_CONCLUSIONS.has(job.conclusion)
+  ) {
+    return null;
+  }
+  if (
+    typeof job.startedAtMs !== "number" ||
+    !Number.isFinite(job.startedAtMs) ||
+    typeof job.completedAtMs !== "number" ||
+    !Number.isFinite(job.completedAtMs) ||
+    job.completedAtMs < job.startedAtMs
+  ) {
+    return null;
+  }
+  return (job.completedAtMs - job.startedAtMs) / 1000;
 }
 
 export interface BudgetCheckRow {
@@ -125,7 +167,8 @@ export function evaluateCiBudgets(
   for (const job of selectLatestJobAttempts(observed)) {
     const budgetKey = normalizeBudgetJobName(job.name);
     const rule = config.jobs[budgetKey];
-    if (job.status !== "completed") {
+    const durationSeconds = resolveCompletedJobDurationSeconds(job);
+    if (durationSeconds === null) {
       skippedJobs.push(job.name);
       if (rule !== undefined) {
         incompleteBudgetKeys.add(budgetKey);
@@ -146,9 +189,9 @@ export function evaluateCiBudgets(
     const row: BudgetCheckRow = {
       jobName: job.name,
       budgetKey,
-      actualSeconds: Math.round(job.durationSeconds * 10) / 10,
+      actualSeconds: Math.round(durationSeconds * 10) / 10,
       maxSeconds: rule.maxSeconds,
-      ok: job.durationSeconds <= rule.maxSeconds,
+      ok: durationSeconds <= rule.maxSeconds,
     };
     checked.push(row);
     if (!row.ok) {
@@ -187,12 +230,13 @@ export function parseGitHubJobsPayload(
       typeof entry.completed_at === "string"
         ? Date.parse(entry.completed_at)
         : NaN;
-    const durationSeconds =
+    const hasValidTiming =
       Number.isFinite(startedAt) &&
       Number.isFinite(completedAt) &&
-      completedAt >= startedAt
-        ? (completedAt - startedAt) / 1000
-        : 0;
+      completedAt >= startedAt;
+    const durationSeconds = hasValidTiming
+      ? (completedAt - startedAt) / 1000
+      : 0;
     const runAttempt =
       typeof entry.run_attempt === "number" &&
       Number.isFinite(entry.run_attempt)
@@ -204,7 +248,8 @@ export function parseGitHubJobsPayload(
       conclusion,
       durationSeconds,
       runAttempt,
-      startedAtMs: Number.isFinite(startedAt) ? startedAt : 0,
+      ...(Number.isFinite(startedAt) ? { startedAtMs: startedAt } : {}),
+      completedAtMs: Number.isFinite(completedAt) ? completedAt : null,
     });
   }
   return out;

@@ -279,6 +279,15 @@ function collectActiveHandlers(
   return active;
 }
 
+function useCommitLayoutEffect(
+  effect: Parameters<typeof useEffect>[0],
+  deps?: Parameters<typeof useEffect>[1],
+): void {
+  const usePlatformEffect =
+    typeof window !== "undefined" ? useLayoutEffect : useEffect;
+  usePlatformEffect(effect, deps);
+}
+
 export function useHotkeys<Catalog extends HotkeyCatalog>(
   catalog: Catalog,
   handlers: HotkeyHandlers<Catalog>,
@@ -287,7 +296,7 @@ export function useHotkeys<Catalog extends HotkeyCatalog>(
   const activeHandlers = collectActiveHandlers(handlers);
   const handlersRef = useRef<Map<string, ShortcutHandler>>(activeHandlers);
 
-  useLayoutEffect(() => {
+  useCommitLayoutEffect(() => {
     handlersRef.current = activeHandlers;
   });
 
@@ -298,7 +307,7 @@ export function useHotkeys<Catalog extends HotkeyCatalog>(
   const scope = options?.scope;
   const layer = options?.layer;
 
-  useEffect(() => {
+  useCommitLayoutEffect(() => {
     if (activeSignature.length === 0) {
       return;
     }

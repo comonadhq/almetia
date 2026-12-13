@@ -213,6 +213,269 @@ describe("tooling/ci-budgets", () => {
     expect(parseNextLinkUrl(null)).toBeUndefined();
   });
 
+  test("[control:ci-budgets-terminal-in-progress] treats in_progress jobs with terminal conclusion and valid timestamps as completed while still rejecting incomplete jobs", () => {
+    const config = {
+      version: 1 as const,
+      jobs: {
+        static: { maxSeconds: 65, floorNote: "static" },
+        "test-ui": { maxSeconds: 30, floorNote: "test-ui" },
+      },
+    };
+
+    const passingParsed = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:40Z",
+        },
+        {
+          name: "test-ui",
+          status: "in_progress",
+          conclusion: "skipped",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:00Z",
+        },
+      ],
+    });
+    const passingVerdict = evaluateCiBudgets(passingParsed, config);
+    expect(passingVerdict.ok).toBe(true);
+    expect(passingVerdict.missingJobs).toEqual([]);
+    expect(passingVerdict.violations).toEqual([]);
+    expect(passingVerdict.skippedJobs).toEqual(["test-ui"]);
+    expect(passingVerdict.checked).toEqual([
+      {
+        jobName: "static",
+        budgetKey: "static",
+        actualSeconds: 40,
+        maxSeconds: 65,
+        ok: true,
+      },
+    ]);
+
+    const overBudgetParsed = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:01:20Z",
+        },
+        {
+          name: "test-ui",
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+      ],
+    });
+    const overBudgetVerdict = evaluateCiBudgets(overBudgetParsed, config);
+    expect(overBudgetVerdict.ok).toBe(false);
+    expect(overBudgetVerdict.missingJobs).toEqual([]);
+    expect(overBudgetVerdict.violations).toEqual([
+      {
+        jobName: "static",
+        budgetKey: "static",
+        actualSeconds: 80,
+        maxSeconds: 65,
+        ok: false,
+      },
+    ]);
+
+    const incompleteParsed = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: null,
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:20Z",
+        },
+        {
+          name: "test-ui",
+          status: "in_progress",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: null,
+        },
+      ],
+    });
+    const incompleteVerdict = evaluateCiBudgets(incompleteParsed, config);
+    expect(incompleteVerdict.ok).toBe(false);
+    expect(incompleteVerdict.missingJobs).toEqual(["static", "test-ui"]);
+
+    const invalidTimestampsParsed = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: null,
+          completed_at: "2026-12-01T20:00:20Z",
+        },
+        {
+          name: "test-ui",
+          status: "in_progress",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:30Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+      ],
+    });
+    const invalidTimestampsVerdict = evaluateCiBudgets(
+      invalidTimestampsParsed,
+      config,
+    );
+    expect(invalidTimestampsVerdict.ok).toBe(false);
+    expect(invalidTimestampsVerdict.missingJobs).toEqual(["static", "test-ui"]);
+
+    const directMissingCompletedAt = evaluateCiBudgets(
+      [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "success",
+          durationSeconds: 15,
+        },
+        {
+          name: "test-ui",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 10,
+        },
+      ],
+      config,
+    );
+    expect(directMissingCompletedAt.ok).toBe(false);
+    expect(directMissingCompletedAt.missingJobs).toEqual(["static"]);
+
+    const nonRunningStatuses = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "queued",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+        {
+          name: "test-ui",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+      ],
+    });
+    const nonRunningVerdict = evaluateCiBudgets(nonRunningStatuses, config);
+    expect(nonRunningVerdict.ok).toBe(false);
+    expect(nonRunningVerdict.missingJobs).toEqual(["static", "test-ui"]);
+
+    const nonTerminalConclusion = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "running",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+        {
+          name: "test-ui",
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+      ],
+    });
+    expect(
+      evaluateCiBudgets(nonTerminalConclusion, config).missingJobs,
+    ).toEqual(["static"]);
+
+    const directDurationGuard = evaluateCiBudgets(
+      [
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "success",
+          durationSeconds: 10,
+          startedAtMs: 1_000,
+          completedAtMs: 121_000,
+        },
+        {
+          name: "test-ui",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: -5,
+        },
+      ],
+      config,
+    );
+    expect(directDurationGuard.ok).toBe(false);
+    expect(directDurationGuard.violations).toEqual([
+      {
+        jobName: "static",
+        budgetKey: "static",
+        actualSeconds: 120,
+        maxSeconds: 65,
+        ok: false,
+      },
+    ]);
+    expect(directDurationGuard.missingJobs).toEqual(["test-ui"]);
+
+    const multiAttemptTerminal = parseGitHubJobsPayload({
+      jobs: [
+        {
+          name: "static",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:02:00Z",
+        },
+        {
+          name: "static",
+          status: "in_progress",
+          conclusion: "success",
+          run_attempt: 2,
+          started_at: "2026-12-01T20:05:00Z",
+          completed_at: "2026-12-01T20:05:35Z",
+        },
+        {
+          name: "test-ui",
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:00:10Z",
+        },
+      ],
+    });
+    const normalizedOnce = selectLatestJobAttempts(multiAttemptTerminal);
+    const normalizedTwice = selectLatestJobAttempts(normalizedOnce);
+    expect(normalizedTwice).toEqual(normalizedOnce);
+    expect(evaluateCiBudgets(normalizedOnce, config)).toEqual(
+      evaluateCiBudgets(multiAttemptTerminal, config),
+    );
+    expect(evaluateCiBudgets(normalizedOnce, config).ok).toBe(true);
+  });
+
   test("[control:ci-budgets-workflow] check workflow wires the budgets job with actions:read permission into the check rollup", () => {
     const workflow = z
       .object({

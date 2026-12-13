@@ -1,13 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
 import { EXTENSION_TOKEN_SCOPES } from "@almetia/schemas";
-import ExtensionConnectLayout, {
-  metadata as connectMetadata,
-} from "../app/(portal)/extension/connect/layout";
-import ExtensionConnectPage from "../app/(portal)/extension/connect/page";
-import { ExtensionConnectConsent } from "../components/settings/extension-connect-consent";
-import { TokensManager } from "../components/settings/tokens-manager";
 import { parseExtensionConnectParams } from "../lib/extension-connect";
 import { cleanup, render, screen, trpcOk, userEvent, waitFor } from "./setup";
+
+const { default: ExtensionConnectLayout, metadata: connectMetadata } =
+  await import("../app/(portal)/extension/connect/layout");
+const { default: ExtensionConnectPage } =
+  await import("../app/(portal)/extension/connect/page");
+const { ExtensionConnectConsent } =
+  await import("../components/settings/extension-connect-consent");
+const { TokensManager } = await import("../components/settings/tokens-manager");
 
 const fetchBefore = globalThis.fetch;
 const CHROME_REDIRECT =
