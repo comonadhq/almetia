@@ -2741,5 +2741,31 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     await waitFor(() => {
       expect(writes).toEqual([0.2]);
     });
+
+    setWindowScrollMetrics({
+      scrollY: 950,
+      scrollHeight: 1950,
+      innerHeight: 1000,
+    });
+    if (firstBlock instanceof HTMLElement) {
+      firstBlock.getBoundingClientRect = () => ({
+        top: -200,
+        bottom: -80,
+        height: 120,
+        left: 0,
+        right: 600,
+        width: 600,
+        x: 0,
+        y: -200,
+        toJSON: () => ({}),
+      });
+    }
+    await user.click(
+      screen.getByRole("button", { name: "Reading appearance" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mono" }));
+    fireEvent.scroll(window);
+    await Bun.sleep(450);
+    expect(writes).toEqual([0.2]);
   });
 });

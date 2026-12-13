@@ -702,6 +702,7 @@ export function ReaderSurface({
       return;
     }
     const anchor = pendingTypographyAnchorRef?.current ?? null;
+    let scrolled = false;
     if (anchor !== null && pendingTypographyAnchorRef !== undefined) {
       pendingTypographyAnchorRef.current = null;
       const dockBottomY = dockHeightRef?.current ?? 0;
@@ -724,7 +725,11 @@ export function ReaderSurface({
         } else {
           performScroll();
         }
+        scrolled = true;
       }
+    }
+    if (!scrolled) {
+      onProgrammaticScroll?.(() => {});
     }
     onTypographyReflow?.();
   }, [
