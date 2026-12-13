@@ -85,7 +85,8 @@
         "daily-quote-review-session",
         "daily-quote-offline-refresh-error",
         "daily-quote-refresh-continue-error",
-        "daily-quote-late-offline-error"
+        "daily-quote-late-offline-error",
+        "daily-quote-failed-refresh-during-pin"
       ]
     },
     {

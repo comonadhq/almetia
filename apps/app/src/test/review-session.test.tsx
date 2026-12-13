@@ -4569,4 +4569,241 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review preserves buffered or earlier confirmed today.quote reads when a newer Refresh read fails during Pin or before settlement [criterion:QOTD-ERR-1] [control:daily-quote-failed-refresh-during-pin]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666609";
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight for failed Refresh during Pin test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for buffered pinned Note.",
+          back: "Pinned Note answer.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Buffered Pinned Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const noteQuotePayload = {
+      quote: {
+        kind: "note",
+        subject: { kind: "note", noteId: NOTE_PIN },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:00:00.000Z",
+        title: "Buffered Pinned Note",
+        bodyMarkdown: "Buffered note body.",
+      },
+    };
+
+    try {
+      const deferredInitialQuote = Promise.withResolvers<Response>();
+      const deferredPin = Promise.withResolvers<Response>();
+      let quoteCalls = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return deferredInitialQuote.promise;
+          }
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Refresh quote read failed",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          return deferredPin.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({ cleared: true });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight for failed Refresh during Pin test.",
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await act(async () => {
+        deferredInitialQuote.resolve(trpcOk(noteQuotePayload));
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await act(async () => {
+        deferredPin.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Pin write failed during Refresh",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Pin write failed during Refresh",
+        );
+      });
+
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for buffered pinned Note.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(clearCalls).toBe(1);
+      });
+      expect(pinCalls).toBe(1);
+
+      cleanup();
+      await resetDefaultOfflineStoreForTests();
+      const deferredInitialQuote2 = Promise.withResolvers<Response>();
+      quoteCalls = 0;
+
+      Reflect.set(
+        globalThis,
+        "fetch",
+        async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.includes("/trpc/today.quote")) {
+            quoteCalls += 1;
+            if (quoteCalls === 1) {
+              return deferredInitialQuote2.promise;
+            }
+          }
+          return mocked(input);
+        },
+      );
+
+      render(<DailyReviewPage />);
+      await screen.findByText(
+        "Rediscover Highlight for failed Refresh during Pin test.",
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Refresh quote read failed",
+        );
+      });
+
+      await act(async () => {
+        deferredInitialQuote2.resolve(trpcOk(noteQuotePayload));
+      });
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for buffered pinned Note.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Refresh quote read failed",
+      );
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });
