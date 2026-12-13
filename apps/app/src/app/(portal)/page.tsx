@@ -806,7 +806,10 @@ export default function TodayPage() {
     kind: "loading",
   });
   const lastQuoteOverrideRef = useRef<TodayQuoteOverride | null>(null);
-  const lastClearErrorEpochRef = useRef(0);
+  const lastClearErrorRef = useRef<{
+    readonly epoch: number;
+    readonly targetQuote: TodayQuote;
+  } | null>(null);
   const pendingClearFocusRef = useRef(false);
   const [clearingQuote, setClearingQuote] = useState(false);
   const [quoteClearError, setQuoteClearError] = useState<string | null>(null);
@@ -857,6 +860,7 @@ export default function TodayPage() {
         expiredQuote,
       };
       latestSummaryViewRef.current = { kind: "ready", quote: null };
+      lastClearErrorRef.current = null;
       setQuoteClearError(null);
       setQuoteStatusMessage(null);
       setSummaryState((prev) =>
@@ -919,6 +923,7 @@ export default function TodayPage() {
           ? latestSummaryViewRef.current.quote
           : null;
       if (!isSameActiveTodayQuote(previousQuote, nextQuote)) {
+        lastClearErrorRef.current = null;
         setQuoteClearError(null);
         setQuoteStatusMessage(null);
       }
@@ -997,8 +1002,6 @@ export default function TodayPage() {
             isQuoteNewerThanOverride(normalized.quoteOfTheDay, quoteOverride);
           const applyOverride =
             overriddenSinceStart && !incomingSupersedesOverride;
-          const clearErroredSinceStart =
-            lastClearErrorEpochRef.current > clearEpochAtStart;
           if (incomingSupersedesOverride) {
             lastQuoteOverrideRef.current = null;
             pendingClearFocusRef.current = false;
@@ -1019,7 +1022,14 @@ export default function TodayPage() {
               ? null
               : normalized.quoteOfTheDay;
           const nextData = { ...normalized, quoteOfTheDay: resolvedQuote };
-          if (!clearErroredSinceStart) {
+          const lastClearError = lastClearErrorRef.current;
+          const errorMatchesResolvedQuote =
+            lastClearError !== null &&
+            lastClearError.epoch > clearEpochAtStart &&
+            resolvedQuote !== null &&
+            isSameActiveTodayQuote(resolvedQuote, lastClearError.targetQuote);
+          if (!errorMatchesResolvedQuote) {
+            lastClearErrorRef.current = null;
             setQuoteClearError(null);
           }
           if (!applyOverride) {
@@ -1078,6 +1088,7 @@ export default function TodayPage() {
       }
       clearingQuoteRef.current = true;
       quoteClearEpochRef.current += 1;
+      lastClearErrorRef.current = null;
       setClearingQuote(true);
       setQuoteClearError(null);
       setQuoteStatusMessage(null);
@@ -1208,9 +1219,20 @@ export default function TodayPage() {
           err instanceof Error
             ? err.message
             : "Could not clear Quote of the Day.";
-        lastClearErrorEpochRef.current = ++quoteClearEpochRef.current;
-        setQuoteClearError(message);
-        toast.error(message);
+        const latestViewOnError = latestSummaryViewRef.current;
+        const targetStillRelevant =
+          latestViewOnError.kind === "loading" ||
+          (latestViewOnError.kind === "ready" &&
+            latestViewOnError.quote !== null &&
+            isSameActiveTodayQuote(latestViewOnError.quote, targetQuote));
+        if (targetStillRelevant) {
+          lastClearErrorRef.current = {
+            epoch: ++quoteClearEpochRef.current,
+            targetQuote,
+          };
+          setQuoteClearError(message);
+          toast.error(message);
+        }
       } finally {
         clearingQuoteRef.current = false;
         if (mountedRef.current) {

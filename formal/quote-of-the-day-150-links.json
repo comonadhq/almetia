@@ -112,7 +112,11 @@
     },
     {
       "criterion": "QOTD-ERR-2",
-      "controls": ["daily-quote-today-ui", "daily-quote-today-resume-feedback"]
+      "controls": [
+        "daily-quote-today-ui",
+        "daily-quote-today-resume-feedback",
+        "daily-quote-today-clear-error-newer-pin"
+      ]
     },
     {
       "criterion": "QOTD-A11Y-1",

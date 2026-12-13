@@ -1969,4 +1969,142 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runOrder("clear-first");
     await runOrder("refresh-first");
   });
+
+  test("Today drops stale Clear HTTP 500 alert when Refresh loads a different pin in either response order [criterion:QOTD-ERR-2] [control:daily-quote-today-clear-error-newer-pin]", async () => {
+    const noteId = "b0200000-0000-4000-8000-000000000063";
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight whose Clear returns HTTP 500.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const newerNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Newer Note Replaces Failed Clear",
+      bodyMarkdown: "Pinned via REST while Highlight Clear failed.",
+    };
+
+    const runOrder = async (order: "error-first" | "refresh-first") => {
+      let summaryCall = 0;
+      const clearDeferred = createDeferred<Response>();
+      const refreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCall += 1;
+          if (summaryCall === 1) {
+            return trpcOk(makeTodaySummary({ quoteOfTheDay: highlightQuote }));
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({ quote: newerNoteQuote });
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return clearDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const { default: TodayPage } = await import("@/app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText("Highlight whose Clear returns HTTP 500.");
+
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Clear Quote of the Day" }),
+        );
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      });
+
+      const clearErrorResponse = () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Highlight Clear HTTP 500",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        );
+
+      if (order === "error-first") {
+        await act(async () => {
+          clearDeferred.resolve(clearErrorResponse());
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(makeTodaySummary({ quoteOfTheDay: newerNoteQuote })),
+          );
+        });
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(makeTodaySummary({ quoteOfTheDay: newerNoteQuote })),
+          );
+        });
+        await screen.findByText("Newer Note Replaces Failed Clear");
+        await act(async () => {
+          clearDeferred.resolve(clearErrorResponse());
+        });
+      }
+
+      await screen.findByText("Newer Note Replaces Failed Clear");
+      expect(screen.queryByRole("alert") === null).toBe(true);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(screen.queryByRole("alert") === null).toBe(true);
+      cleanup();
+    };
+
+    await runOrder("error-first");
+    await runOrder("refresh-first");
+  });
 });
