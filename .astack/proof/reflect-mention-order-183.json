@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "change": "reflect-mention-order-183",
+  "base": "1875017aa31fa4133586cd18547e1d208aa47fab",
+  "scope": [
+    {
+      "path": "apps/app/src/test/review-session.test.tsx",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": "apps/app/src/test/notes-editor.test.tsx",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": "packages/ui/src/components/markdown.test.tsx",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": "formal/ReflectMentionOrder.tla",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": "formal/ReflectMentionOrder.cfg",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": "formal/reflect-mention-order-183-contract.md",
+      "obligation": "BUG-183-1"
+    },
+    {
+      "path": "formal/reflect-mention-order-183-links.json",
+      "obligation": "BUG-183-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/schemas/src/notes.ts",
+      "symbol": "parseNoteReferences"
+    },
+    "terms": ["Highlight", "Evergreen Note", "Review Event"],
+    "invariants": [
+      {
+        "name": "Sequential @ mentions in ReflectCard and MarkdownEditor preserve [HIGHLIGHT_1, HIGHLIGHT_2] order and trailing text placement regardless of inter-click latency",
+        "modelRef": "MentionOrderPreserved"
+      },
+      {
+        "name": "Trailing sentences typed after mention insertion land at the end of the editor rather than at offset 0",
+        "modelRef": "TrailingTextAtEnd"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D5"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/reflect-mention-order-183-links.json",
+      "criteria": ["BUG-183-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "NoteMarkdown",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "NoteMarkdown"
+        }
+      },
+      {
+        "name": "TypedNoteReference",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "TypedNoteReference"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parseNoteReferences",
+        "from": "NoteMarkdown",
+        "to": "TypedNoteReference",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "parseNoteReferences"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Ordered equality of extracted TypedNoteReference arrays and exact saved Markdown text",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:reflect-sequential-mentions"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:reflect-sequential-mentions"
+      }
+    ],
+    "typedWitness": "apps/app/src/test/review-session.test.tsx"
+  },
+  "abstraction": {
+    "hides": "JSDOM ProseMirror caret preservation across sequential @ mentions and populated NoteEditor appends without synthetic (0, 0) re-clicks.",
+    "callersKnow": [
+      "MarkdownEditor preserves focus and trailing caret position after each @ mention click so subsequent typing with skipClick appends in exact order.",
+      "Populated NoteEditor tests position the caret at the end via appendInEditor instead of triggering ProseMirror's 500 ms multi-click window at JSDOM coordinate (0, 0)."
+    ],
+    "deletionTest": "Reverting skipClick in review-session.test.tsx or appendInEditor in notes-editor.test.tsx restores synthetic JSDOM (0, 0) clicks that collapse ProseMirror selection to offset 0 once inter-click latency exceeds 500 ms, inserting HIGHLIGHT_2 before HIGHLIGHT_1 and prepending trailing sentences at offset 0.",
+    "alternatives": [
+      {
+        "name": "Increase Bun test timeouts or add sleeps before user.type",
+        "rejectedBecause": "Sleeps worsen the defect by guaranteeing ProseMirror's 500 ms multi-click window expires so the synthetic (0, 0) click collapses the caret to offset 0 on every run."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
+          "symbol": "createTiptapTriggerAdapter"
+        },
+        "modelAction": "InsertFirstMention"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
+          "symbol": "createTiptapTriggerAdapter"
+        },
+        "modelAction": "TypeAndInsertSecondMention"
+      },
+      {
+        "concrete": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "parseNoteReferences"
+        },
+        "modelAction": "Done"
+      }
+    ],
+    "omitted": [
+      "JSDOM layout geometry, ProseMirror multi-click wall-clock thresholds, and Bun worker contention are verified directly by repeated parallel runs of review-session.test.tsx, notes-editor.test.tsx, and markdown.test.tsx."
+    ]
+  },
+  "model": {
+    "module": "formal/ReflectMentionOrder.tla",
+    "config": "formal/ReflectMentionOrder.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two sequential Highlight mentions, one trailing sentence, and inter-click latency boolean (> 500 ms or <= 500 ms)."
+    ],
+    "fairness": [],
+    "invariants": ["TypeOK", "MentionOrderPreserved", "TrailingTextAtEnd"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/ReflectMentionOrder.tla",
+    "action": "TypeAndInsertSecondMention",
+    "original": "LET nextCaretAtEnd == caretAtEnd",
+    "replacement": "LET nextCaretAtEnd == IF elapsedOver500ms THEN FALSE ELSE caretAtEnd",
+    "defect": "Sending a synthetic (0, 0) click before typing the second mention resets ProseMirror selection to offset 0 whenever > 500 ms elapsed since the previous click, inserting HIGHLIGHT_2 before HIGHLIGHT_1.",
+    "expect": {
+      "kind": "invariant",
+      "name": "MentionOrderPreserved"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model checks caret order and trailing text placement over two sequential mentions; real Tiptap, JSDOM, and parallel load behavior are verified by Bun tests."
+  ]
+}

@@ -23,6 +23,9 @@ import {
   waitFor,
 } from "./setup";
 
+await import("@/app/(portal)/notes/[id]/page");
+await import("@/app/(portal)/notes/page");
+
 const ORIGINAL_FETCH = globalThis.fetch;
 
 async function appendInEditor(
@@ -205,8 +208,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
     await user.click(supportsOption);
 
-    await user.click(editor);
-    await user.type(editor, " See @Spaced");
+    await appendInEditor(user, editor, " See @Spaced");
     await user.keyboard("{Control>} {/Control}");
 
     const mentionOption = await screen.findByRole("option", {
@@ -308,8 +310,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
 
     const firstRender = render(<NoteDetailPage />);
     const editor = await screen.findByRole("textbox", { name: "Note body" });
-    await user.click(editor);
-    await user.type(editor, " Offline edit saved.");
+    await appendInEditor(user, editor, " Offline edit saved.");
     await user.click(
       screen.getByRole("button", { name: "Save Offline Draft" }),
     );
@@ -624,8 +625,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(editor.textContent).toBe("Draft based on rev A.");
     });
 
-    await user.click(editor);
-    await user.type(editor, " Resaved offline.");
+    await appendInEditor(user, editor, " Resaved offline.");
     await user.click(
       screen.getByRole("button", { name: "Save Offline Draft" }),
     );
@@ -951,7 +951,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
   });
 
-  test("adopts synced Note identity when keeping a dirty /notes composer open after flushing a new offline draft", async () => {
+  test("adopts synced Note identity when keeping a dirty /notes composer open after flushing a new offline draft [control:notes-append-order]", async () => {
     const createdNoteId = "88888888-8888-4888-8888-888888888888";
     const createdCalls: unknown[] = [];
     const updatedCalls: unknown[] = [];
@@ -1051,8 +1051,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
     });
 
-    await user.click(bodyInput);
-    await user.type(bodyInput, " Second unsaved line.");
+    await appendInEditor(user, bodyInput, " Second unsaved line.");
 
     await act(async () => {
       window.dispatchEvent(new Event("online"));
@@ -1376,8 +1375,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     await user.click(editorSyncButton);
     await pushStarted;
 
-    await user.click(bodyInput);
-    await user.type(bodyInput, " Typed while flushing.");
+    await appendInEditor(user, bodyInput, " Typed while flushing.");
 
     await act(async () => {
       resolvePushResponse?.(trpcOk({}));
@@ -1634,8 +1632,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     await user.click(screen.getByRole("button", { name: "Create Note" }));
     await createStarted;
 
-    await user.click(bodyInput);
-    await user.type(bodyInput, " Typed while creating.");
+    await appendInEditor(user, bodyInput, " Typed while creating.");
 
     await act(async () => {
       resolveCreate?.();
