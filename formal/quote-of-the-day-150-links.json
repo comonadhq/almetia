@@ -32,6 +32,7 @@
         "daily-quote-today-stale-mismatch-reload",
         "daily-quote-today-mismatch-newer-null",
         "daily-quote-today-stale-toast",
+        "daily-quote-today-focus-refresh-order",
         "daily-quote-e2e"
       ]
     },
@@ -110,7 +111,8 @@
         "daily-quote-review-pin-superseded-toast",
         "daily-quote-review-newer-clear",
         "daily-quote-review-stale-mismatch-reload",
-        "daily-quote-review-stale-toast"
+        "daily-quote-review-stale-toast",
+        "daily-quote-review-focus-refresh-order"
       ]
     },
     {

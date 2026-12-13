@@ -2679,4 +2679,179 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       ).toBe(true);
     });
   });
+
+  test("Today honors a newer focus quote result over Refresh in both delivery orders while dropping older focus results [criterion:QOTD-2] [control:daily-quote-today-focus-refresh-order]", async () => {
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for Today focus versus Refresh race.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+
+    const runScenario = async (
+      scenario: "refresh-first" | "focus-first" | "stale-focus",
+    ) => {
+      let summaryCall = 0;
+      let focusStarted = false;
+      const focusDeferred = createDeferred<Response>();
+      const refreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCall += 1;
+          if (summaryCall === 1) {
+            return trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+              }),
+            );
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.quote")) {
+          focusStarted = true;
+          return focusDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const { default: TodayPage } = await import("@/app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText("Highlight for Today focus versus Refresh race.");
+
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(focusStarted).toBe(true);
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      });
+      await waitFor(() => {
+        expect(summaryCall).toBe(2);
+      });
+
+      if (scenario === "refresh-first") {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:01.000000Z",
+              }),
+            ),
+          );
+        });
+        await screen.findByText(
+          "Highlight for Today focus versus Refresh race.",
+        );
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+      } else if (scenario === "focus-first") {
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:01.000000Z",
+              }),
+            ),
+          );
+        });
+        await screen.findByRole("heading", { name: "Due for Review" });
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: null,
+                quoteObservedAt: "2026-12-13T10:00:02.000000Z",
+              }),
+            ),
+          );
+        });
+        await screen.findByRole("heading", { name: "Due for Review" });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.500000Z",
+            }),
+          );
+        });
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+      }
+
+      cleanup();
+    };
+
+    await runScenario("refresh-first");
+    await runScenario("focus-first");
+    await runScenario("stale-focus");
+  });
 });

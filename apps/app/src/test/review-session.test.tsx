@@ -6523,4 +6523,281 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review honors a newer focus quote result over Refresh in both delivery orders while dropping older focus results and cross-Space focus results [criterion:QOTD-RACE-2] [control:daily-quote-review-focus-refresh-order]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const SPACE_B = "22222222-2222-4222-8222-222222222222";
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight for focus versus Refresh observedAt race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Focus",
+      author: "Author F",
+      attributedTo: "Author F",
+      attributedWork: "Book Focus",
+      provenance: "verified" as const,
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Focus",
+          author: "Author F",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const runScenario = async (
+      scenario:
+        "refresh-first" | "focus-first" | "stale-focus" | "space-switch",
+    ) => {
+      let spaceCall = 0;
+      let quoteCalls = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+      const focusDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+      const spaceBQuoteDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          spaceCall += 1;
+          const spaceIdForCall =
+            scenario === "space-switch" && spaceCall >= 2 ? SPACE_B : SPACE_A;
+          return trpcOk({
+            id: spaceIdForCall,
+            ownerId: OWNER_A,
+            name: spaceIdForCall === SPACE_A ? "Personal A" : "Personal B",
+            inboxSlug: spaceIdForCall === SPACE_A ? "almetia001" : "almetia002",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          if (quoteCalls === 2) {
+            return focusDeferred.promise;
+          }
+          if (quoteCalls === 3) {
+            return refreshDeferred.promise;
+          }
+          return spaceBQuoteDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          return trpcOk({
+            quote: {
+              ...highlightQuote,
+              pinnedAt: "2026-12-13T10:00:05.000Z",
+            },
+            observedAt: "2026-12-13T10:00:05.000000Z",
+          });
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({
+            cleared: false,
+            observedAt: "2026-12-13T10:00:06.000000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBeGreaterThanOrEqual(3);
+      });
+
+      if (scenario === "refresh-first") {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(pinCalls).toBe(1);
+          expect(clearCalls).toBe(0);
+        });
+      } else if (scenario === "focus-first") {
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(pinCalls).toBe(1);
+          expect(clearCalls).toBe(0);
+        });
+      } else if (scenario === "stale-focus") {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:02.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.500000Z",
+            }),
+          );
+        });
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      } else {
+        await waitFor(() => {
+          expect(quoteCalls).toBe(4);
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+          spaceBQuoteDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:02.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:04.000000Z",
+            }),
+          );
+        });
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      }
+
+      cleanup();
+    };
+
+    try {
+      await runScenario("refresh-first");
+      await runScenario("focus-first");
+      await runScenario("stale-focus");
+      await runScenario("space-switch");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

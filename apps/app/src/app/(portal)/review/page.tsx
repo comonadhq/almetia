@@ -997,6 +997,7 @@ function DailyReviewWorkspace() {
   const pinInFlightRef = useRef(false);
   const pinSeqRef = useRef(0);
   const quoteEpochRef = useRef(0);
+  const quoteScopeEpochRef = useRef(0);
   const quoteReadSeqRef = useRef(0);
   const lastAppliedQuoteReadSeqRef = useRef(0);
   const quoteWriteErrorEpochRef = useRef(0);
@@ -1015,6 +1016,7 @@ function DailyReviewWorkspace() {
   const cancelPendingQuoteOutcomeRef = useRef<(() => void) | null>(null);
   const bufferedQuoteReadRef = useRef<{
     readonly readSeq: number;
+    readonly scopeEpoch: number;
     readonly epochAtStart: number;
     readonly storeGeneration: number;
     readonly startedAtMs: number;
@@ -1235,6 +1237,7 @@ function DailyReviewWorkspace() {
       return;
     }
     const recheckSeq = ++quoteRecheckSeqRef.current;
+    const scopeEpochAtStart = quoteScopeEpochRef.current;
     const readSeq = ++quoteReadSeqRef.current;
     const epochAtStart = quoteEpochRef.current;
     const writeErrorEpochAtStart = quoteWriteErrorEpochRef.current;
@@ -1244,14 +1247,16 @@ function DailyReviewWorkspace() {
     try {
       const client = createApiClient({ expectedOwnerId: ownerId });
       const quoteResult = await fetchTodayQuote(client);
+      const observedCmp = compareQuoteObservedAt(
+        quoteResult.observedAt,
+        lastAppliedQuoteObservedAtRef.current,
+      );
       if (
         !mountedRef.current ||
         storeGeneration !== getOfflineStoreGeneration() ||
-        readSeq < lastAppliedQuoteReadSeqRef.current ||
-        compareQuoteObservedAt(
-          quoteResult.observedAt,
-          lastAppliedQuoteObservedAtRef.current,
-        ) === -1
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
+        observedCmp === -1 ||
+        (observedCmp !== 1 && readSeq < lastAppliedQuoteReadSeqRef.current)
       ) {
         return;
       }
@@ -1265,11 +1270,15 @@ function DailyReviewWorkspace() {
           return;
         }
       }
-      lastAppliedQuoteReadSeqRef.current = readSeq;
+      lastAppliedQuoteReadSeqRef.current = Math.max(
+        lastAppliedQuoteReadSeqRef.current,
+        readSeq,
+      );
       if (pinInFlightRef.current) {
         const existingBuffered = bufferedQuoteReadRef.current;
         if (
           existingBuffered !== null &&
+          existingBuffered.scopeEpoch === scopeEpochAtStart &&
           compareQuoteObservedAt(
             quoteResult.observedAt,
             existingBuffered.observedAt,
@@ -1279,6 +1288,7 @@ function DailyReviewWorkspace() {
         }
         bufferedQuoteReadRef.current = {
           readSeq,
+          scopeEpoch: scopeEpochAtStart,
           epochAtStart,
           storeGeneration,
           startedAtMs,
@@ -1288,13 +1298,7 @@ function DailyReviewWorkspace() {
         return;
       }
       bufferedQuoteReadRef.current = null;
-      if (
-        quoteResult.observedAt !== undefined &&
-        compareQuoteObservedAt(
-          quoteResult.observedAt,
-          lastAppliedQuoteObservedAtRef.current,
-        ) !== -1
-      ) {
+      if (quoteResult.observedAt !== undefined) {
         lastAppliedQuoteObservedAtRef.current = quoteResult.observedAt;
       }
       applyPinnedQuote(quote, startedAtMs);
@@ -1383,6 +1387,7 @@ function DailyReviewWorkspace() {
       const startQuoteLoad = (
         quoteClient: ReturnType<typeof createApiClient>,
       ) => {
+        const scopeEpochAtStart = quoteScopeEpochRef.current;
         const readSeq = ++quoteReadSeqRef.current;
         const epochAtStart = quoteEpochRef.current;
         const writeErrorEpochAtStart = quoteWriteErrorEpochRef.current;
@@ -1391,14 +1396,17 @@ function DailyReviewWorkspace() {
         void fetchTodayQuote(quoteClient)
           .then(
             (quoteResult) => {
+              const observedCmp = compareQuoteObservedAt(
+                quoteResult.observedAt,
+                lastAppliedQuoteObservedAtRef.current,
+              );
               if (
                 !mountedRef.current ||
                 storeGeneration !== getOfflineStoreGeneration() ||
-                readSeq < lastAppliedQuoteReadSeqRef.current ||
-                compareQuoteObservedAt(
-                  quoteResult.observedAt,
-                  lastAppliedQuoteObservedAtRef.current,
-                ) === -1
+                scopeEpochAtStart !== quoteScopeEpochRef.current ||
+                observedCmp === -1 ||
+                (observedCmp !== 1 &&
+                  readSeq < lastAppliedQuoteReadSeqRef.current)
               ) {
                 return;
               }
@@ -1416,11 +1424,15 @@ function DailyReviewWorkspace() {
                   return;
                 }
               }
-              lastAppliedQuoteReadSeqRef.current = readSeq;
+              lastAppliedQuoteReadSeqRef.current = Math.max(
+                lastAppliedQuoteReadSeqRef.current,
+                readSeq,
+              );
               if (pinInFlightRef.current) {
                 const existingBuffered = bufferedQuoteReadRef.current;
                 if (
                   existingBuffered !== null &&
+                  existingBuffered.scopeEpoch === scopeEpochAtStart &&
                   compareQuoteObservedAt(
                     quoteResult.observedAt,
                     existingBuffered.observedAt,
@@ -1430,6 +1442,7 @@ function DailyReviewWorkspace() {
                 }
                 bufferedQuoteReadRef.current = {
                   readSeq,
+                  scopeEpoch: scopeEpochAtStart,
                   epochAtStart,
                   storeGeneration,
                   startedAtMs,
@@ -1439,13 +1452,7 @@ function DailyReviewWorkspace() {
                 return;
               }
               bufferedQuoteReadRef.current = null;
-              if (
-                quoteResult.observedAt !== undefined &&
-                compareQuoteObservedAt(
-                  quoteResult.observedAt,
-                  lastAppliedQuoteObservedAtRef.current,
-                ) !== -1
-              ) {
+              if (quoteResult.observedAt !== undefined) {
                 lastAppliedQuoteObservedAtRef.current = quoteResult.observedAt;
               }
               applyPinnedQuote(quote, startedAtMs);
@@ -1462,6 +1469,7 @@ function DailyReviewWorkspace() {
               if (
                 !mountedRef.current ||
                 storeGeneration !== getOfflineStoreGeneration() ||
+                scopeEpochAtStart !== quoteScopeEpochRef.current ||
                 readSeq !== quoteReadSeqRef.current ||
                 pinInFlightRef.current ||
                 quoteEpochRef.current !== epochAtStart ||
@@ -1567,6 +1575,7 @@ function DailyReviewWorkspace() {
           setReflectErrors({});
           setReflectDrafts({});
           pinSeqRef.current += 1;
+          quoteScopeEpochRef.current += 1;
           quoteEpochRef.current += 1;
           quoteReadSeqRef.current += 1;
           lastAppliedQuoteReadSeqRef.current = quoteReadSeqRef.current;
@@ -1726,6 +1735,7 @@ function DailyReviewWorkspace() {
     submittingRef.current = false;
     inFlightKeyRef.current = null;
     pinSeqRef.current += 1;
+    quoteScopeEpochRef.current += 1;
     quoteEpochRef.current += 1;
     quoteReadSeqRef.current += 1;
     lastAppliedQuoteReadSeqRef.current = quoteReadSeqRef.current;
@@ -2201,9 +2211,29 @@ function DailyReviewWorkspace() {
       currentPinned !== null &&
       isSameLearningSubject(currentPinned.subject, targetSubject);
     const reqSeq = ++pinSeqRef.current;
+    const scopeEpochAtStart = quoteScopeEpochRef.current;
     const expectedOwnerId = ownerId;
     const expectedScope = draftOwnerScopeRef.current;
     const storeGeneration = getOfflineStoreGeneration();
+    const isBufferedQuoteEligible = (
+      candidate: typeof bufferedQuoteReadRef.current,
+    ): candidate is NonNullable<typeof bufferedQuoteReadRef.current> => {
+      if (
+        candidate === null ||
+        candidate.storeGeneration !== storeGeneration ||
+        candidate.scopeEpoch !== scopeEpochAtStart
+      ) {
+        return false;
+      }
+      const cmp = compareQuoteObservedAt(
+        candidate.observedAt,
+        lastAppliedQuoteObservedAtRef.current,
+      );
+      return (
+        cmp !== -1 &&
+        (cmp === 1 || candidate.readSeq >= lastAppliedQuoteReadSeqRef.current)
+      );
+    };
     pinInFlightRef.current = true;
     dismissQuoteToast();
     setPinBusy(true);
@@ -2219,6 +2249,7 @@ function DailyReviewWorkspace() {
         if (
           !mountedRef.current ||
           reqSeq !== pinSeqRef.current ||
+          scopeEpochAtStart !== quoteScopeEpochRef.current ||
           storeGeneration !== getOfflineStoreGeneration() ||
           (expectedScope !== null &&
             draftOwnerScopeRef.current !== expectedScope)
@@ -2231,6 +2262,7 @@ function DailyReviewWorkspace() {
           if (
             !mountedRef.current ||
             reqSeq !== pinSeqRef.current ||
+            scopeEpochAtStart !== quoteScopeEpochRef.current ||
             storeGeneration !== getOfflineStoreGeneration() ||
             (expectedScope !== null &&
               draftOwnerScopeRef.current !== expectedScope)
@@ -2256,9 +2288,7 @@ function DailyReviewWorkspace() {
                   observedAt: refreshed.observedAt,
                 };
           const bufferedWins =
-            buffered !== null &&
-            buffered.storeGeneration === storeGeneration &&
-            buffered.readSeq >= lastAppliedQuoteReadSeqRef.current &&
+            isBufferedQuoteEligible(buffered) &&
             isQuoteReadNewerThanWrite(
               buffered.quote,
               buffered.observedAt,
@@ -2316,9 +2346,7 @@ function DailyReviewWorkspace() {
           observedAt: clearResult.observedAt,
         };
         const bufferedWins =
-          buffered !== null &&
-          buffered.storeGeneration === storeGeneration &&
-          buffered.readSeq >= lastAppliedQuoteReadSeqRef.current &&
+          isBufferedQuoteEligible(buffered) &&
           isQuoteReadNewerThanWrite(buffered.quote, buffered.observedAt, write);
         const finalObservedAt = bufferedWins
           ? buffered.observedAt
@@ -2365,6 +2393,7 @@ function DailyReviewWorkspace() {
       if (
         !mountedRef.current ||
         reqSeq !== pinSeqRef.current ||
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
         storeGeneration !== getOfflineStoreGeneration() ||
         (expectedScope !== null && draftOwnerScopeRef.current !== expectedScope)
       ) {
@@ -2381,9 +2410,7 @@ function DailyReviewWorkspace() {
         observedAt: pinResult.observedAt,
       };
       const bufferedWins =
-        buffered !== null &&
-        buffered.storeGeneration === storeGeneration &&
-        buffered.readSeq >= lastAppliedQuoteReadSeqRef.current &&
+        isBufferedQuoteEligible(buffered) &&
         isQuoteReadNewerThanWrite(buffered.quote, buffered.observedAt, write);
       const finalQuote = bufferedWins ? buffered.quote : pinResult.quote;
       const finalStartedAtMs = bufferedWins
@@ -2433,6 +2460,7 @@ function DailyReviewWorkspace() {
       if (
         !mountedRef.current ||
         reqSeq !== pinSeqRef.current ||
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
         storeGeneration !== getOfflineStoreGeneration() ||
         (expectedScope !== null && draftOwnerScopeRef.current !== expectedScope)
       ) {
@@ -2442,14 +2470,8 @@ function DailyReviewWorkspace() {
       const buffered = bufferedQuoteReadRef.current;
       bufferedQuoteReadRef.current = null;
       if (
-        buffered !== null &&
-        buffered.storeGeneration === storeGeneration &&
-        buffered.readSeq >= lastAppliedQuoteReadSeqRef.current &&
-        buffered.epochAtStart === quoteEpochRef.current &&
-        compareQuoteObservedAt(
-          buffered.observedAt,
-          lastAppliedQuoteObservedAtRef.current,
-        ) !== -1
+        isBufferedQuoteEligible(buffered) &&
+        buffered.epochAtStart === quoteEpochRef.current
       ) {
         if (buffered.observedAt !== undefined) {
           lastAppliedQuoteObservedAtRef.current = buffered.observedAt;
