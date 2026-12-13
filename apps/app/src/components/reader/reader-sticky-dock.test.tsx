@@ -474,4 +474,85 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     );
     expect(document.activeElement).toBe(laterBtn);
   });
+
+  test("arms programmatic scroll guard when divergence chips change dock height without firing when height stays constant", () => {
+    let guardCalls = 0;
+    let mockHeight = 88;
+    const handleProgrammaticScroll = () => {
+      guardCalls += 1;
+    };
+
+    function HeightHarness({ isDiverged }: { readonly isDiverged: boolean }) {
+      return (
+        <Collapsible open onOpenChange={() => {}}>
+          <ReaderStickyDock
+            backLink={<a href="/inbox">Back to Inbox</a>}
+            readingStatus="inbox"
+            brainStatus="none"
+            busyTriage={false}
+            busyRefresh={false}
+            canRefreshCopy={false}
+            inspectorOpen
+            preferences={READER_PREFERENCES}
+            currentProgress={isDiverged ? 1 : 0.6}
+            savedProgress={0.6}
+            scrollable
+            isDiverged={isDiverged}
+            canMoveResumeHere={isDiverged}
+            findOpen={false}
+            findQuery=""
+            findMatchCount={0}
+            activeMatchIndex={0}
+            findFocusSeq={0}
+            onTriageChange={() => {}}
+            onPromoteEvergreen={() => {}}
+            onRefreshCopy={() => {}}
+            onJumpToSaved={() => {}}
+            onSetSavedHere={() => {}}
+            onFindRequest={() => {}}
+            onFindOpenChange={() => {}}
+            onFindQueryChange={() => {}}
+            onFindPrevious={() => {}}
+            onFindNext={() => {}}
+            onFindClose={() => {}}
+            onProgrammaticScroll={handleProgrammaticScroll}
+          />
+        </Collapsible>
+      );
+    }
+
+    const originalGetRect = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function mockRect(
+      this: HTMLElement,
+    ): DOMRect {
+      if (this.getAttribute("data-slot") === "reader-sticky-dock") {
+        return {
+          top: 0,
+          bottom: mockHeight,
+          height: mockHeight,
+          left: 0,
+          right: 375,
+          width: 375,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        };
+      }
+      return originalGetRect.call(this);
+    };
+
+    try {
+      const view = render(<HeightHarness isDiverged={false} />);
+      expect(guardCalls).toBe(0);
+
+      mockHeight = 108;
+      view.rerender(<HeightHarness isDiverged />);
+      expect(guardCalls).toBe(1);
+
+      view.rerender(<HeightHarness isDiverged={false} />);
+      expect(guardCalls).toBe(1);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalGetRect;
+    }
+  });
 });

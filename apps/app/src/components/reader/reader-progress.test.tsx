@@ -661,4 +661,142 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     expect(screen.getByTestId("saved").textContent).toBe("0.6");
     expect(writes).toEqual([]);
   });
+
+  test("does not loop failed 100% writes when scroll anchoring shifts scrollY after dock expansion", async () => {
+    const writes: number[] = [];
+    let contentTop = 100;
+    let contentHeight = 14800;
+
+    Reflect.set(window, "scrollTo", () => {});
+    setScrollMetrics({ scrollY: 8500, scrollHeight: 14900, innerHeight: 812 });
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed.readingProgress);
+        return new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Service unavailable",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        );
+      }
+      return trpcOk({});
+    });
+
+    function MobileFailureHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: 0.6,
+        ready: true,
+        contentRef,
+        debounceMs: 40,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="content" />
+          <output data-testid="current">{sync.currentProgress}</output>
+          <output data-testid="saved">{sync.savedProgress}</output>
+          <output data-testid="scrollable">{String(sync.scrollable)}</output>
+          <output data-testid="diverged">{String(sync.isDiverged)}</output>
+          <Button
+            type="button"
+            onClick={() => sync.runProgrammaticScroll(() => {})}
+          >
+            Dock grew
+          </Button>
+        </div>
+      );
+    }
+
+    const view = render(<MobileFailureHarness />);
+    const content = screen.getByTestId("content");
+    content.getBoundingClientRect = () => ({
+      top: contentTop - window.scrollY,
+      bottom: contentTop + contentHeight - window.scrollY,
+      height: contentHeight,
+      left: 0,
+      right: 375,
+      width: 375,
+      x: 0,
+      y: contentTop - window.scrollY,
+      toJSON: () => ({}),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scrollable").textContent).toBe("true");
+    });
+
+    setScrollMetrics({
+      scrollY: 14088,
+      scrollHeight: 14900,
+      innerHeight: 812,
+    });
+    fireEvent.scroll(window);
+
+    await waitFor(() => {
+      expect(writes).toEqual([1]);
+      expect(screen.getByTestId("saved").textContent).toBe("0.6");
+      expect(screen.getByTestId("diverged").textContent).toBe("true");
+    });
+
+    contentTop = 120;
+    setScrollMetrics({
+      scrollY: 14108,
+      scrollHeight: 14920,
+      innerHeight: 812,
+    });
+    fireEvent.scroll(window);
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(writes).toEqual([1]);
+    expect(screen.getByTestId("saved").textContent).toBe("0.6");
+    view.unmount();
+
+    writes.length = 0;
+    contentTop = 100;
+    contentHeight = 1200;
+    setScrollMetrics({ scrollY: 220, scrollHeight: 1300, innerHeight: 1000 });
+    render(<MobileFailureHarness />);
+    const shortContent = screen.getByTestId("content");
+    shortContent.getBoundingClientRect = () => ({
+      top: contentTop - window.scrollY,
+      bottom: contentTop + contentHeight - window.scrollY,
+      height: contentHeight,
+      left: 0,
+      right: 375,
+      width: 375,
+      x: 0,
+      y: contentTop - window.scrollY,
+      toJSON: () => ({}),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scrollable").textContent).toBe("true");
+    });
+
+    setScrollMetrics({ scrollY: 300, scrollHeight: 1300, innerHeight: 1000 });
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      expect(writes).toEqual([1]);
+      expect(screen.getByTestId("saved").textContent).toBe("0.6");
+    });
+
+    contentTop = 120;
+    fireEvent.click(screen.getByRole("button", { name: "Dock grew" }));
+    setScrollMetrics({ scrollY: 320, scrollHeight: 1320, innerHeight: 1000 });
+    fireEvent.scroll(window);
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(writes).toEqual([1]);
+    expect(screen.getByTestId("saved").textContent).toBe("0.6");
+  });
 });

@@ -681,6 +681,35 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
         .getByRole("progressbar", { name: "Reading progress" })
         .getAttribute("aria-valuetext");
       expect(progressText).toContain("20%");
+
+      await page.setViewportSize({ width: 375, height: 812 });
+      let failedMobileWrites = 0;
+      await page.route("**/trpc/documents.updateProgress*", async (route) => {
+        failedMobileWrites += 1;
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              json: {
+                message: "Service unavailable",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+        });
+      });
+      await page.evaluate(() => {
+        window.scrollTo({
+          top: document.documentElement.scrollHeight,
+          behavior: "auto",
+        });
+      });
+      await expect(returnButton).toBeVisible();
+      await page.waitForTimeout(2500);
+      expect(failedMobileWrites).toBe(1);
+      await page.unroute("**/trpc/documents.updateProgress*");
     },
   );
 });

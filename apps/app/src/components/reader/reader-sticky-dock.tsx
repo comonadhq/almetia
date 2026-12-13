@@ -135,7 +135,8 @@ export function ReaderStickyDock({
   const dockRef = useRef<HTMLDivElement | null>(null);
   const findButtonRef = useRef<HTMLButtonElement | null>(null);
   const controlsToggleRef = useRef<HTMLButtonElement | null>(null);
-  const dockLayoutMountedRef = useRef(false);
+  const dockHeightRef = useRef<number | null>(null);
+  const prevLayoutKeyRef = useRef<string | null>(null);
   const controlsPanelId = useId();
   const findShortcut = useShortcutHint("mod+f");
   const { value: toolbarState } = usePreference(preferences.toolbar);
@@ -162,22 +163,59 @@ export function ReaderStickyDock({
   });
 
   useIsomorphicLayoutEffect(() => {
-    if (!dockLayoutMountedRef.current) {
-      dockLayoutMountedRef.current = true;
+    const layoutKey = `${String(controlsOpen)}:${String(findOpen)}`;
+    const node = dockRef.current;
+    const nextHeight =
+      node !== null ? Math.ceil(node.getBoundingClientRect().height) : 0;
+    if (prevLayoutKeyRef.current === null) {
+      prevLayoutKeyRef.current = layoutKey;
+      if (nextHeight > 0) {
+        dockHeightRef.current = nextHeight;
+      }
       return;
     }
-    onProgrammaticScroll?.(() => {});
-  }, [controlsOpen, findOpen, onProgrammaticScroll]);
+    const layoutToggled = prevLayoutKeyRef.current !== layoutKey;
+    prevLayoutKeyRef.current = layoutKey;
+    const heightChanged =
+      nextHeight > 0 &&
+      dockHeightRef.current !== null &&
+      nextHeight !== dockHeightRef.current;
+    if (nextHeight > 0) {
+      dockHeightRef.current = nextHeight;
+    }
+    if (layoutToggled || heightChanged) {
+      onProgrammaticScroll?.(() => {});
+    }
+  }, [
+    brainStatus,
+    canMoveResumeHere,
+    controlsOpen,
+    findOpen,
+    isDiverged,
+    onProgrammaticScroll,
+  ]);
 
   useEffect(() => {
     const node = dockRef.current;
-    if (node === null || onDockHeightChange === undefined) {
+    if (
+      node === null ||
+      (onDockHeightChange === undefined && onProgrammaticScroll === undefined)
+    ) {
       return;
     }
     const measure = () => {
       const height = Math.ceil(node.getBoundingClientRect().height);
       if (height > 0) {
-        onDockHeightChange(height);
+        if (
+          dockHeightRef.current !== null &&
+          height !== dockHeightRef.current
+        ) {
+          dockHeightRef.current = height;
+          onProgrammaticScroll?.(() => {});
+        } else if (dockHeightRef.current === null) {
+          dockHeightRef.current = height;
+        }
+        onDockHeightChange?.(height);
       }
     };
     measure();
@@ -189,7 +227,7 @@ export function ReaderStickyDock({
     return () => {
       observer.disconnect();
     };
-  }, [controlsOpen, onDockHeightChange]);
+  }, [controlsOpen, onDockHeightChange, onProgrammaticScroll]);
 
   const handleReturnFocus = useCallback(() => {
     if (controlsOpen && findButtonRef.current !== null) {

@@ -146,14 +146,18 @@ export function syncReadingProgress({
   let programmaticToken = 0;
   let programmaticExpectedY: number | null = null;
   let programmaticExpectedProgress: number | null = null;
+  let programmaticAnchoredY: number | null = null;
+  let programmaticAnchoredProgress: number | null = null;
   let programmaticRaf1: number | null = null;
   let programmaticRaf2: number | null = null;
   let lastScrollY: number | null = null;
   let lastScrollTop: number | null = null;
+  let lastContentTop: number | null = null;
 
   function recordScrollBaseline(geom: ProgressGeometry) {
     lastScrollY = window.scrollY;
     lastScrollTop = geom.scrollTop;
+    lastContentTop = geom.contentTop;
   }
 
   const saver = createDebouncedProgressSaver(debounceMs);
@@ -166,6 +170,8 @@ export function syncReadingProgress({
     programmaticActive = false;
     programmaticExpectedY = null;
     programmaticExpectedProgress = null;
+    programmaticAnchoredY = null;
+    programmaticAnchoredProgress = null;
     if (programmaticRaf1 !== null) {
       window.cancelAnimationFrame(programmaticRaf1);
       programmaticRaf1 = null;
@@ -233,6 +239,9 @@ export function syncReadingProgress({
       return;
     }
     cancelProgrammaticGuard();
+    const prevScrollY = lastScrollY;
+    const prevScrollTop = lastScrollTop;
+    const prevContentTop = lastContentTop;
     const scrollYBeforeAction = window.scrollY;
     const myToken = programmaticToken;
     programmaticActive = true;
@@ -247,12 +256,31 @@ export function syncReadingProgress({
     }
     programmaticExpectedY = options?.expectedScrollY ?? window.scrollY;
     const geom = readProgressGeometry(contentRef?.current ?? null);
+    const contentTopShift =
+      options?.expectedScrollY === undefined &&
+      prevContentTop !== null &&
+      prevScrollY !== null &&
+      Math.abs(window.scrollY - prevScrollY) <= 1 &&
+      Math.abs(geom.contentTop - prevContentTop) > 0.5
+        ? geom.contentTop - prevContentTop
+        : 0;
+    programmaticAnchoredY =
+      contentTopShift !== 0 ? window.scrollY + contentTopShift : null;
+    programmaticAnchoredProgress =
+      contentTopShift !== 0 && prevScrollTop !== null
+        ? computeScrollProgress(
+            prevScrollTop,
+            geom.contentHeight,
+            geom.viewportHeight,
+          )
+        : null;
     if (
       options?.expectedScrollY !== undefined &&
       window.scrollY === scrollYBeforeAction
     ) {
       lastScrollY = options.expectedScrollY;
       lastScrollTop = options.expectedScrollY - geom.contentTop;
+      lastContentTop = geom.contentTop;
     } else {
       recordScrollBaseline(geom);
     }
@@ -261,7 +289,8 @@ export function syncReadingProgress({
       geom.contentHeight,
       geom.viewportHeight,
     );
-    const nextProgress = options?.expectedProgress ?? measured;
+    const nextProgress =
+      options?.expectedProgress ?? programmaticAnchoredProgress ?? measured;
     programmaticExpectedProgress = nextProgress;
     if (nextProgress !== null) {
       applyAction({ kind: "programmatic_scroll", progress: nextProgress });
@@ -277,6 +306,8 @@ export function syncReadingProgress({
           programmaticActive = false;
           programmaticExpectedY = null;
           programmaticExpectedProgress = null;
+          programmaticAnchoredY = null;
+          programmaticAnchoredProgress = null;
         }
       });
     });
@@ -388,6 +419,7 @@ export function syncReadingProgress({
     const geom = readProgressGeometry(contentRef?.current ?? null);
     const prevScrollY = lastScrollY;
     const prevScrollTop = lastScrollTop;
+    const prevContentTop = lastContentTop;
     recordScrollBaseline(geom);
     const next = computeScrollProgress(
       geom.scrollTop,
@@ -404,18 +436,46 @@ export function syncReadingProgress({
       applyAction({ kind: "programmatic_scroll", progress: next });
       return;
     }
+    const deltaContentTop =
+      prevContentTop === null ? 0 : geom.contentTop - prevContentTop;
+    const deltaScrollY =
+      prevScrollY === null ? 0 : window.scrollY - prevScrollY;
+    const deltaScrollTop =
+      prevScrollTop === null ? 0 : geom.scrollTop - prevScrollTop;
+    const isLayoutAnchorShift =
+      prevContentTop !== null &&
+      Math.abs(deltaContentTop) > 0.5 &&
+      (Math.abs(deltaScrollTop) <= 1 ||
+        (deltaScrollY * deltaContentTop > 0 &&
+          Math.abs(deltaScrollY) <= Math.abs(deltaContentTop) + 1));
     if (programmaticActive) {
       const matchesExpectedY =
         programmaticExpectedY === null ||
         Math.abs(window.scrollY - programmaticExpectedY) <= 2;
+      const matchesAnchoredY =
+        programmaticAnchoredY !== null &&
+        Math.abs(window.scrollY - programmaticAnchoredY) <= 2;
       const matchesExpectedProgress =
         programmaticExpectedProgress !== null &&
         Math.abs(next - programmaticExpectedProgress) <= 0.015;
-      if (matchesExpectedY || matchesExpectedProgress) {
+      const matchesAnchoredProgress =
+        programmaticAnchoredProgress !== null &&
+        Math.abs(next - programmaticAnchoredProgress) <= 0.015;
+      if (
+        isLayoutAnchorShift ||
+        matchesExpectedY ||
+        matchesAnchoredY ||
+        matchesExpectedProgress ||
+        matchesAnchoredProgress
+      ) {
         applyAction({ kind: "programmatic_scroll", progress: next });
         return;
       }
       cancelProgrammaticGuard();
+    }
+    if (isLayoutAnchorShift) {
+      applyAction({ kind: "programmatic_scroll", progress: next });
+      return;
     }
     const direction: ScrollDirection =
       (prevScrollTop !== null && geom.scrollTop < prevScrollTop) ||
