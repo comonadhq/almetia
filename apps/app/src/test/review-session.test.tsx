@@ -3813,4 +3813,239 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review surfaces today.quote HTTP 500 alerts online when Continue cancels Refresh regardless of settlement order, while suppressing offline quote errors [criterion:QOTD-ERR-1] [control:daily-quote-refresh-continue-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredRefreshPlan1 = Promise.withResolvers<Response>();
+    const deferredRefreshPlan2 = Promise.withResolvers<Response>();
+    const deferredRefreshQuote2 = Promise.withResolvers<Response>();
+    const deferredRefreshPlan3 = Promise.withResolvers<Response>();
+    const deferredRefreshQuote3 = Promise.withResolvers<Response>();
+    let reviewCalls = 0;
+    let quoteCalls = 0;
+    let recordOffline = false;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "First Rediscover card for Refresh plus Continue race.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Second Rediscover card for post-cancel quote failure.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          mode: "qa",
+          front: "Recall prompt after two cancelled Refreshes.",
+          back: "Recall answer.",
+          documentId: null,
+          documentTitle: "Book A",
+          documentAuthor: "Author A",
+          noteTitle: null,
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            return trpcOk(plan);
+          }
+          if (reviewCalls === 2) {
+            return deferredRefreshPlan1.promise;
+          }
+          if (reviewCalls === 3) {
+            return deferredRefreshPlan2.promise;
+          }
+          return deferredRefreshPlan3.promise;
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          if (recordOffline) {
+            throw new TypeError("Failed to fetch");
+          }
+          const parsed = z
+            .object({
+              events: z.array(z.object({ clientEventId: z.string() })),
+            })
+            .parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888883",
+            })),
+          });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({ quote: null });
+          }
+          if (quoteCalls === 2) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Quote failed before Continue",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (quoteCalls === 3) {
+            return deferredRefreshQuote2.promise;
+          }
+          return deferredRefreshQuote3.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "First Rediscover card for Refresh plus Continue race.",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText(
+        "Second Rediscover card for post-cancel quote failure.",
+      );
+      await act(async () => {
+        deferredRefreshPlan1.resolve(trpcOk(plan));
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote failed before Continue",
+        );
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Recall prompt after two cancelled Refreshes.");
+      await act(async () => {
+        deferredRefreshPlan2.resolve(trpcOk(plan));
+      });
+      await act(async () => {
+        deferredRefreshQuote2.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Quote failed after Refresh cancelled",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote failed after Refresh cancelled",
+        );
+      });
+
+      recordOffline = true;
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await user.click(screen.getByRole("button", { name: /Reveal Answer/i }));
+      await user.click(screen.getByRole("button", { name: /Good/i }));
+      await screen.findByText("Reviewing offline from cached Space data");
+      await act(async () => {
+        deferredRefreshPlan3.reject(new TypeError("Failed to fetch"));
+        deferredRefreshQuote3.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Offline quote error should stay hidden",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+      expect(screen.queryByRole("alert") === null).toBe(true);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

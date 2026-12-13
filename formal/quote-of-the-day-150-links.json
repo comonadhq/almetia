@@ -81,7 +81,8 @@
       "criterion": "QOTD-ERR-1",
       "controls": [
         "daily-quote-review-session",
-        "daily-quote-offline-refresh-error"
+        "daily-quote-offline-refresh-error",
+        "daily-quote-refresh-continue-error"
       ]
     },
     {
