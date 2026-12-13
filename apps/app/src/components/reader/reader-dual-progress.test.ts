@@ -1,0 +1,286 @@
+import { describe, expect, test } from "bun:test";
+import "../../test/setup";
+import {
+  captureTopVisibleBlockAnchor,
+  computeBlockAnchorScrollDelta,
+} from "./reader-anchors";
+import {
+  canMoveResumeHere,
+  createInitialDualProgressState,
+  isResumeDiverged,
+  reduceDualProgress,
+} from "./reader-dual-progress";
+
+describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-FAIL-2] [criterion:PROG-RACE-1] [criterion:PROG-JUMP-1] [criterion:PROG-SHORT-1] [control:reader-dual-progress-state]", () => {
+  test("advances savedProgress on forward scroll and preserves savedProgress with zero writes on passive upward scroll", () => {
+    let state = createInitialDualProgressState(0.2, true);
+
+    const forward = reduceDualProgress(state, {
+      kind: "user_scroll",
+      progress: 0.6,
+    });
+    expect(forward.state.currentProgress).toBe(0.6);
+    expect(forward.state.savedProgress).toBe(0.6);
+    expect(forward.state.pendingTarget).toBe(0.6);
+    expect(forward.flushMode).toBe("debounced");
+    expect(forward.notifyExplicitError).toBe(false);
+    state = forward.state;
+
+    const upward = reduceDualProgress(state, {
+      kind: "user_scroll",
+      progress: 0.15,
+    });
+    expect(upward.state.currentProgress).toBe(0.15);
+    expect(upward.state.savedProgress).toBe(0.6);
+    expect(upward.state.pendingTarget).toBe(0.6);
+    expect(upward.flushMode).toBe("none");
+    expect(isResumeDiverged(upward.state)).toBe(true);
+    expect(canMoveResumeHere(upward.state)).toBe(true);
+  });
+
+  test("computes 5 percentage point divergence in integer percent symmetrically across float boundaries", () => {
+    const boundaryBackward = {
+      ...createInitialDualProgressState(0.6, true),
+      currentProgress: 0.55,
+    };
+    expect(isResumeDiverged(boundaryBackward)).toBe(true);
+
+    const underThreshold = {
+      ...createInitialDualProgressState(0.6, true),
+      currentProgress: 0.56,
+    };
+    expect(isResumeDiverged(underThreshold)).toBe(false);
+
+    const forwardJump = reduceDualProgress(
+      createInitialDualProgressState(0.2, true),
+      { kind: "programmatic_scroll", progress: 0.7 },
+    );
+    expect(forwardJump.state.currentProgress).toBe(0.7);
+    expect(forwardJump.state.savedProgress).toBe(0.2);
+    expect(forwardJump.flushMode).toBe("none");
+    expect(isResumeDiverged(forwardJump.state)).toBe(true);
+    expect(canMoveResumeHere(forwardJump.state)).toBe(true);
+  });
+
+  test("rolls back passive failure silently without retry loop and allows 100% endpoint retry on next scroll", () => {
+    const base = createInitialDualProgressState(0.995, true);
+    const toEnd = reduceDualProgress(base, {
+      kind: "user_scroll",
+      progress: 1,
+    });
+    expect(toEnd.flushMode).toBe("debounced");
+    expect(toEnd.state.pendingTarget).toBe(1);
+
+    const started = reduceDualProgress(toEnd.state, {
+      kind: "write_started",
+      target: 1,
+    });
+    const failed = reduceDualProgress(started.state, {
+      kind: "write_failed",
+      target: 1,
+    });
+    expect(failed.state.savedProgress).toBe(0.995);
+    expect(failed.state.persistedProgress).toBe(0.995);
+    expect(failed.state.pendingTarget).toBeNull();
+    expect(failed.flushMode).toBe("none");
+    expect(failed.notifyExplicitError).toBe(false);
+
+    const retryScroll = reduceDualProgress(failed.state, {
+      kind: "user_scroll",
+      progress: 1,
+    });
+    expect(retryScroll.state.savedProgress).toBe(1);
+    expect(retryScroll.state.pendingTarget).toBe(1);
+    expect(retryScroll.flushMode).toBe("debounced");
+  });
+
+  test("flushes explicit setSavedHere immediately and rolls back with error flag on failure", () => {
+    let state = createInitialDualProgressState(0.6, true);
+    state = reduceDualProgress(state, {
+      kind: "user_scroll",
+      progress: 0.15,
+    }).state;
+
+    const explicit = reduceDualProgress(state, {
+      kind: "explicit_resume",
+      progress: 0.15,
+    });
+    expect(explicit.state.savedProgress).toBe(0.15);
+    expect(explicit.state.pendingTarget).toBe(0.15);
+    expect(explicit.flushMode).toBe("immediate");
+
+    const started = reduceDualProgress(explicit.state, {
+      kind: "write_started",
+      target: 0.15,
+    });
+    const failed = reduceDualProgress(started.state, {
+      kind: "write_failed",
+      target: 0.15,
+    });
+    expect(failed.state.savedProgress).toBe(0.6);
+    expect(failed.state.persistedProgress).toBe(0.6);
+    expect(failed.flushMode).toBe("none");
+    expect(failed.notifyExplicitError).toBe(true);
+    expect(isResumeDiverged(failed.state)).toBe(true);
+  });
+
+  test("reconciles explicit setSavedHere during in-flight write on resolve and skips no-op on reject", () => {
+    const base = createInitialDualProgressState(0.2, true);
+    const fwd = reduceDualProgress(base, {
+      kind: "user_scroll",
+      progress: 0.8,
+    }).state;
+    const inFlight = reduceDualProgress(fwd, {
+      kind: "write_started",
+      target: 0.8,
+    }).state;
+
+    const passiveBack = reduceDualProgress(inFlight, {
+      kind: "user_scroll",
+      progress: 0.2,
+    });
+    expect(passiveBack.state.savedProgress).toBe(0.8);
+    expect(passiveBack.state.pendingTarget).toBeNull();
+
+    const explicitBack = reduceDualProgress(passiveBack.state, {
+      kind: "explicit_resume",
+      progress: 0.2,
+    });
+    expect(explicitBack.state.savedProgress).toBe(0.2);
+    expect(explicitBack.state.pendingTarget).toBe(0.2);
+    expect(explicitBack.flushMode).toBe("none");
+
+    const onResolve = reduceDualProgress(explicitBack.state, {
+      kind: "write_succeeded",
+      target: 0.8,
+    });
+    expect(onResolve.state.persistedProgress).toBe(0.8);
+    expect(onResolve.state.pendingTarget).toBe(0.2);
+    expect(onResolve.flushMode).toBe("immediate");
+
+    const onReject = reduceDualProgress(explicitBack.state, {
+      kind: "write_failed",
+      target: 0.8,
+    });
+    expect(onReject.state.persistedProgress).toBe(0.2);
+    expect(onReject.state.savedProgress).toBe(0.2);
+    expect(onReject.state.pendingTarget).toBeNull();
+    expect(onReject.flushMode).toBe("none");
+    expect(onReject.notifyExplicitError).toBe(false);
+
+    const forwardAfterExplicit = reduceDualProgress(explicitBack.state, {
+      kind: "user_scroll",
+      progress: 0.4,
+    });
+    expect(forwardAfterExplicit.state.savedProgress).toBe(0.4);
+    expect(forwardAfterExplicit.state.pendingTarget).toBe(0.4);
+    const onResolveThenForward = reduceDualProgress(
+      forwardAfterExplicit.state,
+      { kind: "write_succeeded", target: 0.8 },
+    );
+    expect(onResolveThenForward.state.pendingTarget).toBe(0.4);
+    expect(onResolveThenForward.flushMode).toBe("immediate");
+  });
+
+  test("hides divergence cues when scrollable is false and preserves savedProgress across scrollable transitions", () => {
+    const shortState = createInitialDualProgressState(0.65, false);
+    expect(isResumeDiverged(shortState)).toBe(false);
+    expect(canMoveResumeHere(shortState)).toBe(false);
+
+    const becameScrollable = reduceDualProgress(shortState, {
+      kind: "set_scrollable",
+      scrollable: true,
+      currentProgress: 0.1,
+    });
+    expect(becameScrollable.state.savedProgress).toBe(0.65);
+    expect(becameScrollable.state.currentProgress).toBe(0.1);
+    expect(becameScrollable.flushMode).toBe("none");
+    expect(isResumeDiverged(becameScrollable.state)).toBe(true);
+  });
+});
+
+describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
+  function makeRect(top: number, height: number): DOMRect {
+    return {
+      top,
+      bottom: top + height,
+      height,
+      left: 0,
+      right: 600,
+      width: 600,
+      x: 0,
+      y: top,
+      toJSON: () => ({}),
+    };
+  }
+
+  function makeProseWithBlocks(
+    blocks: readonly {
+      readonly id: string;
+      readonly top: number;
+      readonly height: number;
+    }[],
+  ): HTMLElement {
+    const root = document.createElement("div");
+    for (const block of blocks) {
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", block.id);
+      el.getBoundingClientRect = () => makeRect(block.top, block.height);
+      root.appendChild(el);
+    }
+    return root;
+  }
+
+  test("captures standard visible block below dock and computes exact reflow delta", () => {
+    const prose = makeProseWithBlocks([
+      { id: "block-0", top: -120, height: 80 },
+      { id: "block-1", top: 100, height: 90 },
+    ]);
+    const anchor = captureTopVisibleBlockAnchor(prose, 80, 400);
+    expect(anchor).toEqual({
+      blockId: "block-1",
+      offsetFromViewportTop: 100,
+      visibleFraction: 0,
+    });
+
+    const block1 = prose.querySelector('[data-reader-block-id="block-1"]');
+    if (block1 instanceof HTMLElement) {
+      block1.getBoundingClientRect = () => makeRect(172, 120);
+    }
+    if (anchor === null) {
+      throw new Error("Expected non-null anchor");
+    }
+    expect(computeBlockAnchorScrollDelta(prose, anchor, 80)).toBe(72);
+  });
+
+  test("tracks fractional offset inside a tall block spanning the dock bottom edge", () => {
+    const prose = makeProseWithBlocks([
+      { id: "block-tall", top: -420, height: 1000 },
+    ]);
+    const anchor = captureTopVisibleBlockAnchor(prose, 80, 500);
+    expect(anchor).toEqual({
+      blockId: "block-tall",
+      offsetFromViewportTop: 80,
+      visibleFraction: 0.5,
+    });
+
+    const tall = prose.querySelector('[data-reader-block-id="block-tall"]');
+    if (tall instanceof HTMLElement) {
+      tall.getBoundingClientRect = () => makeRect(-420, 1400);
+    }
+    if (anchor === null) {
+      throw new Error("Expected non-null anchor");
+    }
+    expect(computeBlockAnchorScrollDelta(prose, anchor, 80)).toBe(200);
+  });
+
+  test("returns null at top of document or when prose has no blocks", () => {
+    const prose = makeProseWithBlocks([
+      { id: "block-0", top: 120, height: 80 },
+    ]);
+    expect(captureTopVisibleBlockAnchor(prose, 80, 0)).toBeNull();
+    expect(
+      captureTopVisibleBlockAnchor(document.createElement("div"), 80, 300),
+    ).toBeNull();
+  });
+});
