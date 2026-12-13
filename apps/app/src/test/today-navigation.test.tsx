@@ -1850,4 +1850,123 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await screen.findByText("Initial Highlight quote on Today.");
     expect(screen.queryByText("Quote of the Day cleared.") === null).toBe(true);
   });
+
+  test("Today preserves a newer pin returned by Refresh in both response orders during in-flight Clear [criterion:QOTD-2] [criterion:QOTD-3] [control:daily-quote-today-clear-newer-pin]", async () => {
+    const noteId = "b0200000-0000-4000-8000-000000000062";
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Cleared Highlight on Today.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const newerNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Newer Note During Clear",
+      bodyMarkdown: "Pinned via REST while Clear was in flight.",
+    };
+
+    const runOrder = async (order: "clear-first" | "refresh-first") => {
+      let summaryCall = 0;
+      const clearDeferred = createDeferred<Response>();
+      const refreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCall += 1;
+          if (summaryCall === 1) {
+            return trpcOk(makeTodaySummary({ quoteOfTheDay: highlightQuote }));
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return clearDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const { default: TodayPage } = await import("@/app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText("Cleared Highlight on Today.");
+
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Clear Quote of the Day" }),
+        );
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      });
+
+      if (order === "clear-first") {
+        await act(async () => {
+          clearDeferred.resolve(trpcOk({ cleared: true }));
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(makeTodaySummary({ quoteOfTheDay: newerNoteQuote })),
+          );
+        });
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(makeTodaySummary({ quoteOfTheDay: newerNoteQuote })),
+          );
+        });
+        await screen.findByText("Newer Note During Clear");
+        await act(async () => {
+          clearDeferred.resolve(trpcOk({ cleared: true }));
+        });
+      }
+
+      await screen.findByText("Newer Note During Clear");
+      expect(screen.queryByText("Quote of the Day cleared.") === null).toBe(
+        true,
+      );
+      cleanup();
+    };
+
+    await runOrder("clear-first");
+    await runOrder("refresh-first");
+  });
 });

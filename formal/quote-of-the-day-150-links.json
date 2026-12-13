@@ -27,6 +27,7 @@
         "daily-quote-today-ui",
         "daily-quote-today-refresh-race",
         "daily-quote-today-resume-feedback",
+        "daily-quote-today-clear-newer-pin",
         "daily-quote-e2e"
       ]
     },
@@ -36,6 +37,7 @@
         "daily-quote-idempotent",
         "daily-quote-today-stale-clear",
         "daily-quote-review-stale-clear",
+        "daily-quote-today-clear-newer-pin",
         "daily-quote-e2e"
       ]
     },
