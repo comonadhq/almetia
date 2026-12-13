@@ -959,19 +959,6 @@ export default function TodayPage() {
       ) {
         return;
       }
-      if (clearEpochAtStart !== quoteClearEpochRef.current) {
-        const override = lastQuoteOverrideRef.current;
-        if (
-          override === null ||
-          !isQuoteNewerThanOverride(
-            refreshed.quote,
-            refreshed.observedAt,
-            override,
-          )
-        ) {
-          return;
-        }
-      }
       if (clearingQuoteRef.current) {
         const existingBuffered = bufferedQuoteRecheckRef.current;
         if (
@@ -991,6 +978,19 @@ export default function TodayPage() {
           startedAtMs,
         };
         return;
+      }
+      if (clearEpochAtStart !== quoteClearEpochRef.current) {
+        const override = lastQuoteOverrideRef.current;
+        if (
+          override === null ||
+          !isQuoteNewerThanOverride(
+            refreshed.quote,
+            refreshed.observedAt,
+            override,
+          )
+        ) {
+          return;
+        }
       }
       bufferedQuoteRecheckRef.current = null;
       if (refreshed.observedAt !== undefined) {

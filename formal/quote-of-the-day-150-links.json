@@ -34,6 +34,7 @@
         "daily-quote-today-mismatch-newer-null",
         "daily-quote-today-stale-toast",
         "daily-quote-today-focus-refresh-order",
+        "daily-quote-today-focus-during-clear",
         "daily-quote-e2e"
       ]
     },
@@ -47,6 +48,7 @@
         "daily-quote-today-stale-mismatch-reload",
         "daily-quote-today-mismatch-newer-null",
         "daily-quote-review-stale-mismatch-reload",
+        "daily-quote-today-focus-during-clear",
         "daily-quote-e2e"
       ]
     },
