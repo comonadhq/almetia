@@ -13,7 +13,7 @@ import {
   waitFor,
 } from "../../test/setup";
 
-const { Button, Toaster } = await import("@almetia/ui");
+const { Button, Input, Toaster } = await import("@almetia/ui");
 const { useReadingProgressSync } = await import("./reader-progress");
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -116,6 +116,21 @@ function ProgressHarness({
       <Button type="button" onClick={sync.remeasureGeometry}>
         Remeasure
       </Button>
+      <Button
+        type="button"
+        onClick={() =>
+          sync.runProgrammaticScroll(() => {
+            setScrollMetrics({
+              scrollY: 850,
+              scrollHeight: 2000,
+              innerHeight: 1000,
+            });
+          })
+        }
+      >
+        Programmatic async forward
+      </Button>
+      <Input aria-label="Harness find input" />
     </div>
   );
 }
@@ -427,5 +442,50 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     await waitFor(() => {
       expect(writes).toEqual([0.8, 0.2]);
     });
+  });
+
+  test("ignores Space and Arrow keydown inside editable inputs during programmatic scroll", async () => {
+    const writes: number[] = [];
+
+    Reflect.set(window, "scrollTo", () => {});
+    setScrollMetrics({ scrollY: 0, scrollHeight: 2000, innerHeight: 1000 });
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 5,
+            syncXid: 5,
+            updatedAt: "2026-12-13T10:00:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    render(<ProgressHarness documentId={DOC_A} initialProgress={0.1} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("scrollable").textContent).toBe("true");
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Programmatic async forward" }),
+    );
+    const findInput = screen.getByRole("textbox", {
+      name: "Harness find input",
+    });
+    fireEvent.keyDown(findInput, { key: " " });
+    fireEvent.keyDown(findInput, { key: "ArrowDown" });
+    fireEvent.scroll(window);
+
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(screen.getByTestId("current").textContent).toBe("0.85");
+    expect(screen.getByTestId("saved").textContent).toBe("0.1");
+    expect(writes).toEqual([]);
   });
 });

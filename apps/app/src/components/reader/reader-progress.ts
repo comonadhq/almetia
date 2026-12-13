@@ -410,7 +410,37 @@ export function syncReadingProgress({
     }
   }
 
+  function isEditableEventTarget(target: EventTarget | null): boolean {
+    const element =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    if (element === null) {
+      return false;
+    }
+    if (
+      element instanceof HTMLInputElement ||
+      element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLSelectElement
+    ) {
+      return true;
+    }
+    if (element instanceof HTMLElement && element.isContentEditable) {
+      return true;
+    }
+    return (
+      element.closest(
+        'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+      ) !== null
+    );
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
+    if (event.defaultPrevented || isEditableEventTarget(event.target)) {
+      return;
+    }
     if (SCROLL_NAV_KEYS.has(event.key)) {
       handleUserInputCancelGuard();
     }
