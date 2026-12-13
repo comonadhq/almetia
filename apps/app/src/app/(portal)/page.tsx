@@ -1197,12 +1197,11 @@ export default function TodayPage() {
           if (!mountedRef.current) {
             return;
           }
-          if (
-            compareQuoteObservedAt(
-              refreshed.observedAt,
-              lastAppliedQuoteObservedAtRef.current,
-            ) === -1
-          ) {
+          const reloadObservedCmp = compareQuoteObservedAt(
+            refreshed.observedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          );
+          if (reloadObservedCmp === -1) {
             return;
           }
           recordServerQuoteClockSkew(refreshed.quote, reloadStartedAtMs);
@@ -1219,6 +1218,7 @@ export default function TodayPage() {
               ? latestViewOnMismatch.quote
               : null;
           const latestQuoteBeatsNext =
+            reloadObservedCmp === null &&
             latestQuoteOnMismatch !== null &&
             (nextQuote === null
               ? isQuoteNewerThanClearedTarget(
@@ -1286,16 +1286,16 @@ export default function TodayPage() {
           }
           return;
         }
-        if (
-          compareQuoteObservedAt(
-            result.observedAt,
-            lastAppliedQuoteObservedAtRef.current,
-          ) === -1
-        ) {
+        const clearObservedCmp = compareQuoteObservedAt(
+          result.observedAt,
+          lastAppliedQuoteObservedAtRef.current,
+        );
+        if (clearObservedCmp === -1) {
           return;
         }
         const latestViewOnClear = latestSummaryViewRef.current;
         if (
+          clearObservedCmp === null &&
           latestViewOnClear.kind === "ready" &&
           latestViewOnClear.quote !== null &&
           isQuoteNewerThanClearedTarget(latestViewOnClear.quote, targetQuote)

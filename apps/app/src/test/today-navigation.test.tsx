@@ -2556,4 +2556,127 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       });
     }
   });
+
+  test("Today clears a replaced Note when a held Clear mismatch reload returns a newer null observedAt after Refresh [criterion:QOTD-2] [criterion:QOTD-3] [control:daily-quote-today-mismatch-newer-null]", async () => {
+    const noteId = "b0200000-0000-4000-8000-000000000066";
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight before MCP Note pin and held Clear mismatch.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const newerNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:01:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "MCP Note Cleared Before Mismatch Reload",
+      bodyMarkdown: "Loaded by Refresh before REST cleared it.",
+    };
+
+    let summaryCall = 0;
+    const clearDeferred = createDeferred<Response>();
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        summaryCall += 1;
+        if (summaryCall === 1) {
+          return trpcOk(
+            makeTodaySummary({
+              quoteOfTheDay: highlightQuote,
+              quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+            }),
+          );
+        }
+        return trpcOk(
+          makeTodaySummary({
+            quoteOfTheDay: newerNoteQuote,
+            quoteObservedAt: "2026-12-13T10:01:00.200000Z",
+          }),
+        );
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        return clearDeferred.promise;
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({
+          quote: null,
+          observedAt: "2026-12-13T10:02:00.300000Z",
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    render(<TodayPage />);
+    await screen.findByText(
+      "Highlight before MCP Note pin and held Clear mismatch.",
+    );
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Clear Quote of the Day" }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    });
+    await screen.findByText("MCP Note Cleared Before Mismatch Reload");
+
+    await act(async () => {
+      clearDeferred.resolve(
+        trpcOk({
+          cleared: false,
+          observedAt: "2026-12-13T10:01:00.150000Z",
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+      ).toBe(true);
+      expect(
+        screen.queryByText("MCP Note Cleared Before Mismatch Reload") === null,
+      ).toBe(true);
+    });
+  });
 });
