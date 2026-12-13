@@ -1120,12 +1120,16 @@ export default function TodayPage() {
             latestViewOnMismatch.kind === "ready"
               ? latestViewOnMismatch.quote
               : null;
-          if (
+          const latestQuoteBeatsNext =
             latestQuoteOnMismatch !== null &&
-            nextQuote !== null &&
-            Date.parse(latestQuoteOnMismatch.pinnedAt) >
-              Date.parse(nextQuote.pinnedAt)
-          ) {
+            (nextQuote === null
+              ? isQuoteNewerThanClearedTarget(
+                  latestQuoteOnMismatch,
+                  targetQuote,
+                )
+              : Date.parse(latestQuoteOnMismatch.pinnedAt) >
+                Date.parse(nextQuote.pinnedAt));
+          if (latestQuoteBeatsNext) {
             return;
           }
           lastQuoteOverrideRef.current = {
