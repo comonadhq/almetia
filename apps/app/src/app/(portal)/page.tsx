@@ -3,6 +3,7 @@
 import {
   type BillingStatus,
   type CaptureEventSummary,
+  isSameLearningSubject,
   isTodayQuoteExpired,
   type ReviewEventInput,
   type TodayDocument,
@@ -686,6 +687,20 @@ function isFocusInsideQuoteSection(): boolean {
   );
 }
 
+function isSameActiveTodayQuote(
+  left: TodayQuote | null,
+  right: TodayQuote | null,
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    isSameLearningSubject(left.subject, right.subject) &&
+    left.pinnedDate === right.pinnedDate &&
+    left.pinnedAt === right.pinnedAt
+  );
+}
+
 export default function TodayPage() {
   const [summaryState, setSummaryState] = useState<TodayLoadState>({
     kind: "loading",
@@ -816,6 +831,14 @@ export default function TodayPage() {
         serverSkewExpiresAtRef.current !== refreshed.quote.expiresAt
           ? null
           : refreshed.quote;
+      const previousQuote =
+        summaryStateRef.current.kind === "ready"
+          ? summaryStateRef.current.data.quoteOfTheDay
+          : null;
+      if (!isSameActiveTodayQuote(previousQuote, nextQuote)) {
+        setQuoteClearError(null);
+        setQuoteStatusMessage(null);
+      }
       if (nextQuote === null) {
         moveFocusToReviewHeadingIfQuoteFocused();
       }

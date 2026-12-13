@@ -1722,4 +1722,132 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       Date.now = originalDateNow;
     }
   });
+
+  test("Today resets prior Clear error and status feedback when focus recheck loads a different pin [criterion:QOTD-2] [criterion:QOTD-ERR-2] [control:daily-quote-today-resume-feedback]", async () => {
+    const noteId = "b0200000-0000-4000-8000-000000000061";
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Initial Highlight quote on Today.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const noteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T11:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Replacement Note Quote",
+      bodyMarkdown: "Freshly pinned in another tab.",
+    };
+    let serverQuote: TodayQuote | null = highlightQuote;
+    let failNextClear = true;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk(makeTodaySummary({ quoteOfTheDay: serverQuote }));
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: serverQuote });
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        if (failNextClear) {
+          failNextClear = false;
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Clear failed on Highlight",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        serverQuote = null;
+        return trpcOk({ cleared: true });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    render(<TodayPage />);
+    await screen.findByText("Initial Highlight quote on Today.");
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Clear Quote of the Day" }),
+      );
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent ?? "").toContain("Clear failed on Highlight");
+
+    serverQuote = noteQuote;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await screen.findByText("Replacement Note Quote");
+    expect(screen.queryByRole("alert") === null).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Clear Quote of the Day" }),
+      );
+    });
+    await screen.findByText("Quote of the Day cleared.");
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(screen.getByText("Quote of the Day cleared.")).toBeTruthy();
+
+    serverQuote = {
+      ...highlightQuote,
+      pinnedAt: "2026-12-13T12:00:00.000Z",
+    };
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await screen.findByText("Initial Highlight quote on Today.");
+    expect(screen.queryByText("Quote of the Day cleared.") === null).toBe(true);
+  });
 });

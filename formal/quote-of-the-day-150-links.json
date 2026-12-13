@@ -26,6 +26,7 @@
       "controls": [
         "daily-quote-today-ui",
         "daily-quote-today-refresh-race",
+        "daily-quote-today-resume-feedback",
         "daily-quote-e2e"
       ]
     },
@@ -109,7 +110,7 @@
     },
     {
       "criterion": "QOTD-ERR-2",
-      "controls": ["daily-quote-today-ui"]
+      "controls": ["daily-quote-today-ui", "daily-quote-today-resume-feedback"]
     },
     {
       "criterion": "QOTD-A11Y-1",
