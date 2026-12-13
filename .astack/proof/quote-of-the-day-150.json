@@ -190,6 +190,10 @@
       {
         "name": "Reading Quote of the Day returns null for expired local dates, soft-deleted targets, cross-Space targets, and almetia_agent callers",
         "modelRef": "ReadNeverReturnsStaleOrCrossSpaceOrDeleted"
+      },
+      {
+        "name": "Only an entitled Space owner can mutate daily_quotes; lapsed Spaces and almetia_agent callers cannot pin or clear",
+        "modelRef": "WritesRequireEntitledOwner"
       }
     ],
     "adrs": [
@@ -363,7 +367,8 @@
       "SinglePinPerSpace",
       "SameSpaceCompositeFk",
       "SoftDeletedNeverPinned",
-      "ReadNeverReturnsStaleOrCrossSpaceOrDeleted"
+      "ReadNeverReturnsStaleOrCrossSpaceOrDeleted",
+      "WritesRequireEntitledOwner"
     ],
     "properties": []
   },
@@ -371,7 +376,7 @@
     "file": "formal/DailyQuote.tla",
     "action": "PinQuote",
     "original": "       /\\ pinnedNote' = [pinnedNote EXCEPT ![s] = IF TargetKind(target) = \"note\" THEN target ELSE \"none\"]",
-    "replacement": "       /\\ UNCHANGED pinnedNote",
+    "replacement": "       /\\ pinnedNote' = [pinnedNote EXCEPT ![s] = IF TargetKind(target) = \"note\" THEN target ELSE pinnedNote[s]]",
     "defect": "Upserting a Highlight pin without clearing pinned_note_id leaves both highlight and note targets populated on the same Space row, violating single-target integrity.",
     "expect": {
       "kind": "invariant",

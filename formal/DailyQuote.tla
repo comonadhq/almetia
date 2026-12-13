@@ -27,6 +27,9 @@ VARIABLES
   lastReadActor,
   lastReadSpace,
   lastRead,
+  lastWriteActor,
+  lastWriteLapsed,
+  lastWriteSucceeded,
   lastError
 
 vars == <<
@@ -40,6 +43,9 @@ vars == <<
   lastReadActor,
   lastReadSpace,
   lastRead,
+  lastWriteActor,
+  lastWriteLapsed,
+  lastWriteSucceeded,
   lastError
 >>
 
@@ -62,6 +68,9 @@ TypeOK ==
   /\ lastReadActor \in Actors
   /\ lastReadSpace \in Spaces
   /\ lastRead \in MaybeTarget
+  /\ lastWriteActor \in Actors
+  /\ lastWriteLapsed \in BOOLEAN
+  /\ lastWriteSucceeded \in BOOLEAN
   /\ lastError \in Errors
 
 Init ==
@@ -75,19 +84,27 @@ Init ==
   /\ lastReadActor = "owner"
   /\ lastReadSpace = "space_a"
   /\ lastRead = "none"
+  /\ lastWriteActor = "owner"
+  /\ lastWriteLapsed = FALSE
+  /\ lastWriteSucceeded = FALSE
   /\ lastError = "none"
 
 PinQuote(s, actor, target) ==
   /\ s \in Spaces
   /\ actor \in Actors
   /\ target \in Targets
+  /\ lastWriteActor' = actor
+  /\ lastWriteLapsed' = lapsed[s]
   /\ IF actor = "agent" THEN
+       /\ lastWriteSucceeded' = FALSE
        /\ lastError' = "forbidden_agent"
        /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead>>
      ELSE IF lapsed[s] THEN
+       /\ lastWriteSucceeded' = FALSE
        /\ lastError' = "lapsed_402"
        /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead>>
      ELSE IF TargetSpace(target) /= s \/ deleted[target] THEN
+       /\ lastWriteSucceeded' = FALSE
        /\ lastError' = "not_found"
        /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead>>
      ELSE
@@ -95,6 +112,7 @@ PinQuote(s, actor, target) ==
        /\ pinnedNote' = [pinnedNote EXCEPT ![s] = IF TargetKind(target) = "note" THEN target ELSE "none"]
        /\ pinnedDay' = [pinnedDay EXCEPT ![s] = localDay[s]]
        /\ fsrsWrites' = fsrsWrites
+       /\ lastWriteSucceeded' = TRUE
        /\ lastError' = "none"
        /\ lastReadActor' = actor
        /\ lastReadSpace' = s
@@ -104,10 +122,14 @@ PinQuote(s, actor, target) ==
 ClearQuote(s, actor) ==
   /\ s \in Spaces
   /\ actor \in Actors
+  /\ lastWriteActor' = actor
+  /\ lastWriteLapsed' = lapsed[s]
   /\ IF actor = "agent" THEN
+       /\ lastWriteSucceeded' = FALSE
        /\ lastError' = "forbidden_agent"
        /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead>>
      ELSE IF lapsed[s] THEN
+       /\ lastWriteSucceeded' = FALSE
        /\ lastError' = "lapsed_402"
        /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead>>
      ELSE
@@ -117,6 +139,7 @@ ClearQuote(s, actor) ==
        /\ lastReadActor' = actor
        /\ lastReadSpace' = s
        /\ lastRead' = "none"
+       /\ lastWriteSucceeded' = TRUE
        /\ lastError' = "none"
        /\ UNCHANGED <<localDay, lapsed, deleted, fsrsWrites>>
 
@@ -131,7 +154,8 @@ ReadActiveQuote(s, actor) ==
      ELSE
        /\ lastRead' = IF IsActive(s) THEN PinnedTarget(s) ELSE "none"
        /\ lastError' = "none"
-  /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites>>
+  /\ lastWriteSucceeded' = FALSE
+  /\ UNCHANGED <<localDay, lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastWriteActor, lastWriteLapsed>>
 
 SoftDeleteTarget(t) ==
   /\ t \in Targets
@@ -145,8 +169,9 @@ SoftDeleteTarget(t) ==
         ELSE
           /\ UNCHANGED <<pinnedHighlight, pinnedNote, pinnedDay>>
      /\ lastRead' = IF lastRead = t THEN "none" ELSE lastRead
+     /\ lastWriteSucceeded' = FALSE
      /\ lastError' = "none"
-     /\ UNCHANGED <<localDay, lapsed, fsrsWrites, lastReadActor, lastReadSpace>>
+     /\ UNCHANGED <<localDay, lapsed, fsrsWrites, lastReadActor, lastReadSpace, lastWriteActor, lastWriteLapsed>>
 
 ShiftLocalDay(s, d) ==
   /\ s \in Spaces
@@ -154,13 +179,15 @@ ShiftLocalDay(s, d) ==
   /\ localDay[s] /= d
   /\ localDay' = [localDay EXCEPT ![s] = d]
   /\ lastRead' = IF lastReadSpace = s /\ pinnedDay[s] /= d THEN "none" ELSE lastRead
+  /\ lastWriteSucceeded' = FALSE
   /\ lastError' = "none"
-  /\ UNCHANGED <<lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace>>
+  /\ UNCHANGED <<lapsed, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastWriteActor, lastWriteLapsed>>
 
 ToggleLapsed(s) ==
   /\ s \in Spaces
   /\ lapsed' = [lapsed EXCEPT ![s] = ~lapsed[s]]
-  /\ UNCHANGED <<localDay, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead, lastError>>
+  /\ lastWriteSucceeded' = FALSE
+  /\ UNCHANGED <<localDay, deleted, pinnedHighlight, pinnedNote, pinnedDay, fsrsWrites, lastReadActor, lastReadSpace, lastRead, lastWriteActor, lastWriteLapsed, lastError>>
 
 Next ==
   \/ \E s \in Spaces, a \in Actors, t \in Targets : PinQuote(s, a, t)
@@ -195,5 +222,8 @@ ReadNeverReturnsStaleOrCrossSpaceOrDeleted ==
     /\ ~deleted[lastRead]
     /\ PinnedTarget(lastReadSpace) = lastRead
     /\ pinnedDay[lastReadSpace] = localDay[lastReadSpace]
+
+WritesRequireEntitledOwner ==
+  lastWriteSucceeded => (lastWriteActor = "owner" /\ ~lastWriteLapsed)
 
 ====
