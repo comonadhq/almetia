@@ -73,7 +73,8 @@
       "controls": [
         "daily-quote-review-session",
         "daily-quote-review-refresh-race",
-        "daily-quote-review-submit-race"
+        "daily-quote-review-submit-race",
+        "daily-quote-failed-write-read-race"
       ]
     },
     {

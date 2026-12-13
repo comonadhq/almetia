@@ -905,6 +905,13 @@ function DailyReviewWorkspace() {
   const pinSeqRef = useRef(0);
   const quoteEpochRef = useRef(0);
   const quoteReadSeqRef = useRef(0);
+  const quoteWriteErrorEpochRef = useRef(0);
+  const bufferedQuoteReadRef = useRef<{
+    readonly readSeq: number;
+    readonly epochAtStart: number;
+    readonly storeGeneration: number;
+    readonly subject: LearningSubject | null;
+  } | null>(null);
   const lastUrlProjectRef = useRef(normalizedUrlProject);
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
@@ -1026,6 +1033,7 @@ function DailyReviewWorkspace() {
         pendingError: {
           readonly readSeq: number;
           readonly epochAtStart: number;
+          readonly writeErrorEpochAtStart: number;
           readonly message: string;
         } | null;
       } = {
@@ -1035,25 +1043,35 @@ function DailyReviewWorkspace() {
       const startQuoteLoad = (
         quoteClient: ReturnType<typeof createApiClient>,
       ) => {
-        if (pinInFlightRef.current) {
-          return;
-        }
         const readSeq = ++quoteReadSeqRef.current;
         const epochAtStart = quoteEpochRef.current;
+        const writeErrorEpochAtStart = quoteWriteErrorEpochRef.current;
         void fetchTodayQuote(quoteClient).then(
           (quoteResult) => {
             if (
               !mountedRef.current ||
               storeGeneration !== getOfflineStoreGeneration() ||
               readSeq !== quoteReadSeqRef.current ||
-              pinInFlightRef.current ||
               quoteEpochRef.current !== epochAtStart
             ) {
               return;
             }
+            const subject = quoteResult.quote?.subject ?? null;
+            if (pinInFlightRef.current) {
+              bufferedQuoteReadRef.current = {
+                readSeq,
+                epochAtStart,
+                storeGeneration,
+                subject,
+              };
+              return;
+            }
+            bufferedQuoteReadRef.current = null;
             quoteLoadState.pendingError = null;
-            setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
-            setPinError(null);
+            setPinnedQuoteSubject(subject);
+            if (quoteWriteErrorEpochRef.current === writeErrorEpochAtStart) {
+              setPinError(null);
+            }
           },
           (err: unknown) => {
             if (
@@ -1062,6 +1080,7 @@ function DailyReviewWorkspace() {
               readSeq !== quoteReadSeqRef.current ||
               pinInFlightRef.current ||
               quoteEpochRef.current !== epochAtStart ||
+              quoteWriteErrorEpochRef.current !== writeErrorEpochAtStart ||
               quoteLoadState.outcome === "offline"
             ) {
               return;
@@ -1071,7 +1090,12 @@ function DailyReviewWorkspace() {
                 ? err.message
                 : "Could not load Quote of the Day.";
             if (quoteLoadState.outcome === "pending") {
-              quoteLoadState.pendingError = { readSeq, epochAtStart, message };
+              quoteLoadState.pendingError = {
+                readSeq,
+                epochAtStart,
+                writeErrorEpochAtStart,
+                message,
+              };
               return;
             }
             setPinError(message);
@@ -1145,7 +1169,9 @@ function DailyReviewWorkspace() {
           pinSeqRef.current += 1;
           quoteEpochRef.current += 1;
           quoteReadSeqRef.current += 1;
+          quoteWriteErrorEpochRef.current += 1;
           pinInFlightRef.current = false;
+          bufferedQuoteReadRef.current = null;
           setPinBusy(false);
           setPinnedQuoteSubject(null);
           setPinError(null);
@@ -1198,7 +1224,9 @@ function DailyReviewWorkspace() {
             pendingError !== null &&
             pendingError.readSeq === quoteReadSeqRef.current &&
             !pinInFlightRef.current &&
-            quoteEpochRef.current === pendingError.epochAtStart
+            quoteEpochRef.current === pendingError.epochAtStart &&
+            quoteWriteErrorEpochRef.current ===
+              pendingError.writeErrorEpochAtStart
           ) {
             setPinError(pendingError.message);
             quoteLoadState.pendingError = null;
@@ -1279,7 +1307,9 @@ function DailyReviewWorkspace() {
     pinSeqRef.current += 1;
     quoteEpochRef.current += 1;
     quoteReadSeqRef.current += 1;
+    quoteWriteErrorEpochRef.current += 1;
     pinInFlightRef.current = false;
+    bufferedQuoteReadRef.current = null;
     resetMentions();
     setLoadedProjectScope(null);
     setLoading(false);
@@ -1637,7 +1667,6 @@ function DailyReviewWorkspace() {
       pinnedQuoteSubject !== null &&
       isSameLearningSubject(pinnedQuoteSubject, targetSubject);
     const reqSeq = ++pinSeqRef.current;
-    quoteEpochRef.current += 1;
     const expectedOwnerId = ownerId;
     const expectedScope = draftOwnerScopeRef.current;
     const storeGeneration = getOfflineStoreGeneration();
@@ -1659,6 +1688,8 @@ function DailyReviewWorkspace() {
       ) {
         return;
       }
+      quoteEpochRef.current += 1;
+      bufferedQuoteReadRef.current = null;
       setPinnedQuoteSubject(wasPinned ? null : targetSubject);
       toast.success(
         wasPinned ? "Cleared Quote of the Day." : "Pinned as Quote of the Day.",
@@ -1671,6 +1702,17 @@ function DailyReviewWorkspace() {
       ) {
         return;
       }
+      quoteWriteErrorEpochRef.current += 1;
+      const buffered = bufferedQuoteReadRef.current;
+      bufferedQuoteReadRef.current = null;
+      if (
+        buffered !== null &&
+        buffered.storeGeneration === storeGeneration &&
+        buffered.readSeq === quoteReadSeqRef.current &&
+        buffered.epochAtStart === quoteEpochRef.current
+      ) {
+        setPinnedQuoteSubject(buffered.subject);
+      }
       const message =
         err instanceof Error
           ? err.message
@@ -1681,7 +1723,6 @@ function DailyReviewWorkspace() {
       toast.error(message);
     } finally {
       if (reqSeq === pinSeqRef.current) {
-        quoteEpochRef.current += 1;
         pinInFlightRef.current = false;
         setPinBusy(false);
       }
