@@ -1,0 +1,227 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  userEvent,
+  waitFor,
+} from "../../test/setup";
+
+const { Collapsible } = await import("@almetia/ui");
+const { ReaderFindBar } = await import("./reader-find-bar");
+const { READER_PREFERENCES } = await import("./reader-preferences");
+const { ReaderStickyDock } = await import("./reader-sticky-dock");
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
+
+describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [criterion:UI-A11Y-1] [control:reader-pinned-controls-ui]", () => {
+  test("renders dual progress markers, return and set-here controls, transfers focus on activation, and preserves ARIA contracts", async () => {
+    const user = userEvent.setup();
+    let jumped = 0;
+    let setHere = 0;
+    let findRequested = 0;
+    let beforeTypoCalls = 0;
+    let refreshCalls = 0;
+
+    function DockHarness({
+      currentProgress,
+      savedProgress,
+      scrollable,
+      isDiverged,
+      canMoveResumeHere,
+      canRefreshCopy,
+    }: {
+      readonly currentProgress: number;
+      readonly savedProgress: number;
+      readonly scrollable: boolean;
+      readonly isDiverged: boolean;
+      readonly canMoveResumeHere: boolean;
+      readonly canRefreshCopy: boolean;
+    }) {
+      return (
+        <Collapsible open={true} onOpenChange={() => {}}>
+          <ReaderStickyDock
+            backLink={<a href="/inbox">Back to Inbox</a>}
+            readingStatus="inbox"
+            brainStatus="none"
+            busyTriage={false}
+            busyRefresh={false}
+            canRefreshCopy={canRefreshCopy}
+            inspectorOpen={true}
+            preferences={READER_PREFERENCES}
+            currentProgress={currentProgress}
+            savedProgress={savedProgress}
+            scrollable={scrollable}
+            isDiverged={isDiverged}
+            canMoveResumeHere={canMoveResumeHere}
+            findOpen={false}
+            findQuery=""
+            findMatchCount={0}
+            activeMatchIndex={0}
+            findFocusSeq={0}
+            onTriageChange={() => {}}
+            onPromoteEvergreen={() => {}}
+            onRefreshCopy={() => {
+              refreshCalls += 1;
+            }}
+            onJumpToSaved={() => {
+              jumped += 1;
+            }}
+            onSetSavedHere={() => {
+              setHere += 1;
+            }}
+            onBeforeTypographyChange={() => {
+              beforeTypoCalls += 1;
+            }}
+            onFindRequest={() => {
+              findRequested += 1;
+            }}
+            onFindOpenChange={() => {}}
+            onFindQueryChange={() => {}}
+            onFindPrevious={() => {}}
+            onFindNext={() => {}}
+            onFindClose={() => {}}
+          />
+        </Collapsible>
+      );
+    }
+
+    const view = render(
+      <DockHarness
+        currentProgress={0.15}
+        savedProgress={0.62}
+        scrollable={true}
+        isDiverged={true}
+        canMoveResumeHere={true}
+        canRefreshCopy={true}
+      />,
+    );
+
+    const dock = view.container.querySelector(
+      '[data-slot="reader-sticky-dock"]',
+    );
+    expect(dock).not.toBeNull();
+    expect(dock?.className).toContain("sticky");
+    expect(dock?.className).toContain("z-20");
+
+    const findButton = screen.getByRole("button", { name: "Find in Document" });
+    expect(findButton.getAttribute("aria-label")).toBeNull();
+    expect(findButton.getAttribute("aria-keyshortcuts")).toBeTruthy();
+
+    expect(
+      screen.getByRole("group", { name: "Document triage actions" }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("button", { name: "Keep in Second Brain" }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("button", { name: "Hide inspector" }),
+    ).toBeDefined();
+    expect(
+      screen.getByRole("toolbar", { name: "Reader controls" }),
+    ).toBeDefined();
+
+    const progress = screen.getByRole("progressbar", {
+      name: "Reading progress",
+    });
+    expect(progress.getAttribute("aria-valuetext")).toContain("15%");
+    expect(progress.getAttribute("aria-valuetext")).toContain("62%");
+
+    const savedMarker = view.container.querySelector(
+      '[data-slot="reader-saved-marker"]',
+    );
+    expect(savedMarker).not.toBeNull();
+
+    const returnButton = screen.getByRole("button", {
+      name: "Return to saved reading position (62%)",
+    });
+    await user.click(returnButton);
+    expect(jumped).toBe(1);
+    expect(document.activeElement).toBe(findButton);
+
+    const setHereButton = screen.getByRole("button", {
+      name: "Move saved reading position here (15%)",
+    });
+    await user.click(setHereButton);
+    expect(setHere).toBe(1);
+    expect(document.activeElement).toBe(findButton);
+
+    await user.click(
+      screen.getByRole("button", { name: "Reading appearance" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Sans" }));
+    expect(beforeTypoCalls).toBe(1);
+    await user.keyboard("{Escape}");
+
+    await user.click(
+      screen.getByRole("button", { name: "More document actions" }),
+    );
+    const refreshMenuItem = await screen.findByRole("menuitem", {
+      name: "Refresh copy",
+    });
+    await user.click(refreshMenuItem);
+    expect(refreshCalls).toBe(1);
+
+    fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true });
+    expect(findRequested).toBe(1);
+
+    view.rerender(
+      <DockHarness
+        currentProgress={0.15}
+        savedProgress={0.62}
+        scrollable={false}
+        isDiverged={false}
+        canMoveResumeHere={false}
+        canRefreshCopy={false}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "Return to saved reading position (62%)",
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: "Move saved reading position here (15%)",
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "More document actions" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh copy" })).toBeNull();
+  });
+
+  test("ReaderFindBar focuses input with preventScroll true", async () => {
+    const focusOptions: (FocusOptions | undefined)[] = [];
+    const originalFocus = HTMLInputElement.prototype.focus;
+    HTMLInputElement.prototype.focus = function (options?: FocusOptions) {
+      focusOptions.push(options);
+      return originalFocus.call(this, options);
+    };
+
+    try {
+      render(
+        <ReaderFindBar
+          query="memory"
+          matchCount={2}
+          activeMatchIndex={0}
+          focusRequestSeq={1}
+          onQueryChange={() => {}}
+          onPrevious={() => {}}
+          onNext={() => {}}
+          onClose={() => {}}
+        />,
+      );
+      await waitFor(() => {
+        expect(focusOptions.length).toBeGreaterThan(0);
+      });
+      expect(focusOptions.at(-1)).toEqual({ preventScroll: true });
+    } finally {
+      HTMLInputElement.prototype.focus = originalFocus;
+    }
+  });
+});
