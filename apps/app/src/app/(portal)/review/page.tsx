@@ -926,6 +926,7 @@ function DailyReviewWorkspace() {
   const lastAppliedQuoteReadSeqRef = useRef(0);
   const quoteWriteErrorEpochRef = useRef(0);
   const foregroundQuoteInFlightRef = useRef(0);
+  const quoteRecheckSeqRef = useRef(0);
   const quoteRecheckInFlightRef = useRef(false);
   const hasLoadedOnceRef = useRef(false);
   const pinnedQuoteRef = useRef<TodayQuote | null>(null);
@@ -1109,6 +1110,7 @@ function DailyReviewWorkspace() {
     ) {
       return;
     }
+    const recheckSeq = ++quoteRecheckSeqRef.current;
     const readSeq = ++quoteReadSeqRef.current;
     const epochAtStart = quoteEpochRef.current;
     const writeErrorEpochAtStart = quoteWriteErrorEpochRef.current;
@@ -1149,7 +1151,7 @@ function DailyReviewWorkspace() {
     } catch {
       return;
     } finally {
-      if (readSeq === quoteReadSeqRef.current) {
+      if (recheckSeq === quoteRecheckSeqRef.current) {
         quoteRecheckInFlightRef.current = false;
       }
     }
@@ -1521,6 +1523,7 @@ function DailyReviewWorkspace() {
     lastAppliedQuoteReadSeqRef.current = quoteReadSeqRef.current;
     quoteWriteErrorEpochRef.current += 1;
     pinInFlightRef.current = false;
+    quoteRecheckSeqRef.current += 1;
     quoteRecheckInFlightRef.current = false;
     hasLoadedOnceRef.current = false;
     bufferedQuoteReadRef.current = null;
