@@ -198,33 +198,69 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(isResumeDiverged(becameScrollable.state)).toBe(true);
   });
 
-  test("satisfies left and right identity laws for no-op programmatic and idle resume transitions", () => {
+  test("satisfies left and right identity laws on full DualProgressTransition equality", () => {
     const start = createInitialDualProgressState(0.4, true);
-    const noopProgrammatic = (state: typeof start) =>
+    const idState = (state: typeof start) =>
       reduceDualProgress(state, {
         kind: "programmatic_scroll",
         progress: state.currentProgress,
+      }).state;
+    const idTransition = (
+      transition: ReturnType<typeof reduceDualProgress>,
+    ): ReturnType<typeof reduceDualProgress> => {
+      const next = reduceDualProgress(transition.state, {
+        kind: "programmatic_scroll",
+        progress: transition.state.currentProgress,
       });
-    const noopResume = (state: typeof start) =>
-      reduceDualProgress(state, {
-        kind: "explicit_resume",
-        progress: state.persistedProgress,
-      });
+      return {
+        state: next.state,
+        flushMode:
+          next.flushMode === "none" ? transition.flushMode : next.flushMode,
+        notifyExplicitError:
+          transition.notifyExplicitError || next.notifyExplicitError,
+      };
+    };
 
-    const direct = reduceDualProgress(start, {
-      kind: "user_scroll",
-      progress: 0.7,
-    });
-    const leftId = reduceDualProgress(noopProgrammatic(start).state, {
-      kind: "user_scroll",
-      progress: 0.7,
-    });
-    const rightId = noopProgrammatic(direct.state);
+    const explicitStarted = reduceDualProgress(
+      reduceDualProgress(
+        reduceDualProgress(start, { kind: "user_scroll", progress: 0.15 })
+          .state,
+        { kind: "explicit_resume", progress: 0.15 },
+      ).state,
+      { kind: "write_started", target: 0.15 },
+    ).state;
 
-    expect(leftId).toEqual(direct);
-    expect(rightId.state).toEqual(direct.state);
-    expect(noopResume(start).state).toEqual(start);
-    expect(noopResume(start).flushMode).toBe("none");
+    const cases: readonly {
+      readonly state: typeof start;
+      readonly action: Parameters<typeof reduceDualProgress>[1];
+    }[] = [
+      { state: start, action: { kind: "user_scroll", progress: 0.7 } },
+      { state: start, action: { kind: "user_scroll", progress: 0.15 } },
+      { state: start, action: { kind: "explicit_resume", progress: 0.15 } },
+      {
+        state: explicitStarted,
+        action: { kind: "write_failed", target: 0.15 },
+      },
+    ];
+
+    for (const item of cases) {
+      const direct = reduceDualProgress(item.state, item.action);
+      const leftId = reduceDualProgress(idState(item.state), item.action);
+      const rightId = idTransition(direct);
+
+      expect(leftId).toEqual(direct);
+      expect(rightId).toEqual(direct);
+    }
+
+    const noopResume = reduceDualProgress(start, {
+      kind: "explicit_resume",
+      progress: start.persistedProgress,
+    });
+    expect(noopResume).toEqual({
+      state: start,
+      flushMode: "none",
+      notifyExplicitError: false,
+    });
   });
 
   test("clears stale pendingTarget when forward user_scroll returns to persistedProgress", () => {
