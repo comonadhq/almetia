@@ -884,9 +884,19 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
 
     const box = await screen.findByRole("textbox", { name: "Switched note" });
     await user.click(box);
-    await user.type(box, " edited");
+    const textNode = box.querySelector("p")?.firstChild;
+    const sel = window.getSelection();
+    if (sel !== null && textNode !== null && textNode !== undefined) {
+      const range = document.createRange();
+      range.setStart(textNode, textNode.textContent?.length ?? 0);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+    }
+    await user.type(box, " edited", { skipClick: true });
     await waitFor(() => {
-      expect(docAChanges.at(-1)).toContain("edited");
+      expect(docAChanges.at(-1)).toBe("Alpha edited");
     });
 
     rerender(
@@ -999,7 +1009,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     const { container } = render(<BoundedHarness />);
     const box = await screen.findByRole("textbox", { name: "Bounded note" });
     await user.click(box);
-    await user.type(box, "abcd");
+    await user.type(box, "abcd", { skipClick: true });
 
     await waitFor(() => {
       expect(latestValue).toBe("abc");
@@ -1104,7 +1114,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       name: "Mention undo body",
     });
     await user.click(box);
-    await user.type(box, "See @Spaced");
+    await user.type(box, "See @Spaced", { skipClick: true });
     const option = await screen.findByRole("option", {
       name: /Spaced Repetition Notes/i,
     });
