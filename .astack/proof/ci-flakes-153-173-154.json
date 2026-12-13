@@ -32,6 +32,30 @@
       "obligation": "BUG-154-1"
     },
     {
+      "path": "apps/app/src/test/agent-grants.test.tsx",
+      "obligation": "BUG-154-1"
+    },
+    {
+      "path": "apps/app/src/test/digest-preferences.test.tsx",
+      "obligation": "BUG-154-1"
+    },
+    {
+      "path": "apps/app/src/test/extension-connect.test.tsx",
+      "obligation": "BUG-154-1"
+    },
+    {
+      "path": "apps/app/src/test/pending-agent-grades.test.tsx",
+      "obligation": "BUG-154-1"
+    },
+    {
+      "path": "apps/app/src/test/telegram-bot.test.tsx",
+      "obligation": "BUG-154-1"
+    },
+    {
+      "path": "apps/app/src/test/youtube-transcript.test.tsx",
+      "obligation": "BUG-154-1"
+    },
+    {
       "path": ".astack/proof/*",
       "obligation": "BUG-153-1"
     },
@@ -208,7 +232,7 @@
     {
       "file": "formal/CiFlakeGuards.tla",
       "action": "EvaluateJobBudget",
-      "original": "jobStatus = \"completed\" \\/ (jobConclusion /= \"none\" /\\ validTimestamps)",
+      "original": "jobStatus = \"completed\"\n             \\/ (jobStatus = \"in_progress\" /\\ jobConclusion /= \"none\" /\\ validTimestamps)",
       "replacement": "jobStatus = \"completed\"",
       "defect": "Requiring jobStatus = completed rejects finished in_progress merge-queue jobs with terminal conclusion and valid timestamps as missing.",
       "expect": {

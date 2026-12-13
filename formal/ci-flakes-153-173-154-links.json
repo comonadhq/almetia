@@ -16,7 +16,8 @@
       "criterion": "BUG-173-1",
       "controls": [
         "reader-project-26-membership",
-        "reader-projects-parallel-load"
+        "reader-projects-parallel-load",
+        "reader-retry-reloads-projects"
       ]
     },
     {

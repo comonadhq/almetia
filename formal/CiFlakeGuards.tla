@@ -30,7 +30,7 @@ vars == <<
   keyHandled
 >>
 
-JobStatuses == {"completed", "in_progress"}
+JobStatuses == {"completed", "in_progress", "queued"}
 JobConclusions == {"none", "success", "skipped"}
 BudgetOutcomes == {"pending", "pass", "violation", "missing"}
 
@@ -65,7 +65,8 @@ TypeOK ==
 EvaluateJobBudget ==
   /\ budgetOutcome = "pending"
   /\ LET jobCompleted ==
-           jobStatus = "completed" \/ (jobConclusion /= "none" /\ validTimestamps)
+           jobStatus = "completed"
+             \/ (jobStatus = "in_progress" /\ jobConclusion /= "none" /\ validTimestamps)
      IN budgetOutcome' =
           IF ~jobCompleted THEN "missing"
           ELSE IF jobConclusion = "skipped" THEN "pass"
@@ -138,6 +139,7 @@ BudgetVerdictExact ==
           => budgetOutcome = "violation")
     /\ ((jobStatus = "in_progress" /\ (jobConclusion = "none" \/ ~validTimestamps))
           => budgetOutcome = "missing")
+    /\ (jobStatus = "queued" => budgetOutcome = "missing")
 
 ProjectsNotBlockedOnDoc ==
   readerMounted => projectsStarted
