@@ -1905,6 +1905,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
   });
 
   afterEach(async () => {
+    cleanup();
     globalThis.fetch = originalFetch;
     await clearOfflineStore();
     resetDefaultOfflineStoreForTests(null);
