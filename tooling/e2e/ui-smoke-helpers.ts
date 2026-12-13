@@ -691,6 +691,88 @@ export async function signInPortal(page: Page, email: string): Promise<void> {
   await page.waitForURL((url) => url.pathname === "/", { timeout: 15_000 });
 }
 
+export async function seedLongReaderDocument(
+  existingDocumentId: string,
+  projectId?: string,
+): Promise<{ readonly documentId: string }> {
+  const unique = crypto.randomUUID();
+  const sections: string[] = [
+    "# Deep Reading Systems and Dual Progress Craft",
+    "",
+    "Long-form reading needs calm controls that stay reachable without stealing focus or overwriting progress.",
+  ];
+  for (let i = 1; i <= 36; i += 1) {
+    sections.push(
+      "",
+      `## Section ${i}: Durable Reading Context`,
+      "",
+      `Section ${i} explores how calm typography, stable anchors, and spaced recall reinforce long-form comprehension across devices. Readers often glance back at earlier claims or figures before returning to their active passage without losing their place.`,
+      "",
+      i === 34
+        ? "This late passage holds the unique anchorneedle term so Find mid-Document tests real programmatic scroll clearance below the sticky dock."
+        : `Paragraph ${i}.2 expands on retention curves, deliberate margin notes, and effortless navigation between active prose and secondary reference material.`,
+    );
+  }
+  const markdown = sections.join("\n");
+  const db = bootSpaceDb({
+    connectionString: ACTIVE_DATABASE_URL,
+    max: 1,
+  });
+  try {
+    const [spaceRow] = await db.client<{ space_id: string }[]>`
+      select space_id from public.documents where id = ${existingDocumentId}
+    `;
+    if (spaceRow === undefined) {
+      throw new Error(
+        `Could not resolve space_id for document ${existingDocumentId}`,
+      );
+    }
+    const [docRow] = await db.client<{ id: string }[]>`
+      insert into public.documents (
+        space_id, kind, title, author, canonical_url, reading_status, brain_status, fetch_status, reading_progress
+      )
+      values (
+        ${spaceRow.space_id},
+        'web',
+        'Deep Reading Systems and Dual Progress Craft',
+        'Ada Lovelace',
+        ${`https://almetia.com/long-essay/${unique}`},
+        'inbox',
+        'none',
+        'ready',
+        0
+      )
+      returning id
+    `;
+    if (docRow === undefined) {
+      throw new Error("Failed to insert long reader document");
+    }
+    await db.client`
+      insert into public.document_snapshots (
+        space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash, captured_at
+      )
+      values (
+        ${spaceRow.space_id},
+        ${docRow.id},
+        ${markdown},
+        '<p>Deep Reading Systems</p>',
+        'defuddle',
+        ${`long-reader-${unique}`},
+        now()
+      )
+    `;
+    if (projectId !== undefined) {
+      await db.client`
+        insert into public.project_items (space_id, project_id, document_id)
+        values (${spaceRow.space_id}, ${projectId}, ${docRow.id})
+      `;
+    }
+    return { documentId: docRow.id };
+  } finally {
+    await db.close();
+  }
+}
+
 export const smokeTest = test.extend<{ seeded: SeededSession }>({
   seeded: async ({ browser: _browser }, use) => {
     const session = await createSeededUser();

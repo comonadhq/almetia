@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { Toaster } from "@almetia/ui";
 import { useRef } from "react";
 import { z } from "zod";
 import {
@@ -13,7 +12,9 @@ import {
   userEvent,
   waitFor,
 } from "../../test/setup";
-import { useReadingProgressSync } from "./reader-progress";
+
+const { Toaster } = await import("@almetia/ui");
+const { useReadingProgressSync } = await import("./reader-progress");
 
 const ORIGINAL_FETCH = globalThis.fetch;
 const ORIGINAL_SCROLL_TO = window.scrollTo;
@@ -125,7 +126,7 @@ afterEach(() => {
   Reflect.set(window, "scrollTo", ORIGINAL_SCROLL_TO);
 });
 
-describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1] [criterion:PROG-FAIL-2] [criterion:PROG-RACE-1] [criterion:PROG-NAV-1] [criterion:PROG-JUMP-1] [criterion:PROG-SHORT-1]", () => {
+describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1] [criterion:PROG-FAIL-2] [criterion:PROG-RACE-1] [criterion:PROG-NAV-1] [criterion:PROG-JUMP-1] [criterion:PROG-SHORT-1] [control:reader-dual-progress-hook]", () => {
   test("preserves savedProgress on passive upward scroll, jumps back, and flushes explicit setSavedHere immediately with rollback on error", async () => {
     const user = userEvent.setup();
     const writes: number[] = [];
@@ -256,8 +257,11 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     await user.click(
       screen.getByRole("button", { name: "Programmatic forward" }),
     );
+    fireEvent(window, new Event("resize"));
+    setScrollMetrics({ scrollY: 858, scrollHeight: 2000, innerHeight: 1000 });
+    fireEvent.scroll(window);
     await new Promise((resolve) => setTimeout(resolve, 90));
-    expect(screen.getByTestId("current").textContent).toBe("0.85");
+    expect(screen.getByTestId("current").textContent).toBe("0.858");
     expect(screen.getByTestId("saved").textContent).toBe("0.2");
     expect(screen.getByTestId("diverged").textContent).toBe("true");
     expect(writes).toEqual([]);

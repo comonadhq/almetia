@@ -15,10 +15,11 @@ const { ReaderStickyDock } = await import("./reader-sticky-dock");
 
 afterEach(() => {
   cleanup();
+  READER_PREFERENCES.toolbar.set("expanded");
   window.localStorage.clear();
 });
 
-describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [criterion:UI-A11Y-1] [control:reader-pinned-controls-ui]", () => {
+describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [criterion:UI-A11Y-1] [control:reader-sticky-dock-parts]", () => {
   test("renders dual progress markers, return and set-here controls, transfers focus on activation, and preserves ARIA contracts", async () => {
     const user = userEvent.setup();
     let jumped = 0;
@@ -130,21 +131,22 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     });
     expect(progress.getAttribute("aria-valuetext")).toContain("15%");
     expect(progress.getAttribute("aria-valuetext")).toContain("62%");
+    expect(progress.querySelectorAll("button").length).toBe(0);
 
     const savedMarker = view.container.querySelector(
-      '[data-slot="reader-saved-marker"]',
+      '[data-reader-marker="saved"]',
     );
     expect(savedMarker).not.toBeNull();
 
     const returnButton = screen.getByRole("button", {
-      name: "Return to saved reading position (62%)",
+      name: "Return to 62% saved reading position",
     });
     await user.click(returnButton);
     expect(jumped).toBe(1);
     expect(document.activeElement).toBe(findButton);
 
     const setHereButton = screen.getByRole("button", {
-      name: "Move saved reading position here (15%)",
+      name: "Set here (15% saved reading position)",
     });
     await user.click(setHereButton);
     expect(setHere).toBe(1);
@@ -169,6 +171,25 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true });
     expect(findRequested).toBe(1);
 
+    const controlsToggle = screen.getByRole("button", { name: "Controls" });
+    expect(controlsToggle.getAttribute("aria-expanded")).toBe("true");
+    const controlsPanel = view.container.querySelector(
+      '[data-slot="reader-controls-panel"]',
+    );
+    expect(controlsPanel?.hasAttribute("hidden")).toBe(false);
+
+    await user.click(controlsToggle);
+    expect(controlsToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(controlsPanel?.hasAttribute("hidden")).toBe(true);
+
+    await user.click(returnButton);
+    expect(jumped).toBe(2);
+    expect(document.activeElement).toBe(controlsToggle);
+
+    await user.click(controlsToggle);
+    expect(controlsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(controlsPanel?.hasAttribute("hidden")).toBe(false);
+
     view.rerender(
       <DockHarness
         currentProgress={0.15}
@@ -181,12 +202,12 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     );
     expect(
       screen.queryByRole("button", {
-        name: "Return to saved reading position (62%)",
+        name: "Return to 62% saved reading position",
       }),
     ).toBeNull();
     expect(
       screen.queryByRole("button", {
-        name: "Move saved reading position here (15%)",
+        name: "Set here (15% saved reading position)",
       }),
     ).toBeNull();
     expect(

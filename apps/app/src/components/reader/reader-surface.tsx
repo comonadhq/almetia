@@ -36,6 +36,7 @@ import {
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 import {
   type AnchoredHighlightSpan,
   buildBlockSegments,
@@ -46,7 +47,6 @@ import {
   resolveRangeOffsetsInProse,
   type VisibleBlockAnchor,
 } from "./reader-anchors";
-import type { ProgrammaticScrollOptions } from "./reader-progress";
 import {
   ReaderMediaFigure,
   type ResolvedReaderMediaItem,
@@ -58,6 +58,7 @@ import {
   readerLineHeightClass,
   readerMeasureClass,
 } from "./reader-preferences";
+import type { ProgrammaticScrollOptions } from "./reader-progress";
 
 function resolveReaderSegmentHref(rawHref: string | null): {
   readonly href: string;

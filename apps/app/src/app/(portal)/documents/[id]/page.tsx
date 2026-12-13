@@ -61,9 +61,9 @@ import {
   addProjectItems,
   createApiClient,
   createHighlight,
-  dismissProjectSuggestion,
   type DocumentAssignedProject,
   type DocumentDetailResponse,
+  dismissProjectSuggestion,
   getDocumentDetail,
   listLearningEnrolmentsForSubjects,
   listProjects,
@@ -958,9 +958,17 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   }, []);
 
   const handleBeforeTypographyChange = useCallback(() => {
+    const dockEl = readerRootRef.current?.querySelector(
+      '[data-slot="reader-sticky-dock"]',
+    );
+    const dockBottom =
+      dockEl instanceof HTMLElement
+        ? Math.ceil(dockEl.getBoundingClientRect().bottom)
+        : dockHeightRef.current;
+    dockHeightRef.current = dockBottom;
     pendingTypographyAnchorRef.current = captureTopVisibleBlockAnchor(
       readerProseRef.current,
-      dockHeightRef.current,
+      dockBottom,
       window.scrollY,
     );
   }, []);
@@ -1100,9 +1108,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   }
 
   const handleFindRequest = useCallback(() => {
+    runProgrammaticScroll(() => {});
     setFindOpen(true);
     setFindFocusSeq((prev) => prev + 1);
-  }, []);
+  }, [runProgrammaticScroll]);
 
   const backLink = (
     <ReaderBackLink
@@ -1180,6 +1189,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               setActiveMatchIndex(0);
             }}
             onDockHeightChange={handleDockHeightChange}
+            onProgrammaticScroll={runProgrammaticScroll}
           />
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">

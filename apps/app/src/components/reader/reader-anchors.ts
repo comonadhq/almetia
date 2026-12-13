@@ -7,8 +7,8 @@ import {
   type ReaderProjection,
   type ReaderTextMatch,
   type ResolvedHighlightAnchor,
-  resolveHighlightAnchor,
   type Result,
+  resolveHighlightAnchor,
 } from "@almetia/schemas";
 
 export interface ReaderSelectionInput {

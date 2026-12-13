@@ -5,6 +5,7 @@ import {
   applyTheme,
   applyViewportAndCheck,
   runSeriousAxeCheck,
+  seedLongReaderDocument,
   signInPortal,
   smokeTest,
 } from "./ui-smoke-helpers";
@@ -334,6 +335,352 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await page.keyboard.down("Shift");
       await page.keyboard.up("Shift");
       await expect(selectionPopover).toBeHidden();
+    },
+  );
+
+  smokeTest(
+    "pinned Reader controls and dual progress markers preserve place on upward scroll, appearance reflow, Find jump, and reload across 1440 px and 375 px light and dark themes [criterion:UI-MOBILE-1] [criterion:UI-A11Y-1] [criterion:TYPO-ANCHOR-1] [criterion:PROG-JUMP-1] [control:reader-pinned-controls-e2e]",
+    async ({ page, seeded }) => {
+      const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+      if (screenshotDir !== undefined) {
+        mkdirSync(screenshotDir, { recursive: true });
+      }
+
+      const longDoc = await seedLongReaderDocument(
+        seeded.documentId,
+        seeded.projectId,
+      );
+      const progressWrites: number[] = [];
+      page.on("request", (req) => {
+        if (
+          req.url().includes("/trpc/documents.updateProgress") &&
+          req.method() === "POST"
+        ) {
+          const raw = req.postData();
+          if (raw !== null) {
+            const match = /"readingProgress":([0-9.]+)/.exec(raw);
+            if (match?.[1] !== undefined) {
+              progressWrites.push(Number(match[1]));
+            }
+          }
+        }
+      });
+
+      await signInPortal(page, seeded.email);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`/documents/${longDoc.documentId}`, {
+        waitUntil: "networkidle",
+      });
+
+      const dock = page.locator('[data-slot="reader-sticky-dock"]');
+      await expect(dock).toBeVisible();
+
+      const savePromise = page.waitForResponse(
+        (res) =>
+          res.url().includes("/trpc/documents.updateProgress") &&
+          res.request().method() === "POST" &&
+          res.ok(),
+      );
+
+      await page.evaluate(() => {
+        const prose = document.querySelector('[data-slot="reader-prose"]');
+        if (!(prose instanceof HTMLElement)) return;
+        const rect = prose.getBoundingClientRect();
+        const scrollable = Math.max(1, rect.height - window.innerHeight);
+        const top = Math.round(rect.top + window.scrollY + scrollable * 0.6);
+        window.scrollTo({ top, behavior: "auto" });
+      });
+      await savePromise;
+      expect(progressWrites.length).toBeGreaterThanOrEqual(1);
+      const savedAfterDown = progressWrites.at(-1) ?? 0;
+      expect(savedAfterDown).toBeGreaterThan(0.5);
+
+      const writesBeforeUp = progressWrites.length;
+      await page.evaluate(() => {
+        const prose = document.querySelector('[data-slot="reader-prose"]');
+        if (!(prose instanceof HTMLElement)) return;
+        const rect = prose.getBoundingClientRect();
+        const scrollable = Math.max(1, rect.height - window.innerHeight);
+        const top = Math.round(rect.top + window.scrollY + scrollable * 0.15);
+        window.scrollTo({ top, behavior: "auto" });
+      });
+
+      const returnButton = page.getByRole("button", {
+        name: /Return to \d+% saved reading position/,
+      });
+      const setHereButton = page.getByRole("button", {
+        name: /Set here \(\d+% saved reading position\)/,
+      });
+      const currentMarker = page.locator('[data-reader-marker="current"]');
+      const savedMarker = page.locator('[data-reader-marker="saved"]');
+
+      await expect(returnButton).toBeVisible();
+      await expect(setHereButton).toBeVisible();
+      await expect(currentMarker).toBeVisible();
+      await expect(savedMarker).toBeVisible();
+
+      await page.waitForTimeout(550);
+      expect(progressWrites.length).toBe(writesBeforeUp);
+
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(page, theme);
+        for (const vp of [
+          { width: 1440, height: 900 },
+          { width: 375, height: 812 },
+        ] as const) {
+          await page.setViewportSize(vp);
+          await page.evaluate(async () => {
+            const prose = document.querySelector('[data-slot="reader-prose"]');
+            if (prose instanceof HTMLElement) {
+              const rect = prose.getBoundingClientRect();
+              const scrollable = Math.max(1, rect.height - window.innerHeight);
+              const top = Math.round(
+                rect.top + window.scrollY + scrollable * 0.15,
+              );
+              window.scrollTo({ top, behavior: "auto" });
+            }
+            await new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            );
+          });
+
+          await expect(returnButton).toBeVisible();
+          const metrics = await page.evaluate(() => {
+            const dockEl = document.querySelector(
+              '[data-slot="reader-sticky-dock"]',
+            );
+            const progressEl = document.querySelector('[data-slot="progress"]');
+            const toolbarEl = document.querySelector(
+              '[aria-label="Reader controls"]',
+            );
+            const trackEl = document.querySelector(
+              '[data-slot="progress-track"]',
+            );
+            const pinEl = document.querySelector(
+              '[data-reader-marker="saved"]',
+            );
+            if (
+              !(dockEl instanceof HTMLElement) ||
+              !(progressEl instanceof HTMLElement) ||
+              !(toolbarEl instanceof HTMLElement) ||
+              !(trackEl instanceof HTMLElement) ||
+              !(pinEl instanceof HTMLElement)
+            ) {
+              return null;
+            }
+            const dr = dockEl.getBoundingClientRect();
+            const pr = progressEl.getBoundingClientRect();
+            const tr = toolbarEl.getBoundingClientRect();
+            const trackRect = trackEl.getBoundingClientRect();
+            const pinRect = pinEl.getBoundingClientRect();
+            return {
+              scrollY: window.scrollY,
+              overflow:
+                document.documentElement.scrollWidth -
+                document.documentElement.clientWidth,
+              dockTop: dr.top,
+              dockBottom: dr.bottom,
+              disjoint:
+                pr.bottom <= tr.top + 1 ||
+                tr.bottom <= pr.top + 1 ||
+                pr.right <= tr.left + 1,
+              pinInsideTrack:
+                pinRect.left >= trackRect.left - 2 &&
+                pinRect.right <= trackRect.right + 2,
+            };
+          });
+          expect(metrics).not.toBeNull();
+          if (metrics !== null) {
+            expect(metrics.scrollY).toBeGreaterThan(200);
+            expect(metrics.overflow).toBeLessThanOrEqual(1);
+            expect(metrics.dockTop).toBeGreaterThanOrEqual(-1);
+            expect(metrics.dockTop).toBeLessThanOrEqual(16);
+            expect(metrics.disjoint).toBe(true);
+            expect(metrics.pinInsideTrack).toBe(true);
+          }
+
+          if (screenshotDir !== undefined) {
+            await page.screenshot({
+              path: join(
+                screenshotDir,
+                `reader-182-diverged-${theme}-${vp.width}.png`,
+              ),
+              fullPage: false,
+            });
+          }
+          expect(await runSeriousAxeCheck(page)).toEqual([]);
+        }
+      }
+
+      await applyTheme(page, "light");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect(returnButton).toBeVisible();
+      await returnButton.click();
+      await expect(returnButton).toBeHidden();
+      const scrollAfterReturn = await page.evaluate(() => window.scrollY);
+      expect(scrollAfterReturn).toBeGreaterThan(1500);
+
+      const anchorBeforeReflow = await page.evaluate(() => {
+        const dockEl = document.querySelector(
+          '[data-slot="reader-sticky-dock"]',
+        );
+        const dockBottom = Math.ceil(
+          dockEl?.getBoundingClientRect().bottom ?? 0,
+        );
+        const blocks = document.querySelectorAll(
+          '[data-slot="reader-prose"] [data-reader-block-id]',
+        );
+        for (const node of blocks) {
+          if (!(node instanceof HTMLElement)) continue;
+          const rect = node.getBoundingClientRect();
+          if (rect.bottom > dockBottom + 1) {
+            const visibleFraction =
+              rect.top < dockBottom && rect.height > 1
+                ? Math.min(
+                    1,
+                    Math.max(0, (dockBottom - rect.top) / rect.height),
+                  )
+                : 0;
+            return {
+              blockId: node.getAttribute("data-reader-block-id"),
+              targetY: visibleFraction > 0 ? dockBottom : rect.top,
+              visibleFraction,
+            };
+          }
+        }
+        return null;
+      });
+      expect(anchorBeforeReflow?.blockId).toBeTruthy();
+
+      const writesBeforeTypo = progressWrites.length;
+      await page.getByRole("button", { name: "Reading appearance" }).click();
+      await page.getByRole("button", { name: "Sans" }).click();
+      await page.keyboard.press("Escape");
+
+      const anchorAfterReflow = await page.evaluate((anchor) => {
+        if (anchor === null || anchor.blockId === null) return null;
+        const blocks = document.querySelectorAll(
+          '[data-slot="reader-prose"] [data-reader-block-id]',
+        );
+        for (const node of blocks) {
+          if (
+            node instanceof HTMLElement &&
+            node.getAttribute("data-reader-block-id") === anchor.blockId
+          ) {
+            const rect = node.getBoundingClientRect();
+            return anchor.visibleFraction > 0
+              ? rect.top + anchor.visibleFraction * rect.height
+              : rect.top;
+          }
+        }
+        return null;
+      }, anchorBeforeReflow);
+
+      expect(anchorAfterReflow).not.toBeNull();
+      if (anchorBeforeReflow !== null && anchorAfterReflow !== null) {
+        expect(
+          Math.abs(anchorAfterReflow - anchorBeforeReflow.targetY),
+        ).toBeLessThanOrEqual(16);
+      }
+      await page.waitForTimeout(550);
+      expect(progressWrites.length).toBe(writesBeforeTypo);
+
+      const writesBeforeFind = progressWrites.length;
+      await page.getByRole("button", { name: "Find in Document" }).click();
+      await page
+        .getByRole("textbox", { name: "Search passage text" })
+        .fill("anchorneedle");
+      await expect(page.getByText("1 / 1")).toBeVisible();
+      const findClearance = await page.evaluate(() => {
+        const dockEl = document.querySelector(
+          '[data-slot="reader-sticky-dock"]',
+        );
+        const matchEl = document.querySelector('[data-find-match-index="0"]');
+        if (
+          !(dockEl instanceof HTMLElement) ||
+          !(matchEl instanceof HTMLElement)
+        ) {
+          return null;
+        }
+        return {
+          dockBottom: dockEl.getBoundingClientRect().bottom,
+          matchTop: matchEl.getBoundingClientRect().top,
+        };
+      });
+      expect(findClearance).not.toBeNull();
+      if (findClearance !== null) {
+        expect(findClearance.matchTop).toBeGreaterThanOrEqual(
+          findClearance.dockBottom - 1,
+        );
+      }
+      await page.waitForTimeout(550);
+      expect(progressWrites.length).toBe(writesBeforeFind);
+      await page.getByRole("button", { name: "Close find" }).click();
+
+      const controlsToggle = page.getByRole("button", { name: "Controls" });
+      await expect(controlsToggle).toHaveAttribute("aria-expanded", "true");
+      const expandedHeight1440 = await dock.evaluate(
+        (el) => el.getBoundingClientRect().height,
+      );
+      const writesBeforeCollapse = progressWrites.length;
+      await controlsToggle.click();
+      await expect(controlsToggle).toHaveAttribute("aria-expanded", "false");
+      const collapsedHeight1440 = await dock.evaluate(
+        (el) => el.getBoundingClientRect().height,
+      );
+      expect(expandedHeight1440 - collapsedHeight1440).toBeGreaterThanOrEqual(
+        28,
+      );
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+      if (screenshotDir !== undefined) {
+        await page.screenshot({
+          path: join(screenshotDir, "reader-182-collapsed-light-1440.png"),
+          fullPage: false,
+        });
+      }
+
+      await page.setViewportSize({ width: 375, height: 812 });
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+      if (screenshotDir !== undefined) {
+        await page.screenshot({
+          path: join(screenshotDir, "reader-182-collapsed-light-375.png"),
+          fullPage: false,
+        });
+      }
+      await page.waitForTimeout(550);
+      expect(progressWrites.length).toBe(writesBeforeCollapse);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await controlsToggle.click();
+      await expect(controlsToggle).toHaveAttribute("aria-expanded", "true");
+
+      await page.evaluate(() => {
+        const prose = document.querySelector('[data-slot="reader-prose"]');
+        if (!(prose instanceof HTMLElement)) return;
+        const rect = prose.getBoundingClientRect();
+        const scrollable = Math.max(1, rect.height - window.innerHeight);
+        const top = Math.round(rect.top + window.scrollY + scrollable * 0.2);
+        window.scrollTo({ top, behavior: "auto" });
+      });
+      await expect(setHereButton).toBeVisible();
+      const explicitSavePromise = page.waitForResponse(
+        (res) =>
+          res.url().includes("/trpc/documents.updateProgress") &&
+          res.request().method() === "POST" &&
+          res.ok(),
+      );
+      await setHereButton.click();
+      await explicitSavePromise;
+      expect(progressWrites.at(-1) ?? 1).toBeLessThan(0.3);
+
+      await page.reload({ waitUntil: "networkidle" });
+      await expect(dock).toBeVisible();
+      const progressText = await page
+        .getByRole("progressbar", { name: "Reading progress" })
+        .getAttribute("aria-valuetext");
+      expect(progressText).toContain("20%");
     },
   );
 });

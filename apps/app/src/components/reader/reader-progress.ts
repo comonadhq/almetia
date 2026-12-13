@@ -144,6 +144,7 @@ export function syncReadingProgress({
   let programmaticActive = false;
   let programmaticToken = 0;
   let programmaticExpectedY: number | null = null;
+  let programmaticExpectedProgress: number | null = null;
   let programmaticRaf1: number | null = null;
   let programmaticRaf2: number | null = null;
 
@@ -156,6 +157,7 @@ export function syncReadingProgress({
     programmaticToken += 1;
     programmaticActive = false;
     programmaticExpectedY = null;
+    programmaticExpectedProgress = null;
     if (programmaticRaf1 !== null) {
       window.cancelAnimationFrame(programmaticRaf1);
       programmaticRaf1 = null;
@@ -240,6 +242,7 @@ export function syncReadingProgress({
       geom.viewportHeight,
     );
     const nextProgress = options?.expectedProgress ?? measured;
+    programmaticExpectedProgress = nextProgress;
     if (nextProgress !== null) {
       applyAction({ kind: "programmatic_scroll", progress: nextProgress });
     }
@@ -253,6 +256,7 @@ export function syncReadingProgress({
         if (programmaticToken === myToken) {
           programmaticActive = false;
           programmaticExpectedY = null;
+          programmaticExpectedProgress = null;
         }
       });
     });
@@ -375,10 +379,13 @@ export function syncReadingProgress({
       return;
     }
     if (programmaticActive) {
-      const matchesExpected =
+      const matchesExpectedY =
         programmaticExpectedY === null ||
         Math.abs(window.scrollY - programmaticExpectedY) <= 2;
-      if (matchesExpected) {
+      const matchesExpectedProgress =
+        programmaticExpectedProgress !== null &&
+        Math.abs(next - programmaticExpectedProgress) <= 0.015;
+      if (matchesExpectedY || matchesExpectedProgress) {
         applyAction({ kind: "programmatic_scroll", progress: next });
         return;
       }
@@ -391,6 +398,7 @@ export function syncReadingProgress({
     if (!isSessionLive() || !armed) {
       return;
     }
+    runProgrammaticScroll(() => {});
     remeasureGeometry();
   }
 

@@ -197,6 +197,35 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(becameScrollable.flushMode).toBe("none");
     expect(isResumeDiverged(becameScrollable.state)).toBe(true);
   });
+
+  test("satisfies left and right identity laws for no-op programmatic and idle resume transitions", () => {
+    const start = createInitialDualProgressState(0.4, true);
+    const noopProgrammatic = (state: typeof start) =>
+      reduceDualProgress(state, {
+        kind: "programmatic_scroll",
+        progress: state.currentProgress,
+      });
+    const noopResume = (state: typeof start) =>
+      reduceDualProgress(state, {
+        kind: "explicit_resume",
+        progress: state.persistedProgress,
+      });
+
+    const direct = reduceDualProgress(start, {
+      kind: "user_scroll",
+      progress: 0.7,
+    });
+    const leftId = reduceDualProgress(noopProgrammatic(start).state, {
+      kind: "user_scroll",
+      progress: 0.7,
+    });
+    const rightId = noopProgrammatic(direct.state);
+
+    expect(leftId).toEqual(direct);
+    expect(rightId.state).toEqual(direct.state);
+    expect(noopResume(start).state).toEqual(start);
+    expect(noopResume(start).flushMode).toBe("none");
+  });
 });
 
 describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {

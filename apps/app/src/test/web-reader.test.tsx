@@ -2673,7 +2673,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
 
     expect(writes).toEqual([]);
     const returnButton = screen.getByRole("button", {
-      name: "Return to saved reading position (60%)",
+      name: "Return to 60% saved reading position",
     });
     expect(returnButton).toBeDefined();
 
@@ -2682,7 +2682,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     expect(writes).toEqual([]);
     expect(
       screen.queryByRole("button", {
-        name: "Return to saved reading position (60%)",
+        name: "Return to 60% saved reading position",
       }),
     ).toBeNull();
 
@@ -2735,7 +2735,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     fireEvent.scroll(window);
     await user.click(
       screen.getByRole("button", {
-        name: "Move saved reading position here (20%)",
+        name: "Set here (20% saved reading position)",
       }),
     );
     await waitFor(() => {
