@@ -982,7 +982,7 @@ export default function TodayPage() {
       if (clearEpochAtStart !== quoteClearEpochRef.current) {
         const override = lastQuoteOverrideRef.current;
         if (
-          override === null ||
+          override !== null &&
           !isQuoteNewerThanOverride(
             refreshed.quote,
             refreshed.observedAt,

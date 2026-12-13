@@ -35,6 +35,7 @@
         "daily-quote-today-stale-toast",
         "daily-quote-today-focus-refresh-order",
         "daily-quote-today-focus-during-clear",
+        "daily-quote-today-focus-after-clear",
         "daily-quote-e2e"
       ]
     },
@@ -134,7 +135,8 @@
       "controls": [
         "daily-quote-today-ui",
         "daily-quote-today-resume-feedback",
-        "daily-quote-today-clear-error-newer-pin"
+        "daily-quote-today-clear-error-newer-pin",
+        "daily-quote-today-focus-after-clear"
       ]
     },
     {
