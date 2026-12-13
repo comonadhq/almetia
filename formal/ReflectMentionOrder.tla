@@ -49,7 +49,7 @@ InsertFirstMention ==
 TypeAndInsertSecondMention ==
   /\ step = "inserted_h1"
   /\ LET nextCaretAtEnd == caretAtEnd
-     IN /\ caretAtEnd' = TRUE
+     IN /\ caretAtEnd' = nextCaretAtEnd
         /\ mentionOrder' = IF nextCaretAtEnd THEN H1ThenH2 ELSE H2ThenH1
         /\ step' = "inserted_h2"
         /\ UNCHANGED <<elapsedOver500ms, trailingPrepended>>

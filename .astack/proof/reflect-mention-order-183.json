@@ -133,10 +133,24 @@
     "relation": [
       {
         "concrete": {
+          "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
+          "symbol": "createTiptapTriggerAdapter"
+        },
+        "modelAction": "InsertFirstMention"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
+          "symbol": "createTiptapTriggerAdapter"
+        },
+        "modelAction": "TypeAndInsertSecondMention"
+      },
+      {
+        "concrete": {
           "path": "packages/schemas/src/notes.ts",
           "symbol": "parseNoteReferences"
         },
-        "modelAction": "TypeAndInsertSecondMention"
+        "modelAction": "Done"
       }
     ],
     "omitted": [
