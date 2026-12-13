@@ -14,6 +14,7 @@ import {
 import { Eye, SkipForward, Sparkles } from "lucide-react";
 import type { DailyReviewRecallItem } from "@/lib/api";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+import { ReviewPinQuoteButton } from "./pin-quote-button";
 
 const RATINGS: readonly {
   readonly value: ReviewRating;
@@ -31,6 +32,10 @@ export function RecallCard({
   remaining,
   revealed,
   submitting,
+  quotePinned = false,
+  quotePinBusy = false,
+  quotePinDisabled = false,
+  onToggleQuotePin,
   onReveal,
   onRate,
   onSkip,
@@ -39,6 +44,10 @@ export function RecallCard({
   readonly remaining: number;
   readonly revealed: boolean;
   readonly submitting: boolean;
+  readonly quotePinned?: boolean;
+  readonly quotePinBusy?: boolean;
+  readonly quotePinDisabled?: boolean;
+  readonly onToggleQuotePin?: () => void;
   readonly onReveal: () => void;
   readonly onRate: (rating: ReviewRating) => void;
   readonly onSkip: () => void;
@@ -59,9 +68,19 @@ export function RecallCard({
             <Sparkles className="size-3" aria-hidden="true" />
             <span>Recall · {card.mode === "cloze" ? "Cloze" : "Q&A"}</span>
           </Badge>
-          <span className="text-xs text-muted-foreground">
-            {remaining} remaining · {card.reps} prior reps
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {onToggleQuotePin !== undefined ? (
+              <ReviewPinQuoteButton
+                pinned={quotePinned}
+                busy={quotePinBusy}
+                disabled={quotePinDisabled}
+                onToggle={onToggleQuotePin}
+              />
+            ) : null}
+            <span className="text-xs text-muted-foreground">
+              {remaining} remaining · {card.reps} prior reps
+            </span>
+          </div>
         </div>
         <CardTitle
           level={2}

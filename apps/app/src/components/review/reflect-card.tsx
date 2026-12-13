@@ -53,6 +53,7 @@ import {
   recordReviewEvents,
 } from "@/lib/api";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+import { ReviewPinQuoteButton } from "./pin-quote-button";
 import {
   type BrowserSessionIdentity,
   computeNextReflectRecoveryStep,
@@ -551,6 +552,10 @@ export function ReflectCard({
   initialDraft,
   saving: controlledSaving,
   externalErrorMessage,
+  quotePinned = false,
+  quotePinBusy = false,
+  quotePinDisabled = false,
+  onToggleQuotePin,
   onTryStartSave,
   onFinishSave,
   onErrorChange,
@@ -568,6 +573,10 @@ export function ReflectCard({
   readonly initialDraft?: ReflectCardDraft | undefined;
   readonly saving?: boolean | undefined;
   readonly externalErrorMessage?: string | null | undefined;
+  readonly quotePinned?: boolean;
+  readonly quotePinBusy?: boolean;
+  readonly quotePinDisabled?: boolean;
+  readonly onToggleQuotePin?: () => void;
   readonly onTryStartSave?: (() => boolean) | undefined;
   readonly onFinishSave?: (() => void) | undefined;
   readonly onErrorChange?: ((message: string | null) => void) | undefined;
@@ -786,9 +795,19 @@ export function ReflectCard({
             <PenLine className="size-3" aria-hidden="true" />
             <span>Reflect</span>
           </Badge>
-          <span className="text-xs text-muted-foreground">
-            {remaining} remaining in session
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {onToggleQuotePin !== undefined ? (
+              <ReviewPinQuoteButton
+                pinned={quotePinned}
+                busy={quotePinBusy}
+                disabled={quotePinDisabled}
+                onToggle={onToggleQuotePin}
+              />
+            ) : null}
+            <span className="text-xs text-muted-foreground">
+              {remaining} remaining in session
+            </span>
+          </div>
         </div>
         <CardTitle
           level={2}

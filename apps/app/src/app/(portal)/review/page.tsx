@@ -1,10 +1,12 @@
 "use client";
 
-import type {
-  RecallReviewEventInput,
-  RediscoverReviewEventInput,
-  ReviewEventInput,
-  ReviewRating,
+import {
+  isSameLearningSubject,
+  type LearningSubject,
+  type RecallReviewEventInput,
+  type RediscoverReviewEventInput,
+  type ReviewEventInput,
+  type ReviewRating,
 } from "@almetia/schemas";
 import {
   Badge,
@@ -73,16 +75,19 @@ import {
 import {
   ApiClientError,
   assertReviewEventAccepted,
+  clearTodayQuote,
   createApiClient,
   createClientEventId,
   type DailyReviewPlan,
   fetchSpaceMe,
+  fetchTodayQuote,
   fetchTriageQueue,
   getDailyReview,
   isOfflineNetworkFailure,
   listHighlights,
   listNotes,
   listProjects,
+  pinTodayQuote,
   type ProjectSummary,
   pushSyncOps,
   recordReviewEvents,
@@ -204,7 +209,27 @@ const REVIEW_HOTKEYS = {
     focusedControl: "run",
     allowInInput: false,
   },
+  pinQuote: {
+    keys: "p",
+    description: "Pin as Quote of the Day",
+    group: "Review",
+    focusedControl: "run",
+    allowInInput: false,
+  },
 } as const satisfies HotkeyCatalog;
+
+function isPopupOrDialogFocused(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const active = document.activeElement;
+  return (
+    active instanceof HTMLElement &&
+    active.closest(
+      '[role="option"],[role="listbox"],[role="menu"],[role="dialog"]',
+    ) !== null
+  );
+}
 
 function isReviewModeFilter(value: unknown): value is ReviewModeFilter {
   return (
@@ -674,6 +699,10 @@ function ReviewPanelBody({
   reflectDrafts,
   savingReflectKeys,
   reflectErrors,
+  quotePinned,
+  quotePinBusy,
+  quotePinDisabled,
+  onToggleQuotePin,
   onRetryLoad,
   onContinueRediscover,
   onRevealRecall,
@@ -698,6 +727,10 @@ function ReviewPanelBody({
   readonly reflectDrafts: Readonly<Record<string, ReflectCardDraft>>;
   readonly savingReflectKeys: ReadonlySet<string>;
   readonly reflectErrors: Readonly<Record<string, string>>;
+  readonly quotePinned: boolean;
+  readonly quotePinBusy: boolean;
+  readonly quotePinDisabled: boolean;
+  readonly onToggleQuotePin: () => void;
   readonly onRetryLoad: () => void;
   readonly onContinueRediscover: () => void;
   readonly onRevealRecall: () => void;
@@ -762,6 +795,10 @@ function ReviewPanelBody({
         item={current.item}
         remaining={activeRemaining}
         submitting={submitting}
+        quotePinned={quotePinned}
+        quotePinBusy={quotePinBusy}
+        quotePinDisabled={quotePinDisabled}
+        onToggleQuotePin={onToggleQuotePin}
         onContinue={onContinueRediscover}
         onSkip={onSkipCurrent}
       />
@@ -775,6 +812,10 @@ function ReviewPanelBody({
         remaining={activeRemaining}
         revealed={session.revealed}
         submitting={submitting}
+        quotePinned={quotePinned}
+        quotePinBusy={quotePinBusy}
+        quotePinDisabled={quotePinDisabled}
+        onToggleQuotePin={onToggleQuotePin}
         onReveal={onRevealRecall}
         onRate={onRateRecall}
         onSkip={onSkipCurrent}
@@ -794,6 +835,10 @@ function ReviewPanelBody({
       initialDraft={reflectDrafts[current.key]}
       saving={savingReflectKeys.has(current.key)}
       externalErrorMessage={reflectErrors[current.key] ?? null}
+      quotePinned={quotePinned}
+      quotePinBusy={quotePinBusy}
+      quotePinDisabled={quotePinDisabled}
+      onToggleQuotePin={onToggleQuotePin}
       onTryStartSave={() => onTryStartReflectSave(current.key)}
       onFinishSave={() => onFinishReflectSave(current.key)}
       onErrorChange={(message) => onReflectErrorChange(current.key, message)}
@@ -838,6 +883,10 @@ function DailyReviewWorkspace() {
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pinnedQuoteSubject, setPinnedQuoteSubject] =
+    useState<LearningSubject | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
   const [fallbackHelpOpen, setFallbackHelpOpen] = useState(false);
   const [session, dispatch] = useReducer(applyReviewAction, undefined, () =>
     createInitialReviewSessionState(),
@@ -851,6 +900,8 @@ function DailyReviewWorkspace() {
   const pendingSubmissionsRef = useRef(0);
   const submittingRef = useRef(false);
   const inFlightKeyRef = useRef<string | null>(null);
+  const pinInFlightRef = useRef(false);
+  const pinSeqRef = useRef(0);
   const lastUrlProjectRef = useRef(normalizedUrlProject);
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
@@ -960,20 +1011,23 @@ function DailyReviewWorkspace() {
         pendingSubmissionsRef.current > 0;
       setLoading(true);
       setLoadError(null);
+      const quoteLoadPinSeq = pinSeqRef.current;
       try {
         const client = createApiClient();
-        const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
-          fetchSpaceMe(client),
-          getDailyReview(client, {
-            ...(projectIdParam !== undefined
-              ? { projectId: projectIdParam }
-              : {}),
-            recallLimit: 10,
-            rediscoverLimit: 5,
-            reflectLimit: 3,
-          }),
-          listProjects(client, { status: "active", limit: 100 }),
-        ]);
+        const [spaceRes, reviewRes, projectsRes, quoteRes] =
+          await Promise.allSettled([
+            fetchSpaceMe(client),
+            getDailyReview(client, {
+              ...(projectIdParam !== undefined
+                ? { projectId: projectIdParam }
+                : {}),
+              recallLimit: 10,
+              rediscoverLimit: 5,
+              reflectLimit: 3,
+            }),
+            listProjects(client, { status: "active", limit: 100 }),
+            fetchTodayQuote(client),
+          ]);
 
         if (isStaleLoad()) {
           return;
@@ -1023,6 +1077,11 @@ function DailyReviewWorkspace() {
           setSavingReflectKeys(new Set<string>());
           setReflectErrors({});
           setReflectDrafts({});
+          pinSeqRef.current += 1;
+          pinInFlightRef.current = false;
+          setPinBusy(false);
+          setPinnedQuoteSubject(null);
+          setPinError(null);
         }
         draftOwnerScopeRef.current = nextDraftOwnerScope;
         setSpaceId(resolvedSpaceId);
@@ -1030,6 +1089,13 @@ function DailyReviewWorkspace() {
 
         if (projectsRes.status === "fulfilled") {
           setProjects(projectsRes.value.projects);
+        }
+        if (
+          quoteRes.status === "fulfilled" &&
+          pinSeqRef.current === quoteLoadPinSeq
+        ) {
+          setPinnedQuoteSubject(quoteRes.value.quote?.subject ?? null);
+          setPinError(null);
         }
 
         const queuedEvents =
@@ -1128,6 +1194,8 @@ function DailyReviewWorkspace() {
     pendingSubmissionsRef.current = 0;
     submittingRef.current = false;
     inFlightKeyRef.current = null;
+    pinSeqRef.current += 1;
+    pinInFlightRef.current = false;
     resetMentions();
     setLoadedProjectScope(null);
     setLoading(false);
@@ -1142,6 +1210,9 @@ function DailyReviewWorkspace() {
     setReflectErrors({});
     setReflectDrafts({});
     setLoadError(null);
+    setPinnedQuoteSubject(null);
+    setPinBusy(false);
+    setPinError(null);
     setSubmitting(false);
     dispatch({ type: "reset" });
   });
@@ -1467,6 +1538,70 @@ function DailyReviewWorkspace() {
   const canContinueRediscover = current?.kind === "rediscover" && !submitting;
   const canRevealRecall =
     current?.kind === "recall" && !session.revealed && !submitting;
+  const currentQuotePinned =
+    current !== null &&
+    pinnedQuoteSubject !== null &&
+    isSameLearningSubject(pinnedQuoteSubject, current.item.subject);
+  const canToggleQuotePin = current !== null && !offlineMode && !pinBusy;
+
+  const handleToggleQuotePin = useCallback(async () => {
+    if (current === null || offlineMode || pinInFlightRef.current) {
+      return;
+    }
+    const targetSubject = current.item.subject;
+    const wasPinned =
+      pinnedQuoteSubject !== null &&
+      isSameLearningSubject(pinnedQuoteSubject, targetSubject);
+    const reqSeq = ++pinSeqRef.current;
+    const expectedOwnerId = ownerId;
+    const expectedScope = draftOwnerScopeRef.current;
+    const storeGeneration = getOfflineStoreGeneration();
+    pinInFlightRef.current = true;
+    setPinBusy(true);
+    setPinError(null);
+
+    try {
+      const client = createApiClient({ expectedOwnerId });
+      if (wasPinned) {
+        await clearTodayQuote(client);
+      } else {
+        await pinTodayQuote(client, targetSubject);
+      }
+      if (
+        reqSeq !== pinSeqRef.current ||
+        storeGeneration !== getOfflineStoreGeneration() ||
+        draftOwnerScopeRef.current !== expectedScope
+      ) {
+        return;
+      }
+      setPinnedQuoteSubject(wasPinned ? null : targetSubject);
+      toast.success(
+        wasPinned ? "Cleared Quote of the Day." : "Pinned as Quote of the Day.",
+      );
+    } catch (err) {
+      if (
+        reqSeq !== pinSeqRef.current ||
+        storeGeneration !== getOfflineStoreGeneration() ||
+        draftOwnerScopeRef.current !== expectedScope
+      ) {
+        return;
+      }
+      const message =
+        err instanceof Error
+          ? err.message
+          : wasPinned
+            ? "Could not clear Quote of the Day."
+            : "Could not pin Quote of the Day.";
+      setPinError(message);
+      toast.error(message);
+    } finally {
+      if (reqSeq === pinSeqRef.current) {
+        pinInFlightRef.current = false;
+        setPinBusy(false);
+      }
+    }
+  }, [current, offlineMode, ownerId, pinnedQuoteSubject]);
+
   const canRateRecall =
     current?.kind === "recall" && session.revealed && !submitting;
   const canSkipCurrent =
@@ -1492,6 +1627,13 @@ function DailyReviewWorkspace() {
     rate3: canRateRecall ? () => void handleRecallRate(3) : false,
     rate4: canRateRecall ? () => void handleRecallRate(4) : false,
     skip: canSkipCurrent ? handleSkipCurrent : false,
+    pinQuote: canToggleQuotePin
+      ? () => {
+          if (!isPopupOrDialogFocused()) {
+            void handleToggleQuotePin();
+          }
+        }
+      : false,
   });
 
   return (
@@ -1645,6 +1787,14 @@ function DailyReviewWorkspace() {
               lastSkippedKey={scopedSession.lastSkippedKey}
               onUndo={handleUndoSkip}
             />
+            {pinError !== null ? (
+              <p
+                role="alert"
+                className="mx-auto w-full max-w-2xl text-xs text-destructive"
+              >
+                {pinError}
+              </p>
+            ) : null}
             <ReviewPanelBody
               session={scopedSession}
               current={current}
@@ -1659,6 +1809,10 @@ function DailyReviewWorkspace() {
               reflectDrafts={reflectDrafts}
               savingReflectKeys={savingReflectKeys}
               reflectErrors={reflectErrors}
+              quotePinned={currentQuotePinned}
+              quotePinBusy={pinBusy}
+              quotePinDisabled={offlineMode}
+              onToggleQuotePin={() => void handleToggleQuotePin()}
               onRetryLoad={() => void loadDailySession(activeProjectId)}
               onContinueRediscover={() => void handleRediscoverContinue()}
               onRevealRecall={() => dispatch({ type: "reveal_recall" })}

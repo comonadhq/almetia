@@ -24,6 +24,7 @@ import {
   ProgressIndicator,
   ProgressTrack,
   Skeleton,
+  toast,
 } from "@almetia/ui";
 import {
   ArrowRight,
@@ -36,13 +37,21 @@ import {
   Sparkles,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { LapsedSpaceBanner } from "@/components/settings/billing-card";
+import { QuoteOfTheDayCard } from "@/components/today/quote-of-the-day-card";
 import {
+  clearTodayQuote,
   createApiClient,
   fetchBillingStatus,
   fetchTodaySummary,
@@ -112,8 +121,10 @@ function TodayLoadingSkeleton() {
 
 function DueReviewSection({
   review,
+  headingRef,
 }: {
   readonly review: TodayViewModel["review"];
+  readonly headingRef?: RefObject<HTMLHeadingElement | null>;
 }) {
   return (
     <section
@@ -124,7 +135,9 @@ function DueReviewSection({
         <div className="flex items-center gap-2">
           <h2
             id="today-review-heading"
-            className="text-base font-semibold tracking-tight text-foreground"
+            ref={headingRef}
+            tabIndex={-1}
+            className="text-base font-semibold tracking-tight text-foreground focus:outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
           >
             Due for Review
           </h2>
@@ -671,6 +684,13 @@ export default function TodayPage() {
   const summarySeqRef = useRef(0);
   const onboardingSeqRef = useRef(0);
   const offlineQueueReadDepthRef = useRef(0);
+  const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const clearingQuoteRef = useRef(false);
+  const [clearingQuote, setClearingQuote] = useState(false);
+  const [quoteClearError, setQuoteClearError] = useState<string | null>(null);
+  const [quoteStatusMessage, setQuoteStatusMessage] = useState<string | null>(
+    null,
+  );
 
   const loadOnboarding = useCallback(async () => {
     const seq = ++onboardingSeqRef.current;
@@ -712,6 +732,7 @@ export default function TodayPage() {
           readOfflineQueue(),
         ]);
         if (mountedRef.current && seq === summarySeqRef.current) {
+          setQuoteClearError(null);
           setSummaryState({
             kind: "ready",
             data: normalizeTodayView(summary, offlineQueue.events),
@@ -749,6 +770,50 @@ export default function TodayPage() {
               },
             },
       );
+    }
+  }, []);
+
+  const handleClearQuote = useCallback(async () => {
+    if (clearingQuoteRef.current) {
+      return;
+    }
+    clearingQuoteRef.current = true;
+    setClearingQuote(true);
+    setQuoteClearError(null);
+    try {
+      const client = createApiClient();
+      await clearTodayQuote(client);
+      if (!mountedRef.current) {
+        return;
+      }
+      setSummaryState((prev) =>
+        prev.kind === "ready"
+          ? {
+              ...prev,
+              data: { ...prev.data, quoteOfTheDay: null },
+            }
+          : prev,
+      );
+      setQuoteStatusMessage("Quote of the Day cleared.");
+      toast.success("Quote of the Day cleared.");
+      queueMicrotask(() => {
+        reviewHeadingRef.current?.focus();
+      });
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Could not clear Quote of the Day.";
+      setQuoteClearError(message);
+      toast.error(message);
+    } finally {
+      clearingQuoteRef.current = false;
+      if (mountedRef.current) {
+        setClearingQuote(false);
+      }
     }
   }, []);
 
@@ -859,7 +924,25 @@ export default function TodayPage() {
             </p>
           ) : null}
 
-          <DueReviewSection review={summaryState.data.review} />
+          {quoteStatusMessage !== null ? (
+            <p role="status" className="sr-only">
+              {quoteStatusMessage}
+            </p>
+          ) : null}
+
+          {summaryState.data.quoteOfTheDay !== null ? (
+            <QuoteOfTheDayCard
+              quote={summaryState.data.quoteOfTheDay}
+              clearing={clearingQuote}
+              errorMessage={quoteClearError}
+              onClear={() => void handleClearQuote()}
+            />
+          ) : null}
+
+          <DueReviewSection
+            review={summaryState.data.review}
+            headingRef={reviewHeadingRef}
+          />
 
           <div className="grid gap-6 lg:grid-cols-2">
             <InboxPreviewSection

@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   ClientEventIdSchema,
   type DocumentKind,
+  type TodayQuote,
   type TodaySummary,
 } from "@almetia/schemas";
+import { resolveTodayQuoteCard } from "@/lib/today-view";
 import {
   act,
   cleanup,
@@ -851,5 +853,319 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       const selected = container.querySelector('[data-selected="true"]');
       expect(selected?.textContent).toContain("First Inbox Doc");
     });
+  });
+
+  test("resolveTodayQuoteCard maps Document, Standalone, and Note links and omits empty attribution [criterion:QOTD-UI-1] [control:daily-quote-ui-links]", () => {
+    const docHighlight: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      text: "State legibility simplifies local practice.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    expect(resolveTodayQuoteCard(docHighlight)).toEqual({
+      kind: "highlight",
+      kindLabel: "Document Highlight",
+      href: `/documents/${DOC_1_ID}?from=%2F`,
+      linkLabel: "Open Document",
+      attribution: "Seeing Like a State · James C. Scott",
+    });
+
+    const unattributedStandalone: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_2_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      text: "A quote without attribution.",
+      note: null,
+      documentId: null,
+      sourceTitle: null,
+      author: null,
+      attributedTo: null,
+      attributedWork: null,
+      provenance: "unverified",
+    };
+    expect(resolveTodayQuoteCard(unattributedStandalone)).toEqual({
+      kind: "highlight",
+      kindLabel: "Standalone Highlight",
+      href: `/highlights?edit=${encodeURIComponent(HL_2_ID)}`,
+      linkLabel: "Open Highlight",
+      attribution: null,
+    });
+
+    const noteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId: "b0200000-0000-4000-8000-000000000091" },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      title: "Focus Principle",
+      bodyMarkdown: "",
+    };
+    expect(resolveTodayQuoteCard(noteQuote)).toEqual({
+      kind: "note",
+      kindLabel: "Evergreen Note",
+      href: "/notes/b0200000-0000-4000-8000-000000000091",
+      linkLabel: "Open Evergreen Note",
+      attribution: null,
+    });
+  });
+
+  test("Today renders Quote of the Day above Due for Review, clears with focus return, and preserves card on Clear error [criterion:QOTD-2] [criterion:QOTD-A11Y-3] [criterion:QOTD-ERR-2] [criterion:QOTD-UI-1]", async () => {
+    const user = userEvent.setup();
+    const docQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      text: "Simplicity is prerequisite for reliability.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Truths That Might Hurt",
+      author: "Edsger W. Dijkstra",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+
+    let clearCalls = 0;
+    let deferredClear = Promise.withResolvers<Response>();
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 3,
+          documentsCaptured: 2,
+          highlightsCreated: 4,
+          reviewsCompleted: 6,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk(makeTodaySummary({ quoteOfTheDay: docQuote }));
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        clearCalls += 1;
+        return deferredClear.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("../app/(portal)/page");
+    render(<TodayPage />);
+
+    const quoteHeading = await screen.findByRole("heading", {
+      name: "Quote of the Day",
+    });
+    const reviewHeading = screen.getByRole("heading", {
+      name: "Due for Review",
+    });
+    expect(
+      Boolean(
+        quoteHeading.compareDocumentPosition(reviewHeading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+
+    expect(
+      screen.getByText("Simplicity is prerequisite for reliability."),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("Truths That Might Hurt · Edsger W. Dijkstra"),
+    ).toBeTruthy();
+    const sourceLink = screen.getByRole("link", { name: "Open Document" });
+    expect(sourceLink.getAttribute("href")).toBe(
+      `/documents/${DOC_1_ID}?from=%2F`,
+    );
+
+    const clearBtn = screen.getByRole("button", {
+      name: "Clear Quote of the Day",
+    });
+    await user.click(clearBtn);
+    await user.click(clearBtn);
+    expect(clearCalls).toBe(1);
+
+    deferredClear.resolve(
+      new Response(
+        JSON.stringify({
+          error: {
+            json: {
+              message: "Upgrade in Settings -> Billing to resume writes.",
+              code: -32002,
+              data: { code: "PAYMENT_REQUIRED", httpStatus: 402 },
+            },
+          },
+        }),
+        { status: 402, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await screen.findByRole("alert");
+    expect(
+      screen.getByText("Simplicity is prerequisite for reliability."),
+    ).toBeTruthy();
+
+    deferredClear = Promise.withResolvers<Response>();
+    const retryClearBtn = screen.getByRole("button", {
+      name: "Clear Quote of the Day",
+    });
+    retryClearBtn.focus();
+    await user.click(retryClearBtn);
+    expect(clearCalls).toBe(2);
+    deferredClear.resolve(trpcOk({ cleared: true }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("heading", { name: "Quote of the Day" }),
+      ).toBeNull();
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(reviewHeading);
+    });
+  });
+
+  test("Today renders unattributed Standalone Highlight, empty-body Evergreen Note, and long clamped passage cleanly [criterion:QOTD-UI-1]", async () => {
+    const emptyBodyNote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId: "b0200000-0000-4000-8000-000000000099" },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      title: "Title Only Note",
+      bodyMarkdown: "",
+    };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk(makeTodaySummary({ quoteOfTheDay: emptyBodyNote }));
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("../app/(portal)/page");
+    render(<TodayPage />);
+
+    await screen.findByRole("heading", { name: "Quote of the Day" });
+    expect(screen.getByText("Title Only Note")).toBeTruthy();
+    const noteLink = screen.getByRole("link", { name: "Open Evergreen Note" });
+    expect(noteLink.getAttribute("href")).toBe(
+      "/notes/b0200000-0000-4000-8000-000000000099",
+    );
+
+    cleanup();
+
+    const longStandalone: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_2_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      text: "A".repeat(5_000),
+      note: null,
+      documentId: null,
+      sourceTitle: null,
+      author: null,
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk(makeTodaySummary({ quoteOfTheDay: longStandalone }));
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { container } = render(<TodayPage />);
+    await screen.findByRole("heading", { name: "Quote of the Day" });
+    const hlLink = screen.getByRole("link", { name: "Open Highlight" });
+    expect(hlLink.getAttribute("href")).toBe(
+      `/highlights?edit=${encodeURIComponent(HL_2_ID)}`,
+    );
+    const quoteSection = container.querySelector(
+      'section[aria-labelledby="today-quote-heading"]',
+    );
+    expect(quoteSection?.textContent).not.toContain("· ");
+    expect(
+      quoteSection?.querySelector("blockquote p.line-clamp-5.break-words"),
+    ).not.toBeNull();
   });
 });

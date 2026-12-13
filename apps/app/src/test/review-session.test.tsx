@@ -38,6 +38,7 @@ import {
   type DailyReviewPlan,
 } from "@/lib/api";
 import {
+  cacheDailyReviewPlan,
   clearOfflineStore,
   createOfflineStore,
   enqueueOfflineReviewEvent,
@@ -2803,5 +2804,224 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     expect(appliedBodiesBySlug.get(queuedSourceDeleted.slug)).toBe(
       "Edited draft with Broken.",
     );
+  });
+
+  test("Daily Review tracks pin by confirmed subject across Skip/Undo, handles pin errors and failed quote load, disables offline pin, and resets on auth invalidation [criterion:QOTD-RACE-2] [criterion:QOTD-ERR-1]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    let deferredPin = Promise.withResolvers<Response>();
+    let failInitialQuote = true;
+    let pinMode: "defer" | "fail402" | "fail404" = "defer";
+    let offline = false;
+
+    const twoCardPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Card A passage for deferred pin test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Card B passage after skip.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (offline) {
+          throw new TypeError("Failed to fetch");
+        }
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(twoCardPlan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          if (failInitialQuote) {
+            return new Response(
+              JSON.stringify({
+                error: { json: { message: "Quote service unavailable" } },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          if (pinMode === "fail402") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Upgrade in Settings -> Billing to resume writes.",
+                    code: -32002,
+                    data: { code: "PAYMENT_REQUIRED", httpStatus: 402 },
+                  },
+                },
+              }),
+              { status: 402, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (pinMode === "fail404") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Highlight not found",
+                    code: -32004,
+                    data: { code: "NOT_FOUND", httpStatus: 404 },
+                  },
+                },
+              }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          return deferredPin.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText("Card A passage for deferred pin test.");
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.click(screen.getByRole("button", { name: /Skip/i }));
+      await screen.findByText("Card B passage after skip.");
+
+      deferredPin.resolve(
+        trpcOk({
+          quote: {
+            kind: "highlight",
+            subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+            pinnedDate: "2026-12-13",
+            pinnedAt: "2026-12-13T10:00:00.000Z",
+            text: "Card A passage for deferred pin test.",
+            note: null,
+            documentId: null,
+            sourceTitle: "Book A",
+            author: "Author A",
+            attributedTo: "Author A",
+            attributedWork: "Book A",
+            provenance: "verified",
+          },
+        }),
+      );
+
+      await waitFor(() => {
+        const btn = screen.getByRole("button", { name: "Quote of the Day" });
+        expect(btn.getAttribute("aria-pressed")).toBe("false");
+        expect(btn.hasAttribute("disabled")).toBe(false);
+      });
+
+      await user.click(screen.getByRole("button", { name: /Undo/i }));
+      await screen.findByText("Card A passage for deferred pin test.");
+      expect(
+        screen
+          .getByRole("button", { name: "Pinned for Today" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+
+      await user.click(screen.getByRole("button", { name: /Skip/i }));
+      await screen.findByText("Card B passage after skip.");
+
+      pinMode = "fail402";
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await screen.findByRole("alert");
+      expect(
+        screen
+          .getByRole("button", { name: "Quote of the Day" })
+          .getAttribute("aria-pressed"),
+      ).toBe("false");
+
+      pinMode = "fail404";
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Highlight not found",
+        );
+      });
+
+      await act(async () => {
+        await clearOfflineStore();
+      });
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("button", { name: "Pinned for Today" }),
+        ).toBeNull();
+      });
+
+      cleanup();
+      await resetDefaultOfflineStoreForTests();
+      await ensureOfflineSpace(SPACE_A, OWNER_A);
+      await cacheDailyReviewPlan({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        projectId: null,
+        plan: twoCardPlan,
+      });
+      failInitialQuote = false;
+      offline = true;
+      deferredPin = Promise.withResolvers<Response>();
+
+      render(<DailyReviewPage />);
+      await screen.findByText("Card A passage for deferred pin test.");
+      const offlinePinBtn = screen.getByRole("button", {
+        name: "Quote of the Day",
+      });
+      expect(offlinePinBtn.hasAttribute("disabled")).toBe(true);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
   });
 });
