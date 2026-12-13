@@ -732,7 +732,7 @@ export default function TodayPage() {
       if (quote !== null && isTodayQuoteExpired(quote, startedAtMs)) {
         serverSkewExpiresAtRef.current = quote.expiresAt;
         setServerSkewExpiresAt(quote.expiresAt);
-      } else if (quote === null || !isTodayQuoteExpired(quote)) {
+      } else if (quote === null || !isTodayQuoteExpired(quote, Date.now())) {
         serverSkewExpiresAtRef.current = null;
         setServerSkewExpiresAt(null);
       }
@@ -812,7 +812,7 @@ export default function TodayPage() {
       recordServerQuoteClockSkew(refreshed.quote, startedAtMs);
       const nextQuote =
         refreshed.quote !== null &&
-        isTodayQuoteExpired(refreshed.quote) &&
+        isTodayQuoteExpired(refreshed.quote, Date.now()) &&
         serverSkewExpiresAtRef.current !== refreshed.quote.expiresAt
           ? null
           : refreshed.quote;
@@ -892,7 +892,7 @@ export default function TodayPage() {
           const resolvedQuote = overriddenSinceStart
             ? quoteOverride.quote
             : normalized.quoteOfTheDay !== null &&
-                isTodayQuoteExpired(normalized.quoteOfTheDay) &&
+                isTodayQuoteExpired(normalized.quoteOfTheDay, Date.now()) &&
                 serverSkewExpiresAtRef.current !==
                   normalized.quoteOfTheDay.expiresAt
               ? null
@@ -973,7 +973,7 @@ export default function TodayPage() {
           recordServerQuoteClockSkew(refreshed.quote, reloadStartedAtMs);
           const nextQuote =
             refreshed.quote !== null &&
-            isTodayQuoteExpired(refreshed.quote) &&
+            isTodayQuoteExpired(refreshed.quote, Date.now()) &&
             serverSkewExpiresAtRef.current !== refreshed.quote.expiresAt
               ? null
               : refreshed.quote;
@@ -1151,7 +1151,7 @@ export default function TodayPage() {
       const currentQuote = currentState.data.quoteOfTheDay;
       if (
         currentQuote !== null &&
-        isTodayQuoteExpired(currentQuote) &&
+        isTodayQuoteExpired(currentQuote, Date.now()) &&
         serverSkewExpiresAtRef.current !== currentQuote.expiresAt
       ) {
         expireLocalQuote(currentQuote.expiresAt);
@@ -1181,7 +1181,7 @@ export default function TodayPage() {
   const activeQuoteOfTheDay =
     summaryState.kind === "ready" &&
     summaryState.data.quoteOfTheDay !== null &&
-    (!isTodayQuoteExpired(summaryState.data.quoteOfTheDay) ||
+    (!isTodayQuoteExpired(summaryState.data.quoteOfTheDay, Date.now()) ||
       serverSkewExpiresAt === summaryState.data.quoteOfTheDay.expiresAt)
       ? summaryState.data.quoteOfTheDay
       : null;

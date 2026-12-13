@@ -1066,6 +1066,7 @@ function DailyReviewWorkspace() {
 
   const applyPinnedQuote = useCallback(
     (next: TodayQuote | null, startedAtMs?: number) => {
+      const nowMs = Date.now();
       if (
         next !== null &&
         startedAtMs !== undefined &&
@@ -1073,13 +1074,13 @@ function DailyReviewWorkspace() {
       ) {
         serverSkewExpiresAtRef.current = next.expiresAt;
         setServerSkewExpiresAt(next.expiresAt);
-      } else if (next === null || !isTodayQuoteExpired(next)) {
+      } else if (next === null || !isTodayQuoteExpired(next, nowMs)) {
         serverSkewExpiresAtRef.current = null;
         setServerSkewExpiresAt(null);
       }
       const resolved =
         next !== null &&
-        isTodayQuoteExpired(next) &&
+        isTodayQuoteExpired(next, nowMs) &&
         serverSkewExpiresAtRef.current !== next.expiresAt
           ? null
           : next;
@@ -1092,7 +1093,7 @@ function DailyReviewWorkspace() {
   const isPinnedQuoteLocallyActive = useCallback(
     (quote: TodayQuote | null): quote is TodayQuote =>
       quote !== null &&
-      (!isTodayQuoteExpired(quote) ||
+      (!isTodayQuoteExpired(quote, Date.now()) ||
         serverSkewExpiresAtRef.current === quote.expiresAt),
     [],
   );
@@ -1953,7 +1954,7 @@ function DailyReviewWorkspace() {
 
   const activePinnedQuote =
     pinnedQuote !== null &&
-    (!isTodayQuoteExpired(pinnedQuote) ||
+    (!isTodayQuoteExpired(pinnedQuote, Date.now()) ||
       serverSkewExpiresAt === pinnedQuote.expiresAt)
       ? pinnedQuote
       : null;

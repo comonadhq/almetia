@@ -162,7 +162,7 @@ export function resolveNextSpaceMidnight(
 
 export function isTodayQuoteExpired(
   quote: Pick<TodayQuote, "expiresAt">,
-  nowMs: number = Date.now(),
+  nowMs: number,
 ): boolean {
   const expiresMs = Date.parse(quote.expiresAt);
   return Number.isFinite(expiresMs) && nowMs >= expiresMs;
