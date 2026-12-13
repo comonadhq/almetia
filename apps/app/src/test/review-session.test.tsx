@@ -4254,4 +4254,144 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review suppresses a late today.quote HTTP 500 error after a Refresh finishes online and a subsequent submission queues offline [criterion:QOTD-ERR-1] [control:daily-quote-late-offline-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredRefreshQuote = Promise.withResolvers<Response>();
+    let quoteCalls = 0;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "First Rediscover card before late quote failure offline.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Second Rediscover card shown after offline queue.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({ quote: null });
+          }
+          return deferredRefreshQuote.promise;
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Service unavailable",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 503 },
+                },
+              },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "First Rediscover card before late quote failure offline.",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Refresh" })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Reviewing offline from cached Space data");
+      await screen.findByText(
+        "Second Rediscover card shown after offline queue.",
+      );
+
+      await act(async () => {
+        deferredRefreshQuote.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Late quote error after offline queue",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole("alert") === null).toBe(true);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

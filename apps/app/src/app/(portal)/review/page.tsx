@@ -1115,7 +1115,7 @@ function DailyReviewWorkspace() {
               quoteEpochRef.current !== epochAtStart ||
               quoteWriteErrorEpochRef.current !== writeErrorEpochAtStart ||
               quoteLoadState.outcome === "offline" ||
-              (quoteLoadState.outcome === "cancelled" && offlineModeRef.current)
+              (quoteLoadState.outcome !== "pending" && offlineModeRef.current)
             ) {
               return;
             }
@@ -1835,7 +1835,9 @@ function DailyReviewWorkspace() {
           : wasPinned
             ? "Could not clear Quote of the Day."
             : "Could not pin Quote of the Day.";
-      setPinError(message);
+      if (!offlineModeRef.current) {
+        setPinError(message);
+      }
       toast.error(message);
     } finally {
       if (reqSeq === pinSeqRef.current) {
@@ -2041,7 +2043,7 @@ function DailyReviewWorkspace() {
               lastSkippedKey={scopedSession.lastSkippedKey}
               onUndo={handleUndoSkip}
             />
-            {pinError !== null ? (
+            {!offlineMode && pinError !== null ? (
               <p
                 role="alert"
                 className="mx-auto w-full max-w-2xl text-xs text-destructive"
