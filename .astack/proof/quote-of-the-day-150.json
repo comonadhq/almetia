@@ -8,10 +8,6 @@
       "obligation": "QOTD-2"
     },
     {
-      "path": "docs/plans/quote-of-the-day.md",
-      "obligation": "QOTD-1"
-    },
-    {
       "path": "packages/supabase/supabase/schemas/19_daily_quotes.sql",
       "obligation": "QOTD-DB-1"
     },
