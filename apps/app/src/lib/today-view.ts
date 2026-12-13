@@ -44,10 +44,12 @@ function trimToNull(value: string | null): string | null {
 function joinUniqueAttribution(
   parts: readonly (string | null)[],
 ): string | null {
+  const seen = new Set<string>();
   const unique: string[] = [];
   for (const raw of parts) {
     const cleaned = trimToNull(raw);
-    if (cleaned !== null && !unique.includes(cleaned)) {
+    if (cleaned !== null && !seen.has(cleaned)) {
+      seen.add(cleaned);
       unique.push(cleaned);
     }
   }

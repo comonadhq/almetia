@@ -1,0 +1,388 @@
+{
+  "version": 1,
+  "change": "quote-of-the-day-150",
+  "base": "d7f184f3992ba59d83de72a2bc2fd8d7a0c247b9",
+  "scope": [
+    {
+      "path": "CONTEXT.md",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "docs/plans/quote-of-the-day.md",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/19_daily_quotes.sql",
+      "obligation": "QOTD-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261216000001_daily_quotes.sql",
+      "obligation": "QOTD-DB-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "QOTD-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "QOTD-DB-1"
+    },
+    {
+      "path": "packages/schemas/src/metrics.ts",
+      "obligation": "QOTD-TZ-1"
+    },
+    {
+      "path": "packages/domain-recall/src/digest.ts",
+      "obligation": "QOTD-TZ-1"
+    },
+    {
+      "path": "packages/schemas/src/today.ts",
+      "obligation": "QOTD-TZ-1"
+    },
+    {
+      "path": "packages/schemas/src/today.test.ts",
+      "obligation": "QOTD-TZ-1"
+    },
+    {
+      "path": "apps/api/src/services/daily-quote.ts",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "apps/api/src/services/today.ts",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "QOTD-5"
+    },
+    {
+      "path": "apps/api/src/services/notes.ts",
+      "obligation": "QOTD-5"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "QOTD-6"
+    },
+    {
+      "path": "apps/api/src/services/daily-quote.test.ts",
+      "obligation": "QOTD-CONC-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "QOTD-AUTH-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "apps/app/src/lib/today-view.ts",
+      "obligation": "QOTD-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/today/quote-of-the-day-card.tsx",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "apps/app/src/components/review/pin-quote-button.tsx",
+      "obligation": "QOTD-A11Y-1"
+    },
+    {
+      "path": "apps/app/src/components/review/rediscover-card.tsx",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "apps/app/src/components/review/recall-card.tsx",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "apps/app/src/components/review/reflect-card.tsx",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/review/page.tsx",
+      "obligation": "QOTD-RACE-1"
+    },
+    {
+      "path": "apps/app/src/test/today-navigation.test.tsx",
+      "obligation": "QOTD-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/review-hotkeys.test.tsx",
+      "obligation": "QOTD-A11Y-2"
+    },
+    {
+      "path": "apps/app/src/test/review-session.test.tsx",
+      "obligation": "QOTD-RACE-2"
+    },
+    {
+      "path": "apps/app/src/test/portal-m2.test.tsx",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "apps/app/src/test/learning-controls.test.tsx",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "apps/app/src/test/onboarding-billing.test.tsx",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "apps/app/src/test/highlights-scroll.test.tsx",
+      "obligation": "QOTD-2"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-review.spec.ts",
+      "obligation": "QOTD-A11Y-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "formal/DailyQuote.tla",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "formal/DailyQuote.cfg",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "formal/quote-of-the-day-150-contract.md",
+      "obligation": "QOTD-1"
+    },
+    {
+      "path": "formal/quote-of-the-day-150-links.json",
+      "obligation": "QOTD-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/services/daily-quote.ts",
+      "symbol": "pinTodayQuote"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Evergreen Note",
+      "Recall Card",
+      "Review Event",
+      "Agent Grant",
+      "Quote of the Day"
+    ],
+    "invariants": [
+      {
+        "name": "Each Space holds at most one active Quote of the Day targeting either one Highlight or one Evergreen Note for its local calendar day with zero FSRS writes",
+        "modelRef": "SinglePinPerSpace"
+      },
+      {
+        "name": "Every daily_quotes target belongs to the same Space as the daily_quotes row",
+        "modelRef": "SameSpaceCompositeFk"
+      },
+      {
+        "name": "Soft-deleting a pinned Highlight or Evergreen Note clears daily_quotes so no deleted target stays pinned",
+        "modelRef": "SoftDeletedNeverPinned"
+      },
+      {
+        "name": "Reading Quote of the Day returns null for expired local dates, soft-deleted targets, cross-Space targets, and almetia_agent callers",
+        "modelRef": "ReadNeverReturnsStaleOrCrossSpaceOrDeleted"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0011-space-deletion-and-paid-trial-lifecycle.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/quote-of-the-day-150-links.json",
+      "criteria": [
+        "QOTD-1",
+        "QOTD-2",
+        "QOTD-3",
+        "QOTD-4",
+        "QOTD-5",
+        "QOTD-6",
+        "QOTD-DB-1",
+        "QOTD-TZ-1",
+        "QOTD-CONC-1",
+        "QOTD-CONC-2",
+        "QOTD-AUTH-1",
+        "QOTD-RACE-1",
+        "QOTD-RACE-2",
+        "QOTD-ERR-1",
+        "QOTD-ERR-2",
+        "QOTD-A11Y-1",
+        "QOTD-A11Y-2",
+        "QOTD-A11Y-3",
+        "QOTD-UI-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "TodayQuote",
+        "link": {
+          "path": "packages/schemas/src/today.ts",
+          "symbol": "TodayQuote"
+        }
+      },
+      {
+        "name": "TodayQuoteCardModel",
+        "link": {
+          "path": "apps/app/src/lib/today-view.ts",
+          "symbol": "TodayQuoteCardModel"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "resolveTodayQuoteCard",
+        "from": "TodayQuote",
+        "to": "TodayQuoteCardModel",
+        "link": {
+          "path": "apps/app/src/lib/today-view.ts",
+          "symbol": "resolveTodayQuoteCard"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of kind, kindLabel, href, linkLabel, and attribution on TodayQuoteCardModel",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:daily-quote-ui-links"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:daily-quote-ui-links"
+      }
+    ],
+    "typedWitness": "apps/app/src/test/today-navigation.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Space-local calendar day resolution, target-first FOR UPDATE locking, atomic per-Space upsert in public.daily_quotes, and subject-to-card projection for Today and Daily Review.",
+    "callersKnow": [
+      "GET /today/quote, POST /today/quote, DELETE /today/quote, and today.summary share one owner_only Space-scoped slot with zero FSRS mutations.",
+      "Lapsed Spaces may read today.quote and today.summary, while pin and clear mutations require active entitlement and recall:write scope.",
+      "resolveTodayQuoteCard maps Document Highlights, Standalone Highlights, and Evergreen Notes to typed portal links with deduplicated attribution."
+    ],
+    "deletionTest": "Removing public.daily_quotes and daily-quote.ts removes Space-scoped daily pin storage, breaks today.quote, today.pinQuote, and today.clearQuote across tRPC, REST /v1, and /mcp, and prevents Daily Review pins from rendering on Today.",
+    "alternatives": [
+      {
+        "name": "Store Quote of the Day JSON inside spaces.settings",
+        "rejectedBecause": "JSON inside spaces.settings lacks composite foreign keys, ON DELETE CASCADE, single-target check constraints, and row-level lock coordination with Highlight and Note soft deletes."
+      },
+      {
+        "name": "Add a SQLite sync table for Mobile Today in the same PR",
+        "rejectedBecause": "Keeping Quote of the Day API-only on Web avoids widening the 11-table offline sync protocol and Mobile surface until Mobile Today ships."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/daily-quote.ts",
+          "symbol": "pinTodayQuote"
+        },
+        "modelAction": "PinQuote"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/daily-quote.ts",
+          "symbol": "clearTodayQuote"
+        },
+        "modelAction": "ClearQuote"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/daily-quote.ts",
+          "symbol": "loadActiveTodayQuote"
+        },
+        "modelAction": "ReadActiveQuote"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/daily-quote.ts",
+          "symbol": "clearDailyQuoteForSubject"
+        },
+        "modelAction": "SoftDeleteTarget"
+      },
+      {
+        "concrete": {
+          "path": "packages/schemas/src/today.ts",
+          "symbol": "resolveSpaceCalendarDate"
+        },
+        "modelAction": "ShiftLocalDay"
+      }
+    ],
+    "omitted": [
+      "PostgreSQL lock scheduling, real IANA DST transitions, tRPC/REST/MCP transport encoding, and Chromium axe-core accessibility scans are verified by pgTAP, Bun service and door tests, and Playwright E2E tests."
+    ]
+  },
+  "model": {
+    "module": "formal/DailyQuote.tla",
+    "config": "formal/DailyQuote.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (space_a, space_b), two local calendar days (1, 2), three targets across both Spaces (h1, n1 in space_a; h2 in space_b), two actor roles (owner, agent), and per-Space lapsed entitlement toggles."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "SinglePinPerSpace",
+      "SameSpaceCompositeFk",
+      "SoftDeletedNeverPinned",
+      "ReadNeverReturnsStaleOrCrossSpaceOrDeleted"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/DailyQuote.tla",
+    "action": "PinQuote",
+    "original": "       /\\ pinnedNote' = [pinnedNote EXCEPT ![s] = IF TargetKind(target) = \"note\" THEN target ELSE \"none\"]",
+    "replacement": "       /\\ UNCHANGED pinnedNote",
+    "defect": "Upserting a Highlight pin without clearing pinned_note_id leaves both highlight and note targets populated on the same Space row, violating single-target integrity.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SinglePinPerSpace"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model checks single-pin-per-Space exclusivity, zero FSRS writes, same-Space foreign-key isolation, soft-delete cleanup, local-day expiry, lapsed write blocking, and owner_only agent rejection over bounded domains; SQL constraints, real IANA timezones, concurrency locking, and browser UI behavior are verified by pgTAP, Bun tests, and Playwright."
+  ]
+}

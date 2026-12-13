@@ -26,7 +26,7 @@ const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
   "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
 
-describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-4] [criterion:QOTD-5] [criterion:QOTD-CONC-1] [criterion:QOTD-CONC-2]", () => {
+describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3] [criterion:QOTD-4] [criterion:QOTD-5] [criterion:QOTD-TZ-1] [criterion:QOTD-CONC-1] [criterion:QOTD-CONC-2]", () => {
   let spaceDb: SpaceDb;
   const userA = randomUUID();
   const userB = randomUUID();
@@ -354,7 +354,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-4
     }
   });
 
-  test("handles Highlight and Note soft delete, Document deletion conversion, and concurrent pin vs delete cleanly", async () => {
+  test("handles Highlight and Note soft delete, Document deletion conversion, and concurrent pin vs delete cleanly [control:daily-quote-concurrency-delete]", async () => {
     const now = new Date("2026-12-13T14:00:00.000Z");
     const docId = randomUUID();
     const docHlId = randomUUID();

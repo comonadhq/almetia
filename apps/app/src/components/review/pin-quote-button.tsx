@@ -25,15 +25,19 @@ export function ReviewPinQuoteButton({
   return (
     <Button
       type="button"
-      variant={pinned ? "evergreen" : "outline"}
+      variant="outline"
       size="sm"
       data-pressed={pinned ? "" : undefined}
       aria-pressed={pinned}
       aria-keyshortcuts={ariaKeyshortcuts("p")}
       disabled={busy || disabled}
+      className="group data-pressed:bg-evergreen-surface data-pressed:text-evergreen data-pressed:hover:bg-evergreen-surface/90"
       onClick={onToggle}
     >
-      <Pin className="size-3.5" aria-hidden="true" />
+      <Pin
+        className="size-3.5 group-data-pressed:fill-current"
+        aria-hidden="true"
+      />
       <span>{label}</span>
       <kbd
         aria-hidden="true"

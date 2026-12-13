@@ -1076,7 +1076,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     ]);
   });
 
-  test("Daily Review p hotkey pins and toggles off in place, guards double press, stays visible pre/post Recall reveal, and yields in inputs and Select options [criterion:QOTD-1] [criterion:QOTD-RACE-1] [criterion:QOTD-A11Y-1] [criterion:QOTD-A11Y-2]", async () => {
+  test("Daily Review p hotkey pins and toggles off in place, guards double press, stays visible pre/post Recall reveal, and yields in inputs and Select options [criterion:QOTD-1] [criterion:QOTD-RACE-1] [criterion:QOTD-A11Y-1] [criterion:QOTD-A11Y-2] [control:daily-quote-review-hotkeys]", async () => {
     const user = userEvent.setup();
     const pinnedSubjects: unknown[] = [];
     let clearCalls = 0;

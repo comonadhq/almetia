@@ -915,9 +915,16 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       linkLabel: "Open Evergreen Note",
       attribution: null,
     });
+
+    const id = <T,>(value: T): T => value;
+    for (const quote of [docHighlight, unattributedStandalone, noteQuote]) {
+      const card = resolveTodayQuoteCard(quote);
+      expect(id(resolveTodayQuoteCard(quote))).toEqual(card);
+      expect(resolveTodayQuoteCard(id(quote))).toEqual(card);
+    }
   });
 
-  test("Today renders Quote of the Day above Due for Review, clears with focus return, and preserves card on Clear error [criterion:QOTD-2] [criterion:QOTD-A11Y-3] [criterion:QOTD-ERR-2] [criterion:QOTD-UI-1]", async () => {
+  test("Today renders Quote of the Day above Due for Review, clears with focus return, and preserves card on Clear error [criterion:QOTD-2] [criterion:QOTD-A11Y-3] [criterion:QOTD-ERR-2] [criterion:QOTD-UI-1] [control:daily-quote-today-ui]", async () => {
     const user = userEvent.setup();
     const docQuote: TodayQuote = {
       kind: "highlight",
@@ -1048,7 +1055,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     });
   });
 
-  test("Today renders unattributed Standalone Highlight, empty-body Evergreen Note, and long clamped passage cleanly [criterion:QOTD-UI-1]", async () => {
+  test("Today renders unattributed Standalone Highlight, empty-body Evergreen Note, and long clamped passage cleanly [criterion:QOTD-UI-1] [control:daily-quote-today-edge-ui]", async () => {
     const emptyBodyNote: TodayQuote = {
       kind: "note",
       subject: { kind: "note", noteId: "b0200000-0000-4000-8000-000000000099" },

@@ -39,9 +39,9 @@ export function QuoteOfTheDayCard({
       aria-labelledby="today-quote-heading"
       className="flex min-w-0 flex-col gap-3"
     >
-      <Card className="min-w-0 overflow-hidden border-l-2 border-l-evergreen">
+      <Card className="min-w-0 overflow-hidden">
         <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <h2
                 id="today-quote-heading"
@@ -59,6 +59,7 @@ export function QuoteOfTheDayCard({
               type="button"
               variant="ghost"
               size="sm"
+              className="shrink-0"
               disabled={clearing}
               aria-label={`${clearVisibleLabel} Quote of the Day`}
               onClick={onClear}

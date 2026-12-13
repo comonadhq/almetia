@@ -2806,7 +2806,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     );
   });
 
-  test("Daily Review tracks pin by confirmed subject across Skip/Undo, handles pin errors and failed quote load, disables offline pin, and resets on auth invalidation [criterion:QOTD-RACE-2] [criterion:QOTD-ERR-1]", async () => {
+  test("Daily Review tracks pin by confirmed subject across Skip/Undo, handles pin errors and failed quote load, disables offline pin, and resets on auth invalidation [criterion:QOTD-RACE-2] [criterion:QOTD-ERR-1] [control:daily-quote-review-session]", async () => {
     const user = userEvent.setup();
     const originalFetch = globalThis.fetch;
     let deferredPin = Promise.withResolvers<Response>();

@@ -15,7 +15,7 @@ const OTHER_HIGHLIGHT_ID = "22222222-2222-4222-8222-222222222222";
 const DOCUMENT_ID = "33333333-3333-4333-8333-333333333333";
 const NOTE_ID = "44444444-4444-4444-8444-444444444444";
 
-describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-1]", () => {
+describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-1] [control:daily-quote-schemas]", () => {
   test("CalendarDateSchema accepts valid Gregorian dates and rejects impossible dates", () => {
     for (const valid of [
       "2026-12-13",
@@ -205,5 +205,19 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
       localHour: 12,
       localDayOfWeek: 0,
     });
+
+    const id = <T>(value: T): T => value;
+    const sampleDate = resolveSpaceCalendarDate(
+      { digest: { timezone: "Asia/Tokyo" } },
+      instant,
+    );
+    expect(id(sampleDate)).toBe("2026-12-13");
+    expect(
+      resolveSpaceCalendarDate(
+        id({ digest: { timezone: "Asia/Tokyo" } }),
+        id(instant),
+      ),
+    ).toBe(sampleDate);
+    expect(CalendarDateSchema.parse(sampleDate)).toBe(sampleDate);
   });
 });

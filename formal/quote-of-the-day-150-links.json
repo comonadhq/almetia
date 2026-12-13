@@ -1,0 +1,233 @@
+{
+  "version": 1,
+  "specs": ["formal/quote-of-the-day-150-contract.md"],
+  "tests": [
+    "packages/supabase/supabase/tests/spaces.test.sql",
+    "packages/schemas/src/today.test.ts",
+    "apps/api/src/services/daily-quote.test.ts",
+    "apps/api/src/doors.test.ts",
+    "apps/app/src/test/today-navigation.test.tsx",
+    "apps/app/src/test/review-hotkeys.test.tsx",
+    "apps/app/src/test/review-session.test.tsx",
+    "tooling/e2e/ui-smoke-review.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "QOTD-1",
+      "controls": [
+        "daily-quote-fsrs-neutral",
+        "daily-quote-review-hotkeys",
+        "daily-quote-e2e"
+      ]
+    },
+    {
+      "criterion": "QOTD-2",
+      "controls": ["daily-quote-today-ui", "daily-quote-e2e"]
+    },
+    {
+      "criterion": "QOTD-3",
+      "controls": ["daily-quote-idempotent", "daily-quote-e2e"]
+    },
+    {
+      "criterion": "QOTD-4",
+      "controls": ["daily-quote-isolation-expiry"]
+    },
+    {
+      "criterion": "QOTD-5",
+      "controls": ["daily-quote-concurrency-delete"]
+    },
+    {
+      "criterion": "QOTD-6",
+      "controls": ["daily-quote-rls-and-doors"]
+    },
+    {
+      "criterion": "QOTD-DB-1",
+      "controls": ["pgtap-daily-quotes"]
+    },
+    {
+      "criterion": "QOTD-TZ-1",
+      "controls": ["daily-quote-schemas", "daily-quote-isolation-expiry"]
+    },
+    {
+      "criterion": "QOTD-CONC-1",
+      "controls": ["daily-quote-concurrency-delete"]
+    },
+    {
+      "criterion": "QOTD-CONC-2",
+      "controls": ["daily-quote-idempotent", "daily-quote-concurrency-delete"]
+    },
+    {
+      "criterion": "QOTD-AUTH-1",
+      "controls": ["daily-quote-rls-and-doors"]
+    },
+    {
+      "criterion": "QOTD-RACE-1",
+      "controls": ["daily-quote-review-hotkeys"]
+    },
+    {
+      "criterion": "QOTD-RACE-2",
+      "controls": ["daily-quote-review-session"]
+    },
+    {
+      "criterion": "QOTD-ERR-1",
+      "controls": ["daily-quote-review-session"]
+    },
+    {
+      "criterion": "QOTD-ERR-2",
+      "controls": ["daily-quote-today-ui"]
+    },
+    {
+      "criterion": "QOTD-A11Y-1",
+      "controls": ["daily-quote-review-hotkeys", "daily-quote-e2e"]
+    },
+    {
+      "criterion": "QOTD-A11Y-2",
+      "controls": ["daily-quote-review-hotkeys"]
+    },
+    {
+      "criterion": "QOTD-A11Y-3",
+      "controls": ["daily-quote-today-ui", "daily-quote-e2e"]
+    },
+    {
+      "criterion": "QOTD-UI-1",
+      "controls": [
+        "daily-quote-ui-links",
+        "daily-quote-today-ui",
+        "daily-quote-today-edge-ui",
+        "daily-quote-e2e"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves existing Library filter parity tests in doors.test.ts."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves existing Today summary RLS parity tests in doors.test.ts."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves existing Today review count parity tests in doors.test.ts."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "Preserves existing Highlights pagination parity tests in doors.test.ts."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "Preserves existing Captures door parity tests in doors.test.ts."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "Preserves existing Document URL lookup door tests in doors.test.ts."
+    },
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "Preserves existing three-door authentication parity tests in doors.test.ts."
+    },
+    {
+      "control": "b03-lazy-mentions-redirect",
+      "kind": "regression",
+      "reason": "Preserves existing lazy mention and redirect hotkey coverage in review-hotkeys.test.tsx."
+    },
+    {
+      "control": "b03-review-hotkeys-fsrs",
+      "kind": "regression",
+      "reason": "Preserves existing Daily Review FSRS hotkey coverage in review-hotkeys.test.tsx."
+    },
+    {
+      "control": "b03-reflect-autolink",
+      "kind": "regression",
+      "reason": "Preserves existing Reflect autolink coverage in review-session.test.tsx."
+    },
+    {
+      "control": "b03-skip-undo-counts",
+      "kind": "regression",
+      "reason": "Preserves existing Skip and Undo counter coverage in review-session.test.tsx."
+    },
+    {
+      "control": "b14-web-review",
+      "kind": "regression",
+      "reason": "Preserves existing B14 web review coverage in review-session.test.tsx."
+    },
+    {
+      "control": "reflect-sequential-mentions",
+      "kind": "regression",
+      "reason": "Preserves existing sequential Reflect mention ordering coverage in review-session.test.tsx."
+    },
+    {
+      "control": "b02-library-view-ui",
+      "kind": "regression",
+      "reason": "Preserves existing Library UI coverage in today-navigation.test.tsx."
+    },
+    {
+      "control": "b02-today-view-ui",
+      "kind": "regression",
+      "reason": "Preserves existing Today navigation UI coverage in today-navigation.test.tsx."
+    },
+    {
+      "control": "inbox-k-clamped-selection",
+      "kind": "regression",
+      "reason": "Preserves existing Inbox keyboard selection coverage in today-navigation.test.tsx."
+    },
+    {
+      "control": "b06-media-rls",
+      "kind": "regression",
+      "reason": "Preserves existing media RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b16-repeat-imports-uploads",
+      "kind": "regression",
+      "reason": "Preserves existing repeat imports pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b17-space-delete-cascade",
+      "kind": "regression",
+      "reason": "Preserves existing Space delete cascade pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b19-grant-sql",
+      "kind": "regression",
+      "reason": "Preserves existing Agent Grant SQL pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "captures-rls-42501",
+      "kind": "regression",
+      "reason": "Preserves existing Captures RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "learning-rls-sync",
+      "kind": "regression",
+      "reason": "Preserves existing Learning RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "pgtap-space-isolation",
+      "kind": "regression",
+      "reason": "Preserves existing Space isolation pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "sync-ops-rls-42501",
+      "kind": "regression",
+      "reason": "Preserves existing sync ops RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b14-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves existing B14 Daily Review and Project pause Playwright smoke test."
+    },
+    {
+      "control": "b21-ui-pending-grades",
+      "kind": "regression",
+      "reason": "Preserves existing B21 Pending Agent Grades Playwright smoke test."
+    }
+  ]
+}
