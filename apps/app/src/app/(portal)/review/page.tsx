@@ -2236,6 +2236,12 @@ function DailyReviewWorkspace() {
       );
     };
     pinInFlightRef.current = true;
+    const consumeBufferedQuoteRead = () => {
+      const value = bufferedQuoteReadRef.current;
+      bufferedQuoteReadRef.current = null;
+      return value;
+    };
+    consumeBufferedQuoteRead();
     dismissQuoteToast();
     setPinBusy(true);
     setPinError(null);
@@ -2270,8 +2276,7 @@ function DailyReviewWorkspace() {
           ) {
             return;
           }
-          const buffered = bufferedQuoteReadRef.current;
-          bufferedQuoteReadRef.current = null;
+          const buffered = consumeBufferedQuoteRead();
           const nextEpoch = ++quoteEpochRef.current;
           const write: LastReviewQuoteWrite =
             refreshed.quote === null
@@ -2337,8 +2342,7 @@ function DailyReviewWorkspace() {
           }
           return;
         }
-        const buffered = bufferedQuoteReadRef.current;
-        bufferedQuoteReadRef.current = null;
+        const buffered = consumeBufferedQuoteRead();
         const nextEpoch = ++quoteEpochRef.current;
         const write: LastReviewQuoteWrite = {
           kind: "clear",
@@ -2403,8 +2407,7 @@ function DailyReviewWorkspace() {
       ) {
         return;
       }
-      const buffered = bufferedQuoteReadRef.current;
-      bufferedQuoteReadRef.current = null;
+      const buffered = consumeBufferedQuoteRead();
       const nextEpoch = ++quoteEpochRef.current;
       const write: LastReviewQuoteWrite = {
         kind: "pin",
@@ -2484,11 +2487,17 @@ function DailyReviewWorkspace() {
         return;
       }
       quoteWriteErrorEpochRef.current += 1;
-      const buffered = bufferedQuoteReadRef.current;
-      bufferedQuoteReadRef.current = null;
+      const buffered = consumeBufferedQuoteRead();
+      const lastWrite = lastQuoteWriteRef.current;
       if (
         isBufferedQuoteEligible(buffered) &&
-        buffered.epochAtStart === quoteEpochRef.current
+        (buffered.epochAtStart === quoteEpochRef.current ||
+          (lastWrite !== null &&
+            isQuoteReadNewerThanWrite(
+              buffered.quote,
+              buffered.observedAt,
+              lastWrite,
+            )))
       ) {
         if (buffered.observedAt !== undefined) {
           lastAppliedQuoteObservedAtRef.current = buffered.observedAt;

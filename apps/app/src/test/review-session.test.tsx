@@ -6961,4 +6961,283 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review applies a newer buffered quote read after a failed second write in both Pin and Clear directions while dropping stale reads [criterion:QOTD-RACE-2] [control:daily-quote-review-second-write-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const { toast } = await import("@almetia/ui");
+
+    const initialHighlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for failed second write buffered read race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book A",
+      author: "Author A",
+      attributedTo: "Author A",
+      attributedWork: "Book A",
+      provenance: "verified" as const,
+    };
+    const rePinnedHighlightQuote = {
+      ...initialHighlightQuote,
+      pinnedAt: "2026-12-13T10:02:00.000Z",
+    };
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: initialHighlightQuote.text,
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const makeErrorResponse = (message: string) =>
+      new Response(
+        JSON.stringify({
+          error: {
+            json: {
+              message,
+              code: -32603,
+              data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+            },
+          },
+        }),
+        { status: 500, headers: { "content-type": "application/json" } },
+      );
+
+    const runScenario = async (
+      scenario:
+        | "clear-then-failed-pin-focus"
+        | "clear-then-failed-pin-refresh"
+        | "pin-then-failed-clear-focus"
+        | "stale-read-dropped",
+    ) => {
+      let quoteCall = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+      const heldRead = Promise.withResolvers<Response>();
+      const secondWrite = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCall += 1;
+          if (quoteCall === 1) {
+            return trpcOk({
+              quote:
+                scenario === "pin-then-failed-clear-focus"
+                  ? null
+                  : initialHighlightQuote,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          return heldRead.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          if (scenario === "pin-then-failed-clear-focus" && clearCalls === 1) {
+            return secondWrite.promise;
+          }
+          return trpcOk({
+            cleared: true,
+            observedAt:
+              clearCalls === 1
+                ? "2026-12-13T10:01:00.000000Z"
+                : "2026-12-13T10:04:00.000000Z",
+          });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (scenario === "pin-then-failed-clear-focus") {
+            return trpcOk({
+              quote:
+                pinCalls === 1 ? initialHighlightQuote : rePinnedHighlightQuote,
+              observedAt:
+                pinCalls === 1
+                  ? "2026-12-13T10:01:00.000000Z"
+                  : "2026-12-13T10:04:00.000000Z",
+            });
+          }
+          return secondWrite.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+
+      Reflect.set(globalThis, "fetch", mocked);
+      try {
+        const { default: DailyReviewPage } =
+          await import("@/app/(portal)/review/page");
+        render(<DailyReviewPage />);
+        await screen.findByText(initialHighlightQuote.text);
+
+        if (scenario === "pin-then-failed-clear-focus") {
+          await waitFor(() => {
+            expect(
+              screen
+                .getByRole("button", { name: "Quote of the Day" })
+                .getAttribute("aria-pressed"),
+            ).toBe("false");
+          });
+        } else {
+          await waitFor(() => {
+            expect(
+              screen
+                .getByRole("button", { name: "Pinned for Today" })
+                .getAttribute("aria-pressed"),
+            ).toBe("true");
+          });
+        }
+
+        if (scenario === "clear-then-failed-pin-refresh") {
+          await user.click(screen.getByRole("button", { name: "Refresh" }));
+        } else {
+          await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+          });
+        }
+        await waitFor(() => {
+          expect(quoteCall).toBe(2);
+        });
+
+        await user.keyboard("p");
+        if (scenario === "pin-then-failed-clear-focus") {
+          await waitFor(() => {
+            expect(pinCalls).toBe(1);
+            expect(
+              screen
+                .getByRole("button", { name: "Pinned for Today" })
+                .getAttribute("aria-pressed"),
+            ).toBe("true");
+          });
+        } else {
+          await waitFor(() => {
+            expect(clearCalls).toBe(1);
+            expect(
+              screen
+                .getByRole("button", { name: "Quote of the Day" })
+                .getAttribute("aria-pressed"),
+            ).toBe("false");
+          });
+        }
+
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(
+            scenario === "pin-then-failed-clear-focus" ? clearCalls : pinCalls,
+          ).toBe(1);
+        });
+
+        await act(async () => {
+          heldRead.resolve(
+            trpcOk(
+              scenario === "pin-then-failed-clear-focus"
+                ? { quote: null, observedAt: "2026-12-13T10:03:00.000000Z" }
+                : scenario === "stale-read-dropped"
+                  ? {
+                      quote: initialHighlightQuote,
+                      observedAt: "2026-12-13T10:00:30.000000Z",
+                    }
+                  : {
+                      quote: rePinnedHighlightQuote,
+                      observedAt: "2026-12-13T10:03:00.000000Z",
+                    },
+            ),
+          );
+        });
+
+        await act(async () => {
+          secondWrite.resolve(makeErrorResponse("Second write failed"));
+        });
+
+        await waitFor(() => {
+          expect(screen.getByRole("alert").textContent).toContain(
+            "Second write failed",
+          );
+        });
+
+        if (scenario === "pin-then-failed-clear-focus") {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+          await user.keyboard("p");
+          await waitFor(() => {
+            expect(pinCalls).toBe(2);
+            expect(clearCalls).toBe(1);
+          });
+        } else if (scenario === "stale-read-dropped") {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        } else {
+          expect(
+            screen
+              .getByRole("button", { name: "Pinned for Today" })
+              .getAttribute("aria-pressed"),
+          ).toBe("true");
+          await user.keyboard("p");
+          await waitFor(() => {
+            expect(clearCalls).toBe(2);
+            expect(pinCalls).toBe(1);
+          });
+        }
+      } finally {
+        cleanup();
+        await act(async () => {
+          toast.dismiss();
+        });
+        Reflect.set(globalThis, "fetch", originalFetch);
+      }
+    };
+
+    await runScenario("clear-then-failed-pin-focus");
+    await runScenario("clear-then-failed-pin-refresh");
+    await runScenario("pin-then-failed-clear-focus");
+    await runScenario("stale-read-dropped");
+  });
 });

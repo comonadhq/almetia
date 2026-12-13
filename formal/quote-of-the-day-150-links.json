@@ -117,7 +117,8 @@
         "daily-quote-review-newer-clear",
         "daily-quote-review-stale-mismatch-reload",
         "daily-quote-review-stale-toast",
-        "daily-quote-review-focus-refresh-order"
+        "daily-quote-review-focus-refresh-order",
+        "daily-quote-review-second-write-error"
       ]
     },
     {
