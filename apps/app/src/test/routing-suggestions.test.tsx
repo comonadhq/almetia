@@ -528,10 +528,17 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
         onDismiss={() => {}}
       />,
     );
+    expect(
+      screen.getByRole("group", { name: "Suggested Projects" }),
+    ).toBeTruthy();
     const stripConfirmIdle = screen.getByRole("button", {
       name: "Add to Project Distributed Consensus",
     });
     expect(stripConfirmIdle.textContent).toContain("Add to Project");
+    const stripDismissIdle = screen.getByRole("button", {
+      name: "Dismiss Distributed Consensus suggestion",
+    });
+    expect(stripDismissIdle.textContent).toContain("Dismiss");
     idleView.unmount();
 
     const busyView = render(
@@ -546,6 +553,10 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
       name: "Adding... Distributed Consensus",
     });
     expect(stripConfirmBusy.textContent).toContain("Adding...");
+    const stripDismissBusy = screen.getByRole("button", {
+      name: "Dismiss Distributed Consensus suggestion",
+    });
+    expect(stripDismissBusy.textContent).toContain("Dismiss");
     busyView.unmount();
 
     const addGate = Promise.withResolvers<Response>();
@@ -583,12 +594,20 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
       name: "Add to Project Distributed Consensus: Raft Leader Election Deep Dive",
     });
     expect(cardConfirmIdle.textContent).toContain("Add to Project");
+    const cardDismissIdle = screen.getByRole("button", {
+      name: "Dismiss Raft Leader Election Deep Dive suggestion",
+    });
+    expect(cardDismissIdle.textContent).toContain("Dismiss");
 
     const clickPromise = user.click(cardConfirmIdle);
     const cardConfirmBusy = await screen.findByRole("button", {
       name: "Adding... Distributed Consensus: Raft Leader Election Deep Dive",
     });
     expect(cardConfirmBusy.textContent).toContain("Adding...");
+    const cardDismissBusy = screen.getByRole("button", {
+      name: "Dismiss Raft Leader Election Deep Dive suggestion",
+    });
+    expect(cardDismissBusy.textContent).toContain("Dismiss");
     addGate.resolve(
       trpcOk({
         projectId: PROJ_1_ID,

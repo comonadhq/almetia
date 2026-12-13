@@ -117,6 +117,7 @@ export function ProjectSuggestionsStrip({
 
   return (
     <div
+      role="group"
       className={
         compact
           ? "flex flex-col gap-2 border-t border-border/60 pt-3"
