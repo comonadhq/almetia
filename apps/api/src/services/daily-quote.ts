@@ -15,6 +15,7 @@ import {
   ClearTodayQuoteResultSchema,
   HighlightProvenanceSchema,
   type LearningSubject,
+  resolveNextSpaceMidnight,
   resolveSpaceCalendarDate,
   type TodayQuote,
   type TodayQuoteResult,
@@ -29,17 +30,21 @@ export type PinTodayQuoteOutcome =
   | { readonly kind: "ok"; readonly value: TodayQuote }
   | { readonly kind: "not_found"; readonly message: string };
 
-async function loadSpaceCalendarDate(
+async function loadSpaceDayWindow(
   tx: AlmetiaDb,
   spaceId: string,
   now: Date,
-): Promise<CalendarDate> {
+): Promise<{ readonly todayDate: CalendarDate; readonly expiresAt: string }> {
   const rows = await tx
     .select({ settings: spaces.settings })
     .from(spaces)
     .where(eq(spaces.id, spaceId))
     .limit(1);
-  return resolveSpaceCalendarDate(rows[0]?.settings, now);
+  const settings = rows[0]?.settings;
+  return {
+    todayDate: resolveSpaceCalendarDate(settings, now),
+    expiresAt: resolveNextSpaceMidnight(settings, now).toISOString(),
+  };
 }
 
 async function loadHighlightQuote(
@@ -48,6 +53,7 @@ async function loadHighlightQuote(
   highlightId: string,
   pinnedDate: CalendarDate,
   pinnedAt: Date,
+  expiresAt: string,
 ): Promise<TodayQuote | null> {
   const rows = await tx
     .select({
@@ -96,6 +102,7 @@ async function loadHighlightQuote(
     subject: { kind: "highlight", highlightId: row.id },
     pinnedDate,
     pinnedAt: pinnedAt.toISOString(),
+    expiresAt,
     text: row.text,
     note: row.note,
     documentId: liveDocumentId,
@@ -113,6 +120,7 @@ async function loadNoteQuote(
   noteId: string,
   pinnedDate: CalendarDate,
   pinnedAt: Date,
+  expiresAt: string,
 ): Promise<TodayQuote | null> {
   const rows = await tx
     .select({
@@ -140,6 +148,7 @@ async function loadNoteQuote(
     subject: { kind: "note", noteId: row.id },
     pinnedDate,
     pinnedAt: pinnedAt.toISOString(),
+    expiresAt,
     title: row.title,
     bodyMarkdown: row.bodyMarkdown,
   });
@@ -150,7 +159,7 @@ export async function loadActiveTodayQuote(
   spaceId: string,
   now: Date,
 ): Promise<TodayQuote | null> {
-  const todayDate = await loadSpaceCalendarDate(tx, spaceId, now);
+  const { todayDate, expiresAt } = await loadSpaceDayWindow(tx, spaceId, now);
   const rows = await tx
     .select({
       pinnedDate: dailyQuotes.pinnedDate,
@@ -178,10 +187,18 @@ export async function loadActiveTodayQuote(
       pin.highlightId,
       pin.pinnedDate,
       pin.pinnedAt,
+      expiresAt,
     );
   }
   if (pin.noteId !== null) {
-    return loadNoteQuote(tx, spaceId, pin.noteId, pin.pinnedDate, pin.pinnedAt);
+    return loadNoteQuote(
+      tx,
+      spaceId,
+      pin.noteId,
+      pin.pinnedDate,
+      pin.pinnedAt,
+      expiresAt,
+    );
   }
   return null;
 }
@@ -211,7 +228,11 @@ export async function pinTodayQuote(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
-      const todayDate = await loadSpaceCalendarDate(tx, actor.spaceId, now);
+      const { todayDate, expiresAt } = await loadSpaceDayWindow(
+        tx,
+        actor.spaceId,
+        now,
+      );
       switch (subject.kind) {
         case "highlight": {
           const locked = await tx
@@ -253,6 +274,7 @@ export async function pinTodayQuote(
             subject.highlightId,
             todayDate,
             now,
+            expiresAt,
           );
           if (resolved === null) {
             return { kind: "not_found", message: "Highlight not found" };
@@ -299,6 +321,7 @@ export async function pinTodayQuote(
             subject.noteId,
             todayDate,
             now,
+            expiresAt,
           );
           if (resolved === null) {
             return { kind: "not_found", message: "Evergreen Note not found" };

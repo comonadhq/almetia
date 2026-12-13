@@ -51,6 +51,7 @@ export const TodayQuoteHighlightSchema = z.strictObject({
   }),
   pinnedDate: CalendarDateSchema,
   pinnedAt: IsoDateTimeSchema,
+  expiresAt: IsoDateTimeSchema,
   text: z.string(),
   note: z.string().nullable(),
   documentId: z.uuid().nullable(),
@@ -70,6 +71,7 @@ export const TodayQuoteNoteSchema = z.strictObject({
   }),
   pinnedDate: CalendarDateSchema,
   pinnedAt: IsoDateTimeSchema,
+  expiresAt: IsoDateTimeSchema,
   title: z.string(),
   bodyMarkdown: z.string(),
 });
@@ -129,6 +131,41 @@ export function resolveSpaceCalendarDate(
 ): CalendarDate {
   const settings = parseSpaceSettings(settingsRaw);
   return resolveLocalScheduleSlot(now, settings.digest.timezone).digestDate;
+}
+
+export function resolveNextSpaceMidnight(
+  settingsRaw: unknown,
+  now: Date,
+): Date {
+  const settings = parseSpaceSettings(settingsRaw);
+  const timezone = settings.digest.timezone;
+  const today = resolveLocalScheduleSlot(now, timezone).digestDate;
+  let lo = now.getTime();
+  let hi = lo + 25 * 60 * 60 * 1000;
+  while (
+    resolveLocalScheduleSlot(new Date(hi), timezone).digestDate === today
+  ) {
+    hi += 60 * 60 * 1000;
+  }
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (
+      resolveLocalScheduleSlot(new Date(mid), timezone).digestDate === today
+    ) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return new Date(hi);
+}
+
+export function isTodayQuoteExpired(
+  quote: Pick<TodayQuote, "expiresAt">,
+  nowMs: number = Date.now(),
+): boolean {
+  const expiresMs = Date.parse(quote.expiresAt);
+  return Number.isFinite(expiresMs) && nowMs >= expiresMs;
 }
 
 export const TodayReviewSchema = z.strictObject({

@@ -3718,6 +3718,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
           quote: z.object({
             kind: z.literal("highlight"),
             pinnedDate: z.literal("2026-12-13"),
+            expiresAt: z.literal("2026-12-14T00:00:00.000Z"),
             text: z.literal("Clarity precedes mastery."),
           }),
         })

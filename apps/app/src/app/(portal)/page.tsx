@@ -1,14 +1,15 @@
 "use client";
 
-import type {
-  BillingStatus,
-  CaptureEventSummary,
-  ReviewEventInput,
-  TodayDocument,
-  TodayHighlight,
-  TodayProject,
-  TodayQuote,
-  WeeklyLoopMetrics,
+import {
+  type BillingStatus,
+  type CaptureEventSummary,
+  isTodayQuoteExpired,
+  type ReviewEventInput,
+  type TodayDocument,
+  type TodayHighlight,
+  type TodayProject,
+  type TodayQuote,
+  type WeeklyLoopMetrics,
 } from "@almetia/schemas";
 import {
   Badge,
@@ -671,6 +672,20 @@ async function readQueuedOfflineReviewEvents(): Promise<{
   }
 }
 
+const QUOTE_MIDNIGHT_MAX_STEP_MS = 60_000;
+const QUOTE_SKEW_RECHECK_DELAY_MS = 5_000;
+
+function isFocusInsideQuoteSection(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const active = document.activeElement;
+  return (
+    active instanceof HTMLElement &&
+    active.closest('[aria-labelledby="today-quote-heading"]') !== null
+  );
+}
+
 export default function TodayPage() {
   const [summaryState, setSummaryState] = useState<TodayLoadState>({
     kind: "loading",
@@ -689,6 +704,17 @@ export default function TodayPage() {
   const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const clearingQuoteRef = useRef(false);
   const quoteClearEpochRef = useRef(0);
+  const quoteRecheckSeqRef = useRef(0);
+  const quoteRecheckInFlightRef = useRef(false);
+  const serverSkewExpiresAtRef = useRef<string | null>(null);
+  const [serverSkewExpiresAt, setServerSkewExpiresAt] = useState<string | null>(
+    null,
+  );
+  const [quoteClockTick, setQuoteClockTick] = useState(0);
+  const summaryStateRef = useRef<TodayLoadState>(summaryState);
+  useEffect(() => {
+    summaryStateRef.current = summaryState;
+  }, [summaryState]);
   const lastQuoteOverrideRef = useRef<{
     readonly epoch: number;
     readonly quote: TodayQuote | null;
@@ -700,6 +726,117 @@ export default function TodayPage() {
   const [quoteStatusMessage, setQuoteStatusMessage] = useState<string | null>(
     null,
   );
+
+  const recordServerQuoteClockSkew = useCallback(
+    (quote: TodayQuote | null, startedAtMs: number) => {
+      if (quote !== null && isTodayQuoteExpired(quote, startedAtMs)) {
+        serverSkewExpiresAtRef.current = quote.expiresAt;
+        setServerSkewExpiresAt(quote.expiresAt);
+      } else if (quote === null || !isTodayQuoteExpired(quote)) {
+        serverSkewExpiresAtRef.current = null;
+        setServerSkewExpiresAt(null);
+      }
+    },
+    [],
+  );
+
+  const moveFocusToReviewHeadingIfQuoteFocused = useCallback(() => {
+    if (!isFocusInsideQuoteSection()) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (mountedRef.current && reviewHeadingRef.current !== null) {
+        reviewHeadingRef.current.focus();
+      }
+    });
+  }, []);
+
+  const expireLocalQuote = useCallback(
+    (expectedExpiresAt: string) => {
+      const currentState = summaryStateRef.current;
+      if (
+        currentState.kind !== "ready" ||
+        currentState.data.quoteOfTheDay === null ||
+        currentState.data.quoteOfTheDay.expiresAt !== expectedExpiresAt
+      ) {
+        return false;
+      }
+      moveFocusToReviewHeadingIfQuoteFocused();
+      const expiredEpoch = ++quoteClearEpochRef.current;
+      lastQuoteOverrideRef.current = {
+        epoch: expiredEpoch,
+        quote: null,
+      };
+      setQuoteClearError(null);
+      setQuoteStatusMessage(null);
+      setSummaryState((prev) =>
+        prev.kind === "ready" &&
+        prev.data.quoteOfTheDay?.expiresAt === expectedExpiresAt
+          ? {
+              ...prev,
+              data: { ...prev.data, quoteOfTheDay: null },
+            }
+          : prev,
+      );
+      return true;
+    },
+    [moveFocusToReviewHeadingIfQuoteFocused],
+  );
+
+  const recheckTodayQuote = useCallback(async () => {
+    if (
+      clearingQuoteRef.current ||
+      quoteRecheckInFlightRef.current ||
+      summaryStateRef.current.kind !== "ready" ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    ) {
+      return;
+    }
+    const summarySeqAtStart = summarySeqRef.current;
+    const clearEpochAtStart = quoteClearEpochRef.current;
+    const recheckSeq = ++quoteRecheckSeqRef.current;
+    const startedAtMs = Date.now();
+    quoteRecheckInFlightRef.current = true;
+    try {
+      const client = createApiClient();
+      const refreshed = await fetchTodayQuote(client);
+      if (
+        !mountedRef.current ||
+        recheckSeq !== quoteRecheckSeqRef.current ||
+        summarySeqAtStart !== summarySeqRef.current ||
+        clearEpochAtStart !== quoteClearEpochRef.current ||
+        clearingQuoteRef.current
+      ) {
+        return;
+      }
+      recordServerQuoteClockSkew(refreshed.quote, startedAtMs);
+      const nextQuote =
+        refreshed.quote !== null &&
+        isTodayQuoteExpired(refreshed.quote) &&
+        serverSkewExpiresAtRef.current !== refreshed.quote.expiresAt
+          ? null
+          : refreshed.quote;
+      if (nextQuote === null) {
+        moveFocusToReviewHeadingIfQuoteFocused();
+      }
+      lastQuoteOverrideRef.current = null;
+      setSummaryState((prev) => {
+        if (prev.kind !== "ready") {
+          return prev;
+        }
+        return {
+          ...prev,
+          data: { ...prev.data, quoteOfTheDay: nextQuote },
+        };
+      });
+    } catch {
+      return;
+    } finally {
+      if (recheckSeq === quoteRecheckSeqRef.current) {
+        quoteRecheckInFlightRef.current = false;
+      }
+    }
+  }, [moveFocusToReviewHeadingIfQuoteFocused, recordServerQuoteClockSkew]);
 
   const loadOnboarding = useCallback(async () => {
     const seq = ++onboardingSeqRef.current;
@@ -722,6 +859,7 @@ export default function TodayPage() {
     async (options?: { readonly includeOfflineQueue?: boolean }) => {
       const seq = ++summarySeqRef.current;
       const clearEpochAtStart = quoteClearEpochRef.current;
+      const startedAtMs = Date.now();
       const includeOfflineQueue = options?.includeOfflineQueue ?? true;
       setSummaryState({ kind: "loading" });
       try {
@@ -748,9 +886,18 @@ export default function TodayPage() {
             quoteOverride !== null && quoteOverride.epoch > clearEpochAtStart;
           const clearErroredSinceStart =
             lastClearErrorEpochRef.current > clearEpochAtStart;
-          const nextData = overriddenSinceStart
-            ? { ...normalized, quoteOfTheDay: quoteOverride.quote }
-            : normalized;
+          if (!overriddenSinceStart) {
+            recordServerQuoteClockSkew(normalized.quoteOfTheDay, startedAtMs);
+          }
+          const resolvedQuote = overriddenSinceStart
+            ? quoteOverride.quote
+            : normalized.quoteOfTheDay !== null &&
+                isTodayQuoteExpired(normalized.quoteOfTheDay) &&
+                serverSkewExpiresAtRef.current !==
+                  normalized.quoteOfTheDay.expiresAt
+              ? null
+              : normalized.quoteOfTheDay;
+          const nextData = { ...normalized, quoteOfTheDay: resolvedQuote };
           if (!clearErroredSinceStart) {
             setQuoteClearError(null);
           }
@@ -774,7 +921,7 @@ export default function TodayPage() {
         }
       }
     },
-    [],
+    [recordServerQuoteClockSkew],
   );
 
   const handleDismissOnboarding = useCallback(async () => {
@@ -798,109 +945,122 @@ export default function TodayPage() {
     }
   }, []);
 
-  const handleClearQuote = useCallback(async (targetQuote: TodayQuote) => {
-    if (clearingQuoteRef.current) {
-      return;
-    }
-    clearingQuoteRef.current = true;
-    quoteClearEpochRef.current += 1;
-    setClearingQuote(true);
-    setQuoteClearError(null);
-    setQuoteStatusMessage(null);
-    try {
-      const client = createApiClient();
-      const result = await clearTodayQuote(client, {
-        expectedSubject: targetQuote.subject,
-        expectedPinnedDate: targetQuote.pinnedDate,
-      });
-      if (!mountedRef.current) {
+  const handleClearQuote = useCallback(
+    async (targetQuote: TodayQuote) => {
+      if (clearingQuoteRef.current) {
         return;
       }
-      if (!result.cleared) {
-        const refreshed = await fetchTodayQuote(client);
+      clearingQuoteRef.current = true;
+      quoteClearEpochRef.current += 1;
+      setClearingQuote(true);
+      setQuoteClearError(null);
+      setQuoteStatusMessage(null);
+      try {
+        const client = createApiClient();
+        const result = await clearTodayQuote(client, {
+          expectedSubject: targetQuote.subject,
+          expectedPinnedDate: targetQuote.pinnedDate,
+        });
         if (!mountedRef.current) {
           return;
         }
-        const overrideEpoch = ++quoteClearEpochRef.current;
+        if (!result.cleared) {
+          const reloadStartedAtMs = Date.now();
+          const refreshed = await fetchTodayQuote(client);
+          if (!mountedRef.current) {
+            return;
+          }
+          recordServerQuoteClockSkew(refreshed.quote, reloadStartedAtMs);
+          const nextQuote =
+            refreshed.quote !== null &&
+            isTodayQuoteExpired(refreshed.quote) &&
+            serverSkewExpiresAtRef.current !== refreshed.quote.expiresAt
+              ? null
+              : refreshed.quote;
+          const overrideEpoch = ++quoteClearEpochRef.current;
+          lastQuoteOverrideRef.current = {
+            epoch: overrideEpoch,
+            quote: nextQuote,
+          };
+          setSummaryState((prev) =>
+            prev.kind === "ready"
+              ? {
+                  ...prev,
+                  data: { ...prev.data, quoteOfTheDay: nextQuote },
+                }
+              : prev,
+          );
+          if (nextQuote === null) {
+            pendingClearFocusRef.current = true;
+            setQuoteStatusMessage("Quote of the Day cleared.");
+            toast.success("Quote of the Day cleared.");
+            queueMicrotask(() => {
+              if (
+                mountedRef.current &&
+                pendingClearFocusRef.current &&
+                reviewHeadingRef.current !== null
+              ) {
+                pendingClearFocusRef.current = false;
+                reviewHeadingRef.current.focus();
+              }
+            });
+          } else {
+            pendingClearFocusRef.current = false;
+            setQuoteStatusMessage(
+              "Quote of the Day changed. Showing the latest pin.",
+            );
+            toast.info("Quote of the Day changed. Showing the latest pin.");
+          }
+          return;
+        }
+        const succeededEpoch = ++quoteClearEpochRef.current;
+        serverSkewExpiresAtRef.current = null;
+        setServerSkewExpiresAt(null);
         lastQuoteOverrideRef.current = {
-          epoch: overrideEpoch,
-          quote: refreshed.quote,
+          epoch: succeededEpoch,
+          quote: null,
         };
+        pendingClearFocusRef.current = true;
         setSummaryState((prev) =>
           prev.kind === "ready"
             ? {
                 ...prev,
-                data: { ...prev.data, quoteOfTheDay: refreshed.quote },
+                data: { ...prev.data, quoteOfTheDay: null },
               }
             : prev,
         );
-        if (refreshed.quote === null) {
-          pendingClearFocusRef.current = true;
-          setQuoteStatusMessage("Quote of the Day cleared.");
-          toast.success("Quote of the Day cleared.");
-          queueMicrotask(() => {
-            if (
-              mountedRef.current &&
-              pendingClearFocusRef.current &&
-              reviewHeadingRef.current !== null
-            ) {
-              pendingClearFocusRef.current = false;
-              reviewHeadingRef.current.focus();
-            }
-          });
-        } else {
-          pendingClearFocusRef.current = false;
-          setQuoteStatusMessage(
-            "Quote of the Day changed. Showing the latest pin.",
-          );
-          toast.info("Quote of the Day changed. Showing the latest pin.");
+        setQuoteStatusMessage("Quote of the Day cleared.");
+        toast.success("Quote of the Day cleared.");
+        queueMicrotask(() => {
+          if (
+            mountedRef.current &&
+            pendingClearFocusRef.current &&
+            reviewHeadingRef.current !== null
+          ) {
+            pendingClearFocusRef.current = false;
+            reviewHeadingRef.current.focus();
+          }
+        });
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
         }
-        return;
-      }
-      const succeededEpoch = ++quoteClearEpochRef.current;
-      lastQuoteOverrideRef.current = {
-        epoch: succeededEpoch,
-        quote: null,
-      };
-      pendingClearFocusRef.current = true;
-      setSummaryState((prev) =>
-        prev.kind === "ready"
-          ? {
-              ...prev,
-              data: { ...prev.data, quoteOfTheDay: null },
-            }
-          : prev,
-      );
-      setQuoteStatusMessage("Quote of the Day cleared.");
-      toast.success("Quote of the Day cleared.");
-      queueMicrotask(() => {
-        if (
-          mountedRef.current &&
-          pendingClearFocusRef.current &&
-          reviewHeadingRef.current !== null
-        ) {
-          pendingClearFocusRef.current = false;
-          reviewHeadingRef.current.focus();
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Could not clear Quote of the Day.";
+        lastClearErrorEpochRef.current = ++quoteClearEpochRef.current;
+        setQuoteClearError(message);
+        toast.error(message);
+      } finally {
+        clearingQuoteRef.current = false;
+        if (mountedRef.current) {
+          setClearingQuote(false);
         }
-      });
-    } catch (err) {
-      if (!mountedRef.current) {
-        return;
       }
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Could not clear Quote of the Day.";
-      lastClearErrorEpochRef.current = ++quoteClearEpochRef.current;
-      setQuoteClearError(message);
-      toast.error(message);
-    } finally {
-      clearingQuoteRef.current = false;
-      if (mountedRef.current) {
-        setClearingQuote(false);
-      }
-    }
-  }, []);
+    },
+    [recordServerQuoteClockSkew],
+  );
 
   const refreshAll = useCallback(() => {
     void Promise.allSettled([loadOnboarding(), loadToday()]);
@@ -941,6 +1101,90 @@ export default function TodayPage() {
     window.addEventListener("online", handleOnline);
     return () => window.removeEventListener("online", handleOnline);
   }, [loadToday]);
+
+  const displayedQuoteExpiresAt =
+    summaryState.kind === "ready"
+      ? (summaryState.data.quoteOfTheDay?.expiresAt ?? null)
+      : null;
+
+  useEffect(() => {
+    if (displayedQuoteExpiresAt === null) {
+      return;
+    }
+    const expiresMs = Date.parse(displayedQuoteExpiresAt);
+    if (!Number.isFinite(expiresMs)) {
+      return;
+    }
+    const remainingMs = expiresMs - Date.now();
+    const isSkewed = serverSkewExpiresAt === displayedQuoteExpiresAt;
+    const delayMs =
+      remainingMs <= 0
+        ? isSkewed
+          ? QUOTE_SKEW_RECHECK_DELAY_MS
+          : 0
+        : Math.min(remainingMs, QUOTE_MIDNIGHT_MAX_STEP_MS);
+    const timer = window.setTimeout(() => {
+      if (expiresMs - Date.now() <= 0) {
+        if (!isSkewed) {
+          expireLocalQuote(displayedQuoteExpiresAt);
+        }
+        void recheckTodayQuote();
+        return;
+      }
+      setQuoteClockTick((prev) => prev + 1);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    displayedQuoteExpiresAt,
+    expireLocalQuote,
+    quoteClockTick,
+    recheckTodayQuote,
+    serverSkewExpiresAt,
+  ]);
+
+  useEffect(() => {
+    const syncOnResume = () => {
+      const currentState = summaryStateRef.current;
+      if (currentState.kind !== "ready") {
+        return;
+      }
+      const currentQuote = currentState.data.quoteOfTheDay;
+      if (
+        currentQuote !== null &&
+        isTodayQuoteExpired(currentQuote) &&
+        serverSkewExpiresAtRef.current !== currentQuote.expiresAt
+      ) {
+        expireLocalQuote(currentQuote.expiresAt);
+      }
+      void recheckTodayQuote();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncOnResume();
+      }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncOnResume();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", syncOnResume);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", syncOnResume);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [expireLocalQuote, recheckTodayQuote]);
+
+  const activeQuoteOfTheDay =
+    summaryState.kind === "ready" &&
+    summaryState.data.quoteOfTheDay !== null &&
+    (!isTodayQuoteExpired(summaryState.data.quoteOfTheDay) ||
+      serverSkewExpiresAt === summaryState.data.quoteOfTheDay.expiresAt)
+      ? summaryState.data.quoteOfTheDay
+      : null;
 
   const inboxCount =
     summaryState.kind === "ready" ? summaryState.data.inboxCount : null;
@@ -1026,16 +1270,12 @@ export default function TodayPage() {
             </p>
           ) : null}
 
-          {summaryState.data.quoteOfTheDay !== null ? (
+          {activeQuoteOfTheDay !== null ? (
             <QuoteOfTheDayCard
-              quote={summaryState.data.quoteOfTheDay}
+              quote={activeQuoteOfTheDay}
               clearing={clearingQuote}
               errorMessage={quoteClearError}
-              onClear={() => {
-                if (summaryState.data.quoteOfTheDay !== null) {
-                  void handleClearQuote(summaryState.data.quoteOfTheDay);
-                }
-              }}
+              onClear={() => void handleClearQuote(activeQuoteOfTheDay)}
             />
           ) : null}
 

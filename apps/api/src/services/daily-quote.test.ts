@@ -153,6 +153,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
         subject: { kind: "highlight", highlightId: hlId },
         pinnedDate: "2026-12-13",
         pinnedAt: now.toISOString(),
+        expiresAt: "2026-12-14T00:00:00.000Z",
         text: "Reliability means continuing to work correctly even when things go wrong.",
         note: "Apply this to daily pin writes.",
         documentId: docId,
@@ -192,6 +193,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
         subject: { kind: "note", noteId },
         pinnedDate: "2026-12-13",
         pinnedAt: now.toISOString(),
+        expiresAt: "2026-12-14T00:00:00.000Z",
         title: "Daily Intention Note",
         bodyMarkdown: "",
       });
@@ -309,6 +311,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     expect(pinned.kind).toBe("ok");
     if (pinned.kind === "ok") {
       expect(pinned.value.pinnedDate).toBe("2026-12-12");
+      expect(pinned.value.expiresAt).toBe("2026-12-13T08:00:00.000Z");
     }
 
     const beforeMidnightPt = await fetchTodayQuote(
@@ -320,6 +323,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
       kind: "highlight",
       highlightId: hlId,
     });
+    expect(beforeMidnightPt.quote?.expiresAt).toBe("2026-12-13T08:00:00.000Z");
 
     const afterMidnightPt = await fetchTodayQuote(
       spaceDb,
@@ -353,6 +357,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     expect(utcPin.kind).toBe("ok");
     if (utcPin.kind === "ok") {
       expect(utcPin.value.pinnedDate).toBe("2026-12-13");
+      expect(utcPin.value.expiresAt).toBe("2026-12-14T00:00:00.000Z");
     }
 
     await withSpaceTransaction(

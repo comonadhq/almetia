@@ -27,6 +27,9 @@ import {
   resetDefaultOfflineStoreForTests,
 } from "@/lib/offline-store";
 
+const DEFAULT_QUOTE_EXPIRES_AT = new Date(
+  Date.now() + 24 * 60 * 60 * 1000,
+).toISOString();
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const HIGHLIGHT_1 = "33333333-3333-4333-8333-333333333301";
@@ -1157,6 +1160,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
               subject: parsed.subject,
               pinnedDate: "2026-12-13",
               pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
               title: "Pinned Note",
               bodyMarkdown: "Body",
             },
@@ -1168,6 +1172,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
             subject: parsed.subject,
             pinnedDate: "2026-12-13",
             pinnedAt: "2026-12-13T10:00:00.000Z",
+            expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
             text: "Spaced retrieval builds durable memory traces.",
             note: "Chapter 2.",
             documentId: null,
@@ -1228,6 +1233,7 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
           subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
           pinnedDate: "2026-12-13",
           pinnedAt: "2026-12-13T10:00:00.000Z",
+          expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
           text: "Spaced retrieval builds durable memory traces.",
           note: "Chapter 2.",
           documentId: null,

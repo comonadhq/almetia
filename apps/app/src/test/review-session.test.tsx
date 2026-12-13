@@ -63,6 +63,10 @@ const { ensureReflectSourceCitation, submitReflectWithCitation } =
   await import("@/components/review/reflect-card");
 await import("@/app/(portal)/review/page");
 
+const DEFAULT_QUOTE_EXPIRES_AT = new Date(
+  Date.now() + 24 * 60 * 60 * 1000,
+).toISOString();
+
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const HIGHLIGHT_1 = "33333333-3333-4333-8333-333333333301";
@@ -2999,6 +3003,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
             subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
             pinnedDate: "2026-12-13",
             pinnedAt: "2026-12-13T10:00:00.000Z",
+            expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
             text: "Card A passage for deferred pin test.",
             note: null,
             documentId: null,
@@ -3172,6 +3177,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
               subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
               pinnedDate: "2026-12-13",
               pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
               text: "Card A passage for Refresh during Pin race.",
               note: null,
               documentId: null,
@@ -3250,6 +3256,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
             subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
             pinnedDate: "2026-12-13",
             pinnedAt: "2026-12-13T10:00:00.000Z",
+            expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
             text: "Card A passage for Refresh during Pin race.",
             note: null,
             documentId: null,
@@ -3405,6 +3412,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
               subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
               pinnedDate: "2026-12-13",
               pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
               text: "Space B Rediscover card after Space change.",
               note: null,
               documentId: null,
@@ -3442,6 +3450,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
               subject: { kind: "note", noteId: NOTE_PIN },
               pinnedDate: "2026-12-13",
               pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
               title: "Pinned Focus Note",
               bodyMarkdown: "Focus note body.",
             },
@@ -3649,6 +3658,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         subject: { kind: "note", noteId: NOTE_PIN },
         pinnedDate: "2026-12-13",
         pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
         title: "Pinned Recall Note",
         bodyMarkdown: "Pinned Note body.",
       },
@@ -4094,6 +4104,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
               },
               pinnedDate: "2026-12-13",
               pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
               text: "Rediscover Highlight for space.me recovery during Pin and Clear.",
               note: null,
               documentId: null,
@@ -4490,6 +4501,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
               subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
               pinnedDate: "2026-12-13",
               pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
               text: "Rediscover Highlight for browser offline connectivity test.",
               note: null,
               documentId: null,
@@ -4624,6 +4636,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         subject: { kind: "note", noteId: NOTE_PIN },
         pinnedDate: "2026-12-13",
         pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
         title: "Buffered Pinned Note",
         bodyMarkdown: "Buffered note body.",
       },
@@ -4820,6 +4833,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
         pinnedDate: "2026-12-13",
         pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
         text: "Rediscover Highlight before another tab pinned a Note.",
         note: null,
         documentId: null,
@@ -4836,6 +4850,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         subject: { kind: "note" as const, noteId: NOTE_PIN },
         pinnedDate: "2026-12-13",
         pinnedAt: "2026-12-13T10:05:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
         title: "Newer Recall Note",
         bodyMarkdown: "Pinned in another tab.",
       },
@@ -4969,6 +4984,224 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         ).toBe("true");
       });
     } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review expires pinned quote at Space midnight and on resumed tab so first p pins for the new day [criterion:QOTD-4] [criterion:QOTD-1] [control:daily-quote-review-midnight]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalDateNow = Date.now;
+    const originalVisibilityState = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    let clockOffsetMs =
+      Date.parse("2026-12-13T19:59:40.000Z") - originalDateNow();
+    Date.now = () => originalDateNow() + clockOffsetMs;
+
+    const dubaiMidnightDay1Iso = "2026-12-13T20:00:00.000Z";
+    const dubaiMidnightDay1Ms = Date.parse(dubaiMidnightDay1Iso);
+    const dubaiMidnightDay2Iso = "2026-12-14T20:00:00.000Z";
+    const dubaiMidnightDay3Iso = "2026-12-15T20:00:00.000Z";
+    const dubaiMidnightDay3Ms = Date.parse(dubaiMidnightDay3Iso);
+    let pinCalls = 0;
+    let clearCalls = 0;
+    let quoteCalls = 0;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight across Asia/Dubai midnight.",
+          note: null,
+          title: "Book Midnight",
+          author: "Author M",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (Date.now() >= dubaiMidnightDay1Ms) {
+            return trpcOk({ quote: null });
+          }
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T19:59:40.000Z",
+              expiresAt: dubaiMidnightDay1Iso,
+              text: "Rediscover Highlight across Asia/Dubai midnight.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book Midnight",
+              author: "Author M",
+              attributedTo: "Author M",
+              attributedWork: "Book Midnight",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1) {
+            return trpcOk({
+              quote: {
+                kind: "highlight",
+                subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+                pinnedDate: "2026-12-14",
+                pinnedAt: "2026-12-13T20:01:40.000Z",
+                expiresAt: dubaiMidnightDay2Iso,
+                text: "Rediscover Highlight across Asia/Dubai midnight.",
+                note: null,
+                documentId: null,
+                sourceTitle: "Book Midnight",
+                author: "Author M",
+                attributedTo: "Author M",
+                attributedWork: "Book Midnight",
+                provenance: "verified",
+              },
+            });
+          }
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-15",
+              pinnedAt: new Date(dubaiMidnightDay3Ms - 70).toISOString(),
+              expiresAt: dubaiMidnightDay3Iso,
+              text: "Rediscover Highlight across Asia/Dubai midnight.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book Midnight",
+              author: "Author M",
+              attributedTo: "Author M",
+              attributedWork: "Book Midnight",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({ cleared: false });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight across Asia/Dubai midnight.",
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      clockOffsetMs += 120_000;
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(quoteCalls).toBeGreaterThanOrEqual(2);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+        expect(clearCalls).toBe(0);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      clockOffsetMs = dubaiMidnightDay3Ms - 70 - originalDateNow();
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+        expect(clearCalls).toBe(0);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+    } finally {
+      if (originalVisibilityState !== undefined) {
+        Object.defineProperty(
+          document,
+          "visibilityState",
+          originalVisibilityState,
+        );
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      Date.now = originalDateNow;
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });

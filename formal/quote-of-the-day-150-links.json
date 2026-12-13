@@ -17,6 +17,7 @@
       "controls": [
         "daily-quote-fsrs-neutral",
         "daily-quote-review-hotkeys",
+        "daily-quote-review-midnight",
         "daily-quote-e2e"
       ]
     },
@@ -39,7 +40,11 @@
     },
     {
       "criterion": "QOTD-4",
-      "controls": ["daily-quote-isolation-expiry"]
+      "controls": [
+        "daily-quote-isolation-expiry",
+        "daily-quote-today-midnight",
+        "daily-quote-review-midnight"
+      ]
     },
     {
       "criterion": "QOTD-5",

@@ -22,6 +22,9 @@ import {
 } from "./setup";
 
 const ORIGINAL_FETCH = globalThis.fetch;
+const DEFAULT_QUOTE_EXPIRES_AT = new Date(
+  Date.now() + 24 * 60 * 60 * 1000,
+).toISOString();
 const SPACE_ID = "b0200000-0000-4000-8000-000000000001";
 const DOC_1_ID = "b0200000-0000-4000-8000-000000000011";
 const DOC_2_ID = "b0200000-0000-4000-8000-000000000012";
@@ -861,6 +864,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "highlight", highlightId: HL_1_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       text: "State legibility simplifies local practice.",
       note: null,
       documentId: DOC_1_ID,
@@ -883,6 +887,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "highlight", highlightId: HL_2_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       text: "A quote without attribution.",
       note: null,
       documentId: null,
@@ -905,6 +910,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "note", noteId: "b0200000-0000-4000-8000-000000000091" },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       title: "Focus Principle",
       bodyMarkdown: "",
     };
@@ -931,6 +937,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "highlight", highlightId: HL_1_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       text: "Simplicity is prerequisite for reliability.",
       note: null,
       documentId: DOC_1_ID,
@@ -1061,6 +1068,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "note", noteId: "b0200000-0000-4000-8000-000000000099" },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       title: "Title Only Note",
       bodyMarkdown: "",
     };
@@ -1117,6 +1125,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "highlight", highlightId: HL_2_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       text: "A".repeat(5_000),
       note: null,
       documentId: null,
@@ -1183,6 +1192,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "highlight", highlightId: HL_1_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       text: "Focus stays steady across Refresh and Clear.",
       note: null,
       documentId: DOC_1_ID,
@@ -1358,6 +1368,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "highlight", highlightId: HL_1_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       text: "Displayed Highlight before another tab pinned a Note.",
       note: null,
       documentId: DOC_1_ID,
@@ -1372,6 +1383,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       subject: { kind: "note", noteId: DOC_2_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
       title: "Newer Pinned Recall Note",
       bodyMarkdown: "Pinned in Daily Review after Today loaded.",
     };
@@ -1478,5 +1490,131 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       expectedPinnedDate: "2026-12-13",
     });
     expect(document.activeElement?.id).toBe("today-review-heading");
+  });
+
+  test("Today drops expired Quote of the Day at Space midnight and rechecks when a suspended tab resumes [criterion:QOTD-4] [control:daily-quote-today-midnight]", async () => {
+    const originalDateNow = Date.now;
+    const originalVisibilityState = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    let clockOffsetMs =
+      Date.parse("2026-12-13T19:59:59.930Z") - originalDateNow();
+    Date.now = () => originalDateNow() + clockOffsetMs;
+
+    const dubaiMidnightIso = "2026-12-13T20:00:00.000Z";
+    const dubaiMidnightMs = Date.parse(dubaiMidnightIso);
+    const expiringQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T19:59:40.000Z",
+      expiresAt: dubaiMidnightIso,
+      text: "Highlight pinned right before Asia/Dubai midnight.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const nextDayNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId: DOC_2_ID },
+      pinnedDate: "2026-12-14",
+      pinnedAt: "2026-12-13T20:02:00.000Z",
+      expiresAt: "2026-12-14T20:00:00.000Z",
+      title: "Morning December 14 Pin",
+      bodyMarkdown: "Pinned in another tab after midnight.",
+    };
+    let quoteRechecks = 0;
+    let returnNextDayPin = false;
+
+    try {
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          return trpcOk(makeTodaySummary({ quoteOfTheDay: expiringQuote }));
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteRechecks += 1;
+          if (returnNextDayPin) {
+            return trpcOk({ quote: nextDayNoteQuote });
+          }
+          return trpcOk({
+            quote: Date.now() >= dubaiMidnightMs ? null : expiringQuote,
+          });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const { default: TodayPage } = await import("@/app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText(
+        "Highlight pinned right before Asia/Dubai midnight.",
+      );
+      const clearButton = screen.getByRole("button", {
+        name: "Clear Quote of the Day",
+      });
+      clearButton.focus();
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+      });
+      expect(quoteRechecks).toBeGreaterThanOrEqual(1);
+      expect(document.activeElement?.id).toBe("today-review-heading");
+
+      returnNextDayPin = true;
+      clockOffsetMs += 120_000;
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await screen.findByText("Morning December 14 Pin");
+    } finally {
+      if (originalVisibilityState !== undefined) {
+        Object.defineProperty(
+          document,
+          "visibilityState",
+          originalVisibilityState,
+        );
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      Date.now = originalDateNow;
+    }
   });
 });

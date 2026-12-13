@@ -7,11 +7,13 @@ import {
   decodeDocumentListCursor,
   encodeDocumentListCursor,
   isSameLearningSubject,
+  isTodayQuoteExpired,
   ListDocumentsInputSchema,
   PinTodayQuoteInputSchema,
   type ReviewEventInput,
   ReviewEventInputSchema,
   resolveLocalScheduleSlot,
+  resolveNextSpaceMidnight,
   resolveSpaceCalendarDate,
   TodayQuoteResultSchema,
   TodayQuoteSchema,
@@ -181,6 +183,7 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
       subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: "2026-12-14T00:00:00.000Z",
       text: "Simplicity is prerequisite for reliability.",
       note: "Keep this top of mind today.",
       documentId: DOCUMENT_ID,
@@ -200,6 +203,7 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
       subject: { kind: "note", noteId: NOTE_ID },
       pinnedDate: "2026-12-13",
       pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: "2026-12-14T00:00:00.000Z",
       title: "Focus Principle",
       bodyMarkdown: "Finish one deep task before opening messages.",
     });
@@ -211,6 +215,7 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
         subject: { kind: "note", noteId: NOTE_ID },
         pinnedDate: "2026-12-13",
         pinnedAt: "2026-12-13T10:05:00.000Z",
+        expiresAt: "2026-12-14T00:00:00.000Z",
         title: "Mixed",
         bodyMarkdown: "",
         documentId: DOCUMENT_ID,
@@ -223,6 +228,7 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
         subject: { kind: "note", noteId: NOTE_ID },
         pinnedDate: "2026-12-13",
         pinnedAt: "2026-12-13T10:05:00.000Z",
+        expiresAt: "2026-12-14T00:00:00.000Z",
         text: "Mismatched subject",
         note: null,
         documentId: null,
@@ -365,5 +371,72 @@ describe("Quote of the Day schemas and calendar date helpers [criterion:QOTD-TZ-
       ),
     ).toBe(sampleDate);
     expect(CalendarDateSchema.parse(sampleDate)).toBe(sampleDate);
+  });
+
+  test("resolveNextSpaceMidnight and isTodayQuoteExpired match exact local day transitions across offsets and DST", () => {
+    const cases: readonly {
+      readonly settings: unknown;
+      readonly nowIso: string;
+      readonly expectedMidnightIso: string;
+    }[] = [
+      {
+        settings: { digest: { timezone: "UTC" } },
+        nowIso: "2026-12-13T10:00:00.000Z",
+        expectedMidnightIso: "2026-12-14T00:00:00.000Z",
+      },
+      {
+        settings: { digest: { timezone: "Asia/Dubai" } },
+        nowIso: "2026-12-13T19:59:40.000Z",
+        expectedMidnightIso: "2026-12-13T20:00:00.000Z",
+      },
+      {
+        settings: { digest: { timezone: "America/Los_Angeles" } },
+        nowIso: "2026-12-13T06:00:00.000Z",
+        expectedMidnightIso: "2026-12-13T08:00:00.000Z",
+      },
+      {
+        settings: { digest: { timezone: "Asia/Kolkata" } },
+        nowIso: "2026-12-13T18:29:00.000Z",
+        expectedMidnightIso: "2026-12-13T18:30:00.000Z",
+      },
+      {
+        settings: { digest: { timezone: "America/New_York" } },
+        nowIso: "2026-03-08T05:00:00.000Z",
+        expectedMidnightIso: "2026-03-09T04:00:00.000Z",
+      },
+      {
+        settings: { digest: { timezone: "America/New_York" } },
+        nowIso: "2026-11-01T04:00:00.000Z",
+        expectedMidnightIso: "2026-11-02T05:00:00.000Z",
+      },
+    ];
+
+    for (const entry of cases) {
+      const now = new Date(entry.nowIso);
+      const today = resolveSpaceCalendarDate(entry.settings, now);
+      const midnight = resolveNextSpaceMidnight(entry.settings, now);
+      expect(midnight.toISOString()).toBe(entry.expectedMidnightIso);
+      expect(
+        resolveSpaceCalendarDate(
+          entry.settings,
+          new Date(midnight.getTime() - 1),
+        ),
+      ).toBe(today);
+      expect(resolveSpaceCalendarDate(entry.settings, midnight)).not.toBe(
+        today,
+      );
+      expect(
+        isTodayQuoteExpired(
+          { expiresAt: midnight.toISOString() },
+          midnight.getTime() - 1,
+        ),
+      ).toBe(false);
+      expect(
+        isTodayQuoteExpired(
+          { expiresAt: midnight.toISOString() },
+          midnight.getTime(),
+        ),
+      ).toBe(true);
+    }
   });
 });
