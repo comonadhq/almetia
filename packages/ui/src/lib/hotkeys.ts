@@ -279,6 +279,9 @@ function collectActiveHandlers(
   return active;
 }
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 export function useHotkeys<Catalog extends HotkeyCatalog>(
   catalog: Catalog,
   handlers: HotkeyHandlers<Catalog>,
@@ -287,7 +290,7 @@ export function useHotkeys<Catalog extends HotkeyCatalog>(
   const activeHandlers = collectActiveHandlers(handlers);
   const handlersRef = useRef<Map<string, ShortcutHandler>>(activeHandlers);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     handlersRef.current = activeHandlers;
   });
 
@@ -298,7 +301,7 @@ export function useHotkeys<Catalog extends HotkeyCatalog>(
   const scope = options?.scope;
   const layer = options?.layer;
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (activeSignature.length === 0) {
       return;
     }

@@ -787,7 +787,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     }
   });
 
-  test("Inbox k shortcut navigates backward from clamped selection index after triaging the last item", async () => {
+  test("Inbox k shortcut navigates backward from clamped selection index after triaging the last item [control:inbox-k-clamped-selection]", async () => {
     let queueDocs = [
       makeDocument({ id: DOC_1_ID, title: "First Inbox Doc" }),
       makeDocument({ id: DOC_2_ID, title: "Second Inbox Doc" }),

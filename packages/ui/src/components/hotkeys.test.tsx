@@ -360,6 +360,76 @@ describe("useHotkeys focus, IME, editable, and modal layer policies [control:b01
 
     expect(events).toEqual(["page:open", "modal:close"]);
   });
+
+  test("registers shortcuts synchronously on DOM commit when async state enables handlers [control:usehotkeys-commit-sync]", async () => {
+    const NAVIGATION_CATALOG = {
+      next: {
+        keys: "j",
+        description: "Select next item",
+        group: "Navigation",
+      },
+    } as const satisfies HotkeyCatalog;
+
+    let triggerReady: (() => void) | null = null;
+    let nextCount = 0;
+
+    function AsyncHotkeysHarness() {
+      const [ready, setReady] = useState(false);
+      triggerReady = () => {
+        setReady(true);
+      };
+
+      useHotkeys(NAVIGATION_CATALOG, {
+        next: ready
+          ? () => {
+              nextCount += 1;
+            }
+          : null,
+      });
+
+      return <div>{ready ? "Items Ready" : "Loading"}</div>;
+    }
+
+    const { container } = render(<AsyncHotkeysHarness />);
+    expect(listShortcutHelp()).toEqual([]);
+
+    const observed = new Promise<{
+      readonly registeredKeys: readonly string[];
+      readonly countAfterDispatch: number;
+    }>((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (!container.textContent?.includes("Items Ready")) {
+          return;
+        }
+        observer.disconnect();
+        const registeredKeys = listShortcutHelp().flatMap((section) =>
+          section.rows.map((row) => row.keys),
+        );
+        document.body.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "j",
+            code: "KeyJ",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        resolve({ registeredKeys, countAfterDispatch: nextCount });
+      });
+      observer.observe(container, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    });
+
+    setTimeout(() => {
+      triggerReady?.();
+    }, 0);
+
+    const snapshot = await observed;
+    expect(snapshot.registeredKeys).toContain("j");
+    expect(snapshot.countAfterDispatch).toBe(1);
+  });
 });
 
 describe("ShortcutHelpDialog [control:b01-shortcut-help-snapshot]", () => {
