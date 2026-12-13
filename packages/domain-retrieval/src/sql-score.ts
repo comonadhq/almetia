@@ -48,11 +48,11 @@ export interface HybridSignalCandidate {
   readonly vectorScore: number | null;
 }
 
-export function vectorScoreSelectSql(vectorLiteral: string | null): SQL {
+export function vectorScoreExprSql(vectorLiteral: string | null): SQL {
   if (vectorLiteral === null) {
-    return sql`null::double precision as vector_score`;
+    return sql`null::double precision`;
   }
-  return sql`case when c.embedding is not null then nullif((c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector), 'NaN'::double precision) else null end as vector_score`;
+  return sql`case when c.embedding is not null then nullif((c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector), 'NaN'::double precision) else null end`;
 }
 
 export function fuseHybridCandidates(

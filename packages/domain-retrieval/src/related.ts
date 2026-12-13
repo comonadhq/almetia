@@ -11,7 +11,7 @@ import { RetrievalError } from "./search";
 import {
   fuseHybridCandidates,
   RawSignalScoreSchema,
-  vectorScoreSelectSql,
+  vectorScoreExprSql,
 } from "./sql-score";
 
 export interface RelatedHighlightsInput {
@@ -114,6 +114,10 @@ const RawRelatedRowSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   content: z.string(),
+});
+
+const RawRelatedScoreRowSchema = z.object({
+  highlight_id: z.string(),
   fts_score: RawSignalScoreSchema,
   vector_score: RawSignalScoreSchema,
 });
@@ -204,9 +208,7 @@ export function findRelatedHighlights(
                 ${sourceKind} as source_kind,
                 h.text as text,
                 h.note as note,
-                c.content as content,
-                ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) as fts_score,
-                ${vectorScoreSelectSql(vectorLiteral)}
+                c.content as content
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -226,10 +228,6 @@ export function findRelatedHighlights(
 
           let vectorRows: z.infer<typeof RawRelatedRowSchema>[] = [];
           if (vectorLiteral !== null) {
-            const relatedFtsScoreSelect =
-              orQuery.length > 0
-                ? sql`case when c.tsv @@ to_tsquery('english', ${orQuery}) then ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) else null end as fts_score`
-                : sql`null::double precision as fts_score`;
             const vecRaw = await tx.execute(sql`
               select
                 h.id::text as highlight_id,
@@ -239,9 +237,7 @@ export function findRelatedHighlights(
                 ${sourceKind} as source_kind,
                 h.text as text,
                 h.note as note,
-                c.content as content,
-                ${relatedFtsScoreSelect},
-                ${vectorScoreSelectSql(vectorLiteral)}
+                c.content as content
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
@@ -263,28 +259,72 @@ export function findRelatedHighlights(
             string,
             z.infer<typeof RawRelatedRowSchema>
           >();
+          const ftsHighlightIds = new Set<string>();
+          const vectorHighlightIds = new Set<string>();
           for (const row of ftsRows) {
+            ftsHighlightIds.add(row.highlight_id);
             if (!byHighlightId.has(row.highlight_id)) {
               byHighlightId.set(row.highlight_id, row);
             }
           }
           for (const row of vectorRows) {
+            vectorHighlightIds.add(row.highlight_id);
             if (!byHighlightId.has(row.highlight_id)) {
               byHighlightId.set(row.highlight_id, row);
             }
           }
 
+          const candidateHighlightIds = [...byHighlightId.keys()];
+          if (candidateHighlightIds.length === 0) {
+            return [];
+          }
+
+          const highlightIdLiterals = sql.join(
+            candidateHighlightIds.map((id) => sql`${id}::uuid`),
+            sql`, `,
+          );
+          const ftsScoreMaxSelect =
+            orQuery.length > 0
+              ? sql`max(case when c.tsv @@ to_tsquery('english', ${orQuery}) then ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) else null end) as fts_score`
+              : sql`null::double precision as fts_score`;
+          const scoreRaw = await tx.execute(sql`
+            select
+              c.highlight_id::text as highlight_id,
+              ${ftsScoreMaxSelect},
+              min(${vectorScoreExprSql(vectorLiteral)}) as vector_score
+            from public.chunks c
+            where c.deleted_at is null
+              and c.space_id = ${input.spaceId}::uuid
+              and c.highlight_id in (${highlightIdLiterals})
+            group by c.highlight_id
+          `);
+          const scoreRows = Array.from(scoreRaw).map((row) =>
+            RawRelatedScoreRowSchema.parse(row),
+          );
+
           const fused = fuseHybridCandidates(
-            ftsRows.map((row) => ({
-              id: row.highlight_id,
-              ftsScore: row.fts_score,
-              vectorScore: row.vector_score,
-            })),
-            vectorRows.map((row) => ({
-              id: row.highlight_id,
-              ftsScore: row.fts_score,
-              vectorScore: row.vector_score,
-            })),
+            scoreRows
+              .filter(
+                (row) =>
+                  row.fts_score !== null ||
+                  ftsHighlightIds.has(row.highlight_id),
+              )
+              .map((row) => ({
+                id: row.highlight_id,
+                ftsScore: row.fts_score,
+                vectorScore: row.vector_score,
+              })),
+            scoreRows
+              .filter(
+                (row) =>
+                  row.vector_score !== null ||
+                  vectorHighlightIds.has(row.highlight_id),
+              )
+              .map((row) => ({
+                id: row.highlight_id,
+                ftsScore: row.fts_score,
+                vectorScore: row.vector_score,
+              })),
             { k: 60, limit: candidateLimit },
           );
 

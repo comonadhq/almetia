@@ -10,7 +10,7 @@ import { capPerDocument, mmrDiversify } from "./diversify";
 import {
   fuseHybridCandidates,
   RawSignalScoreSchema,
-  vectorScoreSelectSql,
+  vectorScoreExprSql,
 } from "./sql-score";
 
 export class RetrievalError extends Data.TaggedError("RetrievalError")<{
@@ -139,7 +139,7 @@ export function hybridSearch(
             coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
             c.content as content,
             ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) as fts_score,
-            ${vectorScoreSelectSql(vectorLiteral)}
+            ${vectorScoreExprSql(vectorLiteral)} as vector_score
           from public.chunks c
           left join public.documents d on d.id = c.document_id
           left join public.highlights h on h.id = c.highlight_id
@@ -172,7 +172,7 @@ export function hybridSearch(
                   then ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query}))
                 else null
               end as fts_score,
-              ${vectorScoreSelectSql(vectorLiteral)}
+              ${vectorScoreExprSql(vectorLiteral)} as vector_score
             from public.chunks c
             left join public.documents d on d.id = c.document_id
             left join public.highlights h on h.id = c.highlight_id

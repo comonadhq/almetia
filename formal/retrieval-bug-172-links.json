@@ -19,7 +19,8 @@
       "criterion": "BUG-172-2",
       "controls": [
         "related-highlights-tie-order",
-        "related-highlights-split-tie"
+        "related-highlights-split-tie",
+        "related-highlights-multichunk-tie"
       ]
     }
   ]
