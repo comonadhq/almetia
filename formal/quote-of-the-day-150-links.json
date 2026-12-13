@@ -30,6 +30,7 @@
         "daily-quote-today-resume-feedback",
         "daily-quote-today-clear-newer-pin",
         "daily-quote-today-stale-mismatch-reload",
+        "daily-quote-today-stale-toast",
         "daily-quote-e2e"
       ]
     },
@@ -105,7 +106,8 @@
         "daily-quote-review-newer-pin-refresh",
         "daily-quote-review-pin-superseded-toast",
         "daily-quote-review-newer-clear",
-        "daily-quote-review-stale-mismatch-reload"
+        "daily-quote-review-stale-mismatch-reload",
+        "daily-quote-review-stale-toast"
       ]
     },
     {

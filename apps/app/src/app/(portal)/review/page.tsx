@@ -1007,6 +1007,10 @@ function DailyReviewWorkspace() {
   const pinnedQuoteRef = useRef<TodayQuote | null>(null);
   const lastQuoteWriteRef = useRef<LastReviewQuoteWrite | null>(null);
   const lastAppliedQuoteObservedAtRef = useRef<string | undefined>(undefined);
+  const quoteToastRef = useRef<{
+    readonly id: string;
+    readonly kind: "success" | "info" | "error";
+  } | null>(null);
   const serverSkewExpiresAtRef = useRef<string | null>(null);
   const cancelPendingQuoteOutcomeRef = useRef<(() => void) | null>(null);
   const bufferedQuoteReadRef = useRef<{
@@ -1021,12 +1025,49 @@ function DailyReviewWorkspace() {
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
 
+  const dismissQuoteToast = useCallback(() => {
+    if (quoteToastRef.current !== null) {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const dismissQuoteErrorToast = useCallback(() => {
+    if (quoteToastRef.current?.kind === "error") {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const showQuoteToast = useCallback(
+    (kind: "success" | "info" | "error", message: string) => {
+      dismissQuoteToast();
+      switch (kind) {
+        case "success":
+          quoteToastRef.current = { id: toast.success(message), kind };
+          break;
+        case "info":
+          quoteToastRef.current = { id: toast.info(message), kind };
+          break;
+        case "error":
+          quoteToastRef.current = { id: toast.error(message), kind };
+          break;
+        default: {
+          const unhandled: never = kind;
+          return unhandled;
+        }
+      }
+    },
+    [dismissQuoteToast],
+  );
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      dismissQuoteToast();
     };
-  }, []);
+  }, [dismissQuoteToast]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -1038,6 +1079,7 @@ function DailyReviewWorkspace() {
       browserOfflineRef.current = nextOffline;
       setBrowserOffline(nextOffline);
       if (nextOffline) {
+        dismissQuoteErrorToast();
         setPinError(null);
       }
     };
@@ -1048,7 +1090,7 @@ function DailyReviewWorkspace() {
       window.removeEventListener("offline", syncBrowserConnectivity);
       window.removeEventListener("online", syncBrowserConnectivity);
     };
-  }, []);
+  }, [dismissQuoteErrorToast]);
 
   useEffect(() => {
     if (lastUrlProjectRef.current !== normalizedUrlProject) {
@@ -1145,6 +1187,7 @@ function DailyReviewWorkspace() {
 
   const applyPinnedQuote = useCallback(
     (next: TodayQuote | null, startedAtMs?: number) => {
+      const previous = pinnedQuoteRef.current;
       const nowMs = Date.now();
       if (
         next !== null &&
@@ -1163,10 +1206,13 @@ function DailyReviewWorkspace() {
         serverSkewExpiresAtRef.current !== next.expiresAt
           ? null
           : next;
+      if (!isSameActiveReviewQuote(previous, resolved)) {
+        dismissQuoteToast();
+      }
       pinnedQuoteRef.current = resolved;
       setPinnedQuote(resolved);
     },
-    [],
+    [dismissQuoteToast],
   );
 
   const isPinnedQuoteLocallyActive = useCallback(
@@ -1256,6 +1302,7 @@ function DailyReviewWorkspace() {
         readSeq === quoteReadSeqRef.current &&
         quoteWriteErrorEpochRef.current === writeErrorEpochAtStart
       ) {
+        dismissQuoteErrorToast();
         setPinError(null);
       }
     } catch {
@@ -1265,15 +1312,19 @@ function DailyReviewWorkspace() {
         quoteRecheckInFlightRef.current = false;
       }
     }
-  }, [applyPinnedQuote, isQuoteOffline, ownerId]);
+  }, [applyPinnedQuote, dismissQuoteErrorToast, isQuoteOffline, ownerId]);
 
-  const updateOfflineMode = useCallback((next: boolean) => {
-    offlineModeRef.current = next;
-    setOfflineMode(next);
-    if (next) {
-      setPinError(null);
-    }
-  }, []);
+  const updateOfflineMode = useCallback(
+    (next: boolean) => {
+      offlineModeRef.current = next;
+      setOfflineMode(next);
+      if (next) {
+        dismissQuoteErrorToast();
+        setPinError(null);
+      }
+    },
+    [dismissQuoteErrorToast],
+  );
 
   const loadDailySession = useCallback(
     async (projectIdParam?: string) => {
@@ -1403,6 +1454,7 @@ function DailyReviewWorkspace() {
                 quoteWriteErrorEpochRef.current === writeErrorEpochAtStart
               ) {
                 quoteLoadState.pendingError = null;
+                dismissQuoteErrorToast();
                 setPinError(null);
               }
             },
@@ -1524,6 +1576,7 @@ function DailyReviewWorkspace() {
           lastQuoteWriteRef.current = null;
           lastAppliedQuoteObservedAtRef.current = undefined;
           setPinBusy(false);
+          dismissQuoteToast();
           applyPinnedQuote(null);
           setPinError(null);
           quoteLoadState.pendingError = null;
@@ -1641,7 +1694,14 @@ function DailyReviewWorkspace() {
         }
       }
     },
-    [applyPinnedQuote, isQuoteOffline, refreshQueuedCounts, updateOfflineMode],
+    [
+      applyPinnedQuote,
+      dismissQuoteErrorToast,
+      dismissQuoteToast,
+      isQuoteOffline,
+      refreshQueuedCounts,
+      updateOfflineMode,
+    ],
   );
 
   const flushDeferredScopeLoad = useCallback(() => {
@@ -1692,6 +1752,7 @@ function DailyReviewWorkspace() {
     setReflectErrors({});
     setReflectDrafts({});
     setLoadError(null);
+    dismissQuoteToast();
     applyPinnedQuote(null);
     setPinBusy(false);
     setPinError(null);
@@ -2144,6 +2205,7 @@ function DailyReviewWorkspace() {
     const expectedScope = draftOwnerScopeRef.current;
     const storeGeneration = getOfflineStoreGeneration();
     pinInFlightRef.current = true;
+    dismissQuoteToast();
     setPinBusy(true);
     setPinError(null);
 
@@ -2235,9 +2297,12 @@ function DailyReviewWorkspace() {
           }
           applyPinnedQuote(finalQuote, finalStartedAtMs);
           if (finalQuote === null) {
-            toast.success("Cleared Quote of the Day.");
+            showQuoteToast("success", "Cleared Quote of the Day.");
           } else {
-            toast.info("Quote of the Day changed. Updated to the latest pin.");
+            showQuoteToast(
+              "info",
+              "Quote of the Day changed. Updated to the latest pin.",
+            );
           }
           return;
         }
@@ -2280,11 +2345,18 @@ function DailyReviewWorkspace() {
             observedAt: buffered.observedAt,
           };
           applyPinnedQuote(buffered.quote, buffered.startedAtMs);
-          toast.info("Quote of the Day changed. Updated to the latest pin.");
+          if (buffered.quote === null) {
+            showQuoteToast("success", "Cleared Quote of the Day.");
+          } else {
+            showQuoteToast(
+              "info",
+              "Quote of the Day changed. Updated to the latest pin.",
+            );
+          }
         } else {
           lastQuoteWriteRef.current = write;
           applyPinnedQuote(null);
-          toast.success("Cleared Quote of the Day.");
+          showQuoteToast("success", "Cleared Quote of the Day.");
         }
         return;
       }
@@ -2344,13 +2416,18 @@ function DailyReviewWorkspace() {
       };
       applyPinnedQuote(finalQuote, finalStartedAtMs);
       const pinnedTargetWon =
-        !bufferedWins &&
         finalQuote !== null &&
-        isSameLearningSubject(finalQuote.subject, targetSubject);
+        isSameLearningSubject(finalQuote.subject, targetSubject) &&
+        (!bufferedWins || isSameActiveReviewQuote(pinResult.quote, finalQuote));
       if (pinnedTargetWon) {
-        toast.success("Pinned as Quote of the Day.");
+        showQuoteToast("success", "Pinned as Quote of the Day.");
+      } else if (finalQuote === null) {
+        showQuoteToast("info", "Quote of the Day changed.");
       } else {
-        toast.info("Quote of the Day changed. Updated to the latest pin.");
+        showQuoteToast(
+          "info",
+          "Quote of the Day changed. Updated to the latest pin.",
+        );
       }
     } catch (err) {
       if (
@@ -2388,7 +2465,7 @@ function DailyReviewWorkspace() {
       if (!isQuoteOffline()) {
         setPinError(message);
       }
-      toast.error(message);
+      showQuoteToast("error", message);
     } finally {
       if (reqSeq === pinSeqRef.current) {
         pinInFlightRef.current = false;
@@ -2398,10 +2475,12 @@ function DailyReviewWorkspace() {
   }, [
     applyPinnedQuote,
     current,
+    dismissQuoteToast,
     isPinnedQuoteLocallyActive,
     isQuoteOffline,
     ownerId,
     pinnedQuote,
+    showQuoteToast,
   ]);
 
   const canRateRecall =

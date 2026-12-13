@@ -17,7 +17,7 @@ import {
   type ReviewEventInput,
   type SyncPushOpInput,
 } from "@almetia/schemas";
-import { toast } from "@almetia/ui";
+import { Toaster, toast } from "@almetia/ui";
 import { z } from "zod";
 import type {
   ReflectDraftInput,
@@ -6202,6 +6202,324 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       await runOrder("reload-first");
       await runOrder("refresh-first");
     } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review dismisses stale Quote of the Day toasts when Refresh supersedes a settled Pin or Clear while keeping valid Pin toasts on stale Refresh [criterion:QOTD-RACE-2] [control:daily-quote-review-stale-toast]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666615";
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight for Daily Review stale toast race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Toast",
+      author: "Author T",
+      attributedTo: "Author T",
+      attributedWork: "Book Toast",
+      provenance: "verified" as const,
+    };
+    const newerNoteQuote = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:01:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Newer Recall Note Superseding Pin Toast",
+      bodyMarkdown: "Pinned via REST before Refresh settled.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Toast",
+          author: "Author T",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for newer Note in stale toast race.",
+          back: "Recall answer for newer Note.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Newer Recall Note Superseding Pin Toast",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const runCase = async (
+      scenario:
+        | "pin-then-newer-note"
+        | "pin-then-newer-null"
+        | "clear-then-newer-note"
+        | "pin-then-stale-null",
+    ) => {
+      toast.dismiss();
+      let quoteCalls = 0;
+      let writeCalls = 0;
+      const writeDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote:
+                scenario === "clear-then-newer-note" ? highlightQuote : null,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          writeCalls += 1;
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          writeCalls += 1;
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(
+        <>
+          <DailyReviewPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(highlightQuote.text);
+      if (scenario === "clear-then-newer-note") {
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Pinned for Today" })
+              .getAttribute("aria-pressed"),
+          ).toBe("true");
+        });
+      }
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(writeCalls).toBe(1);
+      });
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      const readVisibleToastTitles = () =>
+        Array.from(document.querySelectorAll('[data-slot="toast-title"]')).map(
+          (node) => node.textContent ?? "",
+        );
+
+      if (scenario === "pin-then-newer-note") {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: newerNoteQuote,
+              observedAt: "2026-12-13T10:01:00.400000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+          expect(readVisibleToastTitles()).not.toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+      } else if (scenario === "pin-then-newer-null") {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:01:00.400000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+          expect(readVisibleToastTitles()).not.toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+      } else if (scenario === "clear-then-newer-note") {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              cleared: true,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Cleared Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: newerNoteQuote,
+              observedAt: "2026-12-13T10:01:00.400000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).not.toContain(
+            "Cleared Quote of the Day.",
+          );
+        });
+        await user.click(screen.getByRole("tab", { name: /Recall/i }));
+        await screen.findByText(
+          "Recall prompt for newer Note in stale toast race.",
+        );
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      } else {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:05.000000Z",
+            }),
+          );
+        });
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+        expect(readVisibleToastTitles()).toContain(
+          "Pinned as Quote of the Day.",
+        );
+      }
+
+      cleanup();
+      await act(async () => {
+        toast.dismiss();
+      });
+    };
+
+    try {
+      await runCase("pin-then-newer-note");
+      await runCase("pin-then-newer-null");
+      await runCase("clear-then-newer-note");
+      await runCase("pin-then-stale-null");
+    } finally {
+      await act(async () => {
+        toast.dismiss();
+      });
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
