@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { TelegramBotCard } from "@/components/settings/telegram-bot-card";
 import { cleanup, render, screen, trpcOk, userEvent, waitFor } from "./setup";
+
+const { TelegramBotCard } =
+  await import("@/components/settings/telegram-bot-card");
 
 const ORIGINAL_FETCH = globalThis.fetch;
 

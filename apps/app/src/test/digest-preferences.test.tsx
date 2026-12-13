@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { DEFAULT_DIGEST_SETTINGS } from "@almetia/schemas";
-import { DigestPreferencesCard } from "@/components/settings/digest-preferences-card";
-import { TelegramBotCard } from "@/components/settings/telegram-bot-card";
 import { cleanup, render, screen, userEvent, waitFor } from "./setup";
+
+const { DigestPreferencesCard } =
+  await import("@/components/settings/digest-preferences-card");
+const { TelegramBotCard } =
+  await import("@/components/settings/telegram-bot-card");
 
 afterEach(cleanup);
 

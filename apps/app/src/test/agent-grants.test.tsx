@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { AgentGrantsManager } from "../components/settings/agent-grants-manager";
-import { OAuthGrantConsent } from "../components/settings/oauth-grant-consent";
 import { cleanup, render, screen, trpcOk, userEvent, waitFor } from "./setup";
+
+const { AgentGrantsManager } =
+  await import("../components/settings/agent-grants-manager");
+const { OAuthGrantConsent } =
+  await import("../components/settings/oauth-grant-consent");
 
 const fetchBefore = globalThis.fetch;
 const projectId = "11111111-1111-4111-8111-111111111111";

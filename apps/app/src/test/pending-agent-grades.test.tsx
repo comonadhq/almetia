@@ -3,7 +3,6 @@ import type { PendingAgentReview } from "@almetia/schemas";
 import { ClientEventIdSchema } from "@almetia/schemas";
 import superjson from "superjson";
 import { clearOfflineStore } from "@/lib/offline-store";
-import { PendingAgentGrades } from "../components/review/pending-agent-grades";
 import {
   act,
   cleanup,
@@ -14,6 +13,9 @@ import {
   userEvent,
   waitFor,
 } from "./setup";
+
+const { PendingAgentGrades } =
+  await import("../components/review/pending-agent-grades");
 
 function trpcError(
   code: string,
