@@ -823,7 +823,10 @@ export default function TodayPage() {
     readonly observedAt: string | undefined;
     readonly startedAtMs: number;
   } | null>(null);
-  const quoteToastIdRef = useRef<string | null>(null);
+  const quoteToastRef = useRef<{
+    readonly id: string;
+    readonly kind: "success" | "info" | "error";
+  } | null>(null);
   const lastClearErrorRef = useRef<{
     readonly epoch: number;
     readonly targetQuote: TodayQuote;
@@ -836,9 +839,16 @@ export default function TodayPage() {
   );
 
   const dismissQuoteToast = useCallback(() => {
-    if (quoteToastIdRef.current !== null) {
-      toast.dismiss(quoteToastIdRef.current);
-      quoteToastIdRef.current = null;
+    if (quoteToastRef.current !== null) {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const dismissQuoteErrorToast = useCallback(() => {
+    if (quoteToastRef.current?.kind === "error") {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
     }
   }, []);
 
@@ -847,13 +857,13 @@ export default function TodayPage() {
       dismissQuoteToast();
       switch (kind) {
         case "success":
-          quoteToastIdRef.current = toast.success(message);
+          quoteToastRef.current = { id: toast.success(message), kind };
           break;
         case "info":
-          quoteToastIdRef.current = toast.info(message);
+          quoteToastRef.current = { id: toast.info(message), kind };
           break;
         case "error":
-          quoteToastIdRef.current = toast.error(message);
+          quoteToastRef.current = { id: toast.error(message), kind };
           break;
         default: {
           const unhandled: never = kind;
@@ -1156,8 +1166,12 @@ export default function TodayPage() {
             resolvedQuote !== null &&
             isSameActiveTodayQuote(resolvedQuote, lastClearError.targetQuote);
           if (!errorMatchesResolvedQuote) {
+            const hadClearError = lastClearError !== null;
             lastClearErrorRef.current = null;
             setQuoteClearError(null);
+            if (hadClearError) {
+              dismissQuoteErrorToast();
+            }
           }
           if (
             !applyOverride &&
@@ -1195,7 +1209,7 @@ export default function TodayPage() {
         }
       }
     },
-    [dismissQuoteToast, recordServerQuoteClockSkew],
+    [dismissQuoteErrorToast, dismissQuoteToast, recordServerQuoteClockSkew],
   );
 
   const handleDismissOnboarding = useCallback(async () => {
@@ -1508,8 +1522,12 @@ export default function TodayPage() {
             serverSkewExpiresAtRef.current !== buffered.quote.expiresAt
               ? null
               : buffered.quote;
+          lastQuoteOverrideRef.current = null;
           lastAppliedQuoteRef.current = nextQuote;
           if (latestSummaryViewRef.current.kind === "ready") {
+            if (nextQuote === null) {
+              moveFocusToReviewHeadingIfQuoteFocused();
+            }
             latestSummaryViewRef.current = { kind: "ready", quote: nextQuote };
           }
           setSummaryState((prev) =>
@@ -1526,11 +1544,15 @@ export default function TodayPage() {
             ? err.message
             : "Could not clear Quote of the Day.";
         const latestViewOnError = latestSummaryViewRef.current;
+        const currentKnownQuote =
+          latestViewOnError.kind === "ready"
+            ? latestViewOnError.quote
+            : lastAppliedQuoteRef.current;
         const targetStillRelevant =
-          latestViewOnError.kind === "loading" ||
-          (latestViewOnError.kind === "ready" &&
-            latestViewOnError.quote !== null &&
-            isSameActiveTodayQuote(latestViewOnError.quote, targetQuote));
+          (latestViewOnError.kind === "loading" ||
+            latestViewOnError.kind === "ready") &&
+          currentKnownQuote !== null &&
+          isSameActiveTodayQuote(currentKnownQuote, targetQuote);
         if (targetStillRelevant) {
           lastClearErrorRef.current = {
             epoch: ++quoteClearEpochRef.current,
@@ -1546,7 +1568,12 @@ export default function TodayPage() {
         }
       }
     },
-    [dismissQuoteToast, recordServerQuoteClockSkew, showQuoteToast],
+    [
+      dismissQuoteToast,
+      moveFocusToReviewHeadingIfQuoteFocused,
+      recordServerQuoteClockSkew,
+      showQuoteToast,
+    ],
   );
 
   const refreshAll = useCallback(() => {

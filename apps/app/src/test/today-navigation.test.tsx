@@ -3280,4 +3280,268 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runScenario("clear-error-then-focus");
     await runScenario("clear-then-stale-focus");
   });
+
+  test("Today suppresses stale Clear error alerts and toasts when a buffered focus quote replaces the pin during Refresh while keeping valid Clear errors [criterion:QOTD-ERR-2] [control:daily-quote-today-buffered-clear-error]", async () => {
+    const { Toaster, toast } = await import("@almetia/ui");
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    const noteId = "b0200000-0000-4000-8000-000000000069";
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight before buffered Clear error race.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const replacementNoteQuote: TodayQuote = {
+      kind: "note",
+      subject: { kind: "note", noteId },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:02:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Buffered Note Replaces Failed Clear",
+      bodyMarkdown: "Pinned before Clear HTTP 500 settled.",
+    };
+    const errorMessage = "Clear failed while buffered Note arrived.";
+    const getVisibleToastTitles = () =>
+      Array.from(document.querySelectorAll('[data-slot="toast-title"]')).map(
+        (node) => node.textContent ?? "",
+      );
+
+    const runScenario = async (
+      scenario:
+        | "buffered-note-stale-highlight-refresh"
+        | "buffered-note-stale-null-refresh"
+        | "buffered-null-stale-highlight-refresh"
+        | "buffered-same-highlight-keeps-error"
+        | "prior-error-dismissed-on-stale-refresh",
+    ) => {
+      toast.dismiss();
+      let summaryCall = 0;
+      let focusStarted = false;
+      let clearStarted = false;
+      const focusDeferred = createDeferred<Response>();
+      const clearDeferred = createDeferred<Response>();
+      const refreshDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          summaryCall += 1;
+          if (summaryCall === 1) {
+            return trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+              }),
+            );
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.quote")) {
+          focusStarted = true;
+          return focusDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearStarted = true;
+          return clearDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      render(
+        <>
+          <TodayPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText("Highlight before buffered Clear error race.");
+
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(focusStarted).toBe(true);
+      });
+
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Clear Quote of the Day" }),
+        );
+      });
+      await waitFor(() => {
+        expect(clearStarted).toBe(true);
+      });
+
+      const makeClearErrorResponse = () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: errorMessage,
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          },
+        );
+
+      if (scenario === "prior-error-dismissed-on-stale-refresh") {
+        await act(async () => {
+          clearDeferred.resolve(makeClearErrorResponse());
+        });
+        await waitFor(() => {
+          expect(getVisibleToastTitles().includes(errorMessage)).toBe(true);
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+        });
+        await waitFor(() => {
+          expect(summaryCall).toBe(2);
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay: highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:02.000000Z",
+              }),
+            ),
+          );
+        });
+        await screen.findByText("Highlight before buffered Clear error race.");
+        await waitFor(() => {
+          expect(
+            document.querySelector(
+              '[aria-labelledby="today-quote-heading"] [role="alert"]',
+            ) === null,
+          ).toBe(true);
+          expect(getVisibleToastTitles().includes(errorMessage)).toBe(false);
+        });
+      } else {
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+        });
+        await waitFor(() => {
+          expect(summaryCall).toBe(2);
+        });
+
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote:
+                scenario === "buffered-null-stale-highlight-refresh"
+                  ? null
+                  : scenario === "buffered-same-highlight-keeps-error"
+                    ? highlightQuote
+                    : replacementNoteQuote,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+
+        await act(async () => {
+          clearDeferred.resolve(makeClearErrorResponse());
+        });
+
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk(
+              makeTodaySummary({
+                quoteOfTheDay:
+                  scenario === "buffered-note-stale-null-refresh"
+                    ? null
+                    : highlightQuote,
+                quoteObservedAt: "2026-12-13T10:00:02.000000Z",
+              }),
+            ),
+          );
+        });
+
+        if (scenario === "buffered-same-highlight-keeps-error") {
+          await screen.findByText(
+            "Highlight before buffered Clear error race.",
+          );
+          await waitFor(() => {
+            expect(
+              document.querySelector(
+                '[aria-labelledby="today-quote-heading"] [role="alert"]',
+              )?.textContent,
+            ).toContain(errorMessage);
+            expect(getVisibleToastTitles().includes(errorMessage)).toBe(true);
+          });
+        } else if (scenario === "buffered-null-stale-highlight-refresh") {
+          await screen.findByRole("heading", { name: "Due for Review" });
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+          expect(getVisibleToastTitles().includes(errorMessage)).toBe(false);
+        } else {
+          await screen.findByText("Buffered Note Replaces Failed Clear");
+          expect(
+            document.querySelector(
+              '[aria-labelledby="today-quote-heading"] [role="alert"]',
+            ) === null,
+          ).toBe(true);
+          expect(getVisibleToastTitles().includes(errorMessage)).toBe(false);
+        }
+      }
+
+      toast.dismiss();
+      cleanup();
+    };
+
+    await runScenario("buffered-note-stale-highlight-refresh");
+    await runScenario("buffered-note-stale-null-refresh");
+    await runScenario("buffered-null-stale-highlight-refresh");
+    await runScenario("buffered-same-highlight-keeps-error");
+    await runScenario("prior-error-dismissed-on-stale-refresh");
+  });
 });

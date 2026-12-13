@@ -136,7 +136,8 @@
         "daily-quote-today-ui",
         "daily-quote-today-resume-feedback",
         "daily-quote-today-clear-error-newer-pin",
-        "daily-quote-today-focus-after-clear"
+        "daily-quote-today-focus-after-clear",
+        "daily-quote-today-buffered-clear-error"
       ]
     },
     {
