@@ -21,6 +21,40 @@ export interface ObservedJobTiming {
   readonly durationSeconds: number;
   readonly runAttempt?: number;
   readonly startedAtMs?: number;
+  readonly completedAtMs?: number | null;
+}
+
+const TERMINAL_JOB_CONCLUSIONS = new Set([
+  "success",
+  "failure",
+  "neutral",
+  "cancelled",
+  "skipped",
+  "timed_out",
+  "action_required",
+  "stale",
+  "startup_failure",
+]);
+
+function isObservedJobCompleted(job: ObservedJobTiming): boolean {
+  if (job.status === "completed") {
+    return true;
+  }
+  if (
+    job.conclusion === null ||
+    !TERMINAL_JOB_CONCLUSIONS.has(job.conclusion)
+  ) {
+    return false;
+  }
+  if (
+    typeof job.startedAtMs !== "number" ||
+    !Number.isFinite(job.startedAtMs) ||
+    typeof job.completedAtMs !== "number" ||
+    !Number.isFinite(job.completedAtMs)
+  ) {
+    return false;
+  }
+  return job.completedAtMs >= job.startedAtMs;
 }
 
 export interface BudgetCheckRow {
@@ -125,7 +159,7 @@ export function evaluateCiBudgets(
   for (const job of selectLatestJobAttempts(observed)) {
     const budgetKey = normalizeBudgetJobName(job.name);
     const rule = config.jobs[budgetKey];
-    if (job.status !== "completed") {
+    if (!isObservedJobCompleted(job)) {
       skippedJobs.push(job.name);
       if (rule !== undefined) {
         incompleteBudgetKeys.add(budgetKey);
@@ -187,12 +221,13 @@ export function parseGitHubJobsPayload(
       typeof entry.completed_at === "string"
         ? Date.parse(entry.completed_at)
         : NaN;
-    const durationSeconds =
+    const hasValidTiming =
       Number.isFinite(startedAt) &&
       Number.isFinite(completedAt) &&
-      completedAt >= startedAt
-        ? (completedAt - startedAt) / 1000
-        : 0;
+      completedAt >= startedAt;
+    const durationSeconds = hasValidTiming
+      ? (completedAt - startedAt) / 1000
+      : 0;
     const runAttempt =
       typeof entry.run_attempt === "number" &&
       Number.isFinite(entry.run_attempt)
@@ -204,7 +239,8 @@ export function parseGitHubJobsPayload(
       conclusion,
       durationSeconds,
       runAttempt,
-      startedAtMs: Number.isFinite(startedAt) ? startedAt : 0,
+      ...(Number.isFinite(startedAt) ? { startedAtMs: startedAt } : {}),
+      completedAtMs: Number.isFinite(completedAt) ? completedAt : null,
     });
   }
   return out;
