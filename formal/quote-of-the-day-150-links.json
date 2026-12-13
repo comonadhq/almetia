@@ -228,6 +228,16 @@
       "control": "b21-ui-pending-grades",
       "kind": "regression",
       "reason": "Preserves existing B21 Pending Agent Grades Playwright smoke test."
+    },
+    {
+      "control": "b02-today-review-unit",
+      "kind": "regression",
+      "reason": "Preserves existing countTodayReview unit coverage in packages/schemas/src/today.test.ts."
+    },
+    {
+      "control": "b02-library-cursor-schema",
+      "kind": "regression",
+      "reason": "Preserves existing ListDocumentsInputSchema cursor coverage in packages/schemas/src/today.test.ts."
     }
   ]
 }
