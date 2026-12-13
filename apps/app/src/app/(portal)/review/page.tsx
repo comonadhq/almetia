@@ -1,10 +1,14 @@
 "use client";
 
-import type {
-  RecallReviewEventInput,
-  RediscoverReviewEventInput,
-  ReviewEventInput,
-  ReviewRating,
+import {
+  compareQuoteObservedAt,
+  isSameLearningSubject,
+  isTodayQuoteExpired,
+  type RecallReviewEventInput,
+  type RediscoverReviewEventInput,
+  type ReviewEventInput,
+  type ReviewRating,
+  type TodayQuote,
 } from "@almetia/schemas";
 import {
   Badge,
@@ -73,16 +77,19 @@ import {
 import {
   ApiClientError,
   assertReviewEventAccepted,
+  clearTodayQuote,
   createApiClient,
   createClientEventId,
   type DailyReviewPlan,
   fetchSpaceMe,
+  fetchTodayQuote,
   fetchTriageQueue,
   getDailyReview,
   isOfflineNetworkFailure,
   listHighlights,
   listNotes,
   listProjects,
+  pinTodayQuote,
   type ProjectSummary,
   pushSyncOps,
   recordReviewEvents,
@@ -204,7 +211,111 @@ const REVIEW_HOTKEYS = {
     focusedControl: "run",
     allowInInput: false,
   },
+  pinQuote: {
+    keys: "p",
+    description: "Pin as Quote of the Day",
+    group: "Review",
+    focusedControl: "run",
+    allowInInput: false,
+  },
 } as const satisfies HotkeyCatalog;
+
+const QUOTE_MIDNIGHT_MAX_STEP_MS = 60_000;
+const QUOTE_SKEW_RECHECK_DELAY_MS = 5_000;
+
+type LastReviewQuoteWrite =
+  | {
+      readonly kind: "pin";
+      readonly epoch: number;
+      readonly quote: TodayQuote | null;
+      readonly startedAtMs: number;
+      readonly observedAt: string | undefined;
+    }
+  | {
+      readonly kind: "clear";
+      readonly epoch: number;
+      readonly clearedTarget: TodayQuote;
+      readonly observedAt: string | undefined;
+    };
+
+function isSameActiveReviewQuote(
+  left: TodayQuote | null,
+  right: TodayQuote | null,
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    isSameLearningSubject(left.subject, right.subject) &&
+    left.pinnedDate === right.pinnedDate &&
+    left.pinnedAt === right.pinnedAt
+  );
+}
+
+function isQuoteReadNewerThanWrite(
+  readQuote: TodayQuote | null,
+  readObservedAt: string | undefined,
+  write: LastReviewQuoteWrite,
+): boolean {
+  const observedCmp = compareQuoteObservedAt(readObservedAt, write.observedAt);
+  if (observedCmp !== null) {
+    return observedCmp > 0;
+  }
+  if (readQuote === null) {
+    return false;
+  }
+  switch (write.kind) {
+    case "pin": {
+      if (write.quote === null) {
+        const readMs = Date.parse(readQuote.pinnedAt);
+        return Number.isFinite(readMs) && readMs >= write.startedAtMs;
+      }
+      if (isSameActiveReviewQuote(readQuote, write.quote)) {
+        return false;
+      }
+      const readMs = Date.parse(readQuote.pinnedAt);
+      const writeMs = Date.parse(write.quote.pinnedAt);
+      return (
+        Number.isFinite(readMs) && Number.isFinite(writeMs) && readMs > writeMs
+      );
+    }
+    case "clear": {
+      if (isSameActiveReviewQuote(readQuote, write.clearedTarget)) {
+        return false;
+      }
+      const readMs = Date.parse(readQuote.pinnedAt);
+      const targetMs = Date.parse(write.clearedTarget.pinnedAt);
+      if (Number.isFinite(readMs) && Number.isFinite(targetMs)) {
+        return readMs >= targetMs;
+      }
+      return true;
+    }
+    default: {
+      const unhandled: never = write;
+      return unhandled;
+    }
+  }
+}
+
+function isPopupOrDialogOpenOrFocused(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLElement &&
+    active.closest(
+      '[role="option"],[role="listbox"],[role="menu"],[role="menuitem"],[role="dialog"],[role="alertdialog"],[aria-expanded="true"][aria-haspopup]',
+    ) !== null
+  ) {
+    return true;
+  }
+  return (
+    document.querySelector(
+      '[aria-expanded="true"][aria-haspopup],[role="listbox"]:not([hidden]):not([data-closed]):not([aria-hidden="true"]),[role="menu"]:not([hidden]):not([data-closed]):not([aria-hidden="true"]),[role="dialog"]:not([hidden]):not([data-closed]):not([aria-hidden="true"]),[role="alertdialog"]:not([hidden]):not([data-closed]):not([aria-hidden="true"])',
+    ) !== null
+  );
+}
 
 function isReviewModeFilter(value: unknown): value is ReviewModeFilter {
   return (
@@ -674,6 +785,10 @@ function ReviewPanelBody({
   reflectDrafts,
   savingReflectKeys,
   reflectErrors,
+  quotePinned,
+  quotePinBusy,
+  quotePinDisabled,
+  onToggleQuotePin,
   onRetryLoad,
   onContinueRediscover,
   onRevealRecall,
@@ -698,6 +813,10 @@ function ReviewPanelBody({
   readonly reflectDrafts: Readonly<Record<string, ReflectCardDraft>>;
   readonly savingReflectKeys: ReadonlySet<string>;
   readonly reflectErrors: Readonly<Record<string, string>>;
+  readonly quotePinned: boolean;
+  readonly quotePinBusy: boolean;
+  readonly quotePinDisabled: boolean;
+  readonly onToggleQuotePin: () => void;
   readonly onRetryLoad: () => void;
   readonly onContinueRediscover: () => void;
   readonly onRevealRecall: () => void;
@@ -762,6 +881,10 @@ function ReviewPanelBody({
         item={current.item}
         remaining={activeRemaining}
         submitting={submitting}
+        quotePinned={quotePinned}
+        quotePinBusy={quotePinBusy}
+        quotePinDisabled={quotePinDisabled}
+        onToggleQuotePin={onToggleQuotePin}
         onContinue={onContinueRediscover}
         onSkip={onSkipCurrent}
       />
@@ -775,6 +898,10 @@ function ReviewPanelBody({
         remaining={activeRemaining}
         revealed={session.revealed}
         submitting={submitting}
+        quotePinned={quotePinned}
+        quotePinBusy={quotePinBusy}
+        quotePinDisabled={quotePinDisabled}
+        onToggleQuotePin={onToggleQuotePin}
         onReveal={onRevealRecall}
         onRate={onRateRecall}
         onSkip={onSkipCurrent}
@@ -794,6 +921,10 @@ function ReviewPanelBody({
       initialDraft={reflectDrafts[current.key]}
       saving={savingReflectKeys.has(current.key)}
       externalErrorMessage={reflectErrors[current.key] ?? null}
+      quotePinned={quotePinned}
+      quotePinBusy={quotePinBusy}
+      quotePinDisabled={quotePinDisabled}
+      onToggleQuotePin={onToggleQuotePin}
       onTryStartSave={() => onTryStartReflectSave(current.key)}
       onFinishSave={() => onFinishReflectSave(current.key)}
       onErrorChange={(message) => onReflectErrorChange(current.key, message)}
@@ -819,6 +950,7 @@ function DailyReviewWorkspace() {
   const [ownerId, setOwnerId] = useState<string | null>(null);
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
   const [offlineMode, setOfflineMode] = useState(false);
+  const [browserOffline, setBrowserOffline] = useState(false);
   const [queuedReviewCount, setQueuedReviewCount] = useState(0);
   const [queuedNoteCount, setQueuedNoteCount] = useState(0);
   const [failedReviewEvents, setFailedReviewEvents] = useState<
@@ -838,11 +970,22 @@ function DailyReviewWorkspace() {
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pinnedQuote, setPinnedQuote] = useState<TodayQuote | null>(null);
+  const [serverSkewExpiresAt, setServerSkewExpiresAt] = useState<string | null>(
+    null,
+  );
+  const [quoteClockTick, setQuoteClockTick] = useState(0);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [fallbackHelpOpen, setFallbackHelpOpen] = useState(false);
   const [session, dispatch] = useReducer(applyReviewAction, undefined, () =>
     createInitialReviewSessionState(),
   );
 
+  const mountedRef = useRef(true);
+  const offlineModeRef = useRef(false);
+  const browserOfflineRef = useRef(false);
   const loadSeqRef = useRef(0);
   const activeLoadSeqRef = useRef<number | null>(null);
   const deferredScopeLoadRef = useRef<DeferredScopeLoad>({ pending: false });
@@ -851,9 +994,105 @@ function DailyReviewWorkspace() {
   const pendingSubmissionsRef = useRef(0);
   const submittingRef = useRef(false);
   const inFlightKeyRef = useRef<string | null>(null);
+  const pinInFlightRef = useRef(false);
+  const pinSeqRef = useRef(0);
+  const quoteEpochRef = useRef(0);
+  const quoteScopeEpochRef = useRef(0);
+  const quoteReadSeqRef = useRef(0);
+  const lastAppliedQuoteReadSeqRef = useRef(0);
+  const quoteWriteErrorEpochRef = useRef(0);
+  const foregroundQuoteInFlightRef = useRef(0);
+  const quoteRecheckSeqRef = useRef(0);
+  const quoteRecheckInFlightRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
+  const pinnedQuoteRef = useRef<TodayQuote | null>(null);
+  const lastQuoteWriteRef = useRef<LastReviewQuoteWrite | null>(null);
+  const lastAppliedQuoteObservedAtRef = useRef<string | undefined>(undefined);
+  const quoteToastRef = useRef<{
+    readonly id: string;
+    readonly kind: "success" | "info" | "error";
+  } | null>(null);
+  const serverSkewExpiresAtRef = useRef<string | null>(null);
+  const cancelPendingQuoteOutcomeRef = useRef<(() => void) | null>(null);
+  const bufferedQuoteReadRef = useRef<{
+    readonly readSeq: number;
+    readonly scopeEpoch: number;
+    readonly epochAtStart: number;
+    readonly storeGeneration: number;
+    readonly startedAtMs: number;
+    readonly quote: TodayQuote | null;
+    readonly observedAt: string | undefined;
+  } | null>(null);
   const lastUrlProjectRef = useRef(normalizedUrlProject);
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
+
+  const dismissQuoteToast = useCallback(() => {
+    if (quoteToastRef.current !== null) {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const dismissQuoteErrorToast = useCallback(() => {
+    if (quoteToastRef.current?.kind === "error") {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const showQuoteToast = useCallback(
+    (kind: "success" | "info" | "error", message: string) => {
+      dismissQuoteToast();
+      switch (kind) {
+        case "success":
+          quoteToastRef.current = { id: toast.success(message), kind };
+          break;
+        case "info":
+          quoteToastRef.current = { id: toast.info(message), kind };
+          break;
+        case "error":
+          quoteToastRef.current = { id: toast.error(message), kind };
+          break;
+        default: {
+          const unhandled: never = kind;
+          return unhandled;
+        }
+      }
+    },
+    [dismissQuoteToast],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dismissQuoteToast();
+    };
+  }, [dismissQuoteToast]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const syncBrowserConnectivity = () => {
+      const nextOffline =
+        typeof navigator !== "undefined" && navigator.onLine === false;
+      browserOfflineRef.current = nextOffline;
+      setBrowserOffline(nextOffline);
+      if (nextOffline) {
+        dismissQuoteErrorToast();
+        setPinError(null);
+      }
+    };
+    syncBrowserConnectivity();
+    window.addEventListener("offline", syncBrowserConnectivity);
+    window.addEventListener("online", syncBrowserConnectivity);
+    return () => {
+      window.removeEventListener("offline", syncBrowserConnectivity);
+      window.removeEventListener("online", syncBrowserConnectivity);
+    };
+  }, [dismissQuoteErrorToast]);
 
   useEffect(() => {
     if (lastUrlProjectRef.current !== normalizedUrlProject) {
@@ -940,6 +1179,158 @@ function DailyReviewWorkspace() {
     await refreshQueuedCounts(spaceId, storeGeneration);
   }, [failedReviewEvents, refreshQueuedCounts, spaceId]);
 
+  const isQuoteOffline = useCallback(
+    () =>
+      offlineModeRef.current ||
+      browserOfflineRef.current ||
+      (typeof navigator !== "undefined" && navigator.onLine === false),
+    [],
+  );
+
+  const applyPinnedQuote = useCallback(
+    (next: TodayQuote | null, startedAtMs?: number): TodayQuote | null => {
+      const previous = pinnedQuoteRef.current;
+      const nowMs = Date.now();
+      if (
+        next !== null &&
+        startedAtMs !== undefined &&
+        isTodayQuoteExpired(next, startedAtMs)
+      ) {
+        serverSkewExpiresAtRef.current = next.expiresAt;
+        setServerSkewExpiresAt(next.expiresAt);
+      } else if (next === null || !isTodayQuoteExpired(next, nowMs)) {
+        serverSkewExpiresAtRef.current = null;
+        setServerSkewExpiresAt(null);
+      }
+      const resolved =
+        next !== null &&
+        isTodayQuoteExpired(next, nowMs) &&
+        serverSkewExpiresAtRef.current !== next.expiresAt
+          ? null
+          : next;
+      if (!isSameActiveReviewQuote(previous, resolved)) {
+        dismissQuoteToast();
+      }
+      pinnedQuoteRef.current = resolved;
+      setPinnedQuote(resolved);
+      return resolved;
+    },
+    [dismissQuoteToast],
+  );
+
+  const isPinnedQuoteLocallyActive = useCallback(
+    (quote: TodayQuote | null): quote is TodayQuote =>
+      quote !== null &&
+      (!isTodayQuoteExpired(quote, Date.now()) ||
+        serverSkewExpiresAtRef.current === quote.expiresAt),
+    [],
+  );
+
+  const recheckTodayQuote = useCallback(async () => {
+    if (
+      !hasLoadedOnceRef.current ||
+      isQuoteOffline() ||
+      pinInFlightRef.current ||
+      activeLoadSeqRef.current !== null ||
+      foregroundQuoteInFlightRef.current > 0 ||
+      quoteRecheckInFlightRef.current
+    ) {
+      return;
+    }
+    const recheckSeq = ++quoteRecheckSeqRef.current;
+    const scopeEpochAtStart = quoteScopeEpochRef.current;
+    const readSeq = ++quoteReadSeqRef.current;
+    const epochAtStart = quoteEpochRef.current;
+    const writeErrorEpochAtStart = quoteWriteErrorEpochRef.current;
+    const storeGeneration = getOfflineStoreGeneration();
+    const startedAtMs = Date.now();
+    quoteRecheckInFlightRef.current = true;
+    try {
+      const client = createApiClient({ expectedOwnerId: ownerId });
+      const quoteResult = await fetchTodayQuote(client);
+      const observedCmp = compareQuoteObservedAt(
+        quoteResult.observedAt,
+        lastAppliedQuoteObservedAtRef.current,
+      );
+      if (
+        !mountedRef.current ||
+        storeGeneration !== getOfflineStoreGeneration() ||
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
+        observedCmp === -1 ||
+        (observedCmp !== 1 && readSeq < lastAppliedQuoteReadSeqRef.current)
+      ) {
+        return;
+      }
+      const quote = quoteResult.quote;
+      if (quoteEpochRef.current !== epochAtStart) {
+        const lastWrite = lastQuoteWriteRef.current;
+        if (
+          lastWrite === null ||
+          !isQuoteReadNewerThanWrite(quote, quoteResult.observedAt, lastWrite)
+        ) {
+          return;
+        }
+      }
+      lastAppliedQuoteReadSeqRef.current = Math.max(
+        lastAppliedQuoteReadSeqRef.current,
+        readSeq,
+      );
+      if (pinInFlightRef.current) {
+        const existingBuffered = bufferedQuoteReadRef.current;
+        if (
+          existingBuffered !== null &&
+          existingBuffered.scopeEpoch === scopeEpochAtStart &&
+          compareQuoteObservedAt(
+            quoteResult.observedAt,
+            existingBuffered.observedAt,
+          ) === -1
+        ) {
+          return;
+        }
+        bufferedQuoteReadRef.current = {
+          readSeq,
+          scopeEpoch: scopeEpochAtStart,
+          epochAtStart,
+          storeGeneration,
+          startedAtMs,
+          quote,
+          observedAt: quoteResult.observedAt,
+        };
+        return;
+      }
+      bufferedQuoteReadRef.current = null;
+      if (quoteResult.observedAt !== undefined) {
+        lastAppliedQuoteObservedAtRef.current = quoteResult.observedAt;
+      }
+      applyPinnedQuote(quote, startedAtMs);
+      if (
+        readSeq === quoteReadSeqRef.current &&
+        quoteWriteErrorEpochRef.current === writeErrorEpochAtStart
+      ) {
+        dismissQuoteErrorToast();
+        setPinError(null);
+      }
+    } catch {
+      return;
+    } finally {
+      if (recheckSeq === quoteRecheckSeqRef.current) {
+        quoteRecheckInFlightRef.current = false;
+      }
+    }
+  }, [applyPinnedQuote, dismissQuoteErrorToast, isQuoteOffline, ownerId]);
+
+  const updateOfflineMode = useCallback(
+    (next: boolean) => {
+      offlineModeRef.current = next;
+      setOfflineMode(next);
+      if (next) {
+        dismissQuoteErrorToast();
+        setPinError(null);
+      }
+    },
+    [dismissQuoteErrorToast],
+  );
+
   const loadDailySession = useCallback(
     async (projectIdParam?: string) => {
       if (pendingSubmissionsRef.current > 0) {
@@ -960,8 +1351,161 @@ function DailyReviewWorkspace() {
         pendingSubmissionsRef.current > 0;
       setLoading(true);
       setLoadError(null);
+      const quoteLoadState: {
+        outcome: "pending" | "online" | "offline" | "cancelled";
+        pendingError: {
+          readonly readSeq: number;
+          readonly epochAtStart: number;
+          readonly writeErrorEpochAtStart: number;
+          readonly message: string;
+        } | null;
+      } = {
+        outcome: "pending",
+        pendingError: null,
+      };
+      const resolveCancelledQuoteOutcome = () => {
+        if (quoteLoadState.outcome !== "pending") {
+          return;
+        }
+        quoteLoadState.outcome = "cancelled";
+        const pendingError = quoteLoadState.pendingError;
+        quoteLoadState.pendingError = null;
+        if (
+          pendingError !== null &&
+          mountedRef.current &&
+          !isQuoteOffline() &&
+          storeGeneration === getOfflineStoreGeneration() &&
+          pendingError.readSeq === quoteReadSeqRef.current &&
+          !pinInFlightRef.current &&
+          quoteEpochRef.current === pendingError.epochAtStart &&
+          quoteWriteErrorEpochRef.current ===
+            pendingError.writeErrorEpochAtStart
+        ) {
+          setPinError(pendingError.message);
+        }
+      };
+      cancelPendingQuoteOutcomeRef.current = resolveCancelledQuoteOutcome;
+      const startQuoteLoad = (
+        quoteClient: ReturnType<typeof createApiClient>,
+      ) => {
+        const scopeEpochAtStart = quoteScopeEpochRef.current;
+        const readSeq = ++quoteReadSeqRef.current;
+        const epochAtStart = quoteEpochRef.current;
+        const writeErrorEpochAtStart = quoteWriteErrorEpochRef.current;
+        const startedAtMs = Date.now();
+        foregroundQuoteInFlightRef.current += 1;
+        void fetchTodayQuote(quoteClient)
+          .then(
+            (quoteResult) => {
+              const observedCmp = compareQuoteObservedAt(
+                quoteResult.observedAt,
+                lastAppliedQuoteObservedAtRef.current,
+              );
+              if (
+                !mountedRef.current ||
+                storeGeneration !== getOfflineStoreGeneration() ||
+                scopeEpochAtStart !== quoteScopeEpochRef.current ||
+                observedCmp === -1 ||
+                (observedCmp !== 1 &&
+                  readSeq < lastAppliedQuoteReadSeqRef.current)
+              ) {
+                return;
+              }
+              const quote = quoteResult.quote;
+              if (quoteEpochRef.current !== epochAtStart) {
+                const lastWrite = lastQuoteWriteRef.current;
+                if (
+                  lastWrite === null ||
+                  !isQuoteReadNewerThanWrite(
+                    quote,
+                    quoteResult.observedAt,
+                    lastWrite,
+                  )
+                ) {
+                  return;
+                }
+              }
+              lastAppliedQuoteReadSeqRef.current = Math.max(
+                lastAppliedQuoteReadSeqRef.current,
+                readSeq,
+              );
+              if (pinInFlightRef.current) {
+                const existingBuffered = bufferedQuoteReadRef.current;
+                if (
+                  existingBuffered !== null &&
+                  existingBuffered.scopeEpoch === scopeEpochAtStart &&
+                  compareQuoteObservedAt(
+                    quoteResult.observedAt,
+                    existingBuffered.observedAt,
+                  ) === -1
+                ) {
+                  return;
+                }
+                bufferedQuoteReadRef.current = {
+                  readSeq,
+                  scopeEpoch: scopeEpochAtStart,
+                  epochAtStart,
+                  storeGeneration,
+                  startedAtMs,
+                  quote,
+                  observedAt: quoteResult.observedAt,
+                };
+                return;
+              }
+              bufferedQuoteReadRef.current = null;
+              if (quoteResult.observedAt !== undefined) {
+                lastAppliedQuoteObservedAtRef.current = quoteResult.observedAt;
+              }
+              applyPinnedQuote(quote, startedAtMs);
+              if (
+                readSeq === quoteReadSeqRef.current &&
+                quoteWriteErrorEpochRef.current === writeErrorEpochAtStart
+              ) {
+                quoteLoadState.pendingError = null;
+                dismissQuoteErrorToast();
+                setPinError(null);
+              }
+            },
+            (err: unknown) => {
+              if (
+                !mountedRef.current ||
+                storeGeneration !== getOfflineStoreGeneration() ||
+                scopeEpochAtStart !== quoteScopeEpochRef.current ||
+                readSeq !== quoteReadSeqRef.current ||
+                pinInFlightRef.current ||
+                quoteEpochRef.current !== epochAtStart ||
+                quoteWriteErrorEpochRef.current !== writeErrorEpochAtStart ||
+                quoteLoadState.outcome === "offline" ||
+                (quoteLoadState.outcome !== "pending" && isQuoteOffline())
+              ) {
+                return;
+              }
+              const message =
+                err instanceof Error
+                  ? err.message
+                  : "Could not load Quote of the Day.";
+              if (quoteLoadState.outcome === "pending") {
+                quoteLoadState.pendingError = {
+                  readSeq,
+                  epochAtStart,
+                  writeErrorEpochAtStart,
+                  message,
+                };
+                return;
+              }
+              setPinError(message);
+            },
+          )
+          .finally(() => {
+            foregroundQuoteInFlightRef.current = Math.max(
+              0,
+              foregroundQuoteInFlightRef.current - 1,
+            );
+          });
+      };
       try {
         const client = createApiClient();
+        startQuoteLoad(client);
         const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
           fetchSpaceMe(client),
           getDailyReview(client, {
@@ -986,6 +1530,10 @@ function DailyReviewWorkspace() {
           resolvedOwnerId = spaceRes.value.ownerId;
           const authorized = await isOfflineOwnerAuthorized(resolvedOwnerId);
           if (!authorized || isStaleLoad()) {
+            if (!authorized) {
+              quoteLoadState.outcome = "offline";
+              quoteLoadState.pendingError = null;
+            }
             return;
           }
           const ensured = await ensureOfflineSpace(
@@ -994,6 +1542,10 @@ function DailyReviewWorkspace() {
             { expectedGeneration: storeGeneration },
           ).catch(() => undefined);
           if (ensured?.aborted === true || isStaleLoad()) {
+            if (ensured?.aborted === true) {
+              quoteLoadState.outcome = "offline";
+              quoteLoadState.pendingError = null;
+            }
             return;
           }
         } else {
@@ -1023,6 +1575,26 @@ function DailyReviewWorkspace() {
           setSavingReflectKeys(new Set<string>());
           setReflectErrors({});
           setReflectDrafts({});
+          pinSeqRef.current += 1;
+          quoteScopeEpochRef.current += 1;
+          quoteEpochRef.current += 1;
+          quoteReadSeqRef.current += 1;
+          lastAppliedQuoteReadSeqRef.current = quoteReadSeqRef.current;
+          quoteWriteErrorEpochRef.current += 1;
+          pinInFlightRef.current = false;
+          bufferedQuoteReadRef.current = null;
+          lastQuoteWriteRef.current = null;
+          lastAppliedQuoteObservedAtRef.current = undefined;
+          setPinBusy(false);
+          dismissQuoteToast();
+          applyPinnedQuote(null);
+          setPinError(null);
+          quoteLoadState.pendingError = null;
+          if (resolvedSpaceId !== null) {
+            startQuoteLoad(
+              createApiClient({ expectedOwnerId: resolvedOwnerId }),
+            );
+          }
         }
         draftOwnerScopeRef.current = nextDraftOwnerScope;
         setSpaceId(resolvedSpaceId);
@@ -1059,8 +1631,23 @@ function DailyReviewWorkspace() {
               return;
             }
           }
-          setOfflineMode(false);
+          quoteLoadState.outcome = "online";
+          updateOfflineMode(false);
+          const pendingError = quoteLoadState.pendingError;
+          if (
+            pendingError !== null &&
+            !isQuoteOffline() &&
+            pendingError.readSeq === quoteReadSeqRef.current &&
+            !pinInFlightRef.current &&
+            quoteEpochRef.current === pendingError.epochAtStart &&
+            quoteWriteErrorEpochRef.current ===
+              pendingError.writeErrorEpochAtStart
+          ) {
+            setPinError(pendingError.message);
+            quoteLoadState.pendingError = null;
+          }
           setLoadedProjectScope(targetScope);
+          hasLoadedOnceRef.current = true;
           dispatch({
             type: "load",
             plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
@@ -1077,8 +1664,11 @@ function DailyReviewWorkspace() {
             return;
           }
           if (cached !== null) {
-            setOfflineMode(true);
+            quoteLoadState.outcome = "offline";
+            quoteLoadState.pendingError = null;
+            updateOfflineMode(true);
             setLoadedProjectScope(targetScope);
+            hasLoadedOnceRef.current = true;
             dispatch({
               type: "load",
               plan: applyQueuedEventsToPlan(cached.plan, queuedEvents),
@@ -1090,6 +1680,8 @@ function DailyReviewWorkspace() {
         if (isStaleLoad()) {
           return;
         }
+        quoteLoadState.outcome = "offline";
+        quoteLoadState.pendingError = null;
         setLoadedProjectScope(null);
         const err = reviewRes.reason;
         setLoadError(
@@ -1098,13 +1690,28 @@ function DailyReviewWorkspace() {
             : "Could not load your daily review session.",
         );
       } finally {
+        if (
+          cancelPendingQuoteOutcomeRef.current === resolveCancelledQuoteOutcome
+        ) {
+          cancelPendingQuoteOutcomeRef.current = null;
+        }
+        if (quoteLoadState.outcome === "pending") {
+          resolveCancelledQuoteOutcome();
+        }
         if (activeLoadSeqRef.current === seq) {
           activeLoadSeqRef.current = null;
           setLoading(false);
         }
       }
     },
-    [refreshQueuedCounts],
+    [
+      applyPinnedQuote,
+      dismissQuoteErrorToast,
+      dismissQuoteToast,
+      isQuoteOffline,
+      refreshQueuedCounts,
+      updateOfflineMode,
+    ],
   );
 
   const flushDeferredScopeLoad = useCallback(() => {
@@ -1128,13 +1735,27 @@ function DailyReviewWorkspace() {
     pendingSubmissionsRef.current = 0;
     submittingRef.current = false;
     inFlightKeyRef.current = null;
+    pinSeqRef.current += 1;
+    quoteScopeEpochRef.current += 1;
+    quoteEpochRef.current += 1;
+    quoteReadSeqRef.current += 1;
+    lastAppliedQuoteReadSeqRef.current = quoteReadSeqRef.current;
+    quoteWriteErrorEpochRef.current += 1;
+    pinInFlightRef.current = false;
+    quoteRecheckSeqRef.current += 1;
+    quoteRecheckInFlightRef.current = false;
+    hasLoadedOnceRef.current = false;
+    bufferedQuoteReadRef.current = null;
+    lastQuoteWriteRef.current = null;
+    lastAppliedQuoteObservedAtRef.current = undefined;
+    cancelPendingQuoteOutcomeRef.current = null;
     resetMentions();
     setLoadedProjectScope(null);
     setLoading(false);
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
-    setOfflineMode(false);
+    updateOfflineMode(false);
     setQueuedReviewCount(0);
     setQueuedNoteCount(0);
     setFailedReviewEvents([]);
@@ -1142,6 +1763,11 @@ function DailyReviewWorkspace() {
     setReflectErrors({});
     setReflectDrafts({});
     setLoadError(null);
+    dismissQuoteToast();
+    applyPinnedQuote(null);
+    setPinBusy(false);
+    setPinError(null);
+    setProjectMenuOpen(false);
     setSubmitting(false);
     dispatch({ type: "reset" });
   });
@@ -1250,6 +1876,7 @@ function DailyReviewWorkspace() {
       const storeGeneration = getOfflineStoreGeneration();
       pendingSubmissionsRef.current += 1;
       loadSeqRef.current += 1;
+      cancelPendingQuoteOutcomeRef.current?.();
       setSubmitting(true);
       try {
         const outcome = await recordReviewEventWithOfflineFallback({
@@ -1258,7 +1885,7 @@ function DailyReviewWorkspace() {
           ownerId,
           storeGeneration,
           onQueuedOffline: async (targetSpaceId, expectedGeneration) => {
-            setOfflineMode(true);
+            updateOfflineMode(true);
             await refreshQueuedCounts(targetSpaceId, expectedGeneration);
           },
         });
@@ -1289,7 +1916,13 @@ function DailyReviewWorkspace() {
         flushDeferredScopeLoad();
       }
     },
-    [flushDeferredScopeLoad, ownerId, refreshQueuedCounts, spaceId],
+    [
+      flushDeferredScopeLoad,
+      ownerId,
+      refreshQueuedCounts,
+      spaceId,
+      updateOfflineMode,
+    ],
   );
 
   const handleRediscoverContinue = useCallback(async () => {
@@ -1408,6 +2041,7 @@ function DailyReviewWorkspace() {
     savingReflectKeysRef.current.add(itemKey);
     pendingSubmissionsRef.current += 1;
     loadSeqRef.current += 1;
+    cancelPendingQuoteOutcomeRef.current?.();
     setSavingReflectKeys(new Set(savingReflectKeysRef.current));
     return true;
   }, []);
@@ -1432,7 +2066,7 @@ function DailyReviewWorkspace() {
       clearReflectDraft(itemKey);
       setReflectError(itemKey, null);
       if (saved.mode === "offline") {
-        setOfflineMode(true);
+        updateOfflineMode(true);
         if (spaceId !== null) {
           void refreshQueuedCounts(spaceId);
         }
@@ -1461,12 +2095,442 @@ function DailyReviewWorkspace() {
       refreshQueuedCounts,
       setReflectError,
       spaceId,
+      updateOfflineMode,
     ],
   );
 
   const canContinueRediscover = current?.kind === "rediscover" && !submitting;
   const canRevealRecall =
     current?.kind === "recall" && !session.revealed && !submitting;
+  const quoteOffline = offlineMode || browserOffline;
+  const pinnedQuoteExpiresAt = pinnedQuote?.expiresAt ?? null;
+
+  useEffect(() => {
+    if (pinnedQuoteExpiresAt === null) {
+      return;
+    }
+    const expiresMs = Date.parse(pinnedQuoteExpiresAt);
+    if (!Number.isFinite(expiresMs)) {
+      return;
+    }
+    let cancelled = false;
+    const remainingMs = expiresMs - Date.now();
+    const isSkewed = serverSkewExpiresAt === pinnedQuoteExpiresAt;
+    const delayMs =
+      remainingMs <= 0
+        ? isSkewed
+          ? QUOTE_SKEW_RECHECK_DELAY_MS
+          : 0
+        : Math.min(remainingMs, QUOTE_MIDNIGHT_MAX_STEP_MS);
+    const timer = window.setTimeout(() => {
+      if (expiresMs - Date.now() <= 0) {
+        if (isSkewed) {
+          void recheckTodayQuote().finally(() => {
+            if (!cancelled && mountedRef.current) {
+              setQuoteClockTick((prev) => prev + 1);
+            }
+          });
+          return;
+        }
+        if (
+          !pinInFlightRef.current &&
+          pinnedQuoteRef.current?.expiresAt === pinnedQuoteExpiresAt
+        ) {
+          applyPinnedQuote(null);
+        }
+        void recheckTodayQuote();
+        return;
+      }
+      setQuoteClockTick((prev) => prev + 1);
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    applyPinnedQuote,
+    pinnedQuoteExpiresAt,
+    quoteClockTick,
+    recheckTodayQuote,
+    serverSkewExpiresAt,
+  ]);
+
+  useEffect(() => {
+    const syncOnResume = () => {
+      if (
+        !pinInFlightRef.current &&
+        pinnedQuoteRef.current !== null &&
+        !isPinnedQuoteLocallyActive(pinnedQuoteRef.current)
+      ) {
+        applyPinnedQuote(null);
+      }
+      void recheckTodayQuote();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncOnResume();
+      }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncOnResume();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", syncOnResume);
+    window.addEventListener("pageshow", handlePageShow);
+    window.addEventListener("online", syncOnResume);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", syncOnResume);
+      window.removeEventListener("pageshow", handlePageShow);
+      window.removeEventListener("online", syncOnResume);
+    };
+  }, [applyPinnedQuote, isPinnedQuoteLocallyActive, recheckTodayQuote]);
+
+  const activePinnedQuote =
+    pinnedQuote !== null &&
+    (!isTodayQuoteExpired(pinnedQuote, Date.now()) ||
+      serverSkewExpiresAt === pinnedQuote.expiresAt)
+      ? pinnedQuote
+      : null;
+  const currentQuotePinned =
+    current !== null &&
+    activePinnedQuote !== null &&
+    isSameLearningSubject(activePinnedQuote.subject, current.item.subject);
+  const canToggleQuotePin = current !== null && !quoteOffline && !pinBusy;
+
+  const handleToggleQuotePin = useCallback(async () => {
+    if (current === null || isQuoteOffline() || pinInFlightRef.current) {
+      return;
+    }
+    const targetSubject = current.item.subject;
+    const currentPinned = isPinnedQuoteLocallyActive(pinnedQuote)
+      ? pinnedQuote
+      : null;
+    const wasPinned =
+      currentPinned !== null &&
+      isSameLearningSubject(currentPinned.subject, targetSubject);
+    const reqSeq = ++pinSeqRef.current;
+    const scopeEpochAtStart = quoteScopeEpochRef.current;
+    const expectedOwnerId = ownerId;
+    const expectedScope = draftOwnerScopeRef.current;
+    const storeGeneration = getOfflineStoreGeneration();
+    const isBufferedQuoteEligible = (
+      candidate: typeof bufferedQuoteReadRef.current,
+    ): candidate is NonNullable<typeof bufferedQuoteReadRef.current> => {
+      if (
+        candidate === null ||
+        candidate.storeGeneration !== storeGeneration ||
+        candidate.scopeEpoch !== scopeEpochAtStart
+      ) {
+        return false;
+      }
+      const cmp = compareQuoteObservedAt(
+        candidate.observedAt,
+        lastAppliedQuoteObservedAtRef.current,
+      );
+      return (
+        cmp !== -1 &&
+        (cmp === 1 || candidate.readSeq >= lastAppliedQuoteReadSeqRef.current)
+      );
+    };
+    pinInFlightRef.current = true;
+    const consumeBufferedQuoteRead = () => {
+      const value = bufferedQuoteReadRef.current;
+      bufferedQuoteReadRef.current = null;
+      return value;
+    };
+    consumeBufferedQuoteRead();
+    dismissQuoteToast();
+    setPinBusy(true);
+    setPinError(null);
+
+    try {
+      const client = createApiClient({ expectedOwnerId });
+      if (wasPinned) {
+        const clearResult = await clearTodayQuote(client, {
+          expectedSubject: targetSubject,
+          expectedPinnedDate: currentPinned.pinnedDate,
+        });
+        if (
+          !mountedRef.current ||
+          reqSeq !== pinSeqRef.current ||
+          scopeEpochAtStart !== quoteScopeEpochRef.current ||
+          storeGeneration !== getOfflineStoreGeneration() ||
+          (expectedScope !== null &&
+            draftOwnerScopeRef.current !== expectedScope)
+        ) {
+          return;
+        }
+        if (!clearResult.cleared) {
+          const reloadStartedAtMs = Date.now();
+          const refreshed = await fetchTodayQuote(client);
+          if (
+            !mountedRef.current ||
+            reqSeq !== pinSeqRef.current ||
+            scopeEpochAtStart !== quoteScopeEpochRef.current ||
+            storeGeneration !== getOfflineStoreGeneration() ||
+            (expectedScope !== null &&
+              draftOwnerScopeRef.current !== expectedScope)
+          ) {
+            return;
+          }
+          const buffered = consumeBufferedQuoteRead();
+          const nextEpoch = ++quoteEpochRef.current;
+          const write: LastReviewQuoteWrite =
+            refreshed.quote === null
+              ? {
+                  kind: "clear",
+                  epoch: nextEpoch,
+                  clearedTarget: currentPinned,
+                  observedAt: refreshed.observedAt,
+                }
+              : {
+                  kind: "pin",
+                  epoch: nextEpoch,
+                  quote: refreshed.quote,
+                  startedAtMs: reloadStartedAtMs,
+                  observedAt: refreshed.observedAt,
+                };
+          const bufferedWins =
+            isBufferedQuoteEligible(buffered) &&
+            isQuoteReadNewerThanWrite(
+              buffered.quote,
+              buffered.observedAt,
+              write,
+            );
+          const finalQuote = bufferedWins ? buffered.quote : refreshed.quote;
+          const finalStartedAtMs = bufferedWins
+            ? buffered.startedAtMs
+            : reloadStartedAtMs;
+          const finalObservedAt = bufferedWins
+            ? buffered.observedAt
+            : refreshed.observedAt;
+          if (bufferedWins) {
+            lastAppliedQuoteReadSeqRef.current = Math.max(
+              lastAppliedQuoteReadSeqRef.current,
+              buffered.readSeq,
+            );
+            lastQuoteWriteRef.current = {
+              kind: "pin",
+              epoch: nextEpoch,
+              quote: buffered.quote,
+              startedAtMs: buffered.startedAtMs,
+              observedAt: buffered.observedAt,
+            };
+          } else {
+            lastQuoteWriteRef.current = write;
+          }
+          if (
+            finalObservedAt !== undefined &&
+            compareQuoteObservedAt(
+              finalObservedAt,
+              lastAppliedQuoteObservedAtRef.current,
+            ) !== -1
+          ) {
+            lastAppliedQuoteObservedAtRef.current = finalObservedAt;
+          }
+          const appliedQuote = applyPinnedQuote(finalQuote, finalStartedAtMs);
+          if (appliedQuote === null) {
+            showQuoteToast("success", "Cleared Quote of the Day.");
+          } else {
+            showQuoteToast(
+              "info",
+              "Quote of the Day changed. Updated to the latest pin.",
+            );
+          }
+          return;
+        }
+        const buffered = consumeBufferedQuoteRead();
+        const nextEpoch = ++quoteEpochRef.current;
+        const write: LastReviewQuoteWrite = {
+          kind: "clear",
+          epoch: nextEpoch,
+          clearedTarget: currentPinned,
+          observedAt: clearResult.observedAt,
+        };
+        const bufferedWins =
+          isBufferedQuoteEligible(buffered) &&
+          isQuoteReadNewerThanWrite(buffered.quote, buffered.observedAt, write);
+        const finalObservedAt = bufferedWins
+          ? buffered.observedAt
+          : clearResult.observedAt;
+        if (
+          finalObservedAt !== undefined &&
+          compareQuoteObservedAt(
+            finalObservedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          ) !== -1
+        ) {
+          lastAppliedQuoteObservedAtRef.current = finalObservedAt;
+        }
+        if (bufferedWins) {
+          lastAppliedQuoteReadSeqRef.current = Math.max(
+            lastAppliedQuoteReadSeqRef.current,
+            buffered.readSeq,
+          );
+          lastQuoteWriteRef.current = {
+            kind: "pin",
+            epoch: nextEpoch,
+            quote: buffered.quote,
+            startedAtMs: buffered.startedAtMs,
+            observedAt: buffered.observedAt,
+          };
+          const appliedQuote = applyPinnedQuote(
+            buffered.quote,
+            buffered.startedAtMs,
+          );
+          if (appliedQuote === null) {
+            showQuoteToast("success", "Cleared Quote of the Day.");
+          } else {
+            showQuoteToast(
+              "info",
+              "Quote of the Day changed. Updated to the latest pin.",
+            );
+          }
+        } else {
+          lastQuoteWriteRef.current = write;
+          applyPinnedQuote(null);
+          showQuoteToast("success", "Cleared Quote of the Day.");
+        }
+        return;
+      }
+      const pinStartedAtMs = Date.now();
+      const pinResult = await pinTodayQuote(client, targetSubject);
+      if (
+        !mountedRef.current ||
+        reqSeq !== pinSeqRef.current ||
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
+        storeGeneration !== getOfflineStoreGeneration() ||
+        (expectedScope !== null && draftOwnerScopeRef.current !== expectedScope)
+      ) {
+        return;
+      }
+      const buffered = consumeBufferedQuoteRead();
+      const nextEpoch = ++quoteEpochRef.current;
+      const write: LastReviewQuoteWrite = {
+        kind: "pin",
+        epoch: nextEpoch,
+        quote: pinResult.quote,
+        startedAtMs: pinStartedAtMs,
+        observedAt: pinResult.observedAt,
+      };
+      const bufferedWins =
+        isBufferedQuoteEligible(buffered) &&
+        isQuoteReadNewerThanWrite(buffered.quote, buffered.observedAt, write);
+      const finalQuote = bufferedWins ? buffered.quote : pinResult.quote;
+      const finalStartedAtMs = bufferedWins
+        ? buffered.startedAtMs
+        : pinStartedAtMs;
+      const finalObservedAt = bufferedWins
+        ? buffered.observedAt
+        : pinResult.observedAt;
+      if (bufferedWins) {
+        lastAppliedQuoteReadSeqRef.current = Math.max(
+          lastAppliedQuoteReadSeqRef.current,
+          buffered.readSeq,
+        );
+      }
+      if (
+        finalObservedAt !== undefined &&
+        compareQuoteObservedAt(
+          finalObservedAt,
+          lastAppliedQuoteObservedAtRef.current,
+        ) !== -1
+      ) {
+        lastAppliedQuoteObservedAtRef.current = finalObservedAt;
+      }
+      const appliedQuote = applyPinnedQuote(finalQuote, finalStartedAtMs);
+      lastQuoteWriteRef.current = {
+        kind: "pin",
+        epoch: nextEpoch,
+        quote: appliedQuote,
+        startedAtMs: finalStartedAtMs,
+        observedAt: finalObservedAt,
+      };
+      const pinnedTargetWon =
+        appliedQuote !== null &&
+        isSameLearningSubject(appliedQuote.subject, targetSubject) &&
+        (!bufferedWins ||
+          isSameActiveReviewQuote(pinResult.quote, appliedQuote));
+      if (pinnedTargetWon) {
+        showQuoteToast("success", "Pinned as Quote of the Day.");
+      } else if (appliedQuote === null) {
+        if (
+          !bufferedWins &&
+          finalQuote !== null &&
+          isSameLearningSubject(finalQuote.subject, targetSubject) &&
+          isTodayQuoteExpired(finalQuote, Date.now())
+        ) {
+          showQuoteToast(
+            "info",
+            "Quote of the Day expired at midnight. Pin again for today.",
+          );
+        } else {
+          showQuoteToast("info", "Quote of the Day changed.");
+        }
+      } else {
+        showQuoteToast(
+          "info",
+          "Quote of the Day changed. Updated to the latest pin.",
+        );
+      }
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        reqSeq !== pinSeqRef.current ||
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
+        storeGeneration !== getOfflineStoreGeneration() ||
+        (expectedScope !== null && draftOwnerScopeRef.current !== expectedScope)
+      ) {
+        return;
+      }
+      quoteWriteErrorEpochRef.current += 1;
+      const buffered = consumeBufferedQuoteRead();
+      const lastWrite = lastQuoteWriteRef.current;
+      if (
+        isBufferedQuoteEligible(buffered) &&
+        (buffered.epochAtStart === quoteEpochRef.current ||
+          (lastWrite !== null &&
+            isQuoteReadNewerThanWrite(
+              buffered.quote,
+              buffered.observedAt,
+              lastWrite,
+            )))
+      ) {
+        if (buffered.observedAt !== undefined) {
+          lastAppliedQuoteObservedAtRef.current = buffered.observedAt;
+        }
+        applyPinnedQuote(buffered.quote, buffered.startedAtMs);
+      }
+      const message =
+        err instanceof Error
+          ? err.message
+          : wasPinned
+            ? "Could not clear Quote of the Day."
+            : "Could not pin Quote of the Day.";
+      if (!isQuoteOffline()) {
+        setPinError(message);
+      }
+      showQuoteToast("error", message);
+    } finally {
+      if (reqSeq === pinSeqRef.current) {
+        pinInFlightRef.current = false;
+        setPinBusy(false);
+      }
+    }
+  }, [
+    applyPinnedQuote,
+    current,
+    dismissQuoteToast,
+    isPinnedQuoteLocallyActive,
+    isQuoteOffline,
+    ownerId,
+    pinnedQuote,
+    showQuoteToast,
+  ]);
+
   const canRateRecall =
     current?.kind === "recall" && session.revealed && !submitting;
   const canSkipCurrent =
@@ -1492,6 +2556,14 @@ function DailyReviewWorkspace() {
     rate3: canRateRecall ? () => void handleRecallRate(3) : false,
     rate4: canRateRecall ? () => void handleRecallRate(4) : false,
     skip: canSkipCurrent ? handleSkipCurrent : false,
+    pinQuote:
+      canToggleQuotePin && !projectMenuOpen
+        ? () => {
+            if (!isPopupOrDialogOpenOrFocused()) {
+              void handleToggleQuotePin();
+            }
+          }
+        : false,
   });
 
   return (
@@ -1514,6 +2586,7 @@ function DailyReviewWorkspace() {
               disabled={hasPendingSubmission}
               items={projectOptions}
               value={selectedProjectId}
+              onOpenChange={setProjectMenuOpen}
               onValueChange={handleProjectSelectChange}
             >
               <SelectTrigger aria-label="Project scope">
@@ -1645,6 +2718,14 @@ function DailyReviewWorkspace() {
               lastSkippedKey={scopedSession.lastSkippedKey}
               onUndo={handleUndoSkip}
             />
+            {!quoteOffline && pinError !== null ? (
+              <p
+                role="alert"
+                className="mx-auto w-full max-w-2xl text-xs text-destructive"
+              >
+                {pinError}
+              </p>
+            ) : null}
             <ReviewPanelBody
               session={scopedSession}
               current={current}
@@ -1659,6 +2740,10 @@ function DailyReviewWorkspace() {
               reflectDrafts={reflectDrafts}
               savingReflectKeys={savingReflectKeys}
               reflectErrors={reflectErrors}
+              quotePinned={currentQuotePinned}
+              quotePinBusy={pinBusy}
+              quotePinDisabled={quoteOffline}
+              onToggleQuotePin={() => void handleToggleQuotePin()}
               onRetryLoad={() => void loadDailySession(activeProjectId)}
               onContinueRediscover={() => void handleRediscoverContinue()}
               onRevealRecall={() => dispatch({ type: "reveal_recall" })}

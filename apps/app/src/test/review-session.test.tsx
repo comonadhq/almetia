@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   act,
   cleanup,
@@ -11,11 +11,13 @@ import {
   waitFor,
 } from "./setup";
 import {
+  type LearningSubject,
   NOTE_BODY_MAX_LENGTH,
   parseNoteReferences,
   type ReviewEventInput,
   type SyncPushOpInput,
 } from "@almetia/schemas";
+import { Toaster, toast } from "@almetia/ui";
 import { z } from "zod";
 import type {
   ReflectDraftInput,
@@ -38,6 +40,7 @@ import {
   type DailyReviewPlan,
 } from "@/lib/api";
 import {
+  cacheDailyReviewPlan,
   clearOfflineStore,
   createOfflineStore,
   enqueueOfflineReviewEvent,
@@ -60,6 +63,10 @@ import {
 const { ensureReflectSourceCitation, submitReflectWithCitation } =
   await import("@/components/review/reflect-card");
 await import("@/app/(portal)/review/page");
+
+const DEFAULT_QUOTE_EXPIRES_AT = new Date(
+  Date.now() + 24 * 60 * 60 * 1000,
+).toISOString();
 
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -239,6 +246,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       }
       if (url.includes("/trpc/review.daily")) {
         return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({
@@ -444,6 +454,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         }
         return trpcOk(makePlan({ projectId: PROJECT_1, projectPaused: true }));
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -509,6 +522,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
             eventId: "88888888-8888-4888-8888-888888888881",
           })),
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -610,6 +626,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
           backlinks: [],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -695,6 +714,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.recordEvents")) {
         recordEventCalls += 1;
         return trpcOk({ outcomes: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -829,6 +851,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
           backlinks: [],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -934,6 +959,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         return trpcOk(makePlan());
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1008,6 +1036,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
             );
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1081,6 +1112,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         reviewDailyResolved = true;
         return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return new Promise<Response>((resolve) => {
@@ -1189,6 +1223,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
           outgoingLinks: [],
           backlinks: [],
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -1363,6 +1400,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         return trpcOk(makePlan());
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1487,6 +1527,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
             );
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1594,6 +1637,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
               }),
             );
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -1865,6 +1911,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
   });
 
   afterEach(async () => {
+    cleanup();
     globalThis.fetch = originalFetch;
     await clearOfflineStore();
     resetDefaultOfflineStoreForTests(null);
@@ -2803,5 +2850,4614 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     expect(appliedBodiesBySlug.get(queuedSourceDeleted.slug)).toBe(
       "Edited draft with Broken.",
     );
+  });
+
+  test("Daily Review tracks pin by confirmed subject across Skip/Undo, handles pin errors and failed quote load, disables offline pin, and resets on auth invalidation [criterion:QOTD-RACE-2] [criterion:QOTD-ERR-1] [control:daily-quote-review-session]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    let deferredPin = Promise.withResolvers<Response>();
+    const deferredInitialQuote = Promise.withResolvers<Response>();
+    let failInitialQuote = true;
+    let pinMode: "defer" | "fail402" | "fail404" = "defer";
+    let offline = false;
+
+    const twoCardPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Card A passage for deferred pin test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Card B passage after skip.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (offline) {
+          throw new TypeError("Failed to fetch");
+        }
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(twoCardPlan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          if (failInitialQuote) {
+            return deferredInitialQuote.promise;
+          }
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          if (pinMode === "fail402") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Upgrade in Settings -> Billing to resume writes.",
+                    code: -32002,
+                    data: { code: "PAYMENT_REQUIRED", httpStatus: 402 },
+                  },
+                },
+              }),
+              { status: 402, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (pinMode === "fail404") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Highlight not found",
+                    code: -32004,
+                    data: { code: "NOT_FOUND", httpStatus: 404 },
+                  },
+                },
+              }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          return deferredPin.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText("Card A passage for deferred pin test.");
+
+      deferredInitialQuote.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Quote service unavailable",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote service unavailable",
+        );
+      });
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.click(screen.getByRole("button", { name: /Skip/i }));
+      await screen.findByText("Card B passage after skip.");
+
+      deferredPin.resolve(
+        trpcOk({
+          quote: {
+            kind: "highlight",
+            subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+            pinnedDate: "2026-12-13",
+            pinnedAt: "2026-12-13T10:00:00.000Z",
+            expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+            text: "Card A passage for deferred pin test.",
+            note: null,
+            documentId: null,
+            sourceTitle: "Book A",
+            author: "Author A",
+            attributedTo: "Author A",
+            attributedWork: "Book A",
+            provenance: "verified",
+          },
+        }),
+      );
+
+      await waitFor(() => {
+        const btn = screen.getByRole("button", { name: "Quote of the Day" });
+        expect(btn.getAttribute("aria-pressed")).toBe("false");
+        expect(btn.hasAttribute("disabled")).toBe(false);
+      });
+
+      await user.click(screen.getByRole("button", { name: /Undo/i }));
+      await screen.findByText("Card A passage for deferred pin test.");
+      expect(
+        screen
+          .getByRole("button", { name: "Pinned for Today" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+
+      await user.click(screen.getByRole("button", { name: /Skip/i }));
+      await screen.findByText("Card B passage after skip.");
+
+      pinMode = "fail402";
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await screen.findByRole("alert");
+      expect(
+        screen
+          .getByRole("button", { name: "Quote of the Day" })
+          .getAttribute("aria-pressed"),
+      ).toBe("false");
+
+      pinMode = "fail404";
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Highlight not found",
+        );
+      });
+
+      await act(async () => {
+        await clearOfflineStore();
+      });
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("button", { name: "Pinned for Today" }),
+        ).toBeNull();
+      });
+
+      cleanup();
+      await resetDefaultOfflineStoreForTests();
+      await ensureOfflineSpace(SPACE_A, OWNER_A);
+      await cacheDailyReviewPlan({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        projectId: null,
+        plan: twoCardPlan,
+      });
+      failInitialQuote = false;
+      offline = true;
+      deferredPin = Promise.withResolvers<Response>();
+
+      render(<DailyReviewPage />);
+      await screen.findByText("Card A passage for deferred pin test.");
+      const offlinePinBtn = screen.getByRole("button", {
+        name: "Quote of the Day",
+      });
+      expect(offlinePinBtn.hasAttribute("disabled")).toBe(true);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review Refresh during in-flight Pin does not reset confirmed aria-pressed back to false [criterion:QOTD-RACE-2] [control:daily-quote-review-refresh-race]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredPin = Promise.withResolvers<Response>();
+    const deferredRefreshQuote = Promise.withResolvers<Response>();
+    let quoteCallCount = 0;
+
+    const singleCardPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Card A passage for Refresh during Pin race.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(singleCardPlan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCallCount += 1;
+          if (quoteCallCount === 1) {
+            return trpcOk({ quote: null });
+          }
+          return deferredRefreshQuote.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          return deferredPin.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText("Card A passage for Refresh during Pin race.");
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("Card A passage for Refresh during Pin race.");
+
+      await act(async () => {
+        deferredPin.resolve(
+          trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+              text: "Card A passage for Refresh during Pin race.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book A",
+              author: "Author A",
+              attributedTo: "Author A",
+              attributedWork: "Book A",
+              provenance: "verified",
+            },
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      deferredRefreshQuote.resolve(trpcOk({ quote: null }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(
+        screen
+          .getByRole("button", { name: "Pinned for Today" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+
+      const deferredUnpin = Promise.withResolvers<Response>();
+      const secondRefreshQuote = Promise.withResolvers<Response>();
+      const prevFetch = globalThis.fetch;
+      Reflect.set(
+        globalThis,
+        "fetch",
+        async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.includes("/trpc/today.quote")) {
+            return secondRefreshQuote.promise;
+          }
+          if (url.includes("/trpc/today.clearQuote")) {
+            return deferredUnpin.promise;
+          }
+          return prevFetch(input);
+        },
+      );
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("Card A passage for Refresh during Pin race.");
+      await user.click(
+        screen.getByRole("button", { name: "Pinned for Today" }),
+      );
+      await act(async () => {
+        deferredUnpin.resolve(trpcOk({ cleared: true }));
+      });
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+
+      secondRefreshQuote.resolve(
+        trpcOk({
+          quote: {
+            kind: "highlight",
+            subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+            pinnedDate: "2026-12-13",
+            pinnedAt: "2026-12-13T10:00:00.000Z",
+            expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+            text: "Card A passage for Refresh during Pin race.",
+            note: null,
+            documentId: null,
+            sourceTitle: "Book A",
+            author: "Author A",
+            attributedTo: "Author A",
+            attributedWork: "Book A",
+            provenance: "verified",
+          },
+        }),
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(
+        screen
+          .getByRole("button", { name: "Quote of the Day" })
+          .getAttribute("aria-pressed"),
+      ).toBe("false");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review preserves delayed today.quote response after Rediscover Continue and reloads quote on Space switch [criterion:QOTD-RACE-2] [control:daily-quote-review-submit-race]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredInitialQuote = Promise.withResolvers<Response>();
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666601";
+    const SPACE_B = "22222222-2222-4222-8222-222222222222";
+    const OWNER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let activeSpace: "A" | "B" = "A";
+    let recordEventsCalls = 0;
+    let spaceBQuoteCalls = 0;
+
+    const spaceAPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "First Rediscover card before slow quote settles.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for pinned Evergreen Note.",
+          back: "Pinned Note answer.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Pinned Focus Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const spaceBPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Space B Rediscover card after Space change.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: activeSpace === "A" ? SPACE_A : SPACE_B,
+            ownerId: activeSpace === "A" ? OWNER_A : OWNER_B,
+            name: activeSpace === "A" ? "Personal A" : "Personal B",
+            inboxSlug: activeSpace === "A" ? "almetia001" : "almetia002",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(activeSpace === "A" ? spaceAPlan : spaceBPlan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          recordEventsCalls += 1;
+          const body = readTrpcInput(url, init);
+          const parsed = z
+            .object({
+              events: z.array(z.object({ clientEventId: z.string() })),
+            })
+            .parse(body);
+          return trpcOk({
+            outcomes: parsed.events.map((e) => ({
+              clientEventId: e.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888881",
+            })),
+          });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          if (activeSpace === "A") {
+            return deferredInitialQuote.promise;
+          }
+          spaceBQuoteCalls += 1;
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+              text: "Space B Rediscover card after Space change.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book B",
+              author: "Author B",
+              attributedTo: "Author B",
+              attributedWork: "Book B",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "First Rediscover card before slow quote settles.",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Recall prompt for pinned Evergreen Note.");
+
+      await act(async () => {
+        deferredInitialQuote.resolve(
+          trpcOk({
+            quote: {
+              kind: "note",
+              subject: { kind: "note", noteId: NOTE_PIN },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+              title: "Pinned Focus Note",
+              bodyMarkdown: "Focus note body.",
+            },
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      activeSpace = "B";
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("Space B Rediscover card after Space change.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(recordEventsCalls).toBe(1);
+      expect(spaceBQuoteCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review shows today.quote HTTP 500 alert when refreshing from an offline cached plan even if quote fails before review.daily resolves [criterion:QOTD-ERR-1] [control:daily-quote-offline-refresh-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredOnlineReview = Promise.withResolvers<Response>();
+    let offline = true;
+
+    const cachedPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Cached offline passage for reconnect alert test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      await resetDefaultOfflineStoreForTests();
+      await ensureOfflineSpace(SPACE_A, OWNER_A);
+      await cacheDailyReviewPlan({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        projectId: null,
+        plan: cachedPlan,
+      });
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (offline) {
+          throw new TypeError("Failed to fetch");
+        }
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return deferredOnlineReview.promise;
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Quote service down after reconnect",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText("Reviewing offline from cached Space data");
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      offline = false;
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        deferredOnlineReview.resolve(trpcOk(cachedPlan));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.queryByText("Reviewing offline from cached Space data"),
+        ).toBeNull();
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote service down after reconnect",
+        );
+      });
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review preserves delayed or buffered today.quote reads after a failed Pin write so Recall stays pinned and p clears it [criterion:QOTD-RACE-2] [control:daily-quote-failed-write-read-race]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredInitialQuote = Promise.withResolvers<Response>();
+    const deferredBufferedPin = Promise.withResolvers<Response>();
+    const deferredBufferedQuote = Promise.withResolvers<Response>();
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666602";
+    let pinCalls = 0;
+    let clearCalls = 0;
+    let quoteCalls = 0;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight before failed Pin replacement.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for already-pinned Note.",
+          back: "Pinned Note answer.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Pinned Recall Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const noteQuotePayload = {
+      quote: {
+        kind: "note",
+        subject: { kind: "note", noteId: NOTE_PIN },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+        title: "Pinned Recall Note",
+        bodyMarkdown: "Pinned Note body.",
+      },
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = z
+            .object({
+              events: z.array(z.object({ clientEventId: z.string() })),
+            })
+            .parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888882",
+            })),
+          });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return deferredInitialQuote.promise;
+          }
+          return deferredBufferedQuote.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Pin replacement failed",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return deferredBufferedPin.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({ cleared: true });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight before failed Pin replacement.",
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Pin replacement failed",
+        );
+      });
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Recall prompt for already-pinned Note.");
+
+      await act(async () => {
+        deferredInitialQuote.resolve(trpcOk(noteQuotePayload));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(clearCalls).toBe(1);
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(pinCalls).toBe(1);
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => {
+        deferredBufferedQuote.resolve(trpcOk(noteQuotePayload));
+      });
+      await act(async () => {
+        deferredBufferedPin.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Second Pin failed",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Second Pin failed",
+        );
+      });
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Recall prompt for already-pinned Note.");
+      expect(
+        screen
+          .getByRole("button", { name: "Pinned for Today" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review surfaces today.quote HTTP 500 alerts online when Continue cancels Refresh regardless of settlement order, while suppressing offline quote errors [criterion:QOTD-ERR-1] [control:daily-quote-refresh-continue-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredRefreshPlan1 = Promise.withResolvers<Response>();
+    const deferredRefreshPlan2 = Promise.withResolvers<Response>();
+    const deferredRefreshQuote2 = Promise.withResolvers<Response>();
+    const deferredRefreshPlan3 = Promise.withResolvers<Response>();
+    const deferredRefreshQuote3 = Promise.withResolvers<Response>();
+    let reviewCalls = 0;
+    let quoteCalls = 0;
+    let recordOffline = false;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "First Rediscover card for Refresh plus Continue race.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Second Rediscover card for post-cancel quote failure.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          mode: "qa",
+          front: "Recall prompt after two cancelled Refreshes.",
+          back: "Recall answer.",
+          documentId: null,
+          documentTitle: "Book A",
+          documentAuthor: "Author A",
+          noteTitle: null,
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            return trpcOk(plan);
+          }
+          if (reviewCalls === 2) {
+            return deferredRefreshPlan1.promise;
+          }
+          if (reviewCalls === 3) {
+            return deferredRefreshPlan2.promise;
+          }
+          return deferredRefreshPlan3.promise;
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          if (recordOffline) {
+            throw new TypeError("Failed to fetch");
+          }
+          const parsed = z
+            .object({
+              events: z.array(z.object({ clientEventId: z.string() })),
+            })
+            .parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888883",
+            })),
+          });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({ quote: null });
+          }
+          if (quoteCalls === 2) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Quote failed before Continue",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (quoteCalls === 3) {
+            return deferredRefreshQuote2.promise;
+          }
+          return deferredRefreshQuote3.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "First Rediscover card for Refresh plus Continue race.",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText(
+        "Second Rediscover card for post-cancel quote failure.",
+      );
+      await act(async () => {
+        deferredRefreshPlan1.resolve(trpcOk(plan));
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote failed before Continue",
+        );
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Recall prompt after two cancelled Refreshes.");
+      await act(async () => {
+        deferredRefreshPlan2.resolve(trpcOk(plan));
+      });
+      await act(async () => {
+        deferredRefreshQuote2.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Quote failed after Refresh cancelled",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote failed after Refresh cancelled",
+        );
+      });
+
+      recordOffline = true;
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await user.click(screen.getByRole("button", { name: /Reveal Answer/i }));
+      await user.click(screen.getByRole("button", { name: /Good/i }));
+      await screen.findByText("Reviewing offline from cached Space data");
+      await act(async () => {
+        deferredRefreshPlan3.reject(new TypeError("Failed to fetch"));
+        deferredRefreshQuote3.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Offline quote error should stay hidden",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+      expect(screen.queryByRole("alert") === null).toBe(true);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review reconciles Quote of the Day when Space scope recovers from null during in-flight Pin or Clear [criterion:QOTD-RACE-2] [control:daily-quote-space-recovery-write]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredPin = Promise.withResolvers<Response>();
+    const deferredClear = Promise.withResolvers<Response>();
+    let spaceMeCalls = 0;
+    let pinCalls = 0;
+    let clearCalls = 0;
+    let serverPinned: LearningSubject | null = null;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight for space.me recovery during Pin and Clear.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const makeQuoteBody = (subject: LearningSubject | null) =>
+      subject === null
+        ? { quote: null }
+        : {
+            quote: {
+              kind: "highlight" as const,
+              subject: {
+                kind: "highlight" as const,
+                highlightId: HIGHLIGHT_1,
+              },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+              text: "Rediscover Highlight for space.me recovery during Pin and Clear.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book A",
+              author: "Author A",
+              attributedTo: "Author A",
+              attributedWork: "Book A",
+              provenance: "verified" as const,
+            },
+          };
+
+    const runScenario = async (mode: "pin" | "clear") => {
+      cleanup();
+      await resetDefaultOfflineStoreForTests();
+      spaceMeCalls = 0;
+      pinCalls = 0;
+      clearCalls = 0;
+      serverPinned =
+        mode === "clear"
+          ? { kind: "highlight", highlightId: HIGHLIGHT_1 }
+          : null;
+      let failNextQuotes = false;
+      const deferredWrite = mode === "pin" ? deferredPin : deferredClear;
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          spaceMeCalls += 1;
+          if (spaceMeCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Transient space.me error",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          if (failNextQuotes) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Follow-up quote read failed",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return trpcOk(makeQuoteBody(serverPinned));
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1 && mode === "pin") {
+            return deferredWrite.promise;
+          }
+          serverPinned = { kind: "highlight", highlightId: HIGHLIGHT_1 };
+          return trpcOk(makeQuoteBody(serverPinned));
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          if (clearCalls === 1 && mode === "clear") {
+            return deferredWrite.promise;
+          }
+          serverPinned = null;
+          return trpcOk({ cleared: true });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight for space.me recovery during Pin and Clear.",
+      );
+      if (mode === "clear") {
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Pinned for Today" })
+              .getAttribute("aria-pressed"),
+          ).toBe("true");
+        });
+      }
+
+      await user.click(
+        screen.getByRole("button", {
+          name: mode === "pin" ? "Quote of the Day" : "Pinned for Today",
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(spaceMeCalls).toBe(2);
+      });
+
+      failNextQuotes = true;
+      serverPinned =
+        mode === "pin" ? { kind: "highlight", highlightId: HIGHLIGHT_1 } : null;
+      await act(async () => {
+        deferredWrite.resolve(
+          mode === "pin"
+            ? trpcOk(makeQuoteBody(serverPinned))
+            : trpcOk({ cleared: true }),
+        );
+      });
+
+      if (mode === "pin") {
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Pinned for Today" })
+              .getAttribute("aria-pressed"),
+          ).toBe("true");
+        });
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(clearCalls).toBe(1);
+        });
+        expect(pinCalls).toBe(1);
+      } else {
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(pinCalls).toBe(1);
+        });
+        expect(clearCalls).toBe(1);
+      }
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Follow-up quote read failed",
+        );
+      });
+    };
+
+    try {
+      await runScenario("pin");
+      await runScenario("clear");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review suppresses a late today.quote HTTP 500 error after a Refresh finishes online and a subsequent submission queues offline [criterion:QOTD-ERR-1] [control:daily-quote-late-offline-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredRefreshQuote = Promise.withResolvers<Response>();
+    let quoteCalls = 0;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "First Rediscover card before late quote failure offline.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Second Rediscover card shown after offline queue.",
+          note: null,
+          title: "Book B",
+          author: "Author B",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-02T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({ quote: null });
+          }
+          return deferredRefreshQuote.promise;
+        }
+        if (url.includes("/trpc/review.recordEvents")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Service unavailable",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 503 },
+                },
+              },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "First Rediscover card before late quote failure offline.",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Refresh" })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      await screen.findByText("Reviewing offline from cached Space data");
+      await screen.findByText(
+        "Second Rediscover card shown after offline queue.",
+      );
+
+      await act(async () => {
+        deferredRefreshQuote.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Late quote error after offline queue",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole("alert") === null).toBe(true);
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review disables Pin button and p shortcut immediately when browser connectivity goes offline and re-enables online [criterion:QOTD-RACE-2] [control:daily-quote-browser-offline]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "onLine",
+    );
+    let browserOnline = true;
+    let pinCalls = 0;
+
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => browserOnline,
+    });
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight for browser offline connectivity test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+              text: "Rediscover Highlight for browser offline connectivity test.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book A",
+              author: "Author A",
+              attributedTo: "Author A",
+              attributedWork: "Book A",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight for browser offline connectivity test.",
+      );
+      const pinButton = screen.getByRole("button", {
+        name: "Quote of the Day",
+      });
+      expect(pinButton.hasAttribute("disabled")).toBe(false);
+
+      browserOnline = false;
+      await act(async () => {
+        window.dispatchEvent(new Event("offline"));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .hasAttribute("disabled"),
+        ).toBe(true);
+      });
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.keyboard("p");
+      expect(pinCalls).toBe(0);
+      expect(screen.queryByRole("alert") === null).toBe(true);
+
+      browserOnline = true;
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+      });
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+    } finally {
+      if (originalOnLineDescriptor !== undefined) {
+        Object.defineProperty(navigator, "onLine", originalOnLineDescriptor);
+      } else {
+        Reflect.deleteProperty(navigator, "onLine");
+      }
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review preserves buffered or earlier confirmed today.quote reads when a newer Refresh read fails during Pin or before settlement [criterion:QOTD-ERR-1] [control:daily-quote-failed-refresh-during-pin]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666609";
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight for failed Refresh during Pin test.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for buffered pinned Note.",
+          back: "Pinned Note answer.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Buffered Pinned Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const noteQuotePayload = {
+      quote: {
+        kind: "note",
+        subject: { kind: "note", noteId: NOTE_PIN },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+        title: "Buffered Pinned Note",
+        bodyMarkdown: "Buffered note body.",
+      },
+    };
+
+    try {
+      const deferredInitialQuote = Promise.withResolvers<Response>();
+      const deferredPin = Promise.withResolvers<Response>();
+      let quoteCalls = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return deferredInitialQuote.promise;
+          }
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Refresh quote read failed",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          return deferredPin.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({ cleared: true });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight for failed Refresh during Pin test.",
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await act(async () => {
+        deferredInitialQuote.resolve(trpcOk(noteQuotePayload));
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await act(async () => {
+        deferredPin.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Pin write failed during Refresh",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Pin write failed during Refresh",
+        );
+      });
+
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for buffered pinned Note.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(clearCalls).toBe(1);
+      });
+      expect(pinCalls).toBe(1);
+
+      cleanup();
+      await resetDefaultOfflineStoreForTests();
+      const deferredInitialQuote2 = Promise.withResolvers<Response>();
+      quoteCalls = 0;
+
+      Reflect.set(
+        globalThis,
+        "fetch",
+        async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.includes("/trpc/today.quote")) {
+            quoteCalls += 1;
+            if (quoteCalls === 1) {
+              return deferredInitialQuote2.promise;
+            }
+          }
+          return mocked(input);
+        },
+      );
+
+      render(<DailyReviewPage />);
+      await screen.findByText(
+        "Rediscover Highlight for failed Refresh during Pin test.",
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Refresh quote read failed",
+        );
+      });
+
+      await act(async () => {
+        deferredInitialQuote2.resolve(trpcOk(noteQuotePayload));
+      });
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for buffered pinned Note.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Refresh quote read failed",
+      );
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review Clear matches the displayed pin and reloads a newer pin on mismatch [criterion:QOTD-3] [control:daily-quote-review-stale-clear]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666610";
+    const clearInputs: unknown[] = [];
+    let quoteCalls = 0;
+
+    const initialHighlightQuote = {
+      quote: {
+        kind: "highlight" as const,
+        subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+        text: "Rediscover Highlight before another tab pinned a Note.",
+        note: null,
+        documentId: null,
+        sourceTitle: "Book A",
+        author: "Author A",
+        attributedTo: "Author A",
+        attributedWork: "Book A",
+        provenance: "verified" as const,
+      },
+    };
+    const newerNoteQuote = {
+      quote: {
+        kind: "note" as const,
+        subject: { kind: "note" as const, noteId: NOTE_PIN },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:05:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+        title: "Newer Recall Note",
+        bodyMarkdown: "Pinned in another tab.",
+      },
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight before another tab pinned a Note.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note" as const, noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for newer Note pin.",
+          back: "Answer for newer Note pin.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Newer Recall Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 2,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          return trpcOk(
+            quoteCalls === 1 ? initialHighlightQuote : newerNoteQuote,
+          );
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearInputs.push(readTrpcInput(url, init));
+          return trpcOk({ cleared: false });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight before another tab pinned a Note.",
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.click(
+        screen.getByRole("button", { name: "Pinned for Today" }),
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(clearInputs).toEqual([
+        {
+          expectedSubject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          expectedPinnedDate: "2026-12-13",
+        },
+      ]);
+
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for newer Note pin.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review expires pinned quote at Space midnight and on resumed tab so first p pins for the new day [criterion:QOTD-4] [criterion:QOTD-1] [control:daily-quote-review-midnight]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalDateNow = Date.now;
+    const originalVisibilityState = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    let clockOffsetMs =
+      Date.parse("2026-12-13T19:59:40.000Z") - originalDateNow();
+    Date.now = () => originalDateNow() + clockOffsetMs;
+
+    const dubaiMidnightDay1Iso = "2026-12-13T20:00:00.000Z";
+    const dubaiMidnightDay1Ms = Date.parse(dubaiMidnightDay1Iso);
+    const dubaiMidnightDay2Iso = "2026-12-14T20:00:00.000Z";
+    const dubaiMidnightDay3Iso = "2026-12-15T20:00:00.000Z";
+    const dubaiMidnightDay3Ms = Date.parse(dubaiMidnightDay3Iso);
+    let pinCalls = 0;
+    let clearCalls = 0;
+    let quoteCalls = 0;
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight across Asia/Dubai midnight.",
+          note: null,
+          title: "Book Midnight",
+          author: "Author M",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (Date.now() >= dubaiMidnightDay1Ms) {
+            return trpcOk({ quote: null });
+          }
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T19:59:40.000Z",
+              expiresAt: dubaiMidnightDay1Iso,
+              text: "Rediscover Highlight across Asia/Dubai midnight.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book Midnight",
+              author: "Author M",
+              attributedTo: "Author M",
+              attributedWork: "Book Midnight",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1) {
+            return trpcOk({
+              quote: {
+                kind: "highlight",
+                subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+                pinnedDate: "2026-12-14",
+                pinnedAt: "2026-12-13T20:01:40.000Z",
+                expiresAt: dubaiMidnightDay2Iso,
+                text: "Rediscover Highlight across Asia/Dubai midnight.",
+                note: null,
+                documentId: null,
+                sourceTitle: "Book Midnight",
+                author: "Author M",
+                attributedTo: "Author M",
+                attributedWork: "Book Midnight",
+                provenance: "verified",
+              },
+            });
+          }
+          return trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-15",
+              pinnedAt: new Date(dubaiMidnightDay3Ms - 70).toISOString(),
+              expiresAt: dubaiMidnightDay3Iso,
+              text: "Rediscover Highlight across Asia/Dubai midnight.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book Midnight",
+              author: "Author M",
+              attributedTo: "Author M",
+              attributedWork: "Book Midnight",
+              provenance: "verified",
+            },
+          });
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({ cleared: false });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight across Asia/Dubai midnight.",
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      clockOffsetMs += 120_000;
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(quoteCalls).toBeGreaterThanOrEqual(2);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+        expect(clearCalls).toBe(0);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      clockOffsetMs = dubaiMidnightDay3Ms - 70 - originalDateNow();
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+        expect(clearCalls).toBe(0);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+    } finally {
+      if (originalVisibilityState !== undefined) {
+        Object.defineProperty(
+          document,
+          "visibilityState",
+          originalVisibilityState,
+        );
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      Date.now = originalDateNow;
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review releases background quote recheck guard when Refresh overlaps it [criterion:QOTD-RACE-2] [control:daily-quote-recheck-overlap]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalVisibilityState = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666611";
+    const deferredFocusRecheck = Promise.withResolvers<Response>();
+    let quoteCalls = 0;
+
+    const highlightQuotePayload = {
+      quote: {
+        kind: "highlight" as const,
+        subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:00:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+        text: "Rediscover Highlight for overlapping recheck and Refresh.",
+        note: null,
+        documentId: null,
+        sourceTitle: "Book O",
+        author: "Author O",
+        attributedTo: "Author O",
+        attributedWork: "Book O",
+        provenance: "verified" as const,
+      },
+    };
+    const newerNoteQuotePayload = {
+      quote: {
+        kind: "note" as const,
+        subject: { kind: "note" as const, noteId: NOTE_PIN },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T10:05:00.000Z",
+        expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+        title: "Post-Overlap Pinned Note",
+        bodyMarkdown: "Synced on resume after overlapping Refresh.",
+      },
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight for overlapping recheck and Refresh.",
+          note: null,
+          title: "Book O",
+          author: "Author O",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for post-overlap Note.",
+          back: "Answer for post-overlap Note.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Post-Overlap Pinned Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk(highlightQuotePayload);
+          }
+          if (quoteCalls === 2) {
+            return deferredFocusRecheck.promise;
+          }
+          if (quoteCalls === 3) {
+            return trpcOk(highlightQuotePayload);
+          }
+          return trpcOk(newerNoteQuotePayload);
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight for overlapping recheck and Refresh.",
+      );
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(3);
+      });
+
+      await act(async () => {
+        deferredFocusRecheck.resolve(trpcOk(highlightQuotePayload));
+      });
+
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      await waitFor(() => {
+        expect(quoteCalls).toBe(4);
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+    } finally {
+      if (originalVisibilityState !== undefined) {
+        Object.defineProperty(
+          document,
+          "visibilityState",
+          originalVisibilityState,
+        );
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review rearms clock-skew expiry timer after unchanged responses and transient errors [criterion:QOTD-4] [control:daily-quote-review-skew-rearm]", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalDateNow = Date.now;
+    const originalSetTimeout = window.setTimeout;
+    const skewedMidnightIso = "2026-12-13T20:00:00.000Z";
+    const skewedNowMs = Date.parse("2026-12-13T20:00:02.000Z");
+    Date.now = () => skewedNowMs;
+    Reflect.set(
+      window,
+      "setTimeout",
+      (fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+        originalSetTimeout(fn, delay === 5_000 ? 15 : delay, ...args),
+    );
+
+    const skewedQuotePayload = {
+      quote: {
+        kind: "highlight" as const,
+        subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T19:59:40.000Z",
+        expiresAt: skewedMidnightIso,
+        text: "Rediscover Highlight while browser clock is ahead of server.",
+        note: null,
+        documentId: null,
+        sourceTitle: "Book Skew",
+        author: "Author S",
+        attributedTo: "Author S",
+        attributedWork: "Book Skew",
+        provenance: "verified" as const,
+      },
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight while browser clock is ahead of server.",
+          note: null,
+          title: "Book Skew",
+          author: "Author S",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+    let quoteCalls = 0;
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls <= 2) {
+            return trpcOk(skewedQuotePayload);
+          }
+          if (quoteCalls === 3) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Transient skew recheck error",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight while browser clock is ahead of server.",
+      );
+      await waitFor(() => {
+        expect(quoteCalls).toBe(4);
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+    } finally {
+      Reflect.set(window, "setTimeout", originalSetTimeout);
+      Date.now = originalDateNow;
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review preserves a newer pin returned by Refresh in both response orders during Pin and Clear [criterion:QOTD-RACE-2] [control:daily-quote-review-newer-pin-refresh]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666612";
+
+    const highlightT1 = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight for Refresh vs write race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Race",
+      author: "Author R",
+      attributedTo: "Author R",
+      attributedWork: "Book Race",
+      provenance: "verified" as const,
+    };
+    const highlightT2 = {
+      ...highlightT1,
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+    };
+    const newerNoteT2 = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Newer Note During Pin",
+      bodyMarkdown: "Pinned via REST while Highlight Pin was in flight.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      recall: [],
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightT1.text,
+          note: null,
+          title: "Book Race",
+          author: "Author R",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      reflect: [],
+    };
+
+    const runScenario = async (
+      mode: "pin" | "clear",
+      order: "write-first" | "refresh-first",
+    ) => {
+      let quoteCalls = 0;
+      const writeDeferred = Promise.withResolvers<Response>();
+      const refreshQuoteDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({ quote: mode === "clear" ? highlightT1 : null });
+          }
+          return refreshQuoteDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightT1.text);
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", {
+              name: mode === "clear" ? "Pinned for Today" : "Quote of the Day",
+            })
+            .getAttribute("aria-pressed"),
+        ).toBe(mode === "clear" ? "true" : "false");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", {
+              name: mode === "clear" ? "Unpinning..." : "Pinning...",
+            })
+            .getAttribute("aria-disabled"),
+        ).toBe("true");
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      const writePayload =
+        mode === "pin"
+          ? trpcOk({ quote: highlightT1 })
+          : trpcOk({ cleared: true });
+      const refreshPayload = trpcOk({
+        quote: mode === "pin" ? newerNoteT2 : highlightT2,
+      });
+
+      if (order === "write-first") {
+        await act(async () => {
+          writeDeferred.resolve(writePayload);
+        });
+        await act(async () => {
+          refreshQuoteDeferred.resolve(refreshPayload);
+        });
+      } else {
+        await act(async () => {
+          refreshQuoteDeferred.resolve(refreshPayload);
+        });
+        await act(async () => {
+          writeDeferred.resolve(writePayload);
+        });
+      }
+
+      const expectedLabel =
+        mode === "pin" ? "Quote of the Day" : "Pinned for Today";
+      const expectedPressed = mode === "pin" ? "false" : "true";
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: expectedLabel })
+            .getAttribute("aria-pressed"),
+        ).toBe(expectedPressed);
+      });
+      cleanup();
+    };
+
+    try {
+      await runScenario("pin", "write-first");
+      await runScenario("pin", "refresh-first");
+      await runScenario("clear", "write-first");
+      await runScenario("clear", "refresh-first");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review reports change notice instead of Pinned success when another pin wins a Pin race [criterion:QOTD-1] [criterion:QOTD-RACE-2] [control:daily-quote-review-pin-superseded-toast]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const successSpy = spyOn(toast, "success");
+    const infoSpy = spyOn(toast, "info");
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666613";
+    let pinCall = 0;
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight that loses a Pin race to a Note.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Toast",
+      author: "Author T",
+      attributedTo: "Author T",
+      attributedWork: "Book Toast",
+      provenance: "verified" as const,
+    };
+    const winningNoteQuote = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Winning Concurrent Note",
+      bodyMarkdown: "Won the SQL pin race while Highlight waited for a lock.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      recall: [],
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Toast",
+          author: "Author T",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCall += 1;
+          if (pinCall === 1) {
+            return trpcOk({ quote: winningNoteQuote });
+          }
+          return trpcOk({ quote: highlightQuote });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCall).toBe(1);
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      expect(successSpy).not.toHaveBeenCalledWith(
+        "Pinned as Quote of the Day.",
+      );
+      expect(infoSpy).toHaveBeenCalledWith(
+        "Quote of the Day changed. Updated to the latest pin.",
+      );
+
+      successSpy.mockClear();
+      infoSpy.mockClear();
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCall).toBe(2);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(successSpy).toHaveBeenCalledWith("Pinned as Quote of the Day.");
+      expect(infoSpy).not.toHaveBeenCalled();
+    } finally {
+      successSpy.mockRestore();
+      infoSpy.mockRestore();
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review honors a newer null Refresh over a held Pin response in both delivery orders and sends Pin on next p [criterion:QOTD-RACE-2] [control:daily-quote-review-newer-clear]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+
+    const highlightT1 = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight cleared via REST while Pin response is held.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Clear",
+      author: "Author C",
+      attributedTo: "Author C",
+      attributedWork: "Book Clear",
+      provenance: "verified" as const,
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      recall: [],
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightT1.text,
+          note: null,
+          title: "Book Clear",
+          author: "Author C",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      reflect: [],
+    };
+
+    const runOrder = async (order: "pin-first" | "refresh-first") => {
+      let quoteCalls = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+      const pinDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T09:59:59.000000Z",
+            });
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1) {
+            return pinDeferred.promise;
+          }
+          return trpcOk({
+            quote: {
+              ...highlightT1,
+              pinnedAt: "2026-12-13T10:00:05.000Z",
+            },
+            observedAt: "2026-12-13T10:00:05.000000Z",
+          });
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({
+            cleared: false,
+            observedAt: "2026-12-13T10:00:06.000000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightT1.text);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+      });
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      const pinResponse = trpcOk({
+        quote: highlightT1,
+        observedAt: "2026-12-13T10:00:00.100000Z",
+      });
+      const refreshResponse = trpcOk({
+        quote: null,
+        observedAt: "2026-12-13T10:00:01.200000Z",
+      });
+
+      if (order === "pin-first") {
+        await act(async () => {
+          pinDeferred.resolve(pinResponse);
+        });
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+        await act(async () => {
+          pinDeferred.resolve(pinResponse);
+        });
+      }
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+        expect(clearCalls).toBe(0);
+      });
+      cleanup();
+    };
+
+    try {
+      await runOrder("pin-first");
+      await runOrder("refresh-first");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review does not restore a cleared Note from a held Clear mismatch reload when Refresh observes null in either delivery order [criterion:QOTD-3] [criterion:QOTD-RACE-2] [control:daily-quote-review-stale-mismatch-reload]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666614";
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight replaced before Clear mismatch reload.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Mismatch",
+      author: "Author X",
+      attributedTo: "Author X",
+      attributedWork: "Book Mismatch",
+      provenance: "verified" as const,
+    };
+    const clearedNoteQuote = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:01:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Cleared Recall Note",
+      bodyMarkdown: "Already cleared via REST before Refresh.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Mismatch",
+          author: "Author X",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for cleared Note.",
+          back: "Recall answer for cleared Note.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Cleared Recall Note",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const runOrder = async (order: "reload-first" | "refresh-first") => {
+      let quoteCalls = 0;
+      const reloadDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          if (quoteCalls === 2) {
+            return reloadDeferred.promise;
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          return trpcOk({
+            cleared: false,
+            observedAt: "2026-12-13T10:01:00.200000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(3);
+      });
+
+      const reloadResponse = trpcOk({
+        quote: clearedNoteQuote,
+        observedAt: "2026-12-13T10:01:00.300000Z",
+      });
+      const refreshResponse = trpcOk({
+        quote: null,
+        observedAt: "2026-12-13T10:02:00.400000Z",
+      });
+
+      if (order === "reload-first") {
+        await act(async () => {
+          reloadDeferred.resolve(reloadResponse);
+        });
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+      } else {
+        await act(async () => {
+          refreshDeferred.resolve(refreshResponse);
+        });
+        await act(async () => {
+          reloadDeferred.resolve(reloadResponse);
+        });
+      }
+
+      await user.click(screen.getByRole("tab", { name: /Recall/i }));
+      await screen.findByText("Recall prompt for cleared Note.");
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+      cleanup();
+    };
+
+    try {
+      await runOrder("reload-first");
+      await runOrder("refresh-first");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review dismisses stale Quote of the Day toasts when Refresh supersedes a settled Pin or Clear while keeping valid Pin toasts on stale Refresh [criterion:QOTD-RACE-2] [control:daily-quote-review-stale-toast]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const NOTE_PIN = "66666666-6666-4666-8666-666666666615";
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight for Daily Review stale toast race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Toast",
+      author: "Author T",
+      attributedTo: "Author T",
+      attributedWork: "Book Toast",
+      provenance: "verified" as const,
+    };
+    const newerNoteQuote = {
+      kind: "note" as const,
+      subject: { kind: "note" as const, noteId: NOTE_PIN },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:01:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      title: "Newer Recall Note Superseding Pin Toast",
+      bodyMarkdown: "Pinned via REST before Refresh settled.",
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 1,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Toast",
+          author: "Author T",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [
+        {
+          cardId: CARD_1,
+          subject: { kind: "note", noteId: NOTE_PIN },
+          mode: "qa",
+          front: "Recall prompt for newer Note in stale toast race.",
+          back: "Recall answer for newer Note.",
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          noteTitle: "Newer Recall Note Superseding Pin Toast",
+          dueAt: "2026-12-13T00:00:00.000Z",
+          elapsedDays: 0,
+          scheduledDays: 1,
+          state: 2,
+          lastReviewAt: null,
+          stability: 5,
+          difficulty: 5,
+          reps: 1,
+          lapses: 0,
+        },
+      ],
+      reflect: [],
+    };
+
+    const runCase = async (
+      scenario:
+        | "pin-then-newer-note"
+        | "pin-then-newer-null"
+        | "clear-then-newer-note"
+        | "pin-then-stale-null",
+    ) => {
+      toast.dismiss();
+      let quoteCalls = 0;
+      let writeCalls = 0;
+      const writeDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote:
+                scenario === "clear-then-newer-note" ? highlightQuote : null,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          return refreshDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          writeCalls += 1;
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          writeCalls += 1;
+          return writeDeferred.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(
+        <>
+          <DailyReviewPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(highlightQuote.text);
+      if (scenario === "clear-then-newer-note") {
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Pinned for Today" })
+              .getAttribute("aria-pressed"),
+          ).toBe("true");
+        });
+      }
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(writeCalls).toBe(1);
+      });
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      const readVisibleToastTitles = () =>
+        Array.from(document.querySelectorAll('[data-slot="toast-title"]')).map(
+          (node) => node.textContent ?? "",
+        );
+
+      if (scenario === "pin-then-newer-note") {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: newerNoteQuote,
+              observedAt: "2026-12-13T10:01:00.400000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+          expect(readVisibleToastTitles()).not.toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+      } else if (scenario === "pin-then-newer-null") {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:01:00.400000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+          expect(readVisibleToastTitles()).not.toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+      } else if (scenario === "clear-then-newer-note") {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              cleared: true,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Cleared Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: newerNoteQuote,
+              observedAt: "2026-12-13T10:01:00.400000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).not.toContain(
+            "Cleared Quote of the Day.",
+          );
+        });
+        await user.click(screen.getByRole("tab", { name: /Recall/i }));
+        await screen.findByText(
+          "Recall prompt for newer Note in stale toast race.",
+        );
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      } else {
+        await act(async () => {
+          writeDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:10.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(readVisibleToastTitles()).toContain(
+            "Pinned as Quote of the Day.",
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:05.000000Z",
+            }),
+          );
+        });
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+        expect(readVisibleToastTitles()).toContain(
+          "Pinned as Quote of the Day.",
+        );
+      }
+
+      cleanup();
+      await act(async () => {
+        toast.dismiss();
+      });
+    };
+
+    try {
+      await runCase("pin-then-newer-note");
+      await runCase("pin-then-newer-null");
+      await runCase("clear-then-newer-note");
+      await runCase("pin-then-stale-null");
+    } finally {
+      await act(async () => {
+        toast.dismiss();
+      });
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review honors a newer focus quote result over Refresh in both delivery orders while dropping older focus results and cross-Space focus results [criterion:QOTD-RACE-2] [control:daily-quote-review-focus-refresh-order]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const SPACE_B = "22222222-2222-4222-8222-222222222222";
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Rediscover Highlight for focus versus Refresh observedAt race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book Focus",
+      author: "Author F",
+      attributedTo: "Author F",
+      attributedWork: "Book Focus",
+      provenance: "verified" as const,
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book Focus",
+          author: "Author F",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const runScenario = async (
+      scenario:
+        "refresh-first" | "focus-first" | "stale-focus" | "space-switch",
+    ) => {
+      let spaceCall = 0;
+      let quoteCalls = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+      const focusDeferred = Promise.withResolvers<Response>();
+      const refreshDeferred = Promise.withResolvers<Response>();
+      const spaceBQuoteDeferred = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          spaceCall += 1;
+          const spaceIdForCall =
+            scenario === "space-switch" && spaceCall >= 2 ? SPACE_B : SPACE_A;
+          return trpcOk({
+            id: spaceIdForCall,
+            ownerId: OWNER_A,
+            name: spaceIdForCall === SPACE_A ? "Personal A" : "Personal B",
+            inboxSlug: spaceIdForCall === SPACE_A ? "almetia001" : "almetia002",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls === 1) {
+            return trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          if (quoteCalls === 2) {
+            return focusDeferred.promise;
+          }
+          if (quoteCalls === 3) {
+            return refreshDeferred.promise;
+          }
+          return spaceBQuoteDeferred.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          return trpcOk({
+            quote: {
+              ...highlightQuote,
+              pinnedAt: "2026-12-13T10:00:05.000Z",
+            },
+            observedAt: "2026-12-13T10:00:05.000000Z",
+          });
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return trpcOk({
+            cleared: false,
+            observedAt: "2026-12-13T10:00:06.000000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(quoteCalls).toBe(2);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => {
+        expect(quoteCalls).toBeGreaterThanOrEqual(3);
+      });
+
+      if (scenario === "refresh-first") {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(pinCalls).toBe(1);
+          expect(clearCalls).toBe(0);
+        });
+      } else if (scenario === "focus-first") {
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:03.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(pinCalls).toBe(1);
+          expect(clearCalls).toBe(0);
+        });
+      } else if (scenario === "stale-focus") {
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:02.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:00.500000Z",
+            }),
+          );
+        });
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      } else {
+        await waitFor(() => {
+          expect(quoteCalls).toBe(4);
+        });
+        await act(async () => {
+          refreshDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:01.000000Z",
+            }),
+          );
+          spaceBQuoteDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:02.000000Z",
+            }),
+          );
+        });
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: highlightQuote,
+              observedAt: "2026-12-13T10:00:04.000000Z",
+            }),
+          );
+        });
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      }
+
+      cleanup();
+    };
+
+    try {
+      await runScenario("refresh-first");
+      await runScenario("focus-first");
+      await runScenario("stale-focus");
+      await runScenario("space-switch");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review does not announce Pinned success when Space midnight expires the pin before settlement [criterion:QOTD-1] [criterion:QOTD-4] [control:daily-quote-review-midnight-pin-toast]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const originalDateNow = Date.now;
+    const utcMidnightIso = "2026-12-14T00:00:00.000Z";
+    let nowMs = Date.parse("2026-12-13T23:59:59.500Z");
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T23:59:59.500Z",
+      expiresAt: utcMidnightIso,
+      text: "Highlight pinned right before UTC midnight.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Midnight Book",
+      author: "Author M",
+      attributedTo: "Author M",
+      attributedWork: "Midnight Book",
+      provenance: "verified" as const,
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Midnight Book",
+          author: "Author M",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const readVisibleToastTitles = () =>
+      Array.from(document.querySelectorAll('[data-slot="toast-title"]')).map(
+        (node) => node.textContent ?? "",
+      );
+
+    try {
+      Date.now = () => nowMs;
+
+      const pinDeferred = Promise.withResolvers<Response>();
+      let pinCalls = 0;
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          return trpcOk({
+            quote: null,
+            observedAt: "2026-12-13T23:59:59.100000Z",
+          });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (pinCalls === 1) {
+            return pinDeferred.promise;
+          }
+          return trpcOk({
+            quote: highlightQuote,
+            observedAt: "2026-12-13T23:59:59.900000Z",
+          });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(
+        <>
+          <DailyReviewPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(highlightQuote.text);
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+      });
+
+      nowMs = Date.parse("2026-12-14T00:00:00.250Z");
+      await act(async () => {
+        pinDeferred.resolve(
+          trpcOk({
+            quote: highlightQuote,
+            observedAt: "2026-12-13T23:59:59.600000Z",
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+        expect(readVisibleToastTitles()).toContain(
+          "Quote of the Day expired at midnight. Pin again for today.",
+        );
+      });
+      expect(readVisibleToastTitles()).not.toContain(
+        "Pinned as Quote of the Day.",
+      );
+
+      await user.keyboard("p");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+        expect(readVisibleToastTitles()).toContain(
+          "Pinned as Quote of the Day.",
+        );
+      });
+    } finally {
+      cleanup();
+      await act(async () => {
+        toast.dismiss();
+      });
+      Date.now = originalDateNow;
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
+
+  test("Daily Review applies a newer buffered quote read after a failed second write in both Pin and Clear directions while dropping stale reads [criterion:QOTD-RACE-2] [control:daily-quote-review-second-write-error]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const { toast } = await import("@almetia/ui");
+
+    const initialHighlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for failed second write buffered read race.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book A",
+      author: "Author A",
+      attributedTo: "Author A",
+      attributedWork: "Book A",
+      provenance: "verified" as const,
+    };
+    const rePinnedHighlightQuote = {
+      ...initialHighlightQuote,
+      pinnedAt: "2026-12-13T10:02:00.000Z",
+    };
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: initialHighlightQuote.text,
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    const makeErrorResponse = (message: string) =>
+      new Response(
+        JSON.stringify({
+          error: {
+            json: {
+              message,
+              code: -32603,
+              data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+            },
+          },
+        }),
+        { status: 500, headers: { "content-type": "application/json" } },
+      );
+
+    const runScenario = async (
+      scenario:
+        | "clear-then-failed-pin-focus"
+        | "clear-then-failed-pin-refresh"
+        | "pin-then-failed-clear-focus"
+        | "stale-read-dropped",
+    ) => {
+      let quoteCall = 0;
+      let pinCalls = 0;
+      let clearCalls = 0;
+      const heldRead = Promise.withResolvers<Response>();
+      const secondWrite = Promise.withResolvers<Response>();
+
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCall += 1;
+          if (quoteCall === 1) {
+            return trpcOk({
+              quote:
+                scenario === "pin-then-failed-clear-focus"
+                  ? null
+                  : initialHighlightQuote,
+              observedAt: "2026-12-13T10:00:00.100000Z",
+            });
+          }
+          return heldRead.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          if (scenario === "pin-then-failed-clear-focus" && clearCalls === 1) {
+            return secondWrite.promise;
+          }
+          return trpcOk({
+            cleared: true,
+            observedAt:
+              clearCalls === 1
+                ? "2026-12-13T10:01:00.000000Z"
+                : "2026-12-13T10:04:00.000000Z",
+          });
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          pinCalls += 1;
+          if (scenario === "pin-then-failed-clear-focus") {
+            return trpcOk({
+              quote:
+                pinCalls === 1 ? initialHighlightQuote : rePinnedHighlightQuote,
+              observedAt:
+                pinCalls === 1
+                  ? "2026-12-13T10:01:00.000000Z"
+                  : "2026-12-13T10:04:00.000000Z",
+            });
+          }
+          return secondWrite.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+
+      Reflect.set(globalThis, "fetch", mocked);
+      try {
+        const { default: DailyReviewPage } =
+          await import("@/app/(portal)/review/page");
+        render(<DailyReviewPage />);
+        await screen.findByText(initialHighlightQuote.text);
+
+        if (scenario === "pin-then-failed-clear-focus") {
+          await waitFor(() => {
+            expect(
+              screen
+                .getByRole("button", { name: "Quote of the Day" })
+                .getAttribute("aria-pressed"),
+            ).toBe("false");
+          });
+        } else {
+          await waitFor(() => {
+            expect(
+              screen
+                .getByRole("button", { name: "Pinned for Today" })
+                .getAttribute("aria-pressed"),
+            ).toBe("true");
+          });
+        }
+
+        if (scenario === "clear-then-failed-pin-refresh") {
+          await user.click(screen.getByRole("button", { name: "Refresh" }));
+        } else {
+          await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+          });
+        }
+        await waitFor(() => {
+          expect(quoteCall).toBe(2);
+        });
+
+        await user.keyboard("p");
+        if (scenario === "pin-then-failed-clear-focus") {
+          await waitFor(() => {
+            expect(pinCalls).toBe(1);
+            expect(
+              screen
+                .getByRole("button", { name: "Pinned for Today" })
+                .getAttribute("aria-pressed"),
+            ).toBe("true");
+          });
+        } else {
+          await waitFor(() => {
+            expect(clearCalls).toBe(1);
+            expect(
+              screen
+                .getByRole("button", { name: "Quote of the Day" })
+                .getAttribute("aria-pressed"),
+            ).toBe("false");
+          });
+        }
+
+        await user.keyboard("p");
+        await waitFor(() => {
+          expect(
+            scenario === "pin-then-failed-clear-focus" ? clearCalls : pinCalls,
+          ).toBe(1);
+        });
+
+        await act(async () => {
+          heldRead.resolve(
+            trpcOk(
+              scenario === "pin-then-failed-clear-focus"
+                ? { quote: null, observedAt: "2026-12-13T10:03:00.000000Z" }
+                : scenario === "stale-read-dropped"
+                  ? {
+                      quote: initialHighlightQuote,
+                      observedAt: "2026-12-13T10:00:30.000000Z",
+                    }
+                  : {
+                      quote: rePinnedHighlightQuote,
+                      observedAt: "2026-12-13T10:03:00.000000Z",
+                    },
+            ),
+          );
+        });
+
+        await act(async () => {
+          secondWrite.resolve(makeErrorResponse("Second write failed"));
+        });
+
+        await waitFor(() => {
+          expect(screen.getByRole("alert").textContent).toContain(
+            "Second write failed",
+          );
+        });
+
+        if (scenario === "pin-then-failed-clear-focus") {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+          await user.keyboard("p");
+          await waitFor(() => {
+            expect(pinCalls).toBe(2);
+            expect(clearCalls).toBe(1);
+          });
+        } else if (scenario === "stale-read-dropped") {
+          expect(
+            screen
+              .getByRole("button", { name: "Quote of the Day" })
+              .getAttribute("aria-pressed"),
+          ).toBe("false");
+        } else {
+          expect(
+            screen
+              .getByRole("button", { name: "Pinned for Today" })
+              .getAttribute("aria-pressed"),
+          ).toBe("true");
+          await user.keyboard("p");
+          await waitFor(() => {
+            expect(clearCalls).toBe(2);
+            expect(pinCalls).toBe(1);
+          });
+        }
+      } finally {
+        cleanup();
+        await act(async () => {
+          toast.dismiss();
+        });
+        Reflect.set(globalThis, "fetch", originalFetch);
+      }
+    };
+
+    await runScenario("clear-then-failed-pin-focus");
+    await runScenario("clear-then-failed-pin-refresh");
+    await runScenario("pin-then-failed-clear-focus");
+    await runScenario("stale-read-dropped");
+  });
+
+  test("Daily Review keeps Pin button focusable while busy so repeated Enter during Clear or after failed Pin never triggers Rediscover Continue [criterion:QOTD-RACE-1] [criterion:QOTD-A11Y-1] [control:daily-quote-review-pin-button-enter-focus]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const { toast } = await import("@almetia/ui");
+
+    const highlightQuote = {
+      kind: "highlight" as const,
+      subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight for repeated Enter Pin button focus guard.",
+      note: null,
+      documentId: null,
+      sourceTitle: "Book A",
+      author: "Author A",
+      attributedTo: "Author A",
+      attributedWork: "Book A",
+      provenance: "verified" as const,
+    };
+
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: highlightQuote.text,
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    let clearCalls = 0;
+    let pinCalls = 0;
+    let recordEventCalls = 0;
+    const clearDeferred = Promise.withResolvers<Response>();
+    const firstPinDeferred = Promise.withResolvers<Response>();
+    const secondPinDeferred = Promise.withResolvers<Response>();
+
+    const mocked = async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Personal A",
+          inboxSlug: "almetia001",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(plan);
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({
+          quote: highlightQuote,
+          observedAt: "2026-12-13T10:00:00.100000Z",
+        });
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        clearCalls += 1;
+        return clearDeferred.promise;
+      }
+      if (url.includes("/trpc/today.pinQuote")) {
+        pinCalls += 1;
+        return pinCalls === 1
+          ? firstPinDeferred.promise
+          : secondPinDeferred.promise;
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        recordEventCalls += 1;
+        return trpcOk({ outcomes: [] });
+      }
+      if (url.includes("/trpc/review.listPendingAgentReviews")) {
+        return trpcOk({ items: [] });
+      }
+      return trpcOk({});
+    };
+
+    Reflect.set(globalThis, "fetch", mocked);
+    try {
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+      await screen.findByText(highlightQuote.text);
+
+      const pinnedButton = await screen.findByRole("button", {
+        name: "Pinned for Today",
+      });
+      pinnedButton.focus();
+      expect(document.activeElement).toBe(pinnedButton);
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(clearCalls).toBe(1);
+      });
+
+      const unpinningButton = screen.getByRole("button", {
+        name: "Unpinning...",
+      });
+      expect(unpinningButton.hasAttribute("disabled")).toBe(false);
+      expect(unpinningButton.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(unpinningButton);
+
+      await user.keyboard("{Enter}");
+      expect(clearCalls).toBe(1);
+      expect(recordEventCalls).toBe(0);
+      expect(screen.getByText(highlightQuote.text)).toBeTruthy();
+
+      await act(async () => {
+        clearDeferred.resolve(
+          trpcOk({
+            cleared: true,
+            observedAt: "2026-12-13T10:01:00.000000Z",
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        const unpinnedButton = screen.getByRole("button", {
+          name: "Quote of the Day",
+        });
+        expect(unpinnedButton.getAttribute("aria-pressed")).toBe("false");
+        expect(document.activeElement).toBe(unpinnedButton);
+      });
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(pinCalls).toBe(1);
+      });
+
+      const pinningButton = screen.getByRole("button", {
+        name: "Pinning...",
+      });
+      expect(pinningButton.hasAttribute("disabled")).toBe(false);
+      expect(pinningButton.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(pinningButton);
+
+      await user.keyboard("{Enter}");
+      expect(pinCalls).toBe(1);
+      expect(recordEventCalls).toBe(0);
+
+      await act(async () => {
+        firstPinDeferred.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Pin HTTP 500 during Enter focus test",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Pin HTTP 500 during Enter focus test",
+        );
+        expect(document.activeElement).toBe(
+          screen.getByRole("button", { name: "Quote of the Day" }),
+        );
+      });
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => {
+        expect(pinCalls).toBe(2);
+      });
+      expect(recordEventCalls).toBe(0);
+
+      await act(async () => {
+        secondPinDeferred.resolve(
+          trpcOk({
+            quote: highlightQuote,
+            observedAt: "2026-12-13T10:02:00.000000Z",
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(recordEventCalls).toBe(0);
+    } finally {
+      cleanup();
+      await act(async () => {
+        toast.dismiss();
+      });
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
   });
 });

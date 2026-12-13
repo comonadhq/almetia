@@ -13,7 +13,10 @@ import {
   within,
 } from "./setup";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseNoteReferences } from "@almetia/schemas";
+import {
+  parseNoteReferences,
+  PinTodayQuoteInputSchema,
+} from "@almetia/schemas";
 import { z } from "zod";
 import type { DailyReviewPlan } from "@/lib/api";
 import { safePostAuthPath } from "@/lib/auth/internal-path";
@@ -24,6 +27,9 @@ import {
   resetDefaultOfflineStoreForTests,
 } from "@/lib/offline-store";
 
+const DEFAULT_QUOTE_EXPIRES_AT = new Date(
+  Date.now() + 24 * 60 * 60 * 1000,
+).toISOString();
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const HIGHLIGHT_1 = "33333333-3333-4333-8333-333333333301";
@@ -173,6 +179,9 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
@@ -350,6 +359,9 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
@@ -530,6 +542,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
           ],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
       }
@@ -682,6 +697,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
@@ -871,6 +889,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
           ],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
       }
@@ -1015,6 +1036,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
           ],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
       }
@@ -1074,5 +1098,235 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     expect(drafts[0]?.links).toEqual([
       { toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" },
     ]);
+  });
+
+  test("Daily Review p hotkey pins and toggles off in place, guards double press, stays visible pre/post Recall reveal, and yields in inputs and Select options [criterion:QOTD-1] [criterion:QOTD-RACE-1] [criterion:QOTD-A11Y-1] [criterion:QOTD-A11Y-2] [control:daily-quote-review-hotkeys]", async () => {
+    const user = userEvent.setup();
+    const pinnedSubjects: unknown[] = [];
+    let clearCalls = 0;
+    let recordEventCalls = 0;
+    let deferredPin: ReturnType<typeof Promise.withResolvers<Response>> | null =
+      null;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Personal",
+          inboxSlug: "almetia001",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makeMultiItemPlan());
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({
+          projects: [
+            {
+              id: PROJECT_1,
+              spaceId: SPACE_A,
+              name: "Memory Science",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              documentCount: 0,
+              highlightCount: 2,
+              noteCount: 0,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-11-01T00:00:00.000Z",
+              updatedAt: "2026-11-01T00:00:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
+      if (url.includes("/trpc/today.pinQuote")) {
+        const input = readTrpcInput(url, init);
+        pinnedSubjects.push(input);
+        if (deferredPin !== null) {
+          return deferredPin.promise;
+        }
+        const parsed = PinTodayQuoteInputSchema.parse(input);
+        if (parsed.subject.kind === "note") {
+          return trpcOk({
+            quote: {
+              kind: "note",
+              subject: parsed.subject,
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+              title: "Pinned Note",
+              bodyMarkdown: "Body",
+            },
+          });
+        }
+        return trpcOk({
+          quote: {
+            kind: "highlight",
+            subject: parsed.subject,
+            pinnedDate: "2026-12-13",
+            pinnedAt: "2026-12-13T10:00:00.000Z",
+            expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+            text: "Spaced retrieval builds durable memory traces.",
+            note: "Chapter 2.",
+            documentId: null,
+            sourceTitle: "Make It Stick",
+            author: "Brown et al.",
+            attributedTo: "Brown et al.",
+            attributedWork: "Make It Stick",
+            provenance: "verified",
+          },
+        });
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        clearCalls += 1;
+        return trpcOk({ cleared: true });
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        recordEventCalls += 1;
+        return trpcOk({ accepted: [], duplicates: [] });
+      }
+      if (url.includes("/trpc/review.listPendingAgentReviews")) {
+        return trpcOk({ items: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { default: DailyReviewPage } =
+      await import("@/app/(portal)/review/page");
+    render(<DailyReviewPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    const pinBtn = screen.getByRole("button", { name: "Quote of the Day" });
+    expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(pinBtn.getAttribute("aria-keyshortcuts")).toBe("P");
+
+    deferredPin = Promise.withResolvers<Response>();
+    fireEvent.keyDown(document.body, { key: "p", code: "KeyP" });
+    fireEvent.keyDown(document.body, { key: "p", code: "KeyP" });
+    await waitFor(() => {
+      expect(pinnedSubjects).toHaveLength(1);
+    });
+    expect(pinnedSubjects[0]).toEqual({
+      subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+    });
+
+    deferredPin.resolve(
+      trpcOk({
+        quote: {
+          kind: "highlight",
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          pinnedDate: "2026-12-13",
+          pinnedAt: "2026-12-13T10:00:00.000Z",
+          expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+          text: "Spaced retrieval builds durable memory traces.",
+          note: "Chapter 2.",
+          documentId: null,
+          sourceTitle: "Make It Stick",
+          author: "Brown et al.",
+          attributedTo: "Brown et al.",
+          attributedWork: "Make It Stick",
+          provenance: "verified",
+        },
+      }),
+    );
+    deferredPin = null;
+
+    const pinnedBtn = await screen.findByRole("button", {
+      name: "Pinned for Today",
+    });
+    expect(pinnedBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(recordEventCalls).toBe(0);
+    expect(
+      screen.getByText("Spaced retrieval builds durable memory traces."),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(document.body, { key: "p", code: "KeyP" });
+    await waitFor(() => {
+      expect(clearCalls).toBe(1);
+    });
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Quote of the Day" })
+          .getAttribute("aria-pressed"),
+      ).toBe("false");
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+    expect(
+      screen.getByRole("button", { name: "Quote of the Day" }),
+    ).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: /Reveal Answer/i }));
+    await screen.findByRole("button", { name: /Good/i });
+    const postRevealPin = screen.getByRole("button", {
+      name: "Quote of the Day",
+    });
+    await user.click(postRevealPin);
+    await screen.findByRole("button", { name: "Pinned for Today" });
+    expect(pinnedSubjects).toHaveLength(2);
+    expect(recordEventCalls).toBe(0);
+
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    const titleInput = await screen.findByLabelText("Reflection Note title");
+    await user.click(titleInput);
+    fireEvent.keyDown(titleInput, { key: "p", code: "KeyP" });
+    const answerBox = screen.getByRole("textbox", {
+      name: "Reflection answer",
+    });
+    await user.click(answerBox);
+    fireEvent.keyDown(answerBox, { key: "p", code: "KeyP" });
+
+    const projectTrigger = screen.getByRole("combobox", {
+      name: /Project scope/i,
+    });
+    await user.click(projectTrigger);
+    const projectOption = await screen.findByRole("option", {
+      name: "Memory Science",
+    });
+    await act(async () => {
+      projectTrigger.focus();
+    });
+    expect(projectTrigger.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(projectTrigger, { key: "p", code: "KeyP" });
+    expect(pinnedSubjects).toHaveLength(2);
+    expect(clearCalls).toBe(1);
+
+    await act(async () => {
+      projectOption.focus();
+    });
+    fireEvent.keyDown(projectOption, { key: "p", code: "KeyP" });
+
+    expect(pinnedSubjects).toHaveLength(2);
+    expect(clearCalls).toBe(1);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(projectTrigger.getAttribute("aria-expanded")).toBe("false");
+    });
+    await act(async () => {
+      document.body.focus();
+    });
+    fireEvent.keyDown(document.body, { key: "p", code: "KeyP" });
+    await waitFor(() => {
+      expect(pinnedSubjects.length + clearCalls).toBe(4);
+    });
   });
 });

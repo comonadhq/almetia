@@ -283,6 +283,7 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
       if (url.includes("/trpc/today.summary")) {
         return trpcOk({
           generatedAt: "2026-12-02T00:00:00.000Z",
+          quoteOfTheDay: null,
           review: {
             seed: 20261202,
             totalDueRecall: 0,

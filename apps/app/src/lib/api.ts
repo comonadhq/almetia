@@ -19,6 +19,9 @@ import {
   type CaptureProvider,
   type CaptureUploadProvider,
   CaptureUploadSummarySchema,
+  type ClearTodayQuoteInput,
+  type ClearTodayQuoteResult,
+  ClearTodayQuoteResultSchema,
   type ClientEventId,
   ClientEventIdSchema,
   type DigestChannel,
@@ -59,6 +62,7 @@ import {
   LearningEnrolmentStatusSchema,
   type LearningListEnrolmentsInput,
   type LearningSetEnrolmentInput,
+  type LearningSubject,
   LearningSubjectSchema,
   type ListPendingAgentReviewsInput,
   type MediaResolveResult,
@@ -100,6 +104,9 @@ import {
   TelegramStatusSchema,
   type TelegramUnlinkResult,
   TelegramUnlinkResultSchema,
+  type TodayQuote,
+  type TodayQuoteResult,
+  TodayQuoteResultSchema,
   type TodaySummary,
   TodaySummarySchema,
   type TriageState,
@@ -899,6 +906,37 @@ export function fetchTodaySummary(
 ): Promise<TodaySummary> {
   return runTrpc(() => client.trpc.today.summary.query({}), TodaySummarySchema);
 }
+
+export function fetchTodayQuote(
+  client: AlmetiaApiClient,
+): Promise<TodayQuoteResult> {
+  return runTrpc(
+    () => client.trpc.today.quote.query({}),
+    TodayQuoteResultSchema,
+  );
+}
+
+export function pinTodayQuote(
+  client: AlmetiaApiClient,
+  subject: LearningSubject,
+): Promise<TodayQuoteResult> {
+  return runTrpc(
+    () => client.trpc.today.pinQuote.mutate({ subject }),
+    TodayQuoteResultSchema,
+  );
+}
+
+export function clearTodayQuote(
+  client: AlmetiaApiClient,
+  input: ClearTodayQuoteInput = {},
+): Promise<ClearTodayQuoteResult> {
+  return runTrpc(
+    () => client.trpc.today.clearQuote.mutate(input),
+    ClearTodayQuoteResultSchema,
+  );
+}
+
+export type { ClearTodayQuoteResult, TodayQuote, TodayQuoteResult };
 
 export function getDocumentDetail(
   client: AlmetiaApiClient,

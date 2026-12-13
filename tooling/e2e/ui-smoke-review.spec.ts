@@ -556,4 +556,286 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
       }
     },
   );
+
+  smokeTest(
+    "seeded user pins a Quote of the Day on Daily Review, views and replaces it on Today, and clears it with focus recovery in light and dark at 1440px and 375px with 0 axe errors and 0 /v1 calls [criterion:QOTD-1] [criterion:QOTD-2] [criterion:QOTD-3] [criterion:QOTD-A11Y-1] [criterion:QOTD-A11Y-3] [criterion:QOTD-UI-1] [control:daily-quote-e2e]",
+    async ({ page }) => {
+      const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const email = `ui-smoke-qotd-${unique}@almetia.test`;
+      const adminHeaders = {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        "content-type": "application/json",
+      };
+
+      const createRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/users`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ email, email_confirm: true }),
+      });
+      expect(createRes.ok).toBe(true);
+      const created = AdminUserResponseSchema.parse(await createRes.json());
+
+      try {
+        await mirrorSeededUser(created.id, email);
+        const seedHash = await generateMagicLinkHash(email);
+        const verifyRes = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ type: "magiclink", token_hash: seedHash }),
+        });
+        expect(verifyRes.ok).toBe(true);
+        const verified = VerifyTokenResponseSchema.parse(
+          await verifyRes.json(),
+        );
+        const apiHeaders = {
+          authorization: `Bearer ${verified.access_token}`,
+          "content-type": "application/json",
+        };
+
+        const highlightText =
+          "Simplicity is a great virtue, but it requires hard work to achieve it and education to appreciate it.";
+        const highlightNote =
+          "Keep this principle top of mind during architecture reviews.";
+        const hlRes = await fetch(`${API_BASE_URL}/v1/highlights/standalone`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            text: highlightText,
+            note: highlightNote,
+            provenance: "verified",
+            attributedTo: "Edsger W. Dijkstra",
+            attributedWork: "On the nature of Computing Science",
+          }),
+        });
+        expect(hlRes.ok).toBe(true);
+        const savedHighlight = StandaloneHighlightResponseSchema.parse(
+          await hlRes.json(),
+        ).highlight;
+
+        const enrolRes = await fetch(`${API_BASE_URL}/v1/learning/enrolment`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            subject: { kind: "highlight", highlightId: savedHighlight.id },
+            status: "active",
+          }),
+        });
+        expect(enrolRes.ok).toBe(true);
+
+        const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+        if (screenshotDir !== undefined) {
+          mkdirSync(screenshotDir, { recursive: true });
+        }
+
+        const trpcRequests: string[] = [];
+        const v1Requests: string[] = [];
+        page.on("request", (req) => {
+          const pathname = new URL(req.url()).pathname;
+          if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+          if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+        });
+
+        await signInPortal(page, email);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.goto("/review", { waitUntil: "networkidle" });
+
+        await expect(page.getByText(highlightText)).toBeVisible();
+        const pinButton = page.getByRole("button", {
+          name: /Quote of the Day/i,
+        });
+        await expect(pinButton).toBeVisible();
+        await expect(pinButton).toHaveAttribute("aria-pressed", "false");
+
+        await page.keyboard.press("p");
+        const pinnedButton = page.getByRole("button", {
+          name: /Pinned for Today/i,
+        });
+        await expect(pinnedButton).toBeVisible();
+        await expect(pinnedButton).toHaveAttribute("aria-pressed", "true");
+        await expect(page.getByText(highlightText)).toBeVisible();
+
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(page, theme);
+          for (const vp of [
+            { width: 1440, height: 900 },
+            { width: 375, height: 812 },
+          ] as const) {
+            const violations = await applyViewportAndCheck(page, {
+              viewport: vp,
+              screenshotPath:
+                screenshotDir !== undefined
+                  ? join(screenshotDir, `qotd-review-${theme}-${vp.width}.png`)
+                  : undefined,
+            });
+            expect(
+              violations,
+              `Serious axe issues on /review Quote of the Day (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
+            ).toEqual([]);
+            if (vp.width <= 375) {
+              const overflow = await page.evaluate(
+                () =>
+                  document.documentElement.scrollWidth -
+                  document.documentElement.clientWidth,
+              );
+              expect(overflow).toBeLessThanOrEqual(1);
+            }
+          }
+        }
+
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await applyTheme(page, "light");
+        await page.goto("/", { waitUntil: "networkidle" });
+
+        const quoteSection = page.getByRole("region", {
+          name: "Quote of the Day",
+        });
+        const quoteHeading = page.getByRole("heading", {
+          name: "Quote of the Day",
+        });
+        const dueHeading = page.getByRole("heading", {
+          name: "Due for Review",
+        });
+        await expect(quoteSection).toBeVisible();
+        await expect(quoteHeading).toBeVisible();
+        await expect(dueHeading).toBeVisible();
+        await expect(quoteSection.getByText(highlightText)).toBeVisible();
+        await expect(quoteSection.getByText(highlightNote)).toBeVisible();
+        await expect(
+          quoteSection.getByText(
+            "On the nature of Computing Science · Edsger W. Dijkstra",
+          ),
+        ).toBeVisible();
+        await expect(
+          quoteSection.getByRole("link", { name: "Open Highlight" }),
+        ).toHaveAttribute(
+          "href",
+          `/highlights?edit=${encodeURIComponent(savedHighlight.id)}`,
+        );
+
+        const quoteBox = await quoteHeading.boundingBox();
+        const dueBox = await dueHeading.boundingBox();
+        expect(quoteBox).not.toBeNull();
+        expect(dueBox).not.toBeNull();
+        if (quoteBox !== null && dueBox !== null) {
+          expect(quoteBox.y).toBeLessThan(dueBox.y);
+        }
+
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(page, theme);
+          for (const vp of [
+            { width: 1440, height: 900 },
+            { width: 375, height: 812 },
+          ] as const) {
+            const violations = await applyViewportAndCheck(page, {
+              viewport: vp,
+              screenshotPath:
+                screenshotDir !== undefined
+                  ? join(screenshotDir, `qotd-today-${theme}-${vp.width}.png`)
+                  : undefined,
+            });
+            expect(
+              violations,
+              `Serious axe issues on Today Quote of the Day (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
+            ).toEqual([]);
+            if (vp.width <= 375) {
+              const overflow = await page.evaluate(
+                () =>
+                  document.documentElement.scrollWidth -
+                  document.documentElement.clientWidth,
+              );
+              expect(overflow).toBeLessThanOrEqual(1);
+            }
+          }
+        }
+
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await applyTheme(page, "light");
+        await page.reload({ waitUntil: "networkidle" });
+        await expect(quoteHeading).toBeVisible();
+        await expect(quoteSection.getByText(highlightText)).toBeVisible();
+
+        const noteRes = await fetch(`${API_BASE_URL}/v1/notes/create`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            title: "Attention as Generosity",
+            slug: `attention-as-generosity-${unique}`,
+            bodyMarkdown:
+              "Attention without distraction turns reading into durable understanding.",
+          }),
+        });
+        expect(noteRes.ok).toBe(true);
+        const savedNote = NoteCreateResponseSchema.parse(
+          await noteRes.json(),
+        ).note;
+
+        const recallCardRes = await fetch(`${API_BASE_URL}/v1/recall/cards`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            subject: { kind: "note", noteId: savedNote.id },
+            mode: "cloze",
+            front:
+              "{{c1::Attention without distraction}} turns reading into durable understanding.",
+            back: "Attention without distraction",
+          }),
+        });
+        expect(recallCardRes.ok).toBe(true);
+
+        await page.goto("/review", { waitUntil: "networkidle" });
+        await page.getByRole("tab", { name: /Recall/i }).click();
+        await expect(
+          page.getByRole("button", { name: "Reveal Answer" }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: /Quote of the Day/i }),
+        ).toBeVisible();
+        await page.getByRole("button", { name: "Reveal Answer" }).click();
+        const postRevealPin = page.getByRole("button", {
+          name: /Quote of the Day/i,
+        });
+        await expect(postRevealPin).toBeVisible();
+        await postRevealPin.click();
+        await expect(
+          page.getByRole("button", { name: /Pinned for Today/i }),
+        ).toHaveAttribute("aria-pressed", "true");
+
+        await page.goto("/", { waitUntil: "networkidle" });
+        await expect(quoteHeading).toBeVisible();
+        await expect(
+          quoteSection.getByText("Attention as Generosity"),
+        ).toBeVisible();
+        await expect(
+          quoteSection.getByText(
+            "Attention without distraction turns reading into durable understanding.",
+          ),
+        ).toBeVisible();
+        await expect(quoteSection.getByText(highlightText)).toBeHidden();
+        await expect(
+          quoteSection.getByRole("link", { name: "Open Evergreen Note" }),
+        ).toHaveAttribute("href", `/notes/${encodeURIComponent(savedNote.id)}`);
+
+        await page
+          .getByRole("button", { name: "Clear Quote of the Day" })
+          .click();
+        await expect(quoteHeading).toBeHidden();
+        await expect(dueHeading).toBeFocused();
+
+        await page.reload({ waitUntil: "networkidle" });
+        await expect(quoteHeading).toBeHidden();
+
+        expect(trpcRequests).toContain("/trpc/today.pinQuote");
+        expect(trpcRequests).toContain("/trpc/today.quote");
+        expect(trpcRequests).toContain("/trpc/today.clearQuote");
+        expect(trpcRequests).toContain("/trpc/today.summary");
+        expect(v1Requests).toEqual([]);
+      } finally {
+        await deleteSeededUser(created.id);
+      }
+    },
+  );
 });

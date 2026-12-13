@@ -14,17 +14,26 @@ import {
 import { ArrowRight, BookOpen, SkipForward } from "lucide-react";
 import type { DailyReviewRediscoverItem } from "@/lib/api";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
+import { ReviewPinQuoteButton } from "./pin-quote-button";
 
 export function RediscoverCard({
   item,
   remaining,
   submitting,
+  quotePinned = false,
+  quotePinBusy = false,
+  quotePinDisabled = false,
+  onToggleQuotePin,
   onContinue,
   onSkip,
 }: {
   readonly item: DailyReviewRediscoverItem;
   readonly remaining: number;
   readonly submitting: boolean;
+  readonly quotePinned?: boolean;
+  readonly quotePinBusy?: boolean;
+  readonly quotePinDisabled?: boolean;
+  readonly onToggleQuotePin?: () => void;
   readonly onContinue: () => void;
   readonly onSkip: () => void;
 }) {
@@ -46,9 +55,19 @@ export function RediscoverCard({
             <BookOpen className="size-3" aria-hidden="true" />
             <span>Rediscover</span>
           </Badge>
-          <span className="text-xs text-muted-foreground">
-            {remaining} remaining in session
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {onToggleQuotePin !== undefined ? (
+              <ReviewPinQuoteButton
+                pinned={quotePinned}
+                busy={quotePinBusy}
+                disabled={quotePinDisabled}
+                onToggle={onToggleQuotePin}
+              />
+            ) : null}
+            <span className="text-xs text-muted-foreground">
+              {remaining} remaining in session
+            </span>
+          </div>
         </div>
         <CardTitle
           level={2}

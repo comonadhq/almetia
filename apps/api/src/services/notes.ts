@@ -9,6 +9,7 @@ import {
   recallCards,
 } from "@almetia/db";
 import { embedTextsWithFallback } from "@almetia/domain-ai";
+import { clearDailyQuoteForSubject } from "./daily-quote";
 import {
   collectUniqueNoteLinks,
   extractBacklinkExcerpt,
@@ -1267,6 +1268,11 @@ export async function deleteNoteById(
     .update(notes)
     .set({ deletedAt: now })
     .where(and(eq(notes.spaceId, spaceId), eq(notes.id, existing.id)));
+
+  await clearDailyQuoteForSubject(tx, spaceId, {
+    kind: "note",
+    noteId: existing.id,
+  });
 
   return {
     kind: "ok",

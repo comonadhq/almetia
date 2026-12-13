@@ -1,13 +1,17 @@
 "use client";
 
-import type {
-  BillingStatus,
-  CaptureEventSummary,
-  ReviewEventInput,
-  TodayDocument,
-  TodayHighlight,
-  TodayProject,
-  WeeklyLoopMetrics,
+import {
+  type BillingStatus,
+  type CaptureEventSummary,
+  compareQuoteObservedAt,
+  isSameLearningSubject,
+  isTodayQuoteExpired,
+  type ReviewEventInput,
+  type TodayDocument,
+  type TodayHighlight,
+  type TodayProject,
+  type TodayQuote,
+  type WeeklyLoopMetrics,
 } from "@almetia/schemas";
 import {
   Badge,
@@ -24,6 +28,7 @@ import {
   ProgressIndicator,
   ProgressTrack,
   Skeleton,
+  toast,
 } from "@almetia/ui";
 import {
   ArrowRight,
@@ -36,15 +41,24 @@ import {
   Sparkles,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { LapsedSpaceBanner } from "@/components/settings/billing-card";
+import { QuoteOfTheDayCard } from "@/components/today/quote-of-the-day-card";
 import {
+  clearTodayQuote,
   createApiClient,
   fetchBillingStatus,
+  fetchTodayQuote,
   fetchTodaySummary,
   fetchWeeklyLoopMetrics,
   updateSpaceSettings,
@@ -112,8 +126,10 @@ function TodayLoadingSkeleton() {
 
 function DueReviewSection({
   review,
+  headingRef,
 }: {
   readonly review: TodayViewModel["review"];
+  readonly headingRef?: RefObject<HTMLHeadingElement | null>;
 }) {
   return (
     <section
@@ -124,7 +140,9 @@ function DueReviewSection({
         <div className="flex items-center gap-2">
           <h2
             id="today-review-heading"
-            className="text-base font-semibold tracking-tight text-foreground"
+            ref={headingRef}
+            tabIndex={-1}
+            className="text-base font-semibold tracking-tight text-foreground focus:outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
           >
             Due for Review
           </h2>
@@ -656,6 +674,232 @@ async function readQueuedOfflineReviewEvents(): Promise<{
   }
 }
 
+const QUOTE_MIDNIGHT_MAX_STEP_MS = 60_000;
+const QUOTE_SKEW_RECHECK_DELAY_MS = 5_000;
+
+type TodayQuoteFocusTarget =
+  | { readonly kind: "clear" }
+  | { readonly kind: "source" }
+  | {
+      readonly kind: "content-link";
+      readonly href: string | null;
+      readonly index: number;
+    };
+
+type PendingQuoteRefreshFocus =
+  | {
+      readonly kind: "restore-quote";
+      readonly target: TodayQuoteFocusTarget;
+    }
+  | { readonly kind: "review-heading" };
+
+function readQuoteFocusTarget(): TodayQuoteFocusTarget | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) {
+    return null;
+  }
+  const quoteSection = active.closest(
+    '[aria-labelledby="today-quote-heading"]',
+  );
+  if (quoteSection === null) {
+    return null;
+  }
+  if (active.getAttribute("data-quote-action") === "source") {
+    return { kind: "source" };
+  }
+  if (active.getAttribute("data-quote-action") === "clear") {
+    return { kind: "clear" };
+  }
+  const anchor = active.closest("a");
+  if (anchor instanceof HTMLAnchorElement && quoteSection.contains(anchor)) {
+    const contentLinks = Array.from(
+      quoteSection.querySelectorAll<HTMLAnchorElement>(
+        'a:not([data-quote-action="source"])',
+      ),
+    );
+    const index = contentLinks.indexOf(anchor);
+    if (index >= 0) {
+      return {
+        kind: "content-link",
+        href: anchor.getAttribute("href"),
+        index,
+      };
+    }
+  }
+  return { kind: "clear" };
+}
+
+function findQuoteFocusTargetElement(
+  target: TodayQuoteFocusTarget,
+): HTMLElement | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const quoteSection = document.querySelector<HTMLElement>(
+    '[aria-labelledby="today-quote-heading"]',
+  );
+  if (quoteSection === null) {
+    return null;
+  }
+  switch (target.kind) {
+    case "clear":
+      return quoteSection.querySelector<HTMLElement>(
+        '[data-quote-action="clear"]',
+      );
+    case "source":
+      return quoteSection.querySelector<HTMLElement>(
+        '[data-quote-action="source"]',
+      );
+    case "content-link": {
+      const contentLinks = Array.from(
+        quoteSection.querySelectorAll<HTMLAnchorElement>(
+          'a:not([data-quote-action="source"])',
+        ),
+      );
+      const atIndex = contentLinks[target.index];
+      if (
+        atIndex !== undefined &&
+        (target.href === null || atIndex.getAttribute("href") === target.href)
+      ) {
+        return atIndex;
+      }
+      if (target.href !== null) {
+        const byHref = contentLinks.find(
+          (link) => link.getAttribute("href") === target.href,
+        );
+        if (byHref !== undefined) {
+          return byHref;
+        }
+      }
+      return quoteSection.querySelector<HTMLElement>(
+        '[data-quote-action="clear"]',
+      );
+    }
+    default: {
+      const unhandled: never = target;
+      return unhandled;
+    }
+  }
+}
+
+function isFocusInsideQuoteSection(): boolean {
+  return readQuoteFocusTarget() !== null;
+}
+
+function isFocusLostToDocument(): boolean {
+  if (typeof document === "undefined") {
+    return true;
+  }
+  const active = document.activeElement;
+  return (
+    active === null ||
+    !active.isConnected ||
+    active === document.body ||
+    active === document.documentElement ||
+    (active instanceof HTMLButtonElement && active.disabled)
+  );
+}
+
+type TodayQuoteOverride =
+  | {
+      readonly kind: "cleared";
+      readonly epoch: number;
+      readonly clearedTarget: TodayQuote;
+      readonly observedAt: string | undefined;
+    }
+  | {
+      readonly kind: "reloaded";
+      readonly epoch: number;
+      readonly quote: TodayQuote | null;
+      readonly clearedTarget: TodayQuote;
+      readonly observedAt: string | undefined;
+    }
+  | {
+      readonly kind: "expired";
+      readonly epoch: number;
+      readonly expiredQuote: TodayQuote;
+      readonly observedAt: undefined;
+    };
+
+type LatestTodaySummaryView =
+  | { readonly kind: "loading" }
+  | { readonly kind: "error" }
+  | { readonly kind: "ready"; readonly quote: TodayQuote | null };
+
+function isSameActiveTodayQuote(
+  left: TodayQuote | null,
+  right: TodayQuote | null,
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    isSameLearningSubject(left.subject, right.subject) &&
+    left.pinnedDate === right.pinnedDate &&
+    left.pinnedAt === right.pinnedAt
+  );
+}
+
+function isQuoteNewerThanClearedTarget(
+  candidate: TodayQuote,
+  clearedTarget: TodayQuote,
+): boolean {
+  if (isSameActiveTodayQuote(candidate, clearedTarget)) {
+    return false;
+  }
+  const candidateMs = Date.parse(candidate.pinnedAt);
+  const targetMs = Date.parse(clearedTarget.pinnedAt);
+  if (Number.isFinite(candidateMs) && Number.isFinite(targetMs)) {
+    return candidateMs >= targetMs;
+  }
+  return true;
+}
+
+function isQuoteNewerThanOverride(
+  candidate: TodayQuote | null,
+  candidateObservedAt: string | undefined,
+  override: TodayQuoteOverride,
+): boolean {
+  const observedCmp = compareQuoteObservedAt(
+    candidateObservedAt,
+    override.observedAt,
+  );
+  if (observedCmp !== null) {
+    return observedCmp > 0;
+  }
+  if (candidate === null) {
+    return false;
+  }
+  switch (override.kind) {
+    case "cleared":
+      return isQuoteNewerThanClearedTarget(candidate, override.clearedTarget);
+    case "expired":
+      return isQuoteNewerThanClearedTarget(candidate, override.expiredQuote);
+    case "reloaded": {
+      if (override.quote === null) {
+        return isQuoteNewerThanClearedTarget(candidate, override.clearedTarget);
+      }
+      if (isSameActiveTodayQuote(candidate, override.quote)) {
+        return false;
+      }
+      const candidateMs = Date.parse(candidate.pinnedAt);
+      const overrideMs = Date.parse(override.quote.pinnedAt);
+      return (
+        Number.isFinite(candidateMs) &&
+        Number.isFinite(overrideMs) &&
+        candidateMs > overrideMs
+      );
+    }
+    default: {
+      const unhandled: never = override;
+      return unhandled;
+    }
+  }
+}
+
 export default function TodayPage() {
   const [summaryState, setSummaryState] = useState<TodayLoadState>({
     kind: "loading",
@@ -671,6 +915,291 @@ export default function TodayPage() {
   const summarySeqRef = useRef(0);
   const onboardingSeqRef = useRef(0);
   const offlineQueueReadDepthRef = useRef(0);
+  const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const clearingQuoteRef = useRef(false);
+  const quoteScopeEpochRef = useRef(0);
+  const quoteClearEpochRef = useRef(0);
+  const quoteRecheckSeqRef = useRef(0);
+  const quoteRecheckInFlightRef = useRef(false);
+  const serverSkewExpiresAtRef = useRef<string | null>(null);
+  const [serverSkewExpiresAt, setServerSkewExpiresAt] = useState<string | null>(
+    null,
+  );
+  const [quoteClockTick, setQuoteClockTick] = useState(0);
+  const latestSummaryViewRef = useRef<LatestTodaySummaryView>({
+    kind: "loading",
+  });
+  const lastQuoteOverrideRef = useRef<TodayQuoteOverride | null>(null);
+  const lastAppliedQuoteObservedAtRef = useRef<string | undefined>(undefined);
+  const lastAppliedQuoteRef = useRef<TodayQuote | null>(null);
+  const bufferedQuoteRecheckRef = useRef<{
+    readonly scopeEpoch: number;
+    readonly quote: TodayQuote | null;
+    readonly observedAt: string | undefined;
+    readonly startedAtMs: number;
+  } | null>(null);
+  const quoteToastRef = useRef<{
+    readonly id: string;
+    readonly kind: "success" | "info" | "error";
+  } | null>(null);
+  const lastClearErrorRef = useRef<{
+    readonly epoch: number;
+    readonly targetQuote: TodayQuote;
+  } | null>(null);
+  const pendingClearFocusRef = useRef(false);
+  const loadingQuoteFocusTargetRef = useRef<TodayQuoteFocusTarget | null>(null);
+  const pendingQuoteRefreshFocusRef = useRef<PendingQuoteRefreshFocus | null>(
+    null,
+  );
+  const [clearingQuote, setClearingQuote] = useState(false);
+  const [quoteClearError, setQuoteClearError] = useState<string | null>(null);
+  const [quoteStatusMessage, setQuoteStatusMessage] = useState<string | null>(
+    null,
+  );
+
+  const dismissQuoteToast = useCallback(() => {
+    if (quoteToastRef.current !== null) {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const dismissQuoteErrorToast = useCallback(() => {
+    if (quoteToastRef.current?.kind === "error") {
+      toast.dismiss(quoteToastRef.current.id);
+      quoteToastRef.current = null;
+    }
+  }, []);
+
+  const showQuoteToast = useCallback(
+    (kind: "success" | "info" | "error", message: string) => {
+      dismissQuoteToast();
+      switch (kind) {
+        case "success":
+          quoteToastRef.current = { id: toast.success(message), kind };
+          break;
+        case "info":
+          quoteToastRef.current = { id: toast.info(message), kind };
+          break;
+        case "error":
+          quoteToastRef.current = { id: toast.error(message), kind };
+          break;
+        default: {
+          const unhandled: never = kind;
+          return unhandled;
+        }
+      }
+    },
+    [dismissQuoteToast],
+  );
+
+  const recordServerQuoteClockSkew = useCallback(
+    (quote: TodayQuote | null, startedAtMs: number) => {
+      if (quote !== null && isTodayQuoteExpired(quote, startedAtMs)) {
+        serverSkewExpiresAtRef.current = quote.expiresAt;
+        setServerSkewExpiresAt(quote.expiresAt);
+      } else if (quote === null || !isTodayQuoteExpired(quote, Date.now())) {
+        serverSkewExpiresAtRef.current = null;
+        setServerSkewExpiresAt(null);
+      }
+    },
+    [],
+  );
+
+  const shouldMoveFocusToReviewHeading = useCallback(
+    () => isFocusInsideQuoteSection() || isFocusLostToDocument(),
+    [],
+  );
+
+  const scheduleClearFocusReturn = useCallback(() => {
+    if (!shouldMoveFocusToReviewHeading()) {
+      pendingClearFocusRef.current = false;
+      return;
+    }
+    pendingClearFocusRef.current = true;
+    queueMicrotask(() => {
+      if (
+        mountedRef.current &&
+        pendingClearFocusRef.current &&
+        reviewHeadingRef.current !== null
+      ) {
+        pendingClearFocusRef.current = false;
+        if (shouldMoveFocusToReviewHeading()) {
+          reviewHeadingRef.current.focus();
+        }
+      }
+    });
+  }, [shouldMoveFocusToReviewHeading]);
+
+  const moveFocusToReviewHeadingIfQuoteFocused = useCallback(() => {
+    if (!isFocusInsideQuoteSection()) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (
+        mountedRef.current &&
+        reviewHeadingRef.current !== null &&
+        shouldMoveFocusToReviewHeading()
+      ) {
+        reviewHeadingRef.current.focus();
+      }
+    });
+  }, [shouldMoveFocusToReviewHeading]);
+
+  const expireLocalQuote = useCallback(
+    (expectedExpiresAt: string) => {
+      const currentView = latestSummaryViewRef.current;
+      if (
+        currentView.kind !== "ready" ||
+        currentView.quote === null ||
+        currentView.quote.expiresAt !== expectedExpiresAt
+      ) {
+        return false;
+      }
+      const expiredQuote = currentView.quote;
+      moveFocusToReviewHeadingIfQuoteFocused();
+      const expiredEpoch = ++quoteClearEpochRef.current;
+      lastQuoteOverrideRef.current = {
+        kind: "expired",
+        epoch: expiredEpoch,
+        expiredQuote,
+        observedAt: undefined,
+      };
+      latestSummaryViewRef.current = { kind: "ready", quote: null };
+      lastAppliedQuoteRef.current = null;
+      lastClearErrorRef.current = null;
+      dismissQuoteToast();
+      setQuoteClearError(null);
+      setQuoteStatusMessage(null);
+      setSummaryState((prev) =>
+        prev.kind === "ready" &&
+        prev.data.quoteOfTheDay?.expiresAt === expectedExpiresAt
+          ? {
+              ...prev,
+              data: { ...prev.data, quoteOfTheDay: null },
+            }
+          : prev,
+      );
+      return true;
+    },
+    [dismissQuoteToast, moveFocusToReviewHeadingIfQuoteFocused],
+  );
+
+  const recheckTodayQuote = useCallback(async () => {
+    if (
+      clearingQuoteRef.current ||
+      quoteRecheckInFlightRef.current ||
+      latestSummaryViewRef.current.kind !== "ready" ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    ) {
+      return;
+    }
+    const scopeEpochAtStart = quoteScopeEpochRef.current;
+    const summarySeqAtStart = summarySeqRef.current;
+    const clearEpochAtStart = quoteClearEpochRef.current;
+    const recheckSeq = ++quoteRecheckSeqRef.current;
+    const startedAtMs = Date.now();
+    quoteRecheckInFlightRef.current = true;
+    try {
+      const client = createApiClient();
+      const refreshed = await fetchTodayQuote(client);
+      const observedCmp = compareQuoteObservedAt(
+        refreshed.observedAt,
+        lastAppliedQuoteObservedAtRef.current,
+      );
+      if (
+        !mountedRef.current ||
+        scopeEpochAtStart !== quoteScopeEpochRef.current ||
+        observedCmp === -1 ||
+        (observedCmp !== 1 &&
+          (recheckSeq !== quoteRecheckSeqRef.current ||
+            summarySeqAtStart !== summarySeqRef.current))
+      ) {
+        return;
+      }
+      if (clearingQuoteRef.current) {
+        const existingBuffered = bufferedQuoteRecheckRef.current;
+        if (
+          existingBuffered !== null &&
+          existingBuffered.scopeEpoch === scopeEpochAtStart &&
+          compareQuoteObservedAt(
+            refreshed.observedAt,
+            existingBuffered.observedAt,
+          ) === -1
+        ) {
+          return;
+        }
+        bufferedQuoteRecheckRef.current = {
+          scopeEpoch: scopeEpochAtStart,
+          quote: refreshed.quote,
+          observedAt: refreshed.observedAt,
+          startedAtMs,
+        };
+        return;
+      }
+      if (clearEpochAtStart !== quoteClearEpochRef.current) {
+        const override = lastQuoteOverrideRef.current;
+        if (
+          override !== null &&
+          !isQuoteNewerThanOverride(
+            refreshed.quote,
+            refreshed.observedAt,
+            override,
+          )
+        ) {
+          return;
+        }
+      }
+      bufferedQuoteRecheckRef.current = null;
+      if (refreshed.observedAt !== undefined) {
+        lastAppliedQuoteObservedAtRef.current = refreshed.observedAt;
+      }
+      recordServerQuoteClockSkew(refreshed.quote, startedAtMs);
+      const nextQuote =
+        refreshed.quote !== null &&
+        isTodayQuoteExpired(refreshed.quote, Date.now()) &&
+        serverSkewExpiresAtRef.current !== refreshed.quote.expiresAt
+          ? null
+          : refreshed.quote;
+      const previousQuote =
+        latestSummaryViewRef.current.kind === "ready"
+          ? latestSummaryViewRef.current.quote
+          : lastAppliedQuoteRef.current;
+      if (!isSameActiveTodayQuote(previousQuote, nextQuote)) {
+        lastClearErrorRef.current = null;
+        dismissQuoteToast();
+        setQuoteClearError(null);
+        setQuoteStatusMessage(null);
+      }
+      if (nextQuote === null) {
+        moveFocusToReviewHeadingIfQuoteFocused();
+      }
+      lastQuoteOverrideRef.current = null;
+      lastAppliedQuoteRef.current = nextQuote;
+      if (latestSummaryViewRef.current.kind === "ready") {
+        latestSummaryViewRef.current = { kind: "ready", quote: nextQuote };
+        setSummaryState((prev) => {
+          if (prev.kind !== "ready") {
+            return prev;
+          }
+          return {
+            ...prev,
+            data: { ...prev.data, quoteOfTheDay: nextQuote },
+          };
+        });
+      }
+    } catch {
+      return;
+    } finally {
+      if (recheckSeq === quoteRecheckSeqRef.current) {
+        quoteRecheckInFlightRef.current = false;
+      }
+    }
+  }, [
+    dismissQuoteToast,
+    moveFocusToReviewHeadingIfQuoteFocused,
+    recordServerQuoteClockSkew,
+  ]);
 
   const loadOnboarding = useCallback(async () => {
     const seq = ++onboardingSeqRef.current;
@@ -692,7 +1221,14 @@ export default function TodayPage() {
   const loadToday = useCallback(
     async (options?: { readonly includeOfflineQueue?: boolean }) => {
       const seq = ++summarySeqRef.current;
+      const scopeEpochAtStart = quoteScopeEpochRef.current;
+      const clearEpochAtStart = quoteClearEpochRef.current;
+      const startedAtMs = Date.now();
       const includeOfflineQueue = options?.includeOfflineQueue ?? true;
+      if (latestSummaryViewRef.current.kind === "ready") {
+        loadingQuoteFocusTargetRef.current = readQuoteFocusTarget();
+      }
+      latestSummaryViewRef.current = { kind: "loading" };
       setSummaryState({ kind: "loading" });
       try {
         const client = createApiClient();
@@ -711,15 +1247,126 @@ export default function TodayPage() {
           fetchTodaySummary(client),
           readOfflineQueue(),
         ]);
-        if (mountedRef.current && seq === summarySeqRef.current) {
+        if (
+          mountedRef.current &&
+          seq === summarySeqRef.current &&
+          scopeEpochAtStart === quoteScopeEpochRef.current
+        ) {
+          const normalized = normalizeTodayView(summary, offlineQueue.events);
+          const incomingObservedCmp = compareQuoteObservedAt(
+            summary.quoteObservedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          );
+          const incomingQuoteIsStale = incomingObservedCmp === -1;
+          const quoteOverride = lastQuoteOverrideRef.current;
+          const overriddenSinceStart =
+            quoteOverride !== null && quoteOverride.epoch > clearEpochAtStart;
+          const incomingSupersedesOverride =
+            overriddenSinceStart &&
+            !incomingQuoteIsStale &&
+            isQuoteNewerThanOverride(
+              normalized.quoteOfTheDay,
+              summary.quoteObservedAt,
+              quoteOverride,
+            );
+          const applyOverride =
+            overriddenSinceStart && !incomingSupersedesOverride;
+          if (!applyOverride && !incomingQuoteIsStale) {
+            recordServerQuoteClockSkew(normalized.quoteOfTheDay, startedAtMs);
+            if (summary.quoteObservedAt !== undefined) {
+              lastAppliedQuoteObservedAtRef.current = summary.quoteObservedAt;
+            }
+          }
+          const overrideQuote =
+            quoteOverride !== null && quoteOverride.kind === "reloaded"
+              ? quoteOverride.quote
+              : null;
+          const preservedQuote =
+            lastAppliedQuoteRef.current !== null &&
+            isTodayQuoteExpired(lastAppliedQuoteRef.current, Date.now()) &&
+            serverSkewExpiresAtRef.current !==
+              lastAppliedQuoteRef.current.expiresAt
+              ? null
+              : lastAppliedQuoteRef.current;
+          const resolvedQuote = applyOverride
+            ? overrideQuote
+            : incomingQuoteIsStale
+              ? preservedQuote
+              : normalized.quoteOfTheDay !== null &&
+                  isTodayQuoteExpired(normalized.quoteOfTheDay, Date.now()) &&
+                  serverSkewExpiresAtRef.current !==
+                    normalized.quoteOfTheDay.expiresAt
+                ? null
+                : normalized.quoteOfTheDay;
+          lastAppliedQuoteRef.current = resolvedQuote;
+          const overrideConfirmedByIncoming =
+            incomingSupersedesOverride &&
+            quoteOverride !== null &&
+            isSameActiveTodayQuote(overrideQuote, resolvedQuote);
+          if (incomingSupersedesOverride) {
+            lastQuoteOverrideRef.current = null;
+            if (!overrideConfirmedByIncoming) {
+              pendingClearFocusRef.current = false;
+            }
+          }
+          if (!shouldMoveFocusToReviewHeading()) {
+            pendingClearFocusRef.current = false;
+          }
+          const priorQuoteFocus = loadingQuoteFocusTargetRef.current;
+          loadingQuoteFocusTargetRef.current = null;
+          if (priorQuoteFocus !== null && isFocusLostToDocument()) {
+            pendingQuoteRefreshFocusRef.current =
+              resolvedQuote === null
+                ? { kind: "review-heading" }
+                : { kind: "restore-quote", target: priorQuoteFocus };
+          } else {
+            pendingQuoteRefreshFocusRef.current = null;
+          }
+          const nextData = { ...normalized, quoteOfTheDay: resolvedQuote };
+          const lastClearError = lastClearErrorRef.current;
+          const errorMatchesResolvedQuote =
+            lastClearError !== null &&
+            lastClearError.epoch > clearEpochAtStart &&
+            resolvedQuote !== null &&
+            isSameActiveTodayQuote(resolvedQuote, lastClearError.targetQuote);
+          if (!errorMatchesResolvedQuote) {
+            const hadClearError = lastClearError !== null;
+            lastClearErrorRef.current = null;
+            setQuoteClearError(null);
+            if (hadClearError) {
+              dismissQuoteErrorToast();
+            }
+          }
+          if (
+            !applyOverride &&
+            !incomingQuoteIsStale &&
+            !overrideConfirmedByIncoming
+          ) {
+            setQuoteStatusMessage(null);
+            if (!errorMatchesResolvedQuote) {
+              dismissQuoteToast();
+            }
+          }
+          latestSummaryViewRef.current = {
+            kind: "ready",
+            quote: resolvedQuote,
+          };
           setSummaryState({
             kind: "ready",
-            data: normalizeTodayView(summary, offlineQueue.events),
+            data: nextData,
             offlineQueueUnavailable: offlineQueue.offlineQueueUnavailable,
           });
         }
       } catch (err) {
-        if (mountedRef.current && seq === summarySeqRef.current) {
+        if (
+          mountedRef.current &&
+          seq === summarySeqRef.current &&
+          scopeEpochAtStart === quoteScopeEpochRef.current
+        ) {
+          pendingClearFocusRef.current = false;
+          loadingQuoteFocusTargetRef.current = null;
+          pendingQuoteRefreshFocusRef.current = null;
+          latestSummaryViewRef.current = { kind: "error" };
           setSummaryState({
             kind: "error",
             message:
@@ -728,7 +1375,12 @@ export default function TodayPage() {
         }
       }
     },
-    [],
+    [
+      dismissQuoteErrorToast,
+      dismissQuoteToast,
+      recordServerQuoteClockSkew,
+      shouldMoveFocusToReviewHeading,
+    ],
   );
 
   const handleDismissOnboarding = useCallback(async () => {
@@ -752,6 +1404,320 @@ export default function TodayPage() {
     }
   }, []);
 
+  const handleClearQuote = useCallback(
+    async (targetQuote: TodayQuote) => {
+      if (clearingQuoteRef.current) {
+        return;
+      }
+      clearingQuoteRef.current = true;
+      const scopeEpochAtStart = quoteScopeEpochRef.current;
+      quoteClearEpochRef.current += 1;
+      lastClearErrorRef.current = null;
+      const consumeBufferedQuoteRecheck = () => {
+        const value = bufferedQuoteRecheckRef.current;
+        bufferedQuoteRecheckRef.current = null;
+        return value;
+      };
+      consumeBufferedQuoteRecheck();
+      dismissQuoteToast();
+      setClearingQuote(true);
+      setQuoteClearError(null);
+      setQuoteStatusMessage(null);
+      try {
+        const client = createApiClient();
+        const result = await clearTodayQuote(client, {
+          expectedSubject: targetQuote.subject,
+          expectedPinnedDate: targetQuote.pinnedDate,
+        });
+        if (
+          !mountedRef.current ||
+          scopeEpochAtStart !== quoteScopeEpochRef.current
+        ) {
+          return;
+        }
+        if (!result.cleared) {
+          const reloadStartedAtMs = Date.now();
+          const refreshed = await fetchTodayQuote(client);
+          if (
+            !mountedRef.current ||
+            scopeEpochAtStart !== quoteScopeEpochRef.current
+          ) {
+            return;
+          }
+          const buffered = consumeBufferedQuoteRecheck();
+          const bufferedWins =
+            buffered !== null &&
+            buffered.scopeEpoch === scopeEpochAtStart &&
+            compareQuoteObservedAt(
+              buffered.observedAt,
+              refreshed.observedAt,
+            ) === 1;
+          const chosenQuote = bufferedWins ? buffered.quote : refreshed.quote;
+          const chosenObservedAt = bufferedWins
+            ? buffered.observedAt
+            : refreshed.observedAt;
+          const chosenStartedAtMs = bufferedWins
+            ? buffered.startedAtMs
+            : reloadStartedAtMs;
+          const reloadObservedCmp = compareQuoteObservedAt(
+            chosenObservedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          );
+          if (reloadObservedCmp === -1) {
+            return;
+          }
+          recordServerQuoteClockSkew(chosenQuote, chosenStartedAtMs);
+          const nextQuote =
+            chosenQuote !== null &&
+            isTodayQuoteExpired(chosenQuote, Date.now()) &&
+            serverSkewExpiresAtRef.current !== chosenQuote.expiresAt
+              ? null
+              : chosenQuote;
+          const overrideEpoch = ++quoteClearEpochRef.current;
+          const latestViewOnMismatch = latestSummaryViewRef.current;
+          const latestQuoteOnMismatch =
+            latestViewOnMismatch.kind === "ready"
+              ? latestViewOnMismatch.quote
+              : null;
+          const latestQuoteBeatsNext =
+            reloadObservedCmp === null &&
+            latestQuoteOnMismatch !== null &&
+            (nextQuote === null
+              ? isQuoteNewerThanClearedTarget(
+                  latestQuoteOnMismatch,
+                  targetQuote,
+                )
+              : Date.parse(latestQuoteOnMismatch.pinnedAt) >
+                Date.parse(nextQuote.pinnedAt));
+          if (latestQuoteBeatsNext) {
+            return;
+          }
+          if (chosenObservedAt !== undefined) {
+            lastAppliedQuoteObservedAtRef.current = chosenObservedAt;
+          }
+          lastAppliedQuoteRef.current = nextQuote;
+          lastQuoteOverrideRef.current = {
+            kind: "reloaded",
+            epoch: overrideEpoch,
+            quote: nextQuote,
+            clearedTarget: targetQuote,
+            observedAt: chosenObservedAt,
+          };
+          if (latestViewOnMismatch.kind === "ready") {
+            latestSummaryViewRef.current = {
+              kind: "ready",
+              quote: nextQuote,
+            };
+          }
+          setSummaryState((prev) =>
+            prev.kind === "ready"
+              ? {
+                  ...prev,
+                  data: { ...prev.data, quoteOfTheDay: nextQuote },
+                }
+              : prev,
+          );
+          if (nextQuote === null) {
+            setQuoteStatusMessage("Quote of the Day cleared.");
+            showQuoteToast("success", "Quote of the Day cleared.");
+            scheduleClearFocusReturn();
+          } else {
+            pendingClearFocusRef.current = false;
+            setQuoteStatusMessage(
+              "Quote of the Day changed. Showing the latest pin.",
+            );
+            showQuoteToast(
+              "info",
+              "Quote of the Day changed. Showing the latest pin.",
+            );
+          }
+          return;
+        }
+        const buffered = consumeBufferedQuoteRecheck();
+        if (
+          buffered !== null &&
+          buffered.scopeEpoch === scopeEpochAtStart &&
+          compareQuoteObservedAt(buffered.observedAt, result.observedAt) === 1
+        ) {
+          const bufferedCmp = compareQuoteObservedAt(
+            buffered.observedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          );
+          if (bufferedCmp !== -1) {
+            if (buffered.observedAt !== undefined) {
+              lastAppliedQuoteObservedAtRef.current = buffered.observedAt;
+            }
+            recordServerQuoteClockSkew(buffered.quote, buffered.startedAtMs);
+            const nextQuote =
+              buffered.quote !== null &&
+              isTodayQuoteExpired(buffered.quote, Date.now()) &&
+              serverSkewExpiresAtRef.current !== buffered.quote.expiresAt
+                ? null
+                : buffered.quote;
+            lastAppliedQuoteRef.current = nextQuote;
+            const overrideEpoch = ++quoteClearEpochRef.current;
+            lastQuoteOverrideRef.current = {
+              kind: "reloaded",
+              epoch: overrideEpoch,
+              quote: nextQuote,
+              clearedTarget: targetQuote,
+              observedAt: buffered.observedAt,
+            };
+            if (latestSummaryViewRef.current.kind === "ready") {
+              latestSummaryViewRef.current = {
+                kind: "ready",
+                quote: nextQuote,
+              };
+            }
+            setSummaryState((prev) =>
+              prev.kind === "ready"
+                ? {
+                    ...prev,
+                    data: { ...prev.data, quoteOfTheDay: nextQuote },
+                  }
+                : prev,
+            );
+            if (nextQuote === null) {
+              setQuoteStatusMessage("Quote of the Day cleared.");
+              showQuoteToast("success", "Quote of the Day cleared.");
+              scheduleClearFocusReturn();
+            } else {
+              pendingClearFocusRef.current = false;
+              setQuoteStatusMessage(
+                "Quote of the Day changed. Showing the latest pin.",
+              );
+              showQuoteToast(
+                "info",
+                "Quote of the Day changed. Showing the latest pin.",
+              );
+            }
+          }
+          return;
+        }
+        const clearObservedCmp = compareQuoteObservedAt(
+          result.observedAt,
+          lastAppliedQuoteObservedAtRef.current,
+        );
+        if (clearObservedCmp === -1) {
+          return;
+        }
+        const latestViewOnClear = latestSummaryViewRef.current;
+        if (
+          clearObservedCmp === null &&
+          latestViewOnClear.kind === "ready" &&
+          latestViewOnClear.quote !== null &&
+          isQuoteNewerThanClearedTarget(latestViewOnClear.quote, targetQuote)
+        ) {
+          return;
+        }
+        const succeededEpoch = ++quoteClearEpochRef.current;
+        serverSkewExpiresAtRef.current = null;
+        setServerSkewExpiresAt(null);
+        if (result.observedAt !== undefined) {
+          lastAppliedQuoteObservedAtRef.current = result.observedAt;
+        }
+        lastAppliedQuoteRef.current = null;
+        lastQuoteOverrideRef.current = {
+          kind: "cleared",
+          epoch: succeededEpoch,
+          clearedTarget: targetQuote,
+          observedAt: result.observedAt,
+        };
+        if (latestViewOnClear.kind === "ready") {
+          latestSummaryViewRef.current = { kind: "ready", quote: null };
+        }
+        setSummaryState((prev) =>
+          prev.kind === "ready"
+            ? {
+                ...prev,
+                data: { ...prev.data, quoteOfTheDay: null },
+              }
+            : prev,
+        );
+        setQuoteStatusMessage("Quote of the Day cleared.");
+        showQuoteToast("success", "Quote of the Day cleared.");
+        scheduleClearFocusReturn();
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          scopeEpochAtStart !== quoteScopeEpochRef.current
+        ) {
+          return;
+        }
+        const buffered = consumeBufferedQuoteRecheck();
+        if (
+          buffered !== null &&
+          buffered.scopeEpoch === scopeEpochAtStart &&
+          compareQuoteObservedAt(
+            buffered.observedAt,
+            lastAppliedQuoteObservedAtRef.current,
+          ) !== -1
+        ) {
+          if (buffered.observedAt !== undefined) {
+            lastAppliedQuoteObservedAtRef.current = buffered.observedAt;
+          }
+          recordServerQuoteClockSkew(buffered.quote, buffered.startedAtMs);
+          const nextQuote =
+            buffered.quote !== null &&
+            isTodayQuoteExpired(buffered.quote, Date.now()) &&
+            serverSkewExpiresAtRef.current !== buffered.quote.expiresAt
+              ? null
+              : buffered.quote;
+          lastQuoteOverrideRef.current = null;
+          lastAppliedQuoteRef.current = nextQuote;
+          if (latestSummaryViewRef.current.kind === "ready") {
+            if (nextQuote === null) {
+              moveFocusToReviewHeadingIfQuoteFocused();
+            }
+            latestSummaryViewRef.current = { kind: "ready", quote: nextQuote };
+          }
+          setSummaryState((prev) =>
+            prev.kind === "ready"
+              ? {
+                  ...prev,
+                  data: { ...prev.data, quoteOfTheDay: nextQuote },
+                }
+              : prev,
+          );
+        }
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Could not clear Quote of the Day.";
+        const latestViewOnError = latestSummaryViewRef.current;
+        const currentKnownQuote =
+          latestViewOnError.kind === "ready"
+            ? latestViewOnError.quote
+            : lastAppliedQuoteRef.current;
+        const targetStillRelevant =
+          (latestViewOnError.kind === "loading" ||
+            latestViewOnError.kind === "ready") &&
+          currentKnownQuote !== null &&
+          isSameActiveTodayQuote(currentKnownQuote, targetQuote);
+        if (targetStillRelevant) {
+          lastClearErrorRef.current = {
+            epoch: ++quoteClearEpochRef.current,
+            targetQuote,
+          };
+          setQuoteClearError(message);
+          showQuoteToast("error", message);
+        }
+      } finally {
+        clearingQuoteRef.current = false;
+        if (mountedRef.current) {
+          setClearingQuote(false);
+        }
+      }
+    },
+    [
+      dismissQuoteToast,
+      moveFocusToReviewHeadingIfQuoteFocused,
+      recordServerQuoteClockSkew,
+      scheduleClearFocusReturn,
+      showQuoteToast,
+    ],
+  );
+
   const refreshAll = useCallback(() => {
     void Promise.allSettled([loadOnboarding(), loadToday()]);
   }, [loadOnboarding, loadToday]);
@@ -761,14 +1727,62 @@ export default function TodayPage() {
     refreshAll();
     return () => {
       mountedRef.current = false;
+      dismissQuoteToast();
     };
-  }, [refreshAll]);
+  }, [dismissQuoteToast, refreshAll]);
+
+  useEffect(() => {
+    if (summaryState.kind !== "ready") {
+      return;
+    }
+    if (pendingClearFocusRef.current && reviewHeadingRef.current !== null) {
+      pendingClearFocusRef.current = false;
+      pendingQuoteRefreshFocusRef.current = null;
+      reviewHeadingRef.current.focus();
+      return;
+    }
+    const pendingRefreshFocus = pendingQuoteRefreshFocusRef.current;
+    if (pendingRefreshFocus === null) {
+      return;
+    }
+    pendingQuoteRefreshFocusRef.current = null;
+    if (!isFocusLostToDocument()) {
+      return;
+    }
+    switch (pendingRefreshFocus.kind) {
+      case "review-heading":
+        reviewHeadingRef.current?.focus();
+        return;
+      case "restore-quote": {
+        const targetEl = findQuoteFocusTargetElement(
+          pendingRefreshFocus.target,
+        );
+        if (targetEl !== null) {
+          targetEl.focus();
+        } else {
+          reviewHeadingRef.current?.focus();
+        }
+        return;
+      }
+      default: {
+        const unhandled: never = pendingRefreshFocus;
+        return unhandled;
+      }
+    }
+  }, [summaryState]);
 
   useEffect(() => {
     return subscribeOfflineStoreClear(() => {
       if (offlineQueueReadDepthRef.current > 0) {
         return;
       }
+      quoteScopeEpochRef.current += 1;
+      lastAppliedQuoteObservedAtRef.current = undefined;
+      lastAppliedQuoteRef.current = null;
+      lastQuoteOverrideRef.current = null;
+      bufferedQuoteRecheckRef.current = null;
+      loadingQuoteFocusTargetRef.current = null;
+      pendingQuoteRefreshFocusRef.current = null;
       void loadToday({ includeOfflineQueue: false });
     });
   }, [loadToday]);
@@ -780,6 +1794,100 @@ export default function TodayPage() {
     window.addEventListener("online", handleOnline);
     return () => window.removeEventListener("online", handleOnline);
   }, [loadToday]);
+
+  const displayedQuoteExpiresAt =
+    summaryState.kind === "ready"
+      ? (summaryState.data.quoteOfTheDay?.expiresAt ?? null)
+      : null;
+
+  useEffect(() => {
+    if (displayedQuoteExpiresAt === null) {
+      return;
+    }
+    const expiresMs = Date.parse(displayedQuoteExpiresAt);
+    if (!Number.isFinite(expiresMs)) {
+      return;
+    }
+    let cancelled = false;
+    const remainingMs = expiresMs - Date.now();
+    const isSkewed = serverSkewExpiresAt === displayedQuoteExpiresAt;
+    const delayMs =
+      remainingMs <= 0
+        ? isSkewed
+          ? QUOTE_SKEW_RECHECK_DELAY_MS
+          : 0
+        : Math.min(remainingMs, QUOTE_MIDNIGHT_MAX_STEP_MS);
+    const timer = window.setTimeout(() => {
+      if (expiresMs - Date.now() <= 0) {
+        if (isSkewed) {
+          void recheckTodayQuote().finally(() => {
+            if (!cancelled && mountedRef.current) {
+              setQuoteClockTick((prev) => prev + 1);
+            }
+          });
+          return;
+        }
+        expireLocalQuote(displayedQuoteExpiresAt);
+        void recheckTodayQuote();
+        return;
+      }
+      setQuoteClockTick((prev) => prev + 1);
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    displayedQuoteExpiresAt,
+    expireLocalQuote,
+    quoteClockTick,
+    recheckTodayQuote,
+    serverSkewExpiresAt,
+  ]);
+
+  useEffect(() => {
+    const syncOnResume = () => {
+      const currentView = latestSummaryViewRef.current;
+      if (currentView.kind !== "ready") {
+        return;
+      }
+      const currentQuote = currentView.quote;
+      if (
+        currentQuote !== null &&
+        isTodayQuoteExpired(currentQuote, Date.now()) &&
+        serverSkewExpiresAtRef.current !== currentQuote.expiresAt
+      ) {
+        expireLocalQuote(currentQuote.expiresAt);
+      }
+      void recheckTodayQuote();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncOnResume();
+      }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncOnResume();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", syncOnResume);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", syncOnResume);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [expireLocalQuote, recheckTodayQuote]);
+
+  const activeQuoteOfTheDay =
+    summaryState.kind === "ready" &&
+    summaryState.data.quoteOfTheDay !== null &&
+    (!isTodayQuoteExpired(summaryState.data.quoteOfTheDay, Date.now()) ||
+      serverSkewExpiresAt === summaryState.data.quoteOfTheDay.expiresAt)
+      ? summaryState.data.quoteOfTheDay
+      : null;
 
   const inboxCount =
     summaryState.kind === "ready" ? summaryState.data.inboxCount : null;
@@ -859,7 +1967,25 @@ export default function TodayPage() {
             </p>
           ) : null}
 
-          <DueReviewSection review={summaryState.data.review} />
+          {quoteStatusMessage !== null ? (
+            <p role="status" className="sr-only">
+              {quoteStatusMessage}
+            </p>
+          ) : null}
+
+          {activeQuoteOfTheDay !== null ? (
+            <QuoteOfTheDayCard
+              quote={activeQuoteOfTheDay}
+              clearing={clearingQuote}
+              errorMessage={quoteClearError}
+              onClear={() => void handleClearQuote(activeQuoteOfTheDay)}
+            />
+          ) : null}
+
+          <DueReviewSection
+            review={summaryState.data.review}
+            headingRef={reviewHeadingRef}
+          />
 
           <div className="grid gap-6 lg:grid-cols-2">
             <InboxPreviewSection

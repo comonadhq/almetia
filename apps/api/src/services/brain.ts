@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { clearDailyQuoteForSubject } from "./daily-quote";
 import {
   type AlmetiaDb,
   chunks,
@@ -1170,6 +1171,11 @@ export async function deleteHighlightById(
         ),
       );
   }
+
+  await clearDailyQuoteForSubject(tx, spaceId, {
+    kind: "highlight",
+    highlightId: existing.id,
+  });
 
   return {
     highlightId: existing.id,

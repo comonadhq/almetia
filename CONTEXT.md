@@ -110,3 +110,8 @@ _Code_: `sync_seq`, `sync_xid`
 A private, tenant-scoped image file rehosted into Supabase Storage for one Snapshot and referenced by an opaque `almetia-media:<uuid>` URI so Readers display figures offline without link rot.
 _Avoid_: Image asset, media blob, attachment file
 _Code_: `document_media`
+
+**Quote of the Day**:
+The single Highlight or Evergreen Note pinned in a Space for the current calendar day to appear as a reminder on Today without changing FSRS state.
+_Avoid_: Daily quote, featured quote, sticky highlight
+_Code_: `daily_quotes`
