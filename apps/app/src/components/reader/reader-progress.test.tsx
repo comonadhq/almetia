@@ -536,4 +536,129 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     await user.click(screen.getByRole("button", { name: "Jump saved" }));
     expect(scrollCalls.at(-1)).toBe(0);
   });
+
+  test("preserves savedProgress on upward scroll after Find when readings clamp to 100% or round to the same step", async () => {
+    const writes: number[] = [];
+
+    Reflect.set(window, "scrollTo", () => {});
+    setScrollMetrics({ scrollY: 6000, scrollHeight: 11200, innerHeight: 1000 });
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        writes.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 6,
+            syncXid: 6,
+            updatedAt: "2026-12-13T10:00:00.000Z",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    function FindBottomHarness() {
+      const contentRef = useRef<HTMLDivElement | null>(null);
+      const sync = useReadingProgressSync({
+        documentId: DOC_A,
+        initialProgress: 0.6,
+        ready: true,
+        contentRef,
+        debounceMs: 40,
+      });
+      return (
+        <div>
+          <div ref={contentRef} data-testid="content" />
+          <output data-testid="current">{sync.currentProgress}</output>
+          <output data-testid="saved">{sync.savedProgress}</output>
+          <output data-testid="scrollable">{String(sync.scrollable)}</output>
+          <Button
+            type="button"
+            onClick={() =>
+              sync.runProgrammaticScroll(() => {
+                setScrollMetrics({
+                  scrollY: 10200,
+                  scrollHeight: 11200,
+                  innerHeight: 1000,
+                });
+                fireEvent.scroll(window);
+              })
+            }
+          >
+            Find end
+          </Button>
+          <Button
+            type="button"
+            onClick={() =>
+              sync.runProgrammaticScroll(() => {
+                setScrollMetrics({
+                  scrollY: 9800,
+                  scrollHeight: 11200,
+                  innerHeight: 1000,
+                });
+                fireEvent.scroll(window);
+              })
+            }
+          >
+            Find near end
+          </Button>
+        </div>
+      );
+    }
+
+    render(<FindBottomHarness />);
+    const content = screen.getByTestId("content");
+    content.getBoundingClientRect = () => ({
+      top: -window.scrollY,
+      bottom: 11000 - window.scrollY,
+      height: 11000,
+      left: 0,
+      right: 600,
+      width: 600,
+      x: 0,
+      y: -window.scrollY,
+      toJSON: () => ({}),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scrollable").textContent).toBe("true");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Find end" }));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.getByTestId("current").textContent).toBe("1");
+    expect(screen.getByTestId("saved").textContent).toBe("0.6");
+
+    setScrollMetrics({
+      scrollY: 10190,
+      scrollHeight: 11200,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(screen.getByTestId("saved").textContent).toBe("0.6");
+    expect(writes).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Find near end" }));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    setScrollMetrics({
+      scrollY: 9360.4,
+      scrollHeight: 11200,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    setScrollMetrics({
+      scrollY: 9359.8,
+      scrollHeight: 11200,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(screen.getByTestId("saved").textContent).toBe("0.6");
+    expect(writes).toEqual([]);
+  });
 });

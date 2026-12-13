@@ -118,6 +118,10 @@
       {
         "name": "Pending writes reconciled after completion never schedule a no-op write matching persistedProgress",
         "modelRef": "ReconcileSkipsNoOp"
+      },
+      {
+        "name": "Endpoint retry state only arms after a failed idle write at the document end and never fires on upward scrolls",
+        "modelRef": "EndpointRetryRequiresEnd"
       }
     ],
     "adrs": [
@@ -275,7 +279,8 @@
       "PassiveUpwardNeverLowersSaved",
       "ProgrammaticJumpNeverChangesSaved",
       "IdleFailureRollsBack",
-      "ReconcileSkipsNoOp"
+      "ReconcileSkipsNoOp",
+      "EndpointRetryRequiresEnd"
     ],
     "properties": []
   },

@@ -21,6 +21,7 @@ import {
   type DualReadingProgressState,
   isResumeDiverged,
   reduceDualProgress,
+  type ScrollDirection,
 } from "./reader-dual-progress";
 
 export const DEFAULT_PROGRESS_DEBOUNCE_MS = 400;
@@ -147,6 +148,13 @@ export function syncReadingProgress({
   let programmaticExpectedProgress: number | null = null;
   let programmaticRaf1: number | null = null;
   let programmaticRaf2: number | null = null;
+  let lastScrollY: number | null = null;
+  let lastScrollTop: number | null = null;
+
+  function recordScrollBaseline(geom: ProgressGeometry) {
+    lastScrollY = window.scrollY;
+    lastScrollTop = geom.scrollTop;
+  }
 
   const saver = createDebouncedProgressSaver(debounceMs);
 
@@ -225,6 +233,7 @@ export function syncReadingProgress({
       return;
     }
     cancelProgrammaticGuard();
+    const scrollYBeforeAction = window.scrollY;
     const myToken = programmaticToken;
     programmaticActive = true;
     inScrollAction = true;
@@ -238,6 +247,15 @@ export function syncReadingProgress({
     }
     programmaticExpectedY = options?.expectedScrollY ?? window.scrollY;
     const geom = readProgressGeometry(contentRef?.current ?? null);
+    if (
+      options?.expectedScrollY !== undefined &&
+      window.scrollY === scrollYBeforeAction
+    ) {
+      lastScrollY = options.expectedScrollY;
+      lastScrollTop = options.expectedScrollY - geom.contentTop;
+    } else {
+      recordScrollBaseline(geom);
+    }
     const measured = computeScrollProgress(
       geom.scrollTop,
       geom.contentHeight,
@@ -306,6 +324,7 @@ export function syncReadingProgress({
       return;
     }
     const geom = readProgressGeometry(contentRef?.current ?? null);
+    recordScrollBaseline(geom);
     const measured = computeScrollProgress(
       geom.scrollTop,
       geom.contentHeight,
@@ -352,6 +371,7 @@ export function syncReadingProgress({
         geom.contentHeight,
         geom.viewportHeight,
       );
+      recordScrollBaseline(geom);
       applyAction({
         kind: "set_scrollable",
         scrollable: geom.scrollable,
@@ -366,6 +386,9 @@ export function syncReadingProgress({
       return;
     }
     const geom = readProgressGeometry(contentRef?.current ?? null);
+    const prevScrollY = lastScrollY;
+    const prevScrollTop = lastScrollTop;
+    recordScrollBaseline(geom);
     const next = computeScrollProgress(
       geom.scrollTop,
       geom.contentHeight,
@@ -394,7 +417,12 @@ export function syncReadingProgress({
       }
       cancelProgrammaticGuard();
     }
-    applyAction({ kind: "user_scroll", progress: next });
+    const direction: ScrollDirection =
+      (prevScrollTop !== null && geom.scrollTop < prevScrollTop) ||
+      (prevScrollY !== null && window.scrollY < prevScrollY)
+        ? "backward"
+        : "forward";
+    applyAction({ kind: "user_scroll", progress: next, direction });
   }
 
   function handleResize() {

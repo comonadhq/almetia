@@ -10,6 +10,7 @@ const EXPLICIT_PERSIST_STEPS = Math.round(
 );
 
 export type ProgressWriteSource = "passive" | "explicit";
+export type ScrollDirection = "forward" | "backward";
 
 export interface DualReadingProgressState {
   readonly currentProgress: number;
@@ -20,10 +21,15 @@ export interface DualReadingProgressState {
   readonly inFlightSource: ProgressWriteSource | null;
   readonly pendingTarget: number | null;
   readonly pendingSource: ProgressWriteSource | null;
+  readonly endpointRetryPending: boolean;
 }
 
 export type DualProgressAction =
-  | { readonly kind: "user_scroll"; readonly progress: number }
+  | {
+      readonly kind: "user_scroll";
+      readonly progress: number;
+      readonly direction?: ScrollDirection;
+    }
   | { readonly kind: "programmatic_scroll"; readonly progress: number }
   | { readonly kind: "explicit_resume"; readonly progress: number }
   | {
@@ -76,6 +82,7 @@ export function createInitialDualProgressState(
     inFlightSource: null,
     pendingTarget: null,
     pendingSource: null,
+    endpointRetryPending: false,
   };
 }
 
@@ -116,12 +123,24 @@ export function reduceDualProgress(
   switch (action.kind) {
     case "user_scroll": {
       const next = clampReadingProgress(action.progress);
-      if (next <= state.savedProgress || next < state.currentProgress) {
+      const isBackward = action.direction === "backward";
+      const isStrictForward =
+        !isBackward &&
+        next > state.savedProgress &&
+        next > state.currentProgress;
+      const isEndpointRetry =
+        !isBackward &&
+        next === 1 &&
+        next > state.savedProgress &&
+        state.endpointRetryPending;
+      if (!isStrictForward && !isEndpointRetry) {
         return {
           state: {
             ...state,
             currentProgress: next,
             scrollable: true,
+            endpointRetryPending:
+              next === 1 ? state.endpointRetryPending : false,
           },
           flushMode: "none",
           notifyExplicitError: false,
@@ -138,6 +157,7 @@ export function reduceDualProgress(
             scrollable: true,
             pendingTarget: next,
             pendingSource: nextSource,
+            endpointRetryPending: false,
           },
           flushMode: "none",
           notifyExplicitError: false,
@@ -152,6 +172,7 @@ export function reduceDualProgress(
             scrollable: true,
             pendingTarget: next,
             pendingSource: nextSource,
+            endpointRetryPending: false,
           },
           flushMode: nextSource === "explicit" ? "immediate" : "debounced",
           notifyExplicitError: false,
@@ -165,6 +186,7 @@ export function reduceDualProgress(
           scrollable: true,
           pendingTarget: null,
           pendingSource: null,
+          endpointRetryPending: false,
         },
         flushMode: "none",
         notifyExplicitError: false,
@@ -177,6 +199,7 @@ export function reduceDualProgress(
         state: {
           ...state,
           currentProgress: next,
+          endpointRetryPending: next === 1 ? state.endpointRetryPending : false,
         },
         flushMode: "none",
         notifyExplicitError: false,
@@ -192,6 +215,7 @@ export function reduceDualProgress(
             savedProgress: next,
             pendingTarget: next,
             pendingSource: "explicit",
+            endpointRetryPending: false,
           },
           flushMode: "none",
           notifyExplicitError: false,
@@ -204,6 +228,7 @@ export function reduceDualProgress(
             savedProgress: next,
             pendingTarget: next,
             pendingSource: "explicit",
+            endpointRetryPending: false,
           },
           flushMode: "immediate",
           notifyExplicitError: false,
@@ -215,6 +240,7 @@ export function reduceDualProgress(
           savedProgress: next,
           pendingTarget: null,
           pendingSource: null,
+          endpointRetryPending: false,
         },
         flushMode: "none",
         notifyExplicitError: false,
@@ -231,6 +257,10 @@ export function reduceDualProgress(
           ...state,
           scrollable: action.scrollable,
           currentProgress: nextCurrent,
+          endpointRetryPending:
+            action.scrollable && nextCurrent === 1
+              ? state.endpointRetryPending
+              : false,
         },
         flushMode: "none",
         notifyExplicitError: false,
@@ -247,6 +277,7 @@ export function reduceDualProgress(
           inFlightSource: source,
           pendingTarget: null,
           pendingSource: null,
+          endpointRetryPending: false,
         },
         flushMode: "none",
         notifyExplicitError: false,
@@ -268,6 +299,7 @@ export function reduceDualProgress(
             persistedProgress: persisted,
             inFlightTarget: null,
             inFlightSource: null,
+            endpointRetryPending: false,
           },
           flushMode: pendingSource === "explicit" ? "immediate" : "debounced",
           notifyExplicitError: false,
@@ -281,6 +313,7 @@ export function reduceDualProgress(
           inFlightSource: null,
           pendingTarget: null,
           pendingSource: null,
+          endpointRetryPending: false,
         },
         flushMode: "none",
         notifyExplicitError: false,
@@ -305,6 +338,7 @@ export function reduceDualProgress(
             ...state,
             inFlightTarget: null,
             inFlightSource: null,
+            endpointRetryPending: false,
           },
           flushMode: pendingSource === "explicit" ? "immediate" : "debounced",
           notifyExplicitError: wasExplicit,
@@ -318,6 +352,11 @@ export function reduceDualProgress(
           inFlightSource: null,
           pendingTarget: null,
           pendingSource: null,
+          endpointRetryPending:
+            pending === null &&
+            clampReadingProgress(action.target) === 1 &&
+            state.currentProgress === 1 &&
+            state.persistedProgress < 1,
         },
         flushMode: "none",
         notifyExplicitError: wasExplicit,

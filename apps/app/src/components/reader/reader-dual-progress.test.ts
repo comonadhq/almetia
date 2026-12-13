@@ -83,15 +83,27 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(failed.state.savedProgress).toBe(0.995);
     expect(failed.state.persistedProgress).toBe(0.995);
     expect(failed.state.pendingTarget).toBeNull();
+    expect(failed.state.endpointRetryPending).toBe(true);
     expect(failed.flushMode).toBe("none");
     expect(failed.notifyExplicitError).toBe(false);
 
-    const retryScroll = reduceDualProgress(failed.state, {
+    const upwardAtEnd = reduceDualProgress(failed.state, {
       kind: "user_scroll",
       progress: 1,
+      direction: "backward",
+    });
+    expect(upwardAtEnd.state.savedProgress).toBe(0.995);
+    expect(upwardAtEnd.state.endpointRetryPending).toBe(true);
+    expect(upwardAtEnd.flushMode).toBe("none");
+
+    const retryScroll = reduceDualProgress(upwardAtEnd.state, {
+      kind: "user_scroll",
+      progress: 1,
+      direction: "forward",
     });
     expect(retryScroll.state.savedProgress).toBe(1);
     expect(retryScroll.state.pendingTarget).toBe(1);
+    expect(retryScroll.state.endpointRetryPending).toBe(false);
     expect(retryScroll.flushMode).toBe("debounced");
   });
 
@@ -231,6 +243,17 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
       { kind: "write_started", target: 0.15 },
     ).state;
 
+    const endpointFailed = reduceDualProgress(
+      reduceDualProgress(
+        reduceDualProgress(createInitialDualProgressState(0.995, true), {
+          kind: "user_scroll",
+          progress: 1,
+        }).state,
+        { kind: "write_started", target: 1 },
+      ).state,
+      { kind: "write_failed", target: 1 },
+    ).state;
+
     const cases: readonly {
       readonly state: typeof start;
       readonly action: Parameters<typeof reduceDualProgress>[1];
@@ -241,6 +264,14 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
       {
         state: explicitStarted,
         action: { kind: "write_failed", target: 0.15 },
+      },
+      {
+        state: endpointFailed,
+        action: { kind: "user_scroll", progress: 1, direction: "forward" },
+      },
+      {
+        state: endpointFailed,
+        action: { kind: "user_scroll", progress: 1, direction: "backward" },
       },
     ];
 
@@ -335,6 +366,26 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(scrollUpAfterSettle.state.savedProgress).toBe(0.6);
     expect(scrollUpAfterSettle.state.pendingTarget).toBeNull();
     expect(scrollUpAfterSettle.flushMode).toBe("none");
+
+    const sameRoundedStep = reduceDualProgress(scrollUpAfterSettle.state, {
+      kind: "user_scroll",
+      progress: 0.9,
+    });
+    expect(sameRoundedStep.state.savedProgress).toBe(0.6);
+    expect(sameRoundedStep.state.pendingTarget).toBeNull();
+    expect(sameRoundedStep.flushMode).toBe("none");
+
+    const findEnd = reduceDualProgress(settled.state, {
+      kind: "programmatic_scroll",
+      progress: 1,
+    });
+    const clampedAtEnd = reduceDualProgress(findEnd.state, {
+      kind: "user_scroll",
+      progress: 1,
+    });
+    expect(clampedAtEnd.state.savedProgress).toBe(0.6);
+    expect(clampedAtEnd.state.pendingTarget).toBeNull();
+    expect(clampedAtEnd.flushMode).toBe("none");
   });
 
   test("persists single-step 0.9999 to 1 endpoint write and exact 0.01 passive steps without float drift", () => {
