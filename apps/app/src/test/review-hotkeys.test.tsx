@@ -1280,11 +1280,31 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
       name: "Memory Science",
     });
     await act(async () => {
+      projectTrigger.focus();
+    });
+    expect(projectTrigger.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(projectTrigger, { key: "p", code: "KeyP" });
+    expect(pinnedSubjects).toHaveLength(2);
+    expect(clearCalls).toBe(1);
+
+    await act(async () => {
       projectOption.focus();
     });
     fireEvent.keyDown(projectOption, { key: "p", code: "KeyP" });
 
     expect(pinnedSubjects).toHaveLength(2);
     expect(clearCalls).toBe(1);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(projectTrigger.getAttribute("aria-expanded")).toBe("false");
+    });
+    await act(async () => {
+      document.body.focus();
+    });
+    fireEvent.keyDown(document.body, { key: "p", code: "KeyP" });
+    await waitFor(() => {
+      expect(pinnedSubjects.length + clearCalls).toBe(4);
+    });
   });
 });

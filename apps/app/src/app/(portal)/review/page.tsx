@@ -218,15 +218,22 @@ const REVIEW_HOTKEYS = {
   },
 } as const satisfies HotkeyCatalog;
 
-function isPopupOrDialogFocused(): boolean {
+function isPopupOrDialogOpenOrFocused(): boolean {
   if (typeof document === "undefined") {
     return false;
   }
   const active = document.activeElement;
-  return (
+  if (
     active instanceof HTMLElement &&
     active.closest(
-      '[role="option"],[role="listbox"],[role="menu"],[role="dialog"]',
+      '[role="option"],[role="listbox"],[role="menu"],[role="menuitem"],[role="dialog"],[role="alertdialog"],[aria-expanded="true"][aria-haspopup]',
+    ) !== null
+  ) {
+    return true;
+  }
+  return (
+    document.querySelector(
+      '[aria-expanded="true"][aria-haspopup],[role="listbox"]:not([hidden]):not([data-closed]):not([aria-hidden="true"]),[role="menu"]:not([hidden]):not([data-closed]):not([aria-hidden="true"]),[role="dialog"]:not([hidden]):not([data-closed]):not([aria-hidden="true"]),[role="alertdialog"]:not([hidden]):not([data-closed]):not([aria-hidden="true"])',
     ) !== null
   );
 }
@@ -888,6 +895,7 @@ function DailyReviewWorkspace() {
     useState<LearningSubject | null>(null);
   const [pinBusy, setPinBusy] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [fallbackHelpOpen, setFallbackHelpOpen] = useState(false);
   const [session, dispatch] = useReducer(applyReviewAction, undefined, () =>
     createInitialReviewSessionState(),
@@ -1409,6 +1417,7 @@ function DailyReviewWorkspace() {
     setPinnedQuoteSubject(null);
     setPinBusy(false);
     setPinError(null);
+    setProjectMenuOpen(false);
     setSubmitting(false);
     dispatch({ type: "reset" });
   });
@@ -1850,13 +1859,14 @@ function DailyReviewWorkspace() {
     rate3: canRateRecall ? () => void handleRecallRate(3) : false,
     rate4: canRateRecall ? () => void handleRecallRate(4) : false,
     skip: canSkipCurrent ? handleSkipCurrent : false,
-    pinQuote: canToggleQuotePin
-      ? () => {
-          if (!isPopupOrDialogFocused()) {
-            void handleToggleQuotePin();
+    pinQuote:
+      canToggleQuotePin && !projectMenuOpen
+        ? () => {
+            if (!isPopupOrDialogOpenOrFocused()) {
+              void handleToggleQuotePin();
+            }
           }
-        }
-      : false,
+        : false,
   });
 
   return (
@@ -1879,6 +1889,7 @@ function DailyReviewWorkspace() {
               disabled={hasPendingSubmission}
               items={projectOptions}
               value={selectedProjectId}
+              onOpenChange={setProjectMenuOpen}
               onValueChange={handleProjectSelectChange}
             >
               <SelectTrigger aria-label="Project scope">
