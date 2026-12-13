@@ -904,6 +904,7 @@ function DailyReviewWorkspace() {
   const inFlightKeyRef = useRef<string | null>(null);
   const pinInFlightRef = useRef(false);
   const pinSeqRef = useRef(0);
+  const quoteEpochRef = useRef(0);
   const lastUrlProjectRef = useRef(normalizedUrlProject);
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
@@ -1020,37 +1021,41 @@ function DailyReviewWorkspace() {
         pendingSubmissionsRef.current > 0;
       setLoading(true);
       setLoadError(null);
-      const quoteLoadPinSeq = pinSeqRef.current;
+      const quoteEpochAtStart = quoteEpochRef.current;
       try {
         const client = createApiClient();
-        void fetchTodayQuote(client).then(
-          (quoteResult) => {
-            if (
-              !mountedRef.current ||
-              isStaleLoad() ||
-              pinSeqRef.current !== quoteLoadPinSeq
-            ) {
-              return;
-            }
-            setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
-            setPinError(null);
-          },
-          (err: unknown) => {
-            if (
-              !mountedRef.current ||
-              isStaleLoad() ||
-              pinSeqRef.current !== quoteLoadPinSeq ||
-              offlineModeRef.current
-            ) {
-              return;
-            }
-            setPinError(
-              err instanceof Error
-                ? err.message
-                : "Could not load Quote of the Day.",
-            );
-          },
-        );
+        if (!pinInFlightRef.current) {
+          void fetchTodayQuote(client).then(
+            (quoteResult) => {
+              if (
+                !mountedRef.current ||
+                isStaleLoad() ||
+                pinInFlightRef.current ||
+                quoteEpochRef.current !== quoteEpochAtStart
+              ) {
+                return;
+              }
+              setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
+              setPinError(null);
+            },
+            (err: unknown) => {
+              if (
+                !mountedRef.current ||
+                isStaleLoad() ||
+                pinInFlightRef.current ||
+                quoteEpochRef.current !== quoteEpochAtStart ||
+                offlineModeRef.current
+              ) {
+                return;
+              }
+              setPinError(
+                err instanceof Error
+                  ? err.message
+                  : "Could not load Quote of the Day.",
+              );
+            },
+          );
+        }
         const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
           fetchSpaceMe(client),
           getDailyReview(client, {
@@ -1113,6 +1118,7 @@ function DailyReviewWorkspace() {
           setReflectErrors({});
           setReflectDrafts({});
           pinSeqRef.current += 1;
+          quoteEpochRef.current += 1;
           pinInFlightRef.current = false;
           setPinBusy(false);
           setPinnedQuoteSubject(null);
@@ -1226,6 +1232,7 @@ function DailyReviewWorkspace() {
     submittingRef.current = false;
     inFlightKeyRef.current = null;
     pinSeqRef.current += 1;
+    quoteEpochRef.current += 1;
     pinInFlightRef.current = false;
     resetMentions();
     setLoadedProjectScope(null);
@@ -1585,6 +1592,7 @@ function DailyReviewWorkspace() {
       pinnedQuoteSubject !== null &&
       isSameLearningSubject(pinnedQuoteSubject, targetSubject);
     const reqSeq = ++pinSeqRef.current;
+    quoteEpochRef.current += 1;
     const expectedOwnerId = ownerId;
     const expectedScope = draftOwnerScopeRef.current;
     const storeGeneration = getOfflineStoreGeneration();
@@ -1628,6 +1636,7 @@ function DailyReviewWorkspace() {
       toast.error(message);
     } finally {
       if (reqSeq === pinSeqRef.current) {
+        quoteEpochRef.current += 1;
         pinInFlightRef.current = false;
         setPinBusy(false);
       }

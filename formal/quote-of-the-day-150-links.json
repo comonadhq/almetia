@@ -66,7 +66,10 @@
     },
     {
       "criterion": "QOTD-RACE-2",
-      "controls": ["daily-quote-review-session"]
+      "controls": [
+        "daily-quote-review-session",
+        "daily-quote-review-refresh-race"
+      ]
     },
     {
       "criterion": "QOTD-ERR-1",

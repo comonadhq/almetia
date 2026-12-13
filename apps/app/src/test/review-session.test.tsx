@@ -3079,4 +3079,197 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review Refresh during in-flight Pin does not reset confirmed aria-pressed back to false [criterion:QOTD-RACE-2] [control:daily-quote-review-refresh-race]", async () => {
+    const user = userEvent.setup();
+    const originalFetch = globalThis.fetch;
+    const deferredPin = Promise.withResolvers<Response>();
+    const deferredRefreshQuote = Promise.withResolvers<Response>();
+    let quoteCallCount = 0;
+
+    const singleCardPlan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Card A passage for Refresh during Pin race.",
+          note: null,
+          title: "Book A",
+          author: "Author A",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(singleCardPlan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCallCount += 1;
+          if (quoteCallCount === 1) {
+            return trpcOk({ quote: null });
+          }
+          return deferredRefreshQuote.promise;
+        }
+        if (url.includes("/trpc/today.pinQuote")) {
+          return deferredPin.promise;
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText("Card A passage for Refresh during Pin race.");
+
+      await user.click(
+        screen.getByRole("button", { name: "Quote of the Day" }),
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("Card A passage for Refresh during Pin race.");
+
+      await act(async () => {
+        deferredPin.resolve(
+          trpcOk({
+            quote: {
+              kind: "highlight",
+              subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+              pinnedDate: "2026-12-13",
+              pinnedAt: "2026-12-13T10:00:00.000Z",
+              text: "Card A passage for Refresh during Pin race.",
+              note: null,
+              documentId: null,
+              sourceTitle: "Book A",
+              author: "Author A",
+              attributedTo: "Author A",
+              attributedWork: "Book A",
+              provenance: "verified",
+            },
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Pinned for Today" })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+
+      deferredRefreshQuote.resolve(trpcOk({ quote: null }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(
+        screen
+          .getByRole("button", { name: "Pinned for Today" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+
+      const deferredUnpin = Promise.withResolvers<Response>();
+      const secondRefreshQuote = Promise.withResolvers<Response>();
+      const prevFetch = globalThis.fetch;
+      Reflect.set(
+        globalThis,
+        "fetch",
+        async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          if (url.includes("/trpc/today.quote")) {
+            return secondRefreshQuote.promise;
+          }
+          if (url.includes("/trpc/today.clearQuote")) {
+            return deferredUnpin.promise;
+          }
+          return prevFetch(input);
+        },
+      );
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await screen.findByText("Card A passage for Refresh during Pin race.");
+      await user.click(
+        screen.getByRole("button", { name: "Pinned for Today" }),
+      );
+      await act(async () => {
+        deferredUnpin.resolve(trpcOk({ cleared: true }));
+      });
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+
+      secondRefreshQuote.resolve(
+        trpcOk({
+          quote: {
+            kind: "highlight",
+            subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+            pinnedDate: "2026-12-13",
+            pinnedAt: "2026-12-13T10:00:00.000Z",
+            text: "Card A passage for Refresh during Pin race.",
+            note: null,
+            documentId: null,
+            sourceTitle: "Book A",
+            author: "Author A",
+            attributedTo: "Author A",
+            attributedWork: "Book A",
+            provenance: "verified",
+          },
+        }),
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(
+        screen
+          .getByRole("button", { name: "Quote of the Day" })
+          .getAttribute("aria-pressed"),
+      ).toBe("false");
+    } finally {
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });
