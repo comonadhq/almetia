@@ -37,6 +37,7 @@ Init ==
 UserScrollForward(p) ==
   /\ p \in Positions
   /\ p > savedPos
+  /\ p >= currentPos
   /\ currentPos' = p
   /\ savedPos' = p
   /\ pending' = IF (inFlight /= -1 \/ p /= persistedPos) THEN p ELSE -1
@@ -46,7 +47,7 @@ UserScrollForward(p) ==
 
 UserScrollBackward(p) ==
   /\ p \in Positions
-  /\ p <= savedPos
+  /\ (p <= savedPos \/ p < currentPos)
   /\ currentPos' = p
   /\ savedPos' = savedPos
   /\ prevSaved' = savedPos

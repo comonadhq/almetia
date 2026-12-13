@@ -98,7 +98,7 @@ export function reduceDualProgress(
   switch (action.kind) {
     case "user_scroll": {
       const next = clampReadingProgress(action.progress);
-      if (next <= state.savedProgress) {
+      if (next <= state.savedProgress || next < state.currentProgress) {
         return {
           state: {
             ...state,

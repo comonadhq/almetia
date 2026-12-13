@@ -281,15 +281,22 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     expect(screen.getByTestId("diverged").textContent).toBe("true");
     expect(writes).toEqual([]);
 
+    setScrollMetrics({ scrollY: 500, scrollHeight: 2000, innerHeight: 1000 });
+    fireEvent.scroll(window);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(screen.getByTestId("current").textContent).toBe("0.5");
+    expect(screen.getByTestId("saved").textContent).toBe("0.2");
+    expect(writes).toEqual([]);
+
     await user.click(
       screen.getByRole("button", { name: "Programmatic no event" }),
     );
-    setScrollMetrics({ scrollY: 500, scrollHeight: 2000, innerHeight: 1000 });
+    setScrollMetrics({ scrollY: 900, scrollHeight: 2000, innerHeight: 1000 });
     fireEvent.scroll(window);
 
     await waitFor(() => {
-      expect(writes).toEqual([0.5]);
-      expect(screen.getByTestId("saved").textContent).toBe("0.5");
+      expect(writes).toEqual([0.9]);
+      expect(screen.getByTestId("saved").textContent).toBe("0.9");
     });
   });
 

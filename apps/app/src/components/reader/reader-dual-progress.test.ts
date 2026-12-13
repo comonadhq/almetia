@@ -258,6 +258,47 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(returnedToPersisted.state.pendingSource).toBeNull();
     expect(returnedToPersisted.flushMode).toBe("none");
   });
+
+  test("preserves savedProgress on upward scroll after a forward programmatic jump", () => {
+    const start = createInitialDualProgressState(0.2, true);
+    const down = reduceDualProgress(start, {
+      kind: "user_scroll",
+      progress: 0.6,
+    });
+    const inFlight = reduceDualProgress(down.state, {
+      kind: "write_started",
+      target: 0.6,
+    });
+    const findJump = reduceDualProgress(inFlight.state, {
+      kind: "programmatic_scroll",
+      progress: 0.98,
+    });
+    const scrollUpDuringFlight = reduceDualProgress(findJump.state, {
+      kind: "user_scroll",
+      progress: 0.9413,
+    });
+    expect(scrollUpDuringFlight.state.currentProgress).toBe(0.9413);
+    expect(scrollUpDuringFlight.state.savedProgress).toBe(0.6);
+    expect(scrollUpDuringFlight.state.pendingTarget).toBeNull();
+    expect(scrollUpDuringFlight.flushMode).toBe("none");
+
+    const settled = reduceDualProgress(scrollUpDuringFlight.state, {
+      kind: "write_succeeded",
+      target: 0.6,
+    });
+    expect(settled.state.savedProgress).toBe(0.6);
+    expect(settled.state.persistedProgress).toBe(0.6);
+    expect(settled.flushMode).toBe("none");
+
+    const scrollUpAfterSettle = reduceDualProgress(settled.state, {
+      kind: "user_scroll",
+      progress: 0.9,
+    });
+    expect(scrollUpAfterSettle.state.currentProgress).toBe(0.9);
+    expect(scrollUpAfterSettle.state.savedProgress).toBe(0.6);
+    expect(scrollUpAfterSettle.state.pendingTarget).toBeNull();
+    expect(scrollUpAfterSettle.flushMode).toBe("none");
+  });
 });
 
 describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
