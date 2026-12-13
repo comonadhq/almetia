@@ -169,7 +169,7 @@
     "hides": "Tie-group competition rank computation, duplicate-id best-score deduplication, null/NaN score fallback ordering, and canonical contribution sorting stay inside rrf.ts.",
     "callersKnow": [
       "Retrieval lists pass SQL scores with explicit direction ('desc' for FTS rank, 'asc' for vector distance) and receive permutation-invariant fused hits.",
-      "FusedRow arrays form a commutative monoid under mergeFusedRows with the empty array as identity."
+      "Canonical FusedRow arrays (sorted, unique by id, with valid positive-rank contributions scored at the same k) form a commutative monoid under mergeFusedRows with the empty array as identity."
     ],
     "deletionTest": "Removing competition ranking from rrf.ts forces each SQL caller to either fabricate positional ranks on ties (breaking exact vector matches) or add window functions that block pgvector HNSW index scans.",
     "alternatives": [
@@ -199,7 +199,7 @@
       }
     ],
     "omitted": [
-      "PostgreSQL incremental sort tie-breaking on c.id asc for candidateLimit cutoffs beyond two records is verified by live Postgres EXPLAIN and integration tests rather than bounded into the 2-record TLA+ state space."
+      "PostgreSQL incremental sort tie-breaking on c.id asc and cross-signal score retention across candidateLimit cutoffs beyond two records are verified by live Postgres EXPLAIN and split-tie integration tests rather than bounded into the 2-record TLA+ state space."
     ]
   },
   "model": {
@@ -225,6 +225,6 @@
     }
   },
   "limits": [
-    "The finite TLA+ model exhaustively checks two records over discrete FTS scores and vector distances; live PostgreSQL tests verify real pgvector cosine distances, zero-vector NaN handling, and ts_rank_cd ties."
+    "The finite TLA+ model exhaustively checks two records over discrete FTS scores and vector distances; live PostgreSQL tests verify real pgvector cosine distances, zero-vector NaN handling, ts_rank_cd ties, and split-tie candidate limits at 31 chunks and 25 Highlights across UUID orders."
   ]
 }
