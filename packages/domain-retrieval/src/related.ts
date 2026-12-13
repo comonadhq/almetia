@@ -7,8 +7,12 @@ import { sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
-import { type RankedList, reciprocalRankFusion } from "./rrf";
 import { RetrievalError } from "./search";
+import {
+  fuseHybridCandidates,
+  RawSignalScoreSchema,
+  vectorScoreExprSql,
+} from "./sql-score";
 
 export interface RelatedHighlightsInput {
   readonly userId: string;
@@ -112,6 +116,12 @@ const RawRelatedRowSchema = z.object({
   content: z.string(),
 });
 
+const RawRelatedScoreRowSchema = z.object({
+  highlight_id: z.string(),
+  fts_score: RawSignalScoreSchema,
+  vector_score: RawSignalScoreSchema,
+});
+
 function formatPgVector(values: readonly number[]): string {
   const safe = values.map((v) => (Number.isFinite(v) ? v : 0));
   return `[${safe.join(",")}]`;
@@ -181,6 +191,12 @@ export function findRelatedHighlights(
                     )
                 )`
               : sql.empty();
+          const vectorLiteral =
+            input.queryEmbedding !== undefined &&
+            input.queryEmbedding.length === 1536
+              ? formatPgVector(input.queryEmbedding)
+              : null;
+
           let ftsRows: z.infer<typeof RawRelatedRowSchema>[] = [];
           if (orQuery.length > 0) {
             const ftsRaw = await tx.execute(sql`
@@ -202,7 +218,7 @@ export function findRelatedHighlights(
                 ${parentEligiblePredicate}
                 ${projectPredicate}
                 and c.tsv @@ to_tsquery('english', ${orQuery})
-              order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc
+              order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc, c.id asc
               limit ${candidateLimit}
             `);
             ftsRows = Array.from(ftsRaw).map((row) =>
@@ -211,11 +227,7 @@ export function findRelatedHighlights(
           }
 
           let vectorRows: z.infer<typeof RawRelatedRowSchema>[] = [];
-          if (
-            input.queryEmbedding !== undefined &&
-            input.queryEmbedding.length === 1536
-          ) {
-            const vectorLiteral = formatPgVector(input.queryEmbedding);
+          if (vectorLiteral !== null) {
             const vecRaw = await tx.execute(sql`
               select
                 h.id::text as highlight_id,
@@ -235,7 +247,7 @@ export function findRelatedHighlights(
                 ${parentEligiblePredicate}
                 ${projectPredicate}
                 and c.embedding is not null
-              order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
+              order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc, c.id asc
               limit ${candidateLimit}
             `);
             vectorRows = Array.from(vecRaw).map((row) =>
@@ -247,31 +259,74 @@ export function findRelatedHighlights(
             string,
             z.infer<typeof RawRelatedRowSchema>
           >();
-          for (const row of ftsRows) byHighlightId.set(row.highlight_id, row);
+          const ftsHighlightIds = new Set<string>();
+          const vectorHighlightIds = new Set<string>();
+          for (const row of ftsRows) {
+            ftsHighlightIds.add(row.highlight_id);
+            if (!byHighlightId.has(row.highlight_id)) {
+              byHighlightId.set(row.highlight_id, row);
+            }
+          }
           for (const row of vectorRows) {
+            vectorHighlightIds.add(row.highlight_id);
             if (!byHighlightId.has(row.highlight_id)) {
               byHighlightId.set(row.highlight_id, row);
             }
           }
 
-          const rankedLists: RankedList[] = [];
-          if (ftsRows.length > 0) {
-            rankedLists.push({
-              source: "fts",
-              ids: ftsRows.map((row) => row.highlight_id),
-            });
-          }
-          if (vectorRows.length > 0) {
-            rankedLists.push({
-              source: "vector",
-              ids: vectorRows.map((row) => row.highlight_id),
-            });
+          const candidateHighlightIds = [...byHighlightId.keys()];
+          if (candidateHighlightIds.length === 0) {
+            return [];
           }
 
-          const fused = reciprocalRankFusion(rankedLists, {
-            k: 60,
-            limit: candidateLimit,
-          });
+          const highlightIdLiterals = sql.join(
+            candidateHighlightIds.map((id) => sql`${id}::uuid`),
+            sql`, `,
+          );
+          const ftsScoreMaxSelect =
+            orQuery.length > 0
+              ? sql`max(case when c.tsv @@ to_tsquery('english', ${orQuery}) then ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) else null end) as fts_score`
+              : sql`null::double precision as fts_score`;
+          const scoreRaw = await tx.execute(sql`
+            select
+              c.highlight_id::text as highlight_id,
+              ${ftsScoreMaxSelect},
+              min(${vectorScoreExprSql(vectorLiteral)}) as vector_score
+            from public.chunks c
+            where c.deleted_at is null
+              and c.space_id = ${input.spaceId}::uuid
+              and c.highlight_id in (${highlightIdLiterals})
+            group by c.highlight_id
+          `);
+          const scoreRows = Array.from(scoreRaw).map((row) =>
+            RawRelatedScoreRowSchema.parse(row),
+          );
+
+          const fused = fuseHybridCandidates(
+            scoreRows
+              .filter(
+                (row) =>
+                  row.fts_score !== null ||
+                  ftsHighlightIds.has(row.highlight_id),
+              )
+              .map((row) => ({
+                id: row.highlight_id,
+                ftsScore: row.fts_score,
+                vectorScore: row.vector_score,
+              })),
+            scoreRows
+              .filter(
+                (row) =>
+                  row.vector_score !== null ||
+                  vectorHighlightIds.has(row.highlight_id),
+              )
+              .map((row) => ({
+                id: row.highlight_id,
+                ftsScore: row.fts_score,
+                vectorScore: row.vector_score,
+              })),
+            { k: 60, limit: candidateLimit },
+          );
 
           const hydrated: RelatedHighlightHit[] = [];
           for (const item of fused) {

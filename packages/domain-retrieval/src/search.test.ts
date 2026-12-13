@@ -587,4 +587,537 @@ describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () =
       false,
     );
   });
+
+  test("ranks an exact vector related Highlight first when FTS scores tie regardless of insertion order [criterion:BUG-172-2] [control:related-highlights-tie-order]", async () => {
+    const tieUser = "e5553333-3333-4333-8333-333333333333";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${tieUser}, 'related-tie-172@almetia.test')
+      on conflict (id) do nothing
+    `;
+    try {
+      const spaceRows = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, tieUser));
+      const tieSpace = spaceRows[0];
+      if (tieSpace === undefined) {
+        throw new Error("Expected Space for related tie test");
+      }
+
+      let currentDocId = "";
+      let exactHlId = "";
+      let orthogonalHlId = "";
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: tieUser, role: "authenticated" },
+        async (tx) => {
+          const [currentDoc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: tieSpace.id,
+              kind: "book",
+              title: "Active Reading Document",
+              readingStatus: "later",
+              brainStatus: "evergreen",
+            })
+            .returning({ id: documents.id });
+          const [sourceDoc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: tieSpace.id,
+              kind: "book",
+              title: "Navigation Treatise",
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+            })
+            .returning({ id: documents.id });
+          if (currentDoc === undefined || sourceDoc === undefined) {
+            throw new Error("Expected seed documents");
+          }
+          currentDocId = currentDoc.id;
+
+          const [orthogonalHl] = await tx
+            .insert(highlights)
+            .values({
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              text: "Sextant observation note recorded during calm weather.",
+              contentHash: "related-tie-orthogonal-172",
+            })
+            .returning({ id: highlights.id });
+          const [exactHl] = await tx
+            .insert(highlights)
+            .values({
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              text: "Sextant calibration rule verified against horizon sights.",
+              contentHash: "related-tie-exact-172",
+            })
+            .returning({ id: highlights.id });
+          if (orthogonalHl === undefined || exactHl === undefined) {
+            throw new Error("Expected seed highlights");
+          }
+          orthogonalHlId = orthogonalHl.id;
+          exactHlId = exactHl.id;
+
+          await tx.insert(chunks).values([
+            {
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              highlightId: orthogonalHl.id,
+              chunkIndex: 0,
+              content: "Sextant observation note recorded during calm weather.",
+              embedding: unitVector(4),
+            },
+            {
+              spaceId: tieSpace.id,
+              documentId: sourceDoc.id,
+              highlightId: exactHl.id,
+              chunkIndex: 0,
+              content:
+                "Sextant calibration rule verified against horizon sights.",
+              embedding: unitVector(3),
+            },
+          ]);
+        },
+      );
+
+      const layer = makeSpaceDbLayer(spaceDb);
+      const related = await Effect.runPromise(
+        Effect.provide(
+          findRelatedHighlights({
+            userId: tieUser,
+            spaceId: tieSpace.id,
+            excludeDocumentId: currentDocId,
+            queryText: "sextant",
+            queryEmbedding: unitVector(3),
+            limit: 6,
+          }),
+          layer,
+        ),
+      );
+
+      expect(related.map((h) => h.highlightId)).toEqual([
+        exactHlId,
+        orthogonalHlId,
+      ]);
+      expect(related[0]?.score).toBeGreaterThan(
+        related[1]?.score ?? Number.POSITIVE_INFINITY,
+      );
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${tieUser}`;
+    }
+  });
+
+  test("preserves exact related Highlight winners when SQL candidate limits split 25-row FTS or vector ties across UUID orders [criterion:BUG-172-2] [control:related-highlights-split-tie]", async () => {
+    for (const [caseIndex, exactChunkId] of [
+      "ffffffff-ffff-4fff-8fff-fffffffffff5",
+      "00000000-0000-4000-8000-000000000005",
+    ].entries()) {
+      const splitUser = `e888888${caseIndex}-8888-4888-8888-888888888888`;
+      await spaceDb.client`delete from auth.users where id = ${splitUser}`;
+      await spaceDb.client`
+        insert into auth.users (id, email)
+        values (${splitUser}, ${`related-split-${caseIndex}@almetia.test`})
+      `;
+
+      try {
+        const ownedSpaces = await spaceDb.db
+          .select({ id: spaces.id })
+          .from(spaces)
+          .where(eq(spaces.ownerId, splitUser));
+        const ownedSpace = ownedSpaces[0];
+        if (ownedSpace === undefined) {
+          throw new Error("Expected auto-created related split-tie Space");
+        }
+
+        let currentDocId = "";
+        let exactFtsHlId = "";
+        let exactVecHlId = "";
+
+        await withSpaceTransaction(
+          spaceDb,
+          { userId: splitUser, role: "authenticated" },
+          async (tx) => {
+            const [currentDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Current Reading Book",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            const [sourceDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Navigation Corpus",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            if (currentDoc === undefined || sourceDoc === undefined) {
+              throw new Error("Expected seed documents");
+            }
+            currentDocId = currentDoc.id;
+
+            const [exactFtsHl] = await tx
+              .insert(highlights)
+              .values({
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                text: "Sextant calibration rule verified against horizon sights.",
+                contentHash: `related-split-exact-fts-${caseIndex}`,
+              })
+              .returning({ id: highlights.id });
+            if (exactFtsHl === undefined) {
+              throw new Error("Expected exact FTS Highlight");
+            }
+            exactFtsHlId = exactFtsHl.id;
+
+            const ftsDecoyHls = await tx
+              .insert(highlights)
+              .values(
+                Array.from({ length: 24 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  documentId: sourceDoc.id,
+                  text: `Sextant observation note ${idx + 1} in calm weather.`,
+                  contentHash: `related-split-decoy-fts-${caseIndex}-${idx + 1}`,
+                })),
+              )
+              .returning({ id: highlights.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: exactChunkId,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: exactFtsHl.id,
+                chunkIndex: 0,
+                content:
+                  "Sextant calibration rule verified against horizon sights.",
+                embedding: unitVector(8),
+              },
+              ...ftsDecoyHls.map((hl, idx) => ({
+                id: `7000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: hl.id,
+                chunkIndex: 0,
+                content: `Sextant observation note ${idx + 1} in calm weather.`,
+                embedding: unitVector(9),
+              })),
+            ]);
+
+            const [exactVecHl] = await tx
+              .insert(highlights)
+              .values({
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                text: "Chronometer drift chronometer table chronometer sight.",
+                contentHash: `related-split-exact-vec-${caseIndex}`,
+              })
+              .returning({ id: highlights.id });
+            if (exactVecHl === undefined) {
+              throw new Error("Expected exact vector Highlight");
+            }
+            exactVecHlId = exactVecHl.id;
+
+            const vecDecoyHls = await tx
+              .insert(highlights)
+              .values(
+                Array.from({ length: 24 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  documentId: sourceDoc.id,
+                  text: `Chronometer note ${idx + 1} logged once at noon.`,
+                  contentHash: `related-split-decoy-vec-${caseIndex}-${idx + 1}`,
+                })),
+              )
+              .returning({ id: highlights.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: `ffffffff-ffff-4fff-8fff-fffffffffff${caseIndex + 7}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: exactVecHl.id,
+                chunkIndex: 0,
+                content:
+                  "Chronometer drift chronometer table chronometer sight.",
+                embedding: unitVector(10),
+              },
+              ...vecDecoyHls.map((hl, idx) => ({
+                id: `8000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: hl.id,
+                chunkIndex: 0,
+                content: `Chronometer note ${idx + 1} logged once at noon.`,
+                embedding: unitVector(10),
+              })),
+            ]);
+          },
+        );
+
+        const layer = makeSpaceDbLayer(spaceDb);
+        const ftsSplitRelated = await Effect.runPromise(
+          Effect.provide(
+            findRelatedHighlights({
+              userId: splitUser,
+              spaceId: ownedSpace.id,
+              excludeDocumentId: currentDocId,
+              queryText: "sextant",
+              queryEmbedding: unitVector(8),
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(ftsSplitRelated[0]?.highlightId).toBe(exactFtsHlId);
+        expect(ftsSplitRelated[0]?.score).toBeCloseTo(2 / 61, 10);
+
+        const vecSplitRelated = await Effect.runPromise(
+          Effect.provide(
+            findRelatedHighlights({
+              userId: splitUser,
+              spaceId: ownedSpace.id,
+              excludeDocumentId: currentDocId,
+              queryText: "chronometer",
+              queryEmbedding: unitVector(10),
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(vecSplitRelated[0]?.highlightId).toBe(exactVecHlId);
+        expect(vecSplitRelated[0]?.score).toBeCloseTo(2 / 61, 10);
+      } finally {
+        await spaceDb.client`delete from auth.users where id = ${splitUser}`;
+      }
+    }
+  });
+
+  test("aggregates best FTS and vector scores across multi-chunk Highlights when SQL limits split ties across UUID orders [criterion:BUG-172-2] [control:related-highlights-multichunk-tie]", async () => {
+    const oppositeVector = (hotIndex: number): number[] =>
+      Array.from({ length: 1536 }, (_, i) => (i === hotIndex ? -1 : 0));
+
+    for (const [caseIndex, tiedTargetChunkId] of [
+      "ffffffff-ffff-4fff-8fff-fffffffffff9",
+      "00000000-0000-4000-8000-000000000009",
+    ].entries()) {
+      const multiUser = `e999999${caseIndex}-9999-4999-8999-999999999999`;
+      await spaceDb.client`delete from auth.users where id = ${multiUser}`;
+      await spaceDb.client`
+        insert into auth.users (id, email)
+        values (${multiUser}, ${`related-multichunk-${caseIndex}@almetia.test`})
+      `;
+
+      try {
+        const ownedSpaces = await spaceDb.db
+          .select({ id: spaces.id })
+          .from(spaces)
+          .where(eq(spaces.ownerId, multiUser));
+        const ownedSpace = ownedSpaces[0];
+        if (ownedSpace === undefined) {
+          throw new Error("Expected auto-created multichunk Space");
+        }
+
+        let currentDocId = "";
+        let ftsTargetHlId = "";
+        let vecTargetHlId = "";
+
+        await withSpaceTransaction(
+          spaceDb,
+          { userId: multiUser, role: "authenticated" },
+          async (tx) => {
+            const [currentDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Active Reading Document",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            const [sourceDoc] = await tx
+              .insert(documents)
+              .values({
+                spaceId: ownedSpace.id,
+                kind: "book",
+                title: "Multi-Chunk Corpus",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+              })
+              .returning({ id: documents.id });
+            if (currentDoc === undefined || sourceDoc === undefined) {
+              throw new Error("Expected seed documents");
+            }
+            currentDocId = currentDoc.id;
+
+            const [ftsTargetHl] = await tx
+              .insert(highlights)
+              .values({
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                text: "Sextant calibration excerpt paired with a zenith vector passage.",
+                contentHash: `multichunk-fts-target-${caseIndex}`,
+              })
+              .returning({ id: highlights.id });
+            if (ftsTargetHl === undefined) {
+              throw new Error("Expected multichunk FTS target Highlight");
+            }
+            ftsTargetHlId = ftsTargetHl.id;
+
+            const ftsDecoys = await tx
+              .insert(highlights)
+              .values(
+                Array.from({ length: 24 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  documentId: sourceDoc.id,
+                  text: `Sextant observation note ${idx + 1}.`,
+                  contentHash: `multichunk-fts-decoy-${caseIndex}-${idx + 1}`,
+                })),
+              )
+              .returning({ id: highlights.id });
+
+            await tx.insert(chunks).values([
+              {
+                id: tiedTargetChunkId,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: ftsTargetHl.id,
+                chunkIndex: 0,
+                content: "Sextant observation recorded in overcast conditions.",
+                embedding: oppositeVector(11),
+              },
+              {
+                id: `9000000${caseIndex}-0000-4000-8000-000000000099`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: ftsTargetHl.id,
+                chunkIndex: 1,
+                content: "Zenith altitude table for open ocean navigation.",
+                embedding: unitVector(11),
+              },
+              ...ftsDecoys.map((hl, idx) => ({
+                id: `5000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: hl.id,
+                chunkIndex: 0,
+                content: `Sextant observation note ${idx + 1}.`,
+                embedding: unitVector(12),
+              })),
+            ]);
+
+            const [vecTargetHl] = await tx
+              .insert(highlights)
+              .values({
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                text: "Chronometer drift chronometer table paired with a zenith passage.",
+                contentHash: `multichunk-vec-target-${caseIndex}`,
+              })
+              .returning({ id: highlights.id });
+            if (vecTargetHl === undefined) {
+              throw new Error("Expected multichunk vector target Highlight");
+            }
+            vecTargetHlId = vecTargetHl.id;
+
+            const vecDecoys = await tx
+              .insert(highlights)
+              .values(
+                Array.from({ length: 24 }, (_, idx) => ({
+                  spaceId: ownedSpace.id,
+                  documentId: sourceDoc.id,
+                  text: `Chronometer note ${idx + 1} recorded at noon.`,
+                  contentHash: `multichunk-vec-decoy-${caseIndex}-${idx + 1}`,
+                })),
+              )
+              .returning({ id: highlights.id });
+
+            const vecTiedChunkId =
+              caseIndex === 0
+                ? "ffffffff-ffff-4fff-8fff-fffffffffffa"
+                : "00000000-0000-4000-8000-00000000000a";
+
+            await tx.insert(chunks).values([
+              {
+                id: `9100000${caseIndex}-0000-4000-8000-000000000099`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: vecTargetHl.id,
+                chunkIndex: 0,
+                content:
+                  "Chronometer calibration chronometer sight chronometer log.",
+                embedding: oppositeVector(13),
+              },
+              {
+                id: vecTiedChunkId,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: vecTargetHl.id,
+                chunkIndex: 1,
+                content: "Zenith angle measurement for clear nights.",
+                embedding: unitVector(13),
+              },
+              ...vecDecoys.map((hl, idx) => ({
+                id: `6000000${caseIndex}-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                spaceId: ownedSpace.id,
+                documentId: sourceDoc.id,
+                highlightId: hl.id,
+                chunkIndex: 0,
+                content: `Chronometer note ${idx + 1} recorded at noon.`,
+                embedding: unitVector(13),
+              })),
+            ]);
+          },
+        );
+
+        const layer = makeSpaceDbLayer(spaceDb);
+        const ftsMultiRes = await Effect.runPromise(
+          Effect.provide(
+            findRelatedHighlights({
+              userId: multiUser,
+              spaceId: ownedSpace.id,
+              excludeDocumentId: currentDocId,
+              queryText: "sextant",
+              queryEmbedding: unitVector(11),
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(ftsMultiRes[0]?.highlightId).toBe(ftsTargetHlId);
+        expect(ftsMultiRes[0]?.score).toBeCloseTo(2 / 61, 10);
+
+        const vecMultiRes = await Effect.runPromise(
+          Effect.provide(
+            findRelatedHighlights({
+              userId: multiUser,
+              spaceId: ownedSpace.id,
+              excludeDocumentId: currentDocId,
+              queryText: "chronometer",
+              queryEmbedding: unitVector(13),
+              limit: 1,
+            }),
+            layer,
+          ),
+        );
+        expect(vecMultiRes[0]?.highlightId).toBe(vecTargetHlId);
+        expect(vecMultiRes[0]?.score).toBeCloseTo(2 / 61, 10);
+      } finally {
+        await spaceDb.client`delete from auth.users where id = ${multiUser}`;
+      }
+    }
+  });
 });

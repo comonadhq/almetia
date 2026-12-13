@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/retrieval-bug-172-contract.md"],
+  "tests": [
+    "packages/domain-retrieval/src/retrieval.test.ts",
+    "packages/domain-retrieval/src/search.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "BUG-172-1",
+      "controls": [
+        "rrf-competition-rank",
+        "rrf-algebraic-laws",
+        "hybrid-search-tie-order",
+        "hybrid-search-split-tie"
+      ]
+    },
+    {
+      "criterion": "BUG-172-2",
+      "controls": [
+        "related-highlights-tie-order",
+        "related-highlights-split-tie",
+        "related-highlights-multichunk-tie"
+      ]
+    }
+  ]
+}

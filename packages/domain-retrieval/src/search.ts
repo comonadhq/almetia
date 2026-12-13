@@ -7,7 +7,11 @@ import { sql } from "drizzle-orm";
 import { Data, Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
-import { type RankedList, reciprocalRankFusion } from "./rrf";
+import {
+  fuseHybridCandidates,
+  RawSignalScoreSchema,
+  vectorScoreExprSql,
+} from "./sql-score";
 
 export class RetrievalError extends Data.TaggedError("RetrievalError")<{
   readonly message: string;
@@ -51,6 +55,8 @@ const RawChunkRowSchema = z.object({
   note_id: z.string().nullable(),
   title: z.string().nullable(),
   content: z.string(),
+  fts_score: RawSignalScoreSchema,
+  vector_score: RawSignalScoreSchema,
 });
 
 function formatPgVector(values: readonly number[]): string {
@@ -118,6 +124,12 @@ export function hybridSearch(
                 )`
               : sql``;
 
+          const vectorLiteral =
+            input.queryEmbedding !== undefined &&
+            input.queryEmbedding.length === 1536
+              ? formatPgVector(input.queryEmbedding)
+              : null;
+
           const ftsRaw = await tx.execute(sql`
           select
             c.id::text as chunk_id,
@@ -125,7 +137,9 @@ export function hybridSearch(
             c.highlight_id::text as highlight_id,
             c.note_id::text as note_id,
             coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
-            c.content as content
+            c.content as content,
+            ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) as fts_score,
+            ${vectorScoreExprSql(vectorLiteral)} as vector_score
           from public.chunks c
           left join public.documents d on d.id = c.document_id
           left join public.highlights h on h.id = c.highlight_id
@@ -135,7 +149,7 @@ export function hybridSearch(
             ${activeSubjectPredicate}
             ${projectPredicate}
             and c.tsv @@ websearch_to_tsquery('english', ${query})
-          order by ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) desc
+          order by ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) desc, c.id asc
           limit ${candidateLimit}
         `);
 
@@ -144,11 +158,7 @@ export function hybridSearch(
           );
 
           let vectorRows: z.infer<typeof RawChunkRowSchema>[] = [];
-          if (
-            input.queryEmbedding !== undefined &&
-            input.queryEmbedding.length === 1536
-          ) {
-            const vectorLiteral = formatPgVector(input.queryEmbedding);
+          if (vectorLiteral !== null) {
             const vecRaw = await tx.execute(sql`
             select
               c.id::text as chunk_id,
@@ -156,7 +166,13 @@ export function hybridSearch(
               c.highlight_id::text as highlight_id,
               c.note_id::text as note_id,
               coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
-              c.content as content
+              c.content as content,
+              case
+                when c.tsv @@ websearch_to_tsquery('english', ${query})
+                  then ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query}))
+                else null
+              end as fts_score,
+              ${vectorScoreExprSql(vectorLiteral)} as vector_score
             from public.chunks c
             left join public.documents d on d.id = c.document_id
             left join public.highlights h on h.id = c.highlight_id
@@ -166,7 +182,7 @@ export function hybridSearch(
               ${scopePredicate}
               ${activeSubjectPredicate}
               ${projectPredicate}
-            order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
+            order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc, c.id asc
             limit ${candidateLimit}
           `);
             vectorRows = Array.from(vecRaw).map((row) =>
@@ -180,24 +196,19 @@ export function hybridSearch(
             if (!byId.has(row.chunk_id)) byId.set(row.chunk_id, row);
           }
 
-          const rankedLists: RankedList[] = [];
-          if (ftsRows.length > 0) {
-            rankedLists.push({
-              source: "fts",
-              ids: ftsRows.map((r) => r.chunk_id),
-            });
-          }
-          if (vectorRows.length > 0) {
-            rankedLists.push({
-              source: "vector",
-              ids: vectorRows.map((r) => r.chunk_id),
-            });
-          }
-
-          const fused = reciprocalRankFusion(rankedLists, {
-            k: 60,
-            limit: candidateLimit,
-          });
+          const fused = fuseHybridCandidates(
+            ftsRows.map((r) => ({
+              id: r.chunk_id,
+              ftsScore: r.fts_score,
+              vectorScore: r.vector_score,
+            })),
+            vectorRows.map((r) => ({
+              id: r.chunk_id,
+              ftsScore: r.fts_score,
+              vectorScore: r.vector_score,
+            })),
+            { k: 60, limit: candidateLimit },
+          );
 
           const hydrated: SearchHit[] = [];
           for (const row of fused) {
