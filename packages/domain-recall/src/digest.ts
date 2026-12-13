@@ -4,12 +4,15 @@ import {
   type DigestChannel,
   type DigestPreviewItem,
   type DigestSettings,
-  isValidIanaTimeZone,
+  type LocalScheduleSlot,
   MAX_DIGEST_ITEMS,
   MIN_DIGEST_ITEMS,
+  resolveLocalScheduleSlot,
   type TriageState,
 } from "@almetia/schemas";
 import { isUnreadNoneDocument } from "./scheduler";
+
+export { type LocalScheduleSlot, resolveLocalScheduleSlot };
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096 as const;
 const DEFAULT_APP_BASE_URL = "https://app.almetia.com";
@@ -61,22 +64,6 @@ export interface RenderedTelegramDigest {
   readonly text: string;
   readonly includedItems: readonly DigestPreviewItem[];
 }
-
-export interface LocalScheduleSlot {
-  readonly digestDate: string;
-  readonly localHour: number;
-  readonly localDayOfWeek: number;
-}
-
-const WEEKDAY_MAP: Readonly<Record<string, number>> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-};
 
 function sanitizeBaseUrl(raw?: string): string {
   const candidate = raw?.trim();
@@ -148,47 +135,6 @@ export function computeDigestExposureEventId(
     w3.toString(16).padStart(8, "0");
 
   return `${p1}-${p2}-${p3}-${p4}-${p5}`;
-}
-
-/** Resolves local calendar date, hour (0..23), and weekday (0..6) in a Space timezone. */
-export function resolveLocalScheduleSlot(
-  now: Date,
-  timezone: string,
-): LocalScheduleSlot {
-  const safeTz = isValidIanaTimeZone(timezone) ? timezone.trim() : "UTC";
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: safeTz,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23",
-    weekday: "short",
-  }).formatToParts(now);
-
-  let year = "1970";
-  let month = "01";
-  let day = "01";
-  let localHour = 0;
-  let localDayOfWeek = 0;
-
-  for (const part of parts) {
-    if (part.type === "year") year = part.value;
-    else if (part.type === "month") month = part.value;
-    else if (part.type === "day") day = part.value;
-    else if (part.type === "hour") {
-      const parsed = Number.parseInt(part.value, 10);
-      localHour = Number.isFinite(parsed) ? parsed % 24 : 0;
-    } else if (part.type === "weekday") {
-      localDayOfWeek = WEEKDAY_MAP[part.value] ?? 0;
-    }
-  }
-
-  return {
-    digestDate: `${year}-${month}-${day}`,
-    localHour,
-    localDayOfWeek,
-  };
 }
 
 /** Determines whether a Space's configured digest schedule is due at `now`. */

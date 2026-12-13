@@ -15,6 +15,22 @@ const IANA_TIMEZONE_SHAPE_RE =
   /^[A-Za-z_][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/;
 const DIGEST_DATE_RE = /^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/;
 
+const WEEKDAY_MAP: Readonly<Record<string, number>> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+export interface LocalScheduleSlot {
+  readonly digestDate: string;
+  readonly localHour: number;
+  readonly localDayOfWeek: number;
+}
+
 export function isValidIanaTimeZone(value: string): boolean {
   const trimmed = value.trim();
   if (
@@ -30,6 +46,46 @@ export function isValidIanaTimeZone(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function resolveLocalScheduleSlot(
+  now: Date,
+  timezone: string,
+): LocalScheduleSlot {
+  const safeTz = isValidIanaTimeZone(timezone) ? timezone.trim() : "UTC";
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: safeTz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+    weekday: "short",
+  }).formatToParts(now);
+
+  let year = "1970";
+  let month = "01";
+  let day = "01";
+  let localHour = 0;
+  let localDayOfWeek = 0;
+
+  for (const part of parts) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+    else if (part.type === "hour") {
+      const parsed = Number.parseInt(part.value, 10);
+      localHour = Number.isFinite(parsed) ? parsed % 24 : 0;
+    } else if (part.type === "weekday") {
+      localDayOfWeek = WEEKDAY_MAP[part.value] ?? 0;
+    }
+  }
+
+  return {
+    digestDate: `${year}-${month}-${day}`,
+    localHour,
+    localDayOfWeek,
+  };
 }
 
 export const IanaTimeZoneSchema = z

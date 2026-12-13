@@ -1,9 +1,9 @@
 begin;
 
-select plan(395);
+select plan(414);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 26 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -18,13 +18,13 @@ select is(
         'capture_uploads', 'capture_events', 'sync_ops',
         'agent_grants', 'agent_grant_projects', 'agent_grant_events',
         'pending_agent_reviews', 'digest_deliveries', 'project_routing_dismissals',
-        'document_media', 'document_media_links'
+        'document_media', 'document_media_links', 'daily_quotes'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  26,
-  'all 26 public tables enable and force RLS'
+  27,
+  'all 27 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -1725,6 +1725,8 @@ begin
       values (s_id, '2026-12-03', 'email', 'sent', 3, now());
     insert into public.project_routing_dismissals (space_id, project_id, document_id)
       values (s_id, proj_id, doc_id);
+    insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+      values (s_id, '2026-12-03', hl_id);
   end loop;
 end $seed_b17$;
 
@@ -1787,10 +1789,11 @@ select is(
       + (select count(*) from public.project_routing_dismissals where space_id = s.d_space)
       + (select count(*) from public.document_media where space_id = s.d_space)
       + (select count(*) from public.document_media_links where space_id = s.d_space)
+      + (select count(*) from public.daily_quotes where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 31 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 32 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1856,10 +1859,11 @@ select is(
       + (select count(*) from public.project_routing_dismissals where space_id = s.f_space)
       + (select count(*) from public.document_media where space_id = s.f_space)
       + (select count(*) from public.document_media_links where space_id = s.f_space)
+      + (select count(*) from public.daily_quotes where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 31 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 32 Space tables'
 );
 
 select is(
@@ -1913,10 +1917,11 @@ select is(
       + (select count(*) from public.project_routing_dismissals where space_id = s.e_space)
       + (select count(*) from public.document_media where space_id = s.e_space)
       + (select count(*) from public.document_media_links where space_id = s.e_space)
+      + (select count(*) from public.daily_quotes where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  36,
-  'sibling Space E preserves all 36 rows across auth.users, users, spaces, and all 32 Space tables (including 2 inbox slugs)'
+  37,
+  'sibling Space E preserves all 37 rows across auth.users, users, spaces, and all 33 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1927,8 +1932,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  33,
-  'exact count of space_id tables across public and private is 33 so cascade coverage cannot drift silently'
+  34,
+  'exact count of space_id tables across public and private is 34 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -4053,6 +4058,214 @@ select is(
   (select count(*)::integer from public.capture_uploads where id = (select upload_old from _b09)),
   0,
   'purge_completed_capture_payloads deletes web_clip upload referenced by completed capture_event older than 30 days'
+);
+
+-- [control:pgtap-daily-quotes] [criterion:QOTD-DB-1]
+create temporary table _qotd (
+  user_a uuid,
+  user_b uuid,
+  space_a uuid,
+  space_b uuid,
+  hl_a uuid,
+  hl_b uuid,
+  note_a uuid,
+  note_b uuid
+) on commit drop;
+grant select on table _qotd to authenticated, almetia_agent;
+
+do $$
+declare
+  ua uuid := 'd1500001-1111-4111-8111-111111111111';
+  ub uuid := 'd1500002-1111-4111-8111-111111111111';
+  sa uuid;
+  sb uuid;
+  ha uuid := 'd1500003-1111-4111-8111-111111111111';
+  hb uuid := 'd1500004-1111-4111-8111-111111111111';
+  na uuid := 'd1500005-1111-4111-8111-111111111111';
+  nb uuid := 'd1500006-1111-4111-8111-111111111111';
+begin
+  insert into auth.users (id, email) values
+    (ua, 'qotd-a@almetia.test'),
+    (ub, 'qotd-b@almetia.test');
+  select id into sa from public.spaces where owner_id = ua;
+  select id into sb from public.spaces where owner_id = ub;
+  insert into public.highlights (id, space_id, document_id, text, provenance, content_hash) values
+    (ha, sa, null, 'Space A highlight passage', 'verified', 'qotd-hl-a'),
+    (hb, sb, null, 'Space B highlight passage', 'verified', 'qotd-hl-b');
+  insert into public.notes (id, space_id, title, slug, body_markdown) values
+    (na, sa, 'Space A note', 'space-a-note', 'Body A'),
+    (nb, sb, 'Space B note', 'space-b-note', 'Body B');
+  insert into _qotd (user_a, user_b, space_a, space_b, hl_a, hl_b, note_a, note_b)
+    values (ua, ub, sa, sb, ha, hb, na, nb);
+end $$;
+
+select ok(
+  not has_table_privilege('anon', 'public.daily_quotes', 'SELECT')
+  and not has_table_privilege('anon', 'public.daily_quotes', 'INSERT')
+  and not has_table_privilege('almetia_agent', 'public.daily_quotes', 'SELECT')
+  and not has_table_privilege('almetia_agent', 'public.daily_quotes', 'INSERT')
+  and not has_table_privilege('almetia_agent', 'public.daily_quotes', 'UPDATE')
+  and not has_table_privilege('almetia_agent', 'public.daily_quotes', 'DELETE'),
+  'public.daily_quotes grants zero privileges to anon and almetia_agent'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id, note_id)
+    select space_a, '2026-12-13', null, null from _qotd$$,
+  '23514',
+  null,
+  'daily_quotes rejects rows with neither highlight_id nor note_id'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id, note_id)
+    select space_a, '2026-12-13', hl_a, note_a from _qotd$$,
+  '23514',
+  null,
+  'daily_quotes rejects rows with both highlight_id and note_id'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+    select space_a, '2026-02-29', hl_a from _qotd$$,
+  '23514',
+  null,
+  'daily_quotes rejects non-leap February 29'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+    select space_a, '2026-04-31', hl_a from _qotd$$,
+  '23514',
+  null,
+  'daily_quotes rejects impossible April 31'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+    select space_a, '2026-12-13', hl_b from _qotd$$,
+  '23503',
+  null,
+  'daily_quotes composite highlight FK rejects cross-Space highlight_id'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, note_id)
+    select space_a, '2026-12-13', note_b from _qotd$$,
+  '23503',
+  null,
+  'daily_quotes composite note FK rejects cross-Space note_id'
+);
+
+select set_config('request.jwt.claim.sub', 'd1500001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"d1500001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select lives_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+    select space_a, '2024-02-29', hl_a from _qotd$$,
+  'authenticated owner inserts a valid leap-day Highlight pin'
+);
+
+select lives_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, note_id)
+    select space_a, '2026-12-13', note_a from _qotd
+    on conflict (space_id) do update
+      set pinned_date = excluded.pinned_date,
+          highlight_id = excluded.highlight_id,
+          note_id = excluded.note_id,
+          pinned_at = now()$$,
+  'authenticated owner upserts same-Space pin from Highlight to Note'
+);
+
+select is(
+  (select count(*)::integer from public.daily_quotes where space_id = (select space_a from _qotd) and note_id = (select note_a from _qotd) and highlight_id is null),
+  1,
+  'daily_quotes holds one row pointing to note_a after replacement'
+);
+
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+    select space_b, '2026-12-13', hl_b from _qotd$$,
+  '42501',
+  null,
+  'authenticated user A cannot insert into Space B daily_quotes'
+);
+reset role;
+
+select set_config('request.jwt.claim.sub', 'd1500002-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"d1500002-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+select is(
+  (select count(*)::integer from public.daily_quotes),
+  0,
+  'authenticated user B sees 0 daily_quotes rows from Space A'
+);
+reset role;
+
+select set_config('request.jwt.claim.sub', 'd1500001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"d1500001-1111-4111-8111-111111111111","role":"almetia_agent"}', true);
+set local role almetia_agent;
+select throws_ok(
+  $$select * from public.daily_quotes$$,
+  '42501',
+  null,
+  'almetia_agent cannot select public.daily_quotes'
+);
+reset role;
+
+update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 day' where id = (select space_a from _qotd);
+select set_config('request.jwt.claim.sub', 'd1500001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"d1500001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+select is(
+  (select count(*)::integer from public.daily_quotes where space_id = (select space_a from _qotd)),
+  1,
+  'lapsed Space retains read access to daily_quotes'
+);
+update public.daily_quotes set pinned_date = '2026-12-14' where space_id = (select space_a from _qotd);
+select is(
+  (select pinned_date from public.daily_quotes where space_id = (select space_a from _qotd)),
+  '2026-12-13',
+  'lapsed Space blocks UPDATE on daily_quotes (0 rows modified)'
+);
+delete from public.daily_quotes where space_id = (select space_a from _qotd);
+select is(
+  (select count(*)::integer from public.daily_quotes where space_id = (select space_a from _qotd)),
+  1,
+  'lapsed Space blocks DELETE on daily_quotes (0 rows deleted)'
+);
+reset role;
+
+delete from public.daily_quotes where space_id = (select space_a from _qotd);
+select set_config('request.jwt.claims', '{"sub":"d1500001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+select throws_ok(
+  $$insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+    select space_a, '2026-12-13', hl_a from _qotd$$,
+  '42501',
+  null,
+  'lapsed Space blocks INSERT into daily_quotes'
+);
+reset role;
+
+update public.spaces set plan = 'pro', trial_ends_at = null where id = (select space_a from _qotd);
+insert into public.daily_quotes (space_id, pinned_date, highlight_id)
+select space_a, '2026-12-13', hl_a from _qotd;
+delete from public.highlights where id = (select hl_a from _qotd);
+select is(
+  (select count(*)::integer from public.daily_quotes where space_id = (select space_a from _qotd)),
+  0,
+  'hard deleting a pinned Highlight cascades delete to daily_quotes'
+);
+
+insert into public.daily_quotes (space_id, pinned_date, note_id)
+select space_a, '2026-12-13', note_a from _qotd;
+delete from public.notes where id = (select note_a from _qotd);
+select is(
+  (select count(*)::integer from public.daily_quotes where space_id = (select space_a from _qotd)),
+  0,
+  'hard deleting a pinned Note cascades delete to daily_quotes'
 );
 
 select * from finish();

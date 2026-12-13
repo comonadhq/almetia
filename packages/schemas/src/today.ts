@@ -2,6 +2,7 @@ import { z } from "zod";
 import { CaptureEventSummarySchema } from "./captures";
 import { DocumentKindSchema, FetchStatusSchema } from "./export";
 import { HighlightProvenanceSchema } from "./highlights";
+import { parseSpaceSettings, resolveLocalScheduleSlot } from "./metrics";
 import { ProjectStatusSchema } from "./projects";
 import type { DailyReviewQueryInput, ReviewEventInput } from "./review";
 import { type LearningSubject, LearningSubjectSchema } from "./subjects";
@@ -20,6 +21,112 @@ export const TodaySummaryInputSchema = z.strictObject({});
 export type TodaySummaryInput = z.infer<typeof TodaySummaryInputSchema>;
 
 const IsoDateTimeSchema = z.iso.datetime({ offset: true });
+const CALENDAR_DATE_RE =
+  /^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/;
+
+function isValidCalendarDate(value: string): boolean {
+  const match = CALENDAR_DATE_RE.exec(value);
+  if (match === null) return false;
+  const year = Number.parseInt(match[1] ?? "", 10);
+  const month = Number.parseInt(match[2] ?? "", 10);
+  const day = Number.parseInt(match[3] ?? "", 10);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+export const CalendarDateSchema = z
+  .string()
+  .refine(isValidCalendarDate, "Calendar date must be a valid YYYY-MM-DD date");
+export type CalendarDate = z.infer<typeof CalendarDateSchema>;
+
+export const TodayQuoteHighlightSchema = z.strictObject({
+  kind: z.literal("highlight"),
+  subject: z.strictObject({
+    kind: z.literal("highlight"),
+    highlightId: z.uuid(),
+  }),
+  pinnedDate: CalendarDateSchema,
+  pinnedAt: IsoDateTimeSchema,
+  text: z.string(),
+  note: z.string().nullable(),
+  documentId: z.uuid().nullable(),
+  sourceTitle: z.string().nullable(),
+  author: z.string().nullable(),
+  attributedTo: z.string().nullable(),
+  attributedWork: z.string().nullable(),
+  provenance: HighlightProvenanceSchema.nullable(),
+});
+export type TodayQuoteHighlight = z.infer<typeof TodayQuoteHighlightSchema>;
+
+export const TodayQuoteNoteSchema = z.strictObject({
+  kind: z.literal("note"),
+  subject: z.strictObject({
+    kind: z.literal("note"),
+    noteId: z.uuid(),
+  }),
+  pinnedDate: CalendarDateSchema,
+  pinnedAt: IsoDateTimeSchema,
+  title: z.string(),
+  bodyMarkdown: z.string(),
+});
+export type TodayQuoteNote = z.infer<typeof TodayQuoteNoteSchema>;
+
+export const TodayQuoteSchema = z.discriminatedUnion("kind", [
+  TodayQuoteHighlightSchema,
+  TodayQuoteNoteSchema,
+]);
+export type TodayQuote = z.infer<typeof TodayQuoteSchema>;
+
+export const TodayQuoteQueryInputSchema = z.strictObject({});
+export type TodayQuoteQueryInput = z.infer<typeof TodayQuoteQueryInputSchema>;
+
+export const TodayQuoteResultSchema = z.strictObject({
+  quote: TodayQuoteSchema.nullable(),
+});
+export type TodayQuoteResult = z.infer<typeof TodayQuoteResultSchema>;
+
+export const PinTodayQuoteInputSchema = z.strictObject({
+  subject: LearningSubjectSchema,
+});
+export type PinTodayQuoteInput = z.infer<typeof PinTodayQuoteInputSchema>;
+
+export const ClearTodayQuoteInputSchema = z.strictObject({});
+export type ClearTodayQuoteInput = z.infer<typeof ClearTodayQuoteInputSchema>;
+
+export const ClearTodayQuoteResultSchema = z.strictObject({
+  cleared: z.boolean(),
+});
+export type ClearTodayQuoteResult = z.infer<typeof ClearTodayQuoteResultSchema>;
+
+export function isSameLearningSubject(
+  left: LearningSubject,
+  right: LearningSubject,
+): boolean {
+  switch (left.kind) {
+    case "highlight":
+      return (
+        right.kind === "highlight" && left.highlightId === right.highlightId
+      );
+    case "note":
+      return right.kind === "note" && left.noteId === right.noteId;
+    default: {
+      const unhandled: never = left;
+      return unhandled;
+    }
+  }
+}
+
+export function resolveSpaceCalendarDate(
+  settingsRaw: unknown,
+  now: Date,
+): CalendarDate {
+  const settings = parseSpaceSettings(settingsRaw);
+  return resolveLocalScheduleSlot(now, settings.digest.timezone).digestDate;
+}
 
 export const TodayReviewSchema = z.strictObject({
   seed: z.number().int(),
