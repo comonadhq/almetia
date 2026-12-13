@@ -241,6 +241,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         return trpcOk(makePlan());
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({
           projects: [
@@ -445,6 +448,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         }
         return trpcOk(makePlan({ projectId: PROJECT_1, projectPaused: true }));
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -510,6 +516,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
             eventId: "88888888-8888-4888-8888-888888888881",
           })),
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -611,6 +620,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
           backlinks: [],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -696,6 +708,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.recordEvents")) {
         recordEventCalls += 1;
         return trpcOk({ outcomes: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -830,6 +845,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
           backlinks: [],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -935,6 +953,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         return trpcOk(makePlan());
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1009,6 +1030,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
             );
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1082,6 +1106,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         reviewDailyResolved = true;
         return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return new Promise<Response>((resolve) => {
@@ -1190,6 +1217,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
           outgoingLinks: [],
           backlinks: [],
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -1364,6 +1394,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       if (url.includes("/trpc/review.daily")) {
         return trpcOk(makePlan());
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1488,6 +1521,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
             );
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
@@ -1595,6 +1631,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
               }),
             );
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -2810,6 +2849,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     const user = userEvent.setup();
     const originalFetch = globalThis.fetch;
     let deferredPin = Promise.withResolvers<Response>();
+    const deferredInitialQuote = Promise.withResolvers<Response>();
     let failInitialQuote = true;
     let pinMode: "defer" | "fail402" | "fail404" = "defer";
     let offline = false;
@@ -2876,12 +2916,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         }
         if (url.includes("/trpc/today.quote")) {
           if (failInitialQuote) {
-            return new Response(
-              JSON.stringify({
-                error: { json: { message: "Quote service unavailable" } },
-              }),
-              { status: 500, headers: { "content-type": "application/json" } },
-            );
+            return deferredInitialQuote.promise;
           }
           return trpcOk({ quote: null });
         }
@@ -2928,6 +2963,26 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       render(<DailyReviewPage />);
 
       await screen.findByText("Card A passage for deferred pin test.");
+
+      deferredInitialQuote.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Quote service unavailable",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toContain(
+          "Quote service unavailable",
+        );
+      });
 
       await user.click(
         screen.getByRole("button", { name: "Quote of the Day" }),

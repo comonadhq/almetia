@@ -174,6 +174,9 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
       }
@@ -350,6 +353,9 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
@@ -530,6 +536,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
           ],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
       }
@@ -682,6 +691,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
       }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
@@ -871,6 +883,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
           ],
         });
       }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
+      }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });
       }
@@ -1014,6 +1029,9 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
             },
           ],
         });
+      }
+      if (url.includes("/trpc/today.quote")) {
+        return trpcOk({ quote: null });
       }
       if (url.includes("/trpc/review.listPendingAgentReviews")) {
         return trpcOk({ items: [] });

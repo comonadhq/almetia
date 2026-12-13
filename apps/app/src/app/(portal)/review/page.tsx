@@ -892,6 +892,8 @@ function DailyReviewWorkspace() {
     createInitialReviewSessionState(),
   );
 
+  const mountedRef = useRef(true);
+  const offlineModeRef = useRef(false);
   const loadSeqRef = useRef(0);
   const activeLoadSeqRef = useRef<number | null>(null);
   const deferredScopeLoadRef = useRef<DeferredScopeLoad>({ pending: false });
@@ -905,6 +907,13 @@ function DailyReviewWorkspace() {
   const lastUrlProjectRef = useRef(normalizedUrlProject);
   const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
   const helpShortcut = useShortcutHint("shift+?");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (lastUrlProjectRef.current !== normalizedUrlProject) {
@@ -1014,20 +1023,46 @@ function DailyReviewWorkspace() {
       const quoteLoadPinSeq = pinSeqRef.current;
       try {
         const client = createApiClient();
-        const [spaceRes, reviewRes, projectsRes, quoteRes] =
-          await Promise.allSettled([
-            fetchSpaceMe(client),
-            getDailyReview(client, {
-              ...(projectIdParam !== undefined
-                ? { projectId: projectIdParam }
-                : {}),
-              recallLimit: 10,
-              rediscoverLimit: 5,
-              reflectLimit: 3,
-            }),
-            listProjects(client, { status: "active", limit: 100 }),
-            fetchTodayQuote(client),
-          ]);
+        void fetchTodayQuote(client).then(
+          (quoteResult) => {
+            if (
+              !mountedRef.current ||
+              isStaleLoad() ||
+              pinSeqRef.current !== quoteLoadPinSeq
+            ) {
+              return;
+            }
+            setPinnedQuoteSubject(quoteResult.quote?.subject ?? null);
+            setPinError(null);
+          },
+          (err: unknown) => {
+            if (
+              !mountedRef.current ||
+              isStaleLoad() ||
+              pinSeqRef.current !== quoteLoadPinSeq ||
+              offlineModeRef.current
+            ) {
+              return;
+            }
+            setPinError(
+              err instanceof Error
+                ? err.message
+                : "Could not load Quote of the Day.",
+            );
+          },
+        );
+        const [spaceRes, reviewRes, projectsRes] = await Promise.allSettled([
+          fetchSpaceMe(client),
+          getDailyReview(client, {
+            ...(projectIdParam !== undefined
+              ? { projectId: projectIdParam }
+              : {}),
+            recallLimit: 10,
+            rediscoverLimit: 5,
+            reflectLimit: 3,
+          }),
+          listProjects(client, { status: "active", limit: 100 }),
+        ]);
 
         if (isStaleLoad()) {
           return;
@@ -1090,13 +1125,6 @@ function DailyReviewWorkspace() {
         if (projectsRes.status === "fulfilled") {
           setProjects(projectsRes.value.projects);
         }
-        if (
-          quoteRes.status === "fulfilled" &&
-          pinSeqRef.current === quoteLoadPinSeq
-        ) {
-          setPinnedQuoteSubject(quoteRes.value.quote?.subject ?? null);
-          setPinError(null);
-        }
 
         const queuedEvents =
           resolvedSpaceId !== null
@@ -1125,6 +1153,7 @@ function DailyReviewWorkspace() {
               return;
             }
           }
+          offlineModeRef.current = false;
           setOfflineMode(false);
           setLoadedProjectScope(targetScope);
           dispatch({
@@ -1143,7 +1172,9 @@ function DailyReviewWorkspace() {
             return;
           }
           if (cached !== null) {
+            offlineModeRef.current = true;
             setOfflineMode(true);
+            setPinError(null);
             setLoadedProjectScope(targetScope);
             dispatch({
               type: "load",
@@ -1202,6 +1233,7 @@ function DailyReviewWorkspace() {
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
+    offlineModeRef.current = false;
     setOfflineMode(false);
     setQueuedReviewCount(0);
     setQueuedNoteCount(0);
