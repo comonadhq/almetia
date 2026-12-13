@@ -9,6 +9,7 @@ import {
   createInitialDualProgressState,
   isResumeDiverged,
   reduceDualProgress,
+  toProgressPercent,
 } from "./reader-dual-progress";
 
 describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-FAIL-2] [criterion:PROG-RACE-1] [criterion:PROG-JUMP-1] [criterion:PROG-SHORT-1] [control:reader-dual-progress-state]", () => {
@@ -365,6 +366,32 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     });
     expect(passiveStep.state.pendingTarget).toBe(0.3);
     expect(passiveStep.flushMode).toBe("debounced");
+  });
+
+  test("rounds display percents from integer storage steps so five-point half-percent gaps stay diverged", () => {
+    expect(toProgressPercent(0.565)).toBe(57);
+    expect(toProgressPercent(0.515)).toBe(52);
+    expect(toProgressPercent(0.145)).toBe(15);
+    expect(toProgressPercent(0.285)).toBe(29);
+
+    const halfPercentGap = reduceDualProgress(
+      createInitialDualProgressState(0.565, true),
+      { kind: "user_scroll", progress: 0.515 },
+    ).state;
+    expect(isResumeDiverged(halfPercentGap)).toBe(true);
+    expect(canMoveResumeHere(halfPercentGap)).toBe(true);
+
+    for (let step = 0; step <= 9_500; step += 1) {
+      const low = step / 10_000;
+      const high = (step + 500) / 10_000;
+      expect(toProgressPercent(high) - toProgressPercent(low)).toBe(5);
+      const state = {
+        ...createInitialDualProgressState(high, true),
+        currentProgress: low,
+      };
+      expect(isResumeDiverged(state)).toBe(true);
+      expect(canMoveResumeHere(state)).toBe(true);
+    }
   });
 });
 

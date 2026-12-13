@@ -41,18 +41,25 @@ export interface DualProgressTransition {
   readonly notifyExplicitError: boolean;
 }
 
-export function clampReadingProgress(value: number | undefined): number {
+const STEPS_PER_PERCENT = PROGRESS_PRECISION_SCALE / 100;
+const HALF_PERCENT_STEPS = STEPS_PER_PERCENT / 2;
+
+function toProgressSteps(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) {
     return 0;
   }
   const clamped = Math.min(1, Math.max(0, value));
-  return (
-    Math.round(clamped * PROGRESS_PRECISION_SCALE) / PROGRESS_PRECISION_SCALE
-  );
+  return Math.round(clamped * PROGRESS_PRECISION_SCALE);
+}
+
+export function clampReadingProgress(value: number | undefined): number {
+  return toProgressSteps(value) / PROGRESS_PRECISION_SCALE;
 }
 
 export function toProgressPercent(progress: number): number {
-  return Math.round(clampReadingProgress(progress) * 100);
+  return Math.floor(
+    (toProgressSteps(progress) + HALF_PERCENT_STEPS) / STEPS_PER_PERCENT,
+  );
 }
 
 export function createInitialDualProgressState(
@@ -77,12 +84,8 @@ export function isMeaningfulPersistDelta(
   persisted: number,
   source: ProgressWriteSource,
 ): boolean {
-  const targetSteps = Math.round(
-    clampReadingProgress(target) * PROGRESS_PRECISION_SCALE,
-  );
-  const persistedSteps = Math.round(
-    clampReadingProgress(persisted) * PROGRESS_PRECISION_SCALE,
-  );
+  const targetSteps = toProgressSteps(target);
+  const persistedSteps = toProgressSteps(persisted);
   const stepDelta = Math.abs(targetSteps - persistedSteps);
   if (source === "explicit") {
     return stepDelta >= EXPLICIT_PERSIST_STEPS;
