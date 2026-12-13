@@ -3544,4 +3544,208 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     await runScenario("buffered-same-highlight-keeps-error");
     await runScenario("prior-error-dismissed-on-stale-refresh");
   });
+
+  test("Today keeps Clear focusable while pending and returns focus to Due for Review when a failed Clear overlaps a read that removes the card [criterion:QOTD-A11Y-3] [control:daily-quote-today-clear-error-focus]", async () => {
+    const { Toaster, toast } = await import("@almetia/ui");
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    const highlightQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: DEFAULT_QUOTE_EXPIRES_AT,
+      text: "Highlight before keyboard Clear error focus race.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+
+    const runScenario = async (
+      scenario:
+        | "read-null-then-clear-500"
+        | "clear-500-then-read-null"
+        | "focus-outside-quote",
+    ) => {
+      toast.dismiss();
+      const user = userEvent.setup();
+      let focusStarted = false;
+      let clearCalls = 0;
+      const focusDeferred = createDeferred<Response>();
+      const clearDeferred = createDeferred<Response>();
+
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          return trpcOk(
+            makeTodaySummary({
+              quoteOfTheDay: highlightQuote,
+              quoteObservedAt: "2026-12-13T10:00:00.100000Z",
+            }),
+          );
+        }
+        if (url.includes("/trpc/today.quote")) {
+          focusStarted = true;
+          return focusDeferred.promise;
+        }
+        if (url.includes("/trpc/today.clearQuote")) {
+          clearCalls += 1;
+          return clearDeferred.promise;
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      render(
+        <>
+          <TodayPage />
+          <Toaster />
+        </>,
+      );
+      await screen.findByText(
+        "Highlight before keyboard Clear error focus race.",
+      );
+
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(focusStarted).toBe(true);
+      });
+
+      if (scenario === "focus-outside-quote") {
+        const refreshButton = screen.getByRole("button", { name: "Refresh" });
+        refreshButton.focus();
+        expect(document.activeElement).toBe(refreshButton);
+        await act(async () => {
+          focusDeferred.resolve(
+            trpcOk({
+              quote: null,
+              observedAt: "2026-12-13T10:00:02.000000Z",
+            }),
+          );
+        });
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+        });
+        expect(document.activeElement).toBe(refreshButton);
+      } else {
+        const clearButton = screen.getByRole("button", {
+          name: "Clear Quote of the Day",
+        });
+        clearButton.focus();
+        expect(document.activeElement).toBe(clearButton);
+
+        await user.keyboard("{Enter}");
+        await waitFor(() => {
+          expect(clearCalls).toBe(1);
+        });
+
+        const clearingButton = screen.getByRole("button", {
+          name: "Clearing... Quote of the Day",
+        });
+        expect(clearingButton.hasAttribute("disabled")).toBe(false);
+        expect(clearingButton.getAttribute("aria-disabled")).toBe("true");
+        expect(document.activeElement).toBe(clearingButton);
+
+        await user.keyboard("{Enter}");
+        await user.click(clearingButton);
+        expect(clearCalls).toBe(1);
+
+        const clearErrorResponse = new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Clear failed after REST clear.",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          },
+        );
+
+        if (scenario === "read-null-then-clear-500") {
+          await act(async () => {
+            focusDeferred.resolve(
+              trpcOk({
+                quote: null,
+                observedAt: "2026-12-13T10:00:02.000000Z",
+              }),
+            );
+          });
+          await act(async () => {
+            clearDeferred.resolve(clearErrorResponse);
+          });
+        } else {
+          await act(async () => {
+            clearDeferred.resolve(clearErrorResponse);
+          });
+          await waitFor(() => {
+            expect(document.activeElement).toBe(
+              screen.getByRole("button", { name: "Clear Quote of the Day" }),
+            );
+          });
+          await act(async () => {
+            focusDeferred.resolve(
+              trpcOk({
+                quote: null,
+                observedAt: "2026-12-13T10:00:02.000000Z",
+              }),
+            );
+          });
+        }
+
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("heading", { name: "Quote of the Day" }) ===
+              null,
+          ).toBe(true);
+          expect(document.activeElement?.id).toBe("today-review-heading");
+        });
+      }
+
+      toast.dismiss();
+      cleanup();
+    };
+
+    await runScenario("read-null-then-clear-500");
+    await runScenario("clear-500-then-read-null");
+    await runScenario("focus-outside-quote");
+  });
 });

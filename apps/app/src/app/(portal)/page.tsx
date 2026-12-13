@@ -1077,6 +1077,7 @@ export default function TodayPage() {
       const clearEpochAtStart = quoteClearEpochRef.current;
       const startedAtMs = Date.now();
       const includeOfflineQueue = options?.includeOfflineQueue ?? true;
+      const focusWasInQuote = isFocusInsideQuoteSection();
       latestSummaryViewRef.current = { kind: "loading" };
       setSummaryState({ kind: "loading" });
       try {
@@ -1157,6 +1158,9 @@ export default function TodayPage() {
             if (!overrideConfirmedByIncoming) {
               pendingClearFocusRef.current = false;
             }
+          }
+          if (focusWasInQuote && resolvedQuote === null) {
+            pendingClearFocusRef.current = true;
           }
           const nextData = { ...normalized, quoteOfTheDay: resolvedQuote };
           const lastClearError = lastClearErrorRef.current;

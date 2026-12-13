@@ -59,8 +59,9 @@ export function QuoteOfTheDayCard({
               type="button"
               variant="ghost"
               size="sm"
-              className="shrink-0"
+              className="shrink-0 data-disabled:opacity-50"
               disabled={clearing}
+              focusableWhenDisabled
               aria-label={`${clearVisibleLabel} Quote of the Day`}
               onClick={onClear}
             >
