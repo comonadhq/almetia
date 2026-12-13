@@ -159,13 +159,7 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
     expect(beforeTypoCalls).toBe(1);
     await user.keyboard("{Escape}");
 
-    await user.click(
-      screen.getByRole("button", { name: "More document actions" }),
-    );
-    const refreshMenuItem = await screen.findByRole("menuitem", {
-      name: "Refresh copy",
-    });
-    await user.click(refreshMenuItem);
+    await user.click(screen.getByRole("button", { name: "Refresh copy" }));
     expect(refreshCalls).toBe(1);
 
     fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true });
@@ -243,6 +237,153 @@ describe("ReaderStickyDock and ReaderDualProgress [criterion:UI-MOBILE-1] [crite
       expect(focusOptions.at(-1)).toEqual({ preventScroll: true });
     } finally {
       HTMLInputElement.prototype.focus = originalFocus;
+    }
+  });
+
+  test("keeps Reader controls toolbar roving tabindex reachable across desktop and mobile viewports", async () => {
+    const user = userEvent.setup();
+    const originalMatchMedia = window.matchMedia;
+
+    const mockViewport = (compact: boolean) => {
+      Reflect.set(window, "matchMedia", (query: string) => ({
+        matches: query === "(max-width: 767px)" ? compact : false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }));
+    };
+
+    try {
+      mockViewport(false);
+      const desktopView = render(
+        <Collapsible open onOpenChange={() => {}}>
+          <ReaderStickyDock
+            backLink={<a href="/inbox">Back to Inbox</a>}
+            readingStatus="inbox"
+            brainStatus="none"
+            busyTriage={false}
+            busyRefresh={false}
+            canRefreshCopy
+            inspectorOpen
+            preferences={READER_PREFERENCES}
+            currentProgress={0.15}
+            savedProgress={0.62}
+            scrollable
+            isDiverged
+            canMoveResumeHere
+            findOpen={false}
+            findQuery=""
+            findMatchCount={0}
+            activeMatchIndex={0}
+            findFocusSeq={0}
+            onTriageChange={() => {}}
+            onPromoteEvergreen={() => {}}
+            onRefreshCopy={() => {}}
+            onJumpToSaved={() => {}}
+            onSetSavedHere={() => {}}
+            onFindRequest={() => {}}
+            onFindOpenChange={() => {}}
+            onFindQueryChange={() => {}}
+            onFindPrevious={() => {}}
+            onFindNext={() => {}}
+            onFindClose={() => {}}
+          />
+        </Collapsible>,
+      );
+
+      expect(
+        screen.queryByRole("button", { name: "More document actions" }),
+      ).toBeNull();
+      const findBtn = screen.getByRole("button", { name: "Find in Document" });
+      const appearanceBtn = screen.getByRole("button", {
+        name: "Reading appearance",
+      });
+      const refreshBtn = screen.getByRole("button", { name: "Refresh copy" });
+
+      findBtn.focus();
+      await user.keyboard("{ArrowRight}");
+      expect(document.activeElement).toBe(appearanceBtn);
+      await user.keyboard("{ArrowRight}");
+      expect(document.activeElement).toBe(refreshBtn);
+      await user.keyboard("{ArrowRight}");
+      expect(document.activeElement).toBe(findBtn);
+      desktopView.unmount();
+
+      let mobileRefreshCalls = 0;
+      mockViewport(true);
+      render(
+        <Collapsible open onOpenChange={() => {}}>
+          <ReaderStickyDock
+            backLink={<a href="/inbox">Back to Inbox</a>}
+            readingStatus="inbox"
+            brainStatus="none"
+            busyTriage={false}
+            busyRefresh={false}
+            canRefreshCopy
+            inspectorOpen
+            preferences={READER_PREFERENCES}
+            currentProgress={0.15}
+            savedProgress={0.62}
+            scrollable
+            isDiverged
+            canMoveResumeHere
+            findOpen={false}
+            findQuery=""
+            findMatchCount={0}
+            activeMatchIndex={0}
+            findFocusSeq={0}
+            onTriageChange={() => {}}
+            onPromoteEvergreen={() => {}}
+            onRefreshCopy={() => {
+              mobileRefreshCalls += 1;
+            }}
+            onJumpToSaved={() => {}}
+            onSetSavedHere={() => {}}
+            onFindRequest={() => {}}
+            onFindOpenChange={() => {}}
+            onFindQueryChange={() => {}}
+            onFindPrevious={() => {}}
+            onFindNext={() => {}}
+            onFindClose={() => {}}
+          />
+        </Collapsible>,
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("button", { name: "Refresh copy" }),
+        ).toBeNull();
+      });
+      const mobileFind = screen.getByRole("button", {
+        name: "Find in Document",
+      });
+      const mobileAppearance = screen.getByRole("button", {
+        name: "Reading appearance",
+      });
+      const moreBtn = screen.getByRole("button", {
+        name: "More document actions",
+      });
+
+      mobileFind.focus();
+      await user.keyboard("{ArrowRight}");
+      expect(document.activeElement).toBe(mobileAppearance);
+      await user.keyboard("{ArrowRight}");
+      expect(document.activeElement).toBe(moreBtn);
+      await user.keyboard("{ArrowRight}");
+      expect(document.activeElement).toBe(mobileFind);
+
+      await user.click(moreBtn);
+      const refreshMenuItem = await screen.findByRole("menuitem", {
+        name: "Refresh copy",
+      });
+      await user.click(refreshMenuItem);
+      expect(mobileRefreshCalls).toBe(1);
+    } finally {
+      Reflect.set(window, "matchMedia", originalMatchMedia);
     }
   });
 });

@@ -14,6 +14,7 @@ import {
   SliderValue,
   Toggle,
   ToggleGroup,
+  ToolbarButton,
   usePreference,
 } from "@almetia/ui";
 import { Type } from "lucide-react";
@@ -50,10 +51,13 @@ export function ReaderAppearancePopover({
 
   return (
     <Popover>
-      <PopoverTrigger variant="ghost" size="sm" aria-label="Reading appearance">
+      <ToolbarButton
+        render={<PopoverTrigger variant="ghost" size="sm" />}
+        aria-label="Reading appearance"
+      >
         <Type className="size-3.5" aria-hidden="true" />
         <span>Aa</span>
-      </PopoverTrigger>
+      </ToolbarButton>
       <PopoverContent align="end" className="w-72">
         <PopoverTitle>Reading appearance</PopoverTitle>
 

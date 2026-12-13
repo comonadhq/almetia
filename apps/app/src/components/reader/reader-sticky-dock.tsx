@@ -29,7 +29,14 @@ import {
   Search,
   Sprout,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ReaderFindBar } from "./reader-find-bar";
 import type { ReaderPreferenceSet } from "./reader-preferences";
 import type { ProgrammaticScrollOptions } from "./reader-progress";
@@ -133,6 +140,22 @@ export function ReaderStickyDock({
   const findShortcut = useShortcutHint("mod+f");
   const { value: toolbarState } = usePreference(preferences.toolbar);
   const controlsOpen = toolbarState !== "collapsed";
+  const [isCompactViewport, setIsCompactViewport] = useState(false);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia("(max-width: 767px)");
+    setIsCompactViewport(query.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsCompactViewport(event.matches);
+    };
+    query.addEventListener("change", handleChange);
+    return () => {
+      query.removeEventListener("change", handleChange);
+    };
+  }, []);
 
   useHotkeys(READER_TOOLBAR_HOTKEYS, {
     findInDocument: onFindRequest,
@@ -271,16 +294,7 @@ export function ReaderStickyDock({
             onBeforePreferenceChange={onBeforeTypographyChange}
           />
           {canRefreshCopy ? (
-            <>
-              <ToolbarSeparator className="hidden md:block" />
-              <ToolbarButton
-                disabled={busyRefresh}
-                onClick={onRefreshCopy}
-                className="hidden md:inline-flex"
-              >
-                <RefreshCw className="size-3.5" aria-hidden="true" />
-                <span>{busyRefresh ? "Refreshing..." : "Refresh copy"}</span>
-              </ToolbarButton>
+            isCompactViewport ? (
               <Menu
                 onAction={(value) => {
                   if (value === "refresh-copy") {
@@ -291,7 +305,7 @@ export function ReaderStickyDock({
                 <ToolbarButton
                   render={<MenuTrigger variant="ghost" size="sm" />}
                   aria-label="More document actions"
-                  className="px-2 md:hidden"
+                  className="px-2"
                 >
                   <MoreHorizontal className="size-3.5" aria-hidden="true" />
                 </ToolbarButton>
@@ -306,7 +320,15 @@ export function ReaderStickyDock({
                   </MenuItem>
                 </MenuContent>
               </Menu>
-            </>
+            ) : (
+              <>
+                <ToolbarSeparator />
+                <ToolbarButton disabled={busyRefresh} onClick={onRefreshCopy}>
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  <span>{busyRefresh ? "Refreshing..." : "Refresh copy"}</span>
+                </ToolbarButton>
+              </>
+            )
           ) : null}
         </Toolbar>
 
