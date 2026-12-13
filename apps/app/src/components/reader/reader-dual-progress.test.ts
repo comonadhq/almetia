@@ -299,6 +299,37 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(scrollUpAfterSettle.state.pendingTarget).toBeNull();
     expect(scrollUpAfterSettle.flushMode).toBe("none");
   });
+
+  test("persists single-step 0.9999 to 1 endpoint write and exact 0.01 passive steps without float drift", () => {
+    const nearEnd = createInitialDualProgressState(0.9999, true);
+    const toEnd = reduceDualProgress(nearEnd, {
+      kind: "user_scroll",
+      progress: 1,
+    });
+    expect(toEnd.state.savedProgress).toBe(1);
+    expect(toEnd.state.pendingTarget).toBe(1);
+    expect(toEnd.flushMode).toBe("debounced");
+
+    const nearStart = createInitialDualProgressState(0.0001, true);
+    const upZero = reduceDualProgress(nearStart, {
+      kind: "user_scroll",
+      progress: 0,
+    });
+    const setZero = reduceDualProgress(upZero.state, {
+      kind: "explicit_resume",
+      progress: 0,
+    });
+    expect(setZero.state.pendingTarget).toBe(0);
+    expect(setZero.flushMode).toBe("immediate");
+
+    const passiveBase = createInitialDualProgressState(0.29, true);
+    const passiveStep = reduceDualProgress(passiveBase, {
+      kind: "user_scroll",
+      progress: 0.3,
+    });
+    expect(passiveStep.state.pendingTarget).toBe(0.3);
+    expect(passiveStep.flushMode).toBe("debounced");
+  });
 });
 
 describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {

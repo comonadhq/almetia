@@ -1,6 +1,13 @@
 export const RESUME_DIVERGENCE_PERCENT_POINTS = 5;
 export const PASSIVE_PERSIST_DELTA = 0.01;
 export const EXPLICIT_PERSIST_EPSILON = 0.0001;
+const PROGRESS_PRECISION_SCALE = 10_000;
+const PASSIVE_PERSIST_STEPS = Math.round(
+  PASSIVE_PERSIST_DELTA * PROGRESS_PRECISION_SCALE,
+);
+const EXPLICIT_PERSIST_STEPS = Math.round(
+  EXPLICIT_PERSIST_EPSILON * PROGRESS_PRECISION_SCALE,
+);
 
 export type ProgressWriteSource = "passive" | "explicit";
 
@@ -39,7 +46,9 @@ export function clampReadingProgress(value: number | undefined): number {
     return 0;
   }
   const clamped = Math.min(1, Math.max(0, value));
-  return Math.round(clamped * 10_000) / 10_000;
+  return (
+    Math.round(clamped * PROGRESS_PRECISION_SCALE) / PROGRESS_PRECISION_SCALE
+  );
 }
 
 export function toProgressPercent(progress: number): number {
@@ -68,14 +77,20 @@ export function isMeaningfulPersistDelta(
   persisted: number,
   source: ProgressWriteSource,
 ): boolean {
-  const delta = Math.abs(target - persisted);
+  const targetSteps = Math.round(
+    clampReadingProgress(target) * PROGRESS_PRECISION_SCALE,
+  );
+  const persistedSteps = Math.round(
+    clampReadingProgress(persisted) * PROGRESS_PRECISION_SCALE,
+  );
+  const stepDelta = Math.abs(targetSteps - persistedSteps);
   if (source === "explicit") {
-    return delta >= EXPLICIT_PERSIST_EPSILON;
+    return stepDelta >= EXPLICIT_PERSIST_STEPS;
   }
-  if (target === 0 || target === 1) {
-    return delta >= EXPLICIT_PERSIST_EPSILON;
+  if (targetSteps === 0 || targetSteps === PROGRESS_PRECISION_SCALE) {
+    return stepDelta >= EXPLICIT_PERSIST_STEPS;
   }
-  return delta >= PASSIVE_PERSIST_DELTA;
+  return stepDelta >= PASSIVE_PERSIST_STEPS;
 }
 
 export function isResumeDiverged(state: DualReadingProgressState): boolean {
