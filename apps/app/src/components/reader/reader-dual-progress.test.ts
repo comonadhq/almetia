@@ -226,6 +226,38 @@ describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-
     expect(noopResume(start).state).toEqual(start);
     expect(noopResume(start).flushMode).toBe("none");
   });
+
+  test("clears stale pendingTarget when forward user_scroll returns to persistedProgress", () => {
+    const start = createInitialDualProgressState(0.8, true);
+    const up = reduceDualProgress(start, { kind: "user_scroll", progress: 0 });
+    const setZero = reduceDualProgress(up.state, {
+      kind: "explicit_resume",
+      progress: 0,
+    });
+    const started = reduceDualProgress(setZero.state, {
+      kind: "write_started",
+      target: 0,
+    });
+    const forwardDuringFlight = reduceDualProgress(started.state, {
+      kind: "user_scroll",
+      progress: 0.2,
+    });
+    const failed = reduceDualProgress(forwardDuringFlight.state, {
+      kind: "write_failed",
+      target: 0,
+    });
+    expect(failed.state.pendingTarget).toBe(0.2);
+    expect(failed.flushMode).toBe("debounced");
+
+    const returnedToPersisted = reduceDualProgress(failed.state, {
+      kind: "user_scroll",
+      progress: 0.8,
+    });
+    expect(returnedToPersisted.state.savedProgress).toBe(0.8);
+    expect(returnedToPersisted.state.pendingTarget).toBeNull();
+    expect(returnedToPersisted.state.pendingSource).toBeNull();
+    expect(returnedToPersisted.flushMode).toBe("none");
+  });
 });
 
 describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {

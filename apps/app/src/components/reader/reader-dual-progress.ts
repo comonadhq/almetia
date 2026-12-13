@@ -145,6 +145,8 @@ export function reduceDualProgress(
           currentProgress: next,
           savedProgress: next,
           scrollable: true,
+          pendingTarget: null,
+          pendingSource: null,
         },
         flushMode: "none",
         notifyExplicitError: false,

@@ -183,6 +183,8 @@ export function syncReadingProgress({
       flushProgress();
     } else if (transition.flushMode === "debounced") {
       saver.schedule(flushProgress);
+    } else if (transition.state.pendingTarget === null) {
+      saver.cancel();
     }
   }
 
