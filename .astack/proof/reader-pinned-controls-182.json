@@ -1,0 +1,301 @@
+{
+  "version": 1,
+  "change": "reader-pinned-controls-182",
+  "base": "d4f952c289677a306734701c54e1858c6836c98b",
+  "scope": [
+    {
+      "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+      "obligation": "PROG-FAIL-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-dual-progress.test.ts",
+      "obligation": "PROG-FAIL-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-anchors.ts",
+      "obligation": "TYPO-ANCHOR-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress.ts",
+      "obligation": "PROG-RACE-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress.test.tsx",
+      "obligation": "PROG-NAV-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-preferences.ts",
+      "obligation": "UI-MOBILE-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-progress-rail.tsx",
+      "obligation": "UI-A11Y-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-sticky-dock.tsx",
+      "obligation": "UI-MOBILE-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-sticky-dock.test.tsx",
+      "obligation": "UI-A11Y-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-find-bar.tsx",
+      "obligation": "PROG-JUMP-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-toolbar.tsx",
+      "obligation": "TYPO-ANCHOR-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "TYPO-ANCHOR-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "UI-MOBILE-1"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "UI-A11Y-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-helpers.ts",
+      "obligation": "UI-MOBILE-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "UI-MOBILE-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "PROG-FAIL-1"
+    },
+    {
+      "path": "formal/ReaderDualProgress.tla",
+      "obligation": "PROG-RACE-1"
+    },
+    {
+      "path": "formal/ReaderDualProgress.cfg",
+      "obligation": "PROG-RACE-1"
+    },
+    {
+      "path": "formal/reader-pinned-controls-182-contract.md",
+      "obligation": "UI-A11Y-1"
+    },
+    {
+      "path": "formal/reader-pinned-controls-182-links.json",
+      "obligation": "UI-A11Y-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+      "symbol": "reduceDualProgress"
+    },
+    "terms": [
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "Passive upward scroll updates live viewport progress without lowering savedProgress or scheduling persistence writes",
+        "modelRef": "PassiveUpwardNeverLowersSaved"
+      },
+      {
+        "name": "Programmatic jumps update live viewport progress without modifying savedProgress or triggering writes",
+        "modelRef": "ProgrammaticJumpNeverChangesSaved"
+      },
+      {
+        "name": "When a write fails with no queued override, savedProgress rolls back to persistedProgress",
+        "modelRef": "IdleFailureRollsBack"
+      },
+      {
+        "name": "Pending writes reconciled after completion never schedule a no-op write matching persistedProgress",
+        "modelRef": "ReconcileSkipsNoOp"
+      },
+      {
+        "name": "Endpoint retry state only arms after a failed idle write at the document end and never fires on upward scrolls",
+        "modelRef": "EndpointRetryRequiresEnd"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/reader-pinned-controls-182-links.json",
+      "criteria": [
+        "PROG-FAIL-1",
+        "PROG-FAIL-2",
+        "PROG-RACE-1",
+        "PROG-NAV-1",
+        "PROG-JUMP-1",
+        "PROG-SHORT-1",
+        "TYPO-ANCHOR-1",
+        "UI-MOBILE-1",
+        "UI-A11Y-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "DualReadingProgressState",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "DualReadingProgressState"
+        }
+      },
+      {
+        "name": "DualProgressTransition",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "DualProgressTransition"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "reduceDualProgress",
+        "from": "DualReadingProgressState",
+        "to": "DualProgressTransition",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "reduceDualProgress"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of DualReadingProgressState, flushMode, and notifyExplicitError across pure reducer transitions",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:reader-dual-progress-state"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:reader-dual-progress-state"
+      }
+    ],
+    "typedWitness": "apps/app/src/components/reader/reader-dual-progress.test.ts"
+  },
+  "abstraction": {
+    "hides": "Dual-marker reading progress state reconciliation, 5-source programmatic scroll suppression, collapsible sticky Reader dock layout, and typography block anchoring over the single existing documents.reading_progress field.",
+    "callersKnow": [
+      "Forward user scroll advances savedProgress; passive upward scroll preserves savedProgress with zero network writes and exposes Return to <N>% and Set here actions once diverged by at least 5 integer percentage points.",
+      "Explicit Set here flushes immediately with rollback and toast.error on failure, while programmatic jumps (restore, jump-to-saved, Find, Highlight locate, typography reflow, dock resize, viewport resize) preserve savedProgress.",
+      "Reader controls live in one sticky collapsible dock above the pinned dual-marker progress rail without breaking existing ARIA labels or overlapping selection highlight popovers."
+    ],
+    "deletionTest": "Removing ReaderStickyDock, ReaderDualProgress, or reduceDualProgress reverts to an unpinned Reader header where scrolling up to reach controls overwrites documents.reading_progress and loses the reader's resume point.",
+    "alternatives": [
+      {
+        "name": "Add a second database column for live viewport position alongside reading_progress",
+        "rejectedBecause": "The live viewport position is ephemeral per-tab state; persisting it would add unnecessary migration, tRPC/REST/MCP schema churn, and SQLite sync writes on every scroll."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "reduceDualProgress"
+        },
+        "modelAction": "UserScrollForward"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "reduceDualProgress"
+        },
+        "modelAction": "UserScrollBackward"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "reduceDualProgress"
+        },
+        "modelAction": "ProgrammaticJump"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-dual-progress.ts",
+          "symbol": "reduceDualProgress"
+        },
+        "modelAction": "ExplicitSetHere"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-progress.ts",
+          "symbol": "useReadingProgressSync"
+        },
+        "modelAction": "StartWrite"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-progress.ts",
+          "symbol": "useReadingProgressSync"
+        },
+        "modelAction": "WriteSucceed"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-progress.ts",
+          "symbol": "useReadingProgressSync"
+        },
+        "modelAction": "WriteFail"
+      }
+    ],
+    "omitted": [
+      "Floating-point debounce thresholds (0.01 passive vs endpoint 0/1 bypass), DOM geometry measurement, ResizeObserver clearance, focus transfer, and real Chromium scroll anchoring are verified directly by Bun unit tests and Playwright E2E tests."
+    ]
+  },
+  "model": {
+    "module": "formal/ReaderDualProgress.tla",
+    "config": "formal/ReaderDualProgress.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Four discrete reading positions {0, 1, 2, 3} with at most one in-flight progress write and one coalesced pending write."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "PassiveUpwardNeverLowersSaved",
+      "ProgrammaticJumpNeverChangesSaved",
+      "IdleFailureRollsBack",
+      "ReconcileSkipsNoOp",
+      "EndpointRetryRequiresEnd"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/ReaderDualProgress.tla",
+    "action": "UserScrollBackward",
+    "original": "savedPos' = savedPos",
+    "replacement": "savedPos' = p",
+    "defect": "Lowering savedPos on passive upward scroll destroys the user's saved reading position when they scroll up to glance at an earlier section.",
+    "expect": {
+      "kind": "invariant",
+      "name": "PassiveUpwardNeverLowersSaved"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model checks four discrete positions and single-flight write reconciliation; real viewport scroll metrics, collapsible sticky dock geometry, typography reflow anchoring, and axe-core checks are verified by Bun and Playwright tests."
+  ]
+}

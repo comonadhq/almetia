@@ -35,7 +35,7 @@ export function ReaderFindBar({
     if (input === null) {
       return;
     }
-    input.focus();
+    input.focus({ preventScroll: true });
     input.select();
   }, [focusRequestSeq]);
 

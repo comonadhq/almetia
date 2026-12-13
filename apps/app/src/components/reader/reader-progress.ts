@@ -1,20 +1,80 @@
 "use client";
 
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { toast } from "@almetia/ui";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { createApiClient, updateDocumentProgress } from "@/lib/api";
 import {
   computeScrollProgress,
   computeTargetScrollTop,
 } from "./reader-anchors";
+import {
+  canMoveResumeHere,
+  clampReadingProgress,
+  createInitialDualProgressState,
+  type DualProgressAction,
+  type DualReadingProgressState,
+  isResumeDiverged,
+  reduceDualProgress,
+  type ScrollDirection,
+} from "./reader-dual-progress";
 
 export const DEFAULT_PROGRESS_DEBOUNCE_MS = 400;
 
-function readProgressGeometry(contentEl: HTMLElement | null): {
+const SCROLL_NAV_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
+
+export interface ProgrammaticScrollOptions {
+  readonly expectedScrollY?: number;
+  readonly expectedProgress?: number;
+}
+
+export interface ReadingProgressSyncResult {
+  readonly currentProgress: number;
+  readonly savedProgress: number;
+  readonly scrollable: boolean;
+  readonly isDiverged: boolean;
+  readonly canMoveResumeHere: boolean;
+  readonly jumpToSaved: () => void;
+  readonly setSavedHere: () => void;
+  readonly runProgrammaticScroll: (
+    scrollAction: () => void,
+    options?: ProgrammaticScrollOptions,
+  ) => void;
+  readonly remeasureGeometry: () => void;
+}
+
+interface ProgressGeometry {
   readonly scrollTop: number;
   readonly contentTop: number;
   readonly contentHeight: number;
   readonly viewportHeight: number;
-} {
+  readonly scrollable: boolean;
+}
+
+interface SessionActions {
+  readonly jumpToSaved: () => void;
+  readonly setSavedHere: () => void;
+  readonly runProgrammaticScroll: (
+    scrollAction: () => void,
+    options?: ProgrammaticScrollOptions,
+  ) => void;
+  readonly remeasureGeometry: () => void;
+}
+
+function readProgressGeometry(contentEl: HTMLElement | null): ProgressGeometry {
   const viewportHeight = window.innerHeight;
   const scrollY = window.scrollY;
   if (contentEl !== null) {
@@ -27,14 +87,17 @@ function readProgressGeometry(contentEl: HTMLElement | null): {
         contentTop: rect.top + scrollY,
         contentHeight: measuredHeight,
         viewportHeight,
+        scrollable: measuredHeight - viewportHeight > 1,
       };
     }
   }
+  const docHeight = document.documentElement.scrollHeight;
   return {
     scrollTop: scrollY,
     contentTop: 0,
-    contentHeight: document.documentElement.scrollHeight,
+    contentHeight: docHeight,
     viewportHeight,
+    scrollable: docHeight - viewportHeight > 1,
   };
 }
 
@@ -59,6 +122,451 @@ function createDebouncedProgressSaver(debounceMs: number) {
   };
 }
 
+export function syncReadingProgress({
+  targetDocId,
+  restoreTarget,
+  contentRef,
+  debounceMs,
+  activeDocIdRef,
+  stateRef,
+  onStateChange,
+}: {
+  readonly targetDocId: string;
+  readonly restoreTarget: number;
+  readonly contentRef?: RefObject<HTMLElement | null>;
+  readonly debounceMs: number;
+  readonly activeDocIdRef: RefObject<string | null>;
+  readonly stateRef: { current: DualReadingProgressState };
+  readonly onStateChange: (next: DualReadingProgressState) => void;
+}): { readonly actions: SessionActions; readonly dispose: () => void } {
+  let cancelled = false;
+  let armed = false;
+  let inScrollAction = false;
+  let programmaticActive = false;
+  let programmaticToken = 0;
+  let programmaticExpectedY: number | null = null;
+  let programmaticExpectedProgress: number | null = null;
+  let programmaticAnchoredY: number | null = null;
+  let programmaticAnchoredProgress: number | null = null;
+  let programmaticRaf1: number | null = null;
+  let programmaticRaf2: number | null = null;
+  let lastScrollY: number | null = null;
+  let lastScrollTop: number | null = null;
+  let lastContentTop: number | null = null;
+
+  function recordScrollBaseline(geom: ProgressGeometry) {
+    lastScrollY = window.scrollY;
+    lastScrollTop = geom.scrollTop;
+    lastContentTop = geom.contentTop;
+  }
+
+  const saver = createDebouncedProgressSaver(debounceMs);
+
+  const isSessionLive = (): boolean =>
+    !cancelled && activeDocIdRef.current === targetDocId;
+
+  function cancelProgrammaticGuard() {
+    programmaticToken += 1;
+    programmaticActive = false;
+    programmaticExpectedY = null;
+    programmaticExpectedProgress = null;
+    programmaticAnchoredY = null;
+    programmaticAnchoredProgress = null;
+    if (programmaticRaf1 !== null) {
+      window.cancelAnimationFrame(programmaticRaf1);
+      programmaticRaf1 = null;
+    }
+    if (programmaticRaf2 !== null) {
+      window.cancelAnimationFrame(programmaticRaf2);
+      programmaticRaf2 = null;
+    }
+  }
+
+  function applyAction(action: DualProgressAction) {
+    if (!isSessionLive()) {
+      return;
+    }
+    const transition = reduceDualProgress(stateRef.current, action);
+    stateRef.current = transition.state;
+    onStateChange(transition.state);
+    if (transition.notifyExplicitError) {
+      toast.error("Could not save reading position.");
+    }
+    if (transition.flushMode === "immediate") {
+      saver.cancel();
+      flushProgress();
+    } else if (transition.flushMode === "debounced") {
+      saver.schedule(flushProgress);
+    } else if (transition.state.pendingTarget === null) {
+      saver.cancel();
+    }
+  }
+
+  function flushProgress() {
+    if (!isSessionLive()) {
+      return;
+    }
+    const current = stateRef.current;
+    if (current.inFlightTarget !== null || current.pendingTarget === null) {
+      return;
+    }
+    const target = current.pendingTarget;
+    applyAction({ kind: "write_started", target });
+    const client = createApiClient();
+    void updateDocumentProgress(client, {
+      documentId: targetDocId,
+      readingProgress: target,
+    })
+      .then(() => {
+        if (!isSessionLive()) {
+          return;
+        }
+        applyAction({ kind: "write_succeeded", target });
+      })
+      .catch(() => {
+        if (!isSessionLive()) {
+          return;
+        }
+        applyAction({ kind: "write_failed", target });
+      });
+  }
+
+  function runProgrammaticScroll(
+    scrollAction: () => void,
+    options?: ProgrammaticScrollOptions,
+  ) {
+    if (!isSessionLive()) {
+      return;
+    }
+    cancelProgrammaticGuard();
+    const prevScrollY = lastScrollY;
+    const prevScrollTop = lastScrollTop;
+    const prevContentTop = lastContentTop;
+    const scrollYBeforeAction = window.scrollY;
+    const myToken = programmaticToken;
+    programmaticActive = true;
+    inScrollAction = true;
+    try {
+      scrollAction();
+    } finally {
+      inScrollAction = false;
+    }
+    if (!isSessionLive()) {
+      return;
+    }
+    programmaticExpectedY = options?.expectedScrollY ?? window.scrollY;
+    const geom = readProgressGeometry(contentRef?.current ?? null);
+    const contentTopShift =
+      options?.expectedScrollY === undefined &&
+      prevContentTop !== null &&
+      prevScrollY !== null &&
+      Math.abs(window.scrollY - prevScrollY) <= 1 &&
+      Math.abs(geom.contentTop - prevContentTop) > 0.5
+        ? geom.contentTop - prevContentTop
+        : 0;
+    programmaticAnchoredY =
+      contentTopShift !== 0 ? window.scrollY + contentTopShift : null;
+    programmaticAnchoredProgress =
+      contentTopShift !== 0 && prevScrollTop !== null
+        ? computeScrollProgress(
+            prevScrollTop,
+            geom.contentHeight,
+            geom.viewportHeight,
+          )
+        : null;
+    if (
+      options?.expectedScrollY !== undefined &&
+      window.scrollY === scrollYBeforeAction
+    ) {
+      lastScrollY = options.expectedScrollY;
+      lastScrollTop = options.expectedScrollY - geom.contentTop;
+      lastContentTop = geom.contentTop;
+    } else {
+      recordScrollBaseline(geom);
+    }
+    const measured = computeScrollProgress(
+      geom.scrollTop,
+      geom.contentHeight,
+      geom.viewportHeight,
+    );
+    const nextProgress =
+      options?.expectedProgress ?? programmaticAnchoredProgress ?? measured;
+    programmaticExpectedProgress = nextProgress;
+    if (nextProgress !== null) {
+      applyAction({ kind: "programmatic_scroll", progress: nextProgress });
+    }
+    programmaticRaf1 = window.requestAnimationFrame(() => {
+      programmaticRaf1 = null;
+      if (!isSessionLive() || programmaticToken !== myToken) {
+        return;
+      }
+      programmaticRaf2 = window.requestAnimationFrame(() => {
+        programmaticRaf2 = null;
+        if (programmaticToken === myToken) {
+          programmaticActive = false;
+          programmaticExpectedY = null;
+          programmaticExpectedProgress = null;
+          programmaticAnchoredY = null;
+          programmaticAnchoredProgress = null;
+        }
+      });
+    });
+  }
+
+  function jumpToSaved() {
+    if (!isSessionLive()) {
+      return;
+    }
+    const geom = readProgressGeometry(contentRef?.current ?? null);
+    if (!geom.scrollable) {
+      return;
+    }
+    const saved = stateRef.current.savedProgress;
+    const targetOffset = computeTargetScrollTop(
+      saved,
+      geom.contentHeight,
+      geom.viewportHeight,
+    );
+    if (targetOffset === null || typeof window.scrollTo !== "function") {
+      return;
+    }
+    const targetTop =
+      saved <= 0 ? 0 : Math.max(0, Math.round(geom.contentTop + targetOffset));
+    runProgrammaticScroll(
+      () => {
+        window.scrollTo({ top: targetTop, behavior: "auto" });
+      },
+      { expectedScrollY: targetTop, expectedProgress: saved },
+    );
+  }
+
+  function setSavedHere() {
+    if (!isSessionLive() || !stateRef.current.scrollable) {
+      return;
+    }
+    applyAction({
+      kind: "explicit_resume",
+      progress: stateRef.current.currentProgress,
+    });
+  }
+
+  function remeasureGeometry() {
+    if (!isSessionLive()) {
+      return;
+    }
+    const geom = readProgressGeometry(contentRef?.current ?? null);
+    recordScrollBaseline(geom);
+    const measured = computeScrollProgress(
+      geom.scrollTop,
+      geom.contentHeight,
+      geom.viewportHeight,
+    );
+    applyAction({
+      kind: "set_scrollable",
+      scrollable: geom.scrollable,
+      ...(measured !== null ? { currentProgress: measured } : {}),
+    });
+  }
+
+  const restoreRafId = window.requestAnimationFrame(() => {
+    if (!isSessionLive()) {
+      return;
+    }
+    const geom = readProgressGeometry(contentRef?.current ?? null);
+    if (geom.scrollable && restoreTarget > 0) {
+      const targetOffset = computeTargetScrollTop(
+        restoreTarget,
+        geom.contentHeight,
+        geom.viewportHeight,
+      );
+      if (targetOffset !== null && typeof window.scrollTo === "function") {
+        const targetTop = Math.max(
+          0,
+          Math.round(geom.contentTop + targetOffset),
+        );
+        runProgrammaticScroll(
+          () => {
+            window.scrollTo({ top: targetTop, behavior: "auto" });
+          },
+          { expectedScrollY: targetTop, expectedProgress: restoreTarget },
+        );
+      }
+      applyAction({
+        kind: "set_scrollable",
+        scrollable: true,
+        currentProgress: restoreTarget,
+      });
+    } else {
+      const measured = computeScrollProgress(
+        geom.scrollTop,
+        geom.contentHeight,
+        geom.viewportHeight,
+      );
+      recordScrollBaseline(geom);
+      applyAction({
+        kind: "set_scrollable",
+        scrollable: geom.scrollable,
+        ...(measured !== null ? { currentProgress: measured } : {}),
+      });
+    }
+    armed = true;
+  });
+
+  function handleScroll() {
+    if (!isSessionLive() || !armed) {
+      return;
+    }
+    const geom = readProgressGeometry(contentRef?.current ?? null);
+    const prevScrollY = lastScrollY;
+    const prevScrollTop = lastScrollTop;
+    const prevContentTop = lastContentTop;
+    recordScrollBaseline(geom);
+    const next = computeScrollProgress(
+      geom.scrollTop,
+      geom.contentHeight,
+      geom.viewportHeight,
+    );
+    if (next === null) {
+      if (stateRef.current.scrollable) {
+        applyAction({ kind: "set_scrollable", scrollable: false });
+      }
+      return;
+    }
+    if (inScrollAction) {
+      applyAction({ kind: "programmatic_scroll", progress: next });
+      return;
+    }
+    const deltaContentTop =
+      prevContentTop === null ? 0 : geom.contentTop - prevContentTop;
+    const deltaScrollY =
+      prevScrollY === null ? 0 : window.scrollY - prevScrollY;
+    const deltaScrollTop =
+      prevScrollTop === null ? 0 : geom.scrollTop - prevScrollTop;
+    const isLayoutAnchorShift =
+      prevContentTop !== null &&
+      Math.abs(deltaContentTop) > 0.5 &&
+      (Math.abs(deltaScrollTop) <= 1 ||
+        (deltaScrollY * deltaContentTop > 0 &&
+          Math.abs(deltaScrollY) <= Math.abs(deltaContentTop) + 1));
+    if (programmaticActive) {
+      const matchesExpectedY =
+        programmaticExpectedY === null ||
+        Math.abs(window.scrollY - programmaticExpectedY) <= 2;
+      const matchesAnchoredY =
+        programmaticAnchoredY !== null &&
+        Math.abs(window.scrollY - programmaticAnchoredY) <= 2;
+      const matchesExpectedProgress =
+        programmaticExpectedProgress !== null &&
+        Math.abs(next - programmaticExpectedProgress) <= 0.015;
+      const matchesAnchoredProgress =
+        programmaticAnchoredProgress !== null &&
+        Math.abs(next - programmaticAnchoredProgress) <= 0.015;
+      if (
+        isLayoutAnchorShift ||
+        matchesExpectedY ||
+        matchesAnchoredY ||
+        matchesExpectedProgress ||
+        matchesAnchoredProgress
+      ) {
+        applyAction({ kind: "programmatic_scroll", progress: next });
+        return;
+      }
+      cancelProgrammaticGuard();
+    }
+    if (isLayoutAnchorShift) {
+      applyAction({ kind: "programmatic_scroll", progress: next });
+      return;
+    }
+    const direction: ScrollDirection =
+      (prevScrollTop !== null && geom.scrollTop < prevScrollTop) ||
+      (prevScrollY !== null && window.scrollY < prevScrollY)
+        ? "backward"
+        : "forward";
+    applyAction({ kind: "user_scroll", progress: next, direction });
+  }
+
+  function handleResize() {
+    if (!isSessionLive() || !armed) {
+      return;
+    }
+    runProgrammaticScroll(() => {});
+    remeasureGeometry();
+  }
+
+  function handleUserInputCancelGuard() {
+    if (programmaticActive && !inScrollAction) {
+      cancelProgrammaticGuard();
+    }
+  }
+
+  function isEditableEventTarget(target: EventTarget | null): boolean {
+    const element =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    if (element === null) {
+      return false;
+    }
+    if (
+      element instanceof HTMLInputElement ||
+      element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLSelectElement
+    ) {
+      return true;
+    }
+    if (element instanceof HTMLElement && element.isContentEditable) {
+      return true;
+    }
+    return (
+      element.closest(
+        'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+      ) !== null
+    );
+  }
+
+  function handleKeyDown(event: KeyboardEvent) {
+    if (event.defaultPrevented || isEditableEventTarget(event.target)) {
+      return;
+    }
+    if (SCROLL_NAV_KEYS.has(event.key)) {
+      handleUserInputCancelGuard();
+    }
+  }
+
+  window.addEventListener("scroll", handleScroll, { passive: true });
+  window.addEventListener("resize", handleResize, { passive: true });
+  window.addEventListener("wheel", handleUserInputCancelGuard, {
+    passive: true,
+  });
+  window.addEventListener("touchstart", handleUserInputCancelGuard, {
+    passive: true,
+  });
+  window.addEventListener("keydown", handleKeyDown, { passive: true });
+
+  return {
+    actions: {
+      jumpToSaved,
+      setSavedHere,
+      runProgrammaticScroll,
+      remeasureGeometry,
+    },
+    dispose() {
+      cancelled = true;
+      armed = false;
+      saver.cancel();
+      cancelProgrammaticGuard();
+      window.cancelAnimationFrame(restoreRafId);
+      window.removeEventListener("scroll", handleScroll);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("wheel", handleUserInputCancelGuard);
+      window.removeEventListener("touchstart", handleUserInputCancelGuard);
+      window.removeEventListener("keydown", handleKeyDown);
+    },
+  };
+}
+
 export function useReadingProgressSync({
   documentId,
   initialProgress,
@@ -71,19 +579,15 @@ export function useReadingProgressSync({
   readonly ready: boolean;
   readonly contentRef?: RefObject<HTMLElement | null>;
   readonly debounceMs?: number;
-}): { readonly progress: number } {
-  const safeInitial =
-    initialProgress !== undefined &&
-    Number.isFinite(initialProgress) &&
-    initialProgress >= 0 &&
-    initialProgress <= 1
-      ? initialProgress
-      : 0;
-
-  const [progress, setProgress] = useState(safeInitial);
+}): ReadingProgressSyncResult {
+  const safeInitial = clampReadingProgress(initialProgress);
+  const [state, setState] = useState<DualReadingProgressState>(() =>
+    createInitialDualProgressState(safeInitial, false),
+  );
+  const stateRef = useRef<DualReadingProgressState>(state);
   const activeDocIdRef = useRef<string | null>(null);
   const initialProgressRef = useRef<number>(safeInitial);
-  const lastPersistedRef = useRef<number>(safeInitial);
+  const sessionActionsRef = useRef<SessionActions | null>(null);
 
   useEffect(() => {
     initialProgressRef.current = safeInitial;
@@ -92,120 +596,65 @@ export function useReadingProgressSync({
   useEffect(() => {
     const restoreTarget = initialProgressRef.current;
     activeDocIdRef.current = documentId;
-    setProgress(restoreTarget);
-    lastPersistedRef.current = restoreTarget;
+    const initialState = createInitialDualProgressState(restoreTarget, false);
+    stateRef.current = initialState;
+    setState(initialState);
+    sessionActionsRef.current = null;
 
     if (!ready || documentId === null) {
       return;
     }
 
-    let cancelled = false;
-    let armed = false;
-    let inFlight = false;
-    let desiredProgress: number | null = null;
-    let scrollUpdatedDuringFlight = false;
-    const targetDocId = documentId;
-    const saver = createDebouncedProgressSaver(debounceMs);
-
-    function flushProgress() {
-      if (cancelled || activeDocIdRef.current !== targetDocId || inFlight) {
-        return;
-      }
-      const target = desiredProgress;
-      if (target === null) {
-        return;
-      }
-      if (Math.abs(target - lastPersistedRef.current) < 0.01) {
-        desiredProgress = null;
-        return;
-      }
-      inFlight = true;
-      scrollUpdatedDuringFlight = false;
-      const client = createApiClient();
-      void updateDocumentProgress(client, {
-        documentId: targetDocId,
-        readingProgress: target,
-      })
-        .then(() => {
-          if (cancelled || activeDocIdRef.current !== targetDocId) {
-            return;
-          }
-          lastPersistedRef.current = target;
-          if (!scrollUpdatedDuringFlight) {
-            desiredProgress = null;
-          }
-        })
-        .catch(() => {
-          if (!scrollUpdatedDuringFlight) {
-            desiredProgress = null;
-          }
-        })
-        .finally(() => {
-          inFlight = false;
-          if (
-            !cancelled &&
-            activeDocIdRef.current === targetDocId &&
-            scrollUpdatedDuringFlight &&
-            desiredProgress !== null &&
-            Math.abs(desiredProgress - lastPersistedRef.current) >= 0.01
-          ) {
-            scrollUpdatedDuringFlight = false;
-            saver.schedule(flushProgress);
-          }
-        });
-    }
-
-    const rafId = window.requestAnimationFrame(() => {
-      if (cancelled || activeDocIdRef.current !== targetDocId) {
-        return;
-      }
-      const geom = readProgressGeometry(contentRef?.current ?? null);
-      if (restoreTarget > 0) {
-        const targetOffset = computeTargetScrollTop(
-          restoreTarget,
-          geom.contentHeight,
-          geom.viewportHeight,
-        );
-        if (targetOffset !== null && typeof window.scrollTo === "function") {
-          window.scrollTo({
-            top: Math.max(0, Math.round(geom.contentTop + targetOffset)),
-            behavior: "auto",
-          });
-        }
-      }
-      armed = true;
+    const session = syncReadingProgress({
+      targetDocId: documentId,
+      restoreTarget,
+      contentRef,
+      debounceMs,
+      activeDocIdRef,
+      stateRef,
+      onStateChange: setState,
     });
+    sessionActionsRef.current = session.actions;
 
-    function handleScroll() {
-      if (cancelled || !armed || activeDocIdRef.current !== targetDocId) {
-        return;
-      }
-      const geom = readProgressGeometry(contentRef?.current ?? null);
-      const next = computeScrollProgress(
-        geom.scrollTop,
-        geom.contentHeight,
-        geom.viewportHeight,
-      );
-      if (next === null) {
-        return;
-      }
-      setProgress(next);
-      desiredProgress = next;
-      if (inFlight) {
-        scrollUpdatedDuringFlight = true;
-      }
-      saver.schedule(flushProgress);
-    }
-
-    window.addEventListener("scroll", handleScroll, { passive: true });
     return () => {
-      cancelled = true;
-      armed = false;
-      saver.cancel();
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener("scroll", handleScroll);
+      sessionActionsRef.current = null;
+      session.dispose();
     };
   }, [contentRef, debounceMs, documentId, ready]);
 
-  return { progress };
+  const jumpToSaved = useCallback(() => {
+    sessionActionsRef.current?.jumpToSaved();
+  }, []);
+
+  const setSavedHere = useCallback(() => {
+    sessionActionsRef.current?.setSavedHere();
+  }, []);
+
+  const runProgrammaticScroll = useCallback(
+    (scrollAction: () => void, options?: ProgrammaticScrollOptions) => {
+      const actions = sessionActionsRef.current;
+      if (actions !== null) {
+        actions.runProgrammaticScroll(scrollAction, options);
+      } else {
+        scrollAction();
+      }
+    },
+    [],
+  );
+
+  const remeasureGeometry = useCallback(() => {
+    sessionActionsRef.current?.remeasureGeometry();
+  }, []);
+
+  return {
+    currentProgress: state.currentProgress,
+    savedProgress: state.savedProgress,
+    scrollable: state.scrollable,
+    isDiverged: isResumeDiverged(state),
+    canMoveResumeHere: canMoveResumeHere(state),
+    jumpToSaved,
+    setSavedHere,
+    runProgrammaticScroll,
+    remeasureGeometry,
+  };
 }

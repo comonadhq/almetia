@@ -7,8 +7,8 @@ import {
   type ReaderProjection,
   type ReaderTextMatch,
   type ResolvedHighlightAnchor,
-  resolveHighlightAnchor,
   type Result,
+  resolveHighlightAnchor,
 } from "@almetia/schemas";
 
 export interface ReaderSelectionInput {
@@ -519,4 +519,83 @@ export function computeTargetScrollTop(
   }
   const clamped = Math.min(1, Math.max(0, progress));
   return Math.round(clamped * scrollable);
+}
+
+export interface VisibleBlockAnchor {
+  readonly blockId: string;
+  readonly offsetFromViewportTop: number;
+  readonly visibleFraction: number;
+}
+
+export function captureTopVisibleBlockAnchor(
+  proseEl: HTMLElement | null,
+  dockBottomY: number,
+  scrollY: number,
+): VisibleBlockAnchor | null {
+  if (proseEl === null || !Number.isFinite(scrollY) || scrollY <= 1) {
+    return null;
+  }
+  const safeDockBottom = Number.isFinite(dockBottomY)
+    ? Math.max(0, dockBottomY)
+    : 0;
+  const blocks = proseEl.querySelectorAll("[data-reader-block-id]");
+  for (const node of blocks) {
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    const blockId = node.getAttribute("data-reader-block-id");
+    if (blockId === null || blockId.length === 0) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom <= safeDockBottom + 1) {
+      continue;
+    }
+    if (rect.top < safeDockBottom && rect.height > 1) {
+      const fraction = Math.min(
+        1,
+        Math.max(0, (safeDockBottom - rect.top) / rect.height),
+      );
+      return {
+        blockId,
+        offsetFromViewportTop: safeDockBottom,
+        visibleFraction: Math.round(fraction * 10_000) / 10_000,
+      };
+    }
+    return {
+      blockId,
+      offsetFromViewportTop: rect.top,
+      visibleFraction: 0,
+    };
+  }
+  return null;
+}
+
+export function computeBlockAnchorScrollDelta(
+  proseEl: HTMLElement | null,
+  anchor: VisibleBlockAnchor,
+  dockBottomY: number,
+): number | null {
+  if (proseEl === null) {
+    return null;
+  }
+  const safeDockBottom = Number.isFinite(dockBottomY)
+    ? Math.max(0, dockBottomY)
+    : 0;
+  const blocks = proseEl.querySelectorAll("[data-reader-block-id]");
+  for (const node of blocks) {
+    if (!(node instanceof HTMLElement)) {
+      continue;
+    }
+    if (node.getAttribute("data-reader-block-id") !== anchor.blockId) {
+      continue;
+    }
+    const rect = node.getBoundingClientRect();
+    if (anchor.visibleFraction > 0) {
+      const anchoredY = rect.top + anchor.visibleFraction * rect.height;
+      return Math.round(anchoredY - safeDockBottom);
+    }
+    return Math.round(rect.top - anchor.offsetFromViewportTop);
+  }
+  return null;
 }

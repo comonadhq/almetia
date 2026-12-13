@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "specs": ["formal/reader-pinned-controls-182-contract.md"],
+  "tests": [
+    "apps/app/src/components/reader/reader-dual-progress.test.ts",
+    "apps/app/src/components/reader/reader-progress.test.tsx",
+    "apps/app/src/components/reader/reader-sticky-dock.test.tsx",
+    "apps/app/src/test/web-reader.test.tsx",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "PROG-FAIL-1",
+      "controls": ["reader-dual-progress-state", "reader-dual-progress-hook"]
+    },
+    {
+      "criterion": "PROG-FAIL-2",
+      "controls": ["reader-dual-progress-state", "reader-dual-progress-hook"]
+    },
+    {
+      "criterion": "PROG-RACE-1",
+      "controls": ["reader-dual-progress-state", "reader-dual-progress-hook"]
+    },
+    {
+      "criterion": "PROG-NAV-1",
+      "controls": ["reader-dual-progress-hook"]
+    },
+    {
+      "criterion": "PROG-JUMP-1",
+      "controls": [
+        "reader-dual-progress-state",
+        "reader-dual-progress-hook",
+        "reader-pinned-controls-ui",
+        "reader-pinned-controls-e2e"
+      ]
+    },
+    {
+      "criterion": "PROG-SHORT-1",
+      "controls": ["reader-dual-progress-state", "reader-dual-progress-hook"]
+    },
+    {
+      "criterion": "TYPO-ANCHOR-1",
+      "controls": ["reader-pinned-controls-ui", "reader-pinned-controls-e2e"]
+    },
+    {
+      "criterion": "UI-MOBILE-1",
+      "controls": ["reader-sticky-dock-parts", "reader-pinned-controls-e2e"]
+    },
+    {
+      "criterion": "UI-A11Y-1",
+      "controls": [
+        "reader-sticky-dock-parts",
+        "reader-pinned-controls-ui",
+        "reader-pinned-controls-e2e"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b09-reader-selection-marks",
+      "kind": "regression",
+      "reason": "Preserves existing web Reader selection-to-Highlight and re-anchor badge coverage verified in B09."
+    },
+    {
+      "control": "b09-trpc-reader",
+      "kind": "regression",
+      "reason": "Preserves existing tRPC-only Reader progress restore and route-switch cancellation coverage verified in B09."
+    },
+    {
+      "control": "b03-reader-polish",
+      "kind": "regression",
+      "reason": "Preserves existing Reader skeleton, 404, origin Back link, triage, and mod+f coverage verified in B03."
+    },
+    {
+      "control": "b04-reader-offset-parity",
+      "kind": "regression",
+      "reason": "Preserves existing UTF-16 offset parity across inline Markdown styles and marks verified in B04."
+    },
+    {
+      "control": "b08-web-reader-render",
+      "kind": "regression",
+      "reason": "Preserves existing almetia-media, KaTeX, Mermaid, and Refresh copy coverage verified in B08."
+    },
+    {
+      "control": "reader-drag-no-shift",
+      "kind": "regression",
+      "reason": "Preserves existing selection drag zero-shift guard verified in bug #157."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves existing Playwright Reader axe-core and preference smoke coverage verified in B09."
+    },
+    {
+      "control": "b09-reader-drag-no-shift",
+      "kind": "regression",
+      "reason": "Preserves existing Playwright drag zero-shift coverage verified in bug #157."
+    }
+  ]
+}

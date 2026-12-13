@@ -36,13 +36,16 @@ import {
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 import {
   type AnchoredHighlightSpan,
   buildBlockSegments,
+  computeBlockAnchorScrollDelta,
   indexMatchesByBlock,
   mapSelectionToAnchor,
   type ReaderBlockSegment,
   resolveRangeOffsetsInProse,
+  type VisibleBlockAnchor,
 } from "./reader-anchors";
 import {
   ReaderMediaFigure,
@@ -55,6 +58,7 @@ import {
   readerLineHeightClass,
   readerMeasureClass,
 } from "./reader-preferences";
+import type { ProgrammaticScrollOptions } from "./reader-progress";
 
 function resolveReaderSegmentHref(rawHref: string | null): {
   readonly href: string;
@@ -633,6 +637,10 @@ export function ReaderSurface({
   focusedHighlightId,
   locateRequestSeq = 0,
   proseContainerRef,
+  dockHeightRef,
+  pendingTypographyAnchorRef,
+  onProgrammaticScroll,
+  onTypographyReflow,
   mediaById,
   mediaLoading = false,
   onRefreshMediaUrl,
@@ -648,6 +656,13 @@ export function ReaderSurface({
   readonly focusedHighlightId: string | null;
   readonly locateRequestSeq?: number;
   readonly proseContainerRef?: React.RefObject<HTMLDivElement | null>;
+  readonly dockHeightRef?: React.RefObject<number>;
+  readonly pendingTypographyAnchorRef?: React.RefObject<VisibleBlockAnchor | null>;
+  readonly onProgrammaticScroll?: (
+    scrollAction: () => void,
+    options?: ProgrammaticScrollOptions,
+  ) => void;
+  readonly onTypographyReflow?: () => void;
   readonly mediaById?: ReadonlyMap<string, ResolvedReaderMediaItem>;
   readonly mediaLoading?: boolean;
   readonly onRefreshMediaUrl?: (mediaId: string) => Promise<string | null>;
@@ -679,6 +694,54 @@ export function ReaderSurface({
   const { value: fontSize } = usePreference(preferences.fontSize);
   const { value: lineHeight } = usePreference(preferences.lineHeight);
   const { value: measure } = usePreference(preferences.measure);
+  const typographyMountedRef = useRef(false);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!typographyMountedRef.current) {
+      typographyMountedRef.current = true;
+      return;
+    }
+    const anchor = pendingTypographyAnchorRef?.current ?? null;
+    let scrolled = false;
+    if (anchor !== null && pendingTypographyAnchorRef !== undefined) {
+      pendingTypographyAnchorRef.current = null;
+      const dockBottomY = dockHeightRef?.current ?? 0;
+      const delta = computeBlockAnchorScrollDelta(
+        proseRef.current,
+        anchor,
+        dockBottomY,
+      );
+      if (
+        delta !== null &&
+        Math.abs(delta) > 0 &&
+        typeof window.scrollTo === "function"
+      ) {
+        const nextTop = Math.max(0, Math.round(window.scrollY + delta));
+        const performScroll = () => {
+          window.scrollTo({ top: nextTop, behavior: "auto" });
+        };
+        if (onProgrammaticScroll !== undefined) {
+          onProgrammaticScroll(performScroll, { expectedScrollY: nextTop });
+        } else {
+          performScroll();
+        }
+        scrolled = true;
+      }
+    }
+    if (!scrolled) {
+      onProgrammaticScroll?.(() => {});
+    }
+    onTypographyReflow?.();
+  }, [
+    dockHeightRef,
+    fontFamily,
+    fontSize,
+    lineHeight,
+    measure,
+    onProgrammaticScroll,
+    onTypographyReflow,
+    pendingTypographyAnchorRef,
+  ]);
 
   const matchesByBlock = useMemo(
     () => indexMatchesByBlock(projection.blocks, findMatches),
@@ -879,9 +942,21 @@ export function ReaderSurface({
       matchNode instanceof HTMLElement &&
       typeof matchNode.scrollIntoView === "function"
     ) {
-      matchNode.scrollIntoView({ block: "center" });
+      const scrollToMatch = () => {
+        matchNode.scrollIntoView({ block: "center" });
+      };
+      if (onProgrammaticScroll !== undefined) {
+        onProgrammaticScroll(scrollToMatch);
+      } else {
+        scrollToMatch();
+      }
     }
-  }, [activeMatchEnd, activeMatchIndex, activeMatchStart]);
+  }, [
+    activeMatchEnd,
+    activeMatchIndex,
+    activeMatchStart,
+    onProgrammaticScroll,
+  ]);
 
   useEffect(() => {
     const proseEl = proseRef.current;
@@ -899,9 +974,16 @@ export function ReaderSurface({
       hlNode instanceof HTMLElement &&
       typeof hlNode.scrollIntoView === "function"
     ) {
-      hlNode.scrollIntoView({ block: "center" });
+      const scrollToHighlight = () => {
+        hlNode.scrollIntoView({ block: "center" });
+      };
+      if (onProgrammaticScroll !== undefined) {
+        onProgrammaticScroll(scrollToHighlight);
+      } else {
+        scrollToHighlight();
+      }
     }
-  }, [focusedHighlightId, locateRequestSeq]);
+  }, [focusedHighlightId, locateRequestSeq, onProgrammaticScroll]);
 
   async function handleConfirmSelection() {
     if (pendingAnchor === null || savingSelection) return;
@@ -933,7 +1015,7 @@ export function ReaderSurface({
           ref={setProseNode}
           data-slot="reader-prose"
           className={cn(
-            "space-y-4 text-foreground",
+            "space-y-4 text-foreground [&_:is([data-reader-block-id],mark,a,pre)]:scroll-mt-[var(--reader-dock-clearance,11rem)]",
             readerFontClass(fontFamily),
             readerFontSizeClass(fontSize),
             readerLineHeightClass(lineHeight),
