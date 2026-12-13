@@ -5392,4 +5392,132 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       Reflect.set(globalThis, "fetch", originalFetch);
     }
   });
+
+  test("Daily Review rearms clock-skew expiry timer after unchanged responses and transient errors [criterion:QOTD-4] [control:daily-quote-review-skew-rearm]", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalDateNow = Date.now;
+    const originalSetTimeout = window.setTimeout;
+    const skewedMidnightIso = "2026-12-13T20:00:00.000Z";
+    const skewedNowMs = Date.parse("2026-12-13T20:00:02.000Z");
+    Date.now = () => skewedNowMs;
+    Reflect.set(
+      window,
+      "setTimeout",
+      (fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+        originalSetTimeout(fn, delay === 5_000 ? 15 : delay, ...args),
+    );
+
+    const skewedQuotePayload = {
+      quote: {
+        kind: "highlight" as const,
+        subject: { kind: "highlight" as const, highlightId: HIGHLIGHT_1 },
+        pinnedDate: "2026-12-13",
+        pinnedAt: "2026-12-13T19:59:40.000Z",
+        expiresAt: skewedMidnightIso,
+        text: "Rediscover Highlight while browser clock is ahead of server.",
+        note: null,
+        documentId: null,
+        sourceTitle: "Book Skew",
+        author: "Author S",
+        attributedTo: "Author S",
+        attributedWork: "Book Skew",
+        provenance: "verified" as const,
+      },
+    };
+    const plan: DailyReviewPlan = {
+      projectId: null,
+      projectPaused: false,
+      seed: 20261213,
+      totalDueRecall: 0,
+      rediscover: [
+        {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Rediscover Highlight while browser clock is ahead of server.",
+          note: null,
+          title: "Book Skew",
+          author: "Author S",
+          documentId: null,
+          isFavorite: false,
+          lastSeenAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      recall: [],
+      reflect: [],
+    };
+    let quoteCalls = 0;
+
+    try {
+      const mocked = async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/space.me")) {
+          return trpcOk({
+            id: SPACE_A,
+            ownerId: OWNER_A,
+            name: "Personal A",
+            inboxSlug: "almetia001",
+            plan: "pro",
+            createdAt: "2026-11-01T00:00:00.000Z",
+          });
+        }
+        if (url.includes("/trpc/review.daily")) {
+          return trpcOk(plan);
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOk({ projects: [] });
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteCalls += 1;
+          if (quoteCalls <= 2) {
+            return trpcOk(skewedQuotePayload);
+          }
+          if (quoteCalls === 3) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Transient skew recheck error",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return trpcOk({ quote: null });
+        }
+        if (url.includes("/trpc/review.listPendingAgentReviews")) {
+          return trpcOk({ items: [] });
+        }
+        return trpcOk({});
+      };
+      Reflect.set(globalThis, "fetch", mocked);
+
+      const { default: DailyReviewPage } =
+        await import("@/app/(portal)/review/page");
+      render(<DailyReviewPage />);
+
+      await screen.findByText(
+        "Rediscover Highlight while browser clock is ahead of server.",
+      );
+      await waitFor(() => {
+        expect(quoteCalls).toBe(4);
+        expect(
+          screen
+            .getByRole("button", { name: "Quote of the Day" })
+            .getAttribute("aria-pressed"),
+        ).toBe("false");
+      });
+    } finally {
+      Reflect.set(window, "setTimeout", originalSetTimeout);
+      Date.now = originalDateNow;
+      Reflect.set(globalThis, "fetch", originalFetch);
+    }
+  });
 });

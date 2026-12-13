@@ -1891,6 +1891,7 @@ function DailyReviewWorkspace() {
     if (!Number.isFinite(expiresMs)) {
       return;
     }
+    let cancelled = false;
     const remainingMs = expiresMs - Date.now();
     const isSkewed = serverSkewExpiresAt === pinnedQuoteExpiresAt;
     const delayMs =
@@ -1901,8 +1902,15 @@ function DailyReviewWorkspace() {
         : Math.min(remainingMs, QUOTE_MIDNIGHT_MAX_STEP_MS);
     const timer = window.setTimeout(() => {
       if (expiresMs - Date.now() <= 0) {
+        if (isSkewed) {
+          void recheckTodayQuote().finally(() => {
+            if (!cancelled && mountedRef.current) {
+              setQuoteClockTick((prev) => prev + 1);
+            }
+          });
+          return;
+        }
         if (
-          !isSkewed &&
           !pinInFlightRef.current &&
           pinnedQuoteRef.current?.expiresAt === pinnedQuoteExpiresAt
         ) {
@@ -1913,7 +1921,10 @@ function DailyReviewWorkspace() {
       }
       setQuoteClockTick((prev) => prev + 1);
     }, delayMs);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     applyPinnedQuote,
     pinnedQuoteExpiresAt,

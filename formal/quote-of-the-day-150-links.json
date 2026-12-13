@@ -43,7 +43,9 @@
       "controls": [
         "daily-quote-isolation-expiry",
         "daily-quote-today-midnight",
-        "daily-quote-review-midnight"
+        "daily-quote-review-midnight",
+        "daily-quote-today-skew-rearm",
+        "daily-quote-review-skew-rearm"
       ]
     },
     {

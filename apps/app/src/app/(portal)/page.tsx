@@ -1115,6 +1115,7 @@ export default function TodayPage() {
     if (!Number.isFinite(expiresMs)) {
       return;
     }
+    let cancelled = false;
     const remainingMs = expiresMs - Date.now();
     const isSkewed = serverSkewExpiresAt === displayedQuoteExpiresAt;
     const delayMs =
@@ -1125,15 +1126,24 @@ export default function TodayPage() {
         : Math.min(remainingMs, QUOTE_MIDNIGHT_MAX_STEP_MS);
     const timer = window.setTimeout(() => {
       if (expiresMs - Date.now() <= 0) {
-        if (!isSkewed) {
-          expireLocalQuote(displayedQuoteExpiresAt);
+        if (isSkewed) {
+          void recheckTodayQuote().finally(() => {
+            if (!cancelled && mountedRef.current) {
+              setQuoteClockTick((prev) => prev + 1);
+            }
+          });
+          return;
         }
+        expireLocalQuote(displayedQuoteExpiresAt);
         void recheckTodayQuote();
         return;
       }
       setQuoteClockTick((prev) => prev + 1);
     }, delayMs);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     displayedQuoteExpiresAt,
     expireLocalQuote,

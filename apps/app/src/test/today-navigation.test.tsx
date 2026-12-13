@@ -1617,4 +1617,109 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       Date.now = originalDateNow;
     }
   });
+
+  test("Today rearms clock-skew expiry timer after unchanged responses and transient errors until midnight expires [criterion:QOTD-4] [control:daily-quote-today-skew-rearm]", async () => {
+    const originalDateNow = Date.now;
+    const originalSetTimeout = window.setTimeout;
+    const skewedMidnightIso = "2026-12-13T20:00:00.000Z";
+    const skewedNowMs = Date.parse("2026-12-13T20:00:02.000Z");
+    Date.now = () => skewedNowMs;
+    Reflect.set(
+      window,
+      "setTimeout",
+      (fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+        originalSetTimeout(fn, delay === 5_000 ? 15 : delay, ...args),
+    );
+
+    const skewedQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T19:59:40.000Z",
+      expiresAt: skewedMidnightIso,
+      text: "Highlight active while browser clock is ahead of server.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    let quoteRechecks = 0;
+
+    try {
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "pro",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            hasActiveSubscription: true,
+            canUpgrade: false,
+            canManageBilling: true,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-12-06T00:00:00.000Z",
+            windowEnd: "2026-12-13T00:00:00.000Z",
+            activeReviewDays: 1,
+            documentsCaptured: 1,
+            highlightsCreated: 1,
+            reviewsCompleted: 1,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          return trpcOk(makeTodaySummary({ quoteOfTheDay: skewedQuote }));
+        }
+        if (url.includes("/trpc/today.quote")) {
+          quoteRechecks += 1;
+          if (quoteRechecks === 1) {
+            return trpcOk({ quote: skewedQuote });
+          }
+          if (quoteRechecks === 2) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Transient recheck error",
+                    code: -32603,
+                    data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                  },
+                },
+              }),
+              { status: 500, headers: { "content-type": "application/json" } },
+            );
+          }
+          return trpcOk({ quote: null });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const { default: TodayPage } = await import("@/app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText(
+        "Highlight active while browser clock is ahead of server.",
+      );
+
+      await waitFor(() => {
+        expect(quoteRechecks).toBe(3);
+        expect(
+          screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+        ).toBe(true);
+      });
+    } finally {
+      Reflect.set(window, "setTimeout", originalSetTimeout);
+      Date.now = originalDateNow;
+    }
+  });
 });
