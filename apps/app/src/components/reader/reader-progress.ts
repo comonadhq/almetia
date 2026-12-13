@@ -281,7 +281,8 @@ export function syncReadingProgress({
     if (targetOffset === null || typeof window.scrollTo !== "function") {
       return;
     }
-    const targetTop = Math.max(0, Math.round(geom.contentTop + targetOffset));
+    const targetTop =
+      saved <= 0 ? 0 : Math.max(0, Math.round(geom.contentTop + targetOffset));
     runProgrammaticScroll(
       () => {
         window.scrollTo({ top: targetTop, behavior: "auto" });

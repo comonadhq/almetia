@@ -488,4 +488,45 @@ describe("useReadingProgressSync dual markers and guards [criterion:PROG-FAIL-1]
     expect(screen.getByTestId("saved").textContent).toBe("0.1");
     expect(writes).toEqual([]);
   });
+
+  test("scrolls to top 0 rather than contentTop when jumpToSaved returns to 0%", async () => {
+    const user = userEvent.setup();
+    const scrollCalls: number[] = [];
+
+    Reflect.set(window, "scrollTo", (options?: ScrollToOptions | number) => {
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        typeof options.top === "number"
+      ) {
+        scrollCalls.push(options.top);
+      }
+    });
+    setScrollMetrics({ scrollY: 0, scrollHeight: 2300, innerHeight: 1000 });
+    installFetchMock(() => trpcOk({}));
+
+    render(<ProgressHarness documentId={DOC_A} initialProgress={0} />);
+    const content = screen.getByTestId("content");
+    content.getBoundingClientRect = () => ({
+      top: 300 - window.scrollY,
+      bottom: 2300 - window.scrollY,
+      height: 2000,
+      left: 0,
+      right: 600,
+      width: 600,
+      x: 0,
+      y: 300 - window.scrollY,
+      toJSON: () => ({}),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scrollable").textContent).toBe("true");
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Programmatic forward" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Jump saved" }));
+    expect(scrollCalls.at(-1)).toBe(0);
+  });
 });
