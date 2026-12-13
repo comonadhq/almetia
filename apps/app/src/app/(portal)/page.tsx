@@ -688,6 +688,7 @@ export default function TodayPage() {
   const clearingQuoteRef = useRef(false);
   const quoteClearEpochRef = useRef(0);
   const lastClearSucceededEpochRef = useRef(0);
+  const lastClearErrorEpochRef = useRef(0);
   const pendingClearFocusRef = useRef(false);
   const [clearingQuote, setClearingQuote] = useState(false);
   const [quoteClearError, setQuoteClearError] = useState<string | null>(null);
@@ -739,12 +740,20 @@ export default function TodayPage() {
           const normalized = normalizeTodayView(summary, offlineQueue.events);
           const clearedSinceStart =
             lastClearSucceededEpochRef.current > clearEpochAtStart;
-          setQuoteClearError(null);
+          const clearErroredSinceStart =
+            lastClearErrorEpochRef.current > clearEpochAtStart;
+          const nextData = clearedSinceStart
+            ? { ...normalized, quoteOfTheDay: null }
+            : normalized;
+          if (!clearErroredSinceStart) {
+            setQuoteClearError(null);
+          }
+          if (!clearedSinceStart) {
+            setQuoteStatusMessage(null);
+          }
           setSummaryState({
             kind: "ready",
-            data: clearedSinceStart
-              ? { ...normalized, quoteOfTheDay: null }
-              : normalized,
+            data: nextData,
             offlineQueueUnavailable: offlineQueue.offlineQueueUnavailable,
           });
         }
@@ -791,6 +800,7 @@ export default function TodayPage() {
     quoteClearEpochRef.current += 1;
     setClearingQuote(true);
     setQuoteClearError(null);
+    setQuoteStatusMessage(null);
     try {
       const client = createApiClient();
       await clearTodayQuote(client);
@@ -828,6 +838,7 @@ export default function TodayPage() {
         err instanceof Error
           ? err.message
           : "Could not clear Quote of the Day.";
+      lastClearErrorEpochRef.current = ++quoteClearEpochRef.current;
       setQuoteClearError(message);
       toast.error(message);
     } finally {

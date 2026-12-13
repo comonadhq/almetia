@@ -1262,5 +1262,92 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
     ).toBe(true);
     expect(document.activeElement?.id).toBe("today-review-heading");
+
+    const postClearRefreshSummary = Promise.withResolvers<Response>();
+    const deferredFailedClear = Promise.withResolvers<Response>();
+    const deferredRaceRefreshSummary = Promise.withResolvers<Response>();
+    let phase: "postClear" | "failClearRace" = "postClear";
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        return phase === "postClear"
+          ? postClearRefreshSummary.promise
+          : deferredRaceRefreshSummary.promise;
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        return deferredFailedClear.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await act(async () => {
+      postClearRefreshSummary.resolve(
+        trpcOk(makeTodaySummary({ quoteOfTheDay: pinnedQuote })),
+      );
+    });
+    await screen.findByRole("heading", { name: "Quote of the Day" });
+    expect(screen.queryByText("Quote of the Day cleared.") === null).toBe(true);
+
+    phase = "failClearRace";
+    await user.click(
+      screen.getByRole("button", { name: "Clear Quote of the Day" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+
+    await act(async () => {
+      deferredFailedClear.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Clear failed during Refresh",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+    await act(async () => {
+      deferredRaceRefreshSummary.resolve(
+        trpcOk(makeTodaySummary({ quoteOfTheDay: pinnedQuote })),
+      );
+    });
+
+    await screen.findByRole("heading", { name: "Quote of the Day" });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Clear failed during Refresh",
+    );
   });
 });
