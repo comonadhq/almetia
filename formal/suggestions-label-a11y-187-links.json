@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "specs": ["formal/suggestions-label-a11y-187-contract.md"],
+  "tests": [
+    "apps/app/src/test/routing-suggestions.test.tsx",
+    "tooling/e2e/ui-smoke-web-reader.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "BUG-187-1",
+      "controls": ["suggestions-label-a11y-unit", "suggestions-label-a11y-e2e"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves existing Web Reader smoke coverage verified in B09."
+    },
+    {
+      "control": "b09-reader-drag-no-shift",
+      "kind": "regression",
+      "reason": "Preserves existing Reader drag selection coverage verified in #157."
+    },
+    {
+      "control": "reader-pinned-controls-e2e",
+      "kind": "regression",
+      "reason": "Preserves existing pinned Reader controls and dual progress coverage verified in #182."
+    }
+  ]
+}

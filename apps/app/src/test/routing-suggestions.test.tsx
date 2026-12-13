@@ -186,7 +186,9 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
 
     // Confirm first suggestion -> calls projects.addItems only
     await user.click(
-      screen.getByRole("button", { name: "Add to Distributed Consensus" }),
+      screen.getByRole("button", {
+        name: "Add to Project Distributed Consensus",
+      }),
     );
     await waitFor(() => {
       expect(addItemsInputs).toHaveLength(1);
@@ -313,7 +315,9 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
 
     await screen.findByText("Suggested Projects");
     await user.click(
-      screen.getByRole("button", { name: "Add to Distributed Consensus" }),
+      screen.getByRole("button", {
+        name: "Add to Project Distributed Consensus",
+      }),
     );
     await waitFor(() => {
       expect(addItemsInputs).toHaveLength(1);
@@ -409,7 +413,7 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
     await screen.findByText(/Suggested from Inbox \(1\)/i);
     await user.click(
       screen.getByRole("button", {
-        name: "Add Raft Leader Election Deep Dive to Distributed Consensus",
+        name: "Add to Project Distributed Consensus: Raft Leader Election Deep Dive",
       }),
     );
     await waitFor(() => {
@@ -470,5 +474,147 @@ describe("B31 Portal semantic routing cards on @almetia/ui over /trpc [criterion
     await screen.findByText("Archived Consensus");
     expect(screen.queryByText(/Suggested from Inbox/i)).toBeNull();
     expect(archivedSuggestCalls).toBe(0);
+  });
+
+  test("keeps visible confirm and dismiss labels verbatim inside accessible names in idle and busy states [criterion:BUG-187-1] [control:suggestions-label-a11y-unit]", async () => {
+    const {
+      formatSuggestionConfirmLabel,
+      ProjectSuggestionsStrip,
+      ProjectSuggestedInboxCard,
+    } = await import("../components/routing/project-suggestions-strip");
+
+    const idInput = (input: {
+      readonly busy: boolean;
+      readonly projectName: string;
+      readonly documentTitle?: string;
+    }) => ({ ...input });
+    const idOutput = (
+      output: ReturnType<typeof formatSuggestionConfirmLabel>,
+    ) => ({
+      ...output,
+    });
+    const labelCases = [
+      { busy: false, projectName: "Distributed Consensus" },
+      { busy: true, projectName: "Distributed Consensus" },
+      {
+        busy: false,
+        projectName: "Distributed Consensus",
+        documentTitle: "Raft Leader Election Deep Dive",
+      },
+      {
+        busy: true,
+        projectName: "  Distributed Consensus  ",
+        documentTitle: "  Raft Leader Election Deep Dive  ",
+      },
+      { busy: false, projectName: "   " },
+    ];
+    for (const item of labelCases) {
+      const direct = formatSuggestionConfirmLabel(item);
+      expect(formatSuggestionConfirmLabel(idInput(item))).toEqual(direct);
+      expect(idOutput(direct)).toEqual(direct);
+      expect(direct.accessibleName.startsWith(direct.visibleText)).toBe(true);
+    }
+    expect(
+      formatSuggestionConfirmLabel({ busy: false, projectName: "   " }),
+    ).toEqual({
+      visibleText: "Add to Project",
+      accessibleName: "Add to Project",
+    });
+
+    const idleView = render(
+      <ProjectSuggestionsStrip
+        suggestions={[SAMPLE_SUGGESTION_1]}
+        onConfirm={() => {}}
+        onDismiss={() => {}}
+      />,
+    );
+    expect(
+      screen.getByRole("group", { name: "Suggested Projects" }),
+    ).toBeTruthy();
+    const stripConfirmIdle = screen.getByRole("button", {
+      name: "Add to Project Distributed Consensus",
+    });
+    expect(stripConfirmIdle.textContent).toContain("Add to Project");
+    const stripDismissIdle = screen.getByRole("button", {
+      name: "Dismiss Distributed Consensus suggestion",
+    });
+    expect(stripDismissIdle.textContent).toContain("Dismiss");
+    idleView.unmount();
+
+    const busyView = render(
+      <ProjectSuggestionsStrip
+        suggestions={[SAMPLE_SUGGESTION_1]}
+        busyProjectId={PROJ_1_ID}
+        onConfirm={() => {}}
+        onDismiss={() => {}}
+      />,
+    );
+    const stripConfirmBusy = screen.getByRole("button", {
+      name: "Adding... Distributed Consensus",
+    });
+    expect(stripConfirmBusy.textContent).toContain("Adding...");
+    const stripDismissBusy = screen.getByRole("button", {
+      name: "Dismiss Distributed Consensus suggestion",
+    });
+    expect(stripDismissBusy.textContent).toContain("Dismiss");
+    busyView.unmount();
+
+    const addGate = Promise.withResolvers<Response>();
+    installTrpcMock((url) => {
+      if (url.includes("/trpc/projects.suggestInboxItems")) {
+        return trpcOk({
+          items: [
+            {
+              documentId: DOC_1_ID,
+              title: "Raft Leader Election Deep Dive",
+              author: "Diego Ongaro",
+              canonicalUrl: "https://example.com/raft",
+              suggestions: [SAMPLE_SUGGESTION_1],
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/projects.addItems")) {
+        return addGate.promise;
+      }
+      return trpcOk({});
+    });
+
+    const user = userEvent.setup();
+    render(
+      <ProjectSuggestedInboxCard
+        projectId={PROJ_1_ID}
+        projectName="Distributed Consensus"
+        projectStatus="active"
+        refreshKey={0}
+        onAdded={async () => {}}
+      />,
+    );
+    const cardConfirmIdle = await screen.findByRole("button", {
+      name: "Add to Project Distributed Consensus: Raft Leader Election Deep Dive",
+    });
+    expect(cardConfirmIdle.textContent).toContain("Add to Project");
+    const cardDismissIdle = screen.getByRole("button", {
+      name: "Dismiss Raft Leader Election Deep Dive suggestion",
+    });
+    expect(cardDismissIdle.textContent).toContain("Dismiss");
+
+    const clickPromise = user.click(cardConfirmIdle);
+    const cardConfirmBusy = await screen.findByRole("button", {
+      name: "Adding... Distributed Consensus: Raft Leader Election Deep Dive",
+    });
+    expect(cardConfirmBusy.textContent).toContain("Adding...");
+    const cardDismissBusy = screen.getByRole("button", {
+      name: "Dismiss Raft Leader Election Deep Dive suggestion",
+    });
+    expect(cardDismissBusy.textContent).toContain("Dismiss");
+    addGate.resolve(
+      trpcOk({
+        projectId: PROJ_1_ID,
+        addedCount: 1,
+        alreadyPresentCount: 0,
+      }),
+    );
+    await clickPromise;
   });
 });

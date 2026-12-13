@@ -712,4 +712,35 @@ smokeTest.describe("Almetia UI axe smoke: web reader", () => {
       await page.unroute("**/trpc/documents.updateProgress*");
     },
   );
+
+  smokeTest(
+    "Reader Document with a Project suggestion and Project detail Suggested from Inbox card pass axe-core with zero label-content-name-mismatch violations [criterion:BUG-187-1] [control:suggestions-label-a11y-e2e]",
+    async ({ page, seeded }) => {
+      const unattachedDoc = await seedLongReaderDocument(seeded.documentId);
+      await signInPortal(page, seeded.email);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`/documents/${unattachedDoc.documentId}`, {
+        waitUntil: "networkidle",
+      });
+      await expect(page.getByText("Suggested Projects")).toBeVisible();
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+      await expect(
+        page.getByRole("button", {
+          name: "Add to Project Commonplace Craft",
+        }),
+      ).toBeVisible();
+
+      await page.goto(`/projects/${seeded.projectId}`, {
+        waitUntil: "networkidle",
+      });
+      await expect(page.getByText(/Suggested from Inbox/i)).toBeVisible();
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+      await expect(
+        page.getByRole("button", {
+          name: "Add to Project Commonplace Craft: Deep Reading Systems and Dual Progress Craft",
+        }),
+      ).toBeVisible();
+    },
+  );
 });
