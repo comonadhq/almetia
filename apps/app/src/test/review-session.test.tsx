@@ -17,11 +17,9 @@ import {
   type SyncPushOpInput,
 } from "@almetia/schemas";
 import { z } from "zod";
-import {
-  ensureReflectSourceCitation,
-  type ReflectDraftInput,
-  type SavedReflectNote,
-  submitReflectWithCitation,
+import type {
+  ReflectDraftInput,
+  SavedReflectNote,
 } from "@/components/review/reflect-card";
 import {
   applyQueuedEventsToPlan,
@@ -58,6 +56,10 @@ import {
   saveOfflineNoteDraft,
   stripNoteReferences,
 } from "@/lib/offline-store";
+
+const { ensureReflectSourceCitation, submitReflectWithCitation } =
+  await import("@/components/review/reflect-card");
+await import("@/app/(portal)/review/page");
 
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -206,7 +208,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(selectCurrentReviewItem(state)?.kind).toBe("reflect");
   });
 
-  test("runs mixed Rediscover, Cloze Recall with shortcuts, and Reflect citing two Highlights offline, then flushes via tRPC sync.push with 0 /v1 calls", async () => {
+  test("runs mixed Rediscover, Cloze Recall with shortcuts, and Reflect citing two Highlights offline, then flushes via tRPC sync.push with 0 /v1 calls [control:reflect-sequential-mentions]", async () => {
     let networkOffline = false;
     const requestedUrls: string[] = [];
     const pushedOps: Record<string, unknown>[] = [];
@@ -339,19 +341,19 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
 
     const bodyBox = screen.getByRole("textbox", { name: "Reflection answer" });
     await user.click(bodyBox);
-    await user.type(bodyBox, "Combining @Spaced");
+    await user.type(bodyBox, "Combining @Spaced", { skipClick: true });
     await user.keyboard("{Control>} {/Control}");
     const firstMention = await screen.findByRole("option", {
       name: /Spaced retrieval builds durable memory traces/i,
     });
     await user.click(firstMention);
-    await user.type(bodyBox, "with @Testing");
+    await user.type(bodyBox, "with @Testing", { skipClick: true });
     await user.keyboard("{Control>} {/Control}");
     const secondMention = await screen.findByRole("option", {
       name: /Testing/i,
     });
     await user.click(secondMention);
-    await user.type(bodyBox, "explains durable recall.");
+    await user.type(bodyBox, "explains durable recall.", { skipClick: true });
 
     await waitFor(() => {
       expect(screen.getByText(/2 canonical links/i)).toBeTruthy();
@@ -382,7 +384,10 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
 
     const queuedDrafts = await listOfflineNoteDrafts(SPACE_A);
     expect(queuedDrafts).toHaveLength(1);
-    const refs = parseNoteReferences(queuedDrafts[0]?.bodyMarkdown ?? "");
+    const savedBody = queuedDrafts[0]?.bodyMarkdown ?? "";
+    expect(savedBody.startsWith("Combining [")).toBe(true);
+    expect(savedBody.endsWith("explains durable recall.")).toBe(true);
+    const refs = parseNoteReferences(savedBody);
     expect(refs).toHaveLength(2);
     expect(refs.map((r) => r.toId)).toEqual([HIGHLIGHT_1, HIGHLIGHT_2]);
 
@@ -1390,7 +1395,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     await user.clear(titleInput);
     await user.type(titleInput, "My Preserved Reflection");
     await user.click(answerBox);
-    await user.type(answerBox, "Draft synthesis across modes.");
+    await user.type(answerBox, "Draft synthesis across modes.", {
+      skipClick: true,
+    });
 
     await user.click(screen.getByRole("tab", { name: /Recall/i }));
     await screen.findByRole("button", { name: /Reveal Answer/i });

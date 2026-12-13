@@ -641,7 +641,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     const { rerender } = render(<ControlledHarness disabled={false} />);
     const box = await screen.findByRole("textbox", { name: "Controlled body" });
     await user.click(box);
-    await user.type(box, "@Spaced");
+    await user.type(box, "@Spaced", { skipClick: true });
     const option = await screen.findByRole("option", {
       name: /Spaced Repetition Notes/i,
     });
@@ -662,6 +662,76 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     await waitFor(() => {
       expect(box.getAttribute("aria-disabled")).toBe("true");
       expect(box.getAttribute("contenteditable")).toBe("false");
+    });
+  });
+
+  test("preserves focus and caret order across two sequential @ mentions and trailing text [control:markdown-sequential-mentions]", async () => {
+    const user = userEvent.setup();
+    const secondHighlightId = "33333333-3333-4333-8333-333333333302";
+    const mentions: MarkdownEditorMentionConfig = {
+      items: [
+        {
+          value: `highlight:${HIGHLIGHT_ID}`,
+          label: "Spaced retrieval",
+          badge: "Highlight",
+        },
+        {
+          value: `highlight:${secondHighlightId}`,
+          label: "Testing effect",
+          badge: "Highlight",
+        },
+      ],
+      formatInsert: (item) => {
+        const id = item.value.replace(/^highlight:/, "");
+        return {
+          label: item.label,
+          href: `almetia://highlight/${id}?rel=supports`,
+        };
+      },
+    };
+
+    let latestValue = "";
+    function SequentialMentionHarness() {
+      const [val, setVal] = useState("");
+      return (
+        <MarkdownEditor
+          aria-label="Sequential mentions body"
+          documentKey="sequential-mentions-doc"
+          value={val}
+          mentions={mentions}
+          onChange={(next) => {
+            latestValue = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    render(<SequentialMentionHarness />);
+    const box = await screen.findByRole("textbox", {
+      name: "Sequential mentions body",
+    });
+    await user.click(box);
+    await user.type(box, "Combining @Spaced", { skipClick: true });
+    const firstOption = await screen.findByRole("option", {
+      name: /Spaced retrieval/i,
+    });
+    await user.click(firstOption);
+    expect(document.activeElement).toBe(box);
+
+    await user.type(box, "with @Testing", { skipClick: true });
+    const secondOption = await screen.findByRole("option", {
+      name: /Testing effect/i,
+    });
+    await user.click(secondOption);
+    expect(document.activeElement).toBe(box);
+
+    await user.type(box, "explains durable recall.", { skipClick: true });
+
+    await waitFor(() => {
+      expect(latestValue).toBe(
+        `Combining [Spaced retrieval](almetia://highlight/${HIGHLIGHT_ID}?rel=supports) with [Testing effect](almetia://highlight/${secondHighlightId}?rel=supports) explains durable recall.`,
+      );
     });
   });
 
