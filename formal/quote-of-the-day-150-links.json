@@ -74,7 +74,8 @@
         "daily-quote-review-session",
         "daily-quote-review-refresh-race",
         "daily-quote-review-submit-race",
-        "daily-quote-failed-write-read-race"
+        "daily-quote-failed-write-read-race",
+        "daily-quote-space-recovery-write"
       ]
     },
     {
