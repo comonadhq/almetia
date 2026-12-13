@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-flakes-153-173-154-contract.md"],
+  "tests": [
+    "tooling/ci-budgets.test.ts",
+    "apps/app/src/test/portal-m2.test.tsx",
+    "packages/ui/src/components/hotkeys.test.tsx",
+    "apps/app/src/test/today-navigation.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "BUG-153-1",
+      "controls": ["ci-budgets-terminal-in-progress"]
+    },
+    {
+      "criterion": "BUG-173-1",
+      "controls": [
+        "reader-project-26-membership",
+        "reader-projects-parallel-load"
+      ]
+    },
+    {
+      "criterion": "BUG-154-1",
+      "controls": ["usehotkeys-commit-sync", "inbox-k-clamped-selection"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ci-budgets-enforcement",
+      "kind": "regression",
+      "reason": "Preserves baseline CI duration budget enforcement verified in the CI budgets PR."
+    },
+    {
+      "control": "ci-budgets-workflow",
+      "kind": "regression",
+      "reason": "Preserves check.yml budgets job wiring verified in the CI budgets PR."
+    },
+    {
+      "control": "b01-hotkeys-focus-policy",
+      "kind": "regression",
+      "reason": "Preserves existing focus, IME, editable, and modal layer hotkey policies verified in B01."
+    },
+    {
+      "control": "b01-shortcut-help-snapshot",
+      "kind": "regression",
+      "reason": "Preserves existing ShortcutHelpDialog snapshot and focus restore behavior verified in B01."
+    },
+    {
+      "control": "b01-cookie-pref-safe",
+      "kind": "regression",
+      "reason": "Preserves existing sidebar cookie and UI export checks verified in B01."
+    },
+    {
+      "control": "b02-today-view-ui",
+      "kind": "regression",
+      "reason": "Preserves existing Today summary view behavior verified in B02."
+    },
+    {
+      "control": "b02-library-view-ui",
+      "kind": "regression",
+      "reason": "Preserves existing Library pagination and filter behavior verified in B02."
+    }
+  ]
+}
