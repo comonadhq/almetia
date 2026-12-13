@@ -45,7 +45,8 @@
         "daily-quote-today-midnight",
         "daily-quote-review-midnight",
         "daily-quote-today-skew-rearm",
-        "daily-quote-review-skew-rearm"
+        "daily-quote-review-skew-rearm",
+        "daily-quote-delayed-pin-race"
       ]
     },
     {
@@ -70,7 +71,11 @@
     },
     {
       "criterion": "QOTD-CONC-2",
-      "controls": ["daily-quote-idempotent", "daily-quote-concurrency-delete"]
+      "controls": [
+        "daily-quote-idempotent",
+        "daily-quote-concurrency-delete",
+        "daily-quote-delayed-pin-race"
+      ]
     },
     {
       "criterion": "QOTD-AUTH-1",

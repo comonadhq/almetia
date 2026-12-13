@@ -22,12 +22,12 @@ import {
   TodayQuoteResultSchema,
   TodayQuoteSchema,
 } from "@almetia/schemas";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, lt, lte, sql } from "drizzle-orm";
 import { sessionClaimsForPrincipal } from "../auth/jwks";
 import type { CaptureActor } from "./captures";
 
 export type PinTodayQuoteOutcome =
-  | { readonly kind: "ok"; readonly value: TodayQuote }
+  | { readonly kind: "ok"; readonly value: TodayQuote | null }
   | { readonly kind: "not_found"; readonly message: string };
 
 async function loadSpaceDayWindow(
@@ -203,6 +203,56 @@ export async function loadActiveTodayQuote(
   return null;
 }
 
+async function loadCurrentStoredQuote(
+  tx: AlmetiaDb,
+  spaceId: string,
+): Promise<TodayQuote | null> {
+  const rows = await tx
+    .select({
+      pinnedDate: dailyQuotes.pinnedDate,
+      highlightId: dailyQuotes.highlightId,
+      noteId: dailyQuotes.noteId,
+      pinnedAt: dailyQuotes.pinnedAt,
+    })
+    .from(dailyQuotes)
+    .where(eq(dailyQuotes.spaceId, spaceId))
+    .limit(1);
+
+  const pin = rows[0];
+  if (pin === undefined) {
+    return null;
+  }
+  const { todayDate, expiresAt } = await loadSpaceDayWindow(
+    tx,
+    spaceId,
+    pin.pinnedAt,
+  );
+  if (pin.pinnedDate !== todayDate) {
+    return null;
+  }
+  if (pin.highlightId !== null) {
+    return loadHighlightQuote(
+      tx,
+      spaceId,
+      pin.highlightId,
+      pin.pinnedDate,
+      pin.pinnedAt,
+      expiresAt,
+    );
+  }
+  if (pin.noteId !== null) {
+    return loadNoteQuote(
+      tx,
+      spaceId,
+      pin.noteId,
+      pin.pinnedDate,
+      pin.pinnedAt,
+      expiresAt,
+    );
+  }
+  return null;
+}
+
 export async function fetchTodayQuote(
   spaceDb: SpaceDb,
   actor: CaptureActor,
@@ -228,11 +278,6 @@ export async function pinTodayQuote(
     spaceDb,
     sessionClaimsForPrincipal(actor),
     async (tx) => {
-      const { todayDate, expiresAt } = await loadSpaceDayWindow(
-        tx,
-        actor.spaceId,
-        now,
-      );
       switch (subject.kind) {
         case "highlight": {
           const locked = await tx
@@ -250,7 +295,12 @@ export async function pinTodayQuote(
           if (locked[0] === undefined) {
             return { kind: "not_found", message: "Highlight not found" };
           }
-          await tx
+          const { todayDate, expiresAt } = await loadSpaceDayWindow(
+            tx,
+            actor.spaceId,
+            now,
+          );
+          const written = await tx
             .insert(dailyQuotes)
             .values({
               spaceId: actor.spaceId,
@@ -267,7 +317,13 @@ export async function pinTodayQuote(
                 noteId: null,
                 pinnedAt: now,
               },
-            });
+              setWhere: sql`(${lt(dailyQuotes.pinnedDate, todayDate)} or ${lte(dailyQuotes.pinnedAt, now)})`,
+            })
+            .returning({ spaceId: dailyQuotes.spaceId });
+          if (written.length === 0) {
+            const current = await loadCurrentStoredQuote(tx, actor.spaceId);
+            return { kind: "ok", value: current };
+          }
           const resolved = await loadHighlightQuote(
             tx,
             actor.spaceId,
@@ -297,7 +353,12 @@ export async function pinTodayQuote(
           if (locked[0] === undefined) {
             return { kind: "not_found", message: "Evergreen Note not found" };
           }
-          await tx
+          const { todayDate, expiresAt } = await loadSpaceDayWindow(
+            tx,
+            actor.spaceId,
+            now,
+          );
+          const written = await tx
             .insert(dailyQuotes)
             .values({
               spaceId: actor.spaceId,
@@ -314,7 +375,13 @@ export async function pinTodayQuote(
                 noteId: subject.noteId,
                 pinnedAt: now,
               },
-            });
+              setWhere: sql`(${lt(dailyQuotes.pinnedDate, todayDate)} or ${lte(dailyQuotes.pinnedAt, now)})`,
+            })
+            .returning({ spaceId: dailyQuotes.spaceId });
+          if (written.length === 0) {
+            const current = await loadCurrentStoredQuote(tx, actor.spaceId);
+            return { kind: "ok", value: current };
+          }
           const resolved = await loadNoteQuote(
             tx,
             actor.spaceId,

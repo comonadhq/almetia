@@ -310,8 +310,8 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     );
     expect(pinned.kind).toBe("ok");
     if (pinned.kind === "ok") {
-      expect(pinned.value.pinnedDate).toBe("2026-12-12");
-      expect(pinned.value.expiresAt).toBe("2026-12-13T08:00:00.000Z");
+      expect(pinned.value?.pinnedDate).toBe("2026-12-12");
+      expect(pinned.value?.expiresAt).toBe("2026-12-13T08:00:00.000Z");
     }
 
     const beforeMidnightPt = await fetchTodayQuote(
@@ -356,8 +356,8 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     );
     expect(utcPin.kind).toBe("ok");
     if (utcPin.kind === "ok") {
-      expect(utcPin.value.pinnedDate).toBe("2026-12-13");
-      expect(utcPin.value.expiresAt).toBe("2026-12-14T00:00:00.000Z");
+      expect(utcPin.value?.pinnedDate).toBe("2026-12-13");
+      expect(utcPin.value?.expiresAt).toBe("2026-12-14T00:00:00.000Z");
     }
 
     await withSpaceTransaction(
@@ -382,7 +382,7 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
     );
     expect(rePinned.kind).toBe("ok");
     if (rePinned.kind === "ok") {
-      expect(rePinned.value.pinnedDate).toBe("2026-12-12");
+      expect(rePinned.value?.pinnedDate).toBe("2026-12-12");
     }
   });
 
@@ -520,5 +520,225 @@ describe("apps/api Quote of the Day service [criterion:QOTD-1] [criterion:QOTD-3
         now,
       ),
     ).toEqual({ kind: "not_found", message: "Evergreen Note not found" });
+  });
+
+  test("protects newer cross-midnight and same-day pins from delayed lock-waiting Highlight and Note writes [criterion:QOTD-CONC-2] [criterion:QOTD-4] [control:daily-quote-delayed-pin-race]", async () => {
+    const hlId = randomUUID();
+    const noteId = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      sessionClaimsForPrincipal(principalA),
+      async (tx) => {
+        await tx
+          .update(spaces)
+          .set({
+            settings: {
+              digest: { enabled: false, timezone: "Asia/Dubai" },
+            },
+          })
+          .where(eq(spaces.id, spaceA));
+        await tx.insert(highlights).values({
+          id: hlId,
+          spaceId: spaceA,
+          documentId: null,
+          text: "Delayed Highlight pin across midnight.",
+          provenance: "verified",
+          contentHash: `qotd-delay-hl-${hlId}`,
+        });
+        await tx.insert(notes).values({
+          id: noteId,
+          spaceId: spaceA,
+          title: "Next-Day Note Pin",
+          slug: `delay-note-${noteId}`,
+          bodyMarkdown: "Must survive delayed previous-day write.",
+        });
+      },
+    );
+
+    const hlLock = await spaceDb.client.reserve();
+    let delayedHlPromise: Promise<
+      Awaited<ReturnType<typeof pinTodayQuote>>
+    > | null = null;
+    try {
+      await hlLock`begin`;
+      await hlLock`select id from public.highlights where id = ${hlId} for update`;
+
+      delayedHlPromise = pinTodayQuote(
+        spaceDb,
+        principalA,
+        { kind: "highlight", highlightId: hlId },
+        new Date("2026-12-13T19:59:59.900Z"),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const nextDayNote = await pinTodayQuote(
+        spaceDb,
+        principalA,
+        { kind: "note", noteId },
+        new Date("2026-12-13T20:00:00.100Z"),
+      );
+      expect(nextDayNote.kind).toBe("ok");
+      if (nextDayNote.kind === "ok") {
+        expect(nextDayNote.value?.pinnedDate).toBe("2026-12-14");
+        expect(nextDayNote.value?.subject).toEqual({ kind: "note", noteId });
+      }
+    } finally {
+      await hlLock`rollback`.catch(() => undefined);
+      hlLock.release();
+    }
+
+    const delayedHlResult = await delayedHlPromise;
+    expect(delayedHlResult?.kind).toBe("ok");
+    if (delayedHlResult?.kind === "ok") {
+      expect(delayedHlResult.value?.pinnedDate).toBe("2026-12-14");
+      expect(delayedHlResult.value?.subject).toEqual({ kind: "note", noteId });
+    }
+
+    const dec14Read = new Date("2026-12-13T20:00:00.200Z");
+    const quoteAfterHlUnlock = await fetchTodayQuote(
+      spaceDb,
+      principalA,
+      dec14Read,
+    );
+    expect(quoteAfterHlUnlock.quote?.pinnedDate).toBe("2026-12-14");
+    expect(quoteAfterHlUnlock.quote?.subject).toEqual({ kind: "note", noteId });
+    const summaryAfterHlUnlock = await fetchTodaySummary(
+      spaceDb,
+      principalA,
+      dec14Read,
+    );
+    expect(summaryAfterHlUnlock.quoteOfTheDay?.pinnedDate).toBe("2026-12-14");
+    expect(summaryAfterHlUnlock.quoteOfTheDay?.subject).toEqual({
+      kind: "note",
+      noteId,
+    });
+
+    const noteLock = await spaceDb.client.reserve();
+    let delayedNotePromise: Promise<
+      Awaited<ReturnType<typeof pinTodayQuote>>
+    > | null = null;
+    try {
+      await noteLock`begin`;
+      await noteLock`select id from public.notes where id = ${noteId} for update`;
+
+      delayedNotePromise = pinTodayQuote(
+        spaceDb,
+        principalA,
+        { kind: "note", noteId },
+        new Date("2026-12-14T19:59:59.900Z"),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const dec15Hl = await pinTodayQuote(
+        spaceDb,
+        principalA,
+        { kind: "highlight", highlightId: hlId },
+        new Date("2026-12-14T20:00:00.100Z"),
+      );
+      expect(dec15Hl.kind).toBe("ok");
+      if (dec15Hl.kind === "ok") {
+        expect(dec15Hl.value?.pinnedDate).toBe("2026-12-15");
+      }
+    } finally {
+      await noteLock`rollback`.catch(() => undefined);
+      noteLock.release();
+    }
+
+    const delayedNoteResult = await delayedNotePromise;
+    expect(delayedNoteResult?.kind).toBe("ok");
+    if (delayedNoteResult?.kind === "ok") {
+      expect(delayedNoteResult.value?.pinnedDate).toBe("2026-12-15");
+      expect(delayedNoteResult.value?.subject).toEqual({
+        kind: "highlight",
+        highlightId: hlId,
+      });
+    }
+
+    const dec15Read = new Date("2026-12-14T20:00:00.200Z");
+    const quoteAfterNoteUnlock = await fetchTodayQuote(
+      spaceDb,
+      principalA,
+      dec15Read,
+    );
+    expect(quoteAfterNoteUnlock.quote?.pinnedDate).toBe("2026-12-15");
+    expect(quoteAfterNoteUnlock.quote?.subject).toEqual({
+      kind: "highlight",
+      highlightId: hlId,
+    });
+
+    const sameDayLock = await spaceDb.client.reserve();
+    let delayedSameDayPromise: Promise<
+      Awaited<ReturnType<typeof pinTodayQuote>>
+    > | null = null;
+    try {
+      await sameDayLock`begin`;
+      await sameDayLock`select id from public.highlights where id = ${hlId} for update`;
+
+      delayedSameDayPromise = pinTodayQuote(
+        spaceDb,
+        principalA,
+        { kind: "highlight", highlightId: hlId },
+        new Date("2026-12-15T05:00:00.000Z"),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const newerSameDayNote = await pinTodayQuote(
+        spaceDb,
+        principalA,
+        { kind: "note", noteId },
+        new Date("2026-12-15T05:00:01.000Z"),
+      );
+      expect(newerSameDayNote.kind).toBe("ok");
+      if (newerSameDayNote.kind === "ok") {
+        expect(newerSameDayNote.value?.subject).toEqual({
+          kind: "note",
+          noteId,
+        });
+      }
+    } finally {
+      await sameDayLock`rollback`.catch(() => undefined);
+      sameDayLock.release();
+    }
+
+    const delayedSameDayResult = await delayedSameDayPromise;
+    expect(delayedSameDayResult?.kind).toBe("ok");
+    if (delayedSameDayResult?.kind === "ok") {
+      expect(delayedSameDayResult.value?.subject).toEqual({
+        kind: "note",
+        noteId,
+      });
+    }
+    const sameDayRead = await fetchTodayQuote(
+      spaceDb,
+      principalA,
+      new Date("2026-12-15T05:00:02.000Z"),
+    );
+    expect(sameDayRead.quote?.subject).toEqual({ kind: "note", noteId });
+
+    await withSpaceTransaction(
+      spaceDb,
+      sessionClaimsForPrincipal(principalA),
+      async (tx) => {
+        await tx
+          .update(spaces)
+          .set({
+            settings: {
+              digest: { enabled: false, timezone: "America/Los_Angeles" },
+            },
+          })
+          .where(eq(spaces.id, spaceA));
+      },
+    );
+    const westwardPin = await pinTodayQuote(
+      spaceDb,
+      principalA,
+      { kind: "note", noteId },
+      new Date("2026-12-15T05:00:05.000Z"),
+    );
+    expect(westwardPin.kind).toBe("ok");
+    if (westwardPin.kind === "ok") {
+      expect(westwardPin.value?.pinnedDate).toBe("2026-12-14");
+      expect(westwardPin.value?.subject).toEqual({ kind: "note", noteId });
+    }
   });
 });
