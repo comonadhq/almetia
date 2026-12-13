@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "change": "suggestions-label-a11y-187",
+  "base": "06bafaf7db2c3187a5e5d515045acfe8918225ee",
+  "scope": [
+    {
+      "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": "apps/app/src/test/routing-suggestions.test.tsx",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": "formal/SuggestionLabelA11y.tla",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": "formal/SuggestionLabelA11y.cfg",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": "formal/suggestions-label-a11y-187-contract.md",
+      "obligation": "BUG-187-1"
+    },
+    {
+      "path": "formal/suggestions-label-a11y-187-links.json",
+      "obligation": "BUG-187-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+      "symbol": "formatSuggestionConfirmLabel"
+    },
+    "terms": ["Document", "Project", "Project Membership"],
+    "invariants": [
+      {
+        "name": "Every confirm button in ProjectSuggestionsStrip and ProjectSuggestedInboxCard includes its visible label verbatim inside its accessible name in both idle and busy states",
+        "modelRef": "VisibleLabelInAccessibleName"
+      },
+      {
+        "name": "Every confirm button uniquely identifies the target Project (and Document on Inbox cards) in its accessible name",
+        "modelRef": "TargetIdentified"
+      },
+      {
+        "name": "Busy state toggles the visible label between Add to Project and Adding... while preserving accessible-name inclusion",
+        "modelRef": "BusyMatchesVisibleLabel"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md",
+        "decision": "D4"
+      },
+      {
+        "file": "docs/adr/0006-projects-are-a-third-axis-held-in-one-membership-table.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/suggestions-label-a11y-187-links.json",
+      "criteria": ["BUG-187-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "SuggestionConfirmLabelInput",
+        "link": {
+          "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+          "symbol": "SuggestionConfirmLabelInput"
+        }
+      },
+      {
+        "name": "SuggestionConfirmLabel",
+        "link": {
+          "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+          "symbol": "SuggestionConfirmLabel"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "formatSuggestionConfirmLabel",
+        "from": "SuggestionConfirmLabelInput",
+        "to": "SuggestionConfirmLabel",
+        "link": {
+          "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+          "symbol": "formatSuggestionConfirmLabel"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of visibleText and accessibleName on SuggestionConfirmLabel",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:suggestions-label-a11y-unit"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:suggestions-label-a11y-unit"
+      }
+    ],
+    "typedWitness": "apps/app/src/test/routing-suggestions.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Accessible name composition for Project suggestion confirm buttons across ProjectSuggestionsStrip and ProjectSuggestedInboxCard so visible text always leads the computed accessible name.",
+    "callersKnow": [
+      "Confirm buttons derive both visible text (Add to Project or Adding...) and aria-label from formatSuggestionConfirmLabel so visible text always leads the accessible name.",
+      "Both Reader Project suggestions and Project detail Inbox suggestion cards pass WCAG 2.5.3 label-content-name-mismatch without dropping Project or Document context."
+    ],
+    "deletionTest": "Removing formatSuggestionConfirmLabel and restoring the previous aria-label overrides omits Add to Project from the accessible name and reintroduces the serious axe-core label-content-name-mismatch violation on Reader Documents and Project detail Inbox suggestion cards.",
+    "alternatives": [
+      {
+        "name": "Render projectName inside a visually hidden sr-only span inside the button",
+        "rejectedBecause": "Adding a second project-name text node duplicates visible link text in the DOM and breaks exact text queries such as findByText on Project names."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+          "symbol": "ProjectSuggestionsStrip"
+        },
+        "modelAction": "SwitchSurface"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+          "symbol": "formatSuggestionConfirmLabel"
+        },
+        "modelAction": "StartConfirm"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+          "symbol": "ProjectSuggestedInboxCard"
+        },
+        "modelAction": "FinishConfirm"
+      }
+    ],
+    "omitted": [
+      "Real Chromium accessible name computation and full WCAG 2.1 AA axe-core rule execution are verified directly by Bun unit tests and Playwright E2E tests."
+    ]
+  },
+  "model": {
+    "module": "formal/SuggestionLabelA11y.tla",
+    "config": "formal/SuggestionLabelA11y.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two suggestion surfaces (strip and inbox_card) and two button states (idle and busy)."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "VisibleLabelInAccessibleName",
+      "TargetIdentified",
+      "BusyMatchesVisibleLabel"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/SuggestionLabelA11y.tla",
+    "action": "StartConfirm",
+    "original": "accessibleContainsVisible' = TRUE",
+    "replacement": "accessibleContainsVisible' = FALSE",
+    "defect": "Overriding the confirm button with an aria-label that omits Adding... or Add to Project violates WCAG 2.5.3 label-content-name-mismatch.",
+    "expect": {
+      "kind": "invariant",
+      "name": "VisibleLabelInAccessibleName"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model checks label inclusion and busy-label synchronization across both suggestion surfaces; real Chromium accessible-name computation and axe-core checks are verified by Bun and Playwright tests."
+  ]
+}
