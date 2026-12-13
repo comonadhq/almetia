@@ -811,10 +811,6 @@ export default function TodayPage() {
     null,
   );
   const [quoteClockTick, setQuoteClockTick] = useState(0);
-  const summaryStateRef = useRef<TodayLoadState>(summaryState);
-  useEffect(() => {
-    summaryStateRef.current = summaryState;
-  }, [summaryState]);
   const latestSummaryViewRef = useRef<LatestTodaySummaryView>({
     kind: "loading",
   });
@@ -894,15 +890,15 @@ export default function TodayPage() {
 
   const expireLocalQuote = useCallback(
     (expectedExpiresAt: string) => {
-      const currentState = summaryStateRef.current;
+      const currentView = latestSummaryViewRef.current;
       if (
-        currentState.kind !== "ready" ||
-        currentState.data.quoteOfTheDay === null ||
-        currentState.data.quoteOfTheDay.expiresAt !== expectedExpiresAt
+        currentView.kind !== "ready" ||
+        currentView.quote === null ||
+        currentView.quote.expiresAt !== expectedExpiresAt
       ) {
         return false;
       }
-      const expiredQuote = currentState.data.quoteOfTheDay;
+      const expiredQuote = currentView.quote;
       moveFocusToReviewHeadingIfQuoteFocused();
       const expiredEpoch = ++quoteClearEpochRef.current;
       lastQuoteOverrideRef.current = {
@@ -935,7 +931,7 @@ export default function TodayPage() {
     if (
       clearingQuoteRef.current ||
       quoteRecheckInFlightRef.current ||
-      summaryStateRef.current.kind !== "ready" ||
+      latestSummaryViewRef.current.kind !== "ready" ||
       (typeof navigator !== "undefined" && navigator.onLine === false)
     ) {
       return;
@@ -1022,7 +1018,7 @@ export default function TodayPage() {
       }
       lastQuoteOverrideRef.current = null;
       lastAppliedQuoteRef.current = nextQuote;
-      if (summaryStateRef.current.kind === "ready") {
+      if (latestSummaryViewRef.current.kind === "ready") {
         latestSummaryViewRef.current = { kind: "ready", quote: nextQuote };
         setSummaryState((prev) => {
           if (prev.kind !== "ready") {
@@ -1651,11 +1647,11 @@ export default function TodayPage() {
 
   useEffect(() => {
     const syncOnResume = () => {
-      const currentState = summaryStateRef.current;
-      if (currentState.kind !== "ready") {
+      const currentView = latestSummaryViewRef.current;
+      if (currentView.kind !== "ready") {
         return;
       }
-      const currentQuote = currentState.data.quoteOfTheDay;
+      const currentQuote = currentView.quote;
       if (
         currentQuote !== null &&
         isTodayQuoteExpired(currentQuote, Date.now()) &&
