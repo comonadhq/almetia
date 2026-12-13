@@ -22,7 +22,11 @@
     },
     {
       "criterion": "QOTD-2",
-      "controls": ["daily-quote-today-ui", "daily-quote-e2e"]
+      "controls": [
+        "daily-quote-today-ui",
+        "daily-quote-today-refresh-race",
+        "daily-quote-e2e"
+      ]
     },
     {
       "criterion": "QOTD-3",
@@ -89,7 +93,11 @@
     },
     {
       "criterion": "QOTD-A11Y-3",
-      "controls": ["daily-quote-today-ui", "daily-quote-e2e"]
+      "controls": [
+        "daily-quote-today-ui",
+        "daily-quote-today-refresh-race",
+        "daily-quote-e2e"
+      ]
     },
     {
       "criterion": "QOTD-UI-1",

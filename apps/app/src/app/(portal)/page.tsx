@@ -686,6 +686,9 @@ export default function TodayPage() {
   const offlineQueueReadDepthRef = useRef(0);
   const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const clearingQuoteRef = useRef(false);
+  const quoteClearEpochRef = useRef(0);
+  const lastClearSucceededEpochRef = useRef(0);
+  const pendingClearFocusRef = useRef(false);
   const [clearingQuote, setClearingQuote] = useState(false);
   const [quoteClearError, setQuoteClearError] = useState<string | null>(null);
   const [quoteStatusMessage, setQuoteStatusMessage] = useState<string | null>(
@@ -712,6 +715,7 @@ export default function TodayPage() {
   const loadToday = useCallback(
     async (options?: { readonly includeOfflineQueue?: boolean }) => {
       const seq = ++summarySeqRef.current;
+      const clearEpochAtStart = quoteClearEpochRef.current;
       const includeOfflineQueue = options?.includeOfflineQueue ?? true;
       setSummaryState({ kind: "loading" });
       try {
@@ -732,15 +736,21 @@ export default function TodayPage() {
           readOfflineQueue(),
         ]);
         if (mountedRef.current && seq === summarySeqRef.current) {
+          const normalized = normalizeTodayView(summary, offlineQueue.events);
+          const clearedSinceStart =
+            lastClearSucceededEpochRef.current > clearEpochAtStart;
           setQuoteClearError(null);
           setSummaryState({
             kind: "ready",
-            data: normalizeTodayView(summary, offlineQueue.events),
+            data: clearedSinceStart
+              ? { ...normalized, quoteOfTheDay: null }
+              : normalized,
             offlineQueueUnavailable: offlineQueue.offlineQueueUnavailable,
           });
         }
       } catch (err) {
         if (mountedRef.current && seq === summarySeqRef.current) {
+          pendingClearFocusRef.current = false;
           setSummaryState({
             kind: "error",
             message:
@@ -778,6 +788,7 @@ export default function TodayPage() {
       return;
     }
     clearingQuoteRef.current = true;
+    quoteClearEpochRef.current += 1;
     setClearingQuote(true);
     setQuoteClearError(null);
     try {
@@ -786,6 +797,9 @@ export default function TodayPage() {
       if (!mountedRef.current) {
         return;
       }
+      const succeededEpoch = ++quoteClearEpochRef.current;
+      lastClearSucceededEpochRef.current = succeededEpoch;
+      pendingClearFocusRef.current = true;
       setSummaryState((prev) =>
         prev.kind === "ready"
           ? {
@@ -797,7 +811,14 @@ export default function TodayPage() {
       setQuoteStatusMessage("Quote of the Day cleared.");
       toast.success("Quote of the Day cleared.");
       queueMicrotask(() => {
-        reviewHeadingRef.current?.focus();
+        if (
+          mountedRef.current &&
+          pendingClearFocusRef.current &&
+          reviewHeadingRef.current !== null
+        ) {
+          pendingClearFocusRef.current = false;
+          reviewHeadingRef.current.focus();
+        }
       });
     } catch (err) {
       if (!mountedRef.current) {
@@ -828,6 +849,17 @@ export default function TodayPage() {
       mountedRef.current = false;
     };
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (
+      summaryState.kind === "ready" &&
+      pendingClearFocusRef.current &&
+      reviewHeadingRef.current !== null
+    ) {
+      pendingClearFocusRef.current = false;
+      reviewHeadingRef.current.focus();
+    }
+  }, [summaryState.kind]);
 
   useEffect(() => {
     return subscribeOfflineStoreClear(() => {

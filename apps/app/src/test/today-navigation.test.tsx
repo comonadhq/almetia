@@ -1175,4 +1175,92 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       quoteSection?.querySelector("blockquote p.line-clamp-5.break-words"),
     ).not.toBeNull();
   });
+
+  test("Today Refresh during in-flight Clear does not restore the cleared card and still moves focus to Due for Review [criterion:QOTD-2] [criterion:QOTD-A11Y-3] [control:daily-quote-today-refresh-race]", async () => {
+    const user = userEvent.setup();
+    const pinnedQuote: TodayQuote = {
+      kind: "highlight",
+      subject: { kind: "highlight", highlightId: HL_1_ID },
+      pinnedDate: "2026-12-13",
+      pinnedAt: "2026-12-13T10:00:00.000Z",
+      text: "Focus stays steady across Refresh and Clear.",
+      note: null,
+      documentId: DOC_1_ID,
+      sourceTitle: "Seeing Like a State",
+      author: "James C. Scott",
+      attributedTo: null,
+      attributedWork: null,
+      provenance: null,
+    };
+    const deferredClear = Promise.withResolvers<Response>();
+    const deferredRefreshSummary = Promise.withResolvers<Response>();
+    let summaryCalls = 0;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "pro",
+          entitlement: "active",
+          trialEndsAt: null,
+          trialDaysRemaining: 0,
+          hasActiveSubscription: true,
+          canUpgrade: false,
+          canManageBilling: true,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-12-06T00:00:00.000Z",
+          windowEnd: "2026-12-13T00:00:00.000Z",
+          activeReviewDays: 1,
+          documentsCaptured: 1,
+          highlightsCreated: 1,
+          reviewsCompleted: 1,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        summaryCalls += 1;
+        if (summaryCalls === 1) {
+          return trpcOk(makeTodaySummary({ quoteOfTheDay: pinnedQuote }));
+        }
+        return deferredRefreshSummary.promise;
+      }
+      if (url.includes("/trpc/today.clearQuote")) {
+        return deferredClear.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("@/app/(portal)/page");
+    render(<TodayPage />);
+    await screen.findByRole("heading", { name: "Quote of the Day" });
+
+    await user.click(
+      screen.getByRole("button", { name: "Clear Quote of the Day" }),
+    );
+    const refreshButton = screen.getByRole("button", { name: "Refresh" });
+    await user.click(refreshButton);
+
+    await act(async () => {
+      deferredClear.resolve(trpcOk({ cleared: true }));
+    });
+    await act(async () => {
+      deferredRefreshSummary.resolve(
+        trpcOk(makeTodaySummary({ quoteOfTheDay: pinnedQuote })),
+      );
+    });
+
+    await screen.findByRole("heading", { name: "Due for Review" });
+    expect(
+      screen.queryByRole("heading", { name: "Quote of the Day" }) === null,
+    ).toBe(true);
+    expect(document.activeElement?.id).toBe("today-review-heading");
+  });
 });
