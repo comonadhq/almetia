@@ -151,12 +151,12 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     );
     const stagingPath = staging.uri;
     try {
-      source.copy(staging);
+      await source.copy(staging);
       const copiedSize = staging.size;
       if (copiedSize !== sourceSize) {
         throw new Error("Copied media size did not match source.");
       }
-      staging.move(target, { overwrite: true });
+      await staging.move(target, { overwrite: true });
       return { byteSize: copiedSize };
     } catch (error) {
       deleteFileQuietly(new File(stagingPath));
@@ -180,9 +180,9 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     }
     return swept;
   },
-  markPendingMediaPurge() {
+  async markPendingMediaPurge() {
     const marker = getPendingPurgeMarkerFile();
-    marker.write(new Date().toISOString());
+    await marker.write(new Date().toISOString());
   },
   clearPendingMediaPurge() {
     deleteFileQuietly(getPendingPurgeMarkerFile());
