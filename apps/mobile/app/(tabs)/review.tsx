@@ -13,6 +13,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { MobileReviewPinQuoteButton } from "@/components/MobileReviewPinQuoteButton";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
@@ -51,6 +52,7 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
+import { useMobileTodayQuote } from "@/lib/use-mobile-quote";
 import { useMobileTheme } from "@/theme/theme-context";
 
 type MobileReviewModeFilter = "all" | "rediscover" | "recall" | "reflect";
@@ -129,6 +131,11 @@ export default function MobileReviewScreen() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const previousOwnerKeyRef = useRef<string | null>(null);
+  const todayQuote = useMobileTodayQuote({
+    sessionUserId,
+    spaceId: reviewSession.authorized ? reviewSession.spaceId : null,
+    authToken: session?.access_token ?? null,
+  });
 
   const activeOwnerKey = mobileReviewOwnerKey(
     sessionUserId,
@@ -333,6 +340,8 @@ export default function MobileReviewScreen() {
           }),
       });
       reloadSession();
+      todayQuote.clearFeedback();
+      await todayQuote.refresh({ silent: true });
       if (outcome.syncError !== null) {
         setErrorMessage(outcome.syncError);
       } else {
@@ -341,7 +350,7 @@ export default function MobileReviewScreen() {
     } finally {
       setRefreshing(false);
     }
-  }, [reloadSession]);
+  }, [reloadSession, todayQuote.clearFeedback, todayQuote.refresh]);
 
   function handleRediscoverContinue() {
     if (
@@ -352,6 +361,7 @@ export default function MobileReviewScreen() {
       return;
     }
     setErrorMessage(null);
+    todayQuote.clearFeedback();
     const outcome = recordMobileReviewEvent({
       sessionUserId,
       getStore: getMobileSpaceStore,
@@ -376,6 +386,7 @@ export default function MobileReviewScreen() {
   function handleRateRecall(item: MobileRecallItem, rating: ReviewRating) {
     if (sessionUserId === null) return;
     setErrorMessage(null);
+    todayQuote.clearFeedback();
     const reviewedAt = new Date().toISOString();
     const outcome = recordMobileReviewEvent({
       sessionUserId,
@@ -411,6 +422,7 @@ export default function MobileReviewScreen() {
       return;
     }
     setErrorMessage(null);
+    todayQuote.clearFeedback();
     const resolvedTitle =
       visibleDraft.title.trim().length > 0
         ? visibleDraft.title.trim()
@@ -441,6 +453,7 @@ export default function MobileReviewScreen() {
   function handleToggleEnrolment(enrol: boolean) {
     if (currentItem === null || sessionUserId === null) return;
     setErrorMessage(null);
+    todayQuote.clearFeedback();
     const outcome = toggleMobileLearningEnrolment({
       sessionUserId,
       getStore: getMobileSpaceStore,
@@ -635,7 +648,7 @@ export default function MobileReviewScreen() {
         })}
       </View>
 
-      {statusMessage !== null ? (
+      {statusMessage !== null || todayQuote.notice !== null ? (
         <View
           style={[
             styles.banner,
@@ -647,12 +660,12 @@ export default function MobileReviewScreen() {
           ]}
         >
           <Text style={[styles.bannerText, { color: tokens.colors.success }]}>
-            {statusMessage}
+            {todayQuote.notice ?? statusMessage}
           </Text>
         </View>
       ) : null}
 
-      {errorMessage !== null ? (
+      {errorMessage !== null || todayQuote.error !== null ? (
         <View
           style={[
             styles.banner,
@@ -664,7 +677,7 @@ export default function MobileReviewScreen() {
           ]}
         >
           <Text style={[styles.bannerText, { color: tokens.colors.danger }]}>
-            {errorMessage}
+            {todayQuote.error ?? errorMessage}
           </Text>
         </View>
       ) : null}
@@ -743,6 +756,19 @@ export default function MobileReviewScreen() {
                 onValueChange={handleToggleEnrolment}
               />
             </View>
+          </View>
+
+          <View style={styles.cardActionRow}>
+            <MobileReviewPinQuoteButton
+              pinned={todayQuote.isSubjectPinned(currentItem.subject)}
+              busy={todayQuote.busy}
+              disabled={!todayQuote.canMutate}
+              onToggle={() => {
+                setStatusMessage(null);
+                setErrorMessage(null);
+                void todayQuote.togglePin(currentItem.subject);
+              }}
+            />
           </View>
 
           {currentItem.kind === "rediscover" ? (
@@ -1071,6 +1097,11 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+  },
+  cardActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   badge: {
     fontSize: 12,
