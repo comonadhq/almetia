@@ -548,45 +548,29 @@ export async function ensureDocumentMediaCached(
                     options.fileBackend.getFileSize !== undefined
                       ? await options.fileBackend.getFileSize(downloadPath)
                       : item.byteSize;
-                  let promoted = false;
-                  if (await options.fileBackend.fileExists(documentPath)) {
-                    const existingSize =
-                      options.fileBackend.getFileSize !== undefined
-                        ? await options.fileBackend.getFileSize(documentPath)
-                        : expectedSize;
-                    if (
-                      expectedSize !== null &&
+                  const copied = await copyFileVerified(
+                    downloadPath,
+                    documentPath,
+                  );
+                  if (
+                    copied.byteSize <= 0 ||
+                    (expectedSize !== null &&
                       expectedSize > 0 &&
-                      existingSize === expectedSize
-                    ) {
-                      promoted = true;
-                    }
-                  }
-                  if (!promoted) {
-                    const copied = await copyFileVerified(
-                      downloadPath,
-                      documentPath,
-                    );
+                      copied.byteSize !== expectedSize)
+                  ) {
                     if (
-                      copied.byteSize <= 0 ||
-                      (expectedSize !== null &&
-                        expectedSize > 0 &&
-                        copied.byteSize !== expectedSize)
+                      !options
+                        .getStore()
+                        .hasLiveMediaPathReference(documentPath)
                     ) {
-                      if (
-                        !options
-                          .getStore()
-                          .hasLiveMediaPathReference(documentPath)
-                      ) {
-                        await deleteMediaPathQuietly(
-                          options.fileBackend,
-                          documentPath,
-                        );
-                      }
-                      throw new Error(
-                        "Copied media byte size did not match downloaded file.",
+                      await deleteMediaPathQuietly(
+                        options.fileBackend,
+                        documentPath,
                       );
                     }
+                    throw new Error(
+                      "Copied media byte size did not match downloaded file.",
+                    );
                   }
                   if (!(await checkValid())) {
                     if (
@@ -830,29 +814,16 @@ export async function migratePinnedDocumentMedia(
         continue;
       }
 
-      let verifiedSize: number | null = null;
-      if (await options.fileBackend.fileExists(targetPath)) {
-        const existingSize =
-          options.fileBackend.getFileSize !== undefined
-            ? await options.fileBackend.getFileSize(targetPath)
-            : expectedSize;
-        if (existingSize === expectedSize) {
-          verifiedSize = existingSize;
+      const copied = await copyFileVerified(sourcePath, targetPath);
+      if (copied.byteSize !== expectedSize || copied.byteSize <= 0) {
+        if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
+          await deleteMediaPathQuietly(options.fileBackend, targetPath);
         }
+        failedMediaIds.push(row.media_id);
+        failureReason = "Copied media byte size did not match source.";
+        continue;
       }
-
-      if (verifiedSize === null) {
-        const copied = await copyFileVerified(sourcePath, targetPath);
-        if (copied.byteSize !== expectedSize || copied.byteSize <= 0) {
-          if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
-            await deleteMediaPathQuietly(options.fileBackend, targetPath);
-          }
-          failedMediaIds.push(row.media_id);
-          failureReason = "Copied media byte size did not match source.";
-          continue;
-        }
-        verifiedSize = copied.byteSize;
-      }
+      const verifiedSize = copied.byteSize;
 
       if (!isStillValid()) {
         if (!options.getStore().hasLiveMediaPathReference(targetPath)) {

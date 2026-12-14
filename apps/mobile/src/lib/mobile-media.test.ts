@@ -2059,4 +2059,109 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
     ).toEqual(["document", "document"]);
     store.close();
   });
+
+  test("[criterion:CACHE-4] replaces a pre-existing corrupt same-size target file with verified source bytes during pin migration", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Corrupt target doc",
+          author: null,
+          canonicalUrl: "https://example.com/corrupt-target",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000899",
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        markdownContent: `Body\n\n![Figure](almetia-media:${MEDIA_1})`,
+        extractedWith: "defuddle",
+        contentHash: "snap-corrupt-target",
+        syncSeq: 2,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO, pinDocument: true },
+    );
+
+    const files = new Map<string, Uint8Array>();
+    const cachePath = `file:///cache/almetia-media/${SPACE_A}/${HASH_1}.png`;
+    const docPath = `file:///document/almetia-media/${SPACE_A}/${HASH_1}.png`;
+    files.set(cachePath, new Uint8Array([1, 2, 3, 4]));
+    files.set(docPath, new Uint8Array([1, 2, 3, 9]));
+    store.upsertDocumentMediaCache(
+      {
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: 4,
+      },
+      { nowIso: NOW_ISO },
+    );
+
+    const backend: MobileMediaFileBackend = {
+      mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+        `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path) => files.has(path),
+      getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+      downloadToPath: async () => {},
+      copyFileVerified: async (sourcePath, targetPath) => {
+        const bytes = files.get(sourcePath);
+        if (bytes === undefined) throw new Error("Missing source");
+        files.set(targetPath, new Uint8Array(bytes));
+        return { byteSize: bytes.byteLength };
+      },
+      deleteFileIfExists: async (path) => {
+        files.delete(path);
+      },
+      purgeAllMedia: async () => {
+        files.clear();
+      },
+    };
+
+    const result = await applyReading({
+      kind: "pin_offline",
+      documentId: DOC_OLD,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso: NOW_ISO,
+    });
+    expect(result.ok).toBe(true);
+    expect([...(files.get(docPath) ?? [])]).toEqual([1, 2, 3, 4]);
+    store.close();
+  });
 });
