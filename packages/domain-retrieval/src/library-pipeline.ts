@@ -1340,14 +1340,12 @@ async function resolveLibraryCitations(
   }
 
   const parentIds = uniqueSorted([...parentByHighlight.values()]);
+  const documentRowIds = uniqueSorted([
+    ...request.documentIds,
+    ...(readsHighlights ? parentIds : []),
+  ]);
   const documentRows = readsDocuments
-    ? await run(
-        loadDocuments(
-          tx,
-          spaceId,
-          uniqueSorted([...request.documentIds, ...parentIds]),
-        ),
-      )
+    ? await run(loadDocuments(tx, spaceId, documentRowIds))
     : new Map<string, z.output<typeof DocumentRowSchema>>();
   const noteRows = scopes.has("brain:read")
     ? await run(loadNotes(tx, spaceId, request.noteIds))
@@ -1410,7 +1408,9 @@ async function resolveLibraryCitations(
     const row = highlightRows.get(highlightId);
     const parentId = parentByHighlight.get(highlightId);
     const parent =
-      parentId === undefined ? undefined : documentRows.get(parentId);
+      row === undefined || row.document_id === null
+        ? undefined
+        : documentRows.get(row.document_id);
     const anchor = HighlightAnchorSchema.safeParse(row?.anchor);
     const provenance = HighlightProvenanceSchema.safeParse(row?.provenance);
     highlights.set(

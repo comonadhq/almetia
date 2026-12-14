@@ -55,6 +55,9 @@ describe("resolveVisibleCitations", () => {
       (${directHighlightId}, ${spaceId}, ${privateDocId}, 'Directly shared passage from private doc', 'loc 20', null, null, '{}'::jsonb, 'cit-hl-2')`;
     await db.client`insert into public.highlights (id, space_id, document_id, text, provenance, attributed_to, attributed_work, attributed_url, attributed_locator, content_hash) values
       (${standaloneHighlightId}, ${spaceId}, null, 'Standalone proverb', 'verified', 'Grace Hopper', 'Lectures', 'https://example.com/hopper', 'p. 42', 'cit-hl-3')`;
+    await db.client`insert into public.chunks (space_id, document_id, highlight_id, chunk_index, content) values
+      (${spaceId}, ${sharedDocId}, ${inheritedHighlightId}, 0, 'Shared passage'),
+      (${spaceId}, ${privateDocId}, ${directHighlightId}, 0, 'Directly shared passage from private doc')`;
     await db.client`insert into public.notes (id, space_id, title, slug, body_markdown) values
       (${noteA}, ${spaceId}, 'Shared Note', 'shared-note', 'Body')`;
     await db.client`insert into public.project_items (space_id, project_id, document_id, highlight_id, note_id) values
@@ -246,5 +249,95 @@ describe("resolveVisibleCitations", () => {
       [projectA, projectB].sort(),
     );
     expect(loadedMembershipRows).toBe(2);
+  });
+
+  test("resolves visible inherited Project IDs from authorized chunks for brain:read plus projects:read without hydrating restricted Highlight metadata", async () => {
+    await db.client`update public.agent_grants set operations = array['brain:read', 'projects:read'] where id = ${grantId}`;
+    const scopes = new Set<"brain:read" | "projects:read">([
+      "brain:read",
+      "projects:read",
+    ]);
+
+    const agentResolved = await withSpaceTransaction(
+      db,
+      { userId, role: "almetia_agent", grantId },
+      (tx) =>
+        resolveVisibleCitations(
+          tx,
+          spaceId,
+          { highlightIds: [inheritedHighlightId, directHighlightId] },
+          { allowedScopes: scopes },
+        ),
+    );
+    expect(agentResolved.highlights.get(inheritedHighlightId)).toEqual({
+      kind: "highlight",
+      highlightId: inheritedHighlightId,
+      documentId: null,
+      documentTitle: null,
+      documentAuthor: null,
+      canonicalUrl: null,
+      locationStart: null,
+      locationEnd: null,
+      chapter: null,
+      anchor: null,
+      provenance: null,
+      attributedTo: null,
+      attributedWork: null,
+      attributedUrl: null,
+      attributedLocator: null,
+      projectIds: [projectA],
+    });
+    expect(agentResolved.highlights.get(directHighlightId)?.projectIds).toEqual(
+      [projectA],
+    );
+
+    const ownerPatResolved = await withSpaceTransaction(
+      db,
+      { userId, role: "authenticated" },
+      (tx) =>
+        resolveVisibleCitations(
+          tx,
+          spaceId,
+          { highlightIds: [inheritedHighlightId] },
+          { allowedScopes: scopes },
+        ),
+    );
+    expect(ownerPatResolved.highlights.get(inheritedHighlightId)).toMatchObject(
+      {
+        documentId: null,
+        documentTitle: null,
+        locationStart: null,
+        chapter: null,
+        anchor: null,
+        projectIds: [projectA, projectB].sort(),
+      },
+    );
+
+    const withDocsNoHighlights = await withSpaceTransaction(
+      db,
+      { userId, role: "authenticated" },
+      (tx) =>
+        resolveVisibleCitations(
+          tx,
+          spaceId,
+          { highlightIds: [inheritedHighlightId] },
+          {
+            allowedScopes: new Set([
+              "brain:read",
+              "projects:read",
+              "documents:read",
+            ]),
+          },
+        ),
+    );
+    expect(
+      withDocsNoHighlights.highlights.get(inheritedHighlightId),
+    ).toMatchObject({
+      documentId: null,
+      documentTitle: null,
+      locationStart: null,
+      chapter: null,
+      projectIds: [projectA, projectB].sort(),
+    });
   });
 });
