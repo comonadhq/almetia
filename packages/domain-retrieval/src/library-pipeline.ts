@@ -1060,6 +1060,7 @@ export function loadCandidates(
   prepared: PreparedSearch,
 ): Effect.Effect<CandidateSet, RetrievalError | LibrarySearchCursorStale> {
   return Effect.gen(function* () {
+    yield* runStatement(tx, sql`set local extra_float_digits = 3`);
     const positiveQuery = positiveSearchQueryText(prepared.query);
     const [gate] = yield* selectRows(
       tx,

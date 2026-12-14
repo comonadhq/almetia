@@ -822,6 +822,90 @@ describe("searchLibrary [control:library-search-keyset]", () => {
     expect(ai.calls).toEqual([]);
   }, 60_000);
 
+  test("lexical and hybrid-fallback keyset pagination preserve exact float8 ties for non-dyadic Highlight and Note scores", async () => {
+    const hlIds: string[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      const id = await insertHighlight(db, spaceId, {
+        documentId: tiedIds[0] ?? null,
+        text: "paginationtoken passage with weight b",
+      });
+      hlIds.push(id);
+    }
+    hlIds.sort();
+
+    const noteIds: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const id = await insertNote(
+        db,
+        spaceId,
+        "Note tie",
+        `note-tie-${i}`,
+        "notetietoken body with weight b",
+      );
+      noteIds.push(id);
+    }
+    noteIds.sort();
+
+    for (const [mode, aiMode] of [
+      ["lexical", "ok"],
+      ["hybrid", "fail"],
+    ] as const) {
+      const ai = recordingAi(aiMode);
+      const hlPages20 = await collectPages(
+        db,
+        {
+          userId,
+          spaceId,
+          scopes: ALL_READ,
+          query: "paginationtoken",
+          types: ["highlight"],
+          mode,
+          limit: 20,
+        },
+        ai,
+      );
+      expect(hlPages20.flatMap((p) => idsOf(p, "highlight"))).toEqual(hlIds);
+
+      const hlPages7 = await collectPages(
+        db,
+        {
+          userId,
+          spaceId,
+          scopes: ALL_READ,
+          query: "paginationtoken",
+          types: ["highlight"],
+          mode,
+          limit: 7,
+        },
+        ai,
+      );
+      expect(hlPages7.flatMap((p) => idsOf(p, "highlight"))).toEqual(hlIds);
+
+      const seenNotes: string[] = [];
+      let cursor: string | undefined;
+      for (let step = 0; step < 15; step += 1) {
+        const page = await searchOk(
+          db,
+          {
+            userId,
+            spaceId,
+            scopes: ALL_READ,
+            query: "notetietoken",
+            types: ["note"],
+            mode,
+            limit: 1,
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+          ai,
+        );
+        for (const hit of page.hits) seenNotes.push(hit.id);
+        if (page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+      expect(seenNotes).toEqual(noteIds);
+    }
+  });
+
   test("hybrid pages stay limit-invariant within the 200-entity branch bound", async () => {
     const ai = recordingAi("ok");
     const small = await collectPages(
