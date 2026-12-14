@@ -2710,6 +2710,139 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     }
   });
 
+  test("applies scope-aware entity-wide negation across Document title, body, and Highlight FTS while preserving OR clauses", async () => {
+    const titleHitBodyNeg = await insertDocument(db, spaceId, {
+      title: "Ftsalpha Title Only",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      titleHitBodyNeg,
+      "Body carries ftsbeta excluded term.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: titleHitBodyNeg,
+      chunkIndex: 0,
+      content: "Body carries ftsbeta excluded term.",
+    });
+
+    const bodyHitTitleNeg = await insertDocument(db, spaceId, {
+      title: "Ftsbeta Excluded Title",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      bodyHitTitleNeg,
+      "Body carries ftsalpha matching term.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: bodyHitTitleNeg,
+      chunkIndex: 0,
+      content: "Body carries ftsalpha matching term.",
+    });
+
+    const cleanKeeper = await insertDocument(db, spaceId, {
+      title: "Ftsalpha Clean Title",
+    });
+    await insertSnapshot(db, spaceId, cleanKeeper, "Clean body without ban.");
+    await insertChunk(db, spaceId, {
+      documentId: cleanKeeper,
+      chunkIndex: 0,
+      content: "Clean body without ban.",
+    });
+
+    const orClauseKeeper = await insertDocument(db, spaceId, {
+      title: "Ftsalpha Ftsgamma Clause Title",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      orClauseKeeper,
+      "Body carries ftsbeta but second OR clause allows it.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: orClauseKeeper,
+      chunkIndex: 0,
+      content: "Body carries ftsbeta but second OR clause allows it.",
+    });
+
+    const hlOnNegParent = await insertHighlight(db, spaceId, {
+      documentId: bodyHitTitleNeg,
+      text: "Highlight mentions ftsalpha cleanly.",
+    });
+    const hlWithNegText = await insertHighlight(db, spaceId, {
+      documentId: cleanKeeper,
+      text: "Highlight mentions ftsbeta excluded.",
+    });
+    const hlClean = await insertHighlight(db, spaceId, {
+      documentId: cleanKeeper,
+      text: "Highlight mentions ftsalpha with clean parent.",
+    });
+
+    try {
+      for (const mode of MODES) {
+        const res = await searchOk(db, {
+          ...request("ftsalpha -ftsbeta"),
+          mode,
+        });
+        expect(idsOf(res, "document")).not.toContain(titleHitBodyNeg);
+        expect(idsOf(res, "document")).not.toContain(bodyHitTitleNeg);
+        expect(idsOf(res, "document")).toContain(cleanKeeper);
+        expect(idsOf(res, "highlight")).not.toContain(hlOnNegParent);
+        expect(idsOf(res, "highlight")).not.toContain(hlWithNegText);
+        expect(idsOf(res, "highlight")).toContain(hlClean);
+      }
+
+      const orRes = await searchOk(db, {
+        ...request("ftsalpha -ftsbeta OR ftsgamma"),
+        mode: "lexical",
+        types: ["document"],
+      });
+      expect(idsOf(orRes, "document")).toContain(orClauseKeeper);
+      expect(idsOf(orRes, "document")).toContain(cleanKeeper);
+      expect(idsOf(orRes, "document")).not.toContain(titleHitBodyNeg);
+      expect(idsOf(orRes, "document")).not.toContain(bodyHitTitleNeg);
+
+      const noSourceRes = await searchOk(db, {
+        userId,
+        spaceId,
+        scopes: ["documents:read"],
+        query: "ftsalpha -ftsbeta",
+        mode: "lexical",
+        types: ["document"],
+        limit: 50,
+      });
+      expect(idsOf(noSourceRes, "document")).toContain(titleHitBodyNeg);
+      expect(idsOf(noSourceRes, "document")).toContain(cleanKeeper);
+
+      const noDocsBodyRes = await searchOk(db, {
+        userId,
+        spaceId,
+        scopes: ["brain:read", "source:read"],
+        query: "ftsalpha -ftsbeta",
+        mode: "lexical",
+        types: ["document"],
+        limit: 50,
+      });
+      expect(idsOf(noDocsBodyRes, "document")).toContain(bodyHitTitleNeg);
+
+      const noDocsHlRes = await searchOk(db, {
+        userId,
+        spaceId,
+        scopes: ["highlights:read"],
+        query: "ftsalpha -ftsbeta",
+        mode: "lexical",
+        types: ["highlight"],
+        limit: 50,
+      });
+      expect(idsOf(noDocsHlRes, "highlight")).toContain(hlOnNegParent);
+      expect(idsOf(noDocsHlRes, "highlight")).not.toContain(hlWithNegText);
+    } finally {
+      await db.client`delete from public.highlights where id in (${hlOnNegParent}::uuid, ${hlWithNegText}::uuid, ${hlClean}::uuid)`;
+      await db.client`delete from public.documents where id in (${titleHitBodyNeg}::uuid, ${bodyHitTitleNeg}::uuid, ${cleanKeeper}::uuid, ${orClauseKeeper}::uuid)`;
+    }
+  });
+
   test("degrades cleanly to lexical mode when query embedding times out", async () => {
     for (const behavior of ["hang", "hang-promise"] as const) {
       const ai = recordingAi(behavior);
