@@ -2044,6 +2044,50 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       expect(ai.calls).toEqual([["velvet"]]);
     }
   });
+
+  test("escapes literal HTML and <mark> tags in snippets without dropping user tags", async () => {
+    const rawText = "<mark>raw</mark> and <foo> tagprobe & stars";
+    const tagHighlight = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: rawText,
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: tagHighlight,
+      content: rawText,
+      embedding: vector({ 2: 1 }),
+    });
+    const ftsHit = await searchOk(db, {
+      ...request("tagprobe"),
+      mode: "lexical",
+      types: ["highlight"],
+    });
+    expect(hitById(ftsHit, tagHighlight).snippet).toBe(
+      "&lt;mark&gt;raw&lt;/mark&gt; and &lt;foo&gt; <mark>tagprobe</mark> &amp; stars",
+    );
+
+    const rawHit = await searchOk(db, {
+      ...request("raw"),
+      mode: "lexical",
+      types: ["highlight"],
+    });
+    expect(hitById(rawHit, tagHighlight).snippet).toBe(
+      "&lt;mark&gt;<mark>raw</mark>&lt;/mark&gt; and &lt;foo&gt; tagprobe &amp; stars",
+    );
+
+    const vectorHit = await searchOk(
+      db,
+      {
+        ...request("unmatchedtagvector"),
+        mode: "hybrid",
+        types: ["highlight"],
+      },
+      recordingAi("ok", vector({ 2: 1 })),
+    );
+    expect(hitById(vectorHit, tagHighlight).snippet).toBe(
+      "&lt;mark&gt;raw&lt;/mark&gt; and &lt;foo&gt; tagprobe &amp; stars",
+    );
+  });
 });
 
 describe("searchLibrary entity slots", () => {

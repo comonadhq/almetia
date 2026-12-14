@@ -14,6 +14,22 @@ export interface SnippetSegment {
 const MARK_OPEN = "<mark>";
 const MARK_CLOSE = "</mark>";
 const MARK_TOKEN = /<mark>|<\/mark>/g;
+const SNIPPET_ENTITY = /&(amp|lt|gt);/g;
+
+function decodeSnippetEntities(text: string): string {
+  return text.replace(SNIPPET_ENTITY, (match, entity: string) => {
+    switch (entity) {
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      case "amp":
+        return "&";
+      default:
+        return match;
+    }
+  });
+}
 
 export function parseSnippetMarks(snippet: string): readonly SnippetSegment[] {
   const segments: SnippetSegment[] = [];
@@ -24,7 +40,11 @@ export function parseSnippetMarks(snippet: string): readonly SnippetSegment[] {
 
   const flush = (nextStart: number) => {
     if (pending.length > 0) {
-      segments.push({ start: pendingStart, text: pending, marked });
+      segments.push({
+        start: pendingStart,
+        text: decodeSnippetEntities(pending),
+        marked,
+      });
     }
     pending = "";
     pendingStart = nextStart;

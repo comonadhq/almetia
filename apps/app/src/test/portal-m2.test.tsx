@@ -648,7 +648,7 @@ describe("B07 portal M2 regression guards", () => {
         documentHit(
           "30000000-0000-4000-8000-000000000201",
           "Spacing Doc",
-          "The <mark>spacing</mark> effect <script>alert(1)</script> <img src=x onerror=alert(2)>",
+          "The <mark>spacing</mark> effect &lt;mark&gt;raw&lt;/mark&gt; &lt;foo&gt; &amp; &amp;lt; <script>alert(1)</script> <img src=x onerror=alert(2)>",
         ),
         noteHit(
           "50000000-0000-4000-8000-000000000201",
@@ -673,7 +673,7 @@ describe("B07 portal M2 regression guards", () => {
     ).toEqual(["spacing", "spaced"]);
     expect(results.querySelectorAll("script, img")).toHaveLength(0);
     expect(results.textContent).toContain(
-      "<script>alert(1)</script> <img src=x onerror=alert(2)>",
+      "<mark>raw</mark> <foo> & &lt; <script>alert(1)</script> <img src=x onerror=alert(2)>",
     );
     expect(within(results).getByText("Document")).toBeTruthy();
     expect(within(results).getByText("Note")).toBeTruthy();

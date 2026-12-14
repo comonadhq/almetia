@@ -61,8 +61,13 @@ const EMBEDDING_DIMENSIONS = 1536;
 const DEFAULT_QUERY_EMBED_TIMEOUT_MS = 2_500;
 const HNSW_CHUNK_ROW_LIMIT = 800;
 const SNIPPET_EXCERPT_CHARS = 240;
-const HEADLINE_OPTIONS =
-  "MaxWords=30, MinWords=12, StartSel=<mark>, StopSel=</mark>, MaxFragments=1";
+const PUA_ESCAPE = "\uE000";
+const LT_SENTINEL = "\uE001";
+const GT_SENTINEL = "\uE002";
+const MARK_START_SENTINEL = "\uE003";
+const MARK_STOP_SENTINEL = "\uE004";
+const HEADLINE_LEADING_PREFIX = "almetiaheadlineprefix";
+const HEADLINE_OPTIONS = `MaxWords=30, MinWords=12, StartSel=${MARK_START_SENTINEL}, StopSel=${MARK_STOP_SENTINEL}, MaxFragments=1`;
 const LIBRARY_READ_TX: SpaceTransactionOptions = {
   isolationLevel: "repeatable read",
   accessMode: "read only",
@@ -1697,12 +1702,57 @@ function scopeNoteCitation(
   };
 }
 
+function escapeSnippetHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function encodeHeadlineInput(
+  text: string,
+  query: string,
+): { readonly encoded: string; readonly hasPrefix: boolean } {
+  const escaped = text
+    .replace(
+      /[\uE000-\uE004]/g,
+      (char) =>
+        `${PUA_ESCAPE}${String.fromCharCode(0xe010 + (char.charCodeAt(0) - 0xe000))}`,
+    )
+    .replaceAll("<", LT_SENTINEL)
+    .replaceAll(">", GT_SENTINEL);
+  const hasPrefix =
+    text.trimStart().startsWith("<") &&
+    !query.toLowerCase().includes(HEADLINE_LEADING_PREFIX);
+  return {
+    encoded: hasPrefix ? `${HEADLINE_LEADING_PREFIX} ${escaped}` : escaped,
+    hasPrefix,
+  };
+}
+
+function decodeHeadlineOutput(rendered: string, hasPrefix: boolean): string {
+  const stripped =
+    hasPrefix && rendered.startsWith(`${HEADLINE_LEADING_PREFIX} `)
+      ? rendered.slice(HEADLINE_LEADING_PREFIX.length + 1)
+      : rendered;
+  return escapeSnippetHtml(stripped)
+    .replaceAll(LT_SENTINEL, "&lt;")
+    .replaceAll(GT_SENTINEL, "&gt;")
+    .replace(/\uE000([\uE010-\uE014])/g, (_match, code: string) =>
+      String.fromCharCode(0xe000 + (code.charCodeAt(0) - 0xe010)),
+    )
+    .replaceAll(MARK_START_SENTINEL, "<mark>")
+    .replaceAll(MARK_STOP_SENTINEL, "</mark>");
+}
+
 function excerpt(text: string): string {
   const collapsed = text.replace(/\s+/g, " ").trim();
-  if (collapsed.length <= SNIPPET_EXCERPT_CHARS) return collapsed;
+  if (collapsed.length <= SNIPPET_EXCERPT_CHARS) {
+    return escapeSnippetHtml(collapsed);
+  }
   const cut = collapsed.slice(0, SNIPPET_EXCERPT_CHARS);
   const lastSpace = cut.lastIndexOf(" ");
-  return `${(lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+  return `${escapeSnippetHtml((lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd())}…`;
 }
 
 type SnippetSource =
@@ -1763,11 +1813,17 @@ function renderSnippets(
   phraseClauses: readonly LibraryPhraseClause[],
   sources: readonly SnippetSource[],
 ): Effect.Effect<readonly string[], RetrievalError> {
-  const headlineTexts = sources.flatMap((source) =>
+  const preparedHeadlines = sources.flatMap((source) =>
     source._tag === "headline"
-      ? [windowTextForPhraseHeadline(source.text, phrases)]
+      ? [
+          encodeHeadlineInput(
+            windowTextForPhraseHeadline(source.text, phrases),
+            query,
+          ),
+        ]
       : [],
   );
+  const headlineTexts = preparedHeadlines.map((entry) => entry.encoded);
   const fallbackTerms = Array.from(
     new Set(phraseClauses.flatMap((clause) => clause.positiveScanTerms)),
   );
@@ -1780,7 +1836,7 @@ function renderSnippets(
           tx,
           sql`select
               case
-                when strpos(h.exact_headline, '<mark>') > 0 then h.exact_headline
+                when strpos(h.exact_headline, ${MARK_START_SENTINEL}) > 0 then h.exact_headline
                 else ts_headline('english', h.body, websearch_to_tsquery('english', ${fallbackQuery}), ${HEADLINE_OPTIONS})
               end as headline
             from (
@@ -1798,9 +1854,12 @@ function renderSnippets(
           case "excerpt":
             return excerpt(source.text);
           case "headline": {
-            const rendered = headlines[next]?.headline ?? source.text;
+            const entry = preparedHeadlines[next];
+            const rendered = headlines[next]?.headline;
             next += 1;
-            return rendered;
+            return rendered !== undefined && entry !== undefined
+              ? decodeHeadlineOutput(rendered, entry.hasPrefix)
+              : escapeSnippetHtml(source.text);
           }
           default: {
             const unreachable: never = source;
