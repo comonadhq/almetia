@@ -2247,6 +2247,7 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
        select $1, $2, g, 'comet hidden ' || g, ${near} from generate_series(1, 5000) g`,
       [spaceId, hiddenDoc],
     );
+    await db.client`analyze public.chunks, public.documents, public.document_snapshots`;
 
     const after = await collectPages(db, request);
     expect(after).toEqual(before);
@@ -2274,7 +2275,7 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
       (source) => source.branch === "doc_body",
     );
     if (bodySource === undefined) throw new Error("Missing body source");
-    const plan = await withSpaceTransaction(
+    const { defaultPlan, hnswEligiblePlan } = await withSpaceTransaction(
       db,
       ownerClaims(userId),
       async (tx) => {
@@ -2288,11 +2289,24 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
         const explained = await tx.execute(
           sql`explain (format json) ${hnswVectorStatement(bodySource, vectorLiteral(vector({ 0: 1 })))}`,
         );
-        return JSON.stringify(Array.from(explained));
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const forced = await tx.execute(
+          sql`explain (format json) ${hnswVectorStatement(bodySource, vectorLiteral(vector({ 0: 1 })))}`,
+        );
+        return {
+          defaultPlan: JSON.stringify(Array.from(explained)),
+          hnswEligiblePlan: JSON.stringify(Array.from(forced)),
+        };
       },
     );
-    expect(plan).toContain('"Node Type"');
-    expect(plan).not.toContain("WindowAgg");
+    expect(defaultPlan).toContain('"Node Type"');
+    expect(defaultPlan).not.toContain("WindowAgg");
+    expect(hnswEligiblePlan).toContain('"Node Type":"Index Scan"');
+    expect(hnswEligiblePlan).toContain(
+      '"Index Name":"chunks_embedding_hnsw_idx"',
+    );
+    expect(hnswEligiblePlan).not.toContain("WindowAgg");
 
     const ownerHybrid = await searchOk(db, {
       userId,

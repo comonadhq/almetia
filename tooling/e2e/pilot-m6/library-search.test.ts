@@ -356,6 +356,30 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
         await replaceDocumentSnapshotChunks(tx, {
           spaceId: spaceA,
           documentId: ids.docLongA,
+          markdownContent: `Old revision containing ${SUPERSEDED_PHRASE}.`,
+          embeddings: [unitVector(0)],
+        });
+      },
+    );
+    const oldChunksBefore = await db.client<{ cnt: number }[]>`
+      select count(*)::int as cnt
+      from public.chunks
+      where space_id = ${spaceA}::uuid
+        and document_id = ${ids.docLongA}::uuid
+        and highlight_id is null
+        and note_id is null
+        and deleted_at is null
+        and content like ${`%${SUPERSEDED_PHRASE}%`}
+    `;
+    expect(oldChunksBefore[0]?.cnt).toBe(1);
+
+    await withSpaceTransaction(
+      db,
+      { userId: OWNER_A, role: "authenticated" },
+      async (tx) => {
+        await replaceDocumentSnapshotChunks(tx, {
+          spaceId: spaceA,
+          documentId: ids.docLongA,
           markdownContent: longMd,
           embeddings: overlappedChunks.map(() => unitVector(0)),
         });
@@ -659,6 +683,17 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
       expect(
         LibrarySearchOutputSchema.parse(await supersededRes.json()).hits,
       ).toEqual([]);
+      const retiredChunks = await db.client<{ cnt: number }[]>`
+        select count(*)::int as cnt
+        from public.chunks
+        where space_id = ${spaceA}::uuid
+          and document_id = ${ids.docLongA}::uuid
+          and highlight_id is null
+          and note_id is null
+          and deleted_at is not null
+          and content like ${`%${SUPERSEDED_PHRASE}%`}
+      `;
+      expect(retiredChunks[0]?.cnt).toBe(1);
 
       const openDocRest = await rest(
         `/documents/detail?documentId=${ids.docLongA}`,
