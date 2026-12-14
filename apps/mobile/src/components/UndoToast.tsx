@@ -362,20 +362,29 @@ export function useDocumentRowActions(params: {
               getStore,
               fileBackend: getFileBackend(),
             },
-      ).then((outcome) => {
-        if (!outcome.ok) {
-          setActionNotice(outcome.error.reason);
-        } else if (!nextPinned) {
-          setActionNotice("Removed offline pin.");
-        } else if (outcome.value.offlineReady === false) {
+      )
+        .then((outcome) => {
+          if (!outcome.ok) {
+            setActionNotice(outcome.error.reason);
+          } else if (!nextPinned) {
+            setActionNotice("Removed offline pin.");
+          } else if (outcome.value.offlineReady === false) {
+            setActionNotice(
+              "Pinned. Offline copy will finish downloading when online.",
+            );
+          } else {
+            setActionNotice("Pinned for offline reading.");
+          }
+          onReload();
+        })
+        .catch((error: unknown) => {
           setActionNotice(
-            "Pinned. Offline copy will finish downloading when online.",
+            error instanceof Error
+              ? error.message
+              : "Could not update offline pin.",
           );
-        } else {
-          setActionNotice("Pinned for offline reading.");
-        }
-        onReload();
-      });
+          onReload();
+        });
     },
     [
       apiBaseUrl,

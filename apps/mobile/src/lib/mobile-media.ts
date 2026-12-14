@@ -481,7 +481,6 @@ export async function ensureDocumentMediaCached(
               )
                 ? "document"
                 : "cache";
-            await ensureMediaRootDir(downloadRoot);
             const downloadPath = options.fileBackend.mediaFilePath(
               options.spaceId,
               item.contentHash,
@@ -489,6 +488,7 @@ export async function ensureDocumentMediaCached(
               downloadRoot,
             );
             try {
+              await ensureMediaRootDir(downloadRoot);
               const lease = await downloadMediaPathShared(
                 options.fileBackend,
                 item.url,
@@ -780,7 +780,19 @@ export async function migratePinnedDocumentMedia(
   }
 
   const nowIso = options.nowIso ?? new Date().toISOString();
-  await options.fileBackend.ensureSpaceMediaDir(options.spaceId, "document");
+  try {
+    await options.fileBackend.ensureSpaceMediaDir(options.spaceId, "document");
+  } catch (error) {
+    return {
+      kind: "storage_error",
+      migratedCount: 0,
+      failedMediaIds: candidates.map((row) => row.media_id),
+      reason:
+        error instanceof Error
+          ? error.message
+          : "Failed to create durable media directory.",
+    };
+  }
 
   let migratedCount = 0;
   const failedMediaIds: string[] = [];

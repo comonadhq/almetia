@@ -1800,4 +1800,106 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
 
     store.close();
   });
+
+  test("[criterion:CACHE-4] returns StorageError instead of rejecting when creating the durable media directory fails during pin_offline", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Disk full dir doc",
+          author: null,
+          canonicalUrl: "https://example.com/disk-full-dir",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000699",
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        markdownContent: `Body\n\n![Figure](almetia-media:${MEDIA_1})`,
+        extractedWith: "defuddle",
+        contentHash: "snap-disk-full-dir",
+        syncSeq: 2,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO, pinDocument: true },
+    );
+
+    const cachePath = `file:///cache/almetia-media/${SPACE_A}/${HASH_1}.png`;
+    store.upsertDocumentMediaCache(
+      {
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: 4,
+      },
+      { nowIso: NOW_ISO },
+    );
+
+    const backend: MobileMediaFileBackend = {
+      mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+        `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+      ensureSpaceMediaDir: async (_spaceId, root) => {
+        if (root === "document") {
+          throw new Error("ENOSPC: no space left on device");
+        }
+      },
+      fileExists: async (path) => path === cachePath,
+      getFileSize: async (path) => (path === cachePath ? 4 : null),
+      downloadToPath: async () => {},
+      copyFileVerified: async () => ({ byteSize: 4 }),
+      deleteFileIfExists: async () => {},
+      purgeAllMedia: async () => {},
+    };
+
+    const result = await applyReading({
+      kind: "pin_offline",
+      documentId: DOC_OLD,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso: NOW_ISO,
+    });
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        kind: "StorageError",
+        reason: "ENOSPC: no space left on device",
+      },
+    });
+    expect(store.isDocumentPinnedOffline(DOC_OLD)).toBe(false);
+    store.close();
+  });
 });
