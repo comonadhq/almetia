@@ -1,0 +1,305 @@
+set local lock_timeout = '5s';
+
+alter table public.documents
+  add column if not exists title_tsv tsvector generated always as (
+    setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
+    || setweight(to_tsvector('english', left(coalesce(author, ''), 16384)), 'B')
+  ) stored,
+  add column if not exists title_embedding extensions.vector(1536);
+
+create index if not exists documents_title_tsv_gin_idx
+  on public.documents using gin (title_tsv);
+create index if not exists documents_title_embedding_hnsw_idx
+  on public.documents using hnsw (title_embedding extensions.vector_cosine_ops)
+  where title_embedding is not null and deleted_at is null;
+create index if not exists documents_space_title_embedding_idx
+  on public.documents (space_id, id)
+  where title_embedding is not null and deleted_at is null;
+
+alter table public.notes
+  add column if not exists search_tsv tsvector generated always as (
+    setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
+    || setweight(to_tsvector('english', left(coalesce(slug, ''), 8192)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 65536)), 'B')
+  ) stored;
+
+create index if not exists notes_search_tsv_gin_idx
+  on public.notes using gin (search_tsv);
+
+alter table public.highlights
+  add column if not exists search_tsv tsvector generated always as (
+    setweight(to_tsvector('english', left(coalesce(text, ''), 65536)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(note, ''), 32768)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(chapter, ''), 8192)), 'C')
+    || setweight(to_tsvector('english', left(coalesce(attributed_work, ''), 8192)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(attributed_to, ''), 8192)), 'B')
+  ) stored;
+
+create index if not exists highlights_search_tsv_gin_idx
+  on public.highlights using gin (search_tsv);
+
+create index if not exists chunks_space_embedding_idx
+  on public.chunks (space_id, id)
+  where embedding is not null and deleted_at is null;
+create index if not exists chunks_space_highlight_idx
+  on public.chunks (space_id, highlight_id)
+  where highlight_id is not null and deleted_at is null;
+create index if not exists chunks_space_note_idx
+  on public.chunks (space_id, note_id)
+  where note_id is not null and deleted_at is null;
+
+create or replace function private.library_document_eligible(
+  target_document_id uuid,
+  allowed_reading_statuses text[],
+  allowed_brain_statuses text[]
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.documents d
+    where d.id = target_document_id
+      and d.deleted_at is null
+      and d.space_id in (select private.space_ids_for_user())
+      and d.id in (select private.grant_document_ids('source:read'))
+      and (
+        d.id in (select private.grant_document_ids('documents:read'))
+        or d.id in (select private.grant_document_ids('brain:read'))
+      )
+      and (
+        allowed_reading_statuses is null
+        or d.reading_status = any(allowed_reading_statuses)
+      )
+      and (
+        allowed_brain_statuses is null
+        or d.brain_status = any(allowed_brain_statuses)
+      )
+  )
+$$;
+
+create or replace function private.library_highlight_eligible(
+  target_highlight_id uuid,
+  allowed_reading_statuses text[],
+  allowed_brain_statuses text[],
+  required_origin text,
+  required_provenance text
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.highlights h
+    left join public.documents d
+      on d.space_id = h.space_id
+     and d.id = h.document_id
+    where h.id = target_highlight_id
+      and h.deleted_at is null
+      and h.space_id in (select private.space_ids_for_user())
+      and (
+        h.id in (select private.grant_highlight_ids('brain:read'))
+        or h.id in (select private.grant_highlight_ids('highlights:read'))
+      )
+      and (
+        required_origin is null
+        or (required_origin = 'document' and h.document_id is not null)
+        or (required_origin = 'standalone' and h.document_id is null)
+      )
+      and (
+        required_provenance is null
+        or h.provenance = required_provenance
+      )
+      and (
+        h.document_id is null
+        or (
+          d.id is not null
+          and d.deleted_at is null
+          and (
+            allowed_reading_statuses is null
+            or d.reading_status = any(allowed_reading_statuses)
+          )
+          and (
+            allowed_brain_statuses is null
+            or d.brain_status = any(allowed_brain_statuses)
+          )
+        )
+      )
+  )
+$$;
+
+create or replace function private.library_visibility_digest(requested_ops text[])
+returns text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_role text := current_setting('role', true);
+  v_space_id uuid;
+  v_grant_id uuid;
+  v_ops text[];
+  v_project_pairs text;
+  v_member_state text;
+begin
+  select s.id into v_space_id
+  from public.spaces s
+  where s.id in (select private.space_ids_for_user())
+  limit 1;
+
+  if v_space_id is null then
+    return null;
+  end if;
+
+  if v_role = 'almetia_agent' then
+    v_grant_id := private.current_grant_id();
+    if v_grant_id is null then
+      return null;
+    end if;
+
+    select g.operations into v_ops
+    from public.agent_grants g
+    left join private.api_tokens t on t.id = g.api_token_id
+    where g.id = v_grant_id
+      and g.space_id = v_space_id
+      and g.revoked_at is null
+      and g.expires_at > statement_timestamp()
+      and (
+        g.api_token_id is null
+        or (
+          t.id is not null
+          and t.space_id = g.space_id
+          and t.revoked_at is null
+          and (t.expires_at is null or t.expires_at > statement_timestamp())
+        )
+      );
+
+    if v_ops is null then
+      return null;
+    end if;
+
+    select coalesce(
+      string_agg(op || ':' || pid::text, ',' order by op, pid),
+      ''
+    )
+    into v_project_pairs
+    from (
+      select distinct req.op, gp.pid
+      from unnest(coalesce(requested_ops, array[]::text[])) as req(op)
+      cross join lateral private.granted_project_ids(req.op) as gp(pid)
+    ) pairs;
+
+    select
+      count(*) filter (where pi.deleted_at is null and p.deleted_at is null)::text
+      || ':'
+      || coalesce(max(pi.sync_seq), 0)::text
+    into v_member_state
+    from public.project_items pi
+    join public.agent_grant_projects agp
+      on agp.space_id = pi.space_id
+     and agp.project_id = pi.project_id
+    join public.projects p
+      on p.space_id = pi.space_id
+     and p.id = pi.project_id
+    where agp.grant_id = v_grant_id
+      and pi.space_id = v_space_id;
+
+    return encode(
+      pg_catalog.sha256(
+        pg_catalog.convert_to(
+          'agent|'
+          || v_space_id::text
+          || '|'
+          || v_grant_id::text
+          || '|'
+          || array_to_string(
+            coalesce(
+              (select array_agg(o order by o) from unnest(v_ops) as o),
+              array[]::text[]
+            ),
+            ','
+          )
+          || '|'
+          || v_project_pairs
+          || '|'
+          || v_member_state,
+          'utf8'
+        )
+      ),
+      'hex'
+    );
+  elsif v_role = 'authenticated' then
+    select
+      count(*) filter (where deleted_at is null)::text
+      || ':'
+      || coalesce(max(sync_seq), 0)::text
+    into v_member_state
+    from (
+      select sync_seq, deleted_at from public.projects where space_id = v_space_id
+      union all
+      select sync_seq, deleted_at from public.project_items where space_id = v_space_id
+    ) scoped;
+
+    return encode(
+      pg_catalog.sha256(
+        pg_catalog.convert_to(
+          'owner|'
+          || v_space_id::text
+          || '|'
+          || array_to_string(
+            coalesce(
+              (select array_agg(distinct o order by o) from unnest(coalesce(requested_ops, array[]::text[])) as o),
+              array[]::text[]
+            ),
+            ','
+          )
+          || '|'
+          || v_member_state,
+          'utf8'
+        )
+      ),
+      'hex'
+    );
+  end if;
+
+  return null;
+end;
+$$;
+
+drop policy if exists chunks_agent_select on public.chunks;
+create policy chunks_agent_select on public.chunks
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and (
+      case
+        when highlight_id is not null then
+          highlight_id in (select private.grant_highlight_ids('brain:read'))
+          or highlight_id in (select private.grant_highlight_ids('highlights:read'))
+        when note_id is not null then
+          note_id in (select private.grant_note_ids('brain:read'))
+        else
+          document_id in (select private.grant_document_ids('source:read'))
+          and (
+            document_id in (select private.grant_document_ids('brain:read'))
+            or document_id in (select private.grant_document_ids('documents:read'))
+          )
+      end
+    )
+  );
+
+revoke all on function private.library_document_eligible(uuid, text[], text[]) from public, anon, authenticated;
+grant execute on function private.library_document_eligible(uuid, text[], text[]) to almetia_agent;
+
+revoke all on function private.library_highlight_eligible(uuid, text[], text[], text, text) from public, anon, authenticated;
+grant execute on function private.library_highlight_eligible(uuid, text[], text[], text, text) to almetia_agent;
+
+revoke all on function private.library_visibility_digest(text[]) from public, anon;
+grant execute on function private.library_visibility_digest(text[]) to authenticated, almetia_agent;

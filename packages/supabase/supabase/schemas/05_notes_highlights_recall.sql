@@ -4,6 +4,11 @@ create table public.notes (
   title text not null,
   slug text not null,
   body_markdown text not null default '',
+  search_tsv tsvector generated always as (
+    setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
+    || setweight(to_tsvector('english', left(coalesce(slug, ''), 8192)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 65536)), 'B')
+  ) stored,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
@@ -17,6 +22,7 @@ create table public.notes (
 create index notes_space_sync_idx on public.notes (space_id, sync_seq);
 create index notes_space_sync_xid_idx on public.notes (space_id, sync_xid, sync_seq);
 create unique index notes_space_slug_uidx on public.notes (space_id, slug) where deleted_at is null;
+create index notes_search_tsv_gin_idx on public.notes using gin (search_tsv);
 
 alter table public.notes enable row level security;
 alter table public.notes force row level security;
@@ -97,6 +103,13 @@ create table public.highlights (
   import_external_ids text[] not null default '{}',
   import_content_hash text,
   is_favorite boolean not null default false,
+  search_tsv tsvector generated always as (
+    setweight(to_tsvector('english', left(coalesce(text, ''), 65536)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(note, ''), 32768)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(chapter, ''), 8192)), 'C')
+    || setweight(to_tsvector('english', left(coalesce(attributed_work, ''), 8192)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(attributed_to, ''), 8192)), 'B')
+  ) stored,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
@@ -142,6 +155,7 @@ create index highlights_space_doc_import_ext_ids_idx
 create index highlights_space_doc_import_hash_idx
   on public.highlights (space_id, document_id, import_content_hash)
   where document_id is not null and import_content_hash is not null;
+create index highlights_search_tsv_gin_idx on public.highlights using gin (search_tsv);
 
 alter table public.highlights enable row level security;
 alter table public.highlights force row level security;

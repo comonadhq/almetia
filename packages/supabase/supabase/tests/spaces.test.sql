@@ -1,6 +1,6 @@
 begin;
 
-select plan(414);
+select plan(436);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4267,6 +4267,279 @@ select is(
   0,
   'hard deleting a pinned Note cascades delete to daily_quotes'
 );
+
+-- Unified hybrid library search (#194): bounded tsvector GIN, title_embedding HNSW, scoped vector indexes, and RLS.
+create temporary table _lib194 as select
+  gen_random_uuid() as user_a,
+  gen_random_uuid() as user_b,
+  gen_random_uuid() as grant_id,
+  gen_random_uuid() as pat_id,
+  gen_random_uuid() as proj_a,
+  gen_random_uuid() as proj_b,
+  gen_random_uuid() as doc_a,
+  gen_random_uuid() as doc_b,
+  gen_random_uuid() as doc_discarded,
+  gen_random_uuid() as hl_a,
+  gen_random_uuid() as hl_standalone,
+  gen_random_uuid() as hl_discarded,
+  gen_random_uuid() as hl_private,
+  gen_random_uuid() as note_a;
+
+insert into auth.users (id, email)
+select user_a, 'lib194-a@almetia.test' from _lib194
+union all
+select user_b, 'lib194-b@almetia.test' from _lib194;
+
+alter table _lib194 add column space_a uuid;
+alter table _lib194 add column space_b uuid;
+update _lib194 set
+  space_a = (select id from public.spaces where owner_id = _lib194.user_a),
+  space_b = (select id from public.spaces where owner_id = _lib194.user_b);
+grant select on _lib194 to almetia_agent, authenticated;
+
+insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+select pat_id, space_a, 'lib194 pat', 'lib194-pgtap-pat-hash',
+  array['projects:read','documents:read','source:read','highlights:read','brain:read']
+from _lib194;
+
+insert into public.projects (space_id, id, name)
+select space_a, proj_a, 'Lib194 Shared' from _lib194
+union all
+select space_a, proj_b, 'Lib194 Private' from _lib194;
+
+insert into public.documents (space_id, id, kind, title, author, reading_status, brain_status, title_embedding)
+select space_a, doc_a, 'web', 'Astrolabe Navigation ' || repeat('filler ', 18000), 'Grace Hopper', 'inbox', 'none',
+  ('[' || array_to_string(array_fill(0.02::real, array[1536]), ',') || ']')::extensions.vector(1536) from _lib194
+union all
+select space_a, doc_b, 'web', 'Secret Private Compass', 'Private Author', 'archived', 'evergreen', null from _lib194
+union all
+select space_a, doc_discarded, 'web', 'Discarded Chart', 'Discarded Author', 'discarded', 'none', null from _lib194;
+
+insert into public.highlights (space_id, id, document_id, text, note, chapter, content_hash)
+select space_a, hl_a, doc_a, 'Celestial bearing line', 'Check declination', 'Chapter Polaris', 'lib194-hl-a' from _lib194
+union all
+select space_a, hl_discarded, doc_discarded, 'Discarded passage', null, null, 'lib194-hl-disc' from _lib194
+union all
+select space_a, hl_private, doc_b, 'Private passage', null, null, 'lib194-hl-priv' from _lib194;
+
+insert into public.highlights (space_id, id, document_id, text, note, provenance, attributed_to, attributed_work, content_hash)
+select space_a, hl_standalone, null, 'Standalone meridian insight', null, 'verified', 'Polynesian Navigator', 'Star Compendium', 'lib194-hl-stand' from _lib194;
+
+insert into public.notes (space_id, id, title, slug, body_markdown)
+select space_a, note_a, 'Wayfinding Synthesis', 'wayfinding-slug-194', 'Detailed maritime synthesis body' from _lib194;
+
+insert into public.project_items (space_id, project_id, document_id, highlight_id, note_id)
+select space_a, proj_a, doc_a, null::uuid, null::uuid from _lib194
+union all
+select space_a, proj_a, doc_discarded, null::uuid, null::uuid from _lib194
+union all
+select space_a, proj_a, null::uuid, hl_standalone, null::uuid from _lib194
+union all
+select space_a, proj_a, null::uuid, null::uuid, note_a from _lib194
+union all
+select space_a, proj_b, doc_b, null::uuid, null::uuid from _lib194;
+
+insert into public.chunks (space_id, document_id, highlight_id, note_id, content)
+select space_a, doc_a, null::uuid, null::uuid, 'Body chunk for astrolabe document' from _lib194
+union all
+select space_a, doc_a, hl_a, null::uuid, 'Celestial bearing line' from _lib194
+union all
+select space_a, null::uuid, hl_standalone, null::uuid, 'Standalone meridian insight' from _lib194
+union all
+select space_a, null::uuid, null::uuid, note_a, 'Wayfinding Synthesis body' from _lib194
+union all
+select space_a, doc_b, null::uuid, null::uuid, 'Secret private body chunk' from _lib194;
+
+insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+select grant_id, space_a, pat_id, 'Lib194 Grant', array['documents:read','source:read'], now() + interval '1 day' from _lib194;
+
+insert into public.agent_grant_projects (space_id, grant_id, project_id)
+select space_a, grant_id, proj_a from _lib194;
+
+select ok(
+  exists (
+    select 1 from public.documents
+    where id = (select doc_a from _lib194)
+      and title_tsv @@ websearch_to_tsquery('english', 'Astrolabe')
+      and title_tsv @@ websearch_to_tsquery('english', 'Hopper')
+      and title_embedding is not null
+  ),
+  'documents.title_tsv matches title and author under bounded length and stores title_embedding'
+);
+
+select ok(
+  exists (
+    select 1 from public.highlights
+    where id = (select hl_a from _lib194)
+      and search_tsv @@ websearch_to_tsquery('english', 'Polaris')
+      and search_tsv @@ websearch_to_tsquery('english', 'declination')
+  )
+  and exists (
+    select 1 from public.highlights
+    where id = (select hl_standalone from _lib194)
+      and search_tsv @@ websearch_to_tsquery('english', 'Compendium')
+      and search_tsv @@ websearch_to_tsquery('english', 'Polynesian')
+  ),
+  'highlights.search_tsv matches text, note, chapter, attributed_work, and attributed_to'
+);
+
+select ok(
+  exists (
+    select 1 from public.notes
+    where id = (select note_a from _lib194)
+      and search_tsv @@ websearch_to_tsquery('english', 'wayfinding-slug-194')
+      and search_tsv @@ websearch_to_tsquery('english', 'maritime')
+  ),
+  'notes.search_tsv matches title, slug, and body_markdown'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from pg_indexes
+    where schemaname = 'public'
+      and indexname in (
+        'documents_title_tsv_gin_idx',
+        'documents_title_embedding_hnsw_idx',
+        'documents_space_title_embedding_idx',
+        'highlights_search_tsv_gin_idx',
+        'notes_search_tsv_gin_idx',
+        'chunks_space_embedding_idx',
+        'chunks_space_highlight_idx',
+        'chunks_space_note_idx'
+      )
+  ),
+  8,
+  'all 8 unified library search GIN, HNSW, and scoped btree indexes exist'
+);
+
+select ok(
+  not has_function_privilege('anon', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
+  and not has_function_privilege('public', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
+  and not has_function_privilege('anon', 'private.library_highlight_eligible(uuid, text[], text[], text, text)', 'EXECUTE')
+  and not has_function_privilege('anon', 'private.library_visibility_digest(text[])', 'EXECUTE'),
+  'library search helper functions revoke execute from anon and public'
+);
+
+select set_config('request.jwt.claim.sub', user_a::text, true) from _lib194;
+select set_config('request.jwt.claims', jsonb_build_object('sub', user_a, 'role', 'almetia_agent', 'grant_id', grant_id)::text, true) from _lib194;
+set local role almetia_agent;
+select is(
+  (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194)),
+  1,
+  'documents:read plus source:read without brain:read sees granted Document body chunk only'
+);
+select is(
+  private.library_document_eligible((select doc_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
+  true,
+  'library_document_eligible admits granted active Document with documents:read plus source:read'
+);
+select is(
+  private.library_document_eligible((select doc_b from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
+  false,
+  'library_document_eligible hides ungranted Project B Document'
+);
+select is(
+  private.library_document_eligible((select doc_discarded from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
+  false,
+  'library_document_eligible filters out discarded Document when excluded'
+);
+select is(
+  private.document_search_eligible((select doc_a from _lib194), 'all'),
+  false,
+  'legacy document_search_eligible still requires brain:read for routing and related consumers'
+);
+reset role;
+
+update public.agent_grants set operations = array['documents:read'] where id = (select grant_id from _lib194);
+set local role almetia_agent;
+select is(
+  (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194)),
+  0,
+  'documents:read without source:read sees 0 Document body chunks'
+);
+select is(
+  private.library_document_eligible((select doc_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
+  false,
+  'library_document_eligible returns false without source:read'
+);
+reset role;
+
+update public.agent_grants set operations = array['highlights:read','source:read'] where id = (select grant_id from _lib194);
+set local role almetia_agent;
+select is(
+  (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194) and highlight_id is null and note_id is null),
+  0,
+  'highlights:read plus source:read without documents:read or brain:read sees 0 Document body chunks'
+);
+select is(
+  (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194) and highlight_id is not null),
+  2,
+  'highlights:read sees granted inherited and standalone Highlight chunks'
+);
+select is(
+  private.library_highlight_eligible((select hl_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], 'document', null),
+  true,
+  'library_highlight_eligible admits granted inherited Highlight with highlights:read'
+);
+select is(
+  private.library_highlight_eligible((select hl_discarded from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], null, null),
+  false,
+  'library_highlight_eligible excludes Highlight on discarded parent Document'
+);
+select is(
+  private.library_highlight_eligible((select hl_private from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], null, null),
+  false,
+  'library_highlight_eligible hides ungranted Project B Highlight'
+);
+select is(
+  private.highlight_search_eligible((select hl_a from _lib194), 'all'),
+  false,
+  'legacy highlight_search_eligible still requires brain:read for related consumers'
+);
+reset role;
+
+update public.agent_grants set operations = array['source:read'] where id = (select grant_id from _lib194);
+set local role almetia_agent;
+select is(
+  (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194)),
+  0,
+  'source:read alone sees 0 chunks across all entity types'
+);
+reset role;
+
+update public.agent_grants set operations = array['brain:read','source:read'] where id = (select grant_id from _lib194);
+create temporary table _lib194_digests (before_digest text, after_member_digest text);
+grant select, insert, update on _lib194_digests to almetia_agent, authenticated;
+set local role almetia_agent;
+select is(
+  (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194)),
+  4,
+  'brain:read plus source:read sees granted Document body, Highlight, and Note chunks'
+);
+insert into _lib194_digests (before_digest)
+select private.library_visibility_digest(array['brain:read','source:read']);
+reset role;
+
+insert into public.project_items (space_id, project_id, highlight_id)
+select space_a, proj_a, hl_a from _lib194;
+set local role almetia_agent;
+update _lib194_digests set after_member_digest = private.library_visibility_digest(array['brain:read','source:read']);
+select ok(
+  (select before_digest is not null and length(before_digest) = 64 and after_member_digest is not null and before_digest <> after_member_digest from _lib194_digests),
+  'library_visibility_digest works without projects:read and changes on Project Membership edit'
+);
+reset role;
+
+update public.agent_grants set revoked_at = now() where id = (select grant_id from _lib194);
+set local role almetia_agent;
+select ok(
+  (select count(*) from public.chunks where space_id = (select space_a from _lib194)) = 0
+  and (select count(*) from public.notes where space_id = (select space_a from _lib194)) = 0
+  and private.library_visibility_digest(array['brain:read','source:read']) is null,
+  'revoked grant blocks all chunks, notes, and visibility digest immediately'
+);
+reset role;
 
 select * from finish();
 rollback;
