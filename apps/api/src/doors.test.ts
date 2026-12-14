@@ -3877,7 +3877,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
           projectIds: [proj?.id],
           operations: ["recall:read", "recall:write", "projects:read"],
           label: "QOTD Agent",
-          expiresAt: new Date(currentNowMs + 86_400_000).toISOString(),
+          expiresAt: new Date(
+            Math.max(Date.now(), currentNowMs) + 86_400_000,
+          ).toISOString(),
           credential: { kind: "pat", apiTokenId: agentTok?.id },
         }),
       });
