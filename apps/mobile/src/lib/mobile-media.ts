@@ -315,6 +315,7 @@ export interface MobileMediaFileBackend {
     options?: { readonly verifyBytes?: (bytes: Uint8Array) => boolean },
   ) => Promise<void>;
   readonly atomicDownloadStaging?: boolean;
+  readonly atomicCopyStaging?: boolean;
   readonly deleteFileIfExists: (path: string) => Promise<void>;
   readonly purgeAllMedia: () => Promise<void>;
   readonly getFileSize?: (path: string) => Promise<number | null>;
@@ -322,6 +323,7 @@ export interface MobileMediaFileBackend {
   readonly copyFileVerified?: (
     sourcePath: string,
     targetPath: string,
+    options?: { readonly verifyBytes?: (bytes: Uint8Array) => boolean },
   ) => Promise<{ readonly byteSize: number }>;
   readonly sweepLeftoverMedia?: (
     livePaths: ReadonlySet<string>,
@@ -919,17 +921,35 @@ export async function ensureDocumentMediaCached(
                     options.fileBackend.getFileSize !== undefined
                       ? await options.fileBackend.getFileSize(downloadPath)
                       : item.byteSize;
+                  const verifyCopiedBytes = (bytes: Uint8Array): boolean =>
+                    matchesExpectedMediaBytes(
+                      bytes,
+                      item.byteSize,
+                      item.contentHash,
+                    );
                   const copied = await copyFileVerified(
                     downloadPath,
                     documentPath,
+                    { verifyBytes: verifyCopiedBytes },
                   );
+                  const copiedHashValid =
+                    options.fileBackend.atomicCopyStaging === true ||
+                    options.fileBackend.readFileBytes === undefined
+                      ? true
+                      : verifyCopiedBytes(
+                          (await options.fileBackend.readFileBytes(
+                            documentPath,
+                          )) ?? new Uint8Array(),
+                        );
                   if (
                     copied.byteSize <= 0 ||
                     (expectedSize !== null &&
                       expectedSize > 0 &&
-                      copied.byteSize !== expectedSize)
+                      copied.byteSize !== expectedSize) ||
+                    !copiedHashValid
                   ) {
                     if (
+                      options.fileBackend.atomicCopyStaging !== true &&
                       !options
                         .getStore()
                         .hasLiveMediaPathReference(documentPath)
@@ -940,7 +960,9 @@ export async function ensureDocumentMediaCached(
                       );
                     }
                     throw new Error(
-                      "Copied media byte size did not match downloaded file.",
+                      copiedHashValid
+                        ? "Copied media byte size did not match downloaded file."
+                        : "Copied media content hash did not match.",
                     );
                   }
                   if (!(await checkValid())) {
@@ -1292,16 +1314,44 @@ export async function migratePinnedDocumentMedia(
         }
       }
 
-      const copied = await copyFileVerified(sourcePath, targetPath);
-      if (copied.byteSize !== expectedSize || copied.byteSize <= 0) {
-        if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
+      const verifyCopiedBytes = SHA256_HEX_RE.test(stem)
+        ? (bytes: Uint8Array): boolean =>
+            matchesExpectedMediaBytes(bytes, expectedSize, stem)
+        : undefined;
+      const copied = await copyFileVerified(
+        sourcePath,
+        targetPath,
+        verifyCopiedBytes !== undefined
+          ? { verifyBytes: verifyCopiedBytes }
+          : undefined,
+      );
+      const copiedHashValid =
+        verifyCopiedBytes === undefined ||
+        options.fileBackend.atomicCopyStaging === true ||
+        options.fileBackend.readFileBytes === undefined
+          ? true
+          : verifyCopiedBytes(
+              (await options.fileBackend.readFileBytes(targetPath)) ??
+                new Uint8Array(),
+            );
+      if (
+        copied.byteSize !== expectedSize ||
+        copied.byteSize <= 0 ||
+        !copiedHashValid
+      ) {
+        if (
+          options.fileBackend.atomicCopyStaging !== true &&
+          !options.getStore().hasLiveMediaPathReference(targetPath)
+        ) {
           await deleteMediaPathQuietly(options.fileBackend, targetPath);
         }
         if (await isAlreadyDurableOnDisk(row.media_id)) {
           continue;
         }
         failedMediaIds.push(row.media_id);
-        failureReason = "Copied media byte size did not match source.";
+        failureReason = copiedHashValid
+          ? "Copied media byte size did not match source."
+          : "Copied media content hash did not match.";
         continue;
       }
       const verifiedSize = copied.byteSize;
@@ -1331,7 +1381,10 @@ export async function migratePinnedDocumentMedia(
       }
       migratedCount += 1;
     } catch (error) {
-      if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
+      if (
+        options.fileBackend.atomicCopyStaging !== true &&
+        !options.getStore().hasLiveMediaPathReference(targetPath)
+      ) {
         await deleteMediaPathQuietly(options.fileBackend, targetPath);
       }
       if (await isAlreadyDurableOnDisk(row.media_id)) {

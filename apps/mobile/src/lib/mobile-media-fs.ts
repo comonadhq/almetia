@@ -4,8 +4,16 @@ import {
   MOBILE_MEDIA_CACHE_DIR_NAME,
   type MobileMediaFileBackend,
 } from "./mobile-media";
+import { sha256BytesHex } from "./share-intent-guard";
 
 const PENDING_MEDIA_PURGE_MARKER = "almetia-media-wipe.pending";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function extractSha256Stem(fileName: string): string | null {
+  const dotIndex = fileName.lastIndexOf(".");
+  const stem = dotIndex > 0 ? fileName.slice(0, dotIndex) : fileName;
+  return SHA256_HEX_RE.test(stem) ? stem.toLowerCase() : null;
+}
 
 function sanitizePathSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -196,7 +204,8 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       throw error;
     }
   },
-  async copyFileVerified(sourcePath, targetPath) {
+  atomicCopyStaging: true,
+  async copyFileVerified(sourcePath, targetPath, options) {
     const source = new File(sourcePath);
     if (!source.exists) {
       throw new Error("Source media file is missing.");
@@ -210,6 +219,15 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       throw new Error("Source media size changed during read.");
     }
     const target = new File(targetPath);
+    const expectedHash = extractSha256Stem(target.name);
+    const verifyBytes =
+      options?.verifyBytes ??
+      (expectedHash !== null
+        ? (bytes: Uint8Array) => sha256BytesHex(bytes) === expectedHash
+        : undefined);
+    if (verifyBytes !== undefined && !verifyBytes(sourceBytes)) {
+      throw new Error("Source media content hash did not match.");
+    }
     if (!target.parentDirectory.exists) {
       target.parentDirectory.create({ idempotent: true, intermediates: true });
     }
@@ -229,6 +247,9 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
         if (copiedBytes[i] !== sourceBytes[i]) {
           throw new Error("Copied media contents did not match source.");
         }
+      }
+      if (verifyBytes !== undefined && !verifyBytes(copiedBytes)) {
+        throw new Error("Copied media content hash did not match.");
       }
       await staging.move(target, { overwrite: true });
       return { byteSize: copiedBytes.byteLength };

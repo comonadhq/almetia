@@ -6,7 +6,10 @@ import {
   performMobileSignOut,
   performMobileSpaceSwitch,
 } from "./auth/sign-out";
-import { recoverMediaStorageOnStartup } from "./mobile-media";
+import {
+  migratePinnedDocumentMedia,
+  recoverMediaStorageOnStartup,
+} from "./mobile-media";
 import {
   applyReading,
   resetMobileSpaceVerificationState,
@@ -683,6 +686,159 @@ describe("@almetia/mobile Expo media file backend", () => {
       nowIso,
     });
 
+    expect([...((await backend.readFileBytes?.(docPath)) ?? [])]).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect([...files.keys()].filter((key) => key.includes(".tmp-"))).toEqual(
+      [],
+    );
+    store.close();
+  });
+
+  test("[criterion:CACHE-4] verifies staged copy bytes by content hash before move so TOCTOU source tampering never overwrites a valid shared durable file", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-copy-toctou";
+    const docA = "22222222-2222-4222-8222-222222222221";
+    const docB = "22222222-2222-4222-8222-222222222222";
+    const mediaId = "33333333-3333-4333-8333-333333333331";
+    const nowIso = "2026-12-14T12:00:00.000Z";
+    const validBytes = new Uint8Array([1, 2, 3, 4]);
+    const corruptBytes = new Uint8Array([1, 2, 3, 9]);
+    const validHash = sha256BytesHex(validBytes);
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docA,
+          spaceId,
+          kind: "web",
+          title: "Doc A TOCTOU",
+          author: null,
+          canonicalUrl: "https://example.com/toctou-a",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: docB,
+          spaceId,
+          kind: "web",
+          title: "Doc B Shared Durable",
+          author: null,
+          canonicalUrl: "https://example.com/toctou-b",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444451",
+          documentId: docA,
+          spaceId,
+          markdownContent: `Body A\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-toctou-a",
+          capturedAt: nowIso,
+          syncSeq: 3,
+          deletedAt: null,
+        },
+        {
+          id: "44444444-4444-4444-8444-444444444452",
+          documentId: docB,
+          spaceId,
+          markdownContent: `Body B\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-toctou-b",
+          capturedAt: nowIso,
+          syncSeq: 4,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const docPath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    files.set(cachePath, new Uint8Array(validBytes));
+    files.set(docPath, new Uint8Array(validBytes));
+
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docB,
+        mediaId,
+        spaceId,
+        localPath: docPath,
+        storageRoot: "document",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+      },
+      { nowIso },
+    );
+    store.pinDocumentOffline(docB, spaceId, nowIso);
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docA,
+        mediaId,
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+      },
+      { nowIso },
+    );
+
+    let tampered = false;
+    const wrappedBackend = {
+      ...backend,
+      readFileBytes: async (path: string) => {
+        const result = (await backend.readFileBytes?.(path)) ?? null;
+        if (!tampered && path === cachePath) {
+          tampered = true;
+          files.set(cachePath, new Uint8Array(corruptBytes));
+        }
+        return result;
+      },
+    };
+
+    const migrated = await migratePinnedDocumentMedia({
+      documentId: docA,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: wrappedBackend,
+      nowIso,
+    });
+
+    expect(tampered).toBe(true);
+    expect(migrated.kind).toBe("storage_error");
     expect([...((await backend.readFileBytes?.(docPath)) ?? [])]).toEqual([
       1, 2, 3, 4,
     ]);
