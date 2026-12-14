@@ -702,6 +702,26 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
       );
       const kinds = new Set(allKindsOut.hits.map((h) => h.kind));
       expect(kinds).toEqual(new Set(["document", "highlight", "note"]));
+
+      const toolsList = await mcp.client.listTools();
+      const searchTool = toolsList.tools.find(
+        (tool) => tool.name === "library_search",
+      );
+      expect(searchTool?.inputSchema.additionalProperties).toBe(false);
+      let unknownKeyRejected = false;
+      try {
+        const invalidCall = await mcp.client.callTool({
+          name: "library_search",
+          arguments: {
+            query: ALL_SHARED_TERM,
+            projectId: ids.projectA,
+          },
+        });
+        unknownKeyRejected = invalidCall.isError === true;
+      } catch {
+        unknownKeyRejected = true;
+      }
+      expect(unknownKeyRejected).toBe(true);
     } finally {
       await mcp.close();
     }

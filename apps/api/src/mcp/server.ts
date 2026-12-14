@@ -252,9 +252,6 @@ function buildMcpInputSchema(
   if (schema === undefined) {
     return {};
   }
-  if (schema instanceof z.ZodObject) {
-    return schema.shape;
-  }
   if (schema instanceof z.ZodDiscriminatedUnion) {
     const objectOptions: z.ZodObject[] = [];
     for (const option of schema.options) {
