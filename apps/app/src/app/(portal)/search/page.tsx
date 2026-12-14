@@ -181,9 +181,19 @@ function appendUniqueHits(
 }
 
 function errorMessage(cause: unknown, fallback: string): string {
-  return cause instanceof Error && cause.message.length > 0
-    ? cause.message
-    : fallback;
+  if (cause instanceof ApiClientError) {
+    if (cause.status === 401 || cause.status === 403) {
+      return "You are not authorized to search this library.";
+    }
+    if (cause.status === 400) {
+      return "Check your search query and filters and try again.";
+    }
+    if (cause.status === 429) {
+      return "Too many searches right now. Wait a moment and try again.";
+    }
+    return fallback;
+  }
+  return fallback;
 }
 
 function SearchResultsSkeleton() {
@@ -213,7 +223,7 @@ function SearchResultsSkeleton() {
 function SearchHitCard({ hit }: { readonly hit: LibrarySearchHitItem }) {
   return (
     <Card>
-      <CardContent className="flex flex-col gap-2 pt-4">
+      <CardContent className="flex min-w-0 flex-col gap-2 pt-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <Badge className="shrink-0">{LIBRARY_KIND_LABEL[hit.kind]}</Badge>
@@ -232,7 +242,7 @@ function SearchHitCard({ hit }: { readonly hit: LibrarySearchHitItem }) {
             ))}
           </div>
         </div>
-        <p className="text-sm leading-relaxed text-muted-foreground">
+        <p className="break-words text-sm leading-relaxed text-muted-foreground">
           <SearchSnippet snippet={hit.snippet} />
         </p>
         <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -591,11 +601,15 @@ function SearchPageContent() {
       setActiveQuery(trimmed);
     }
     if (trimmed !== urlQuery.trim()) {
-      router.push(
+      const nextUrl =
         trimmed.length > 0
           ? `/search?q=${encodeURIComponent(trimmed)}`
-          : "/search",
-      );
+          : "/search";
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        window.history.pushState(null, "", nextUrl);
+      } else {
+        router.push(nextUrl);
+      }
     }
   }
 
@@ -641,7 +655,7 @@ function SearchPageContent() {
                   placeholder="Search titles, passages, highlights, and notes..."
                 />
               </Field>
-              <Button type="submit" disabled={search.searching}>
+              <Button type="submit" aria-busy={search.searching}>
                 <Search className="size-4" aria-hidden="true" />
                 <span>{search.searching ? "Searching..." : "Search"}</span>
               </Button>

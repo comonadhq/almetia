@@ -901,6 +901,78 @@ describe("B07 portal M2 regression guards", () => {
     expect(screen.queryByText("Stale Load More Doc")).toBeNull();
   });
 
+  test("Search allows Enter during an active search, hides raw error bodies, handles offline submits without router navigation, and wraps long snippet tokens", async () => {
+    const user = userEvent.setup();
+    const searches = installSearchFetch([]);
+    testNavigation.searchParams = new URLSearchParams("q=initial");
+
+    const { default: SearchPage } = await import("../app/(portal)/search/page");
+    render(<SearchPage />);
+    await waitFor(() => expect(searches).toHaveLength(1));
+
+    const queryInput = screen.getByRole("textbox", { name: "Search query" });
+    await user.clear(queryInput);
+    await user.type(queryInput, "replacement{Enter}");
+    await waitFor(() => expect(searches).toHaveLength(2));
+    expect(searches[0]?.signal?.aborted).toBe(true);
+    expect(searches[1]?.input).toEqual({
+      query: "replacement",
+      ...DEFAULT_SEARCH_INPUT,
+    });
+
+    await act(async () => {
+      searches[1]?.respond(
+        new Response("<html><body>502 Bad Gateway raw html</body></html>", {
+          status: 502,
+          headers: { "content-type": "text/html" },
+        }),
+      );
+      await Promise.resolve();
+    });
+    await screen.findByText("Search failed");
+    expect(screen.queryByText(/502 Bad Gateway/i)).toBeNull();
+
+    const onlineDescriptor = Object.getOwnPropertyDescriptor(
+      window.navigator,
+      "onLine",
+    );
+    Object.defineProperty(window.navigator, "onLine", {
+      configurable: true,
+      value: false,
+    });
+    try {
+      const pushedBefore = testNavigation.pushed.length;
+      await user.clear(queryInput);
+      await user.type(queryInput, "offlinecheck{Enter}");
+      await waitFor(() => expect(searches).toHaveLength(3));
+      expect(testNavigation.pushed).toHaveLength(pushedBefore);
+      expect(window.location.search).toBe("?q=offlinecheck");
+    } finally {
+      if (onlineDescriptor !== undefined) {
+        Object.defineProperty(window.navigator, "onLine", onlineDescriptor);
+      } else {
+        Object.defineProperty(window.navigator, "onLine", {
+          configurable: true,
+          value: true,
+        });
+      }
+    }
+
+    const longToken = "x".repeat(120);
+    await respondTo(
+      searches[2],
+      searchOutput("offlinecheck", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000401",
+          "Wrap Doc",
+          longToken,
+        ),
+      ]),
+    );
+    const snippetEl = await screen.findByText(longToken);
+    expect(snippetEl.closest("p")?.className).toContain("break-words");
+  });
+
   test("Highlights drops stale async edit lookup so it cannot replace a later open editor", async () => {
     const user = userEvent.setup();
     const hlA = makeStandaloneHighlight(
