@@ -1,14 +1,13 @@
-import type { CacheBreakdown, LocalDocumentRow } from "@almetia/sqlite-sync";
 import { Link, useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { drainPendingMediaDeletes } from "@/lib/mobile-media";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
   applyReading,
-  resolveAuthorizedMobileSpaceId,
+  readVerifiedOfflineCacheSnapshot,
+  type VerifiedOfflineCacheSnapshot,
 } from "@/lib/mobile-space-view";
 import { describeReadingState } from "@/lib/reading-states";
 import { useMobileTheme } from "@/theme/theme-context";
@@ -28,54 +27,26 @@ function formatMegabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-interface SettingsCacheSnapshot {
-  readonly breakdown: CacheBreakdown;
-  readonly snapshotCount: number;
-  readonly mediaBytes: number;
-  readonly evictedCount: number;
-  readonly pinnedDocs: readonly LocalDocumentRow[];
-}
-
-function readSettingsCacheSnapshot(
-  sessionUserId: string | null,
-): SettingsCacheSnapshot {
-  const store = getMobileSpaceStore();
-  const spaceId = resolveAuthorizedMobileSpaceId({
-    sessionUserId,
-    getStore: () => store,
-  });
-  const stats = store.getSnapshotCacheStats();
-  const breakdown = store.getCacheBreakdown(spaceId ?? undefined);
-  const pinnedIds =
-    spaceId === null ? [] : store.listPinnedOfflineDocumentIds(spaceId);
-  const pinnedDocs: LocalDocumentRow[] = [];
-  for (const id of pinnedIds) {
-    const doc = store.getDocumentById(id);
-    if (doc !== null) {
-      pinnedDocs.push(doc);
-    }
-  }
-  return {
-    breakdown,
-    snapshotCount: stats.snapshotCount,
-    mediaBytes: stats.mediaBytes,
-    evictedCount: stats.evictedCount,
-    pinnedDocs,
-  };
-}
-
 export default function MobileSettingsScreen() {
   const { session, userEmail } = useMobileAuth();
   const { preference, scheme, tokens, setPreference } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
-  const [snapshot, setSnapshot] = useState<SettingsCacheSnapshot>(() =>
-    readSettingsCacheSnapshot(sessionUserId),
+  const [snapshot, setSnapshot] = useState<VerifiedOfflineCacheSnapshot>(() =>
+    readVerifiedOfflineCacheSnapshot({
+      sessionUserId,
+      getStore: getMobileSpaceStore,
+    }),
   );
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [busyCache, setBusyCache] = useState(false);
 
   const refreshCache = useCallback(() => {
-    setSnapshot(readSettingsCacheSnapshot(sessionUserId));
+    setSnapshot(
+      readVerifiedOfflineCacheSnapshot({
+        sessionUserId,
+        getStore: getMobileSpaceStore,
+      }),
+    );
   }, [sessionUserId]);
 
   useFocusEffect(
@@ -91,16 +62,23 @@ export default function MobileSettingsScreen() {
     setBusyCache(true);
     setCacheNotice(null);
     try {
-      const store = getMobileSpaceStore();
-      const report = store.evictSnapshotsToCap({ maxBytes: 1 });
-      store.evictSnapshotsToCap();
-      await drainPendingMediaDeletes(store, createExpoMediaFileBackend());
+      const result = await applyReading({
+        kind: "clear_unpinned_cache",
+        sessionUserId,
+        getStore: getMobileSpaceStore,
+        fileBackend: createExpoMediaFileBackend(),
+      });
       refreshCache();
-      setCacheNotice(
-        report.evictedDocumentIds.length > 0
-          ? `Cleared ${String(report.evictedDocumentIds.length)} unpinned cached Document(s).`
-          : "No evictable read unpinned cache entries found.",
-      );
+      if (!result.ok) {
+        setCacheNotice(result.error.reason);
+      } else {
+        const evictedCount = result.value.evictedCount ?? 0;
+        setCacheNotice(
+          evictedCount > 0
+            ? `Cleared ${String(evictedCount)} unpinned cached Document(s).`
+            : "No evictable read unpinned cache entries found.",
+        );
+      }
     } finally {
       setBusyCache(false);
     }
@@ -228,7 +206,7 @@ export default function MobileSettingsScreen() {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Clear unpinned offline cache"
-          disabled={busyCache}
+          disabled={busyCache || !snapshot.authorized}
           onPress={() => void handleClearUnpinned()}
           style={[
             styles.secondaryButton,
@@ -236,7 +214,7 @@ export default function MobileSettingsScreen() {
               borderColor: tokens.colors.border,
               backgroundColor: tokens.colors.surfaceRaised,
               borderRadius: tokens.radii.small,
-              opacity: busyCache ? 0.5 : 1,
+              opacity: busyCache || !snapshot.authorized ? 0.5 : 1,
             },
           ]}
         >

@@ -747,4 +747,69 @@ describe("Mobile Reading Patterns S1 integrated flows and laws [control:reading-
     }
     expect(offenders).toEqual([]);
   });
+
+  test("[criterion:CACHE-1] blocks unauthorized users from reading cache stats or evicting another user's Snapshots in Settings", async () => {
+    const store = await seedS1Store();
+    const memory = createDualRootMemoryBackend();
+    store.pinDocumentOffline(DOC_PINNED, SPACE_ID, NOW_ISO);
+    try {
+      const settingsSource = readFileSync(
+        join(import.meta.dir, "..", "..", "app", "settings.tsx"),
+        "utf8",
+      );
+      expect(settingsSource).not.toContain(".evictSnapshotsToCap(");
+
+      const spaceViewModule = await import("../lib/mobile-space-view");
+      expect(typeof spaceViewModule.readVerifiedOfflineCacheSnapshot).toBe(
+        "function",
+      );
+
+      const unauthorizedSnapshot =
+        spaceViewModule.readVerifiedOfflineCacheSnapshot({
+          sessionUserId: "other-user-id",
+          getStore: () => store,
+        });
+      expect(unauthorizedSnapshot.authorized).toBe(false);
+      expect(unauthorizedSnapshot.snapshotCount).toBe(0);
+      expect(unauthorizedSnapshot.breakdown.totalBytes).toBe(0);
+      expect(unauthorizedSnapshot.pinnedDocs).toEqual([]);
+
+      const beforeCount = store.getSnapshotCacheStats().snapshotCount;
+      expect(beforeCount).toBe(2);
+
+      const denied = await applyReading({
+        kind: "clear_unpinned_cache",
+        sessionUserId: "other-user-id",
+        getStore: () => store,
+        fileBackend: memory.backend,
+      });
+      expect(denied).toEqual({
+        ok: false,
+        error: { kind: "Conflict", reason: "Active Space is not verified." },
+      });
+      expect(store.getSnapshotCacheStats().snapshotCount).toBe(beforeCount);
+
+      const authorizedSnapshot =
+        spaceViewModule.readVerifiedOfflineCacheSnapshot({
+          sessionUserId: USER_ID,
+          getStore: () => store,
+        });
+      expect(authorizedSnapshot.authorized).toBe(true);
+      expect(authorizedSnapshot.snapshotCount).toBe(2);
+
+      const cleared = await applyReading({
+        kind: "clear_unpinned_cache",
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        fileBackend: memory.backend,
+      });
+      expect(cleared.ok).toBe(true);
+      if (cleared.ok) {
+        expect(cleared.value.evictedCount).toBe(1);
+      }
+      expect(store.getSnapshotCacheStats().snapshotCount).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
 });

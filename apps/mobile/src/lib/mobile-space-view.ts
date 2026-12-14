@@ -3,14 +3,15 @@ import {
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
 } from "@almetia/schemas";
-import type {
-  CacheBreakdown,
-  DocumentDownloadState,
-  LocalDocumentMediaRow,
-  LocalDocumentRow,
-  LocalSnapshotRow,
-  LocalSpaceStore,
-  SyncFetch,
+import {
+  type CacheBreakdown,
+  DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
+  type DocumentDownloadState,
+  type LocalDocumentMediaRow,
+  type LocalDocumentRow,
+  type LocalSnapshotRow,
+  type LocalSpaceStore,
+  type SyncFetch,
 } from "@almetia/sqlite-sync";
 import {
   type MobileLocalWipeParams,
@@ -323,6 +324,76 @@ export function readVerifiedLibraryView(params: {
   return {
     docs,
     failedItems: listFailedOutboxEntries(store, spaceId),
+  };
+}
+
+export interface VerifiedOfflineCacheSnapshot {
+  readonly authorized: boolean;
+  readonly spaceId: string | null;
+  readonly breakdown: CacheBreakdown;
+  readonly snapshotCount: number;
+  readonly mediaBytes: number;
+  readonly evictedCount: number;
+  readonly pinnedDocs: readonly LocalDocumentRow[];
+}
+
+export function readVerifiedOfflineCacheSnapshot(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): VerifiedOfflineCacheSnapshot {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      authorized: false,
+      spaceId: null,
+      breakdown: {
+        totalBytes: 0,
+        pinnedBytes: 0,
+        unpinnedBytes: 0,
+        pinnedCount: 0,
+        autoCachePaused: false,
+        capBytes: DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
+      },
+      snapshotCount: 0,
+      mediaBytes: 0,
+      evictedCount: 0,
+      pinnedDocs: [],
+    };
+  }
+  const store = getStoreOnce();
+  const stats = store.getSnapshotCacheStats();
+  const breakdown = store.getCacheBreakdown(spaceId);
+  const pinnedDocs: LocalDocumentRow[] = [];
+  for (const id of store.listPinnedOfflineDocumentIds(spaceId)) {
+    const doc = store.getDocumentById(id);
+    if (doc !== null) {
+      pinnedDocs.push(doc);
+    }
+  }
+  return {
+    authorized: true,
+    spaceId,
+    breakdown,
+    snapshotCount: stats.snapshotCount,
+    mediaBytes: stats.mediaBytes,
+    evictedCount: stats.evictedCount,
+    pinnedDocs,
   };
 }
 
@@ -852,6 +923,7 @@ export interface MobileSpaceView {
   readonly searchPage: MobileSearchPage | null;
   readonly pinnedDocumentIds: readonly string[];
   readonly cacheBreakdown: CacheBreakdown | null;
+  readonly evictedCount?: number | undefined;
 }
 
 export type ApplyReadingChange =
@@ -872,6 +944,12 @@ export type ApplyReadingChange =
       readonly getStore: () => LocalSpaceStore;
       readonly fileBackend: MobileMediaFileBackend;
       readonly nowIso?: string | undefined;
+    }
+  | {
+      readonly kind: "clear_unpinned_cache";
+      readonly sessionUserId: string;
+      readonly getStore: () => LocalSpaceStore;
+      readonly fileBackend: MobileMediaFileBackend;
     }
   | {
       readonly kind: "wipe_local";
@@ -975,6 +1053,33 @@ export async function applyReading(
           searchPage: null,
           pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
           cacheBreakdown: store.getCacheBreakdown(spaceId),
+        },
+      };
+    }
+    case "clear_unpinned_cache": {
+      const store = change.getStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: change.sessionUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        return {
+          ok: false,
+          error: { kind: "Conflict", reason: "Active Space is not verified." },
+        };
+      }
+      const report = store.evictSnapshotsToCap({ maxBytes: 1 });
+      store.evictSnapshotsToCap();
+      await drainPendingMediaDeletes(store, change.fileBackend);
+      notifyMobileSpaceViewChange();
+      return {
+        ok: true,
+        value: {
+          spaceId,
+          searchPage: null,
+          pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+          cacheBreakdown: store.getCacheBreakdown(spaceId),
+          evictedCount: report.evictedDocumentIds.length,
         },
       };
     }
