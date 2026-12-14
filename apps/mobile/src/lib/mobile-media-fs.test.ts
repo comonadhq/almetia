@@ -11,6 +11,7 @@ import { recoverMediaStorageOnStartup } from "./mobile-media";
 const files = new Map<string, Uint8Array>();
 const dirs = new Set<string>(["file:///cache", "file:///document"]);
 let failDeletePrefixes: string[] = [];
+let corruptNextCopy = false;
 
 function normalizeUri(parts: readonly (string | { readonly uri: string })[]) {
   const segments = parts.map((part) =>
@@ -103,6 +104,16 @@ class MockFile {
   get size(): number {
     return files.get(this.uri)?.byteLength ?? 0;
   }
+  async bytes(): Promise<Uint8Array<ArrayBuffer>> {
+    await Promise.resolve();
+    const existing = files.get(this.uri);
+    if (existing === undefined) {
+      throw new Error(`File missing: ${this.uri}`);
+    }
+    const copy = new Uint8Array(new ArrayBuffer(existing.byteLength));
+    copy.set(existing);
+    return copy;
+  }
   async write(content: string | Uint8Array): Promise<void> {
     await Promise.resolve();
     const bytes =
@@ -117,7 +128,12 @@ class MockFile {
     if (sourceBytes === undefined) {
       throw new Error("Source missing");
     }
-    files.set(destination.uri, new Uint8Array(sourceBytes));
+    const copied = new Uint8Array(sourceBytes);
+    if (corruptNextCopy && copied.byteLength > 0) {
+      corruptNextCopy = false;
+      copied[0] = (copied[0] ?? 0) ^ 0xff;
+    }
+    files.set(destination.uri, copied);
   }
   async move(
     destination: MockFile,
@@ -168,6 +184,7 @@ describe("@almetia/mobile Expo media file backend", () => {
     dirs.add("file:///cache");
     dirs.add("file:///document");
     failDeletePrefixes = [];
+    corruptNextCopy = false;
   });
 
   test("[criterion:CACHE-4] awaits async Expo File.copy, File.move, and marker File.write cleanly", async () => {
@@ -406,5 +423,33 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect(store.listAllLiveMediaPaths()).toEqual([pinnedSpaceBPath]);
     expect(await backend.hasPendingMediaPurge?.()).toBe(false);
     store.close();
+  });
+
+  test("[criterion:CACHE-4] rejects same-length byte corruption during copyFileVerified without publishing target or leaving staging files", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const sourcePath = backend.mediaFilePath(
+      spaceId,
+      "corrupt1",
+      "png",
+      "cache",
+    );
+    const targetPath = backend.mediaFilePath(
+      spaceId,
+      "corrupt1",
+      "png",
+      "document",
+    );
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    files.set(sourcePath, new Uint8Array([1, 2, 3, 4]));
+
+    corruptNextCopy = true;
+    await expect(
+      backend.copyFileVerified?.(sourcePath, targetPath),
+    ).rejects.toThrow("Copied media contents did not match source.");
+    expect(await backend.fileExists(targetPath)).toBe(false);
+    expect([...files.keys()].filter((key) => key.includes(".tmp-"))).toEqual(
+      [],
+    );
   });
 });

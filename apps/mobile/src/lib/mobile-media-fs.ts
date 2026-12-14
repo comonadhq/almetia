@@ -189,6 +189,10 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     if (typeof sourceSize !== "number" || sourceSize <= 0) {
       throw new Error("Source media file is empty.");
     }
+    const sourceBytes = await source.bytes();
+    if (sourceBytes.byteLength !== sourceSize) {
+      throw new Error("Source media size changed during read.");
+    }
     const target = new File(targetPath);
     if (!target.parentDirectory.exists) {
       target.parentDirectory.create({ idempotent: true, intermediates: true });
@@ -201,12 +205,17 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     const stagingPath = staging.uri;
     try {
       await source.copy(staging);
-      const copiedSize = staging.size;
-      if (copiedSize !== sourceSize) {
+      const copiedBytes = await staging.bytes();
+      if (copiedBytes.byteLength !== sourceBytes.byteLength) {
         throw new Error("Copied media size did not match source.");
       }
+      for (let i = 0; i < sourceBytes.byteLength; i += 1) {
+        if (copiedBytes[i] !== sourceBytes[i]) {
+          throw new Error("Copied media contents did not match source.");
+        }
+      }
       await staging.move(target, { overwrite: true });
-      return { byteSize: copiedSize };
+      return { byteSize: copiedBytes.byteLength };
     } catch (error) {
       deleteFileQuietly(new File(stagingPath));
       throw error;
