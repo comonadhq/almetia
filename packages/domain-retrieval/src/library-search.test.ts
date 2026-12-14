@@ -4016,7 +4016,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     await insertChunk(db, spaceId, {
       documentId: docId,
       content: "quasar bulk body text",
-      embedding: vector({ 5: 1, 7: 0.2 }),
+      embedding: vector({ 5: 1 }),
     });
     const zeros = `'${ZERO_TAIL_1534}'::extensions.vector`;
     const vecExpr = `('[0,0,0,0,0,1]'::extensions.vector
@@ -4159,6 +4159,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     interface PlanNode {
       "Node Type"?: string | undefined;
       "Function Name"?: string | undefined;
+      "Actual Rows"?: number | undefined;
       "Actual Loops"?: number | undefined;
       Plans?: readonly PlanNode[] | undefined;
     }
@@ -4166,6 +4167,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
       z.object({
         "Node Type": z.string().optional(),
         "Function Name": z.string().optional(),
+        "Actual Rows": z.number().optional(),
         "Actual Loops": z.number().optional(),
         Plans: z.array(PlanNodeSchema).optional(),
       }),
@@ -4173,6 +4175,10 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     const ExplainRowSchema = z.object({
       "QUERY PLAN": z.array(z.object({ Plan: PlanNodeSchema })),
     });
+    const rootActualRows = (rows: Iterable<unknown>): number => {
+      const parsed = z.array(ExplainRowSchema).parse(Array.from(rows));
+      return parsed[0]?.["QUERY PLAN"][0]?.Plan["Actual Rows"] ?? 0;
+    };
     const collectFunctionLoops = (
       rows: Iterable<unknown>,
       fnName: string,
@@ -4237,6 +4243,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
           },
           hlNoNeg: {
             text: JSON.stringify(Array.from(hlNoNegRows)),
+            rows: rootActualRows(hlNoNegRows),
             loops: collectFunctionLoops(
               hlNoNegRows,
               "library_eligible_highlights",
@@ -4244,6 +4251,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
           },
           hlNeg: {
             text: JSON.stringify(Array.from(hlNegRows)),
+            rows: rootActualRows(hlNegRows),
             loops: collectFunctionLoops(
               hlNegRows,
               "library_eligible_highlights",
@@ -4290,6 +4298,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
           },
           hnsw: {
             text: JSON.stringify(Array.from(hnswRows)),
+            rows: rootActualRows(hnswRows),
             loops: collectFunctionLoops(
               hnswRows,
               "library_eligible_document_ids",
@@ -4305,6 +4314,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
       expect(item.text).not.toContain("library_highlight_chunk_parts");
     }
     for (const item of [plans.hlNoNeg, plans.hlNeg]) {
+      expect(item.rows).toBeGreaterThan(0);
       expect(item.loops).toEqual([1]);
       expect(item.text).toContain('"Index Name":"chunks_embedding_hnsw_idx"');
       expect(item.text).not.toContain("library_highlight_eligible");
@@ -4314,6 +4324,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     }
     expect(bodyPlans.fts.loops).toEqual([1]);
     expect(bodyPlans.fts.text).not.toContain("library_document_eligible");
+    expect(bodyPlans.hnsw.rows).toBeGreaterThan(0);
     expect(bodyPlans.hnsw.loops).toEqual([1]);
     expect(bodyPlans.hnsw.text).toContain(
       '"Index Name":"chunks_embedding_hnsw_idx"',
