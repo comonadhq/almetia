@@ -1461,6 +1461,23 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
         }),
       ).rejects.toThrow("Failed to wipe pending shared capture queue.");
       expect(store.getActiveSpaceId()).not.toBe(spaceB);
+
+      const retriedWithoutForce = await performMobileSpaceSwitch({
+        store,
+        nextSpaceId: spaceB,
+        clearSessionKeys: false,
+        clearProjectsSnapshot: async () => true,
+        wipeAppGroup: wipeAppGroupQueue,
+      });
+      expect(retriedWithoutForce).toEqual({
+        status: "cancelled",
+        pendingCount: 1,
+        warned: true,
+      });
+      expect(store.getActiveSpaceId()).not.toBe(spaceB);
+      expect(await nativeBackend.listFiles(PENDING_CAPTURES_DIR)).toEqual([
+        `${nativeId}.json`,
+      ]);
     } finally {
       setDefaultAppGroupBackendForTests(undefined);
       setDefaultImageShareBackendForTests(undefined);

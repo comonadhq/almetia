@@ -337,14 +337,29 @@ export async function performMobileSpaceSwitch(
 ): Promise<MobileSpaceSwitchResult> {
   const cachedSpace = params.store.resolveCachedSpace();
   switch (cachedSpace.kind) {
-    case "empty":
-      params.store.setActiveSpaceId(params.nextSpaceId);
-      return {
-        status: "unchanged",
-        wiped: false,
-        discardedPendingCount: 0,
-        warned: false,
-      };
+    case "empty": {
+      const emptyAppGroupPromise =
+        params.getPendingAppGroupCount !== undefined
+          ? Promise.resolve(params.getPendingAppGroupCount())
+          : countPendingAppGroupCaptures(params.appGroupBackend);
+      const emptyAppGroupPending =
+        params.signal !== undefined
+          ? await raceMobileSyncWithAbort(emptyAppGroupPromise, params.signal)
+          : await emptyAppGroupPromise;
+      if (params.signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
+      if (emptyAppGroupPending === 0) {
+        params.store.setActiveSpaceId(params.nextSpaceId);
+        return {
+          status: "unchanged",
+          wiped: false,
+          discardedPendingCount: 0,
+          warned: false,
+        };
+      }
+      break;
+    }
     case "assigned":
       if (cachedSpace.spaceId === params.nextSpaceId) {
         params.store.setActiveSpaceId(params.nextSpaceId);
