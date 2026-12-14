@@ -253,10 +253,22 @@
     "apps/mobile/app/**": [
       "apps/mobile/src/lib/navigation.test.ts",
       "apps/mobile/src/lib/mobile-parity.test.ts",
+      "apps/mobile/src/lib/mobile-quote.test.ts",
       "apps/mobile/src/lib/mobile-review.test.ts",
       "apps/mobile/src/theme/theme-preference.test.ts",
       "tooling/ui-tokens.test.ts",
       "tooling/boundaries.test.ts"
+    ],
+    "apps/mobile/src/components/MobileQuoteOfTheDayCard.tsx": [
+      "apps/mobile/src/lib/mobile-quote.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/components/MobileReviewPinQuoteButton.tsx": [
+      "apps/mobile/src/lib/mobile-quote.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/mobile/src/lib/use-mobile-quote.ts": [
+      "apps/mobile/src/lib/mobile-quote.test.ts"
     ],
     "apps/mobile/src/components/FailedSyncBanner.tsx": [
       "apps/mobile/src/lib/failed-outbox.test.ts",
