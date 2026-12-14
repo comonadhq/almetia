@@ -1417,6 +1417,56 @@ function contentWatermark(prepared: PreparedSearch): SQL {
       from public.document_snapshots ds
       where ds.space_id = ${prepared.spaceId}::uuid and ds.deleted_at is null
     )`);
+    if (!prepared.plan.docTitle) {
+      const brainFilter =
+        prepared.filters.brainStatuses === null
+          ? sql`true`
+          : sql`d.brain_status = any(${textArray(prepared.filters.brainStatuses)})`;
+      parts.push(
+        isAgent
+          ? sql`(
+              select 'bd:' || encode(
+                pg_catalog.sha256(
+                  pg_catalog.convert_to(
+                    coalesce(string_agg(distinct c.document_id::text, ',' order by c.document_id::text), ''),
+                    'utf8'
+                  )
+                ),
+                'hex'
+              )
+              from public.chunks c
+              where c.space_id = ${prepared.spaceId}::uuid
+                and c.document_id is not null and c.highlight_id is null and c.note_id is null
+                and c.deleted_at is null
+                and private.library_document_eligible(
+                  c.document_id,
+                  ${textArray(prepared.filters.readingStatuses)},
+                  ${nullableTextArray(prepared.filters.brainStatuses)}
+                )
+            )`
+          : sql`(
+              select 'bd:' || encode(
+                pg_catalog.sha256(
+                  pg_catalog.convert_to(
+                    coalesce(string_agg(distinct c.document_id::text, ',' order by c.document_id::text), ''),
+                    'utf8'
+                  )
+                ),
+                'hex'
+              )
+              from public.chunks c
+              join public.documents d
+                on d.space_id = c.space_id
+               and d.id = c.document_id
+              where c.space_id = ${prepared.spaceId}::uuid
+                and c.document_id is not null and c.highlight_id is null and c.note_id is null
+                and c.deleted_at is null
+                and d.deleted_at is null
+                and d.reading_status = any(${textArray(prepared.filters.readingStatuses)})
+                and ${brainFilter}
+            )`,
+      );
+    }
   }
   if (prepared.plan.highlight === "highlights") {
     parts.push(sql`(
@@ -1428,14 +1478,30 @@ function contentWatermark(prepared: PreparedSearch): SQL {
       parts.push(
         isAgent
           ? sql`(
-              select 'hp:' || count(*)::text
+              select 'hp:' || encode(
+                pg_catalog.sha256(
+                  pg_catalog.convert_to(
+                    coalesce(string_agg(distinct h.id::text, ',' order by h.id::text), ''),
+                    'utf8'
+                  )
+                ),
+                'hex'
+              )
               from public.highlights h
               where h.space_id = ${prepared.spaceId}::uuid
                 and h.deleted_at is null
                 and private.library_highlight_eligible(h.id, null, null, null, null)
             )`
           : sql`(
-              select 'hp:' || count(*)::text
+              select 'hp:' || encode(
+                pg_catalog.sha256(
+                  pg_catalog.convert_to(
+                    coalesce(string_agg(distinct h.id::text, ',' order by h.id::text), ''),
+                    'utf8'
+                  )
+                ),
+                'hex'
+              )
               from public.highlights h
               left join public.documents d
                 on d.space_id = h.space_id
@@ -1463,7 +1529,15 @@ function contentWatermark(prepared: PreparedSearch): SQL {
     )`);
     if (!readsDocuments && isAgent) {
       parts.push(sql`(
-        select 'hp:' || count(*)::text
+        select 'hp:' || encode(
+          pg_catalog.sha256(
+            pg_catalog.convert_to(
+              coalesce(string_agg(distinct c.highlight_id::text, ',' order by c.highlight_id::text), ''),
+              'utf8'
+            )
+          ),
+          'hex'
+        )
         from public.chunks c
         where c.space_id = ${prepared.spaceId}::uuid
           and c.highlight_id is not null

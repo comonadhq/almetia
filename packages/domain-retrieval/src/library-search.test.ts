@@ -1191,6 +1191,96 @@ describe("searchLibrary [control:library-search-keyset]", () => {
     }
   });
 
+  test("body-only cursor without documents:read invalidates when a Document crosses triage or brain eligibility", async () => {
+    const ai = recordingAi("ok");
+    const token = "bodyonlycursor88";
+    const docIds: string[] = [];
+    const projId = await insertProject(db, spaceId, "Body Only Cursor");
+    let bodyGrantId = "";
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const docId = await insertDocument(db, spaceId, {
+          title: `Body Only Doc ${i}`,
+          readingStatus: i === 0 ? "discarded" : "later",
+          brainStatus: "evergreen",
+        });
+        docIds.push(docId);
+        await addItem(db, spaceId, projId, { documentId: docId });
+        const body =
+          i === 0
+            ? `${token} ${token} ${token} restored body`
+            : `${token} regular body ${i}`;
+        await insertSnapshot(db, spaceId, docId, body);
+        await insertChunk(db, spaceId, {
+          documentId: docId,
+          chunkIndex: 0,
+          content: body,
+          embedding: vector({ 0: i === 0 ? 1 : 0.9 - i * 0.1 }),
+        });
+      }
+      bodyGrantId = await createGrant(
+        db,
+        spaceId,
+        ["brain:read", "source:read"],
+        [projId],
+      );
+
+      const agentReq = (): LibrarySearchRequest => ({
+        userId,
+        spaceId,
+        claims: agentClaims(userId, bodyGrantId),
+        scopes: ["brain:read", "source:read"],
+        query: token,
+        types: ["document"],
+        mode: "hybrid",
+        limit: 2,
+      });
+      const ownerBodyOnlyReq = (): LibrarySearchRequest => ({
+        userId,
+        spaceId,
+        scopes: ["brain:read", "source:read"],
+        query: token,
+        types: ["document"],
+        mode: "hybrid",
+        limit: 2,
+      });
+
+      const agentPage1 = await searchOk(db, agentReq(), ai);
+      const ownerPage1 = await searchOk(db, ownerBodyOnlyReq(), ai);
+      if (agentPage1.nextCursor === null || ownerPage1.nextCursor === null) {
+        throw new Error("Expected body-only cursors");
+      }
+
+      const restoredDoc = docIds[0] ?? "";
+      const swappedDoc = docIds[3] ?? "";
+      await db.client`update public.documents set reading_status = 'later' where id = ${restoredDoc}::uuid`;
+      await db.client`update public.documents set reading_status = 'discarded' where id = ${swappedDoc}::uuid`;
+
+      expect(
+        await staleReason(
+          db,
+          { ...agentReq(), cursor: agentPage1.nextCursor },
+          ai,
+        ),
+      ).toBe("fingerprint_mismatch");
+      expect(
+        await staleReason(
+          db,
+          { ...ownerBodyOnlyReq(), cursor: ownerPage1.nextCursor },
+          ai,
+        ),
+      ).toBe("fingerprint_mismatch");
+    } finally {
+      if (bodyGrantId !== "") {
+        await db.client`delete from public.agent_grants where id = ${bodyGrantId}::uuid`;
+      }
+      await db.client`delete from public.projects where id = ${projId}::uuid`;
+      for (const docId of docIds) {
+        await db.client`delete from public.documents where id = ${docId}::uuid`;
+      }
+    }
+  });
+
   test("explicit lexical mode never embeds and AI failure degrades hybrid to lexical", async () => {
     const lexicalAi = recordingAi("ok");
     await searchOk(db, { ...base(), limit: 3 }, lexicalAi);
