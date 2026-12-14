@@ -38,6 +38,7 @@ import { z } from "zod";
 import { LibrarySearchCursorStale, RetrievalError } from "./error";
 import {
   capBranchCandidates,
+  commonNegatedTerms,
   extractQueryPhraseClauses,
   extractQuotedPhrases,
   hasAnySlice,
@@ -45,6 +46,7 @@ import {
   LIBRARY_BRANCH_ENTITY_CAP,
   LIBRARY_EXACT_VECTOR_MAX,
   type LibraryEntityCandidate,
+  type LibraryNegatedTerm,
   type LibraryPhraseClause,
   type LibrarySlicePlan,
   normalizeSearchQuery,
@@ -871,17 +873,162 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
   return branches;
 }
 
+function latestSnapshotSql(spaceId: string, documentIdExpr: SQL): SQL {
+  return sql`(
+    select ds.markdown_content from public.document_snapshots ds
+    where ds.space_id = ${spaceId}::uuid and ds.document_id = ${documentIdExpr} and ds.deleted_at is null
+    order by ds.captured_at desc, ds.id desc
+    limit 1
+  )`;
+}
+
+function negatedChecks(
+  terms: readonly LibraryNegatedTerm[],
+  checkTerm: (term: LibraryNegatedTerm) => SQL,
+): SQL {
+  if (terms.length === 0) return sql`true`;
+  return sql`(${sql.join(terms.map(checkTerm), sql` and `)})`;
+}
+
+function docTitleNegation(
+  terms: readonly LibraryNegatedTerm[],
+  alias: "d" | "dt" | "dp",
+): SQL {
+  const titleCol =
+    alias === "d"
+      ? sql`d.title`
+      : alias === "dt"
+        ? sql`dt.title`
+        : sql`dp.title`;
+  const authorCol =
+    alias === "d"
+      ? sql`d.author`
+      : alias === "dt"
+        ? sql`dt.author`
+        : sql`dp.author`;
+  const tsvCol =
+    alias === "d"
+      ? sql`d.title_tsv`
+      : alias === "dt"
+        ? sql`dt.title_tsv`
+        : sql`dp.title_tsv`;
+  return negatedChecks(terms, (neg) => {
+    if (neg.phrase !== null) {
+      return sql`not ${phraseFound([titleCol, authorCol], neg.phrase)}`;
+    }
+    const negQ = clauseTsQuery(neg.query);
+    return sql`(numnode(${negQ}) = 0 or not (${tsvCol} @@ ${negQ}))`;
+  });
+}
+
+function docBodyNegation(
+  ctx: LibrarySliceContext,
+  terms: readonly LibraryNegatedTerm[],
+  documentIdExpr: SQL,
+): SQL {
+  const latestSnapshot = latestSnapshotSql(ctx.spaceId, documentIdExpr);
+  return negatedChecks(terms, (neg) => {
+    if (neg.phrase !== null) {
+      return sql`not ${phraseFound([latestSnapshot], neg.phrase)}`;
+    }
+    const negQ = clauseTsQuery(neg.query);
+    return sql`(numnode(${negQ}) = 0 or not exists (
+      select 1 from public.chunks cn
+      where cn.space_id = ${ctx.spaceId}::uuid
+        and cn.document_id = ${documentIdExpr}
+        and cn.highlight_id is null
+        and cn.note_id is null
+        and cn.deleted_at is null
+        and cn.tsv @@ ${negQ}
+    ))`;
+  });
+}
+
+function noteNegation(terms: readonly LibraryNegatedTerm[]): SQL {
+  const NOTE_PREFIX_CHARS = 48_000;
+  const NOTE_TAIL_START = 47_001;
+  const NOTE_TAIL_WINDOW = 40_000;
+  const NOTE_TAIL_STEP = 39_000;
+  const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
+  return negatedChecks(terms, (neg) => {
+    if (neg.phrase !== null) {
+      return sql`not ${phraseFound(noteFields, neg.phrase)}`;
+    }
+    const negQ = clauseTsQuery(neg.query);
+    return sql`(numnode(${negQ}) = 0 or (
+      not (n.search_tsv @@ ${negQ})
+      and (
+        char_length(n.body_markdown) <= ${NOTE_PREFIX_CHARS}
+        or not exists (
+          select 1
+          from generate_series(${NOTE_TAIL_START}, char_length(n.body_markdown), ${NOTE_TAIL_STEP}) as seg(pos)
+          where to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})) @@ ${negQ}
+        )
+      )
+    ))`;
+  });
+}
+
+function highlightNegation(
+  ctx: LibrarySliceContext,
+  terms: readonly LibraryNegatedTerm[],
+): SQL {
+  if (terms.length === 0) return sql`true`;
+  if (ctx.plan.highlight === "chunks") {
+    return negatedChecks(terms, (neg) => {
+      if (neg.phrase !== null) {
+        return sql`not ${phraseFound([sql`c.content`], neg.phrase)}`;
+      }
+      const negQ = clauseTsQuery(neg.query);
+      return sql`(numnode(${negQ}) = 0 or not (c.tsv @@ ${negQ}))`;
+    });
+  }
+  const hlFields = [
+    sql`h.text`,
+    sql`h.note`,
+    sql`h.chapter`,
+    sql`h.attributed_work`,
+    sql`h.attributed_to`,
+  ];
+  const ownCheck = negatedChecks(terms, (neg) => {
+    if (neg.phrase !== null) {
+      return sql`not ${phraseFound(hlFields, neg.phrase)}`;
+    }
+    const negQ = clauseTsQuery(neg.query);
+    return sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
+  });
+  if (!canReadParentTitles(ctx)) return ownCheck;
+  return sql`(${ownCheck} and (
+    h.document_id is null
+    or not exists (
+      select 1 from public.documents dp
+      where dp.space_id = h.space_id
+        and dp.id = h.document_id
+        and dp.deleted_at is null
+        and not ${docTitleNegation(terms, "dp")}
+    )
+  ))`;
+}
+
 export function libraryVectorSources(
   ctx: LibrarySliceContext,
 ): readonly LibraryVectorSource[] {
   const sources: LibraryVectorSource[] = [];
+  const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
+  const sharedNegated = commonNegatedTerms(clauses);
   if (ctx.plan.docTitle) {
+    const titleNeg =
+      sharedNegated.length === 0
+        ? sql``
+        : ctx.plan.docBody
+          ? sql` and ${docTitleNegation(sharedNegated, "d")} and ${docBodyNegation(ctx, sharedNegated, sql`d.id`)}`
+          : sql` and ${docTitleNegation(sharedNegated, "d")}`;
     sources.push({
       branch: "doc_title",
       kind: "document",
       matched: "title",
       from: sql`public.documents d`,
-      where: documentTitleWhere(ctx),
+      where: sql`${documentTitleWhere(ctx)}${titleNeg}`,
       entityId: sql`d.id`,
       chunkId: sql`null::uuid`,
       embedding: sql`d.title_embedding`,
@@ -889,12 +1036,24 @@ export function libraryVectorSources(
     });
   }
   if (ctx.plan.docBody) {
+    const bodyNeg =
+      sharedNegated.length === 0
+        ? sql``
+        : ctx.plan.docTitle
+          ? sql` and ${docBodyNegation(ctx, sharedNegated, sql`c.document_id`)} and not exists (
+              select 1 from public.documents dt
+              where dt.space_id = ${ctx.spaceId}::uuid
+                and dt.id = c.document_id
+                and dt.deleted_at is null
+                and not ${docTitleNegation(sharedNegated, "dt")}
+            )`
+          : sql` and ${docBodyNegation(ctx, sharedNegated, sql`c.document_id`)}`;
     sources.push({
       branch: "doc_body",
       kind: "document",
       matched: "body",
       from: documentBodyFrom(ctx),
-      where: documentBodyWhere(ctx),
+      where: sql`${documentBodyWhere(ctx)}${bodyNeg}`,
       entityId: sql`c.document_id`,
       chunkId: sql`c.id`,
       embedding: sql`c.embedding`,
@@ -902,12 +1061,16 @@ export function libraryVectorSources(
     });
   }
   if (ctx.plan.highlight !== null) {
+    const hlNeg =
+      sharedNegated.length === 0
+        ? sql``
+        : sql` and ${highlightNegation(ctx, sharedNegated)}`;
     sources.push({
       branch: "highlight",
       kind: "highlight",
       matched: "highlight",
       from: highlightChunkFrom(ctx),
-      where: highlightChunkWhere(ctx),
+      where: sql`${highlightChunkWhere(ctx)}${hlNeg}`,
       entityId: sql`c.highlight_id`,
       chunkId: sql`c.id`,
       embedding: sql`c.embedding`,
@@ -915,12 +1078,16 @@ export function libraryVectorSources(
     });
   }
   if (ctx.plan.note) {
+    const nNeg =
+      sharedNegated.length === 0
+        ? sql``
+        : sql` and ${noteNegation(sharedNegated)}`;
     sources.push({
       branch: "note",
       kind: "note",
       matched: "note",
       from: sql`public.chunks c join public.notes n on n.space_id = c.space_id and n.id = c.note_id`,
-      where: sql`c.space_id = ${ctx.spaceId}::uuid and c.note_id is not null and c.deleted_at is null and ${noteWhere(ctx, "c")}`,
+      where: sql`c.space_id = ${ctx.spaceId}::uuid and c.note_id is not null and c.deleted_at is null and ${noteWhere(ctx, "c")}${nNeg}`,
       entityId: sql`c.note_id`,
       chunkId: sql`c.id`,
       embedding: sql`c.embedding`,

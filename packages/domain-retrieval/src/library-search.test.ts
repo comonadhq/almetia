@@ -2482,6 +2482,144 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     }
   });
 
+  test("excludes negated terms and negated phrases from hybrid vector candidates while preserving source:read blindness", async () => {
+    const ai = recordingAi("ok");
+    const vec = vector({ 0: 1 });
+    const negTitleDoc = await insertDocument(db, spaceId, {
+      title: "Semantic Near Fendrixvec Title",
+      titleEmbedding: vec,
+    });
+    const negBodyDoc = await insertDocument(db, spaceId, {
+      title: "Semantic Clean Title With Banned Body",
+      titleEmbedding: vec,
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      negBodyDoc,
+      "Body carries fendrixvec term.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: negBodyDoc,
+      chunkIndex: 0,
+      content: "Body carries fendrixvec term.",
+      embedding: vec,
+    });
+    const negPhraseDoc = await insertDocument(db, spaceId, {
+      title: "Semantic Clean Title With Banned Phrase",
+      titleEmbedding: vec,
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      negPhraseDoc,
+      "Body carries banned vectorphrase verbatim.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: negPhraseDoc,
+      chunkIndex: 0,
+      content: "Body carries banned vectorphrase verbatim.",
+      embedding: vec,
+    });
+    const cleanDoc = await insertDocument(db, spaceId, {
+      title: "Semantic Clean Keeper",
+      titleEmbedding: vec,
+    });
+    const negHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "Highlight mentions fendrixvec token.",
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: negHl,
+      content: "Highlight mentions fendrixvec token.",
+      embedding: vec,
+    });
+    const cleanHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "Highlight remains clean semantic match.",
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: cleanHl,
+      content: "Highlight remains clean semantic match.",
+      embedding: vec,
+    });
+    const negNote = await insertNote(
+      db,
+      spaceId,
+      "Near Note Drop",
+      "near-note-drop-p26",
+      "Note mentions fendrixvec inside body.",
+    );
+    await insertChunk(db, spaceId, {
+      noteId: negNote,
+      content: "Near Note Drop\n\nNote mentions fendrixvec inside body.",
+      embedding: vec,
+    });
+    const cleanNote = await insertNote(
+      db,
+      spaceId,
+      "Near Note Keep",
+      "near-note-keep-p26",
+      "Note stays completely clean.",
+    );
+    await insertChunk(db, spaceId, {
+      noteId: cleanNote,
+      content: "Near Note Keep\n\nNote stays completely clean.",
+      embedding: vec,
+    });
+
+    try {
+      const termNeg = await searchOk(
+        db,
+        { ...request("zorvakvec -fendrixvec"), mode: "hybrid" },
+        ai,
+      );
+      expect(idsOf(termNeg, "document")).not.toContain(negTitleDoc);
+      expect(idsOf(termNeg, "document")).not.toContain(negBodyDoc);
+      expect(idsOf(termNeg, "document")).toContain(cleanDoc);
+      expect(idsOf(termNeg, "document")).toContain(negPhraseDoc);
+      expect(idsOf(termNeg, "highlight")).not.toContain(negHl);
+      expect(idsOf(termNeg, "highlight")).toContain(cleanHl);
+      expect(idsOf(termNeg, "note")).not.toContain(negNote);
+      expect(idsOf(termNeg, "note")).toContain(cleanNote);
+
+      const phraseNeg = await searchOk(
+        db,
+        {
+          ...request('zorvakvec -"banned vectorphrase"'),
+          mode: "hybrid",
+          types: ["document"],
+        },
+        ai,
+      );
+      expect(idsOf(phraseNeg, "document")).not.toContain(negPhraseDoc);
+      expect(idsOf(phraseNeg, "document")).toContain(cleanDoc);
+
+      const blindNoSource = await searchOk(
+        db,
+        {
+          userId,
+          spaceId,
+          scopes: ["documents:read"],
+          query: "zorvakvec -fendrixvec",
+          mode: "hybrid",
+          types: ["document"],
+          limit: 50,
+        },
+        ai,
+      );
+      expect(idsOf(blindNoSource, "document")).not.toContain(negTitleDoc);
+      expect(idsOf(blindNoSource, "document")).toContain(negBodyDoc);
+      expect(idsOf(blindNoSource, "document")).toContain(cleanDoc);
+    } finally {
+      await db.client`delete from public.highlights where id in (${negHl}::uuid, ${cleanHl}::uuid)`;
+      await db.client`delete from public.notes where id in (${negNote}::uuid, ${cleanNote}::uuid)`;
+      await db.client`delete from public.documents where id in (${negTitleDoc}::uuid, ${negBodyDoc}::uuid, ${negPhraseDoc}::uuid, ${cleanDoc}::uuid)`;
+    }
+  });
+
   test("degrades cleanly to lexical mode when query embedding times out", async () => {
     for (const behavior of ["hang", "hang-promise"] as const) {
       const ai = recordingAi(behavior);
