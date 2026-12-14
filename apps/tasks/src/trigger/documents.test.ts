@@ -2315,4 +2315,88 @@ describe("cache_url title_embedding and Snapshot chunk replacement [control:snap
       }
     }
   });
+
+  test("repairLegacyDocumentSnapshots repairs short multi-chunk Documents that lack chunk overlap", async () => {
+    const unitVec = Array.from({ length: 1536 }, (_, idx) =>
+      idx === 0 ? 1 : 0,
+    );
+    const p1 = `${"alpha ".repeat(160)}boundarylead`;
+    const p2 = `boundarytail ${"omega ".repeat(160)}`;
+    const twoParaMd = `${p1}\n\n${p2}`;
+    expect(twoParaMd.length).toBeLessThan(12_000);
+    const zeroOverlap = chunkMarkdown(twoParaMd, 1200, 0);
+    expect(zeroOverlap.length).toBe(2);
+    expect(zeroOverlap[1]?.anchor.charStart).toBeGreaterThanOrEqual(
+      zeroOverlap[0]?.anchor.charEnd ?? 0,
+    );
+
+    const [doc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Short Zero-Overlap Legacy Doc",
+        canonicalUrl: `https://example.com/zero-overlap-${randomUUID()}`,
+        fetchStatus: "ready",
+        readingStatus: "later",
+      })
+      .returning({ id: documents.id });
+    if (doc === undefined) throw new Error("Expected doc");
+
+    try {
+      await spaceDb.db.insert(documentSnapshots).values({
+        spaceId,
+        documentId: doc.id,
+        markdownContent: twoParaMd,
+        extractedWith: "defuddle",
+        contentHash: randomUUID(),
+      });
+      for (const chunk of zeroOverlap) {
+        await spaceDb.db.insert(chunks).values({
+          spaceId,
+          documentId: doc.id,
+          chunkIndex: chunk.chunkIndex,
+          content: chunk.content,
+          anchor: chunk.anchor,
+          embedding: unitVec,
+        });
+      }
+
+      const first = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId,
+        limit: 10,
+        aiLayer: FakeAiLayer,
+      });
+      expect(first.repairedDocumentIds).toContain(doc.id);
+
+      const repaired = await spaceDb.db
+        .select({
+          chunkIndex: chunks.chunkIndex,
+          content: chunks.content,
+          anchor: chunks.anchor,
+        })
+        .from(chunks)
+        .where(
+          and(
+            eq(chunks.documentId, doc.id),
+            isNull(chunks.highlightId),
+            isNull(chunks.noteId),
+            isNull(chunks.deletedAt),
+          ),
+        );
+      repaired.sort((a, b) => a.chunkIndex - b.chunkIndex);
+      expect(repaired.length).toBe(2);
+      expect(repaired[1]?.content).toContain("boundarylead\n\nboundarytail");
+
+      const second = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId,
+        limit: 10,
+        aiLayer: FakeAiLayer,
+      });
+      expect(second.scanned).toBe(0);
+      expect(second.repairedDocumentIds).toEqual([]);
+    } finally {
+      await spaceDb.client`delete from public.documents where id = ${doc.id}::uuid`;
+    }
+  });
 });

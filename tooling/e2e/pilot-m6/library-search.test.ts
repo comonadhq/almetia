@@ -70,7 +70,7 @@ function buildBoundaryCrossingMarkdown(): string {
     const body = filler.repeat(16).trim();
     return `Section ${String(idx + 1)}. ${body}`;
   });
-  const boundaryParagraph = `${"alpha ".repeat(264)}${BOUNDARY_PHRASE} ${"omega ".repeat(220)}`;
+  const boundaryParagraph = `${"alpha ".repeat(198)}${BOUNDARY_PHRASE} ${"omega ".repeat(220)}`;
   const tailParagraph = `Late chapter past twelve thousand characters containing ${LONG_BODY_PHRASE} and ${ALL_SHARED_TERM}.`;
   return [...leadParagraphs, boundaryParagraph, tailParagraph].join("\n\n");
 }
@@ -302,8 +302,8 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
     baseUrl = `http://127.0.0.1:${String(server.port)}`;
 
     const longMd = buildBoundaryCrossingMarkdown();
-    const zeroOverlapChunks = chunkMarkdown(longMd, 1600, 0);
-    const overlappedChunks = chunkMarkdown(longMd, 1600, 160);
+    const zeroOverlapChunks = chunkMarkdown(longMd, 1200, 0);
+    const overlappedChunks = chunkMarkdown(longMd);
     expect(
       zeroOverlapChunks.some((chunk) =>
         chunk.content.includes(BOUNDARY_PHRASE),

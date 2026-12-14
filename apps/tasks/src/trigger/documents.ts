@@ -1621,25 +1621,52 @@ export async function repairLegacyDocumentSnapshots(
               and ds.deleted_at is null
             order by ds.space_id, ds.document_id, ds.captured_at desc, ds.id desc
           ),
-          body_chunks as (
+          ordered_chunks as (
             select
               c.space_id,
               c.document_id,
-              count(*)::int as chunk_count,
-              coalesce(max(char_length(c.content)), 0)::int as max_chunk_len,
-              max(
+              char_length(c.content) as chunk_len,
+              case
+                when (c.anchor->>'charStart') ~ '^[0-9]+$' then (c.anchor->>'charStart')::int
+                else null
+              end as char_start,
+              case
+                when (c.anchor->>'charEnd') ~ '^[0-9]+$' then (c.anchor->>'charEnd')::int
+                else null
+              end as char_end,
+              lag(
                 case
                   when (c.anchor->>'charEnd') ~ '^[0-9]+$' then (c.anchor->>'charEnd')::int
                   else null
                 end
-              ) as max_char_end,
-              bool_or(c.embedding is null) as has_null_embedding
+              ) over (
+                partition by c.space_id, c.document_id
+                order by c.chunk_index asc, c.id asc
+              ) as prev_char_end,
+              c.embedding is null as is_null_embedding
             from public.chunks c
             where c.space_id = ${options.spaceId}::uuid
               and c.highlight_id is null
               and c.note_id is null
               and c.deleted_at is null
-            group by c.space_id, c.document_id
+          ),
+          body_chunks as (
+            select
+              oc.space_id,
+              oc.document_id,
+              count(*)::int as chunk_count,
+              coalesce(max(oc.chunk_len), 0)::int as max_chunk_len,
+              max(oc.char_end) as max_char_end,
+              bool_or(oc.is_null_embedding) as has_null_embedding,
+              bool_or(
+                oc.prev_char_end is not null
+                and (
+                  oc.char_start is null
+                  or (oc.char_start >= oc.prev_char_end and oc.char_start - oc.prev_char_end < 160)
+                )
+              ) as has_non_overlapping
+            from ordered_chunks oc
+            group by oc.space_id, oc.document_id
           )
           select
             ls.space_id::text as space_id,
@@ -1666,6 +1693,7 @@ export async function repairLegacyDocumentSnapshots(
             and (
               bc.chunk_count is null
               or bc.max_chunk_len > 1360
+              or bc.has_non_overlapping
               or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
               or bc.has_null_embedding
             )
@@ -1673,6 +1701,7 @@ export async function repairLegacyDocumentSnapshots(
             case
               when bc.chunk_count is null
                 or bc.max_chunk_len > 1360
+                or bc.has_non_overlapping
                 or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
               then 0
               else 1
@@ -1704,24 +1733,51 @@ export async function repairLegacyDocumentSnapshots(
             where ds.deleted_at is null
             order by ds.space_id, ds.document_id, ds.captured_at desc, ds.id desc
           ),
-          body_chunks as (
+          ordered_chunks as (
             select
               c.space_id,
               c.document_id,
-              count(*)::int as chunk_count,
-              coalesce(max(char_length(c.content)), 0)::int as max_chunk_len,
-              max(
+              char_length(c.content) as chunk_len,
+              case
+                when (c.anchor->>'charStart') ~ '^[0-9]+$' then (c.anchor->>'charStart')::int
+                else null
+              end as char_start,
+              case
+                when (c.anchor->>'charEnd') ~ '^[0-9]+$' then (c.anchor->>'charEnd')::int
+                else null
+              end as char_end,
+              lag(
                 case
                   when (c.anchor->>'charEnd') ~ '^[0-9]+$' then (c.anchor->>'charEnd')::int
                   else null
                 end
-              ) as max_char_end,
-              bool_or(c.embedding is null) as has_null_embedding
+              ) over (
+                partition by c.space_id, c.document_id
+                order by c.chunk_index asc, c.id asc
+              ) as prev_char_end,
+              c.embedding is null as is_null_embedding
             from public.chunks c
             where c.highlight_id is null
               and c.note_id is null
               and c.deleted_at is null
-            group by c.space_id, c.document_id
+          ),
+          body_chunks as (
+            select
+              oc.space_id,
+              oc.document_id,
+              count(*)::int as chunk_count,
+              coalesce(max(oc.chunk_len), 0)::int as max_chunk_len,
+              max(oc.char_end) as max_char_end,
+              bool_or(oc.is_null_embedding) as has_null_embedding,
+              bool_or(
+                oc.prev_char_end is not null
+                and (
+                  oc.char_start is null
+                  or (oc.char_start >= oc.prev_char_end and oc.char_start - oc.prev_char_end < 160)
+                )
+              ) as has_non_overlapping
+            from ordered_chunks oc
+            group by oc.space_id, oc.document_id
           )
           select
             ls.space_id::text as space_id,
@@ -1748,6 +1804,7 @@ export async function repairLegacyDocumentSnapshots(
             and (
               bc.chunk_count is null
               or bc.max_chunk_len > 1360
+              or bc.has_non_overlapping
               or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
               or bc.has_null_embedding
             )
@@ -1755,6 +1812,7 @@ export async function repairLegacyDocumentSnapshots(
             case
               when bc.chunk_count is null
                 or bc.max_chunk_len > 1360
+                or bc.has_non_overlapping
                 or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
               then 0
               else 1
