@@ -4,7 +4,6 @@ import {
   type AlmetiaDb,
   bootSpaceDb,
   captureEvents,
-  chunks,
   documentMedia,
   documentMediaLinks,
   documents,
@@ -24,6 +23,7 @@ import {
   claimSnapshotMediaRehost,
   createGuardedRenderedFallbackFromEnv,
   EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  embedDocumentTitleCandidates,
   extractHtmlImageUrls,
   extractMarkdownImageUrls,
   extractUrl,
@@ -33,11 +33,13 @@ import {
   makeDefaultWebFetchLayer,
   markSnapshotMediaRehostDispatched,
   type RehostStorageClient,
+  replaceDocumentSnapshotChunks,
   rewriteMarkdownImageUrls,
   sanitize,
   stageEmbeddedMediaForBatch,
   stripUnresolvedEmbeddedImagePlaceholders,
   TITLE_SOURCE_EXTRACTED,
+  titleEmbeddingUpdate,
   type WebFetchService,
 } from "@almetia/domain-ingestion";
 import {
@@ -284,6 +286,7 @@ type ClaimResult =
   | { readonly kind: "missing_url"; readonly attempts: number }
   | {
       readonly kind: "claimed";
+      readonly title: string;
       readonly author: string | null;
       readonly canonicalUrl: string;
       readonly attempts: number;
@@ -400,6 +403,7 @@ export async function executeCacheDocumentUrl(
           ),
         )
         .returning({
+          title: documents.title,
           author: documents.author,
           canonicalUrl: documents.canonicalUrl,
           fetchAttempts: documents.fetchAttempts,
@@ -409,6 +413,7 @@ export async function executeCacheDocumentUrl(
       if (claimed !== undefined && claimed.canonicalUrl !== null) {
         return {
           kind: "claimed",
+          title: claimed.title,
           author: claimed.author,
           canonicalUrl: claimed.canonicalUrl,
           attempts: claimed.fetchAttempts,
@@ -892,6 +897,14 @@ export async function executeCacheDocumentUrl(
     extractedChunks.map((chunk) => chunk.content),
     { aiLayer: deps.aiLayer },
   );
+  const expectedAuthor = claim.author ?? extracted.author;
+  const titleCandidates = await embedDocumentTitleCandidates(
+    (texts) => embedTextsWithFallback(texts, { aiLayer: deps.aiLayer }),
+    [
+      { title: extracted.title, author: expectedAuthor },
+      { title: claim.title, author: expectedAuthor },
+    ],
+  );
 
   const settledReady = await withSpaceTransaction<{
     readonly outcome: FetchSettled;
@@ -1043,11 +1056,17 @@ export async function executeCacheDocumentUrl(
       };
     }
 
+    const nextAuthor = currentDoc.author ?? extracted.author;
     const updatedRows = await tx
       .update(documents)
       .set({
         title: nextTitle,
-        author: currentDoc.author ?? extracted.author,
+        author: nextAuthor,
+        ...titleEmbeddingUpdate(
+          titleCandidates,
+          { title: currentDoc.title, author: currentDoc.author },
+          { title: nextTitle, author: nextAuthor },
+        ),
         fetchStatus: "ready",
         fetchError: null,
         ...(extracted.documentKind !== undefined
@@ -1210,42 +1229,13 @@ export async function executeCacheDocumentUrl(
         .onConflictDoNothing();
     }
 
-    await tx
-      .update(chunks)
-      .set({ deletedAt: new Date() })
-      .where(
-        and(
-          eq(chunks.spaceId, payload.spaceId),
-          eq(chunks.documentId, payload.documentId),
-          isNull(chunks.highlightId),
-          isNull(chunks.noteId),
-          isNull(chunks.deletedAt),
-        ),
-      );
-    if (extractedChunks.length > 0) {
-      const rowsToInsert = extractedChunks.map((chunk, index) => {
-        const vector = chunkEmbeddings[index];
-        return {
-          spaceId: payload.spaceId,
-          documentId: payload.documentId,
-          chunkIndex: chunk.chunkIndex,
-          content: chunk.content,
-          anchor: { ...chunk.anchor },
-          embedding:
-            vector !== undefined && vector.length === 1536 ? [...vector] : null,
-        };
-      });
-      const CHUNK_INSERT_BATCH_SIZE = 200;
-      for (
-        let start = 0;
-        start < rowsToInsert.length;
-        start += CHUNK_INSERT_BATCH_SIZE
-      ) {
-        await tx
-          .insert(chunks)
-          .values(rowsToInsert.slice(start, start + CHUNK_INSERT_BATCH_SIZE));
-      }
-    }
+    await replaceDocumentSnapshotChunks(tx, {
+      spaceId: payload.spaceId,
+      documentId: payload.documentId,
+      markdownContent: snapshotMarkdown,
+      chunks: extractedChunks,
+      embeddings: chunkEmbeddings,
+    });
 
     await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
       kind: "completed",

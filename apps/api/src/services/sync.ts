@@ -16,6 +16,14 @@ import {
   syncOps,
   withSpaceTransaction,
 } from "@almetia/db";
+import { embedTextsWithFallback } from "@almetia/domain-ai";
+import {
+  type DocumentTitleIdentity,
+  type EmbedTextsFn,
+  embedDocumentTitleCandidates,
+  type TitleEmbeddingCandidate,
+  titleEmbeddingFor,
+} from "@almetia/domain-ingestion";
 import { dispatchJob, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
 import { runPlainEffect } from "@almetia/runtime";
@@ -422,10 +430,32 @@ async function resetFailedDocInTx(
   return rows[0];
 }
 
+function captureCreateTitleIdentity(
+  op: Extract<SyncPushOp, { readonly kind: "capture.create" }>,
+  canonicalUrl: string,
+): DocumentTitleIdentity {
+  return { title: op.title ?? canonicalUrl, author: null };
+}
+
+async function embedCaptureCreateTitles(
+  embedTexts: EmbedTextsFn,
+  ops: readonly SyncPushOp[],
+): Promise<readonly TitleEmbeddingCandidate[]> {
+  const identities: DocumentTitleIdentity[] = [];
+  for (const op of ops) {
+    if (op.kind !== "capture.create") continue;
+    const canonicalUrl = tryCanonicalizeUrl(op.url);
+    if (canonicalUrl === null) continue;
+    identities.push(captureCreateTitleIdentity(op, canonicalUrl));
+  }
+  return embedDocumentTitleCandidates(embedTexts, identities);
+}
+
 async function executeCaptureCreateOp(
   sp: AlmetiaDb,
   spaceId: string,
   op: Extract<SyncPushOp, { readonly kind: "capture.create" }>,
+  titleCandidates: readonly TitleEmbeddingCandidate[],
 ): Promise<ExecutedPushOp> {
   const canonicalUrl = tryCanonicalizeUrl(op.url);
   if (canonicalUrl === null) {
@@ -619,12 +649,14 @@ async function executeCaptureCreateOp(
       doc = existingMatch;
     }
   } else {
+    const titleIdentity = captureCreateTitleIdentity(op, canonicalUrl);
     const insertedDocs = await sp
       .insert(documents)
       .values({
         spaceId,
         kind: "web",
-        title: op.title ?? canonicalUrl,
+        title: titleIdentity.title,
+        titleEmbedding: titleEmbeddingFor(titleCandidates, titleIdentity),
         canonicalUrl,
         readingStatus: op.readingStatus,
         brainStatus: "none",
@@ -717,6 +749,7 @@ async function executeOnePushOp(
   spaceId: string,
   op: SyncPushOp,
   batchEntityRevisions: ReadonlyMap<string, BatchEntityRevision>,
+  titleCandidates: readonly TitleEmbeddingCandidate[],
 ): Promise<ExecutedPushOp> {
   switch (op.kind) {
     case "project.create": {
@@ -2277,7 +2310,7 @@ async function executeOnePushOp(
     }
 
     case "capture.create":
-      return executeCaptureCreateOp(sp, spaceId, op);
+      return executeCaptureCreateOp(sp, spaceId, op, titleCandidates);
 
     default: {
       const exhaustive: never = op;
@@ -2351,8 +2384,13 @@ export async function pushSpaceOps(
   principal: SpacePrincipal,
   jobTransport: JobTransport,
   input: SyncPushInput,
+  options?: { readonly embedTexts?: EmbedTextsFn | undefined },
 ): Promise<SyncPushResult> {
   const pendingJobs: PendingCacheJob[] = [];
+  const titleCandidates = await embedCaptureCreateTitles(
+    options?.embedTexts ?? ((texts) => embedTextsWithFallback(texts)),
+    input.ops,
+  );
 
   const results = await withSpaceTransaction(
     spaceDb,
@@ -2431,6 +2469,7 @@ export async function pushSpaceOps(
               principal.spaceId,
               op,
               batchEntityRevisions,
+              titleCandidates,
             );
             const persisted = await sp
               .insert(syncOps)

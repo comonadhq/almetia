@@ -10,7 +10,6 @@ import {
 import {
   type AlmetiaDb,
   captureEvents,
-  chunks,
   documents,
   documentSnapshots,
   projectItems,
@@ -44,9 +43,14 @@ import {
   sanitizeMarkdown,
 } from "./extract";
 import {
+  type DocumentTitleIdentity,
   type EmbedTextsFn,
+  embedDocumentTitleCandidates,
   findDocumentByCanonicalUrl,
+  replaceDocumentSnapshotChunks,
+  titleEmbeddingFor,
   tryCanonicalizeUrl,
+  validEmbeddingOrNull,
 } from "./persist";
 
 export type FeedFetcherFn = (
@@ -57,7 +61,6 @@ export type FeedFetcherFn = (
 const MAX_POLL_ENTRIES_PER_RUN = 50;
 const SKIPPED_HASH_BYTES = 12;
 const CACHE_ACK_BATCH_SIZE = 200;
-const CHUNK_INSERT_BATCH_SIZE = 200;
 
 export function normalizeFeedUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -212,6 +215,15 @@ export function prepareFeedEntrySnapshotContent(entry: ParsedFeedEntry): {
   };
 }
 
+export function feedEntryDocumentTitle(
+  entry: Pick<ParsedFeedEntry, "title" | "author">,
+): DocumentTitleIdentity {
+  return {
+    title: entry.title.slice(0, 500),
+    author: entry.author ? entry.author.slice(0, 200) : null,
+  };
+}
+
 export interface MaterializeFeedEntryInput {
   readonly spaceId: string;
   readonly sourceId: string;
@@ -226,6 +238,7 @@ export interface MaterializeFeedEntryInput {
         readonly embedding: readonly number[] | null;
       }[]
     | undefined;
+  readonly titleEmbedding?: readonly number[] | null | undefined;
 }
 
 export type MaterializeFeedEntryResult =
@@ -351,6 +364,7 @@ export async function materializeFeedEntryDocumentInTx(
   const feedMediaUrls = shouldQueueCache ? extractedImageUrls.slice(0, 10) : [];
   const shouldQueueRehost = !shouldQueueCache && extractedImageUrls.length > 0;
 
+  const documentTitle = feedEntryDocumentTitle(input.entry);
   let created: { readonly id: string } | undefined;
   try {
     created = await tx.transaction(async (sp) => {
@@ -360,8 +374,9 @@ export async function materializeFeedEntryDocumentInTx(
           spaceId: input.spaceId,
           sourceId: input.sourceId,
           kind: "web",
-          title: input.entry.title.slice(0, 500),
-          author: input.entry.author ? input.entry.author.slice(0, 200) : null,
+          title: documentTitle.title,
+          author: documentTitle.author,
+          titleEmbedding: validEmbeddingOrNull(input.titleEmbedding),
           canonicalUrl,
           externalId,
           readingStatus: "inbox",
@@ -471,38 +486,13 @@ export async function materializeFeedEntryDocumentInTx(
       .returning({ id: documentSnapshots.id });
     createdSnapshotId = insertedSnap[0]?.id ?? null;
 
-    const chunkRows =
-      input.precomputedChunks !== undefined
-        ? input.precomputedChunks
-        : chunkMarkdown(cleanedMarkdown).map((chunk) => ({
-            chunkIndex: chunk.chunkIndex,
-            content: chunk.content,
-            anchor: chunk.anchor,
-            embedding: null,
-          }));
-
-    if (chunkRows.length > 0) {
-      const values = chunkRows.map((chunk) => ({
-        spaceId: input.spaceId,
-        documentId: created.id,
-        chunkIndex: chunk.chunkIndex,
-        content: chunk.content,
-        anchor: { ...chunk.anchor },
-        embedding:
-          chunk.embedding !== null && chunk.embedding.length === 1536
-            ? [...chunk.embedding]
-            : null,
-      }));
-      for (
-        let start = 0;
-        start < values.length;
-        start += CHUNK_INSERT_BATCH_SIZE
-      ) {
-        await tx
-          .insert(chunks)
-          .values(values.slice(start, start + CHUNK_INSERT_BATCH_SIZE));
-      }
-    }
+    await replaceDocumentSnapshotChunks(tx, {
+      spaceId: input.spaceId,
+      documentId: created.id,
+      markdownContent: cleanedMarkdown,
+      chunks: input.precomputedChunks,
+      embeddings: input.precomputedChunks?.map((chunk) => chunk.embedding),
+    });
   }
 
   if (input.activeProjectId !== null) {
@@ -577,6 +567,7 @@ export interface IngestFeedEntryWithCaptureInput {
   readonly activeProjectId: string | null;
   readonly resolvedToInbox: boolean;
   readonly precomputedChunks?: MaterializeFeedEntryInput["precomputedChunks"];
+  readonly titleEmbedding?: MaterializeFeedEntryInput["titleEmbedding"];
 }
 
 export interface IngestFeedEntryWithCaptureResult {
@@ -721,6 +712,7 @@ export async function ingestFeedEntryWithCaptureInTx(
     entry: input.entry,
     activeProjectId: input.activeProjectId,
     precomputedChunks: input.precomputedChunks,
+    titleEmbedding: input.titleEmbedding,
   });
 
   const summary = {
@@ -1445,6 +1437,13 @@ export async function pollFeedSourceCore(
     }
   }
 
+  const titleCandidates =
+    input.embedTexts !== undefined && selectedEntries.length > 0
+      ? await embedDocumentTitleCandidates(
+          input.embedTexts,
+          selectedEntries.map(feedEntryDocumentTitle),
+        )
+      : [];
   const precomputedByKey = new Map<
     string,
     NonNullable<MaterializeFeedEntryInput["precomputedChunks"]>
@@ -1642,6 +1641,10 @@ export async function pollFeedSourceCore(
           activeProjectId,
           resolvedToInbox,
           precomputedChunks: precomputedByKey.get(entry.entryKey),
+          titleEmbedding: titleEmbeddingFor(
+            titleCandidates,
+            feedEntryDocumentTitle(entry),
+          ),
         });
         if (result.status === "ingested") {
           entriesIngested += 1;

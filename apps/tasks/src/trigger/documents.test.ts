@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -12,10 +13,11 @@ import {
   documentMediaLinks,
   documents,
   documentSnapshots,
+  highlights,
   type SpaceDb,
   spaces,
 } from "@almetia/db";
-import { AiService, FakeAiLayer } from "@almetia/domain-ai";
+import { AiError, AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
   derivePlaceholderTitleFromUrl,
   extractMarkdownImageUrls,
@@ -1786,5 +1788,165 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
         rmSync(tmpOut, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe("cache_url title_embedding and Snapshot chunk replacement [control:snapshot-chunks-replace]", () => {
+  let spaceDb: SpaceDb;
+  const userId = randomUUID();
+  let spaceId = "";
+  const EXTRACTED_TITLE = "Embedding Extracted Title";
+  const pageHtml = `<!doctype html><html><head><title>${EXTRACTED_TITLE}</title></head><body><article><h1>${EXTRACTED_TITLE}</h1><p>${FIXTURE_PAGES[1]?.body ?? ""}</p></article></body></html>`;
+  const staticLayer = Layer.succeed(WebFetchService, {
+    fetchHtml: async () => pageHtml,
+  });
+  const failingEmbedAiLayer = Layer.effect(
+    AiService,
+    Effect.map(AiService, (base) => ({
+      ...base,
+      embedTexts: () =>
+        Effect.fail(
+          new AiError({ operation: "embed", message: "gateway down" }),
+        ),
+    })),
+  ).pipe(Layer.provide(FakeAiLayer));
+  const staleVector = Array.from({ length: 1536 }, () => 0.25);
+
+  async function seedPendingWithStaleVector(): Promise<string> {
+    const url = `https://fixtures.almetia.test/title-embed/${randomUUID()}`;
+    const [row] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: derivePlaceholderTitleFromUrl(url),
+        canonicalUrl: url,
+        fetchStatus: "pending",
+        metadata: { titleSource: "url_fallback" },
+        titleEmbedding: staleVector,
+      })
+      .returning({ id: documents.id });
+    if (row === undefined) throw new Error("Expected seeded Document");
+    return row.id;
+  }
+
+  async function readDocument(documentId: string) {
+    const [row] = await spaceDb.db
+      .select({
+        title: documents.title,
+        titleEmbedding: documents.titleEmbedding,
+      })
+      .from(documents)
+      .where(eq(documents.id, documentId));
+    return row;
+  }
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}::uuid, ${`tasks-title-embed-${userId}@almetia.test`})
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, userId));
+    const first = rows[0];
+    if (first === undefined) throw new Error("Expected Space for test user");
+    spaceId = first.id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    await spaceDb.close();
+  });
+
+  test("writes a fresh 1536-dim title_embedding for the extracted title", async () => {
+    const documentId = await seedPendingWithStaleVector();
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId },
+      { spaceDb, webFetchLayer: staticLayer, aiLayer: FakeAiLayer },
+    );
+
+    expect(settled.status).toBe("ready");
+    const after = await readDocument(documentId);
+    expect(after?.title).toBe(EXTRACTED_TITLE);
+    expect(after?.titleEmbedding).toHaveLength(1536);
+    expect(after?.titleEmbedding).not.toEqual(staleVector);
+  });
+
+  test("clears title_embedding to null when the title changes and embedTexts fails", async () => {
+    const documentId = await seedPendingWithStaleVector();
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId },
+      { spaceDb, webFetchLayer: staticLayer, aiLayer: failingEmbedAiLayer },
+    );
+
+    expect(settled.status).toBe("ready");
+    const after = await readDocument(documentId);
+    expect(after?.title).toBe(EXTRACTED_TITLE);
+    expect(after?.titleEmbedding).toBeNull();
+  });
+
+  test("retires superseded Snapshot body chunks and keeps Highlight chunks intact", async () => {
+    const documentId = await seedPendingWithStaleVector();
+    const [legacy] = await spaceDb.db
+      .insert(chunks)
+      .values({ spaceId, documentId, chunkIndex: 0, content: "old body" })
+      .returning({ id: chunks.id });
+    const [hl] = await spaceDb.db
+      .insert(highlights)
+      .values({
+        spaceId,
+        documentId,
+        text: "kept highlight",
+        contentHash: randomUUID(),
+      })
+      .returning({ id: highlights.id });
+    if (legacy === undefined || hl === undefined) {
+      throw new Error("Expected seeded chunk and Highlight");
+    }
+    const [hlChunk] = await spaceDb.db
+      .insert(chunks)
+      .values({
+        spaceId,
+        documentId,
+        highlightId: hl.id,
+        chunkIndex: 0,
+        content: "kept highlight",
+      })
+      .returning({ id: chunks.id });
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId },
+      { spaceDb, webFetchLayer: staticLayer, aiLayer: FakeAiLayer },
+    );
+
+    expect(settled.status).toBe("ready");
+    const rows = await spaceDb.db
+      .select({
+        id: chunks.id,
+        highlightId: chunks.highlightId,
+        content: chunks.content,
+        deletedAt: chunks.deletedAt,
+      })
+      .from(chunks)
+      .where(eq(chunks.documentId, documentId));
+    expect(rows.find((row) => row.id === legacy.id)?.deletedAt).not.toBeNull();
+    expect(rows.find((row) => row.id === hlChunk?.id)).toMatchObject({
+      content: "kept highlight",
+      deletedAt: null,
+    });
+    const activeBody = rows.filter(
+      (row) => row.highlightId === null && row.deletedAt === null,
+    );
+    expect(activeBody.length).toBeGreaterThan(0);
+    expect(
+      activeBody.some((row) =>
+        row.content.includes(FIXTURE_PAGES[1]?.body.slice(0, 40) ?? "missing"),
+      ),
+    ).toBe(true);
   });
 });

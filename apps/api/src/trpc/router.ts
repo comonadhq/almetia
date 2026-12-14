@@ -36,6 +36,7 @@ import {
 import {
   claimSnapshotMediaRehost,
   countExternalMediaCandidates,
+  embedDocumentTitleCandidates,
   finalizePersistedSnapshotMedia,
   markSnapshotMediaRehostDispatched,
   MAX_REHOST_ATTEMPTS,
@@ -44,6 +45,7 @@ import {
   type PersistedSnapshotMediaTarget,
   TITLE_SOURCE_URL_FALLBACK,
   TITLE_SOURCE_USER,
+  titleEmbeddingFor,
 } from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import {
@@ -200,6 +202,7 @@ import {
   createStandaloneHighlight,
   deleteDocumentConvertingHighlights,
   deleteHighlightById,
+  embedBatchTexts,
   embedQueryText,
   getDailyRecallQueue,
   type StandaloneHighlightOutcome,
@@ -2709,6 +2712,14 @@ export const appRouter = createTRPCRouter({
           | { readonly kind: "project_not_found" }
           | { readonly kind: "save_failed" };
 
+        const saveUrlTitle = {
+          title: input.title ?? canonicalUrl,
+          author: null,
+        };
+        const saveUrlTitleCandidates = await embedDocumentTitleCandidates(
+          (texts) => embedBatchTexts(texts),
+          [saveUrlTitle],
+        );
         let fenced: Awaited<
           ReturnType<
             typeof runFencedCaptureLinkMutation<SaveUrlLinked, SaveUrlNotLinked>
@@ -2768,7 +2779,11 @@ export const appRouter = createTRPCRouter({
                   .values({
                     spaceId: ctx.principal.spaceId,
                     kind: ytParsed.kind === "youtube_video" ? "video" : "web",
-                    title: input.title ?? canonicalUrl,
+                    title: saveUrlTitle.title,
+                    titleEmbedding: titleEmbeddingFor(
+                      saveUrlTitleCandidates,
+                      saveUrlTitle,
+                    ),
                     canonicalUrl,
                     readingStatus: input.readingStatus,
                     brainStatus: "none",

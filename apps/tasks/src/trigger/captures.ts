@@ -48,10 +48,15 @@ import {
   attachDocumentsToProjectInTx,
   buildEmailImportBatchWithAttachments,
   canonicalizeUrl,
+  chunkAndEmbedSnapshot,
   chunkMarkdown,
+  type DocumentTitleIdentity,
   type DownloadAttachmentBytesFn,
   EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+  type EmbedTextsFn,
+  embedDocumentTitleCandidates,
   extractHtml,
+  feedEntryDocumentTitle,
   type FetchEmailAttachmentsFn,
   fetchResendEmailAttachments,
   finalizePersistedSnapshotMedia,
@@ -66,8 +71,10 @@ import {
   parseResendEmailAttachmentList,
   type PersistedSnapshotMediaTarget,
   persistImportBatch,
+  planTelegramUrlDocuments,
   prepareFeedEntrySnapshotContent,
   type RehostStorageClient,
+  replaceDocumentSnapshotChunks,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
@@ -80,6 +87,8 @@ import {
   TITLE_SOURCE_EXTRACTED,
   TITLE_SOURCE_URL_FALLBACK,
   TITLE_SOURCE_USER,
+  titleEmbeddingFor,
+  titleEmbeddingUpdate,
 } from "@almetia/domain-ingestion";
 import {
   dispatchJobResult,
@@ -871,6 +880,49 @@ async function parseImportBatchFromCapture(
   }
 }
 
+function replayEmbedTexts(deps: CaptureReplayDeps): EmbedTextsFn {
+  return (texts) => embedTextsWithFallback(texts, { aiLayer: deps.aiLayer });
+}
+
+async function readCaptureDocumentTitleIdentity(
+  tx: AlmetiaDb,
+  spaceId: string,
+  resultDocumentId: string | null,
+  canonicalUrl: string,
+): Promise<DocumentTitleIdentity | null> {
+  const documentId =
+    resultDocumentId ??
+    (await findDocumentByCanonicalUrl(tx, spaceId, canonicalUrl))?.id ??
+    null;
+  if (documentId === null) return null;
+  const rows = await tx
+    .select({ title: documents.title, author: documents.author })
+    .from(documents)
+    .where(and(eq(documents.spaceId, spaceId), eq(documents.id, documentId)))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+function pageCaptureTitleIdentities(
+  extractedTitle: string,
+  extractedAuthor: string | null,
+  canonicalUrl: string,
+  existing: DocumentTitleIdentity | null,
+): readonly DocumentTitleIdentity[] {
+  const identities: DocumentTitleIdentity[] = [
+    { title: extractedTitle, author: extractedAuthor },
+    { title: canonicalUrl, author: extractedAuthor },
+  ];
+  if (existing !== null) {
+    const author = existing.author ?? extractedAuthor;
+    identities.push(
+      { title: existing.title, author },
+      { title: extractedTitle, author },
+    );
+  }
+  return identities;
+}
+
 async function executePageAsSeenCaptureReplay(
   payload: CaptureReplayPayload,
   loaded: typeof captureEvents.$inferSelect,
@@ -1138,6 +1190,27 @@ async function executePageAsSeenCaptureReplay(
     }
   }
 
+  const existingIdentity = await withSpaceTransaction(
+    deps.spaceDb,
+    { userId: ownerId, role: "authenticated" },
+    (tx) =>
+      readCaptureDocumentTitleIdentity(
+        tx,
+        payload.spaceId,
+        loaded.resultDocumentId,
+        canonicalUrl,
+      ),
+  );
+  const titleCandidates = await embedDocumentTitleCandidates(
+    replayEmbedTexts(deps),
+    pageCaptureTitleIdentities(
+      extracted.title,
+      extracted.author,
+      canonicalUrl,
+      existingIdentity,
+    ),
+  );
+
   const candidateMediaIds = Array.from(
     new Set<string>([...boundMediaIds, ...stagedEmbeddedMediaIds]),
   );
@@ -1191,6 +1264,10 @@ async function executePageAsSeenCaptureReplay(
           title: initialTitle,
           canonicalUrl,
           author: extracted.author,
+          titleEmbedding: titleEmbeddingFor(titleCandidates, {
+            title: initialTitle,
+            author: extracted.author,
+          }),
           readingStatus: clip.readingStatus,
           brainStatus: "none",
           fetchStatus: "ready",
@@ -1373,11 +1450,17 @@ async function executePageAsSeenCaptureReplay(
       delete nextMetadata.rehostDispatchPending;
     }
 
+    const nextAuthor = lockedDoc.author ?? extracted.author;
     await tx
       .update(documents)
       .set({
         title: nextTitle,
-        author: lockedDoc.author ?? extracted.author,
+        author: nextAuthor,
+        ...titleEmbeddingUpdate(
+          titleCandidates,
+          { title: lockedDoc.title, author: lockedDoc.author },
+          { title: nextTitle, author: nextAuthor },
+        ),
         fetchStatus: "ready",
         fetchError: null,
         wordCount: extracted.wordCount,
@@ -1419,43 +1502,15 @@ async function executePageAsSeenCaptureReplay(
         .onConflictDoNothing();
     }
 
-    await tx
-      .update(chunks)
-      .set({ deletedAt: new Date() })
-      .where(
-        and(
-          eq(chunks.spaceId, payload.spaceId),
-          eq(chunks.documentId, documentId),
-          isNull(chunks.highlightId),
-          isNull(chunks.noteId),
-          isNull(chunks.deletedAt),
-        ),
-      );
-
-    if (finalChunks.length > 0) {
-      const rowsToInsert = finalChunks.map((chunk) => {
-        const vector = embeddingByContent.get(chunk.content);
-        return {
-          spaceId: payload.spaceId,
-          documentId,
-          chunkIndex: chunk.chunkIndex,
-          content: chunk.content,
-          anchor: { ...chunk.anchor },
-          embedding:
-            vector !== undefined && vector.length === 1536 ? [...vector] : null,
-        };
-      });
-      const CHUNK_INSERT_BATCH_SIZE = 200;
-      for (
-        let start = 0;
-        start < rowsToInsert.length;
-        start += CHUNK_INSERT_BATCH_SIZE
-      ) {
-        await tx
-          .insert(chunks)
-          .values(rowsToInsert.slice(start, start + CHUNK_INSERT_BATCH_SIZE));
-      }
-    }
+    await replaceDocumentSnapshotChunks(tx, {
+      spaceId: payload.spaceId,
+      documentId,
+      markdownContent: snapshotMarkdown,
+      chunks: finalChunks,
+      embeddings: finalChunks.map((chunk) =>
+        embeddingByContent.get(chunk.content),
+      ),
+    });
 
     if (activeProjectId !== null) {
       await tx
@@ -1547,6 +1602,18 @@ async function executeImageCaptureReplay(
     parsed.title,
     normalizedCaption,
   );
+  const markdownContent = buildImageDocumentSnapshotMarkdown(
+    mediaId,
+    normalizedCaption,
+  );
+  const embedTexts = replayEmbedTexts(deps);
+  const titleCandidates = await embedDocumentTitleCandidates(embedTexts, [
+    { title: resolvedTitle, author: null },
+  ]);
+  const snapshotChunks = await chunkAndEmbedSnapshot(
+    embedTexts,
+    markdownContent,
+  );
   const completed = await withSpaceTransaction(
     deps.spaceDb,
     { userId: ownerId, role: "authenticated" },
@@ -1605,6 +1672,10 @@ async function executeImageCaptureReplay(
             spaceId: payload.spaceId,
             kind: "image",
             title: resolvedTitle,
+            titleEmbedding: titleEmbeddingFor(titleCandidates, {
+              title: resolvedTitle,
+              author: null,
+            }),
             canonicalUrl: null,
             readingStatus: parsed.readingStatus,
             brainStatus: "none",
@@ -1618,10 +1689,6 @@ async function executeImageCaptureReplay(
         documentId = createdDoc.id;
       }
 
-      const markdownContent = buildImageDocumentSnapshotMarkdown(
-        mediaId,
-        normalizedCaption,
-      );
       const contentHash = createHash("sha256")
         .update(markdownContent)
         .digest("hex");
@@ -1655,6 +1722,13 @@ async function executeImageCaptureReplay(
         }
         snapshotId = createdSnap.id;
       }
+      await replaceDocumentSnapshotChunks(tx, {
+        spaceId: payload.spaceId,
+        documentId,
+        markdownContent,
+        chunks: snapshotChunks.chunks,
+        embeddings: snapshotChunks.embeddings,
+      });
 
       await tx
         .insert(documentMediaLinks)
@@ -1806,6 +1880,11 @@ export async function executeCaptureReplay(
     ) {
       const clip = WebClipPayloadSchema.parse(loaded.payload);
       const canonicalUrl = canonicalizeUrl(clip.url);
+      const clipTitle = { title: clip.title ?? canonicalUrl, author: null };
+      const clipTitleCandidates = await embedDocumentTitleCandidates(
+        replayEmbedTexts(deps),
+        [clipTitle],
+      );
 
       const prepared = await withSpaceTransaction(
         deps.spaceDb,
@@ -1878,7 +1957,11 @@ export async function executeCaptureReplay(
               .values({
                 spaceId: payload.spaceId,
                 kind: "web",
-                title: clip.title ?? canonicalUrl,
+                title: clipTitle.title,
+                titleEmbedding: titleEmbeddingFor(
+                  clipTitleCandidates,
+                  clipTitle,
+                ),
                 canonicalUrl,
                 readingStatus: clip.readingStatus,
                 brainStatus: "none",
@@ -2907,6 +2990,10 @@ export async function executeCaptureReplay(
               { aiLayer: deps.aiLayer },
             )
           : [];
+      const rssTitleCandidates = await embedDocumentTitleCandidates(
+        replayEmbedTexts(deps),
+        [feedEntryDocumentTitle(rssEntry)],
+      );
       const precomputedChunks = rawChunks.map((chunk, idx) => {
         const vec = vectors[idx] ?? [];
         return {
@@ -2936,6 +3023,10 @@ export async function executeCaptureReplay(
             entry: rssEntry,
             activeProjectId,
             precomputedChunks,
+            titleEmbedding: titleEmbeddingFor(
+              rssTitleCandidates,
+              feedEntryDocumentTitle(rssEntry),
+            ),
           });
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
@@ -3007,6 +3098,10 @@ export async function executeCaptureReplay(
     if (provider === "telegram") {
       const tg = TelegramCapturePayloadSchema.parse(loaded.payload);
       if (tg.kind === "telegram_urls") {
+        const telegramTitleCandidates = await embedDocumentTitleCandidates(
+          replayEmbedTexts(deps),
+          planTelegramUrlDocuments(tg),
+        );
         const prepared = await withSpaceTransaction(
           deps.spaceDb,
           { userId: ownerId, role: "authenticated" },
@@ -3057,6 +3152,7 @@ export async function executeCaptureReplay(
               spaceId: payload.spaceId,
               payload: tg,
               activeProjectId,
+              titleEmbeddings: telegramTitleCandidates,
             });
             return {
               materialized,
