@@ -66,6 +66,7 @@ interface ProjectChoice {
 const storage: ShareKeyStore = {
   get: (key) => Storage.getItemSync("share:" + key) ?? undefined,
   set: (key, value) => Storage.setItemSync("share:" + key, value),
+  delete: (key) => Storage.removeItemSync("share:" + key),
 };
 
 interface ShareReceipt {
@@ -656,9 +657,21 @@ function useShareForm() {
       return;
     }
     setHeld(null);
+    const pendingFingerprint = draftFingerprint;
+    const pendingSpaceId = spaceId;
     const { shouldResetIntent } = guard.cancelDraft(
       intentFingerprintRef.current,
     );
+    if (pendingFingerprint !== null && pendingSpaceId !== null) {
+      void Crypto.digestStringAsync(
+        Crypto.CryptoDigestAlgorithm.SHA256,
+        pendingFingerprint,
+      )
+        .then((digest) => {
+          guard.clearPendingRecord(pendingSpaceId, digest);
+        })
+        .catch(() => undefined);
+    }
     setPendingResetFingerprint(null);
     setDraftFingerprint(null);
     setSelectedProjectId(null);

@@ -680,3 +680,85 @@ test("[criterion:CAP-4] [control:retry-space-lock] blocks a retry in another Spa
     start,
   );
 });
+
+test("[criterion:CAP-1] persists edited payload with durable key across crash before ack and mints a fresh key when re-sharing with different edits", () => {
+  const storage = new Map<string, string>();
+  let next = 0;
+  const mint = () => `op-${String(++next)}`;
+  const fp = buildShareIntentFingerprint({
+    text: "Spaced repetition builds durable memory",
+  });
+
+  const beforeCrash = createShareIntentGuard<{
+    readonly kind: "text";
+    readonly rawText: string;
+    readonly title: string;
+    readonly note: string;
+    readonly sourceUrl: string | null;
+    readonly projectId: string | null;
+  }>(storage);
+
+  const editedDraft = {
+    kind: "text" as const,
+    rawText: "Spaced repetition builds durable memory",
+    title: "Custom Edited Title",
+    note: "My edited annotation",
+    sourceUrl: null,
+    projectId: PROJECT_A,
+  };
+  const firstStart = beforeCrash.beginSubmit(fp, mint, editedDraft, SPACE_A);
+  expect(firstStart).toEqual({
+    ok: true,
+    idempotencyKey: "op-1",
+    payload: editedDraft,
+  });
+
+  const afterRestart = createShareIntentGuard<typeof editedDraft>(storage);
+  const uneditedHydrated = {
+    kind: "text" as const,
+    rawText: "Spaced repetition builds durable memory",
+    title: "",
+    note: "",
+    sourceUrl: null,
+    projectId: null,
+  };
+  const recovered = afterRestart.beginSubmit(
+    fp,
+    mint,
+    uneditedHydrated,
+    SPACE_A,
+  );
+  expect(recovered).toEqual({
+    ok: true,
+    idempotencyKey: "op-1",
+    payload: editedDraft,
+  });
+  afterRestart.finishSubmit("succeeded");
+
+  const reSharedDifferent = createShareIntentGuard<typeof editedDraft>(storage);
+  const secondEditedDraft = {
+    ...editedDraft,
+    title: "Second Title",
+    note: "Different annotation in same Project",
+  };
+  const secondStart = reSharedDifferent.beginSubmit(
+    fp,
+    mint,
+    secondEditedDraft,
+    SPACE_A,
+  );
+  expect(secondStart).toEqual({
+    ok: true,
+    idempotencyKey: "op-2",
+    payload: secondEditedDraft,
+  });
+  reSharedDifferent.finishSubmit("succeeded");
+
+  const exactReplay = createShareIntentGuard<typeof editedDraft>(storage);
+  const replayed = exactReplay.beginSubmit(fp, mint, editedDraft, SPACE_A);
+  expect(replayed).toEqual({
+    ok: true,
+    idempotencyKey: "op-1",
+    payload: editedDraft,
+  });
+});

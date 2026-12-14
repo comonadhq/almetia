@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { classifySharedText, parseBareHttpUrl } from "./share-classify";
 
 export interface ShareIntentImageFile {
@@ -183,6 +184,10 @@ export interface ShareIntentGuard<TPayload = unknown> {
   readonly cancelDraft: (currentIntentFingerprint?: string | null) => {
     readonly shouldResetIntent: boolean;
   };
+  readonly clearPendingRecord: (
+    spaceId: string,
+    storageFingerprint: string,
+  ) => void;
   readonly isInFlight: () => boolean;
   readonly hasPendingRetry: () => boolean;
 }
@@ -190,6 +195,125 @@ export interface ShareIntentGuard<TPayload = unknown> {
 export interface ShareKeyStore {
   readonly get: (key: string) => string | undefined;
   readonly set: (key: string, value: string) => void;
+  readonly delete?: (key: string) => void;
+}
+
+const StoredShareRecordSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    version: z.literal(1),
+    status: z.literal("pending"),
+    key: z.string().min(1),
+    payload: z.unknown(),
+    payloadSignature: z.string(),
+  }),
+  z.strictObject({
+    version: z.literal(1),
+    status: z.literal("succeeded"),
+    key: z.string().min(1),
+    payload: z.unknown(),
+    payloadSignature: z.string(),
+  }),
+  z.strictObject({
+    version: z.literal(1),
+    status: z.literal("cleared"),
+  }),
+]);
+
+type StoredShareRecord = z.infer<typeof StoredShareRecordSchema>;
+
+function toSerializablePayload(value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    return value.map(toSerializablePayload);
+  }
+  if (value !== null && typeof value === "object") {
+    const record: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = Reflect.get(value, key);
+      if (entry !== undefined) {
+        record[key] = toSerializablePayload(entry);
+      }
+    }
+    return record;
+  }
+  return value;
+}
+
+function readStoredShareRecord(
+  storage: ShareKeyStore,
+  storageKey: string,
+): StoredShareRecord | null {
+  const raw = storage.get(storageKey);
+  if (raw === undefined || raw.length === 0) {
+    return null;
+  }
+  try {
+    const decoded: unknown = JSON.parse(raw);
+    const parsed = StoredShareRecordSchema.safeParse(decoded);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearStoredShareRecord(
+  storage: ShareKeyStore,
+  storageKey: string,
+): void {
+  if (storage.delete !== undefined) {
+    storage.delete(storageKey);
+    return;
+  }
+  storage.set(
+    storageKey,
+    JSON.stringify({
+      version: 1,
+      status: "cleared",
+    } satisfies StoredShareRecord),
+  );
+}
+
+function extractProjectId(payload: unknown): string | null {
+  if (
+    typeof payload === "object" &&
+    payload !== null &&
+    "projectId" in payload &&
+    typeof payload.projectId === "string"
+  ) {
+    return payload.projectId;
+  }
+  return null;
+}
+
+function isCompatiblePayload<TPayload>(
+  stored: unknown,
+  template: TPayload,
+): stored is TPayload {
+  if (template === null) {
+    return stored === null;
+  }
+  if (typeof template !== "object") {
+    return typeof stored === typeof template;
+  }
+  if (Array.isArray(template)) {
+    return Array.isArray(stored);
+  }
+  if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
+    return false;
+  }
+  if ("kind" in template) {
+    if (Reflect.get(stored, "kind") !== Reflect.get(template, "kind")) {
+      return false;
+    }
+  }
+  for (const key of Object.keys(template)) {
+    if (Reflect.get(template, key) !== undefined && !(key in stored)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function createShareIntentGuard<TPayload = unknown>(
@@ -203,6 +327,9 @@ export function createShareIntentGuard<TPayload = unknown>(
     readonly spaceId: string | undefined;
     readonly key: string;
     readonly payload: TPayload;
+    readonly pendingStorageKey: string | null;
+    readonly completedStorageKey: string | null;
+    readonly payloadSignature: string;
   } | null = null;
 
   return {
@@ -244,24 +371,85 @@ export function createShareIntentGuard<TPayload = unknown>(
         return { ok: false, reason: "different_space" };
       }
       if (activeSubmit === null || activeSubmit.fingerprint !== fingerprint) {
-        const projectId =
-          typeof payload === "object" &&
-          payload !== null &&
-          "projectId" in payload &&
-          typeof payload.projectId === "string"
-            ? payload.projectId
-            : null;
-        const identity = JSON.stringify([
-          spaceId,
-          storageFingerprint,
-          projectId,
-        ]);
-        const existing =
-          fingerprint === null ? undefined : storage.get(identity);
-        const key = existing ?? mintKey();
-        if (fingerprint !== null && existing === undefined)
-          storage.set(identity, key);
-        activeSubmit = { fingerprint, spaceId, key, payload };
+        const serializableIncoming = toSerializablePayload(payload);
+        const incomingSignature = JSON.stringify(serializableIncoming);
+        const pendingStorageKey =
+          fingerprint === null
+            ? null
+            : JSON.stringify(["pending", spaceId, storageFingerprint]);
+        const pendingRecord =
+          pendingStorageKey === null
+            ? null
+            : readStoredShareRecord(storage, pendingStorageKey);
+
+        if (
+          pendingRecord !== null &&
+          pendingRecord.status === "pending" &&
+          isCompatiblePayload(pendingRecord.payload, payload)
+        ) {
+          const restoredPayload = pendingRecord.payload;
+          const restoredProjectId = extractProjectId(restoredPayload);
+          const completedStorageKey =
+            fingerprint === null
+              ? null
+              : JSON.stringify([
+                  spaceId,
+                  storageFingerprint,
+                  restoredProjectId,
+                  pendingRecord.payloadSignature,
+                ]);
+          activeSubmit = {
+            fingerprint,
+            spaceId,
+            key: pendingRecord.key,
+            payload: restoredPayload,
+            pendingStorageKey,
+            completedStorageKey,
+            payloadSignature: pendingRecord.payloadSignature,
+          };
+        } else {
+          const projectId = extractProjectId(payload);
+          const completedStorageKey =
+            fingerprint === null
+              ? null
+              : JSON.stringify([
+                  spaceId,
+                  storageFingerprint,
+                  projectId,
+                  incomingSignature,
+                ]);
+          const completedRecord =
+            completedStorageKey === null
+              ? null
+              : readStoredShareRecord(storage, completedStorageKey);
+          const key =
+            completedRecord !== null &&
+            completedRecord.status === "succeeded" &&
+            completedRecord.payloadSignature === incomingSignature
+              ? completedRecord.key
+              : mintKey();
+          if (pendingStorageKey !== null) {
+            storage.set(
+              pendingStorageKey,
+              JSON.stringify({
+                version: 1,
+                status: "pending",
+                key,
+                payload: serializableIncoming,
+                payloadSignature: incomingSignature,
+              } satisfies StoredShareRecord),
+            );
+          }
+          activeSubmit = {
+            fingerprint,
+            spaceId,
+            key,
+            payload,
+            pendingStorageKey,
+            completedStorageKey,
+            payloadSignature: incomingSignature,
+          };
+        }
       }
       inFlight = true;
       return {
@@ -280,13 +468,31 @@ export function createShareIntentGuard<TPayload = unknown>(
       };
     },
     finishSubmit(outcome, currentIntentFingerprint) {
-      const submittedFingerprint = activeSubmit?.fingerprint ?? null;
+      const submitted = activeSubmit;
+      const submittedFingerprint = submitted?.fingerprint ?? null;
       const appliesToCurrentIntent =
         currentIntentFingerprint === undefined ||
         currentIntentFingerprint === submittedFingerprint;
       inFlight = false;
       switch (outcome) {
         case "succeeded":
+          if (submitted !== null) {
+            if (submitted.pendingStorageKey !== null) {
+              clearStoredShareRecord(storage, submitted.pendingStorageKey);
+            }
+            if (submitted.completedStorageKey !== null) {
+              storage.set(
+                submitted.completedStorageKey,
+                JSON.stringify({
+                  version: 1,
+                  status: "succeeded",
+                  key: submitted.key,
+                  payload: toSerializablePayload(submitted.payload),
+                  payloadSignature: submitted.payloadSignature,
+                } satisfies StoredShareRecord),
+              );
+            }
+          }
           activeSubmit = null;
           return {
             shouldResetIntent: appliesToCurrentIntent,
@@ -295,6 +501,9 @@ export function createShareIntentGuard<TPayload = unknown>(
         case "failed_retryable":
           return { shouldResetIntent: false, appliesToCurrentIntent };
         case "failed_terminal":
+          if (submitted?.pendingStorageKey !== null && submitted !== null) {
+            clearStoredShareRecord(storage, submitted.pendingStorageKey);
+          }
           activeSubmit = null;
           return { shouldResetIntent: false, appliesToCurrentIntent };
         default: {
@@ -310,10 +519,22 @@ export function createShareIntentGuard<TPayload = unknown>(
         currentIntentFingerprint === undefined ||
         currentIntentFingerprint === null ||
         currentIntentFingerprint === activeFingerprint;
+      if (activeSubmit !== null && activeSubmit.pendingStorageKey !== null) {
+        clearStoredShareRecord(storage, activeSubmit.pendingStorageKey);
+      }
       inFlight = false;
       activeSubmit = null;
       lastHydratedFingerprint = null;
       return { shouldResetIntent };
+    },
+    clearPendingRecord(spaceId, storageFingerprint) {
+      if (inFlight || activeSubmit !== null) {
+        return;
+      }
+      clearStoredShareRecord(
+        storage,
+        JSON.stringify(["pending", spaceId, storageFingerprint]),
+      );
     },
     isInFlight() {
       return inFlight;
