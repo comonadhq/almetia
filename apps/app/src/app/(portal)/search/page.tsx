@@ -1,6 +1,14 @@
 "use client";
 
 import {
+  type BrainState,
+  DEFAULT_LIBRARY_READING_STATUSES,
+  type LibrarySearchEntityKind,
+  LibrarySearchEntityKindSchema,
+  type LibrarySearchMode,
+  type TriageState,
+} from "@almetia/schemas";
+import {
   Badge,
   Button,
   buttonVariants,
@@ -19,33 +27,163 @@ import {
   SelectTrigger,
   SelectValue,
   Skeleton,
+  Toggle,
+  ToggleGroup,
   toast,
 } from "@almetia/ui";
-import { BookText, Search, Sprout } from "lucide-react";
+import { BookText, Search } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import { buildDocumentReaderHref } from "@/components/document-list-card";
+import { useRouter, useSearchParams } from "next/navigation";
+import { type FormEvent, Suspense, useEffect, useRef, useState } from "react";
 import {
+  ApiClientError,
   createApiClient,
+  type LibrarySearchClientInput,
+  type LibrarySearchHitItem,
+  type LibrarySearchResponse,
   listProjects,
   type ProjectSummary,
-  type SearchHitItem,
-  searchBrain,
+  searchLibrary,
 } from "@/lib/api";
 import {
-  createLatestRequestGuard,
-  selectViewItems,
-  switchViewItems,
-  type ViewItems,
-} from "@/lib/latest-request";
-import { formatSourceLabel } from "@/lib/portal-m2";
+  LIBRARY_KIND_LABEL,
+  LIBRARY_MATCHED_IN_LABEL,
+  LIBRARY_SIGNAL_LABEL,
+  libraryHitHref,
+  libraryHitTitle,
+  SearchSnippet,
+} from "@/lib/search-snippet";
 
-function buildSearchViewKey(
-  trimmedQuery: string,
-  scope: "evergreen" | "all",
-  projectId: string,
-): string {
-  return `${trimmedQuery}::${scope}::${projectId}`;
+const PAGE_SIZE = 20;
+const ALL_PROJECTS = "all";
+
+const READING_SCOPES = {
+  default: {
+    label: "Inbox, Later, Archived",
+    statuses: DEFAULT_LIBRARY_READING_STATUSES,
+  },
+  inbox: { label: "Inbox only", statuses: ["inbox"] },
+  later: { label: "Later only", statuses: ["later"] },
+  archived: { label: "Archived only", statuses: ["archived"] },
+  discarded: {
+    label: "Include Discarded",
+    statuses: [...DEFAULT_LIBRARY_READING_STATUSES, "discarded"],
+  },
+} as const satisfies Record<
+  string,
+  { readonly label: string; readonly statuses: readonly TriageState[] }
+>;
+type ReadingScope = keyof typeof READING_SCOPES;
+
+const BRAIN_SCOPES = {
+  all: { label: "All Brain States", statuses: null },
+  evergreen: { label: "Evergreen", statuses: ["evergreen"] },
+  reference: { label: "Reference", statuses: ["reference"] },
+  none: { label: "Unread", statuses: ["none"] },
+} as const satisfies Record<
+  string,
+  {
+    readonly label: string;
+    readonly statuses: readonly BrainState[] | null;
+  }
+>;
+type BrainScope = keyof typeof BRAIN_SCOPES;
+
+const TYPE_LABEL = {
+  document: "Documents",
+  highlight: "Highlights",
+  note: "Notes",
+} as const satisfies Record<LibrarySearchEntityKind, string>;
+
+const READING_SCOPE_ITEMS = (
+  Object.keys(READING_SCOPES) satisfies string[]
+).flatMap((value) =>
+  isReadingScope(value) ? [{ value, label: READING_SCOPES[value].label }] : [],
+);
+const BRAIN_SCOPE_ITEMS = (
+  Object.keys(BRAIN_SCOPES) satisfies string[]
+).flatMap((value) =>
+  isBrainScope(value) ? [{ value, label: BRAIN_SCOPES[value].label }] : [],
+);
+
+function isReadingScope(value: unknown): value is ReadingScope {
+  return typeof value === "string" && Object.hasOwn(READING_SCOPES, value);
+}
+
+function isBrainScope(value: unknown): value is BrainScope {
+  return typeof value === "string" && Object.hasOwn(BRAIN_SCOPES, value);
+}
+
+function isSearchMode(value: unknown): value is LibrarySearchMode {
+  return value === "hybrid" || value === "lexical";
+}
+
+interface SearchFilters {
+  readonly types: readonly LibrarySearchEntityKind[];
+  readonly mode: LibrarySearchMode;
+  readonly projectId: string;
+  readonly readingScope: ReadingScope;
+  readonly brainScope: BrainScope;
+}
+
+const DEFAULT_FILTERS: SearchFilters = {
+  types: [],
+  mode: "hybrid",
+  projectId: ALL_PROJECTS,
+  readingScope: "default",
+  brainScope: "all",
+};
+
+function buildLibrarySearchInput(
+  query: string,
+  filters: SearchFilters,
+  cursor?: string,
+): LibrarySearchClientInput {
+  const brainStatuses = BRAIN_SCOPES[filters.brainScope].statuses;
+  return {
+    query,
+    mode: filters.mode,
+    readingStatuses: [...READING_SCOPES[filters.readingScope].statuses],
+    limit: PAGE_SIZE,
+    ...(filters.types.length > 0 ? { types: [...filters.types] } : {}),
+    ...(filters.projectId !== ALL_PROJECTS
+      ? { projectIds: [filters.projectId] }
+      : {}),
+    ...(brainStatuses !== null ? { brainStatuses: [...brainStatuses] } : {}),
+    ...(cursor !== undefined ? { cursor } : {}),
+  };
+}
+
+type SearchResults =
+  | { readonly status: "idle" }
+  | {
+      readonly status: "ready";
+      readonly key: string;
+      readonly response: LibrarySearchResponse;
+      readonly loadMoreError: string | null;
+    }
+  | {
+      readonly status: "error";
+      readonly key: string;
+      readonly message: string;
+    };
+
+function hitKey(hit: LibrarySearchHitItem): string {
+  return `${hit.kind}:${hit.id}`;
+}
+
+function appendUniqueHits(
+  current: readonly LibrarySearchHitItem[],
+  next: readonly LibrarySearchHitItem[],
+): LibrarySearchHitItem[] {
+  const seen = new Set(current.map(hitKey));
+  return [...current, ...next.filter((hit) => !seen.has(hitKey(hit)))];
+}
+
+function errorMessage(cause: unknown, fallback: string): string {
+  return cause instanceof Error && cause.message.length > 0
+    ? cause.message
+    : fallback;
 }
 
 function SearchResultsSkeleton() {
@@ -53,7 +191,7 @@ function SearchResultsSkeleton() {
     <div
       className="flex flex-col gap-3"
       aria-busy="true"
-      aria-label="Searching knowledge"
+      aria-label="Searching library"
     >
       <Card>
         <CardContent className="flex flex-col gap-2 pt-4">
@@ -72,124 +210,399 @@ function SearchResultsSkeleton() {
   );
 }
 
-function formatSearchSource(source: string): string {
-  const normalized = source.trim().toLowerCase();
-  if (normalized === "fts") return "Exact";
-  if (
-    normalized === "vector" ||
-    normalized === "semantic" ||
-    normalized === "pgvector"
-  ) {
-    return "Semantic";
-  }
-  if (normalized === "hybrid") return "Exact + Semantic";
-  return formatSourceLabel(source);
+function SearchHitCard({ hit }: { readonly hit: LibrarySearchHitItem }) {
+  return (
+    <Card>
+      <CardContent className="flex flex-col gap-2 pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Badge className="shrink-0">{LIBRARY_KIND_LABEL[hit.kind]}</Badge>
+            <Link
+              href={libraryHitHref(hit)}
+              className="truncate text-sm font-semibold text-foreground hover:underline"
+            >
+              {libraryHitTitle(hit)}
+            </Link>
+          </div>
+          <div className="flex gap-1">
+            {hit.sources.map((source) => (
+              <Badge key={source} variant="primary">
+                {LIBRARY_SIGNAL_LABEL[source]}
+              </Badge>
+            ))}
+          </div>
+        </div>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          <SearchSnippet snippet={hit.snippet} />
+        </p>
+        <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span>
+            Matched in{" "}
+            {hit.matchedIn
+              .map((place) => LIBRARY_MATCHED_IN_LABEL[place])
+              .join(", ")}
+          </span>
+          {hit.snippetMasked ? (
+            <Badge variant="default">Source text hidden</Badge>
+          ) : null}
+        </p>
+      </CardContent>
+    </Card>
+  );
 }
 
-export default function SearchPage() {
-  const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<"evergreen" | "all">("evergreen");
-  const [projectFilter, setProjectFilter] = useState<string>("all");
+const STALE_CURSOR_MESSAGE =
+  "These results changed since the last page. Run the search again to see fresh results.";
+
+function useProjectOptions(): readonly ProjectSummary[] {
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
-  const [activeSearchKey, setActiveSearchKey] = useState<string>("");
-  const [loadedHits, setLoadedHits] = useState<
-    ViewItems<string, SearchHitItem>
-  >({ view: "", items: [] });
-  const [searching, setSearching] = useState(false);
-  const [searched, setSearched] = useState(false);
-
-  const [searchGuard] = useState(() => createLatestRequestGuard<string>(""));
-
   useEffect(() => {
-    let active = true;
-    async function loadFilterProjects() {
-      try {
-        const client = createApiClient();
-        const res = await listProjects(client, { limit: 100 });
-        if (active) {
-          setProjects(res.projects);
-        }
-      } catch {
-        if (active) {
-          setProjects([]);
-        }
-      }
-    }
-    void loadFilterProjects();
-    return () => {
-      active = false;
-    };
+    const controller = new AbortController();
+    void listProjects(createApiClient(), { limit: 100 }).then(
+      (res) => {
+        if (!controller.signal.aborted) setProjects(res.projects);
+      },
+      () => {
+        if (!controller.signal.aborted) setProjects([]);
+      },
+    );
+    return () => controller.abort();
   }, []);
+  return projects;
+}
+
+type CurrentResults = Exclude<SearchResults, { readonly status: "idle" }>;
+
+function useLibrarySearch(
+  activeQuery: string,
+  filters: SearchFilters,
+  runCount: number,
+) {
+  const [results, setResults] = useState<SearchResults>({ status: "idle" });
+  const [loadingMoreKey, setLoadingMoreKey] = useState<string | null>(null);
+  const loadMoreRef = useRef<AbortController | null>(null);
+  const searchKey = JSON.stringify([activeQuery, filters, runCount]);
 
   useEffect(() => {
-    return () => {
-      searchGuard.invalidate();
-    };
-  }, [searchGuard]);
-
-  const executeSearch = useCallback(
-    async (
-      rawQuery: string,
-      nextScope: "evergreen" | "all",
-      nextProjectFilter: string,
-    ) => {
-      const trimmed = rawQuery.trim();
-      const viewKey = buildSearchViewKey(trimmed, nextScope, nextProjectFilter);
-      searchGuard.setActiveView(viewKey);
-      setActiveSearchKey(viewKey);
-      setLoadedHits((prev) => switchViewItems(prev, viewKey));
-
-      if (trimmed.length === 0) {
-        setSearching(false);
-        setSearched(false);
-        return;
-      }
-
-      const token = searchGuard.begin(viewKey);
-      if (!searchGuard.isCurrent(token, viewKey)) {
-        return;
-      }
-
-      setSearching(true);
-      try {
-        const client = createApiClient();
-        const res = await searchBrain(client, {
-          query: trimmed,
-          scope: nextScope,
-          ...(nextProjectFilter !== "all"
-            ? { projectId: nextProjectFilter }
-            : {}),
+    if (activeQuery.length === 0) return;
+    const controller = new AbortController();
+    void searchLibrary(
+      createApiClient(),
+      buildLibrarySearchInput(activeQuery, filters),
+      { signal: controller.signal },
+    ).then(
+      (response) => {
+        if (controller.signal.aborted) return;
+        setResults({
+          status: "ready",
+          key: searchKey,
+          response,
+          loadMoreError: null,
         });
-        if (searchGuard.isCurrent(token, viewKey)) {
-          setLoadedHits({ view: viewKey, items: res.hits });
-          setSearched(true);
-        }
-      } catch (err) {
-        if (searchGuard.isCurrent(token, viewKey)) {
-          toast.error(err instanceof Error ? err.message : "Search failed.");
-        }
-      } finally {
-        setSearching((prev) =>
-          searchGuard.isCurrent(token, viewKey) ? false : prev,
-        );
-      }
-    },
-    [searchGuard],
-  );
+      },
+      (cause: unknown) => {
+        if (controller.signal.aborted) return;
+        const message = errorMessage(cause, "Search failed.");
+        setResults({ status: "error", key: searchKey, message });
+        toast.error(message);
+      },
+    );
+    return () => {
+      controller.abort();
+      loadMoreRef.current?.abort();
+    };
+  }, [activeQuery, filters, searchKey]);
 
-  async function handleSearch(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    await executeSearch(query, scope, projectFilter);
+  const current: CurrentResults | null =
+    activeQuery.length > 0 &&
+    results.status !== "idle" &&
+    results.key === searchKey
+      ? results
+      : null;
+
+  async function loadMore() {
+    if (current?.status !== "ready") return;
+    const cursor = current.response.nextCursor;
+    if (cursor === null) return;
+    const key = current.key;
+    loadMoreRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreRef.current = controller;
+    setLoadingMoreKey(key);
+    try {
+      const page = await searchLibrary(
+        createApiClient(),
+        buildLibrarySearchInput(activeQuery, filters, cursor),
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      setResults((prev) =>
+        prev.status === "ready" &&
+        prev.key === key &&
+        prev.response.nextCursor === cursor
+          ? {
+              ...prev,
+              loadMoreError: null,
+              response: {
+                ...prev.response,
+                hits: appendUniqueHits(prev.response.hits, page.hits),
+                nextCursor: page.nextCursor,
+              },
+            }
+          : prev,
+      );
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      const message =
+        cause instanceof ApiClientError && cause.status === 400
+          ? STALE_CURSOR_MESSAGE
+          : errorMessage(cause, "Could not load more results.");
+      setResults((prev) =>
+        prev.status === "ready" && prev.key === key
+          ? { ...prev, loadMoreError: message }
+          : prev,
+      );
+    } finally {
+      if (loadMoreRef.current === controller) loadMoreRef.current = null;
+      setLoadingMoreKey((prev) => (prev === key ? null : prev));
+    }
   }
 
-  const hits = selectViewItems(loadedHits, activeSearchKey);
-  const projectFilterItems = [
-    { value: "all", label: "All Projects" },
-    ...projects.map((project) => ({
-      value: project.id,
-      label: project.name,
-    })),
+  return {
+    current,
+    searching: activeQuery.length > 0 && current === null,
+    loadingMore: loadingMoreKey === searchKey,
+    loadMore,
+  };
+}
+
+function FilterSelect<Value extends string>({
+  label,
+  items,
+  value,
+  accepts,
+  onChange,
+}: {
+  readonly label: string;
+  readonly items: readonly { readonly value: Value; readonly label: string }[];
+  readonly value: Value;
+  readonly accepts: (next: unknown) => next is Value;
+  readonly onChange: (next: Value) => void;
+}) {
+  return (
+    <Field>
+      <FieldLabel>{label}</FieldLabel>
+      <Select
+        items={[...items]}
+        value={value}
+        onValueChange={(next) => {
+          if (accepts(next)) onChange(next);
+        }}
+      >
+        <SelectTrigger>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {items.map((option) => (
+            <SelectItem key={option.value} value={option.value}>
+              {option.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
+  );
+}
+
+function SearchFiltersPanel({
+  filters,
+  projects,
+  onChange,
+}: {
+  readonly filters: SearchFilters;
+  readonly projects: readonly ProjectSummary[];
+  readonly onChange: (patch: Partial<SearchFilters>) => void;
+}) {
+  const projectItems = [
+    { value: ALL_PROJECTS, label: "All Projects" },
+    ...projects.map((project) => ({ value: project.id, label: project.name })),
   ];
+  const projectIds = new Set(projectItems.map((item) => item.value));
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <Field>
+        <FieldLabel>Search mode</FieldLabel>
+        <SegmentedControl
+          value={filters.mode}
+          onValueChange={(next) => {
+            if (isSearchMode(next)) onChange({ mode: next });
+          }}
+        >
+          <SegmentedControlIndicator />
+          <SegmentedControlItem value="hybrid">Hybrid</SegmentedControlItem>
+          <SegmentedControlItem value="lexical">Exact</SegmentedControlItem>
+        </SegmentedControl>
+      </Field>
+
+      <fieldset className="flex flex-col gap-1.5">
+        <legend className="mb-1.5 text-sm font-medium">Result types</legend>
+        <ToggleGroup
+          multiple
+          aria-label="Result types"
+          className="flex flex-wrap"
+          value={[...filters.types]}
+          onValueChange={(value) => {
+            const selected = new Set(value);
+            onChange({
+              types: LibrarySearchEntityKindSchema.options.filter((kind) =>
+                selected.has(kind),
+              ),
+            });
+          }}
+        >
+          {LibrarySearchEntityKindSchema.options.map((kind) => (
+            <Toggle key={kind} value={kind}>
+              {TYPE_LABEL[kind]}
+            </Toggle>
+          ))}
+        </ToggleGroup>
+      </fieldset>
+
+      <FilterSelect
+        label="Project filter"
+        items={projectItems}
+        value={filters.projectId}
+        accepts={(next): next is string =>
+          typeof next === "string" && projectIds.has(next)
+        }
+        onChange={(projectId) => onChange({ projectId })}
+      />
+      <FilterSelect
+        label="Reading status"
+        items={READING_SCOPE_ITEMS}
+        value={filters.readingScope}
+        accepts={isReadingScope}
+        onChange={(readingScope) => onChange({ readingScope })}
+      />
+      <FilterSelect
+        label="Brain status"
+        items={BRAIN_SCOPE_ITEMS}
+        value={filters.brainScope}
+        accepts={isBrainScope}
+        onChange={(brainScope) => onChange({ brainScope })}
+      />
+    </div>
+  );
+}
+
+function SearchResultsSection({
+  current,
+  searching,
+  loadingMore,
+  onLoadMore,
+  onRerun,
+}: {
+  readonly current: CurrentResults | null;
+  readonly searching: boolean;
+  readonly loadingMore: boolean;
+  readonly onLoadMore: () => void;
+  readonly onRerun: () => void;
+}) {
+  if (searching) return <SearchResultsSkeleton />;
+  if (current === null) return null;
+  if (current.status === "error") {
+    return (
+      <EmptyState
+        title="Search failed"
+        description={`${current.message} Check your connection and try again.`}
+      />
+    );
+  }
+  const { response, loadMoreError } = current;
+  if (response.hits.length === 0) {
+    return (
+      <EmptyState
+        title="No matching results"
+        description="Try another query, clear a filter, or include Discarded Documents."
+      />
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      <ul aria-label="Search results" className="flex flex-col gap-3">
+        {response.hits.map((hit) => (
+          <li key={hitKey(hit)}>
+            <SearchHitCard hit={hit} />
+          </li>
+        ))}
+      </ul>
+      {loadMoreError !== null ? (
+        <>
+          <p role="alert" className="text-sm text-destructive">
+            {loadMoreError}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            className="self-center"
+            onClick={onRerun}
+          >
+            Run again
+          </Button>
+        </>
+      ) : response.nextCursor !== null ? (
+        <Button
+          type="button"
+          variant="outline"
+          className="self-center"
+          disabled={loadingMore}
+          onClick={onLoadMore}
+        >
+          {loadingMore ? "Loading..." : "Load more"}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function SearchPageContent() {
+  const router = useRouter();
+  const urlQuery = useSearchParams().get("q") ?? "";
+  const [syncedUrlQuery, setSyncedUrlQuery] = useState(urlQuery);
+  const [query, setQuery] = useState(urlQuery);
+  const [activeQuery, setActiveQuery] = useState(() => urlQuery.trim());
+  const [filters, setFilters] = useState<SearchFilters>(DEFAULT_FILTERS);
+  const [runCount, setRunCount] = useState(0);
+  const projects = useProjectOptions();
+  const search = useLibrarySearch(activeQuery, filters, runCount);
+
+  if (urlQuery !== syncedUrlQuery) {
+    setSyncedUrlQuery(urlQuery);
+    setQuery(urlQuery);
+    setActiveQuery(urlQuery.trim());
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = query.trim();
+    if (trimmed === activeQuery) {
+      setRunCount((count) => count + 1);
+    } else {
+      setActiveQuery(trimmed);
+    }
+    if (trimmed !== urlQuery.trim()) {
+      router.push(
+        trimmed.length > 0
+          ? `/search?q=${encodeURIComponent(trimmed)}`
+          : "/search",
+      );
+    }
+  }
+
+  const degraded =
+    search.current?.status === "ready" &&
+    search.current.response.requestedMode === "hybrid" &&
+    search.current.response.effectiveMode === "lexical";
 
   return (
     <div className="flex flex-col gap-6">
@@ -199,8 +612,8 @@ export default function SearchPage() {
             Search
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Search across your Evergreen knowledge, Highlights, Documents,
-            Projects, and Notes.
+            Search Documents, Highlights, and Evergreen Notes across your
+            Projects.
           </p>
         </div>
         <Link
@@ -216,7 +629,8 @@ export default function SearchPage() {
         <Card>
           <CardContent className="flex flex-col gap-4 pt-5">
             <form
-              onSubmit={(event) => void handleSearch(event)}
+              role="search"
+              onSubmit={handleSubmit}
               className="flex flex-col gap-2 sm:flex-row sm:items-end"
             >
               <Field className="min-w-0 flex-1">
@@ -224,127 +638,50 @@ export default function SearchPage() {
                 <Input
                   value={query}
                   onValueChange={setQuery}
-                  placeholder="Search highlights, books, and evergreen notes..."
+                  placeholder="Search titles, passages, highlights, and notes..."
                 />
               </Field>
-              <Button type="submit" disabled={searching}>
+              <Button type="submit" disabled={search.searching}>
                 <Search className="size-4" aria-hidden="true" />
-                <span>{searching ? "Searching..." : "Search"}</span>
+                <span>{search.searching ? "Searching..." : "Search"}</span>
               </Button>
             </form>
-
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-              <Field>
-                <FieldLabel>Search scope</FieldLabel>
-                <SegmentedControl
-                  value={scope}
-                  onValueChange={(next) => {
-                    if (next === "evergreen" || next === "all") {
-                      setScope(next);
-                      void executeSearch(query, next, projectFilter);
-                    }
-                  }}
-                >
-                  <SegmentedControlIndicator />
-                  <SegmentedControlItem value="evergreen">
-                    <Sprout className="size-3.5" aria-hidden="true" />
-                    <span>Evergreen Only</span>
-                  </SegmentedControlItem>
-                  <SegmentedControlItem value="all">
-                    <span>Include Inbox &amp; Later</span>
-                  </SegmentedControlItem>
-                </SegmentedControl>
-              </Field>
-
-              <Field className="sm:w-56">
-                <FieldLabel>Project filter</FieldLabel>
-                <Select
-                  items={projectFilterItems}
-                  value={projectFilter}
-                  onValueChange={(next) => {
-                    if (typeof next === "string") {
-                      setProjectFilter(next);
-                      void executeSearch(query, scope, next);
-                    }
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {projectFilterItems.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-            </div>
+            <SearchFiltersPanel
+              filters={filters}
+              projects={projects}
+              onChange={(patch) =>
+                setFilters((prev) => ({ ...prev, ...patch }))
+              }
+            />
           </CardContent>
         </Card>
 
-        {searching ? (
-          <SearchResultsSkeleton />
-        ) : searched && hits.length === 0 ? (
-          <EmptyState
-            title="No matching passages"
-            description="Try another query, clear the Project filter, or widen scope to include unread Inbox and Later links."
-          />
-        ) : (
-          <ul className="flex flex-col gap-3">
-            {hits.map((hit) => (
-              <li key={hit.chunkId}>
-                <Card>
-                  <CardContent className="flex flex-col gap-2 pt-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      {hit.documentId !== null ? (
-                        <Link
-                          href={buildDocumentReaderHref(
-                            hit.documentId,
-                            "/search",
-                          )}
-                          className="text-sm font-semibold text-foreground hover:underline"
-                        >
-                          {hit.title ?? "Untitled Document"}
-                        </Link>
-                      ) : hit.highlightId !== null ? (
-                        <Link
-                          href={`/highlights?edit=${encodeURIComponent(hit.highlightId)}`}
-                          className="text-sm font-semibold text-foreground hover:underline"
-                        >
-                          {hit.title ?? "Standalone Highlight"}
-                        </Link>
-                      ) : hit.noteId !== null ? (
-                        <Link
-                          href={`/notes/${hit.noteId}`}
-                          className="text-sm font-semibold text-foreground hover:underline"
-                        >
-                          {hit.title ?? "Evergreen Note"}
-                        </Link>
-                      ) : (
-                        <p className="text-sm font-semibold text-foreground">
-                          {hit.title ?? "Untitled passage"}
-                        </p>
-                      )}
-                      <div className="flex gap-1">
-                        {hit.sources.map((src) => (
-                          <Badge key={src} variant="primary">
-                            {formatSearchSource(src)}
-                          </Badge>
-                        ))}
-                      </div>
-                    </div>
-                    <p className="text-sm leading-relaxed text-muted-foreground">
-                      {hit.content}
-                    </p>
-                  </CardContent>
-                </Card>
-              </li>
-            ))}
-          </ul>
-        )}
+        {degraded ? (
+          <p
+            role="status"
+            className="rounded-material-base border border-border px-3 py-2 text-sm text-muted-foreground"
+          >
+            Semantic search is unavailable right now. Showing exact matches
+            only.
+          </p>
+        ) : null}
+
+        <SearchResultsSection
+          current={search.current}
+          searching={search.searching}
+          loadingMore={search.loadingMore}
+          onLoadMore={() => void search.loadMore()}
+          onRerun={() => setRunCount((count) => count + 1)}
+        />
       </section>
     </div>
+  );
+}
+
+export default function SearchPage() {
+  return (
+    <Suspense fallback={<SearchResultsSkeleton />}>
+      <SearchPageContent />
+    </Suspense>
   );
 }

@@ -24,7 +24,7 @@ import {
   loadProjectDetail,
   removeProjectItems,
   saveUrl,
-  searchBrain,
+  searchLibrary,
   triageDocument,
   updateProject,
   updateStandaloneHighlight,
@@ -319,15 +319,15 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
       todayRecall.cards.length,
     );
 
-    const scopedSearch = await searchBrain(client, {
+    const scopedSearch = await searchLibrary(client, {
       query: "practical craft",
-      scope: "evergreen",
-      projectId: projectB.project.id,
+      brainStatuses: ["evergreen"],
+      projectIds: [projectB.project.id],
     });
     expect(scopedSearch.hits.length).toBeGreaterThanOrEqual(1);
     expect(
       scopedSearch.hits.every(
-        (hit) => hit.highlightId !== standalone.highlight.id,
+        (hit) => hit.kind !== "highlight" || hit.id !== standalone.highlight.id,
       ),
     ).toBe(true);
 

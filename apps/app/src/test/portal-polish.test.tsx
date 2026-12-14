@@ -106,6 +106,7 @@ afterEach(() => {
   testNavigation.params = {};
   testNavigation.pathname = "/";
   testNavigation.pushed = [];
+  testNavigation.searchParams = new URLSearchParams();
   window.history.replaceState(null, "", "/");
 });
 
@@ -597,20 +598,31 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
       }
-      if (url.includes("/trpc/brain.search")) {
+      if (url.includes("/trpc/library.search")) {
         return trpcOk({
           query: "recall",
-          scope: "evergreen",
+          requestedMode: "hybrid",
+          effectiveMode: "hybrid",
+          nextCursor: null,
           hits: [
             {
-              chunkId: "chunk-1",
-              documentId: "30000000-0000-4000-8000-000000000099",
-              highlightId: null,
-              noteId: null,
+              kind: "document",
+              id: "30000000-0000-4000-8000-000000000099",
               title: "Active Recall Notes",
-              content: "Semantic retrieval hit.",
+              snippet: "Retrieval <mark>recall</mark> hit.",
+              snippetMasked: false,
+              matchedIn: ["title", "body"],
+              sources: ["vector", "fts"],
               score: 0.91,
-              sources: ["pgvector", "fts"],
+              appUrl: null,
+              citation: {
+                kind: "document",
+                documentId: "30000000-0000-4000-8000-000000000099",
+                title: "Active Recall Notes",
+                author: null,
+                canonicalUrl: null,
+                projectIds: [],
+              },
             },
           ],
         });
@@ -629,8 +641,9 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     expect(searchRender.container.textContent?.toLowerCase()).not.toContain(
       "pgvector",
     );
-    expect(screen.getByText("Semantic")).toBeTruthy();
-    expect(screen.getByText("Exact")).toBeTruthy();
+    const searchResults = screen.getByRole("list", { name: "Search results" });
+    expect(within(searchResults).getByText("Semantic")).toBeTruthy();
+    expect(within(searchResults).getByText("Exact")).toBeTruthy();
     assertValidHeadingHierarchy(searchRender.container);
     searchRender.unmount();
 

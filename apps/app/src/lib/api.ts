@@ -57,6 +57,10 @@ import {
   type InboxRoutingItemSuggestions,
   type ItemSubject,
   type KnowledgeEntityType,
+  type LibrarySearchHit,
+  type LibrarySearchInput,
+  type LibrarySearchOutput,
+  LibrarySearchOutputSchema,
   type LearningBulkPauseProjectInput,
   type LearningEnrolmentStatus,
   LearningEnrolmentStatusSchema,
@@ -444,24 +448,8 @@ export const RecallQueueResponseSchema = z.object({
 });
 export type RecallQueueResponse = z.infer<typeof RecallQueueResponseSchema>;
 
-export const SearchHitItemSchema = z.object({
-  chunkId: z.string(),
-  documentId: z.string().nullable(),
-  highlightId: z.string().nullable(),
-  noteId: z.string().nullable(),
-  title: z.string().nullable(),
-  content: z.string(),
-  score: z.number(),
-  sources: z.array(z.string()),
-});
-export type SearchHitItem = z.infer<typeof SearchHitItemSchema>;
-
-export const BrainSearchResponseSchema = z.object({
-  query: z.string(),
-  scope: z.enum(["evergreen", "all"]),
-  hits: z.array(SearchHitItemSchema),
-});
-export type BrainSearchResponse = z.infer<typeof BrainSearchResponseSchema>;
+export type LibrarySearchHitItem = LibrarySearchHit;
+export type LibrarySearchResponse = LibrarySearchOutput;
 
 export const NoteItemSchema = z.object({
   id: z.string(),
@@ -1269,26 +1257,31 @@ export function upgradeRecallCard(
   );
 }
 
-export function searchBrain(
+export type LibrarySearchClientInput = Pick<
+  LibrarySearchInput,
+  | "query"
+  | "types"
+  | "projectIds"
+  | "brainStatuses"
+  | "highlightOrigin"
+  | "highlightProvenance"
+  | "cursor"
+> &
+  Partial<Pick<LibrarySearchInput, "mode" | "readingStatuses" | "limit">>;
+
+export function searchLibrary(
   client: AlmetiaApiClient,
-  input: {
-    readonly query: string;
-    readonly scope: "evergreen" | "all";
-    readonly projectId?: string;
-    readonly limit?: number;
-  },
-): Promise<BrainSearchResponse> {
+  input: LibrarySearchClientInput,
+  options?: { readonly signal?: AbortSignal | undefined },
+): Promise<LibrarySearchOutput> {
+  const signal = options?.signal;
   return runTrpc(
     () =>
-      client.trpc.brain.search.query({
-        query: input.query,
-        scope: input.scope,
-        ...(input.projectId !== undefined
-          ? { projectId: input.projectId }
-          : {}),
-        limit: input.limit ?? 12,
-      }),
-    BrainSearchResponseSchema,
+      client.trpc.library.search.query(
+        input,
+        signal !== undefined ? { signal } : undefined,
+      ),
+    LibrarySearchOutputSchema,
   );
 }
 

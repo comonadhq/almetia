@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { encodeLibrarySearchCursor } from "@almetia/schemas";
 import superjson from "superjson";
 import { z } from "zod";
 import {
@@ -25,7 +26,7 @@ import {
   retryDocumentCache,
   revokeApiToken,
   rotateSpaceInboxSlug,
-  searchBrain,
+  searchLibrary,
   submitRecallReview,
   updateProject,
   updateStandaloneHighlight,
@@ -121,7 +122,13 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
             ],
           });
         }
-        return trpcOkResponse({ query: "metis", scope: "evergreen", hits: [] });
+        return trpcOkResponse({
+          query: "metis",
+          requestedMode: "hybrid",
+          effectiveMode: "hybrid",
+          hits: [],
+          nextCursor: null,
+        });
       },
     });
 
@@ -129,24 +136,17 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
     expect(queue.documents.length).toBe(1);
     expect(queue.documents[0]?.title).toBe("On Metis");
 
-    const search = await searchBrain(client, {
-      query: "metis",
-      scope: "evergreen",
-    });
-    expect(search.scope).toBe("evergreen");
+    const search = await searchLibrary(client, { query: "metis" });
+    expect(search.effectiveMode).toBe("hybrid");
     expect(calls[0]?.auth).toBe("Bearer alm_pat_test_123");
     expect(
       calls[0]?.url.startsWith("http://127.0.0.1:3602/trpc/documents.list"),
     ).toBe(true);
     expect(calls[0]?.input).toEqual({ readingStatus: "inbox" });
     expect(
-      calls[1]?.url.startsWith("http://127.0.0.1:3602/trpc/brain.search"),
+      calls[1]?.url.startsWith("http://127.0.0.1:3602/trpc/library.search"),
     ).toBe(true);
-    expect(calls[1]?.input).toEqual({
-      query: "metis",
-      scope: "evergreen",
-      limit: 12,
-    });
+    expect(calls[1]?.input).toEqual({ query: "metis" });
     for (const call of calls) {
       expect(call.url).not.toContain("/v1/");
     }
@@ -696,24 +696,74 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
     expect(listed.highlights[0]?.attributedTo).toBe("Seneca");
   });
 
-  test("forwards projectId to brain.search and parses nullable related highlights and document deletion", async () => {
+  test("searchLibrary forwards filters, mode, cursor, and AbortSignal to library.search and parses LibrarySearchOutput; related highlights and document deletion stay nullable", async () => {
     const projectId = "66666666-6666-4666-8666-666666666666";
     const documentId = "77777777-7777-4777-8777-777777777777";
+    const highlightId = "88888888-8888-4888-8888-888888888888";
+    const cursor = encodeLibrarySearchCursor({
+      version: 1,
+      fingerprint: "fp-1",
+      effectiveMode: "lexical",
+      score: 0.5,
+      kind: "highlight",
+      id: highlightId,
+    });
+    const controller = new AbortController();
+    const signals: (AbortSignal | null | undefined)[] = [];
     const client = createApiClient({
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async (url, init) => {
-        if (url.includes("/trpc/brain.search")) {
+        if (url.includes("/trpc/library.search")) {
+          signals.push(init?.signal);
           expect(readTrpcInput(url, init)).toEqual({
             query: "metis",
-            scope: "evergreen",
-            projectId,
-            limit: 12,
+            mode: "lexical",
+            types: ["document", "highlight"],
+            projectIds: [projectId],
+            readingStatuses: ["inbox", "later", "archived", "discarded"],
+            brainStatuses: ["evergreen"],
+            highlightOrigin: "standalone",
+            highlightProvenance: "verified",
+            limit: 10,
+            cursor,
           });
           return trpcOkResponse({
             query: "metis",
-            scope: "evergreen",
-            hits: [],
+            requestedMode: "lexical",
+            effectiveMode: "lexical",
+            hits: [
+              {
+                kind: "highlight",
+                id: highlightId,
+                title: null,
+                snippet: "<mark>metis</mark> is cunning intelligence",
+                snippetMasked: false,
+                matchedIn: ["highlight"],
+                sources: ["fts"],
+                score: 0.42,
+                appUrl: null,
+                citation: {
+                  kind: "highlight",
+                  highlightId,
+                  documentId: null,
+                  documentTitle: null,
+                  documentAuthor: null,
+                  canonicalUrl: null,
+                  locationStart: null,
+                  locationEnd: null,
+                  chapter: null,
+                  anchor: null,
+                  provenance: "verified",
+                  attributedTo: null,
+                  attributedWork: null,
+                  attributedUrl: null,
+                  attributedLocator: null,
+                  projectIds: [projectId],
+                },
+              },
+            ],
+            nextCursor: null,
           });
         }
         if (url.includes("/trpc/brain.relatedHighlights")) {
@@ -747,12 +797,45 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
       },
     });
 
-    const searched = await searchBrain(client, {
-      query: "metis",
-      scope: "evergreen",
-      projectId,
-    });
-    expect(searched.hits).toEqual([]);
+    const searched = await searchLibrary(
+      client,
+      {
+        query: "metis",
+        mode: "lexical",
+        types: ["document", "highlight"],
+        projectIds: [projectId],
+        readingStatuses: ["inbox", "later", "archived", "discarded"],
+        brainStatuses: ["evergreen"],
+        highlightOrigin: "standalone",
+        highlightProvenance: "verified",
+        limit: 10,
+        cursor,
+      },
+      { signal: controller.signal },
+    );
+    expect(signals).toEqual([controller.signal]);
+    expect(searched.hits.map((hit) => [hit.kind, hit.id, hit.snippet])).toEqual(
+      [
+        [
+          "highlight",
+          highlightId,
+          "<mark>metis</mark> is cunning intelligence",
+        ],
+      ],
+    );
+    expect(searched.nextCursor).toBeNull();
+
+    await expect(
+      searchLibrary(
+        createApiClient({
+          baseUrl: "https://api.almetia.com",
+          token: "jwt-test",
+          fetchFn: async () =>
+            trpcOkResponse({ query: "metis", scope: "evergreen", hits: [] }),
+        }),
+        { query: "metis" },
+      ),
+    ).rejects.toBeInstanceOf(z.ZodError);
 
     const related = await fetchRelatedHighlights(client, { documentId });
     expect(related.related[0]?.documentId).toBeNull();

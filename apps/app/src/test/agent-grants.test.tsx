@@ -1,5 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { cleanup, render, screen, trpcOk, userEvent, waitFor } from "./setup";
+import {
+  cleanup,
+  readTrpcInput,
+  render,
+  screen,
+  trpcOk,
+  userEvent,
+  waitFor,
+} from "./setup";
 
 const { AgentGrantsManager } =
   await import("../components/settings/agent-grants-manager");
@@ -50,7 +58,7 @@ afterEach(() => {
 
 function mockDoors() {
   const requested: string[] = [];
-  globalThis.fetch = (async (input) => {
+  globalThis.fetch = (async (input, init) => {
     const url = new URL(String(input));
     requested.push(url.pathname);
     switch (url.pathname) {
@@ -72,16 +80,29 @@ function mockDoors() {
             },
           ],
         });
-      case "/trpc/grants.preview":
+      case "/trpc/grants.preview": {
+        const previewInput = readTrpcInput(String(input), init);
+        const operations =
+          typeof previewInput === "object" &&
+          previewInput !== null &&
+          "operations" in previewInput &&
+          Array.isArray(previewInput.operations)
+            ? previewInput.operations
+            : [];
+        const sourceRead = operations.includes("source:read");
         return trpcOk({
           projectCount: 0,
           documentCount: 3,
           highlightCount: 0,
           noteCount: 0,
           recallCardCount: 0,
-          snapshotsShared: false,
-          documentChunksShared: false,
+          snapshotsShared: sourceRead,
+          documentChunksShared:
+            sourceRead &&
+            (operations.includes("documents:read") ||
+              operations.includes("brain:read")),
         });
+      }
       case "/trpc/grants.create":
         return trpcOk({ ...grant, id: tokenId, label: "New research grant" });
       case "/trpc/grants.events":
@@ -147,7 +168,20 @@ test("creates a grant from the Share Preview, reads audit history, and revokes i
   });
   await user.click(fieldNotesToggle);
   await user.click(deepReadingToggle);
+  expect(
+    await screen.findByText(
+      "Snapshots private · Document source chunks private",
+    ),
+  ).toBeTruthy();
+  expect(
+    screen.getByText(
+      "Library search returns Document source text only when Read Snapshots and source text is on with Read Document metadata or Read Evergreen Notes.",
+    ),
+  ).toBeTruthy();
   await user.click(sourceReadToggle);
+  expect(
+    await screen.findByText("Snapshots shared · Document source chunks shared"),
+  ).toBeTruthy();
   expect(fieldNotesToggle.getAttribute("aria-pressed")).toBe("true");
   expect(deepReadingToggle.getAttribute("aria-pressed")).toBe("true");
   expect(docReadToggle.getAttribute("aria-pressed")).toBe("true");
