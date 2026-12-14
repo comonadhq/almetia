@@ -33,6 +33,7 @@ import {
   eq,
   ilike,
   inArray,
+  isNotNull,
   isNull,
   ne,
   or,
@@ -1093,18 +1094,38 @@ export async function updateAgentNote(
     updated.bodyMarkdown !== existing.bodyMarkdown
   ) {
     const pieces = buildNoteChunks(updated.title, updated.bodyMarkdown);
-    const titleOnly = updated.bodyMarkdown === existing.bodyMarkdown;
-    const previousPieces = titleOnly
-      ? buildNoteChunks(existing.title, existing.bodyMarkdown)
-      : [];
+    const storedEmbedded =
+      updated.bodyMarkdown === existing.bodyMarkdown
+        ? await tx
+            .select({
+              chunkIndex: chunks.chunkIndex,
+              content: chunks.content,
+            })
+            .from(chunks)
+            .where(
+              and(
+                eq(chunks.spaceId, spaceId),
+                eq(chunks.noteId, updated.id),
+                isNull(chunks.deletedAt),
+                isNotNull(chunks.embedding),
+              ),
+            )
+        : [];
+    const embeddedByIndex = new Map<number, Set<string>>();
+    for (const row of storedEmbedded) {
+      const contents = embeddedByIndex.get(row.chunkIndex);
+      if (contents === undefined) {
+        embeddedByIndex.set(row.chunkIndex, new Set([row.content]));
+      } else {
+        contents.add(row.content);
+      }
+    }
     const embedIndexes: number[] = [];
     for (let idx = 0; idx < pieces.length; idx += 1) {
       const piece = pieces[idx];
       if (
         piece !== undefined &&
-        (!titleOnly ||
-          idx === 0 ||
-          previousPieces[idx]?.content !== piece.content)
+        !(embeddedByIndex.get(idx)?.has(piece.content) ?? false)
       ) {
         embedIndexes.push(idx);
       }
