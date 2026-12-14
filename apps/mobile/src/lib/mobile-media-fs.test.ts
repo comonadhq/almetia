@@ -17,6 +17,8 @@ const files = new Map<string, Uint8Array>();
 const dirs = new Set<string>(["file:///cache", "file:///document"]);
 let failDeletePrefixes: string[] = [];
 let corruptNextCopy = false;
+let nextDownloadBytes: Uint8Array | null = null;
+let onDownloadStart: ((destinationUri: string) => void) | null = null;
 
 function normalizeUri(parts: readonly (string | { readonly uri: string })[]) {
   const segments = parts.map((part) =>
@@ -166,7 +168,10 @@ class MockFile {
     destination: MockFile,
   ): Promise<MockFile> {
     await Promise.resolve();
-    files.set(destination.uri, new Uint8Array([1, 2, 3, 4]));
+    onDownloadStart?.(destination.uri);
+    const bytes = nextDownloadBytes ?? new Uint8Array([1, 2, 3, 4]);
+    nextDownloadBytes = null;
+    files.set(destination.uri, new Uint8Array(bytes));
     return destination;
   }
 }
@@ -191,6 +196,8 @@ describe("@almetia/mobile Expo media file backend", () => {
     dirs.add("file:///document");
     failDeletePrefixes = [];
     corruptNextCopy = false;
+    nextDownloadBytes = null;
+    onDownloadStart = null;
   });
 
   test("[criterion:CACHE-4] awaits async Expo File.copy, File.move, and marker File.write cleanly", async () => {
@@ -564,6 +571,124 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect([...((await backend.readFileBytes?.(docPath)) ?? [])]).toEqual([
       1, 2, 3, 4,
     ]);
+    store.close();
+  });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] validates staged download bytes before moving so a corrupt download never overwrites valid durable media", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-expo-staged-hash";
+    const docId = "22222222-2222-4222-8222-222222222229";
+    const mediaId = "33333333-3333-4333-8333-333333333339";
+    const nowIso = "2026-12-10T00:00:00.000Z";
+    const validBytes = new Uint8Array([1, 2, 3, 4]);
+    const corruptBytes = new Uint8Array([1, 2, 3, 9]);
+    const validHash = sha256BytesHex(validBytes);
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Staged download guard doc",
+          author: null,
+          canonicalUrl: "https://example.com/staged-guard",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444449",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-staged-guard",
+          capturedAt: nowIso,
+          syncSeq: 1,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    const docPath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    nextDownloadBytes = corruptBytes;
+    onDownloadStart = () => {
+      files.set(docPath, new Uint8Array(validBytes));
+      store.upsertDocumentMediaCache(
+        {
+          documentId: docId,
+          mediaId,
+          spaceId,
+          localPath: docPath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso },
+      );
+      store.pinDocumentOffline(docId, spaceId, nowIso);
+    };
+
+    await applyReading({
+      kind: "pin_offline",
+      documentId: docId,
+      sessionUserId: userId,
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-expo",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId,
+                url: "https://media.example.com/corrupt.png",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                width: 100,
+                height: 100,
+                contentHash: validHash,
+                expiresAt: nowIso,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+
+    expect([...((await backend.readFileBytes?.(docPath)) ?? [])]).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect([...files.keys()].filter((key) => key.includes(".tmp-"))).toEqual(
+      [],
+    );
     store.close();
   });
 });

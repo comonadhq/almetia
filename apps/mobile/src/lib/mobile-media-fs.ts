@@ -173,7 +173,8 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       return null;
     }
   },
-  async downloadToPath(url, targetPath) {
+  atomicDownloadStaging: true,
+  async downloadToPath(url, targetPath, options) {
     const target = new File(targetPath);
     const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     const staging = new File(
@@ -183,6 +184,12 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     const stagingPath = staging.uri;
     try {
       await File.downloadFileAsync(url, staging, { idempotent: true });
+      if (options?.verifyBytes !== undefined) {
+        const stagedBytes = await staging.bytes();
+        if (!options.verifyBytes(stagedBytes)) {
+          throw new Error("Downloaded media content hash did not match.");
+        }
+      }
       await staging.move(target, { overwrite: true });
     } catch (error) {
       deleteFileQuietly(new File(stagingPath));

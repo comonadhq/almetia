@@ -190,33 +190,38 @@ async function downloadMediaPathShared(params: {
       ) {
         return false;
       }
+      const verifyBytes = (bytes: Uint8Array): boolean =>
+        matchesExpectedMediaBytes(
+          bytes,
+          params.expectedByteSize,
+          params.expectedContentHash,
+        );
       try {
-        await backend.downloadToPath(url, targetPath);
-        if (backend.readFileBytes !== undefined) {
+        await backend.downloadToPath(url, targetPath, { verifyBytes });
+        if (
+          backend.atomicDownloadStaging !== true &&
+          backend.readFileBytes !== undefined
+        ) {
           const downloadedBytes = await backend.readFileBytes(targetPath);
-          if (
-            !matchesExpectedMediaBytes(
-              downloadedBytes,
-              params.expectedByteSize,
-              params.expectedContentHash,
-            )
-          ) {
+          if (downloadedBytes === null || !verifyBytes(downloadedBytes)) {
             throw new Error("Downloaded media content hash did not match.");
           }
         }
         return true;
       } catch (error) {
-        const hasVerifiedBytes =
-          backend.readFileBytes !== undefined &&
-          (await isVerifiedExistingMediaFile({
-            backend,
-            targetPath,
-            expectedContentHash: params.expectedContentHash,
-            expectedByteSize: params.expectedByteSize,
-            hasLiveSqlRef: false,
-          }));
-        if (!hasVerifiedBytes && !isLiveReferencedSafely()) {
-          await deleteMediaPathQuietly(backend, targetPath);
+        if (backend.atomicDownloadStaging !== true) {
+          const hasVerifiedBytes =
+            backend.readFileBytes !== undefined &&
+            (await isVerifiedExistingMediaFile({
+              backend,
+              targetPath,
+              expectedContentHash: params.expectedContentHash,
+              expectedByteSize: params.expectedByteSize,
+              hasLiveSqlRef: false,
+            }));
+          if (!hasVerifiedBytes && !isLiveReferencedSafely()) {
+            await deleteMediaPathQuietly(backend, targetPath);
+          }
         }
         throw error;
       }
@@ -279,7 +284,12 @@ export interface MobileMediaFileBackend {
     root?: MediaStorageRoot,
   ) => Promise<void>;
   readonly fileExists: (path: string) => Promise<boolean>;
-  readonly downloadToPath: (url: string, targetPath: string) => Promise<void>;
+  readonly downloadToPath: (
+    url: string,
+    targetPath: string,
+    options?: { readonly verifyBytes?: (bytes: Uint8Array) => boolean },
+  ) => Promise<void>;
+  readonly atomicDownloadStaging?: boolean;
   readonly deleteFileIfExists: (path: string) => Promise<void>;
   readonly purgeAllMedia: () => Promise<void>;
   readonly getFileSize?: (path: string) => Promise<number | null>;
