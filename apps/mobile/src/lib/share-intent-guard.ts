@@ -192,10 +192,46 @@ export interface ShareIntentGuard<TPayload = unknown> {
   readonly hasPendingRetry: () => boolean;
 }
 
+export const SHARE_KEY_STORAGE_PREFIX = "share:";
+
 export interface ShareKeyStore {
   readonly get: (key: string) => string | undefined;
   readonly set: (key: string, value: string) => void;
   readonly delete?: (key: string) => void;
+}
+
+export interface ShareKeyNamespaceBackend {
+  readonly getAllKeysSync: () => readonly string[];
+  readonly getItemSync: (key: string) => string | null;
+  readonly setItemSync: (key: string, value: string) => void;
+  readonly removeItemSync: (key: string) => unknown;
+}
+
+export function createPrefixedShareKeyStore(
+  backend: ShareKeyNamespaceBackend,
+): ShareKeyStore {
+  return {
+    get: (key) =>
+      backend.getItemSync(SHARE_KEY_STORAGE_PREFIX + key) ?? undefined,
+    set: (key, value) =>
+      backend.setItemSync(SHARE_KEY_STORAGE_PREFIX + key, value),
+    delete: (key) => {
+      backend.removeItemSync(SHARE_KEY_STORAGE_PREFIX + key);
+    },
+  };
+}
+
+export function clearShareKeyNamespace(
+  backend: Pick<ShareKeyNamespaceBackend, "getAllKeysSync" | "removeItemSync">,
+): number {
+  let removed = 0;
+  for (const key of backend.getAllKeysSync()) {
+    if (key.startsWith(SHARE_KEY_STORAGE_PREFIX)) {
+      backend.removeItemSync(key);
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 const StoredShareRecordSchema = z.discriminatedUnion("status", [
@@ -210,7 +246,6 @@ const StoredShareRecordSchema = z.discriminatedUnion("status", [
     version: z.literal(1),
     status: z.literal("succeeded"),
     key: z.string().min(1),
-    payload: z.unknown(),
     payloadSignature: z.string(),
   }),
   z.strictObject({
@@ -487,7 +522,6 @@ export function createShareIntentGuard<TPayload = unknown>(
                   version: 1,
                   status: "succeeded",
                   key: submitted.key,
-                  payload: toSerializablePayload(submitted.payload),
                   payloadSignature: submitted.payloadSignature,
                 } satisfies StoredShareRecord),
               );

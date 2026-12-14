@@ -4,6 +4,12 @@ import {
   wrapExpoSqlite,
 } from "@almetia/sqlite-sync/mobile";
 import { deleteDatabaseSync, openDatabaseSync } from "expo-sqlite";
+import Storage from "expo-sqlite/kv-store";
+import {
+  clearShareKeyNamespace,
+  createPrefixedShareKeyStore,
+  type ShareKeyStore,
+} from "./share-intent-guard";
 import { notifyMobileLocalDataCleared } from "./sync-lifecycle";
 
 export const MOBILE_SQLITE_DB_NAME = "almetia-mobile.db";
@@ -41,4 +47,14 @@ export function deleteMobileSpaceDatabase(): void {
     throw error;
   }
   notifyMobileLocalDataCleared();
+}
+
+const expoShareKeyStore = createPrefixedShareKeyStore(Storage);
+
+export function getExpoShareKeyStore(): ShareKeyStore {
+  return expoShareKeyStore;
+}
+
+export function clearExpoShareKeyStore(): void {
+  clearShareKeyNamespace(Storage);
 }

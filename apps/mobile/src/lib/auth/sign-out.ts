@@ -56,6 +56,7 @@ export interface MobileLocalWipeParams {
   readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly clearShareKeys?: () => Promise<void> | void;
   readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
 }
 
@@ -114,7 +115,11 @@ export async function performMobileLocalWipe(
       try {
         await params.resetWidget?.();
       } finally {
-        await runAppGroupWipe(params.wipeAppGroup);
+        try {
+          await params.clearShareKeys?.();
+        } finally {
+          await runAppGroupWipe(params.wipeAppGroup);
+        }
       }
     }
   });
@@ -295,6 +300,7 @@ export interface MobileSpaceSwitchParams {
   readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly clearShareKeys?: () => Promise<void> | void;
   readonly clearProjectsSnapshot?: () =>
     Promise<boolean | void> | boolean | void;
   readonly appGroupBackend?: AppGroupFileBackend | null;
@@ -443,9 +449,13 @@ export async function performMobileSpaceSwitch(
     }
   } finally {
     try {
-      await runAppGroupWipe(params.wipeAppGroup);
+      await params.clearShareKeys?.();
     } finally {
-      notifyMobileLocalDataCleared();
+      try {
+        await runAppGroupWipe(params.wipeAppGroup);
+      } finally {
+        notifyMobileLocalDataCleared();
+      }
     }
   }
   const nextStore =

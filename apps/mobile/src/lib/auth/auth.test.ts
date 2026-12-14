@@ -1467,4 +1467,98 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       store.close();
     }
   });
+
+  test("[criterion:CACHE-5] clears durable share payloads on local wipe, sign-out, and Space switch and wires Expo kv-store cleanup", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const {
+      buildShareIntentFingerprint,
+      clearShareKeyNamespace,
+      createPrefixedShareKeyStore,
+      createShareIntentGuard,
+    } = await import("../share-intent-guard");
+
+    const kv = new Map<string, string>([["unrelated:pref", "keep"]]);
+    const kvBackend = {
+      getAllKeysSync: () => [...kv.keys()],
+      getItemSync: (key: string) => kv.get(key) ?? null,
+      setItemSync: (key: string, value: string) => {
+        kv.set(key, value);
+      },
+      removeItemSync: (key: string) => kv.delete(key),
+    };
+    const shareStore = createPrefixedShareKeyStore(kvBackend);
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const fp1 = buildShareIntentFingerprint({ text: "Private quote one" });
+    const fp2 = buildShareIntentFingerprint({ text: "Private quote two" });
+
+    const seedShareEntries = () => {
+      const guard = createShareIntentGuard(shareStore);
+      guard.beginSubmit(
+        fp1,
+        () => "op-done",
+        { title: "Done Title", note: "Done secret", projectId: null },
+        spaceA,
+      );
+      guard.finishSubmit("succeeded");
+      guard.beginSubmit(
+        fp2,
+        () => "op-pending",
+        { title: "Pending Title", note: "Pending secret", projectId: null },
+        spaceA,
+      );
+    };
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+
+    seedShareEntries();
+    expect([...kv.keys()].filter((k) => k.startsWith("share:")).length).toBe(2);
+    await performMobileLocalWipe({
+      store,
+      storage,
+      clearShareKeys: () => {
+        clearShareKeyNamespace(kvBackend);
+      },
+    });
+    expect([...kv.keys()]).toEqual(["unrelated:pref"]);
+
+    seedShareEntries();
+    store.setActiveSpaceId(spaceA);
+    await performMobileSignOut({
+      store,
+      storage,
+      force: true,
+      clearShareKeys: () => {
+        clearShareKeyNamespace(kvBackend);
+      },
+    });
+    expect([...kv.keys()]).toEqual(["unrelated:pref"]);
+
+    seedShareEntries();
+    store.setActiveSpaceId(spaceA);
+    await performMobileSpaceSwitch({
+      store,
+      nextSpaceId: spaceB,
+      force: true,
+      clearSessionKeys: false,
+      clearProjectsSnapshot: async () => true,
+      clearShareKeys: () => {
+        clearShareKeyNamespace(kvBackend);
+      },
+    });
+    expect([...kv.keys()]).toEqual(["unrelated:pref"]);
+
+    const supabaseSource = readFileSync(
+      join(import.meta.dir, "supabase.ts"),
+      "utf8",
+    );
+    expect(
+      supabaseSource.match(/clearShareKeys:\s*clearExpoShareKeyStore/g)?.length,
+    ).toBe(3);
+    store.close();
+  });
 });

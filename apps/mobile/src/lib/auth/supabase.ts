@@ -11,6 +11,7 @@ import * as WebBrowser from "expo-web-browser";
 import { resetDailyRecallWidget } from "../../../widgets/daily-recall";
 import { unregisterAlmetiaBackgroundSync } from "../background-sync";
 import {
+  clearExpoShareKeyStore,
   deleteMobileSpaceDatabase,
   getMobileSpaceStore,
   getOpenMobileSpaceStore,
@@ -279,6 +280,7 @@ export async function wipeMobileLocalData(): Promise<void> {
     ...createExpoMediaPurgeOptions(),
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
     resetWidget: resetDailyRecallWidget,
+    clearShareKeys: clearExpoShareKeyStore,
     wipeAppGroup: wipeAppGroupQueue,
   });
 }
@@ -296,6 +298,7 @@ export async function signOutMobile(
     ...createExpoMediaPurgeOptions(),
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
     resetWidget: resetDailyRecallWidget,
+    clearShareKeys: clearExpoShareKeyStore,
     wipeAppGroup: wipeAppGroupQueue,
     ...(options?.confirmDiscardPending !== undefined
       ? { confirmDiscardPending: options.confirmDiscardPending }
@@ -321,6 +324,7 @@ export async function switchMobileSpace(
     ...createExpoMediaPurgeOptions(),
     reopenStore: getMobileSpaceStore,
     resetWidget: resetDailyRecallWidget,
+    clearShareKeys: clearExpoShareKeyStore,
     wipeAppGroup: wipeAppGroupQueue,
     ...(options?.clearSessionKeys !== undefined
       ? { clearSessionKeys: options.clearSessionKeys }

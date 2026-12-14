@@ -1,6 +1,5 @@
 import { createClientOpId } from "@almetia/sqlite-sync";
 import * as Crypto from "expo-crypto";
-import Storage from "expo-sqlite/kv-store";
 import { File } from "expo-file-system";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useShareIntentContext } from "expo-share-intent";
@@ -24,7 +23,7 @@ import {
 } from "react-native";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL, getMobileSession } from "@/lib/auth/supabase";
-import { getMobileSpaceStore } from "@/lib/local-db";
+import { getExpoShareKeyStore, getMobileSpaceStore } from "@/lib/local-db";
 import {
   resolveAuthorizedMobileSpaceId,
   subscribeMobileSpaceView,
@@ -54,7 +53,6 @@ import {
   createShareIntentGuard,
   extractSharedIntentDraft,
   type ShareIntentImageFile,
-  type ShareKeyStore,
 } from "@/lib/share-intent-guard";
 import { useMobileTheme } from "@/theme/theme-context";
 
@@ -63,11 +61,7 @@ interface ProjectChoice {
   readonly name: string;
 }
 
-const storage: ShareKeyStore = {
-  get: (key) => Storage.getItemSync("share:" + key) ?? undefined,
-  set: (key, value) => Storage.setItemSync("share:" + key, value),
-  delete: (key) => Storage.removeItemSync("share:" + key),
-};
+const storage = getExpoShareKeyStore();
 
 interface ShareReceipt {
   readonly spaceId: string;
