@@ -35,6 +35,35 @@ const inFlightDownloadsByBackend = new WeakMap<
   MobileMediaFileBackend,
   Map<string, InFlightMediaDownload>
 >();
+const pendingPinDocuments = new Map<string, number>();
+
+export function acquireDocumentPinIntent(documentId: string): () => void {
+  pendingPinDocuments.set(
+    documentId,
+    (pendingPinDocuments.get(documentId) ?? 0) + 1,
+  );
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (pendingPinDocuments.get(documentId) ?? 1) - 1;
+    if (remaining <= 0) {
+      pendingPinDocuments.delete(documentId);
+    } else {
+      pendingPinDocuments.set(documentId, remaining);
+    }
+  };
+}
+
+function isDocumentPinRequestedOrPinned(
+  store: LocalSpaceStore,
+  documentId: string,
+): boolean {
+  return (
+    (pendingPinDocuments.get(documentId) ?? 0) > 0 ||
+    store.isDocumentPinnedOffline(documentId)
+  );
+}
 
 function getInFlightDownloadMap(
   backend: MobileMediaFileBackend,
@@ -445,11 +474,13 @@ export async function ensureDocumentMediaCached(
               return { kind: "cancelled" };
             }
             const ext = extensionForMediaMime(item.mimeType);
-            const downloadRoot: MediaStorageRoot = options
-              .getStore()
-              .isDocumentPinnedOffline(options.documentId)
-              ? "document"
-              : "cache";
+            const downloadRoot: MediaStorageRoot =
+              isDocumentPinRequestedOrPinned(
+                options.getStore(),
+                options.documentId,
+              )
+                ? "document"
+                : "cache";
             await ensureMediaRootDir(downloadRoot);
             const downloadPath = options.fileBackend.mediaFilePath(
               options.spaceId,
@@ -483,7 +514,10 @@ export async function ensureDocumentMediaCached(
                 let finalPath = downloadPath;
                 if (
                   downloadRoot !== "document" &&
-                  options.getStore().isDocumentPinnedOffline(options.documentId)
+                  isDocumentPinRequestedOrPinned(
+                    options.getStore(),
+                    options.documentId,
+                  )
                 ) {
                   const copyFileVerified = options.fileBackend.copyFileVerified;
                   if (copyFileVerified === undefined) {

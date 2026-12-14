@@ -19,6 +19,7 @@ import {
   performMobileLocalWipe,
 } from "./auth/sign-out";
 import {
+  acquireDocumentPinIntent,
   drainPendingMediaDeletes,
   ensureDocumentMediaCached,
   migratePinnedDocumentMedia,
@@ -1012,108 +1013,99 @@ export async function applyReading(
         change.authToken !== undefined &&
         change.authToken.trim().length > 0;
       let snapshot = store.getLatestSnapshot(change.documentId);
-      if (snapshot === null && canFetchOnline) {
-        try {
-          const fetched = await ensureDocumentSnapshot({
-            getStore: () => store,
-            documentId: change.documentId,
-            apiBaseUrl: change.apiBaseUrl ?? "",
-            authToken: change.authToken ?? "",
-            sessionUserId: change.sessionUserId,
-            ...(change.getCurrentSessionUserId !== undefined
-              ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
-              : {}),
-            authorizeSpace: () =>
-              resolveAuthorizedMobileSpaceId({
-                sessionUserId: change.sessionUserId,
-                getStore: () => store,
-              }),
-            ...(change.fetchFn !== undefined
-              ? { fetchFn: change.fetchFn }
-              : {}),
-            ...(change.signal !== undefined ? { signal: change.signal } : {}),
-            ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
-          });
-          if (fetched.kind === "cancelled") {
-            return {
-              ok: false,
-              error: {
-                kind: "Conflict",
-                reason: "Pin download was cancelled.",
-              },
-            };
+      const releasePinIntent = acquireDocumentPinIntent(change.documentId);
+      try {
+        if (snapshot === null && canFetchOnline) {
+          try {
+            const fetched = await ensureDocumentSnapshot({
+              getStore: () => store,
+              documentId: change.documentId,
+              apiBaseUrl: change.apiBaseUrl ?? "",
+              authToken: change.authToken ?? "",
+              sessionUserId: change.sessionUserId,
+              ...(change.getCurrentSessionUserId !== undefined
+                ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
+                : {}),
+              authorizeSpace: () =>
+                resolveAuthorizedMobileSpaceId({
+                  sessionUserId: change.sessionUserId,
+                  getStore: () => store,
+                }),
+              ...(change.fetchFn !== undefined
+                ? { fetchFn: change.fetchFn }
+                : {}),
+              ...(change.signal !== undefined ? { signal: change.signal } : {}),
+              ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+            });
+            if (fetched.kind === "cancelled") {
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin download was cancelled.",
+                },
+              };
+            }
+          } catch {
+            if (change.signal?.aborted) {
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin download was cancelled.",
+                },
+              };
+            }
           }
-        } catch {
-          if (change.signal?.aborted) {
-            return {
-              ok: false,
-              error: {
-                kind: "Conflict",
-                reason: "Pin download was cancelled.",
-              },
-            };
+          snapshot = store.getLatestSnapshot(change.documentId);
+        }
+        const mediaSlots =
+          snapshot !== null
+            ? projectMarkdownToReaderText(snapshot.markdown_content).media
+            : [];
+        if (mediaSlots.length > 0 && canFetchOnline) {
+          try {
+            const mediaResult = await ensureDocumentMediaCached({
+              apiBaseUrl: change.apiBaseUrl ?? "",
+              authToken: change.authToken ?? "",
+              sessionUserId: change.sessionUserId,
+              spaceId,
+              documentId: change.documentId,
+              mediaSlots,
+              getStore: () => store,
+              fileBackend: change.fileBackend,
+              ...(change.fetchFn !== undefined
+                ? { fetchFn: change.fetchFn }
+                : {}),
+              ...(change.getCurrentSessionUserId !== undefined
+                ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
+                : {}),
+              ...(change.signal !== undefined ? { signal: change.signal } : {}),
+              ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+            });
+            if (mediaResult.kind === "cancelled") {
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin media download was cancelled.",
+                },
+              };
+            }
+          } catch {
+            if (change.signal?.aborted) {
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin media download was cancelled.",
+                },
+              };
+            }
           }
         }
-        snapshot = store.getLatestSnapshot(change.documentId);
-      }
-      const mediaSlots =
-        snapshot !== null
-          ? projectMarkdownToReaderText(snapshot.markdown_content).media
-          : [];
-      if (mediaSlots.length > 0 && canFetchOnline) {
-        try {
-          const mediaResult = await ensureDocumentMediaCached({
-            apiBaseUrl: change.apiBaseUrl ?? "",
-            authToken: change.authToken ?? "",
-            sessionUserId: change.sessionUserId,
-            spaceId,
-            documentId: change.documentId,
-            mediaSlots,
-            getStore: () => store,
-            fileBackend: change.fileBackend,
-            ...(change.fetchFn !== undefined
-              ? { fetchFn: change.fetchFn }
-              : {}),
-            ...(change.getCurrentSessionUserId !== undefined
-              ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
-              : {}),
-            ...(change.signal !== undefined ? { signal: change.signal } : {}),
-            ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
-          });
-          if (mediaResult.kind === "cancelled") {
-            return {
-              ok: false,
-              error: {
-                kind: "Conflict",
-                reason: "Pin media download was cancelled.",
-              },
-            };
-          }
-        } catch {
-          if (change.signal?.aborted) {
-            return {
-              ok: false,
-              error: {
-                kind: "Conflict",
-                reason: "Pin media download was cancelled.",
-              },
-            };
-          }
-        }
-      }
-      const migrated = await migratePinnedDocumentMedia({
-        documentId: change.documentId,
-        sessionUserId: change.sessionUserId,
-        spaceId,
-        getStore: () => store,
-        fileBackend: change.fileBackend,
-        ...(change.signal !== undefined ? { signal: change.signal } : {}),
-        ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
-      });
-      switch (migrated.kind) {
-        case "ok": {
-          store.pinDocumentOffline(change.documentId, spaceId, change.nowIso);
-          const hasLateCacheMedia = store
+        const hasUnmigratedCacheMedia = () =>
+          store
             .listDocumentMedia(change.documentId)
             .some(
               (row) =>
@@ -1121,25 +1113,25 @@ export async function applyReading(
                 row.local_path !== null &&
                 row.storage_root !== "document",
             );
-          if (hasLateCacheMedia) {
-            const lateMigrated = await migratePinnedDocumentMedia({
-              documentId: change.documentId,
-              sessionUserId: change.sessionUserId,
-              spaceId,
-              getStore: () => store,
-              fileBackend: change.fileBackend,
-              ...(change.signal !== undefined ? { signal: change.signal } : {}),
-              ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
-            });
-            if (lateMigrated.kind === "storage_error") {
-              store.unpinDocumentOffline(change.documentId, change.nowIso);
+        for (let pass = 0; pass < 8; pass += 1) {
+          const migrated = await migratePinnedDocumentMedia({
+            documentId: change.documentId,
+            sessionUserId: change.sessionUserId,
+            spaceId,
+            getStore: () => store,
+            fileBackend: change.fileBackend,
+            ...(change.signal !== undefined ? { signal: change.signal } : {}),
+            ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+          });
+          switch (migrated.kind) {
+            case "ok":
+              break;
+            case "storage_error":
               return {
                 ok: false,
-                error: { kind: "StorageError", reason: lateMigrated.reason },
+                error: { kind: "StorageError", reason: migrated.reason },
               };
-            }
-            if (lateMigrated.kind === "cancelled") {
-              store.unpinDocumentOffline(change.documentId, change.nowIso);
+            case "cancelled":
               return {
                 ok: false,
                 error: {
@@ -1147,60 +1139,64 @@ export async function applyReading(
                   reason: "Pin migration was cancelled.",
                 },
               };
+            default: {
+              const unhandled: never = migrated;
+              return unhandled;
             }
           }
-          const finalSnapshot = store.getLatestSnapshot(change.documentId);
-          let offlineReady = finalSnapshot !== null;
-          if (offlineReady && mediaSlots.length > 0) {
-            const mediaById = new Map(
-              store
-                .listDocumentMedia(change.documentId)
-                .map((row) => [row.media_id.toLowerCase(), row] as const),
-            );
-            const checkedIds = new Set<string>();
-            for (const slot of mediaSlots) {
-              const id = slot.mediaId.toLowerCase();
-              if (checkedIds.has(id)) continue;
-              checkedIds.add(id);
-              const row = mediaById.get(id);
-              if (
-                row === undefined ||
-                row.evicted_at !== null ||
-                row.local_path === null ||
-                row.storage_root !== "document" ||
-                !(await change.fileBackend.fileExists(row.local_path))
-              ) {
-                offlineReady = false;
-                break;
-              }
-            }
+          if (!hasUnmigratedCacheMedia()) {
+            break;
           }
-          notifyMobileSpaceViewChange();
+        }
+        if (hasUnmigratedCacheMedia()) {
           return {
-            ok: true,
-            value: {
-              spaceId,
-              searchPage: null,
-              pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
-              cacheBreakdown: store.getCacheBreakdown(spaceId),
-              offlineReady,
+            ok: false,
+            error: {
+              kind: "Conflict",
+              reason: "Concurrent media updates prevented durable pin commit.",
             },
           };
         }
-        case "storage_error":
-          return {
-            ok: false,
-            error: { kind: "StorageError", reason: migrated.reason },
-          };
-        case "cancelled":
-          return {
-            ok: false,
-            error: { kind: "Conflict", reason: "Pin migration was cancelled." },
-          };
-        default: {
-          const unhandled: never = migrated;
-          return unhandled;
+        store.pinDocumentOffline(change.documentId, spaceId, change.nowIso);
+        const finalSnapshot = store.getLatestSnapshot(change.documentId);
+        let offlineReady = finalSnapshot !== null;
+        if (offlineReady && mediaSlots.length > 0) {
+          const mediaById = new Map(
+            store
+              .listDocumentMedia(change.documentId)
+              .map((row) => [row.media_id.toLowerCase(), row] as const),
+          );
+          const checkedIds = new Set<string>();
+          for (const slot of mediaSlots) {
+            const id = slot.mediaId.toLowerCase();
+            if (checkedIds.has(id)) continue;
+            checkedIds.add(id);
+            const row = mediaById.get(id);
+            if (
+              row === undefined ||
+              row.evicted_at !== null ||
+              row.local_path === null ||
+              row.storage_root !== "document" ||
+              !(await change.fileBackend.fileExists(row.local_path))
+            ) {
+              offlineReady = false;
+              break;
+            }
+          }
         }
+        notifyMobileSpaceViewChange();
+        return {
+          ok: true,
+          value: {
+            spaceId,
+            searchPage: null,
+            pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+            cacheBreakdown: store.getCacheBreakdown(spaceId),
+            offlineReady,
+          },
+        };
+      } finally {
+        releasePinIntent();
       }
     }
     case "unpin_offline": {
