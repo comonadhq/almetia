@@ -603,8 +603,8 @@ function SearchPageContent() {
     if (trimmed !== urlQuery.trim()) {
       const nextUrl =
         trimmed.length > 0
-          ? `/search?q=${encodeURIComponent(trimmed)}`
-          : "/search";
+          ? (`/search?q=${encodeURIComponent(trimmed)}` as const)
+          : ("/search" as const);
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         window.history.pushState(null, "", nextUrl);
       } else {
