@@ -1,6 +1,6 @@
 begin;
 
-select plan(436);
+select plan(437);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4391,6 +4391,24 @@ select ok(
       and search_tsv @@ websearch_to_tsquery('english', 'maritime')
   ),
   'notes.search_tsv matches title, slug, and body_markdown'
+);
+
+insert into public.notes (id, space_id, title, slug, body_markdown)
+values (
+  '19400000-0000-4000-8000-000000000099'::uuid,
+  (select space_a from _lib194),
+  'Long Note Tail',
+  'long-note-tail-194',
+  repeat('filler ', 26000) || 'tailbeacon194'
+);
+
+select ok(
+  exists (
+    select 1 from public.notes
+    where id = '19400000-0000-4000-8000-000000000099'::uuid
+      and search_tsv @@ websearch_to_tsquery('english', 'tailbeacon194')
+  ),
+  'notes.search_tsv indexes body_markdown past 65,536 chars up to 200,000 chars'
 );
 
 select is(

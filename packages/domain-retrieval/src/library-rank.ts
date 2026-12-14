@@ -160,6 +160,14 @@ export function extractQuotedPhrases(query: string): readonly string[] {
     .filter((phrase) => phrase.length > 0);
 }
 
+export function relaxPositivePhrases(query: string): string {
+  return tokenizeQuery(query)
+    .map((token) =>
+      token.quoted && !token.negated ? token.text : formatQueryToken(token),
+    )
+    .join(" ");
+}
+
 export function positiveSearchQueryText(query: string): string {
   return tokenizeQuery(query)
     .filter((token) => !token.negated && !isOrOperator(token))

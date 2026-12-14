@@ -1700,6 +1700,44 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       expect(stopwordOrNeg.hits).toEqual([]);
     }
   });
+
+  test("indexes and matches Note body terms and quoted phrases past char 65,536 and word position 16,383", async () => {
+    const longBody = `${"filler ".repeat(26_000)}obsidian comet phrase tailword`;
+    expect(longBody.length).toBeGreaterThan(180_000);
+    const longNote = await insertNote(
+      db,
+      spaceId,
+      "Long Essay",
+      "long-essay",
+      longBody,
+    );
+
+    for (const mode of MODES) {
+      const termHit = await searchOk(db, {
+        ...request("tailword"),
+        mode,
+      });
+      expect(idsOf(termHit, "note")).toEqual([longNote]);
+      expect(hitById(termHit, longNote).snippet).toContain(
+        "<mark>tailword</mark>",
+      );
+
+      const phraseHit = await searchOk(db, {
+        ...request('"obsidian comet phrase"'),
+        mode,
+      });
+      expect(idsOf(phraseHit, "note")).toEqual([longNote]);
+      expect(hitById(phraseHit, longNote).snippet).toContain(
+        "<mark>obsidian</mark>",
+      );
+
+      const nonAdjacent = await searchOk(db, {
+        ...request('"obsidian phrase"'),
+        mode,
+      });
+      expect(idsOf(nonAdjacent, "note")).toEqual([]);
+    }
+  });
 });
 
 describe("searchLibrary entity slots", () => {

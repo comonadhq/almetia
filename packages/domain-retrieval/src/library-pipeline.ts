@@ -52,6 +52,7 @@ import {
   positiveSearchQueryText,
   type RankedLibraryEntity,
   rankLibraryEntities,
+  relaxPositivePhrases,
   sortMatchedIn,
 } from "./library-rank";
 import { RawSignalScoreSchema } from "./sql-score";
@@ -676,18 +677,27 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
   }
   if (ctx.plan.note) {
     const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
+    const noteQ =
+      ctx.phrases.length > 0
+        ? clauseTsQuery(relaxPositivePhrases(ctx.query))
+        : q;
     branches.push(sql`
       select 'note'::text as branch, 'note'::text as kind, n.id as id,
-        ts_rank_cd(n.search_tsv, ${q})::float8 as score,
+        ts_rank_cd(n.search_tsv, ${noteQ})::float8 as score,
         array['note']::text[] as matched, null::uuid as chunk_id
       from public.notes n
       where ${noteWhere(ctx, "n")}
-        and n.search_tsv @@ ${q}
+        and n.search_tsv @@ ${noteQ}
         and ${verifyClausePredicates(
           ctx,
           (phrases) => allPhrasesInFields(phrases, noteFields),
-          (clause, clauseQ) =>
-            sql`(n.search_tsv @@ ${clauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)})`,
+          (clause) => {
+            const noteClauseQ =
+              clause.phrases.length > 0
+                ? clauseTsQuery(relaxPositivePhrases(clause.query))
+                : clauseTsQuery(clause.query);
+            return sql`(n.search_tsv @@ ${noteClauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)})`;
+          },
         )}`);
   }
   return branches;
@@ -1565,13 +1575,53 @@ function joinText(parts: readonly (string | null | undefined)[]): string {
     .join(" ");
 }
 
+const HEADLINE_WINDOW_THRESHOLD = 32_000;
+const HEADLINE_WINDOW_RADIUS = 2_000;
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function windowTextForPhraseHeadline(
+  text: string,
+  phrases: readonly string[],
+): string {
+  if (text.length <= HEADLINE_WINDOW_THRESHOLD || phrases.length === 0) {
+    return text;
+  }
+  for (const phrase of phrases) {
+    const words = phrase.match(/[\p{L}\p{N}]+/gu);
+    if (words === null || words.length === 0) continue;
+    const pattern = new RegExp(
+      `(^|[^\\p{L}\\p{N}])(${words.map(escapeRegexLiteral).join("[^\\p{L}\\p{N}]+")})(?=$|[^\\p{L}\\p{N}])`,
+      "iu",
+    );
+    const match = pattern.exec(text);
+    if (match === null) continue;
+    const matchStart = match.index + (match[1]?.length ?? 0);
+    const matchEnd = matchStart + (match[2]?.length ?? 0);
+    const rawStart = Math.max(0, matchStart - HEADLINE_WINDOW_RADIUS);
+    const rawEnd = Math.min(text.length, matchEnd + HEADLINE_WINDOW_RADIUS);
+    const start =
+      rawStart === 0 ? 0 : Math.max(rawStart, text.indexOf(" ", rawStart) + 1);
+    const endSpace = text.lastIndexOf(" ", rawEnd);
+    const end =
+      rawEnd === text.length || endSpace <= matchEnd ? rawEnd : endSpace;
+    return text.slice(start, end);
+  }
+  return text;
+}
+
 function renderSnippets(
   tx: AlmetiaDb,
   query: string,
+  phrases: readonly string[],
   sources: readonly SnippetSource[],
 ): Effect.Effect<readonly string[], RetrievalError> {
   const headlineTexts = sources.flatMap((source) =>
-    source._tag === "headline" ? [source.text] : [],
+    source._tag === "headline"
+      ? [windowTextForPhraseHeadline(source.text, phrases)]
+      : [],
   );
   return Effect.map(
     headlineTexts.length === 0
@@ -1714,7 +1764,12 @@ export function hydratePage(
         }
       }
     });
-    const snippets = yield* renderSnippets(tx, prepared.query, sources);
+    const snippets = yield* renderSnippets(
+      tx,
+      prepared.query,
+      prepared.phrases,
+      sources,
+    );
 
     const resolved = yield* Effect.tryPromise({
       try: () =>

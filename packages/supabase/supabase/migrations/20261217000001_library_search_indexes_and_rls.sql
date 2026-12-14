@@ -20,7 +20,7 @@ alter table public.notes
   add column if not exists search_tsv tsvector generated always as (
     setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
     || setweight(to_tsvector('english', left(coalesce(slug, ''), 8192)), 'B')
-    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 65536)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 200000)), 'B')
   ) stored;
 
 create index if not exists notes_search_tsv_gin_idx
