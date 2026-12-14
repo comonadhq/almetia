@@ -240,6 +240,10 @@
       "obligation": "LIB-SEARCH-UX-1"
     },
     {
+      "path": "apps/api/src/services/notes.test.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
       "path": "apps/api/src/services/sync.ts",
       "obligation": "LIB-SEARCH-DATA-1"
     },
