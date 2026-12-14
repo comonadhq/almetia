@@ -1,4 +1,12 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  performMobileSignOut,
+  performMobileSpaceSwitch,
+} from "./auth/sign-out";
+import { recoverMediaStorageOnStartup } from "./mobile-media";
 
 const files = new Map<string, Uint8Array>();
 const dirs = new Set<string>(["file:///cache", "file:///document"]);
@@ -185,5 +193,94 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect(await backend.hasPendingMediaPurge?.()).toBe(true);
     await backend.clearPendingMediaPurge?.();
     expect(await backend.hasPendingMediaPurge?.()).toBe(false);
+  });
+
+  test("[criterion:CACHE-5] keeps pending purge marker when document media deletion fails during sign-out or Space switch and recovers on restart", async () => {
+    const supabaseSource = readFileSync(
+      join(import.meta.dir, "auth", "supabase.ts"),
+      "utf8",
+    );
+    expect(supabaseSource).not.toContain("purgeExpoMediaCacheSync");
+    expect(supabaseSource).toContain("createExpoMediaPurgeOptions");
+
+    const mediaFsModule = await import("./mobile-media-fs");
+    expect(typeof mediaFsModule.createExpoMediaPurgeOptions).toBe("function");
+
+    const backend = createExpoMediaFileBackend();
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const docMedia = backend.mediaFilePath(
+      spaceA,
+      "pinned1",
+      "png",
+      "document",
+    );
+    const cacheMedia = backend.mediaFilePath(spaceA, "cached1", "png", "cache");
+    await backend.ensureSpaceMediaDir(spaceA, "document");
+    await backend.ensureSpaceMediaDir(spaceA, "cache");
+    files.set(docMedia, new Uint8Array([1, 2, 3]));
+    files.set(cacheMedia, new Uint8Array([4, 5, 6]));
+
+    failDeletePrefixes = ["file:///document/almetia-media"];
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+
+    const signOutResult = await performMobileSignOut({
+      store,
+      force: true,
+      getPendingCount: () => 0,
+      getPendingAppGroupCount: () => 0,
+      storage: {
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+        clearAll: async () => {},
+      },
+      wipeAppGroup: async () => true,
+      ...mediaFsModule.createExpoMediaPurgeOptions(),
+    });
+    expect(signOutResult.status).toBe("signed_out");
+    expect(await backend.fileExists(cacheMedia)).toBe(false);
+    expect(await backend.fileExists(docMedia)).toBe(true);
+    expect(await backend.hasPendingMediaPurge?.()).toBe(true);
+
+    failDeletePrefixes = [];
+    const recovered = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+    expect(recovered.recoveredPendingPurge).toBe(true);
+    expect(await backend.fileExists(docMedia)).toBe(false);
+    expect(await backend.hasPendingMediaPurge?.()).toBe(false);
+
+    await backend.ensureSpaceMediaDir(spaceA, "document");
+    files.set(docMedia, new Uint8Array([7, 8, 9]));
+    store.setActiveSpaceId(spaceA);
+    failDeletePrefixes = ["file:///document/almetia-media"];
+
+    const switchResult = await performMobileSpaceSwitch({
+      store,
+      nextSpaceId: spaceB,
+      force: true,
+      clearSessionKeys: false,
+      getPendingAppGroupCount: () => 0,
+      clearProjectsSnapshot: async () => true,
+      wipeAppGroup: async () => true,
+      ...mediaFsModule.createExpoMediaPurgeOptions(),
+    });
+    expect(switchResult.status).toBe("switched");
+    expect(await backend.fileExists(docMedia)).toBe(true);
+    expect(await backend.hasPendingMediaPurge?.()).toBe(true);
+
+    failDeletePrefixes = [];
+    const recoveredSwitch = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+    expect(recoveredSwitch.recoveredPendingPurge).toBe(true);
+    expect(await backend.fileExists(docMedia)).toBe(false);
+    expect(await backend.hasPendingMediaPurge?.()).toBe(false);
+    store.close();
   });
 });

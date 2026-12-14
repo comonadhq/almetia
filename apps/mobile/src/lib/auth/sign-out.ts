@@ -283,6 +283,8 @@ export interface MobileSpaceSwitchParams {
   readonly clearSessionKeys?: boolean;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly purgeLocalMedia?: () => Promise<void> | void;
+  readonly markPendingMediaPurge?: () => Promise<void> | void;
+  readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly resetWidget?: () => Promise<void> | void;
   readonly clearProjectsSnapshot?: () =>
@@ -408,9 +410,20 @@ export async function performMobileSpaceSwitch(
   }
 
   try {
+    await params.markPendingMediaPurge?.();
     wipe(params.store);
     await params.deleteLocalDatabaseFile?.();
-    await params.purgeLocalMedia?.();
+    let mediaPurgeSucceeded = true;
+    if (params.purgeLocalMedia !== undefined) {
+      try {
+        await params.purgeLocalMedia();
+      } catch {
+        mediaPurgeSucceeded = false;
+      }
+    }
+    if (mediaPurgeSucceeded) {
+      await params.clearPendingMediaPurge?.();
+    }
     if (params.clearSessionKeys !== false) {
       await params.storage?.clearAll();
     }

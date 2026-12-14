@@ -203,10 +203,16 @@ export function createExpoMediaFileBackend(): MobileMediaFileBackend {
   return EXPO_MEDIA_FILE_BACKEND;
 }
 
-export function purgeExpoMediaCacheSync(): void {
-  try {
-    purgeBothMediaRoots();
-  } catch {
-    return;
-  }
+export function createExpoMediaPurgeOptions(): {
+  readonly purgeLocalMedia: () => Promise<void>;
+  readonly markPendingMediaPurge: () => Promise<void> | void;
+  readonly clearPendingMediaPurge: () => Promise<void> | void;
+} {
+  return {
+    purgeLocalMedia: () => EXPO_MEDIA_FILE_BACKEND.purgeAllMedia(),
+    markPendingMediaPurge: () =>
+      EXPO_MEDIA_FILE_BACKEND.markPendingMediaPurge?.(),
+    clearPendingMediaPurge: () =>
+      EXPO_MEDIA_FILE_BACKEND.clearPendingMediaPurge?.(),
+  };
 }
