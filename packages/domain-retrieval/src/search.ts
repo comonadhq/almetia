@@ -4,18 +4,17 @@ import {
   withSpaceTxEffect,
 } from "@almetia/runtime";
 import { sql } from "drizzle-orm";
-import { Data, Effect } from "effect";
+import { Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
+import { RetrievalError } from "./error";
 import {
   fuseHybridCandidates,
   RawSignalScoreSchema,
   vectorScoreExprSql,
 } from "./sql-score";
 
-export class RetrievalError extends Data.TaggedError("RetrievalError")<{
-  readonly message: string;
-}> {}
+export { RetrievalError };
 
 export type SearchScope = "evergreen" | "all";
 

@@ -1,0 +1,1768 @@
+import { createHash } from "node:crypto";
+import {
+  type AlmetiaDb,
+  type SpaceClaims,
+  type SpaceTransactionOptions,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { AiService } from "@almetia/domain-ai";
+import { SpaceDbService } from "@almetia/runtime";
+import {
+  type ApiScope,
+  type BrainState,
+  buildDocumentCitation,
+  buildHighlightCitation,
+  buildNoteCitation,
+  DEFAULT_LIBRARY_READING_STATUSES,
+  type DocumentCitation,
+  decodeLibrarySearchCursor,
+  encodeLibrarySearchCursor,
+  HighlightAnchorSchema,
+  type HighlightCitation,
+  type HighlightProvenance,
+  HighlightProvenanceSchema,
+  type LibrarySearchCursor,
+  type LibrarySearchEntityKind,
+  LibrarySearchEntityKindSchema,
+  type LibrarySearchHit,
+  type LibrarySearchMatchedIn,
+  LibrarySearchMatchedInSchema,
+  type LibrarySearchMode,
+  type LibrarySearchOutput,
+  type NoteCitation,
+  type TriageState,
+} from "@almetia/schemas";
+import { type SQL, sql } from "drizzle-orm";
+import { type Cause, Effect, Exit, Fiber } from "effect";
+import { z } from "zod";
+import { LibrarySearchCursorStale, RetrievalError } from "./error";
+import {
+  capBranchCandidates,
+  extractQuotedPhrases,
+  hasAnySlice,
+  hasPositiveSearchTerms,
+  LIBRARY_BRANCH_ENTITY_CAP,
+  LIBRARY_EXACT_VECTOR_MAX,
+  type LibraryEntityCandidate,
+  type LibrarySlicePlan,
+  pageLibraryEntities,
+  planLibrarySlices,
+  type RankedLibraryEntity,
+  rankLibraryEntities,
+  sortMatchedIn,
+} from "./library-rank";
+import { RawSignalScoreSchema } from "./sql-score";
+
+const EMBEDDING_DIMENSIONS = 1536;
+const HNSW_CHUNK_ROW_LIMIT = 800;
+const SNIPPET_EXCERPT_CHARS = 240;
+const HEADLINE_OPTIONS =
+  "MaxWords=30, MinWords=12, StartSel=<mark>, StopSel=</mark>, MaxFragments=1";
+const LIBRARY_READ_TX: SpaceTransactionOptions = {
+  isolationLevel: "repeatable read",
+  accessMode: "read only",
+};
+const ALL_KINDS = LibrarySearchEntityKindSchema.options;
+
+export interface LibraryCitationLookup {
+  readonly documentIds: readonly string[];
+  readonly highlightIds: readonly string[];
+  readonly noteIds: readonly string[];
+}
+
+export interface LibraryResolvedCitations {
+  readonly documents: ReadonlyMap<string, DocumentCitation>;
+  readonly highlights: ReadonlyMap<string, HighlightCitation>;
+  readonly notes: ReadonlyMap<string, NoteCitation>;
+}
+
+export type LibraryCitationResolver = (
+  tx: AlmetiaDb,
+  spaceId: string,
+  request: LibraryCitationLookup,
+  scopes: ReadonlySet<ApiScope>,
+) => Promise<LibraryResolvedCitations>;
+
+export interface LibrarySearchRequest {
+  readonly userId: string;
+  readonly claims?: SpaceClaims;
+  readonly spaceId: string;
+  readonly scopes: readonly ApiScope[];
+  readonly query: string;
+  readonly mode?: LibrarySearchMode;
+  readonly types?: readonly LibrarySearchEntityKind[];
+  readonly projectIds?: readonly string[];
+  readonly readingStatuses?: readonly TriageState[];
+  readonly brainStatuses?: readonly BrainState[];
+  readonly highlightOrigin?: "document" | "standalone";
+  readonly highlightProvenance?: HighlightProvenance;
+  readonly limit?: number;
+  readonly cursor?: string;
+  readonly portalBaseUrl?: string | null;
+  readonly resolveCitations?: LibraryCitationResolver;
+}
+
+interface LibraryFilters {
+  readonly types: readonly LibrarySearchEntityKind[];
+  readonly projectIds: readonly string[] | null;
+  readonly readingStatuses: readonly TriageState[];
+  readonly brainStatuses: readonly BrainState[] | null;
+  readonly highlightOrigin: "document" | "standalone" | null;
+  readonly highlightProvenance: HighlightProvenance | null;
+}
+
+export interface PreparedSearch {
+  readonly claims: SpaceClaims;
+  readonly spaceId: string;
+  readonly scopes: ReadonlySet<ApiScope>;
+  readonly scopeList: readonly ApiScope[];
+  readonly query: string;
+  readonly phrases: readonly string[];
+  readonly hasPositiveTerms: boolean;
+  readonly requestedMode: LibrarySearchMode;
+  readonly effectiveMode: LibrarySearchMode;
+  readonly queryEmbedding: readonly number[] | null;
+  readonly filters: LibraryFilters;
+  readonly plan: LibrarySlicePlan;
+  readonly limit: number;
+  readonly cursor: LibrarySearchCursor | null;
+  readonly portalBase: string;
+  readonly resolveCitations: LibraryCitationResolver;
+}
+
+export type CandidateSet =
+  | { readonly _tag: "empty" }
+  | {
+      readonly _tag: "lexical";
+      readonly fingerprint: string;
+      readonly rows: readonly RankedLibraryEntity[];
+    }
+  | {
+      readonly _tag: "hybrid";
+      readonly fingerprint: string;
+      readonly candidates: readonly LibraryEntityCandidate[];
+    };
+
+export type RankedPage =
+  | { readonly _tag: "empty" }
+  | {
+      readonly _tag: "page";
+      readonly fingerprint: string;
+      readonly entities: readonly RankedLibraryEntity[];
+      readonly hasMore: boolean;
+    };
+
+export type LibraryBranch = "doc_title" | "doc_body" | "highlight" | "note";
+
+export interface LibrarySliceContext {
+  readonly spaceId: string;
+  readonly isAgent: boolean;
+  readonly scopes: ReadonlySet<ApiScope>;
+  readonly plan: LibrarySlicePlan;
+  readonly readingStatuses: readonly TriageState[];
+  readonly brainStatuses: readonly BrainState[] | null;
+  readonly highlightOrigin: "document" | "standalone" | null;
+  readonly highlightProvenance: HighlightProvenance | null;
+  readonly projectIds: readonly string[] | null;
+  readonly query: string;
+  readonly phrases: readonly string[];
+}
+
+export interface LibraryVectorSource {
+  readonly branch: LibraryBranch;
+  readonly kind: LibrarySearchEntityKind;
+  readonly matched: LibrarySearchMatchedIn;
+  readonly from: SQL;
+  readonly where: SQL;
+  readonly entityId: SQL;
+  readonly chunkId: SQL;
+  readonly embedding: SQL;
+  readonly hnswRowLimit: number;
+}
+
+function describeCause(cause: unknown): string {
+  if (!(cause instanceof Error)) return String(cause);
+  return cause.cause instanceof Error
+    ? `${cause.message}: ${cause.cause.message}`
+    : cause.message;
+}
+
+function toRetrievalError(cause: unknown): RetrievalError {
+  return new RetrievalError({ message: describeCause(cause) });
+}
+
+function stale(
+  reason: LibrarySearchCursorStale["reason"],
+): LibrarySearchCursorStale {
+  return new LibrarySearchCursorStale({
+    reason,
+    message: `Search cursor is stale (${reason})`,
+  });
+}
+
+function uniqueSorted<T extends string>(values: readonly T[]): T[] {
+  return [...new Set(values)].sort();
+}
+
+const UuidSchema = z.uuid();
+
+function normalizeFilters(request: LibrarySearchRequest): LibraryFilters {
+  return {
+    types: uniqueSorted(request.types ?? ALL_KINDS),
+    projectIds:
+      request.projectIds === undefined
+        ? null
+        : uniqueSorted(
+            request.projectIds.filter((id) => UuidSchema.safeParse(id).success),
+          ),
+    readingStatuses: uniqueSorted(
+      request.readingStatuses ?? DEFAULT_LIBRARY_READING_STATUSES,
+    ),
+    brainStatuses:
+      request.brainStatuses === undefined
+        ? null
+        : uniqueSorted(request.brainStatuses),
+    highlightOrigin: request.highlightOrigin ?? null,
+    highlightProvenance: request.highlightProvenance ?? null,
+  };
+}
+
+function validEmbedding(
+  embeddings: readonly (readonly number[])[],
+): readonly number[] | null {
+  const [first] = embeddings;
+  return embeddings.length === 1 &&
+    first !== undefined &&
+    first.length === EMBEDDING_DIMENSIONS &&
+    first.every((value) => Number.isFinite(value))
+    ? first
+    : null;
+}
+
+export function prepareQuery(
+  request: LibrarySearchRequest,
+): Effect.Effect<
+  PreparedSearch,
+  RetrievalError | LibrarySearchCursorStale,
+  AiService
+> {
+  return Effect.gen(function* () {
+    const limit = request.limit ?? 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return yield* Effect.fail(
+        new RetrievalError({
+          message: "limit must be an integer between 1 and 100",
+        }),
+      );
+    }
+    const query = request.query.trim();
+    const hasPositiveTerms = hasPositiveSearchTerms(query);
+    let cursor: LibrarySearchCursor | null = null;
+    if (request.cursor !== undefined) {
+      cursor = hasPositiveTerms
+        ? decodeLibrarySearchCursor(request.cursor)
+        : null;
+      if (cursor === null) return yield* Effect.fail(stale("invalid_cursor"));
+    }
+
+    const scopes = new Set(request.scopes);
+    const filters = normalizeFilters(request);
+    const plan = planLibrarySlices({
+      scopes,
+      types: filters.types,
+      brainStatuses: filters.brainStatuses,
+      highlightOnly:
+        filters.highlightOrigin !== null ||
+        filters.highlightProvenance !== null,
+    });
+    const requestedMode = request.mode ?? "hybrid";
+    const wantsEmbedding =
+      requestedMode === "hybrid" && hasPositiveTerms && hasAnySlice(plan);
+    let queryEmbedding: readonly number[] | null = null;
+    if (wantsEmbedding) {
+      const ai = yield* AiService;
+      const embedded = yield* Effect.either(ai.embedTexts([query]));
+      queryEmbedding =
+        embedded._tag === "Right" ? validEmbedding(embedded.right) : null;
+    }
+    const effectiveMode: LibrarySearchMode =
+      wantsEmbedding && queryEmbedding === null ? "lexical" : requestedMode;
+    if (cursor !== null && cursor.effectiveMode !== effectiveMode) {
+      return yield* Effect.fail(stale("mode_mismatch"));
+    }
+
+    const portalBase =
+      typeof request.portalBaseUrl === "string"
+        ? request.portalBaseUrl.replace(/\/+$/, "")
+        : "";
+    return {
+      claims: request.claims ?? {
+        userId: request.userId,
+        role: "authenticated",
+      },
+      spaceId: request.spaceId,
+      scopes,
+      scopeList: uniqueSorted([...scopes]),
+      query,
+      phrases: extractQuotedPhrases(query).filter((phrase) =>
+        /[\p{L}\p{N}]/u.test(phrase),
+      ),
+      hasPositiveTerms,
+      requestedMode,
+      effectiveMode,
+      queryEmbedding,
+      filters,
+      plan,
+      limit,
+      cursor,
+      portalBase,
+      resolveCitations: request.resolveCitations ?? resolveLibraryCitations,
+    };
+  });
+}
+
+function textArray(values: readonly string[]): SQL {
+  return values.length === 0
+    ? sql`array[]::text[]`
+    : sql`array[${sql.join(
+        values.map((value) => sql`${value}`),
+        sql`, `,
+      )}]::text[]`;
+}
+
+function uuidArray(values: readonly string[]): SQL {
+  return values.length === 0
+    ? sql`array[]::uuid[]`
+    : sql`array[${sql.join(
+        values.map((value) => sql`${value}`),
+        sql`, `,
+      )}]::uuid[]`;
+}
+
+function nullableTextArray(values: readonly string[] | null): SQL {
+  return values === null ? sql`null::text[]` : textArray(values);
+}
+
+function nullableText(value: string | null): SQL {
+  return value === null ? sql`null::text` : sql`${value}::text`;
+}
+
+function tsQuery(ctx: LibrarySliceContext): SQL {
+  return sql`websearch_to_tsquery('english', ${ctx.query})`;
+}
+
+function normalizedText(expr: SQL): SQL {
+  return sql`(' ' || trim(regexp_replace(lower(coalesce(${expr}, '')), '[^[:alnum:]]+', ' ', 'g')) || ' ')`;
+}
+
+function phraseFound(fields: readonly SQL[], phrase: string): SQL {
+  const needle = normalizedText(sql`${phrase}::text`);
+  return sql`(${sql.join(
+    fields.map((field) => sql`strpos(${normalizedText(field)}, ${needle}) > 0`),
+    sql` or `,
+  )})`;
+}
+
+function phrasesInFields(
+  ctx: LibrarySliceContext,
+  fields: readonly SQL[],
+): SQL {
+  if (ctx.phrases.length === 0 || fields.length === 0) return sql`true`;
+  return sql.join(
+    ctx.phrases.map((phrase) => phraseFound(fields, phrase)),
+    sql` and `,
+  );
+}
+
+function phrasesInChunkGroup(ctx: LibrarySliceContext): SQL {
+  if (ctx.phrases.length === 0) return sql`true`;
+  return sql.join(
+    ctx.phrases.map(
+      (phrase) => sql`bool_or(${phraseFound([sql`c.content`], phrase)})`,
+    ),
+    sql` and `,
+  );
+}
+
+function documentStatus(ctx: LibrarySliceContext): SQL {
+  const brain =
+    ctx.brainStatuses === null
+      ? sql`true`
+      : sql`d.brain_status = any(${textArray(ctx.brainStatuses)})`;
+  return sql`d.deleted_at is null and d.reading_status = any(${textArray(ctx.readingStatuses)}) and ${brain}`;
+}
+
+function inRequestedProjects(ctx: LibrarySliceContext, target: SQL): SQL {
+  if (ctx.projectIds === null) return sql`true`;
+  return sql`exists (
+    select 1 from public.project_items pi
+    where pi.space_id = ${ctx.spaceId}::uuid
+      and pi.deleted_at is null
+      and pi.project_id = any(${uuidArray(ctx.projectIds)})
+      and (${target})
+  )`;
+}
+
+function highlightRowEligibility(
+  ctx: LibrarySliceContext,
+  highlightId: SQL,
+): SQL {
+  if (ctx.isAgent) {
+    return sql`private.library_highlight_eligible(${highlightId}, ${textArray(ctx.readingStatuses)}, ${nullableTextArray(ctx.brainStatuses)}, ${nullableText(ctx.highlightOrigin)}, ${nullableText(ctx.highlightProvenance)})`;
+  }
+  const origin =
+    ctx.highlightOrigin === null
+      ? sql`true`
+      : ctx.highlightOrigin === "document"
+        ? sql`h.document_id is not null`
+        : sql`h.document_id is null`;
+  const provenance =
+    ctx.highlightProvenance === null
+      ? sql`true`
+      : sql`h.provenance = ${ctx.highlightProvenance}`;
+  return sql`h.deleted_at is null
+    and (h.document_id is null or (d.id is not null and ${documentStatus(ctx)}))
+    and ${origin} and ${provenance}`;
+}
+
+const HIGHLIGHT_PARENT_JOIN = sql`left join public.documents d on d.space_id = h.space_id and d.id = h.document_id`;
+
+function canReadParentTitles(ctx: LibrarySliceContext): boolean {
+  return ctx.scopes.has("documents:read");
+}
+
+function highlightRowsFrom(ctx: LibrarySliceContext): SQL {
+  return !ctx.isAgent || canReadParentTitles(ctx)
+    ? sql`public.highlights h ${HIGHLIGHT_PARENT_JOIN}`
+    : sql`public.highlights h`;
+}
+
+function documentBodyFrom(ctx: LibrarySliceContext): SQL {
+  return ctx.isAgent
+    ? sql`public.chunks c`
+    : sql`public.chunks c join public.documents d on d.space_id = c.space_id and d.id = c.document_id`;
+}
+
+function documentBodyWhere(ctx: LibrarySliceContext): SQL {
+  const eligible = ctx.isAgent
+    ? sql`private.library_document_eligible(c.document_id, ${textArray(ctx.readingStatuses)}, ${nullableTextArray(ctx.brainStatuses)})`
+    : documentStatus(ctx);
+  return sql`c.space_id = ${ctx.spaceId}::uuid
+    and c.document_id is not null and c.highlight_id is null and c.note_id is null
+    and c.deleted_at is null
+    and ${eligible}
+    and exists (
+      select 1 from public.document_snapshots ds
+      where ds.space_id = c.space_id and ds.document_id = c.document_id and ds.deleted_at is null
+    )
+    and ${inRequestedProjects(ctx, sql`pi.document_id = c.document_id`)}`;
+}
+
+function documentTitleWhere(ctx: LibrarySliceContext): SQL {
+  return sql`d.space_id = ${ctx.spaceId}::uuid
+    and ${documentStatus(ctx)}
+    and ${inRequestedProjects(ctx, sql`pi.document_id = d.id`)}`;
+}
+
+function highlightRowWhere(ctx: LibrarySliceContext): SQL {
+  return sql`h.space_id = ${ctx.spaceId}::uuid
+    and h.deleted_at is null
+    and ${highlightRowEligibility(ctx, sql`h.id`)}
+    and ${inRequestedProjects(ctx, sql`pi.highlight_id = h.id or (h.document_id is not null and pi.document_id = h.document_id)`)}`;
+}
+
+function highlightChunkFrom(ctx: LibrarySliceContext): SQL {
+  if (ctx.plan.highlight === "highlights") {
+    return sql`public.chunks c join public.highlights h on h.space_id = c.space_id and h.id = c.highlight_id${ctx.isAgent ? sql`` : sql` ${HIGHLIGHT_PARENT_JOIN}`}`;
+  }
+  return ctx.isAgent
+    ? sql`public.chunks c`
+    : sql`public.chunks c join public.highlights h on h.space_id = c.space_id and h.id = c.highlight_id ${HIGHLIGHT_PARENT_JOIN}`;
+}
+
+function highlightChunkWhere(ctx: LibrarySliceContext): SQL {
+  const readsHighlightRow = !ctx.isAgent || ctx.plan.highlight === "highlights";
+  const eligibility = readsHighlightRow
+    ? highlightRowEligibility(ctx, sql`h.id`)
+    : highlightRowEligibility(ctx, sql`c.highlight_id`);
+  const parentDocument = readsHighlightRow
+    ? sql`h.document_id`
+    : sql`c.document_id`;
+  return sql`c.space_id = ${ctx.spaceId}::uuid
+    and c.highlight_id is not null
+    and c.deleted_at is null
+    and ${eligibility}
+    and ${inRequestedProjects(ctx, sql`pi.highlight_id = c.highlight_id or (${parentDocument} is not null and pi.document_id = ${parentDocument})`)}`;
+}
+
+function noteWhere(ctx: LibrarySliceContext, alias: "n" | "c"): SQL {
+  const projectTarget =
+    alias === "n" ? sql`pi.note_id = n.id` : sql`pi.note_id = c.note_id`;
+  return sql`n.space_id = ${ctx.spaceId}::uuid
+    and n.deleted_at is null
+    and ${inRequestedProjects(ctx, projectTarget)}`;
+}
+
+function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
+  const q = tsQuery(ctx);
+  const branches: SQL[] = [];
+  if (ctx.plan.docTitle) {
+    branches.push(sql`
+      select 'doc_title'::text as branch, 'document'::text as kind, d.id as id,
+        ts_rank_cd(d.title_tsv, ${q})::float8 as score,
+        array['title']::text[] as matched, null::uuid as chunk_id
+      from public.documents d
+      where ${documentTitleWhere(ctx)}
+        and d.title_tsv @@ ${q}
+        and ${phrasesInFields(ctx, [sql`d.title`, sql`d.author`])}`);
+  }
+  if (ctx.plan.docBody) {
+    const latestSnapshot = sql`(
+      select ds.markdown_content from public.document_snapshots ds
+      where ds.space_id = ${ctx.spaceId}::uuid and ds.document_id = c.document_id and ds.deleted_at is null
+      order by ds.captured_at desc, ds.id desc
+      limit 1
+    )`;
+    branches.push(sql`
+      select 'doc_body'::text as branch, 'document'::text as kind, c.document_id as id,
+        max(ts_rank_cd(c.tsv, ${q}))::float8 as score,
+        array['body']::text[] as matched,
+        (array_agg(c.id order by ts_rank_cd(c.tsv, ${q}) desc, c.id asc))[1] as chunk_id
+      from ${documentBodyFrom(ctx)}
+      where ${documentBodyWhere(ctx)}
+        and c.tsv @@ ${q}
+      group by c.document_id
+      having ${phrasesInFields(ctx, [latestSnapshot])}`);
+  }
+  if (ctx.plan.highlight === "highlights") {
+    const parentTitle = canReadParentTitles(ctx);
+    const titleMatch = parentTitle
+      ? sql`(d.id is not null and d.deleted_at is null and d.title_tsv @@ ${q})`
+      : sql`false`;
+    const titleScore = parentTitle
+      ? sql`case when ${titleMatch} then ts_rank_cd(d.title_tsv, ${q}) end`
+      : sql`null::real`;
+    const fields = [
+      sql`h.text`,
+      sql`h.note`,
+      sql`h.chapter`,
+      sql`h.attributed_work`,
+      sql`h.attributed_to`,
+      ...(parentTitle
+        ? [
+            sql`case when ${titleMatch} then d.title end`,
+            sql`case when ${titleMatch} then d.author end`,
+          ]
+        : []),
+    ];
+    branches.push(sql`
+      select 'highlight'::text as branch, 'highlight'::text as kind, h.id as id,
+        greatest(
+          case when h.search_tsv @@ ${q} then ts_rank_cd(h.search_tsv, ${q}) end,
+          ${titleScore}
+        )::float8 as score,
+        array_remove(array[
+          case when h.search_tsv @@ ${q} then 'highlight' end,
+          case when ${titleMatch} then 'title' end
+        ], null)::text[] as matched,
+        null::uuid as chunk_id
+      from ${highlightRowsFrom(ctx)}
+      where ${highlightRowWhere(ctx)}
+        and (h.search_tsv @@ ${q} or ${titleMatch})
+        and ${phrasesInFields(ctx, fields)}`);
+  }
+  if (ctx.plan.highlight === "chunks") {
+    branches.push(sql`
+      select 'highlight'::text as branch, 'highlight'::text as kind, c.highlight_id as id,
+        max(ts_rank_cd(c.tsv, ${q}))::float8 as score,
+        array['highlight']::text[] as matched,
+        (array_agg(c.id order by ts_rank_cd(c.tsv, ${q}) desc, c.id asc))[1] as chunk_id
+      from ${highlightChunkFrom(ctx)}
+      where ${highlightChunkWhere(ctx)}
+        and c.tsv @@ ${q}
+      group by c.highlight_id
+      having ${phrasesInChunkGroup(ctx)}`);
+  }
+  if (ctx.plan.note) {
+    branches.push(sql`
+      select 'note'::text as branch, 'note'::text as kind, n.id as id,
+        ts_rank_cd(n.search_tsv, ${q})::float8 as score,
+        array['note']::text[] as matched, null::uuid as chunk_id
+      from public.notes n
+      where ${noteWhere(ctx, "n")}
+        and n.search_tsv @@ ${q}
+        and ${phrasesInFields(ctx, [sql`n.title`, sql`n.slug`, sql`n.body_markdown`])}`);
+  }
+  return branches;
+}
+
+export function libraryVectorSources(
+  ctx: LibrarySliceContext,
+): readonly LibraryVectorSource[] {
+  const sources: LibraryVectorSource[] = [];
+  if (ctx.plan.docTitle) {
+    sources.push({
+      branch: "doc_title",
+      kind: "document",
+      matched: "title",
+      from: sql`public.documents d`,
+      where: documentTitleWhere(ctx),
+      entityId: sql`d.id`,
+      chunkId: sql`null::uuid`,
+      embedding: sql`d.title_embedding`,
+      hnswRowLimit: LIBRARY_BRANCH_ENTITY_CAP,
+    });
+  }
+  if (ctx.plan.docBody) {
+    sources.push({
+      branch: "doc_body",
+      kind: "document",
+      matched: "body",
+      from: documentBodyFrom(ctx),
+      where: documentBodyWhere(ctx),
+      entityId: sql`c.document_id`,
+      chunkId: sql`c.id`,
+      embedding: sql`c.embedding`,
+      hnswRowLimit: HNSW_CHUNK_ROW_LIMIT,
+    });
+  }
+  if (ctx.plan.highlight !== null) {
+    sources.push({
+      branch: "highlight",
+      kind: "highlight",
+      matched: "highlight",
+      from: highlightChunkFrom(ctx),
+      where: highlightChunkWhere(ctx),
+      entityId: sql`c.highlight_id`,
+      chunkId: sql`c.id`,
+      embedding: sql`c.embedding`,
+      hnswRowLimit: HNSW_CHUNK_ROW_LIMIT,
+    });
+  }
+  if (ctx.plan.note) {
+    sources.push({
+      branch: "note",
+      kind: "note",
+      matched: "note",
+      from: sql`public.chunks c join public.notes n on n.space_id = c.space_id and n.id = c.note_id`,
+      where: sql`c.space_id = ${ctx.spaceId}::uuid and c.note_id is not null and c.deleted_at is null and ${noteWhere(ctx, "c")}`,
+      entityId: sql`c.note_id`,
+      chunkId: sql`c.id`,
+      embedding: sql`c.embedding`,
+      hnswRowLimit: HNSW_CHUNK_ROW_LIMIT,
+    });
+  }
+  return sources;
+}
+
+function distance(source: LibraryVectorSource, vectorText: string): SQL {
+  return sql`(${source.embedding} operator(extensions.<=>) ${vectorText}::extensions.vector)`;
+}
+
+export function vectorCountStatement(source: LibraryVectorSource): SQL {
+  return sql`select count(*)::int as cnt from (
+    select 1 from ${source.from}
+    where ${source.where} and ${source.embedding} is not null
+    limit ${LIBRARY_EXACT_VECTOR_MAX + 1}
+  ) visible`;
+}
+
+function exactVectorStatement(
+  source: LibraryVectorSource,
+  vectorText: string,
+): SQL {
+  return sql`select ${source.branch}::text as branch, ${source.kind}::text as kind, s.entity_id as id,
+      min(s.dist)::float8 as score, array[${source.matched}::text] as matched,
+      (array_agg(s.chunk_id order by s.dist asc, s.chunk_id asc))[1] as chunk_id
+    from (
+      select ${source.entityId} as entity_id, ${source.chunkId} as chunk_id,
+        nullif(${distance(source, vectorText)}, 'NaN'::float8) as dist
+      from ${source.from}
+      where ${source.where} and ${source.embedding} is not null
+    ) s
+    where s.dist is not null
+    group by s.entity_id
+    order by score asc, id asc
+    limit ${LIBRARY_BRANCH_ENTITY_CAP}`;
+}
+
+export function hnswVectorStatement(
+  source: LibraryVectorSource,
+  vectorText: string,
+): SQL {
+  return sql`select ${source.branch}::text as branch, ${source.kind}::text as kind, ${source.entityId} as id,
+      nullif(${distance(source, vectorText)}, 'NaN'::float8)::float8 as score,
+      array[${source.matched}::text] as matched, ${source.chunkId} as chunk_id
+    from ${source.from}
+    where ${source.where} and ${source.embedding} is not null
+    order by ${source.embedding} operator(extensions.<=>) ${vectorText}::extensions.vector
+    limit ${source.hnswRowLimit}`;
+}
+
+const BranchRowSchema = z.object({
+  branch: z.enum(["doc_title", "doc_body", "highlight", "note"]),
+  kind: LibrarySearchEntityKindSchema,
+  id: z.string(),
+  score: RawSignalScoreSchema,
+  matched: z.array(LibrarySearchMatchedInSchema),
+  chunk_id: z.string().nullable(),
+});
+type BranchRow = z.output<typeof BranchRowSchema>;
+
+const LexicalRowSchema = z.object({
+  kind: LibrarySearchEntityKindSchema,
+  id: z.string(),
+  score: z.number(),
+  matched: z.array(LibrarySearchMatchedInSchema),
+  chunk_id: z.string().nullable(),
+});
+
+const GateRowSchema = z.object({
+  digest: z.string().nullable(),
+  searchable: z.boolean(),
+});
+const CountRowSchema = z.object({ cnt: z.number() });
+const IdRowSchema = z.object({ id: z.string() });
+
+function selectRows<S extends z.ZodType>(
+  tx: AlmetiaDb,
+  statement: SQL,
+  schema: S,
+): Effect.Effect<readonly z.output<S>[], RetrievalError> {
+  return Effect.tryPromise({
+    try: async () =>
+      Array.from(await tx.execute(statement), (row) => schema.parse(row)),
+    catch: toRetrievalError,
+  });
+}
+
+function runStatement(
+  tx: AlmetiaDb,
+  statement: SQL,
+): Effect.Effect<void, RetrievalError> {
+  return Effect.tryPromise({
+    try: async () => {
+      await tx.execute(statement);
+    },
+    catch: toRetrievalError,
+  });
+}
+
+function fingerprintOf(prepared: PreparedSearch, digest: string): string {
+  const payload = JSON.stringify({
+    v: 1,
+    spaceId: prepared.spaceId,
+    digest,
+    query: prepared.query,
+    requestedMode: prepared.requestedMode,
+    effectiveMode: prepared.effectiveMode,
+    types: prepared.filters.types,
+    projectIds: prepared.filters.projectIds,
+    readingStatuses: prepared.filters.readingStatuses,
+    brainStatuses: prepared.filters.brainStatuses,
+    highlightOrigin: prepared.filters.highlightOrigin,
+    highlightProvenance: prepared.filters.highlightProvenance,
+  });
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+function rowCandidates(
+  row: BranchRow,
+  signal: LibraryEntityCandidate["signal"],
+): LibraryEntityCandidate[] {
+  return row.matched.map((matchedIn) => ({
+    kind: row.kind,
+    id: row.id,
+    signal,
+    score: row.score,
+    matchedIn,
+    chunkId: row.chunk_id,
+  }));
+}
+
+function unionAll(statements: readonly SQL[]): SQL {
+  return sql.join(
+    statements.map((statement) => sql`(${statement})`),
+    sql` union all `,
+  );
+}
+
+function lexicalStatement(
+  ctx: LibrarySliceContext,
+  cursor: LibrarySearchCursor | null,
+  limit: number,
+): SQL {
+  const keyset =
+    cursor === null
+      ? sql`true`
+      : sql`(e.score < ${cursor.score}::float8 or (e.score = ${cursor.score}::float8 and (e.kind collate "C" > ${cursor.kind}::text or (e.kind = ${cursor.kind}::text and e.id > ${cursor.id}::uuid))))`;
+  return sql`
+    with branches as (${unionAll(ftsBranches(ctx))}),
+    entities as (
+      select b.kind, b.id, max(b.score) as score,
+        array_agg(distinct m.slice) as matched,
+        (array_agg(b.chunk_id order by b.score desc, b.chunk_id asc) filter (where b.chunk_id is not null))[1] as chunk_id
+      from branches b
+      cross join lateral unnest(b.matched) as m(slice)
+      group by b.kind, b.id
+    )
+    select e.kind, e.id::text as id, e.score, e.matched, e.chunk_id::text as chunk_id
+    from entities e
+    where ${keyset}
+    order by e.score desc, e.kind collate "C" asc, e.id asc
+    limit ${limit + 1}`;
+}
+
+function hybridFtsStatement(ctx: LibrarySliceContext): SQL {
+  return unionAll(
+    ftsBranches(ctx).map(
+      (branch) =>
+        sql`select b.branch, b.kind, b.id::text as id, b.score, b.matched, b.chunk_id::text as chunk_id
+          from (${branch}) b
+          order by b.score desc, b.id asc
+          limit ${LIBRARY_BRANCH_ENTITY_CAP}`,
+    ),
+  );
+}
+
+function loadVectorCandidates(
+  tx: AlmetiaDb,
+  ctx: LibrarySliceContext,
+  embedding: readonly number[],
+): Effect.Effect<readonly LibraryEntityCandidate[], RetrievalError> {
+  const vectorText = `[${embedding.join(",")}]`;
+  return Effect.gen(function* () {
+    const sources = libraryVectorSources(ctx);
+    if (sources.length === 0) return [];
+    const plans = yield* Effect.forEach(sources, (source) =>
+      Effect.map(
+        selectRows(tx, vectorCountStatement(source), CountRowSchema),
+        (rows) => ({ source, visible: rows[0]?.cnt ?? 0 }),
+      ),
+    );
+    const active = plans.filter((plan) => plan.visible > 0);
+    if (active.length === 0) return [];
+    if (active.some((plan) => plan.visible > LIBRARY_EXACT_VECTOR_MAX)) {
+      yield* runStatement(tx, sql`set local hnsw.ef_search = 200`);
+      yield* runStatement(
+        tx,
+        sql`set local hnsw.iterative_scan = 'strict_order'`,
+      );
+    }
+    const rows = yield* selectRows(
+      tx,
+      sql`select v.branch, v.kind, v.id::text as id, v.score, v.matched, v.chunk_id::text as chunk_id
+        from (${unionAll(
+          active.map((plan) =>
+            plan.visible > LIBRARY_EXACT_VECTOR_MAX
+              ? hnswVectorStatement(plan.source, vectorText)
+              : exactVectorStatement(plan.source, vectorText),
+          ),
+        )}) v`,
+      BranchRowSchema,
+    );
+    return active.flatMap((plan) =>
+      capBranchCandidates(
+        rows
+          .filter((row) => row.branch === plan.source.branch)
+          .flatMap((row) => rowCandidates(row, "vector")),
+        LIBRARY_BRANCH_ENTITY_CAP,
+      ),
+    );
+  });
+}
+
+function sliceContext(
+  prepared: PreparedSearch,
+  projectIds: readonly string[] | null,
+): LibrarySliceContext {
+  return {
+    spaceId: prepared.spaceId,
+    isAgent: prepared.claims.role === "almetia_agent",
+    scopes: prepared.scopes,
+    plan: prepared.plan,
+    readingStatuses: prepared.filters.readingStatuses,
+    brainStatuses: prepared.filters.brainStatuses,
+    highlightOrigin: prepared.filters.highlightOrigin,
+    highlightProvenance: prepared.filters.highlightProvenance,
+    projectIds,
+    query: prepared.query,
+    phrases: prepared.phrases,
+  };
+}
+
+function visibleRequestedProjects(
+  tx: AlmetiaDb,
+  prepared: PreparedSearch,
+): Effect.Effect<readonly string[] | null, RetrievalError> {
+  const requested = prepared.filters.projectIds;
+  if (requested === null) return Effect.succeed(null);
+  if (!prepared.scopes.has("projects:read") || requested.length === 0) {
+    return Effect.succeed([]);
+  }
+  return Effect.map(
+    selectRows(
+      tx,
+      sql`select p.id::text as id from public.projects p
+        where p.space_id = ${prepared.spaceId}::uuid
+          and p.deleted_at is null
+          and p.id = any(${uuidArray(requested)})
+        order by p.id`,
+      IdRowSchema,
+    ),
+    (rows) => rows.map((row) => row.id),
+  );
+}
+
+function visibilityDigest(prepared: PreparedSearch): SQL {
+  switch (prepared.claims.role) {
+    case "almetia_agent":
+      return sql`private.library_visibility_digest(${textArray(prepared.scopeList)})`;
+    case "authenticated":
+      return sql`(
+        select encode(pg_catalog.sha256(convert_to(
+          'owner|' || s.id::text || '|' || ${prepared.scopeList.join(",")}::text || '|' || (
+            select count(*) filter (where scoped.deleted_at is null)::text || ':' || coalesce(max(scoped.sync_seq), 0)::text
+            from (
+              select p.sync_seq, p.deleted_at from public.projects p where p.space_id = s.id
+              union all
+              select pi.sync_seq, pi.deleted_at from public.project_items pi where pi.space_id = s.id
+            ) scoped
+          ),
+          'utf8'
+        )), 'hex')
+        from public.spaces s
+        where s.id = ${prepared.spaceId}::uuid
+      )`;
+    case "anon":
+      return sql`null::text`;
+    default: {
+      const unreachable: never = prepared.claims.role;
+      return unreachable;
+    }
+  }
+}
+
+export function loadCandidates(
+  tx: AlmetiaDb,
+  prepared: PreparedSearch,
+): Effect.Effect<CandidateSet, RetrievalError | LibrarySearchCursorStale> {
+  return Effect.gen(function* () {
+    const [gate] = yield* selectRows(
+      tx,
+      sql`select
+          ${visibilityDigest(prepared)} as digest,
+          case
+            when numnode(websearch_to_tsquery('english', ${prepared.query})) = 0 then false
+            else not (''::tsvector @@ websearch_to_tsquery('english', ${prepared.query}))
+          end as searchable`,
+      GateRowSchema,
+    );
+    const digest = gate?.digest ?? null;
+    if (digest === null) {
+      if (prepared.cursor !== null) {
+        return yield* Effect.fail(stale("inactive_visibility"));
+      }
+      return { _tag: "empty" };
+    }
+    const fingerprint = fingerprintOf(prepared, digest);
+    if (
+      prepared.cursor !== null &&
+      prepared.cursor.fingerprint !== fingerprint
+    ) {
+      return yield* Effect.fail(stale("fingerprint_mismatch"));
+    }
+    if (gate?.searchable !== true || !hasAnySlice(prepared.plan)) {
+      return { _tag: "empty" };
+    }
+    const projectIds = yield* visibleRequestedProjects(tx, prepared);
+    if (projectIds !== null && projectIds.length === 0) {
+      return { _tag: "empty" };
+    }
+    const ctx = sliceContext(prepared, projectIds);
+
+    if (prepared.queryEmbedding === null) {
+      const rows = yield* selectRows(
+        tx,
+        lexicalStatement(ctx, prepared.cursor, prepared.limit),
+        LexicalRowSchema,
+      );
+      return {
+        _tag: "lexical",
+        fingerprint,
+        rows: rows.map((row) => ({
+          kind: row.kind,
+          id: row.id,
+          score: row.score,
+          sources: ["fts"],
+          matchedIn: sortMatchedIn(row.matched),
+          ftsChunkId: row.chunk_id,
+          vectorChunkId: null,
+        })),
+      };
+    }
+
+    const ftsRows = yield* selectRows(
+      tx,
+      hybridFtsStatement(ctx),
+      BranchRowSchema,
+    );
+    const vectorRows = yield* loadVectorCandidates(
+      tx,
+      ctx,
+      prepared.queryEmbedding,
+    );
+    return {
+      _tag: "hybrid",
+      fingerprint,
+      candidates: [
+        ...ftsRows.flatMap((row) => rowCandidates(row, "fts")),
+        ...vectorRows,
+      ],
+    };
+  });
+}
+
+export function rankEntities(
+  candidates: CandidateSet,
+  prepared: PreparedSearch,
+): RankedPage {
+  switch (candidates._tag) {
+    case "empty":
+      return { _tag: "empty" };
+    case "lexical":
+      return {
+        _tag: "page",
+        fingerprint: candidates.fingerprint,
+        entities: candidates.rows.slice(0, prepared.limit),
+        hasMore: candidates.rows.length > prepared.limit,
+      };
+    case "hybrid": {
+      const ranked = rankLibraryEntities(candidates.candidates, {
+        requireFts: prepared.phrases.length > 0,
+      });
+      const { page, hasMore } = pageLibraryEntities(
+        ranked,
+        prepared.cursor,
+        prepared.limit,
+      );
+      return {
+        _tag: "page",
+        fingerprint: candidates.fingerprint,
+        entities: page,
+        hasMore,
+      };
+    }
+    default: {
+      const unreachable: never = candidates;
+      return unreachable;
+    }
+  }
+}
+
+const DocumentRowSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  author: z.string().nullable(),
+  canonical_url: z.string().nullable(),
+});
+const HighlightRowSchema = z.object({
+  id: z.string(),
+  document_id: z.string().nullable(),
+  text: z.string(),
+  note: z.string().nullable(),
+  chapter: z.string().nullable(),
+  location_start: z.string().nullable(),
+  location_end: z.string().nullable(),
+  anchor: z.unknown(),
+  provenance: z.string().nullable(),
+  attributed_to: z.string().nullable(),
+  attributed_work: z.string().nullable(),
+  attributed_url: z.string().nullable(),
+  attributed_locator: z.string().nullable(),
+});
+type HighlightRow = z.output<typeof HighlightRowSchema>;
+const NoteRowSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  slug: z.string(),
+  body_markdown: z.string(),
+});
+const ChunkRowSchema = z.object({ id: z.string(), content: z.string() });
+const ChunkParentSchema = z.object({
+  highlight_id: z.string(),
+  document_id: z.string(),
+});
+const MembershipRowSchema = z.object({
+  project_id: z.string(),
+  document_id: z.string().nullable(),
+  highlight_id: z.string().nullable(),
+  note_id: z.string().nullable(),
+});
+const HeadlineRowSchema = z.object({ headline: z.string() });
+
+function loadDocuments(
+  tx: AlmetiaDb,
+  spaceId: string,
+  ids: readonly string[],
+): Effect.Effect<
+  ReadonlyMap<string, z.output<typeof DocumentRowSchema>>,
+  RetrievalError
+> {
+  if (ids.length === 0) return Effect.succeed(new Map());
+  return Effect.map(
+    selectRows(
+      tx,
+      sql`select d.id::text as id, d.title, d.author, d.canonical_url from public.documents d
+        where d.space_id = ${spaceId}::uuid and d.deleted_at is null and d.id = any(${uuidArray(ids)})`,
+      DocumentRowSchema,
+    ),
+    (rows) => new Map(rows.map((row) => [row.id, row])),
+  );
+}
+
+function loadHighlights(
+  tx: AlmetiaDb,
+  spaceId: string,
+  ids: readonly string[],
+): Effect.Effect<ReadonlyMap<string, HighlightRow>, RetrievalError> {
+  if (ids.length === 0) return Effect.succeed(new Map());
+  return Effect.map(
+    selectRows(
+      tx,
+      sql`select h.id::text as id, h.document_id::text as document_id, h.text, h.note, h.chapter,
+          h.location_start, h.location_end, h.anchor, h.provenance, h.attributed_to,
+          h.attributed_work, h.attributed_url, h.attributed_locator
+        from public.highlights h
+        where h.space_id = ${spaceId}::uuid and h.deleted_at is null and h.id = any(${uuidArray(ids)})`,
+      HighlightRowSchema,
+    ),
+    (rows) => new Map(rows.map((row) => [row.id, row])),
+  );
+}
+
+function loadNotes(
+  tx: AlmetiaDb,
+  spaceId: string,
+  ids: readonly string[],
+): Effect.Effect<
+  ReadonlyMap<string, z.output<typeof NoteRowSchema>>,
+  RetrievalError
+> {
+  if (ids.length === 0) return Effect.succeed(new Map());
+  return Effect.map(
+    selectRows(
+      tx,
+      sql`select n.id::text as id, n.title, n.slug, n.body_markdown from public.notes n
+        where n.space_id = ${spaceId}::uuid and n.deleted_at is null and n.id = any(${uuidArray(ids)})`,
+      NoteRowSchema,
+    ),
+    (rows) => new Map(rows.map((row) => [row.id, row])),
+  );
+}
+
+function loadChunks(
+  tx: AlmetiaDb,
+  spaceId: string,
+  ids: readonly string[],
+): Effect.Effect<ReadonlyMap<string, string>, RetrievalError> {
+  if (ids.length === 0) return Effect.succeed(new Map());
+  return Effect.map(
+    selectRows(
+      tx,
+      sql`select c.id::text as id, c.content from public.chunks c
+        where c.space_id = ${spaceId}::uuid and c.deleted_at is null and c.id = any(${uuidArray(ids)})`,
+      ChunkRowSchema,
+    ),
+    (rows) => new Map(rows.map((row) => [row.id, row.content])),
+  );
+}
+
+function addToSetMap(
+  map: Map<string, Set<string>>,
+  key: string,
+  value: string,
+): void {
+  const existing = map.get(key);
+  if (existing === undefined) map.set(key, new Set([value]));
+  else existing.add(value);
+}
+
+async function resolveLibraryCitations(
+  tx: AlmetiaDb,
+  spaceId: string,
+  request: LibraryCitationLookup,
+  scopes: ReadonlySet<ApiScope>,
+): Promise<LibraryResolvedCitations> {
+  const run = <A>(effect: Effect.Effect<A, RetrievalError>) =>
+    Effect.runPromise(effect);
+  const readsDocuments = scopes.has("documents:read");
+  const readsHighlights = scopes.has("highlights:read");
+  const readsProjects = scopes.has("projects:read");
+
+  const visibleProjectIds = readsProjects
+    ? new Set(
+        (
+          await run(
+            selectRows(
+              tx,
+              sql`select p.id::text as id from public.projects p where p.space_id = ${spaceId}::uuid and p.deleted_at is null`,
+              IdRowSchema,
+            ),
+          )
+        ).map((row) => row.id),
+      )
+    : new Set<string>();
+
+  const highlightRows = readsHighlights
+    ? await run(loadHighlights(tx, spaceId, request.highlightIds))
+    : new Map<string, HighlightRow>();
+  const parentByHighlight = new Map<string, string>();
+  if (readsHighlights) {
+    for (const row of highlightRows.values()) {
+      if (row.document_id !== null)
+        parentByHighlight.set(row.id, row.document_id);
+    }
+  } else if (readsProjects && request.highlightIds.length > 0) {
+    const parents = await run(
+      selectRows(
+        tx,
+        sql`select distinct c.highlight_id::text as highlight_id, c.document_id::text as document_id
+          from public.chunks c
+          where c.space_id = ${spaceId}::uuid and c.deleted_at is null and c.document_id is not null
+            and c.highlight_id = any(${uuidArray(request.highlightIds)})`,
+        ChunkParentSchema,
+      ),
+    );
+    for (const row of parents)
+      parentByHighlight.set(row.highlight_id, row.document_id);
+  }
+
+  const parentIds = uniqueSorted([...parentByHighlight.values()]);
+  const documentRows = readsDocuments
+    ? await run(
+        loadDocuments(
+          tx,
+          spaceId,
+          uniqueSorted([...request.documentIds, ...parentIds]),
+        ),
+      )
+    : new Map<string, z.output<typeof DocumentRowSchema>>();
+  const noteRows = scopes.has("brain:read")
+    ? await run(loadNotes(tx, spaceId, request.noteIds))
+    : new Map<string, z.output<typeof NoteRowSchema>>();
+
+  const projectsByDocument = new Map<string, Set<string>>();
+  const projectsByHighlight = new Map<string, Set<string>>();
+  const projectsByNote = new Map<string, Set<string>>();
+  const membershipDocumentIds = uniqueSorted([
+    ...request.documentIds,
+    ...parentIds,
+  ]);
+  if (visibleProjectIds.size > 0) {
+    const memberships = await run(
+      selectRows(
+        tx,
+        sql`select pi.project_id::text as project_id, pi.document_id::text as document_id,
+            pi.highlight_id::text as highlight_id, pi.note_id::text as note_id
+          from public.project_items pi
+          where pi.space_id = ${spaceId}::uuid and pi.deleted_at is null
+            and pi.project_id = any(${uuidArray([...visibleProjectIds])})
+            and (
+              pi.document_id = any(${uuidArray(membershipDocumentIds)})
+              or pi.highlight_id = any(${uuidArray(request.highlightIds)})
+              or pi.note_id = any(${uuidArray(request.noteIds)})
+            )`,
+        MembershipRowSchema,
+      ),
+    );
+    for (const row of memberships) {
+      if (row.document_id !== null)
+        addToSetMap(projectsByDocument, row.document_id, row.project_id);
+      if (row.highlight_id !== null)
+        addToSetMap(projectsByHighlight, row.highlight_id, row.project_id);
+      if (row.note_id !== null)
+        addToSetMap(projectsByNote, row.note_id, row.project_id);
+    }
+  }
+
+  const documents = new Map<string, DocumentCitation>();
+  for (const documentId of request.documentIds) {
+    const row = documentRows.get(documentId);
+    documents.set(
+      documentId,
+      buildDocumentCitation(
+        {
+          documentId,
+          title: row?.title ?? null,
+          author: row?.author ?? null,
+          canonicalUrl: row?.canonical_url ?? null,
+          projectIds: [...(projectsByDocument.get(documentId) ?? [])],
+        },
+        visibleProjectIds,
+      ),
+    );
+  }
+
+  const highlights = new Map<string, HighlightCitation>();
+  for (const highlightId of request.highlightIds) {
+    const row = highlightRows.get(highlightId);
+    const parentId = parentByHighlight.get(highlightId);
+    const parent =
+      parentId === undefined ? undefined : documentRows.get(parentId);
+    const anchor = HighlightAnchorSchema.safeParse(row?.anchor);
+    const provenance = HighlightProvenanceSchema.safeParse(row?.provenance);
+    highlights.set(
+      highlightId,
+      buildHighlightCitation(
+        {
+          highlightId,
+          documentId: parent?.id ?? null,
+          documentTitle: parent?.title ?? null,
+          documentAuthor: parent?.author ?? null,
+          canonicalUrl: parent?.canonical_url ?? null,
+          locationStart: row?.location_start ?? null,
+          locationEnd: row?.location_end ?? null,
+          chapter: row?.chapter ?? null,
+          anchor: anchor.success ? anchor.data : null,
+          provenance: provenance.success ? provenance.data : null,
+          attributedTo: row?.attributed_to ?? null,
+          attributedWork: row?.attributed_work ?? null,
+          attributedUrl: row?.attributed_url ?? null,
+          attributedLocator: row?.attributed_locator ?? null,
+          projectIds: [
+            ...(projectsByHighlight.get(highlightId) ?? []),
+            ...(parentId === undefined
+              ? []
+              : (projectsByDocument.get(parentId) ?? [])),
+          ],
+        },
+        visibleProjectIds,
+      ),
+    );
+  }
+
+  const notes = new Map<string, NoteCitation>();
+  for (const noteId of request.noteIds) {
+    const row = noteRows.get(noteId);
+    notes.set(
+      noteId,
+      buildNoteCitation(
+        {
+          noteId,
+          title: row?.title ?? null,
+          slug: row?.slug ?? null,
+          projectIds: [...(projectsByNote.get(noteId) ?? [])],
+        },
+        visibleProjectIds,
+      ),
+    );
+  }
+
+  return { documents, highlights, notes };
+}
+
+function scopedProjectIds(
+  projectIds: readonly string[],
+  scopes: ReadonlySet<ApiScope>,
+): string[] {
+  return scopes.has("projects:read") ? uniqueSorted(projectIds) : [];
+}
+
+function scopeDocumentCitation(
+  citation: DocumentCitation | undefined,
+  documentId: string,
+  scopes: ReadonlySet<ApiScope>,
+): DocumentCitation {
+  const base =
+    citation ??
+    buildDocumentCitation({ documentId, projectIds: [] }, new Set());
+  const readsDocuments = scopes.has("documents:read");
+  return {
+    ...base,
+    documentId,
+    title: readsDocuments ? base.title : null,
+    author: readsDocuments ? base.author : null,
+    canonicalUrl: readsDocuments ? base.canonicalUrl : null,
+    projectIds: scopedProjectIds(base.projectIds, scopes),
+  };
+}
+
+function scopeHighlightCitation(
+  citation: HighlightCitation | undefined,
+  highlightId: string,
+  scopes: ReadonlySet<ApiScope>,
+): HighlightCitation {
+  const base =
+    citation ??
+    buildHighlightCitation({ highlightId, projectIds: [] }, new Set());
+  const parent = scopes.has("documents:read")
+    ? base
+    : {
+        ...base,
+        documentId: null,
+        documentTitle: null,
+        documentAuthor: null,
+        canonicalUrl: null,
+      };
+  const metadata = scopes.has("highlights:read")
+    ? parent
+    : {
+        ...parent,
+        locationStart: null,
+        locationEnd: null,
+        chapter: null,
+        anchor: null,
+        provenance: null,
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+      };
+  return {
+    ...metadata,
+    highlightId,
+    projectIds: scopedProjectIds(base.projectIds, scopes),
+  };
+}
+
+function scopeNoteCitation(
+  citation: NoteCitation | undefined,
+  noteId: string,
+  scopes: ReadonlySet<ApiScope>,
+): NoteCitation {
+  const base =
+    citation ?? buildNoteCitation({ noteId, projectIds: [] }, new Set());
+  return {
+    ...base,
+    noteId,
+    projectIds: scopedProjectIds(base.projectIds, scopes),
+  };
+}
+
+function excerpt(text: string): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= SNIPPET_EXCERPT_CHARS) return collapsed;
+  const cut = collapsed.slice(0, SNIPPET_EXCERPT_CHARS);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+}
+
+type SnippetSource =
+  | { readonly _tag: "headline"; readonly text: string }
+  | { readonly _tag: "excerpt"; readonly text: string };
+
+function snippetSource(text: string, fts: boolean): SnippetSource {
+  return fts ? { _tag: "headline", text } : { _tag: "excerpt", text };
+}
+
+function joinText(parts: readonly (string | null | undefined)[]): string {
+  return parts
+    .filter((part): part is string => typeof part === "string" && part !== "")
+    .join(" ");
+}
+
+function renderSnippets(
+  tx: AlmetiaDb,
+  query: string,
+  sources: readonly SnippetSource[],
+): Effect.Effect<readonly string[], RetrievalError> {
+  const headlineTexts = sources.flatMap((source) =>
+    source._tag === "headline" ? [source.text] : [],
+  );
+  return Effect.map(
+    headlineTexts.length === 0
+      ? Effect.succeed([])
+      : selectRows(
+          tx,
+          sql`select ts_headline('english', x.body, websearch_to_tsquery('english', ${query}), ${HEADLINE_OPTIONS}) as headline
+            from unnest(${textArray(headlineTexts)}) with ordinality as x(body, ord)
+            order by x.ord`,
+          HeadlineRowSchema,
+        ),
+    (headlines) => {
+      let next = 0;
+      return sources.map((source) => {
+        switch (source._tag) {
+          case "excerpt":
+            return excerpt(source.text);
+          case "headline": {
+            const rendered = headlines[next]?.headline ?? source.text;
+            next += 1;
+            return rendered;
+          }
+          default: {
+            const unreachable: never = source;
+            return unreachable;
+          }
+        }
+      });
+    },
+  );
+}
+
+function ofKind(
+  entities: readonly RankedLibraryEntity[],
+  kind: LibrarySearchEntityKind,
+): readonly string[] {
+  return entities.filter((entity) => entity.kind === kind).map((e) => e.id);
+}
+
+export function emptyOutput(prepared: PreparedSearch): LibrarySearchOutput {
+  return {
+    query: prepared.query,
+    requestedMode: prepared.requestedMode,
+    effectiveMode: prepared.effectiveMode,
+    hits: [],
+    nextCursor: null,
+  };
+}
+
+export function hydratePage(
+  tx: AlmetiaDb,
+  prepared: PreparedSearch,
+  page: RankedPage,
+): Effect.Effect<LibrarySearchOutput, RetrievalError> {
+  if (page._tag === "empty" || page.entities.length === 0) {
+    return Effect.succeed(emptyOutput(prepared));
+  }
+  const { scopes, spaceId } = prepared;
+  const entities = page.entities;
+  const readsDocuments = scopes.has("documents:read");
+  const readsSource = scopes.has("source:read");
+  const readsHighlights = scopes.has("highlights:read");
+  const documentIds = ofKind(entities, "document");
+  const highlightIds = ofKind(entities, "highlight");
+  const noteIds = ofKind(entities, "note");
+
+  return Effect.gen(function* () {
+    const highlightRows = readsHighlights
+      ? yield* loadHighlights(tx, spaceId, highlightIds)
+      : new Map<string, HighlightRow>();
+    const parentIds = readsDocuments
+      ? [...highlightRows.values()].flatMap((row) =>
+          row.document_id === null ? [] : [row.document_id],
+        )
+      : [];
+    const documentRows = readsDocuments
+      ? yield* loadDocuments(
+          tx,
+          spaceId,
+          uniqueSorted([...documentIds, ...parentIds]),
+        )
+      : new Map<string, z.output<typeof DocumentRowSchema>>();
+    const noteRows = yield* loadNotes(tx, spaceId, noteIds);
+    const chunkIds = entities.flatMap((entity) => {
+      const usesChunk =
+        (entity.kind === "document" && readsSource) ||
+        (entity.kind === "highlight" && !readsHighlights);
+      const chunkId = entity.ftsChunkId ?? entity.vectorChunkId;
+      return usesChunk && chunkId !== null ? [chunkId] : [];
+    });
+    const chunkRows = yield* loadChunks(tx, spaceId, uniqueSorted(chunkIds));
+
+    const sources = entities.map((entity): SnippetSource => {
+      const fts = entity.sources.includes("fts");
+      switch (entity.kind) {
+        case "document": {
+          const row = documentRows.get(entity.id);
+          const titleText = joinText([row?.title, row?.author]);
+          if (readsSource) {
+            const ftsChunk =
+              entity.ftsChunkId === null
+                ? undefined
+                : chunkRows.get(entity.ftsChunkId);
+            if (ftsChunk !== undefined) return snippetSource(ftsChunk, true);
+            if (fts && titleText !== "") return snippetSource(titleText, true);
+            const vectorChunk =
+              entity.vectorChunkId === null
+                ? undefined
+                : chunkRows.get(entity.vectorChunkId);
+            if (vectorChunk !== undefined)
+              return snippetSource(vectorChunk, false);
+          }
+          return snippetSource(titleText, fts);
+        }
+        case "highlight": {
+          if (readsHighlights) {
+            const row = highlightRows.get(entity.id);
+            return snippetSource(
+              fts ? joinText([row?.text, row?.note]) : (row?.text ?? ""),
+              fts,
+            );
+          }
+          const chunkId = entity.ftsChunkId ?? entity.vectorChunkId;
+          const chunk = chunkId === null ? undefined : chunkRows.get(chunkId);
+          return snippetSource(chunk ?? "", fts && entity.ftsChunkId !== null);
+        }
+        case "note": {
+          const row = noteRows.get(entity.id);
+          const text = row === undefined ? "" : row.body_markdown || row.title;
+          return snippetSource(
+            fts && row !== undefined
+              ? joinText([row.title, row.body_markdown])
+              : text,
+            fts,
+          );
+        }
+        default: {
+          const unreachable: never = entity.kind;
+          return unreachable;
+        }
+      }
+    });
+    const snippets = yield* renderSnippets(tx, prepared.query, sources);
+
+    const resolved = yield* Effect.tryPromise({
+      try: () =>
+        prepared.resolveCitations(
+          tx,
+          spaceId,
+          { documentIds, highlightIds, noteIds },
+          scopes,
+        ),
+      catch: toRetrievalError,
+    });
+
+    const base = prepared.portalBase;
+    const hits = entities.map((entity, index): LibrarySearchHit => {
+      const shared = {
+        id: entity.id,
+        snippet: snippets[index] ?? "",
+        matchedIn: [...entity.matchedIn],
+        sources: [...entity.sources],
+        score: entity.score,
+      };
+      switch (entity.kind) {
+        case "document":
+          return {
+            kind: "document",
+            ...shared,
+            title: readsDocuments
+              ? (documentRows.get(entity.id)?.title ?? null)
+              : null,
+            snippetMasked: !readsSource,
+            appUrl: readsDocuments ? `${base}/documents/${entity.id}` : null,
+            citation: scopeDocumentCitation(
+              resolved.documents.get(entity.id),
+              entity.id,
+              scopes,
+            ),
+          };
+        case "highlight": {
+          const row = highlightRows.get(entity.id);
+          const parent =
+            row?.document_id === null || row === undefined
+              ? undefined
+              : documentRows.get(row.document_id);
+          return {
+            kind: "highlight",
+            ...shared,
+            title: readsHighlights
+              ? (parent?.title ?? row?.attributed_work ?? null)
+              : null,
+            snippetMasked: false,
+            appUrl: readsHighlights
+              ? `${base}/highlights?edit=${encodeURIComponent(entity.id)}`
+              : null,
+            citation: scopeHighlightCitation(
+              resolved.highlights.get(entity.id),
+              entity.id,
+              scopes,
+            ),
+          };
+        }
+        case "note":
+          return {
+            kind: "note",
+            ...shared,
+            title: noteRows.get(entity.id)?.title ?? null,
+            snippetMasked: false,
+            appUrl: scopes.has("brain:read")
+              ? `${base}/notes/${entity.id}`
+              : null,
+            citation: scopeNoteCitation(
+              resolved.notes.get(entity.id),
+              entity.id,
+              scopes,
+            ),
+          };
+        default: {
+          const unreachable: never = entity.kind;
+          return unreachable;
+        }
+      }
+    });
+
+    const last = entities.at(-1);
+    return {
+      query: prepared.query,
+      requestedMode: prepared.requestedMode,
+      effectiveMode: prepared.effectiveMode,
+      hits,
+      nextCursor:
+        page.hasMore && last !== undefined
+          ? encodeLibrarySearchCursor({
+              version: 1,
+              fingerprint: page.fingerprint,
+              effectiveMode: prepared.effectiveMode,
+              score: last.score,
+              kind: last.kind,
+              id: last.id,
+            })
+          : null,
+    };
+  });
+}
+
+export function withLibraryReadTx<A, E>(
+  claims: SpaceClaims,
+  run: (tx: AlmetiaDb) => Effect.Effect<A, E>,
+): Effect.Effect<A, E | RetrievalError, SpaceDbService> {
+  return Effect.flatMap(SpaceDbService, (spaceDb) =>
+    Effect.async<A, E | RetrievalError>((resume) => {
+      let activeFiber: Fiber.RuntimeFiber<A, E> | undefined;
+      let interrupted = false;
+      let failure: Cause.Cause<E> | undefined;
+
+      const txPromise = withSpaceTransaction(
+        spaceDb,
+        claims,
+        async (tx) => {
+          if (interrupted) {
+            throw new Error("Library search interrupted");
+          }
+          const fiber = Effect.runFork(run(tx));
+          activeFiber = fiber;
+          const exit = await Effect.runPromise(Fiber.await(fiber));
+          if (Exit.isSuccess(exit)) return exit.value;
+          failure = exit.cause;
+          throw new Error("Library search rolled back");
+        },
+        LIBRARY_READ_TX,
+      );
+
+      txPromise.then(
+        (value) => {
+          resume(Effect.succeed(value));
+        },
+        (error: unknown) => {
+          const cause = failure;
+          resume(
+            cause === undefined
+              ? Effect.fail(toRetrievalError(error))
+              : Effect.failCause(cause),
+          );
+        },
+      );
+
+      return Effect.gen(function* () {
+        interrupted = true;
+        if (activeFiber !== undefined) {
+          yield* Fiber.interrupt(activeFiber);
+        }
+        yield* Effect.promise(() => txPromise.catch(() => undefined));
+      });
+    }),
+  );
+}

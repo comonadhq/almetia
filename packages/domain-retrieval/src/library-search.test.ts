@@ -1,0 +1,1809 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  bootSpaceDb,
+  type SpaceClaims,
+  type SpaceDb,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { AiError, AiService, FakeAiLayer } from "@almetia/domain-ai";
+import { makeSpaceDbLayer } from "@almetia/runtime";
+import {
+  API_SCOPES,
+  type ApiScope,
+  decodeLibrarySearchCursor,
+  encodeLibrarySearchCursor,
+  type LibrarySearchEntityKind,
+  type LibrarySearchHit,
+  type LibrarySearchMode,
+  type LibrarySearchOutput,
+} from "@almetia/schemas";
+import { sql } from "drizzle-orm";
+import { Effect, Either, Layer } from "effect";
+import { z } from "zod";
+import type { LibrarySearchCursorStale, RetrievalError } from "./error";
+import {
+  hnswVectorStatement,
+  type LibrarySliceContext,
+  libraryVectorSources,
+  vectorCountStatement,
+} from "./library-pipeline";
+import {
+  capBranchCandidates,
+  extractQuotedPhrases,
+  hasPositiveSearchTerms,
+  type LibraryEntityCandidate,
+  pageLibraryEntities,
+  planLibrarySlices,
+  rankLibraryEntities,
+  type RankedLibraryEntity,
+} from "./library-rank";
+import { type LibrarySearchRequest, searchLibrary } from "./library-search";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const ALL_READ: readonly ApiScope[] = [
+  "documents:read",
+  "highlights:read",
+  "brain:read",
+  "source:read",
+  "projects:read",
+];
+
+function vector(entries: Readonly<Record<number, number>>): number[] {
+  return Array.from({ length: 1536 }, (_, index) => entries[index] ?? 0);
+}
+
+function vectorLiteral(values: readonly number[]): string {
+  return `[${values.join(",")}]`;
+}
+
+const ZERO_TAIL_1534 = vectorLiteral(Array.from({ length: 1534 }, () => 0));
+const MODES: readonly LibrarySearchMode[] = ["hybrid", "lexical"];
+const ALL_KINDS: readonly LibrarySearchEntityKind[] = [
+  "document",
+  "highlight",
+  "note",
+];
+
+interface RecordingAi {
+  readonly layer: Layer.Layer<AiService>;
+  readonly calls: string[][];
+}
+
+function recordingAi(
+  behavior: "ok" | "fail" | "bad-dims",
+  embedding: readonly number[] = vector({ 0: 1 }),
+): RecordingAi {
+  const calls: string[][] = [];
+  const layer = Layer.effect(
+    AiService,
+    Effect.map(AiService, (base) => ({
+      ...base,
+      embedTexts: (texts: readonly string[]) => {
+        calls.push([...texts]);
+        switch (behavior) {
+          case "ok":
+            return Effect.succeed(texts.map(() => [...embedding]));
+          case "fail":
+            return Effect.fail(
+              new AiError({ operation: "embed", message: "gateway down" }),
+            );
+          case "bad-dims":
+            return Effect.succeed(texts.map(() => [1, 0, 0]));
+          default: {
+            const unreachable: never = behavior;
+            return unreachable;
+          }
+        }
+      },
+    })),
+  ).pipe(Layer.provide(FakeAiLayer));
+  return { layer, calls };
+}
+
+type SearchResult = Either.Either<
+  LibrarySearchOutput,
+  RetrievalError | LibrarySearchCursorStale
+>;
+
+function runSearch(
+  db: SpaceDb,
+  request: LibrarySearchRequest,
+  ai: RecordingAi = recordingAi("ok"),
+): Promise<SearchResult> {
+  return Effect.runPromise(
+    Effect.either(
+      searchLibrary(request).pipe(
+        Effect.provide(Layer.merge(makeSpaceDbLayer(db), ai.layer)),
+      ),
+    ),
+  );
+}
+
+async function searchOk(
+  db: SpaceDb,
+  request: LibrarySearchRequest,
+  ai?: RecordingAi,
+): Promise<LibrarySearchOutput> {
+  const result = await runSearch(db, request, ai);
+  if (Either.isLeft(result)) {
+    throw new Error(
+      `Expected success, got ${result.left._tag}: ${result.left.message}`,
+    );
+  }
+  return result.right;
+}
+
+async function staleReason(
+  db: SpaceDb,
+  request: LibrarySearchRequest,
+  ai?: RecordingAi,
+): Promise<string> {
+  const result = await runSearch(db, request, ai);
+  if (Either.isRight(result)) return "success";
+  return result.left._tag === "LibrarySearchCursorStale"
+    ? result.left.reason
+    : result.left._tag;
+}
+
+async function collectPages(
+  db: SpaceDb,
+  request: LibrarySearchRequest,
+  ai?: RecordingAi,
+): Promise<LibrarySearchOutput[]> {
+  const pages: LibrarySearchOutput[] = [];
+  let cursor: string | undefined;
+  for (let guard = 0; guard < 500; guard += 1) {
+    const page = await searchOk(
+      db,
+      cursor === undefined ? request : { ...request, cursor },
+      ai,
+    );
+    pages.push(page);
+    if (page.nextCursor === null) return pages;
+    cursor = page.nextCursor;
+  }
+  throw new Error("Pagination did not terminate");
+}
+
+function hitKeys(hits: readonly LibrarySearchHit[]): string[] {
+  return hits.map((hit) => `${hit.kind}:${hit.id}`);
+}
+
+function idsOf(
+  output: LibrarySearchOutput,
+  kind: LibrarySearchHit["kind"],
+): string[] {
+  return output.hits
+    .filter((hit) => hit.kind === kind)
+    .map((hit) => hit.id)
+    .sort();
+}
+
+function hitById(output: LibrarySearchOutput, id: string): LibrarySearchHit {
+  const hit = output.hits.find((candidate) => candidate.id === id);
+  if (hit === undefined) throw new Error(`Missing hit ${id}`);
+  return hit;
+}
+
+const IdRowSchema = z.object({ id: z.string() });
+
+async function createOwner(
+  db: SpaceDb,
+): Promise<{ userId: string; spaceId: string }> {
+  const userId = randomUUID();
+  await db.client`insert into auth.users (id, email) values (${userId}, ${`library-${userId}@almetia.test`})`;
+  const rows =
+    await db.client`select id from public.spaces where owner_id = ${userId}`;
+  const space = IdRowSchema.parse(rows[0]);
+  return { userId, spaceId: space.id };
+}
+
+async function createGrant(
+  db: SpaceDb,
+  spaceId: string,
+  operations: readonly ApiScope[],
+  projectIds: readonly string[],
+): Promise<string> {
+  const tokenId = randomUUID();
+  const grantId = randomUUID();
+  await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
+    (${tokenId}, ${spaceId}, 'Library PAT', ${createHash("sha256").update(tokenId).digest("hex")}, ${[...API_SCOPES]})`;
+  await db.client`insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at) values
+    (${grantId}, ${spaceId}, ${tokenId}, 'Library Grant', ${[...operations]}, now() + interval '1 day')`;
+  for (const projectId of projectIds) {
+    await db.client`insert into public.agent_grant_projects (space_id, grant_id, project_id) values (${spaceId}, ${grantId}, ${projectId})`;
+  }
+  return grantId;
+}
+
+interface DocumentSeed {
+  readonly title: string;
+  readonly author?: string;
+  readonly readingStatus?: string;
+  readonly brainStatus?: string;
+  readonly deleted?: boolean;
+  readonly titleEmbedding?: readonly number[];
+}
+
+async function insertDocument(
+  db: SpaceDb,
+  spaceId: string,
+  seed: DocumentSeed,
+): Promise<string> {
+  const id = randomUUID();
+  const embedding =
+    seed.titleEmbedding === undefined
+      ? null
+      : vectorLiteral(seed.titleEmbedding);
+  await db.client`insert into public.documents (id, space_id, kind, title, author, reading_status, brain_status, deleted_at, title_embedding)
+    values (${id}, ${spaceId}, 'web', ${seed.title}, ${seed.author ?? null}, ${seed.readingStatus ?? "inbox"}, ${seed.brainStatus ?? "none"},
+      case when ${seed.deleted === true} then now() end, ${embedding}::extensions.vector)`;
+  return id;
+}
+
+async function insertSnapshot(
+  db: SpaceDb,
+  spaceId: string,
+  documentId: string,
+  markdown: string,
+  ageDays = 0,
+): Promise<void> {
+  await db.client`insert into public.document_snapshots (space_id, document_id, markdown_content, extracted_with, content_hash, captured_at)
+    values (${spaceId}, ${documentId}, ${markdown}, 'defuddle', ${randomUUID()}, now() - make_interval(days => ${ageDays}))`;
+}
+
+interface ChunkSeed {
+  readonly documentId?: string | null;
+  readonly highlightId?: string | null;
+  readonly noteId?: string | null;
+  readonly content: string;
+  readonly embedding?: readonly number[];
+  readonly chunkIndex?: number;
+}
+
+async function insertChunk(
+  db: SpaceDb,
+  spaceId: string,
+  seed: ChunkSeed,
+): Promise<string> {
+  const id = randomUUID();
+  const embedding =
+    seed.embedding === undefined ? null : vectorLiteral(seed.embedding);
+  await db.client`insert into public.chunks (id, space_id, document_id, highlight_id, note_id, chunk_index, content, embedding)
+    values (${id}, ${spaceId}, ${seed.documentId ?? null}, ${seed.highlightId ?? null}, ${seed.noteId ?? null},
+      ${seed.chunkIndex ?? 0}, ${seed.content}, ${embedding}::extensions.vector)`;
+  return id;
+}
+
+interface HighlightSeed {
+  readonly documentId: string | null;
+  readonly text: string;
+  readonly provenance?: string;
+  readonly attributedWork?: string;
+}
+
+async function insertHighlight(
+  db: SpaceDb,
+  spaceId: string,
+  seed: HighlightSeed,
+): Promise<string> {
+  const id = randomUUID();
+  await db.client`insert into public.highlights (id, space_id, document_id, text, provenance, attributed_work, content_hash)
+    values (${id}, ${spaceId}, ${seed.documentId}, ${seed.text}, ${seed.provenance ?? null}, ${seed.attributedWork ?? null}, ${randomUUID()})`;
+  return id;
+}
+
+async function insertNote(
+  db: SpaceDb,
+  spaceId: string,
+  title: string,
+  slug: string,
+  body: string,
+): Promise<string> {
+  const id = randomUUID();
+  await db.client`insert into public.notes (id, space_id, title, slug, body_markdown) values (${id}, ${spaceId}, ${title}, ${slug}, ${body})`;
+  return id;
+}
+
+async function insertProject(
+  db: SpaceDb,
+  spaceId: string,
+  name: string,
+): Promise<string> {
+  const id = randomUUID();
+  await db.client`insert into public.projects (id, space_id, name) values (${id}, ${spaceId}, ${name})`;
+  return id;
+}
+
+async function addItem(
+  db: SpaceDb,
+  spaceId: string,
+  projectId: string,
+  target: {
+    readonly documentId?: string;
+    readonly highlightId?: string;
+    readonly noteId?: string;
+  },
+): Promise<void> {
+  await db.client`insert into public.project_items (space_id, project_id, document_id, highlight_id, note_id)
+    values (${spaceId}, ${projectId}, ${target.documentId ?? null}, ${target.highlightId ?? null}, ${target.noteId ?? null})`;
+}
+
+function ownerClaims(userId: string): SpaceClaims {
+  return { userId, role: "authenticated" };
+}
+
+function agentClaims(userId: string, grantId: string): SpaceClaims {
+  return { userId, role: "almetia_agent", grantId };
+}
+
+function candidate(
+  overrides: Partial<LibraryEntityCandidate> &
+    Pick<LibraryEntityCandidate, "id" | "signal" | "score">,
+): LibraryEntityCandidate {
+  return {
+    kind: "document",
+    matchedIn: "title",
+    chunkId: null,
+    ...overrides,
+  };
+}
+
+describe("library-rank pure ranking", () => {
+  test("weighted RRF uses k=60, fts=1.5 and vector=1.0 per entity", () => {
+    const ranked = rankLibraryEntities(
+      [
+        candidate({ id: "a", signal: "fts", score: 0.9 }),
+        candidate({ id: "a", signal: "vector", score: 0.2 }),
+        candidate({ id: "b", signal: "fts", score: 0.5 }),
+        candidate({ id: "c", signal: "vector", score: 0.05 }),
+      ],
+      { requireFts: false },
+    );
+    expect(ranked.map((entity) => [entity.id, entity.score])).toEqual([
+      ["a", 1.5 / 61 + 1 / 62],
+      ["b", 1.5 / 62],
+      ["c", 1 / 61],
+    ]);
+    expect(ranked.map((entity) => entity.sources)).toEqual([
+      ["fts", "vector"],
+      ["fts"],
+      ["vector"],
+    ]);
+  });
+
+  test("competition ranks give tied scores the same rank and skip the next", () => {
+    const ranked = rankLibraryEntities(
+      [
+        candidate({ id: "b", signal: "fts", score: 0.5 }),
+        candidate({ id: "a", signal: "fts", score: 0.5 }),
+        candidate({ id: "c", signal: "fts", score: 0.1 }),
+      ],
+      { requireFts: false },
+    );
+    expect(ranked.map((entity) => [entity.id, entity.score])).toEqual([
+      ["a", 1.5 / 61],
+      ["b", 1.5 / 61],
+      ["c", 1.5 / 63],
+    ]);
+  });
+
+  test("deduplicates chunks into one entity with the best chunk per signal", () => {
+    const ranked = rankLibraryEntities(
+      [
+        candidate({
+          id: "d",
+          signal: "fts",
+          score: 0.3,
+          matchedIn: "body",
+          chunkId: "c1",
+        }),
+        candidate({
+          id: "d",
+          signal: "fts",
+          score: 0.7,
+          matchedIn: "body",
+          chunkId: "c2",
+        }),
+        candidate({ id: "d", signal: "fts", score: 0.1, matchedIn: "title" }),
+        candidate({
+          id: "d",
+          signal: "vector",
+          score: 0.4,
+          matchedIn: "body",
+          chunkId: "c3",
+        }),
+        candidate({
+          id: "d",
+          signal: "vector",
+          score: 0.2,
+          matchedIn: "body",
+          chunkId: "c4",
+        }),
+        candidate({ id: "d", signal: "vector", score: null, chunkId: "c5" }),
+      ],
+      { requireFts: false },
+    );
+    expect(ranked).toEqual([
+      {
+        kind: "document",
+        id: "d",
+        score: 1.5 / 61 + 1 / 61,
+        sources: ["fts", "vector"],
+        matchedIn: ["title", "body"],
+        ftsChunkId: "c2",
+        vectorChunkId: "c4",
+      },
+    ]);
+  });
+
+  test("orders equal scores by kind then id and keeps the same order for any input order", () => {
+    const input = [
+      candidate({ id: "z", kind: "note", signal: "fts", score: 1 }),
+      candidate({ id: "y", kind: "highlight", signal: "fts", score: 1 }),
+      candidate({ id: "x", kind: "document", signal: "fts", score: 1 }),
+      candidate({ id: "w", kind: "highlight", signal: "fts", score: 1 }),
+    ];
+    const expected = ["document:x", "highlight:w", "highlight:y", "note:z"];
+    const forward = rankLibraryEntities(input, { requireFts: false });
+    const backward = rankLibraryEntities([...input].reverse(), {
+      requireFts: false,
+    });
+    expect(forward.map((e) => `${e.kind}:${e.id}`)).toEqual(expected);
+    expect(backward).toEqual(forward);
+  });
+
+  test("quoted phrases keep only entities with an fts signal", () => {
+    const ranked = rankLibraryEntities(
+      [
+        candidate({ id: "a", signal: "vector", score: 0.01 }),
+        candidate({ id: "b", signal: "fts", score: 0.2 }),
+      ],
+      { requireFts: true },
+    );
+    expect(ranked.map((entity) => entity.id)).toEqual(["b"]);
+  });
+
+  test("pages are duplicate-free and identical across limits 1 to 50", () => {
+    const candidates: LibraryEntityCandidate[] = [];
+    for (let index = 0; index < 120; index += 1) {
+      candidates.push(
+        candidate({
+          id: `id-${String(index).padStart(3, "0")}`,
+          kind: index % 3 === 0 ? "note" : "document",
+          signal: "fts",
+          score: index % 7,
+        }),
+      );
+    }
+    const ranked = rankLibraryEntities(candidates, { requireFts: false });
+    const expected = ranked.map((entity) => `${entity.kind}:${entity.id}`);
+    for (let limit = 1; limit <= 50; limit += 1) {
+      const seen: string[] = [];
+      let after: RankedLibraryEntity | null = null;
+      for (let guard = 0; guard < 200; guard += 1) {
+        const {
+          page,
+          hasMore,
+        }: {
+          readonly page: readonly RankedLibraryEntity[];
+          readonly hasMore: boolean;
+        } = pageLibraryEntities(ranked, after, limit);
+        seen.push(...page.map((entity) => `${entity.kind}:${entity.id}`));
+        const last: RankedLibraryEntity | undefined = page.at(-1);
+        if (!hasMore || last === undefined) break;
+        after = last;
+      }
+      expect(seen).toEqual(expected);
+    }
+  });
+
+  test("caps each branch at distinct entities after keeping the best row", () => {
+    const rows: LibraryEntityCandidate[] = [];
+    for (let index = 0; index < 250; index += 1) {
+      rows.push(
+        candidate({
+          id: "big",
+          signal: "vector",
+          score: 0.001 + index / 1e6,
+          matchedIn: "body",
+          chunkId: `chunk-${index}`,
+        }),
+      );
+    }
+    for (let index = 0; index < 5; index += 1) {
+      rows.push(
+        candidate({
+          id: `small-${index}`,
+          signal: "vector",
+          score: 0.5 + index / 10,
+          matchedIn: "body",
+          chunkId: `small-chunk-${index}`,
+        }),
+      );
+    }
+    const capped = capBranchCandidates(rows, 200);
+    expect(capped.map((row) => [row.id, row.chunkId])).toEqual([
+      ["big", "chunk-0"],
+      ["small-0", "small-chunk-0"],
+      ["small-1", "small-chunk-1"],
+      ["small-2", "small-chunk-2"],
+      ["small-3", "small-chunk-3"],
+      ["small-4", "small-chunk-4"],
+    ]);
+    expect(capBranchCandidates(rows, 3).map((row) => row.id)).toEqual([
+      "big",
+      "small-0",
+      "small-1",
+    ]);
+  });
+
+  test("extracts balanced positive quoted phrases only", () => {
+    expect(
+      extractQuotedPhrases(
+        'alpha "silver lantern" -"hidden words" "  spaced   out " "open',
+      ),
+    ).toEqual(["silver lantern", "spaced out"]);
+    expect(extractQuotedPhrases('""')).toEqual([]);
+  });
+
+  test("detects positive search terms before any embedding call", () => {
+    expect(hasPositiveSearchTerms("")).toBe(false);
+    expect(hasPositiveSearchTerms("   ")).toBe(false);
+    expect(hasPositiveSearchTerms("?! ... ,,")).toBe(false);
+    expect(hasPositiveSearchTerms("-foo")).toBe(false);
+    expect(hasPositiveSearchTerms('-foo -"bar baz"')).toBe(false);
+    expect(hasPositiveSearchTerms("foo -bar")).toBe(true);
+    expect(hasPositiveSearchTerms('"silver lantern"')).toBe(true);
+    expect(hasPositiveSearchTerms("the and of")).toBe(true);
+  });
+
+  test("slice plan follows the scope admission matrix", () => {
+    const plan = (scopes: readonly ApiScope[], extra = {}) =>
+      planLibrarySlices({
+        scopes: new Set(scopes),
+        types: ALL_KINDS,
+        brainStatuses: null,
+        highlightOnly: false,
+        ...extra,
+      });
+    const none = {
+      docTitle: false,
+      docBody: false,
+      highlight: null,
+      note: false,
+    };
+    expect(plan(["source:read"])).toEqual(none);
+    expect(plan(["projects:read"])).toEqual(none);
+    expect(plan(["documents:read"])).toEqual({ ...none, docTitle: true });
+    expect(plan(["highlights:read", "source:read"])).toEqual({
+      ...none,
+      highlight: "highlights",
+    });
+    expect(plan(["brain:read"])).toEqual({
+      ...none,
+      highlight: "chunks",
+      note: true,
+    });
+    expect(plan(["brain:read", "source:read"])).toEqual({
+      ...none,
+      docBody: true,
+      highlight: "chunks",
+      note: true,
+    });
+    expect(plan(["documents:read", "source:read", "highlights:read"])).toEqual({
+      ...none,
+      docTitle: true,
+      docBody: true,
+      highlight: "highlights",
+    });
+    expect(plan(["brain:read"], { brainStatuses: ["reference"] })).toEqual({
+      ...none,
+      highlight: "chunks",
+    });
+    expect(plan([...ALL_READ], { highlightOnly: true })).toEqual({
+      ...none,
+      highlight: "highlights",
+    });
+    expect(plan([...ALL_READ], { types: ["note"] })).toEqual({
+      ...none,
+      note: true,
+    });
+  });
+});
+
+describe("searchLibrary [control:library-search-source-read-blind]", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  let grantId = "";
+  const bodyDocIds: string[] = [];
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    const project = await insertProject(db, spaceId, "Blind");
+    const titles = [
+      "Quasar survey",
+      "Quasar quasar notes",
+      "Field quasar",
+      "Unrelated almanac",
+    ];
+    for (const [index, title] of titles.entries()) {
+      const id = await insertDocument(db, spaceId, {
+        title,
+        author: index === 0 ? "Quasar Author" : "Someone",
+        titleEmbedding: vector({ 0: 1, [index + 1]: index + 1 }),
+      });
+      bodyDocIds.push(id);
+      await addItem(db, spaceId, project, { documentId: id });
+    }
+    const highlight = await insertHighlight(db, spaceId, {
+      documentId: bodyDocIds[0] ?? null,
+      text: "A quasar highlight",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: bodyDocIds[0] ?? null,
+      highlightId: highlight,
+      content: "A quasar highlight",
+      embedding: vector({ 0: 1, 9: 2 }),
+    });
+    grantId = await createGrant(
+      db,
+      spaceId,
+      ["documents:read", "highlights:read", "brain:read", "projects:read"],
+      [project],
+    );
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id = ${userId}`;
+    await db.close();
+  });
+
+  test("hits, scores, ranks, snippets, masks and cursors ignore body chunks without source:read", async () => {
+    const scopes: readonly ApiScope[] = [
+      "documents:read",
+      "highlights:read",
+      "brain:read",
+      "projects:read",
+    ];
+    const requests: LibrarySearchRequest[] = [];
+    for (const mode of MODES) {
+      for (const query of ["quasar", '"quasar survey"']) {
+        requests.push({
+          userId,
+          spaceId,
+          claims: ownerClaims(userId),
+          scopes,
+          query,
+          mode,
+          limit: 1,
+        });
+        requests.push({
+          userId,
+          spaceId,
+          claims: agentClaims(userId, grantId),
+          scopes,
+          query,
+          mode,
+          limit: 2,
+        });
+      }
+    }
+    const before = await Promise.all(
+      requests.map((request) => collectPages(db, request)),
+    );
+
+    for (const [index, documentId] of bodyDocIds.entries()) {
+      await insertSnapshot(
+        db,
+        spaceId,
+        documentId,
+        `Quasar survey body quasar quasar ${index}`,
+      );
+      await insertChunk(db, spaceId, {
+        documentId,
+        content: `Quasar survey body quasar quasar ${index}`,
+        embedding: vector({ 0: 1 }),
+      });
+    }
+
+    const after = await Promise.all(
+      requests.map((request) => collectPages(db, request)),
+    );
+    expect(after).toEqual(before);
+    const firstHits = before.flatMap((pages) =>
+      pages.flatMap((page) => page.hits),
+    );
+    expect(firstHits.length).toBeGreaterThan(0);
+    for (const hit of firstHits) {
+      if (hit.kind === "document") {
+        expect(hit.snippetMasked).toBe(true);
+        expect(hit.matchedIn).not.toContain("body");
+      }
+    }
+
+    const withSource = await searchOk(db, {
+      userId,
+      spaceId,
+      claims: ownerClaims(userId),
+      scopes: [...scopes, "source:read"],
+      query: "quasar",
+      mode: "lexical",
+      limit: 50,
+    });
+    const unrelated = hitById(withSource, bodyDocIds[3] ?? "");
+    expect(unrelated.matchedIn).toEqual(["body"]);
+    expect(unrelated.snippetMasked).toBe(false);
+    expect(unrelated.snippet).toContain("<mark>");
+  });
+});
+
+describe("searchLibrary [control:library-search-keyset]", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  let grantId = "";
+  const tiedIds: string[] = [];
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    const rows = await db.client`
+      insert into public.documents (space_id, kind, title)
+      select ${spaceId}, 'web', 'Zephyr ledger' from generate_series(1, 201)
+      returning id`;
+    for (const row of rows) tiedIds.push(IdRowSchema.parse(row).id);
+    tiedIds.sort();
+    const project = await insertProject(db, spaceId, "Keyset");
+    for (const id of tiedIds.slice(0, 3)) {
+      await addItem(db, spaceId, project, { documentId: id });
+    }
+    grantId = await createGrant(db, spaceId, ["documents:read"], [project]);
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id = ${userId}`;
+    await db.close();
+  });
+
+  function base(): LibrarySearchRequest {
+    return {
+      userId,
+      spaceId,
+      scopes: ["documents:read", "projects:read"],
+      query: "zephyr",
+      mode: "lexical",
+    };
+  }
+
+  test("201 tied entities page identically at limit 1 and 50 in lexical mode", async () => {
+    const ai = recordingAi("ok");
+    for (const limit of [1, 50]) {
+      const pages = await collectPages(db, { ...base(), limit }, ai);
+      const keys = pages.flatMap((page) => hitKeys(page.hits));
+      expect(keys).toEqual(tiedIds.map((id) => `document:${id}`));
+      expect(new Set(keys).size).toBe(201);
+      expect(pages.at(-1)?.nextCursor).toBeNull();
+      expect(pages.length).toBe(Math.ceil(201 / limit));
+      for (const page of pages) {
+        expect(page.requestedMode).toBe("lexical");
+        expect(page.effectiveMode).toBe("lexical");
+      }
+    }
+    expect(ai.calls).toEqual([]);
+  }, 60_000);
+
+  test("hybrid pages stay limit-invariant within the 200-entity branch bound", async () => {
+    const ai = recordingAi("ok");
+    const small = await collectPages(
+      db,
+      { ...base(), mode: "hybrid", limit: 7 },
+      ai,
+    );
+    const large = await collectPages(
+      db,
+      { ...base(), mode: "hybrid", limit: 50 },
+      ai,
+    );
+    const smallKeys = small.flatMap((page) => hitKeys(page.hits));
+    expect(smallKeys).toEqual(large.flatMap((page) => hitKeys(page.hits)));
+    expect(smallKeys).toEqual(
+      tiedIds.slice(0, 200).map((id) => `document:${id}`),
+    );
+    expect(small.every((page) => page.effectiveMode === "hybrid")).toBe(true);
+  }, 60_000);
+
+  test("stale, mutated, cross-query and mode-shifted cursors fail closed", async () => {
+    const first = await searchOk(db, { ...base(), limit: 5 });
+    const cursor = first.nextCursor;
+    if (cursor === null) throw new Error("Expected cursor");
+    const decoded = decodeLibrarySearchCursor(cursor);
+    if (decoded === null) throw new Error("Expected decodable cursor");
+
+    expect(await staleReason(db, { ...base(), limit: 5, cursor })).toBe(
+      "success",
+    );
+    expect(
+      await staleReason(db, { ...base(), limit: 5, cursor: "not-a-cursor" }),
+    ).toBe("invalid_cursor");
+    expect(
+      await staleReason(db, {
+        ...base(),
+        limit: 5,
+        cursor: encodeLibrarySearchCursor({
+          ...decoded,
+          fingerprint: `${decoded.fingerprint}x`,
+        }),
+      }),
+    ).toBe("fingerprint_mismatch");
+    expect(
+      await staleReason(db, { ...base(), query: "ledger", limit: 5, cursor }),
+    ).toBe("fingerprint_mismatch");
+    expect(
+      await staleReason(db, {
+        ...base(),
+        readingStatuses: ["inbox"],
+        limit: 5,
+        cursor,
+      }),
+    ).toBe("fingerprint_mismatch");
+    expect(
+      await staleReason(db, { ...base(), query: "  ", limit: 5, cursor }),
+    ).toBe("invalid_cursor");
+    expect(
+      await staleReason(
+        db,
+        { ...base(), mode: "hybrid", limit: 5, cursor },
+        recordingAi("ok"),
+      ),
+    ).toBe("mode_mismatch");
+
+    const hybridFirst = await searchOk(
+      db,
+      { ...base(), mode: "hybrid", limit: 5 },
+      recordingAi("ok"),
+    );
+    const hybridCursor = hybridFirst.nextCursor;
+    if (hybridCursor === null) throw new Error("Expected hybrid cursor");
+    expect(
+      await staleReason(
+        db,
+        { ...base(), mode: "hybrid", limit: 5, cursor: hybridCursor },
+        recordingAi("fail"),
+      ),
+    ).toBe("mode_mismatch");
+    expect(
+      await staleReason(
+        db,
+        { ...base(), mode: "hybrid", limit: 5, cursor: hybridCursor },
+        recordingAi("ok"),
+      ),
+    ).toBe("success");
+  });
+
+  test("a Project membership change invalidates an open cursor", async () => {
+    const first = await searchOk(db, { ...base(), limit: 3 });
+    const cursor = first.nextCursor;
+    if (cursor === null) throw new Error("Expected cursor");
+    const project = await insertProject(db, spaceId, "Membership edit");
+    await addItem(db, spaceId, project, { documentId: tiedIds[10] ?? "" });
+    expect(await staleReason(db, { ...base(), limit: 3, cursor })).toBe(
+      "fingerprint_mismatch",
+    );
+  });
+
+  test("explicit lexical mode never embeds and AI failure degrades hybrid to lexical", async () => {
+    const lexicalAi = recordingAi("ok");
+    await searchOk(db, { ...base(), limit: 3 }, lexicalAi);
+    expect(lexicalAi.calls).toEqual([]);
+
+    const failures: readonly ("fail" | "bad-dims")[] = ["fail", "bad-dims"];
+    for (const behavior of failures) {
+      const ai = recordingAi(behavior);
+      const degraded = await searchOk(
+        db,
+        { ...base(), mode: "hybrid", limit: 3 },
+        ai,
+      );
+      expect(ai.calls).toEqual([["zephyr"]]);
+      expect(degraded.requestedMode).toBe("hybrid");
+      expect(degraded.effectiveMode).toBe("lexical");
+      expect(hitKeys(degraded.hits)).toEqual(
+        tiedIds.slice(0, 3).map((id) => `document:${id}`),
+      );
+    }
+  });
+
+  test("an inactive Agent Grant fails closed with a cursor and returns nothing without one", async () => {
+    const claims = agentClaims(userId, grantId);
+    const request: LibrarySearchRequest = {
+      ...base(),
+      claims,
+      scopes: ["documents:read"],
+      limit: 1,
+    };
+    const first = await searchOk(db, request);
+    expect(first.hits).toHaveLength(1);
+    const cursor = first.nextCursor;
+    if (cursor === null) throw new Error("Expected agent cursor");
+    await db.client`update public.agent_grants set revoked_at = now() where id = ${grantId}`;
+    expect(await staleReason(db, { ...request, cursor })).toBe(
+      "inactive_visibility",
+    );
+    const empty = await searchOk(db, request);
+    expect(empty.hits).toEqual([]);
+    expect(empty.nextCursor).toBeNull();
+  });
+
+  test("rejects a limit outside 1 to 100", async () => {
+    expect(await staleReason(db, { ...base(), limit: 0 })).toBe(
+      "RetrievalError",
+    );
+    expect(await staleReason(db, { ...base(), limit: 101 })).toBe(
+      "RetrievalError",
+    );
+    expect(await staleReason(db, { ...base(), limit: 100 })).toBe("success");
+  });
+});
+
+describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  const ids = {
+    inbox: "",
+    archived: "",
+    discarded: "",
+    deleted: "",
+    evergreen: "",
+    bodyOnly: "",
+    hInbox: "",
+    hDeletedParent: "",
+    hDiscardedParent: "",
+    hStandalone: "",
+    hEvergreen: "",
+    note: "",
+  };
+  const grants: Record<string, string> = {};
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    ids.inbox = await insertDocument(db, spaceId, {
+      title: "Nebula inbox atlas",
+      author: "Inbox Author",
+    });
+    ids.archived = await insertDocument(db, spaceId, {
+      title: "Nebula archived atlas",
+      readingStatus: "archived",
+    });
+    ids.discarded = await insertDocument(db, spaceId, {
+      title: "Nebula discarded atlas",
+      readingStatus: "discarded",
+    });
+    ids.deleted = await insertDocument(db, spaceId, {
+      title: "Nebula deleted atlas",
+      deleted: true,
+    });
+    ids.evergreen = await insertDocument(db, spaceId, {
+      title: "Nebula evergreen atlas",
+      readingStatus: "later",
+      brainStatus: "evergreen",
+    });
+    ids.bodyOnly = await insertDocument(db, spaceId, {
+      title: "Quiet report",
+    });
+    const bodies: readonly (readonly [string, string])[] = [
+      [ids.inbox, "Nebula body inbox text"],
+      [ids.bodyOnly, "A nebula hidden body passage"],
+    ];
+    for (const [documentId, body] of bodies) {
+      await insertSnapshot(db, spaceId, documentId, body);
+      await insertChunk(db, spaceId, { documentId, content: body });
+    }
+    const highlightSeeds: readonly (readonly [
+      keyof typeof ids,
+      string | null,
+      string,
+    ])[] = [
+      ["hInbox", ids.inbox, "nebula highlight on inbox"],
+      ["hDeletedParent", ids.deleted, "nebula highlight deleted parent"],
+      ["hDiscardedParent", ids.discarded, "nebula highlight discarded parent"],
+      ["hStandalone", null, "nebula standalone proverb"],
+      ["hEvergreen", ids.evergreen, "nebula highlight evergreen"],
+    ];
+    for (const [key, documentId, text] of highlightSeeds) {
+      const id = await insertHighlight(db, spaceId, {
+        documentId,
+        text,
+        ...(documentId === null
+          ? { provenance: "verified", attributedWork: "Sayings" }
+          : {}),
+      });
+      ids[key] = id;
+      await insertChunk(db, spaceId, {
+        documentId,
+        highlightId: id,
+        content: text,
+      });
+    }
+    ids.note = await insertNote(
+      db,
+      spaceId,
+      "Nebula note",
+      "nebula-note",
+      "Nebula thoughts",
+    );
+    await insertChunk(db, spaceId, {
+      noteId: ids.note,
+      content: "Nebula thoughts",
+    });
+
+    const everything = await insertProject(db, spaceId, "Everything");
+    for (const documentId of [
+      ids.inbox,
+      ids.archived,
+      ids.discarded,
+      ids.deleted,
+      ids.evergreen,
+      ids.bodyOnly,
+    ]) {
+      await addItem(db, spaceId, everything, { documentId });
+    }
+    await addItem(db, spaceId, everything, { highlightId: ids.hStandalone });
+    await addItem(db, spaceId, everything, { noteId: ids.note });
+    for (const scopes of [
+      ["documents:read", "highlights:read", "brain:read"],
+      ["brain:read"],
+      ["highlights:read"],
+      ["brain:read", "source:read"],
+    ] satisfies ApiScope[][]) {
+      grants[scopes.join(",")] = await createGrant(db, spaceId, scopes, [
+        everything,
+      ]);
+    }
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id = ${userId}`;
+    await db.close();
+  });
+
+  function ownerSearch(
+    scopes: readonly ApiScope[],
+    extra: Partial<LibrarySearchRequest> = {},
+  ): Promise<LibrarySearchOutput> {
+    return searchOk(db, {
+      userId,
+      spaceId,
+      scopes,
+      query: "nebula",
+      mode: "lexical",
+      limit: 50,
+      ...extra,
+    });
+  }
+
+  function agentSearch(
+    scopes: readonly ApiScope[],
+    extra: Partial<LibrarySearchRequest> = {},
+  ): Promise<LibrarySearchOutput> {
+    const grantId = grants[scopes.join(",")];
+    if (grantId === undefined) throw new Error("Missing grant");
+    return searchOk(db, {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, grantId),
+      scopes,
+      query: "nebula",
+      mode: "lexical",
+      limit: 50,
+      ...extra,
+    });
+  }
+
+  test("documents:read alone returns masked title hits for live non-discarded Documents", async () => {
+    const output = await ownerSearch(["documents:read"]);
+    expect(output.hits.every((hit) => hit.kind === "document")).toBe(true);
+    expect(idsOf(output, "document")).toEqual(
+      [ids.inbox, ids.archived, ids.evergreen].sort(),
+    );
+    const inbox = hitById(output, ids.inbox);
+    expect(inbox).toMatchObject({
+      title: "Nebula inbox atlas",
+      snippetMasked: true,
+      matchedIn: ["title"],
+      sources: ["fts"],
+      appUrl: `/documents/${ids.inbox}`,
+      citation: {
+        kind: "document",
+        documentId: ids.inbox,
+        title: "Nebula inbox atlas",
+        author: "Inbox Author",
+        projectIds: [],
+      },
+    });
+    expect(inbox.snippet).toContain("<mark>Nebula</mark>");
+  });
+
+  test("highlights:read alone hides parent Document metadata and URLs", async () => {
+    const output = await ownerSearch(["highlights:read"]);
+    expect(output.hits.every((hit) => hit.kind === "highlight")).toBe(true);
+    expect(idsOf(output, "highlight")).toEqual(
+      [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
+    );
+    const inbox = hitById(output, ids.hInbox);
+    expect(inbox).toMatchObject({
+      title: null,
+      appUrl: `/highlights?edit=${ids.hInbox}`,
+      snippetMasked: false,
+      citation: {
+        kind: "highlight",
+        documentId: null,
+        documentTitle: null,
+        documentAuthor: null,
+        canonicalUrl: null,
+      },
+    });
+    expect(hitById(output, ids.hStandalone)).toMatchObject({
+      title: "Sayings",
+      citation: { provenance: "verified", attributedWork: "Sayings" },
+    });
+    const withDocuments = await ownerSearch([
+      "highlights:read",
+      "documents:read",
+    ]);
+    expect(hitById(withDocuments, ids.hInbox)).toMatchObject({
+      title: "Nebula inbox atlas",
+      citation: {
+        documentId: ids.inbox,
+        documentTitle: "Nebula inbox atlas",
+        documentAuthor: "Inbox Author",
+      },
+    });
+  });
+
+  test("brain:read alone returns Highlight chunks and Notes without Highlight metadata", async () => {
+    for (const output of [
+      await ownerSearch(["brain:read"]),
+      await agentSearch(["brain:read"]),
+    ]) {
+      expect(idsOf(output, "document")).toEqual([]);
+      expect(idsOf(output, "highlight")).toEqual(
+        [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
+      );
+      expect(idsOf(output, "note")).toEqual([ids.note]);
+      expect(hitById(output, ids.hStandalone)).toMatchObject({
+        title: null,
+        appUrl: null,
+        snippet: "<mark>nebula</mark> standalone proverb",
+        citation: {
+          documentId: null,
+          documentTitle: null,
+          provenance: null,
+          attributedWork: null,
+        },
+      });
+      expect(hitById(output, ids.note)).toMatchObject({
+        title: "Nebula note",
+        appUrl: `/notes/${ids.note}`,
+        citation: { kind: "note", title: "Nebula note", slug: "nebula-note" },
+      });
+    }
+  });
+
+  test("source:read alone and highlights:read plus source:read never return Document bodies", async () => {
+    expect((await ownerSearch(["source:read"])).hits).toEqual([]);
+    const highlightAndSource = await ownerSearch([
+      "highlights:read",
+      "source:read",
+    ]);
+    expect(idsOf(highlightAndSource, "document")).toEqual([]);
+    expect(idsOf(highlightAndSource, "highlight")).toEqual(
+      [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
+    );
+  });
+
+  test("brain:read plus source:read returns body hits without Document metadata", async () => {
+    for (const output of [
+      await ownerSearch(["brain:read", "source:read"]),
+      await agentSearch(["brain:read", "source:read"]),
+    ]) {
+      expect(idsOf(output, "document")).toEqual(
+        [ids.inbox, ids.bodyOnly].sort(),
+      );
+      expect(hitById(output, ids.bodyOnly)).toMatchObject({
+        title: null,
+        appUrl: null,
+        snippetMasked: false,
+        matchedIn: ["body"],
+        citation: {
+          kind: "document",
+          documentId: ids.bodyOnly,
+          title: null,
+          author: null,
+          canonicalUrl: null,
+        },
+      });
+    }
+    const withDocuments = await ownerSearch(["documents:read", "source:read"]);
+    expect(hitById(withDocuments, ids.bodyOnly)).toMatchObject({
+      title: "Quiet report",
+      matchedIn: ["body"],
+    });
+    expect(hitById(withDocuments, ids.inbox).matchedIn).toEqual([
+      "title",
+      "body",
+    ]);
+  });
+
+  test("reading and Brain State filters apply where each record has that state", async () => {
+    const scopes: ApiScope[] = [
+      "documents:read",
+      "highlights:read",
+      "brain:read",
+    ];
+    for (const search of [ownerSearch, agentSearch]) {
+      const discarded = await search(scopes, {
+        readingStatuses: ["discarded"],
+      });
+      expect(idsOf(discarded, "document")).toEqual([ids.discarded]);
+      expect(idsOf(discarded, "highlight")).toEqual(
+        [ids.hDiscardedParent, ids.hStandalone].sort(),
+      );
+      expect(idsOf(discarded, "note")).toEqual([ids.note]);
+
+      const evergreen = await search(scopes, { brainStatuses: ["evergreen"] });
+      expect(idsOf(evergreen, "document")).toEqual([ids.evergreen]);
+      expect(idsOf(evergreen, "highlight")).toEqual(
+        [ids.hEvergreen, ids.hStandalone].sort(),
+      );
+      expect(idsOf(evergreen, "note")).toEqual([ids.note]);
+
+      const none = await search(scopes, { brainStatuses: ["none"] });
+      expect(idsOf(none, "document")).toEqual([ids.inbox, ids.archived].sort());
+      expect(idsOf(none, "highlight")).toEqual(
+        [ids.hInbox, ids.hStandalone].sort(),
+      );
+      expect(idsOf(none, "note")).toEqual([]);
+
+      const origin = await search(scopes, { highlightOrigin: "standalone" });
+      expect(hitKeys(origin.hits)).toEqual([`highlight:${ids.hStandalone}`]);
+      const provenance = await search(scopes, {
+        highlightProvenance: "verified",
+      });
+      expect(hitKeys(provenance.hits)).toEqual([
+        `highlight:${ids.hStandalone}`,
+      ]);
+    }
+  });
+
+  test("an agent with highlights:read alone sees parent filters without parent metadata", async () => {
+    const output = await agentSearch(["highlights:read"], {
+      readingStatuses: ["discarded"],
+    });
+    expect(idsOf(output, "highlight")).toEqual(
+      [ids.hDiscardedParent, ids.hStandalone].sort(),
+    );
+    expect(hitById(output, ids.hDiscardedParent)).toMatchObject({
+      title: null,
+      citation: { documentId: null, documentTitle: null },
+    });
+  });
+
+  test("builds absolute portal URLs without trailing slashes", async () => {
+    const output = await ownerSearch(["documents:read"], {
+      portalBaseUrl: "https://app.almetia.test///",
+    });
+    expect(hitById(output, ids.inbox).appUrl).toBe(
+      `https://app.almetia.test/documents/${ids.inbox}`,
+    );
+  });
+});
+
+describe("searchLibrary [control:library-search-project-no-oracle]", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  let otherUserId = "";
+  let otherProject = "";
+  const projects = { a: "", b: "", c: "" };
+  const docs = { a: "", b: "", c: "", abc: "" };
+  let grantWithProjects = "";
+  let grantWithoutProjects = "";
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    const other = await createOwner(db);
+    otherUserId = other.userId;
+    otherProject = await insertProject(db, other.spaceId, "Other Space");
+    projects.a = await insertProject(db, spaceId, "A");
+    projects.b = await insertProject(db, spaceId, "B");
+    projects.c = await insertProject(db, spaceId, "C");
+    docs.a = await insertDocument(db, spaceId, { title: "Orchid alpha" });
+    docs.b = await insertDocument(db, spaceId, { title: "Orchid beta" });
+    docs.c = await insertDocument(db, spaceId, { title: "Orchid gamma" });
+    docs.abc = await insertDocument(db, spaceId, { title: "Orchid shared" });
+    await addItem(db, spaceId, projects.a, { documentId: docs.a });
+    await addItem(db, spaceId, projects.b, { documentId: docs.b });
+    await addItem(db, spaceId, projects.c, { documentId: docs.c });
+    for (const project of [projects.a, projects.b, projects.c]) {
+      await addItem(db, spaceId, project, { documentId: docs.abc });
+    }
+    grantWithProjects = await createGrant(
+      db,
+      spaceId,
+      ["documents:read", "projects:read"],
+      [projects.a, projects.b],
+    );
+    grantWithoutProjects = await createGrant(
+      db,
+      spaceId,
+      ["documents:read"],
+      [projects.a, projects.b],
+    );
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id in (${userId}, ${otherUserId})`;
+    await db.close();
+  });
+
+  function agentSearch(
+    grantId: string,
+    scopes: readonly ApiScope[],
+    projectIds?: readonly string[],
+  ): Promise<SearchResult> {
+    return runSearch(db, {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, grantId),
+      scopes,
+      query: "orchid",
+      mode: "lexical",
+      limit: 50,
+      ...(projectIds === undefined ? {} : { projectIds }),
+    });
+  }
+
+  function okIds(result: SearchResult): string[] {
+    if (Either.isLeft(result)) throw new Error(result.left._tag);
+    return idsOf(result.right, "document");
+  }
+
+  test("intersects requested Projects with granted Projects without an error oracle", async () => {
+    const scopes: ApiScope[] = ["documents:read", "projects:read"];
+    const search = (projectIds?: readonly string[]) =>
+      agentSearch(grantWithProjects, scopes, projectIds);
+    expect(okIds(await search())).toEqual([docs.a, docs.b, docs.abc].sort());
+    expect(okIds(await search([projects.a]))).toEqual(
+      [docs.a, docs.abc].sort(),
+    );
+    expect(okIds(await search([projects.a, projects.c]))).toEqual(
+      [docs.a, docs.abc].sort(),
+    );
+    expect(okIds(await search([projects.c]))).toEqual([]);
+    expect(okIds(await search([randomUUID()]))).toEqual([]);
+    expect(okIds(await search([otherProject]))).toEqual([]);
+
+    const unfiltered = await search();
+    if (Either.isLeft(unfiltered)) throw new Error("Expected success");
+    expect(hitById(unfiltered.right, docs.abc).citation.projectIds).toEqual(
+      [projects.a, projects.b].sort(),
+    );
+  });
+
+  test("without projects:read a Project filter returns nothing and citations hide Projects", async () => {
+    expect(
+      okIds(
+        await agentSearch(
+          grantWithoutProjects,
+          ["documents:read"],
+          [projects.a],
+        ),
+      ),
+    ).toEqual([]);
+    const unfiltered = await agentSearch(grantWithoutProjects, [
+      "documents:read",
+    ]);
+    if (Either.isLeft(unfiltered)) throw new Error("Expected success");
+    expect(hitById(unfiltered.right, docs.abc).citation.projectIds).toEqual([]);
+
+    const owner = await searchOk(db, {
+      userId,
+      spaceId,
+      scopes: ["documents:read"],
+      query: "orchid",
+      mode: "lexical",
+      projectIds: [projects.a],
+    });
+    expect(owner.hits).toEqual([]);
+    const ownerScoped = await searchOk(db, {
+      userId,
+      spaceId,
+      scopes: ["documents:read", "projects:read"],
+      query: "orchid",
+      mode: "lexical",
+      projectIds: [projects.c, otherProject],
+    });
+    expect(idsOf(ownerScoped, "document")).toEqual([docs.c, docs.abc].sort());
+    expect(hitById(ownerScoped, docs.abc).citation.projectIds).toEqual(
+      [projects.a, projects.b, projects.c].sort(),
+    );
+  });
+});
+
+describe("searchLibrary [control:library-search-phrase-fts]", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  const ids = {
+    crossChunk: "",
+    superseded: "",
+    reversed: "",
+    separated: "",
+    boundary: "",
+    vectorOnly: "",
+    note: "",
+  };
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    ids.crossChunk = await insertDocument(db, spaceId, {
+      title: "Harbor guide",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      ids.crossChunk,
+      "Intro. The silver\nlantern harbor glows at night. End.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: ids.crossChunk,
+      content: "Intro. The silver",
+      chunkIndex: 0,
+    });
+    await insertChunk(db, spaceId, {
+      documentId: ids.crossChunk,
+      content: "The silver lantern harbor glows at night. End.",
+      chunkIndex: 1,
+    });
+
+    ids.superseded = await insertDocument(db, spaceId, {
+      title: "Kitchen notes",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      ids.superseded,
+      "copper kettle drum song",
+      2,
+    );
+    await insertSnapshot(
+      db,
+      spaceId,
+      ids.superseded,
+      "a different body about kettles",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: ids.superseded,
+      content: "copper kettle drum song",
+    });
+
+    const misplaced: readonly (readonly ["reversed" | "separated", string])[] =
+      [
+        ["reversed", "harbor lantern silver"],
+        ["separated", "silver old lantern harbor"],
+      ];
+    for (const [key, body] of misplaced) {
+      ids[key] = await insertDocument(db, spaceId, { title: "Misc" });
+      await insertSnapshot(db, spaceId, ids[key], body);
+      await insertChunk(db, spaceId, { documentId: ids[key], content: body });
+    }
+
+    ids.boundary = await insertDocument(db, spaceId, {
+      title: "Granite",
+      author: "Falcon",
+    });
+    ids.vectorOnly = await insertDocument(db, spaceId, {
+      title: "Unrelated topic",
+      titleEmbedding: vector({ 0: 1 }),
+    });
+    ids.note = await insertNote(db, spaceId, "Velvet", "thunder-ridge", "calm");
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id = ${userId}`;
+    await db.close();
+  });
+
+  function request(query: string): LibrarySearchRequest {
+    return {
+      userId,
+      spaceId,
+      scopes: ALL_READ,
+      query,
+      limit: 50,
+    };
+  }
+
+  test("blank, punctuation, stopword and negative-only queries return zero hits", async () => {
+    for (const query of ["", "   ", "?! ... ,,", "-foo", '-"foo bar"']) {
+      const ai = recordingAi("ok");
+      const output = await searchOk(db, request(query), ai);
+      expect(output).toEqual({
+        query: query.trim(),
+        requestedMode: "hybrid",
+        effectiveMode: "hybrid",
+        hits: [],
+        nextCursor: null,
+      });
+      expect(ai.calls).toEqual([]);
+    }
+    for (const query of ["the and of", "the -foo", "or"]) {
+      const output = await searchOk(db, request(query));
+      expect(output.hits).toEqual([]);
+      expect(output.nextCursor).toBeNull();
+    }
+    const vectorOnly = await searchOk(db, request("zebra"));
+    expect(hitKeys(vectorOnly.hits)).toEqual([`document:${ids.vectorOnly}`]);
+    expect(vectorOnly.hits[0]?.sources).toEqual(["vector"]);
+  });
+
+  test("quoted phrases need fts, match the latest live Snapshot and reject false spans", async () => {
+    const phrase = await searchOk(db, request('"silver lantern harbor"'));
+    expect(idsOf(phrase, "document")).toEqual([ids.crossChunk]);
+    expect(hitById(phrase, ids.crossChunk).matchedIn).toEqual(["body"]);
+    const loose = await searchOk(db, request("silver lantern harbor"));
+    expect(idsOf(loose, "document")).toEqual(
+      [ids.crossChunk, ids.reversed, ids.separated, ids.vectorOnly].sort(),
+    );
+
+    expect(
+      idsOf(await searchOk(db, request('"copper kettle drum"')), "document"),
+    ).toEqual([]);
+    expect(
+      idsOf(await searchOk(db, request("copper kettle drum")), "document"),
+    ).toContain(ids.superseded);
+
+    expect((await searchOk(db, request('"granite falcon"'))).hits).toEqual([]);
+    expect(
+      idsOf(await searchOk(db, request("granite falcon")), "document"),
+    ).toContain(ids.boundary);
+    expect((await searchOk(db, request('"velvet thunder"'))).hits).toEqual([]);
+    expect(
+      idsOf(await searchOk(db, request("velvet thunder")), "note"),
+    ).toEqual([ids.note]);
+    expect((await searchOk(db, request('"zebra crossing"'))).hits).toEqual([]);
+
+    const lexicalPhrase = await searchOk(db, {
+      ...request('"silver lantern harbor"'),
+      mode: "lexical",
+    });
+    expect(idsOf(lexicalPhrase, "document")).toEqual([ids.crossChunk]);
+  });
+});
+
+describe("searchLibrary entity slots", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  let bigDoc = "";
+  const smallDocs: string[] = [];
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    bigDoc = await insertDocument(db, spaceId, { title: "Deep sea log" });
+    await insertSnapshot(db, spaceId, bigDoc, "kraken kraken kraken");
+    await db.client.unsafe(
+      `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
+       select $1, $2, g, 'kraken kraken kraken sighting ' || g,
+         (('[1,' || (g * 0.00001)::text || ']')::extensions.vector || '${ZERO_TAIL_1534}'::extensions.vector)
+       from generate_series(1, 250) g`,
+      [spaceId, bigDoc],
+    );
+    for (let index = 0; index < 5; index += 1) {
+      const id = await insertDocument(db, spaceId, { title: `Shore ${index}` });
+      smallDocs.push(id);
+      const body = `A long shoreline story that mentions a kraken once ${index}`;
+      await insertSnapshot(db, spaceId, id, body);
+      await insertChunk(db, spaceId, {
+        documentId: id,
+        content: body,
+        embedding: vector({ 0: 1, 1: 5 + index }),
+      });
+    }
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id = ${userId}`;
+    await db.close();
+  });
+
+  test("one Document with 250 matching chunks takes one entity slot in both modes", async () => {
+    for (const mode of MODES) {
+      const output = await searchOk(db, {
+        userId,
+        spaceId,
+        scopes: ALL_READ,
+        query: "kraken",
+        mode,
+        limit: 50,
+      });
+      expect(output.effectiveMode).toBe(mode);
+      expect(hitKeys(output.hits)).toHaveLength(6);
+      expect(hitKeys(output.hits)[0]).toBe(`document:${bigDoc}`);
+      expect(idsOf(output, "document")).toEqual([bigDoc, ...smallDocs].sort());
+    }
+  });
+});
+
+describe("searchLibrary [control:library-search-hnsw-isolation] [control:library-search-hnsw-no-window]", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  let otherUserId = "";
+  let grantId = "";
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    const granted = await insertProject(db, spaceId, "Granted");
+    for (let index = 0; index < 4; index += 1) {
+      const documentId = await insertDocument(db, spaceId, {
+        title: index % 2 === 0 ? `Comet field ${index}` : `Orbit log ${index}`,
+        titleEmbedding: vector({ 0: 1, 1: index + 1 }),
+      });
+      await addItem(db, spaceId, granted, { documentId });
+      await insertSnapshot(db, spaceId, documentId, `comet trail ${index}`);
+      await insertChunk(db, spaceId, {
+        documentId,
+        content: `comet trail ${index}`,
+        embedding: vector({ 0: 1, 2: index + 0.5 }),
+      });
+      const highlightId = await insertHighlight(db, spaceId, {
+        documentId,
+        text: `Bright comet note ${index}`,
+      });
+      await insertChunk(db, spaceId, {
+        documentId,
+        highlightId,
+        content: `Bright comet note ${index}`,
+        embedding: vector({ 0: 1, 3: index + 2 }),
+      });
+    }
+    const noteId = await insertNote(
+      db,
+      spaceId,
+      "Orbital mechanics",
+      "orbital-mechanics",
+      "Kepler",
+    );
+    await addItem(db, spaceId, granted, { noteId });
+    await insertChunk(db, spaceId, {
+      noteId,
+      content: "Kepler",
+      embedding: vector({ 0: 1, 4: 1 }),
+    });
+    grantId = await createGrant(db, spaceId, ALL_READ, [granted]);
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id in (${userId}, ${otherUserId})`;
+    await db.close();
+  }, 120_000);
+
+  test("20,000 nearer hidden vectors leave a sparse grant bit-identical, and the HNSW branch has no WindowAgg", async () => {
+    const request: LibrarySearchRequest = {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, grantId),
+      scopes: ALL_READ,
+      query: "comet",
+      limit: 3,
+    };
+    const before = await collectPages(db, request);
+    expect(before.flatMap((page) => page.hits).length).toBeGreaterThan(8);
+    expect(
+      before.flatMap((page) => page.hits).some((hit) => hit.kind === "note"),
+    ).toBe(true);
+
+    const other = await createOwner(db);
+    otherUserId = other.userId;
+    const zeros = `'${ZERO_TAIL_1534}'::extensions.vector`;
+    const near = `('[1]'::extensions.vector
+      || extensions.subvector(${zeros}, 1, 1 + g % 1500)
+      || ('[' || (0.001 + (g % 7919) * 0.0000001)::text || ']')::extensions.vector
+      || extensions.subvector(${zeros}, 1, 1533 - g % 1500))`;
+    const otherDoc = await insertDocument(db, other.spaceId, {
+      title: "Comet hidden",
+    });
+    await db.client.unsafe(
+      `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
+       select $1, $2, g, 'comet hidden ' || g, ${near} from generate_series(1, 15000) g`,
+      [other.spaceId, otherDoc],
+    );
+    await db.client.unsafe(
+      `insert into public.documents (space_id, kind, title, title_embedding)
+       select $1, 'web', 'Comet hidden ' || g, ${near} from generate_series(1, 1000) g`,
+      [other.spaceId],
+    );
+    const hiddenProject = await insertProject(db, spaceId, "Hidden");
+    const hiddenDoc = await insertDocument(db, spaceId, {
+      title: "Comet hidden here",
+      titleEmbedding: vector({ 0: 1 }),
+    });
+    await addItem(db, spaceId, hiddenProject, { documentId: hiddenDoc });
+    await insertSnapshot(db, spaceId, hiddenDoc, "comet hidden body");
+    await db.client.unsafe(
+      `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
+       select $1, $2, g, 'comet hidden ' || g, ${near} from generate_series(1, 5000) g`,
+      [spaceId, hiddenDoc],
+    );
+
+    const after = await collectPages(db, request);
+    expect(after).toEqual(before);
+
+    const ownerScopes = new Set<ApiScope>(ALL_READ);
+    const context: LibrarySliceContext = {
+      spaceId,
+      isAgent: false,
+      scopes: ownerScopes,
+      plan: planLibrarySlices({
+        scopes: ownerScopes,
+        types: ["document", "highlight", "note"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: null,
+      query: "comet",
+      phrases: [],
+    };
+    const bodySource = libraryVectorSources(context).find(
+      (source) => source.branch === "doc_body",
+    );
+    if (bodySource === undefined) throw new Error("Missing body source");
+    const plan = await withSpaceTransaction(
+      db,
+      ownerClaims(userId),
+      async (tx) => {
+        const counted = await tx.execute(vectorCountStatement(bodySource));
+        const count = z
+          .object({ cnt: z.number() })
+          .parse(Array.from(counted)[0]).cnt;
+        expect(count).toBeGreaterThan(2000);
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        const explained = await tx.execute(
+          sql`explain (format json) ${hnswVectorStatement(bodySource, vectorLiteral(vector({ 0: 1 })))}`,
+        );
+        return JSON.stringify(Array.from(explained));
+      },
+    );
+    expect(plan).toContain('"Node Type"');
+    expect(plan).not.toContain("WindowAgg");
+
+    const ownerHybrid = await searchOk(db, {
+      userId,
+      spaceId,
+      scopes: ALL_READ,
+      query: "comet",
+      limit: 50,
+    });
+    expect(ownerHybrid.effectiveMode).toBe("hybrid");
+    expect(idsOf(ownerHybrid, "document")).toContain(hiddenDoc);
+  }, 300_000);
+});
