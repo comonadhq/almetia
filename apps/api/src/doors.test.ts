@@ -1293,6 +1293,34 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     });
     expect(mcpResp.status).toBe(200);
 
+    const mcpStrictResp = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "telegram_status",
+          arguments: { unexpectedKey: true },
+        },
+      }),
+    });
+    expect(mcpStrictResp.status).toBe(200);
+    const mcpStrictBody = z
+      .object({
+        error: z.object({ code: z.number() }).optional(),
+        result: z.object({ isError: z.boolean().optional() }).optional(),
+      })
+      .parse(await mcpStrictResp.json());
+    expect(
+      mcpStrictBody.error?.code === -32602 ||
+        mcpStrictBody.result?.isError === true,
+    ).toBe(true);
+
     const patStatus = await app.request("/v1/telegram/status", {
       headers: { authorization: `Bearer ${patSpaceReadOnly}` },
     });

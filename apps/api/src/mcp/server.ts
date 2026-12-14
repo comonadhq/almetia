@@ -250,7 +250,7 @@ function buildMcpInputSchema(
   schema: z.ZodType | undefined,
 ): Record<string, z.ZodType> | z.ZodType {
   if (schema === undefined) {
-    return {};
+    return z.strictObject({});
   }
   if (schema instanceof z.ZodDiscriminatedUnion) {
     const objectOptions: z.ZodObject[] = [];
