@@ -2369,6 +2369,119 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     }
   });
 
+  test("normalizes bare dashes, repeated leading dashes, and unbalanced quotes consistently across all search slices", async () => {
+    const titleDoc = await insertDocument(db, spaceId, {
+      title: "Dune - Frank Herbert",
+    });
+    const bodyDoc = await insertDocument(db, spaceId, {
+      title: "Catalog Reference",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      bodyDoc,
+      "Edition note: Dune - Frank Herbert classic.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: bodyDoc,
+      chunkIndex: 0,
+      content: "Edition note: Dune - Frank Herbert classic.",
+    });
+    const hlId = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "Dune - Frank Herbert passage",
+      provenance: "verified",
+    });
+    const noteId = await insertNote(
+      db,
+      spaceId,
+      "Dune - Frank Herbert",
+      "dune-frank-herbert-p25",
+      "Desert ecology essay.",
+    );
+
+    const negKeepDoc = await insertDocument(db, spaceId, {
+      title: "Zorvakclean Title",
+    });
+    const negDropDoc = await insertDocument(db, spaceId, {
+      title: "Zorvakclean Fendrixdrop Title",
+    });
+    const negKeepBody = await insertDocument(db, spaceId, {
+      title: "Plain Keep Body",
+    });
+    await insertSnapshot(db, spaceId, negKeepBody, "Zorvakclean body text.");
+    await insertChunk(db, spaceId, {
+      documentId: negKeepBody,
+      chunkIndex: 0,
+      content: "Zorvakclean body text.",
+    });
+    const negDropBody = await insertDocument(db, spaceId, {
+      title: "Plain Drop Body",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      negDropBody,
+      "Zorvakclean fendrixdrop body text.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: negDropBody,
+      chunkIndex: 0,
+      content: "Zorvakclean fendrixdrop body text.",
+    });
+
+    const quoteTitleDoc = await insertDocument(db, spaceId, {
+      title: "Openquote separated unbalword",
+    });
+    const quoteBodyDoc = await insertDocument(db, spaceId, {
+      title: "Unbalanced Quote Body",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      quoteBodyDoc,
+      "Openquote separated unbalword.",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: quoteBodyDoc,
+      chunkIndex: 0,
+      content: "Openquote separated unbalword.",
+    });
+
+    try {
+      const bareDash = await searchOk(db, {
+        ...request("Dune - Frank Herbert"),
+        mode: "lexical",
+      });
+      expect(bareDash.query).toBe("Dune - Frank Herbert");
+      expect(idsOf(bareDash, "document")).toEqual([bodyDoc, titleDoc].sort());
+      expect(idsOf(bareDash, "highlight")).toEqual([hlId]);
+      expect(idsOf(bareDash, "note")).toEqual([noteId]);
+
+      const doubleDash = await searchOk(db, {
+        ...request("zorvakclean --fendrixdrop"),
+        mode: "lexical",
+        types: ["document"],
+      });
+      expect(idsOf(doubleDash, "document")).toEqual(
+        [negKeepBody, negKeepDoc].sort(),
+      );
+
+      const unbalanced = await searchOk(db, {
+        ...request('"openquote unbalword'),
+        mode: "lexical",
+        types: ["document"],
+      });
+      expect(idsOf(unbalanced, "document")).toEqual(
+        [quoteBodyDoc, quoteTitleDoc].sort(),
+      );
+    } finally {
+      await db.client`delete from public.highlights where id = ${hlId}::uuid`;
+      await db.client`delete from public.notes where id = ${noteId}::uuid`;
+      await db.client`delete from public.documents where id in (${titleDoc}::uuid, ${bodyDoc}::uuid, ${negKeepDoc}::uuid, ${negDropDoc}::uuid, ${negKeepBody}::uuid, ${negDropBody}::uuid, ${quoteTitleDoc}::uuid, ${quoteBodyDoc}::uuid)`;
+    }
+  });
+
   test("degrades cleanly to lexical mode when query embedding times out", async () => {
     for (const behavior of ["hang", "hang-promise"] as const) {
       const ai = recordingAi(behavior);

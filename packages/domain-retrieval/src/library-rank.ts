@@ -85,23 +85,46 @@ function tokenizeQuery(query: string): readonly QueryToken[] {
       index += 1;
       continue;
     }
-    const negated = char === "-";
-    const start = negated ? index + 1 : index;
+    let start = index;
+    let negated = false;
+    if (char === "-") {
+      let dashEnd = index;
+      while (dashEnd < query.length && query[dashEnd] === "-") {
+        dashEnd += 1;
+      }
+      if (dashEnd >= query.length || /\s/.test(query[dashEnd] ?? "")) {
+        index = dashEnd;
+        continue;
+      }
+      negated = true;
+      start = dashEnd;
+    }
     if (query[start] === '"') {
       const close = query.indexOf('"', start + 1);
       if (close !== -1) {
-        tokens.push({
-          text: query.slice(start + 1, close),
-          negated,
-          quoted: true,
-        });
+        const inner = query.slice(start + 1, close);
+        if (/[\p{L}\p{N}]/u.test(inner)) {
+          tokens.push({
+            text: inner,
+            negated,
+            quoted: true,
+          });
+        }
         index = close + 1;
+        continue;
+      }
+      start += 1;
+      if (start >= query.length || /\s/.test(query[start] ?? "")) {
+        index = Math.max(start, index + 1);
         continue;
       }
     }
     let end = start;
     while (end < query.length && !/\s/.test(query[end] ?? "")) end += 1;
-    tokens.push({ text: query.slice(start, end), negated, quoted: false });
+    const rawText = query.slice(start, end).replaceAll('"', "");
+    if (rawText.length > 0 && /[\p{L}\p{N}]/u.test(rawText)) {
+      tokens.push({ text: rawText, negated, quoted: false });
+    }
     index = Math.max(end, index + 1);
   }
   return tokens;
@@ -212,6 +235,12 @@ export function extractQueryPhraseClauses(
   return clauses;
 }
 
+export function normalizeSearchQuery(query: string): string {
+  return extractQueryPhraseClauses(query)
+    .map((clause) => clause.query)
+    .join(" OR ");
+}
+
 export function extractQuotedPhrases(query: string): readonly string[] {
   return tokenizeQuery(query)
     .filter((token) => token.quoted && !token.negated)
@@ -222,8 +251,11 @@ export function extractQuotedPhrases(query: string): readonly string[] {
 export function relaxPositivePhrases(query: string): string {
   return tokenizeQuery(query)
     .map((token) =>
-      token.quoted && !token.negated ? token.text : formatQueryToken(token),
+      token.quoted && !token.negated
+        ? extractQuotedScanTerms(token.text).join(" ")
+        : formatQueryToken(token),
     )
+    .filter((piece) => piece.length > 0)
     .join(" ");
 }
 

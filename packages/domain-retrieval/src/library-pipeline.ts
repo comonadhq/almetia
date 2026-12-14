@@ -47,6 +47,7 @@ import {
   type LibraryEntityCandidate,
   type LibraryPhraseClause,
   type LibrarySlicePlan,
+  normalizeSearchQuery,
   pageLibraryEntities,
   planLibrarySlices,
   positiveSearchQueryText,
@@ -132,6 +133,7 @@ export interface PreparedSearch {
   readonly scopes: ReadonlySet<ApiScope>;
   readonly scopeList: readonly ApiScope[];
   readonly query: string;
+  readonly ftsQuery: string;
   readonly phrases: readonly string[];
   readonly phraseClauses: readonly LibraryPhraseClause[];
   readonly hasPositiveTerms: boolean;
@@ -183,6 +185,7 @@ export interface LibrarySliceContext {
   readonly highlightProvenance: HighlightProvenance | null;
   readonly projectIds: readonly string[] | null;
   readonly query: string;
+  readonly ftsQuery: string;
   readonly phrases: readonly string[];
   readonly phraseClauses?: readonly LibraryPhraseClause[];
 }
@@ -336,6 +339,7 @@ export function prepareQuery(
       typeof request.portalBaseUrl === "string"
         ? request.portalBaseUrl.replace(/\/+$/, "")
         : "";
+    const phraseClauses = extractQueryPhraseClauses(query);
     return {
       claims: request.claims ?? {
         userId: request.userId,
@@ -345,10 +349,11 @@ export function prepareQuery(
       scopes,
       scopeList: uniqueSorted([...scopes]),
       query,
+      ftsQuery: normalizeSearchQuery(query),
       phrases: extractQuotedPhrases(query).filter((phrase) =>
         /[\p{L}\p{N}]/u.test(phrase),
       ),
-      phraseClauses: extractQueryPhraseClauses(query),
+      phraseClauses,
       hasPositiveTerms,
       requestedMode,
       effectiveMode,
@@ -1161,7 +1166,7 @@ function sliceContext(
     highlightOrigin: prepared.filters.highlightOrigin,
     highlightProvenance: prepared.filters.highlightProvenance,
     projectIds,
-    query: prepared.query,
+    query: prepared.ftsQuery,
     phrases: prepared.phrases,
     phraseClauses: prepared.phraseClauses,
   };
@@ -1326,14 +1331,14 @@ export function loadCandidates(
 ): Effect.Effect<CandidateSet, RetrievalError | LibrarySearchCursorStale> {
   return Effect.gen(function* () {
     yield* runStatement(tx, sql`set local extra_float_digits = 3`);
-    const positiveQuery = positiveSearchQueryText(prepared.query);
+    const positiveQuery = positiveSearchQueryText(prepared.ftsQuery);
     const [gate] = yield* selectRows(
       tx,
       sql`select
           ${visibilityDigest(prepared)} as digest,
           ${contentWatermark(prepared)} as content_state,
           (
-            numnode(websearch_to_tsquery('english', ${prepared.query})) > 0
+            numnode(websearch_to_tsquery('english', ${prepared.ftsQuery})) > 0
             and numnode(websearch_to_tsquery('english', ${positiveQuery})) > 0
           ) as searchable`,
       GateRowSchema,
@@ -2104,7 +2109,7 @@ export function hydratePage(
     });
     const snippets = yield* renderSnippets(
       tx,
-      prepared.query,
+      prepared.ftsQuery,
       prepared.phrases,
       prepared.phraseClauses,
       sources,
