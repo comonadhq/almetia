@@ -29,7 +29,11 @@
     },
     {
       "criterion": "LIB-SEARCH-CURSOR-1",
-      "controls": ["library-search-keyset", "e2e-library-search-cursor-errors"]
+      "controls": [
+        "library-search-keyset",
+        "e2e-library-search-cursor-paging",
+        "e2e-library-search-cursor-errors"
+      ]
     },
     {
       "criterion": "LIB-SEARCH-UX-1",

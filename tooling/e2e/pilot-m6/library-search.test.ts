@@ -971,7 +971,7 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
     expect(narrowBrain.hits.every((h) => h.kind !== "document")).toBe(true);
   });
 
-  test("enforces limit-invariant keyset pagination, stale/mode-shift 400s, and revoked cursor 401/403 [criterion:LIB-SEARCH-CURSOR-1] [control:e2e-library-search-cursor-errors]", async () => {
+  test("enforces limit-invariant keyset pagination across page sizes [criterion:LIB-SEARCH-CURSOR-1] [control:e2e-library-search-cursor-paging]", async () => {
     const collectAll = async (limit: number, token: string) => {
       const seen: string[] = [];
       let cursor: string | null = null;
@@ -1000,7 +1000,9 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
     expect(new Set(fullPage).size).toBe(fullPage.length);
     expect(byTwo).toEqual(fullPage);
     expect(byOne).toEqual(fullPage);
+  });
 
+  test("rejects mode-shift, revoked, and stale cursors across REST and MCP [criterion:LIB-SEARCH-CURSOR-1] [control:e2e-library-search-cursor-errors]", async () => {
     const lexicalPage1 = LibrarySearchOutputSchema.parse(
       await (
         await rest(
