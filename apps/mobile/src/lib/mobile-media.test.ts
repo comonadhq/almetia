@@ -4271,4 +4271,316 @@ try {
       store.close();
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] preserves and restores pinned Document A durable media when B replaces shared file on disk before B commits SQLite and A gets HTTP 503", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r8-disk-before-sql-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([11, 22, 33, 44]);
+      const corruptBytes = new Uint8Array([11, 22, 33, 99]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Pinned Doc A R8",
+            author: null,
+            canonicalUrl: "https://example.com/r8-shared-a",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          {
+            id: DOC_NEW,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Pinned Doc B R8",
+            author: null,
+            canonicalUrl: "https://example.com/r8-shared-b",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000951",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-r8-shared-a",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000952",
+          spaceId: SPACE_A,
+          documentId: DOC_NEW,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-r8-shared-b",
+          syncSeq: 4,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(docPath, new Uint8Array(corruptBytes));
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: docPath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO },
+      );
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: docPath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO },
+      );
+      storeA.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+      storeA.pinDocumentOffline(DOC_NEW, SPACE_A, NOW_ISO);
+
+      const gateA: {
+        entered: (() => void) | null;
+        release: (() => void) | null;
+      } = { entered: null, release: null };
+      const enteredA = new Promise<void>((resolve) => {
+        gateA.entered = resolve;
+      });
+      const releaseA = new Promise<void>((resolve) => {
+        gateA.release = resolve;
+      });
+      const gateB: {
+        entered: (() => void) | null;
+        release: (() => void) | null;
+      } = { entered: null, release: null };
+      const enteredB = new Promise<void>((resolve) => {
+        gateB.entered = resolve;
+      });
+      const releaseB = new Promise<void>((resolve) => {
+        gateB.release = resolve;
+      });
+
+      let pausedA = false;
+      const backendA: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const snapshot = files.get(path);
+          if (!pausedA && path === docPath) {
+            pausedA = true;
+            gateA.entered?.();
+            await releaseA;
+          }
+          return snapshot === undefined ? null : new Uint8Array(snapshot);
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download under HTTP 503");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const backendB: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array(validBytes));
+          gateB.entered?.();
+          await releaseB;
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const projection = projectMarkdownToReaderText(md);
+      const runA = ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeA,
+        fileBackend: backendA,
+        fetchFn: async () => new Response("Unavailable", { status: 503 }),
+        nowIso: NOW_ISO,
+      });
+
+      await enteredA;
+
+      const runB = ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-b",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_NEW,
+        mediaSlots: projection.media,
+        getStore: () => storeB,
+        fileBackend: backendB,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  url: "https://media.example.com/r8.png",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: validHash,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        nowIso: NOW_ISO,
+      });
+
+      await enteredB;
+      gateA.release?.();
+      const resultA = await runA;
+      gateB.release?.();
+      const resultB = await runB;
+
+      expect(resultB.kind).toBe("ok");
+      expect(resultA.kind).toBe("ok");
+      if (resultA.kind === "ok") {
+        expect(resultA.failedCount).toBe(0);
+        expect(resultA.cachedCount).toBe(1);
+      }
+      const rowA = storeB.listDocumentMedia(DOC_OLD)[0];
+      expect(rowA?.local_path).toBe(docPath);
+      expect(rowA?.storage_root).toBe("document");
+      expect(rowA?.evicted_at).toBeNull();
+
+      files.set(docPath, new Uint8Array(corruptBytes));
+      let replacedDuringFetch = false;
+      const resultLateRepair = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeA,
+        fileBackend: {
+          ...backendA,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+        },
+        fetchFn: async () => {
+          if (!replacedDuringFetch) {
+            replacedDuringFetch = true;
+            files.set(docPath, new Uint8Array(validBytes));
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_NEW,
+                mediaId: MEDIA_1,
+                spaceId: SPACE_A,
+                localPath: docPath,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+              },
+              { nowIso: NOW_ISO },
+            );
+          }
+          return new Response("Unavailable", { status: 503 });
+        },
+        nowIso: NOW_ISO,
+      });
+      expect(resultLateRepair.kind).toBe("ok");
+      if (resultLateRepair.kind === "ok") {
+        expect(resultLateRepair.failedCount).toBe(0);
+        expect(resultLateRepair.cachedCount).toBe(1);
+      }
+      const rowAAfterLate = storeB.listDocumentMedia(DOC_OLD)[0];
+      expect(rowAAfterLate?.local_path).toBe(docPath);
+      expect(rowAAfterLate?.storage_root).toBe("document");
+      expect(rowAAfterLate?.evicted_at).toBeNull();
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
