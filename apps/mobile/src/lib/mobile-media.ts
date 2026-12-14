@@ -154,17 +154,32 @@ async function downloadMediaPathShared(params: {
   readonly targetPath: string;
   readonly expectedContentHash: string;
   readonly expectedByteSize: number;
-  readonly hasLiveSqlRef: boolean;
+  readonly isLiveReferenced: () => boolean;
 }): Promise<{
   readonly hasOtherOwners: () => boolean;
   readonly release: () => void;
 } | null> {
   const { backend, url, targetPath } = params;
+  const isLiveReferencedSafely = (): boolean => {
+    try {
+      return params.isLiveReferenced();
+    } catch {
+      return true;
+    }
+  };
   const map = getInFlightDownloadMap(backend);
   let entry = map.get(targetPath);
   if (entry === undefined) {
     const promise = (async (): Promise<boolean> => {
-      if (await isVerifiedExistingMediaFile(params)) {
+      if (
+        await isVerifiedExistingMediaFile({
+          backend,
+          targetPath,
+          expectedContentHash: params.expectedContentHash,
+          expectedByteSize: params.expectedByteSize,
+          hasLiveSqlRef: isLiveReferencedSafely(),
+        })
+      ) {
         return false;
       }
       try {
@@ -183,7 +198,17 @@ async function downloadMediaPathShared(params: {
         }
         return true;
       } catch (error) {
-        if (!params.hasLiveSqlRef) {
+        const stillReferenced = isLiveReferencedSafely();
+        const hasVerifiedBytes =
+          backend.readFileBytes !== undefined &&
+          (await isVerifiedExistingMediaFile({
+            backend,
+            targetPath,
+            expectedContentHash: params.expectedContentHash,
+            expectedByteSize: params.expectedByteSize,
+            hasLiveSqlRef: false,
+          }));
+        if (!stillReferenced && !hasVerifiedBytes) {
           await deleteMediaPathQuietly(backend, targetPath);
         }
         throw error;
@@ -612,9 +637,8 @@ export async function ensureDocumentMediaCached(
                 targetPath: downloadPath,
                 expectedContentHash: item.contentHash,
                 expectedByteSize: item.byteSize,
-                hasLiveSqlRef: options
-                  .getStore()
-                  .hasLiveMediaPathReference(downloadPath),
+                isLiveReferenced: () =>
+                  options.getStore().hasLiveMediaPathReference(downloadPath),
               });
               let mediaCached = false;
               try {
