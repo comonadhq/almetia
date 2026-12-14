@@ -894,6 +894,7 @@ const LexicalRowSchema = z.object({
 
 const GateRowSchema = z.object({
   digest: z.string().nullable(),
+  content_state: z.string(),
   searchable: z.boolean(),
 });
 const CountRowSchema = z.object({ cnt: z.number() });
@@ -1123,6 +1124,62 @@ function visibilityDigest(prepared: PreparedSearch): SQL {
   }
 }
 
+function contentWatermark(prepared: PreparedSearch): SQL {
+  const parts: SQL[] = [];
+  if (prepared.plan.docTitle) {
+    parts.push(sql`(
+      select 'd:' || count(*)::text || ':' || coalesce(max(d.sync_seq), 0)::text
+      from public.documents d
+      where d.space_id = ${prepared.spaceId}::uuid and d.deleted_at is null
+    )`);
+  }
+  if (prepared.plan.docBody) {
+    parts.push(sql`(
+      select 'b:' || count(*)::text || ':' || coalesce(max(extract(epoch from c.updated_at)), 0)::text
+      from public.chunks c
+      where c.space_id = ${prepared.spaceId}::uuid
+        and c.document_id is not null and c.highlight_id is null and c.note_id is null
+        and c.deleted_at is null
+    )`);
+    parts.push(sql`(
+      select 's:' || count(*)::text || ':' || coalesce(max(extract(epoch from ds.captured_at)), 0)::text
+      from public.document_snapshots ds
+      where ds.space_id = ${prepared.spaceId}::uuid and ds.deleted_at is null
+    )`);
+  }
+  if (prepared.plan.highlight === "highlights") {
+    parts.push(sql`(
+      select 'h:' || count(*)::text || ':' || coalesce(max(h.sync_seq), 0)::text
+      from public.highlights h
+      where h.space_id = ${prepared.spaceId}::uuid and h.deleted_at is null
+    )`);
+  } else if (prepared.plan.highlight === "chunks") {
+    parts.push(sql`(
+      select 'hc:' || count(*)::text || ':' || coalesce(max(extract(epoch from c.updated_at)), 0)::text
+      from public.chunks c
+      where c.space_id = ${prepared.spaceId}::uuid
+        and c.highlight_id is not null and c.deleted_at is null
+    )`);
+  }
+  if (prepared.plan.note) {
+    parts.push(sql`(
+      select 'n:' || count(*)::text || ':' || coalesce(max(n.sync_seq), 0)::text
+      from public.notes n
+      where n.space_id = ${prepared.spaceId}::uuid and n.deleted_at is null
+    )`);
+    if (prepared.effectiveMode === "hybrid") {
+      parts.push(sql`(
+        select 'nc:' || count(*)::text || ':' || coalesce(max(extract(epoch from c.updated_at)), 0)::text
+        from public.chunks c
+        where c.space_id = ${prepared.spaceId}::uuid
+          and c.note_id is not null and c.deleted_at is null
+      )`);
+    }
+  }
+  if (parts.length === 0) return sql`''::text`;
+  return sql`concat_ws('|', ${sql.join(parts, sql`, `)})`;
+}
+
 export function loadCandidates(
   tx: AlmetiaDb,
   prepared: PreparedSearch,
@@ -1134,6 +1191,7 @@ export function loadCandidates(
       tx,
       sql`select
           ${visibilityDigest(prepared)} as digest,
+          ${contentWatermark(prepared)} as content_state,
           (
             numnode(websearch_to_tsquery('english', ${prepared.query})) > 0
             and numnode(websearch_to_tsquery('english', ${positiveQuery})) > 0
@@ -1147,7 +1205,10 @@ export function loadCandidates(
       }
       return { _tag: "empty" };
     }
-    const fingerprint = fingerprintOf(prepared, digest);
+    const fingerprint = fingerprintOf(
+      prepared,
+      `${digest}|${gate?.content_state ?? ""}`,
+    );
     if (
       prepared.cursor !== null &&
       prepared.cursor.fingerprint !== fingerprint

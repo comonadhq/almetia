@@ -1005,6 +1005,32 @@ describe("searchLibrary [control:library-search-keyset]", () => {
     );
   });
 
+  test("inserting a matching Document between hybrid pages invalidates the open cursor instead of emitting duplicates", async () => {
+    const ai = recordingAi("ok");
+    const first = await searchOk(
+      db,
+      { ...base(), mode: "hybrid", limit: 5 },
+      ai,
+    );
+    const cursor = first.nextCursor;
+    if (cursor === null) throw new Error("Expected hybrid cursor");
+    const insertedId = await insertDocument(db, spaceId, {
+      title: "Zephyr ledger fresh arrival",
+      titleEmbedding: vector({ 0: 1 }),
+    });
+    try {
+      expect(
+        await staleReason(
+          db,
+          { ...base(), mode: "hybrid", limit: 5, cursor },
+          ai,
+        ),
+      ).toBe("fingerprint_mismatch");
+    } finally {
+      await db.client`delete from public.documents where id = ${insertedId}::uuid`;
+    }
+  });
+
   test("explicit lexical mode never embeds and AI failure degrades hybrid to lexical", async () => {
     const lexicalAi = recordingAi("ok");
     await searchOk(db, { ...base(), limit: 3 }, lexicalAi);
