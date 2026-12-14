@@ -757,6 +757,11 @@ export interface LocalSpaceStore {
     spaceId: string,
     nowIso?: string,
   ) => void;
+  readonly pinDocumentOfflineIfMediaDurable: (
+    documentId: string,
+    spaceId: string,
+    nowIso?: string,
+  ) => boolean;
   readonly unpinDocumentOffline: (
     documentId: string,
     nowIso?: string,
@@ -3747,6 +3752,30 @@ export function createLocalSpaceStore(
         on conflict(document_id) do nothing`,
         [nowIso ?? new Date().toISOString(), documentId, spaceId],
       );
+    },
+    pinDocumentOfflineIfMediaDurable(documentId, spaceId, nowIso) {
+      return driver.transaction(() => {
+        const [unmigrated] = driver.all(
+          `select 1 as found
+           from document_media_cache
+           where document_id = ?
+             and evicted_at is null
+             and local_path is not null
+             and storage_root <> 'document'
+           limit 1`,
+          [documentId],
+        );
+        if (unmigrated !== undefined) {
+          return false;
+        }
+        driver.run(
+          `insert into pinned_offline_documents(document_id,space_id,pinned_at)
+           select id,space_id,? from documents where id=? and space_id=? and deleted_at is null
+           on conflict(document_id) do nothing`,
+          [nowIso ?? new Date().toISOString(), documentId, spaceId],
+        );
+        return true;
+      });
     },
     unpinDocumentOffline(documentId, nowIso) {
       return driver.transaction(() => {

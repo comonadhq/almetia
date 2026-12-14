@@ -1104,15 +1104,7 @@ export async function applyReading(
             }
           }
         }
-        const hasUnmigratedCacheMedia = () =>
-          store
-            .listDocumentMedia(change.documentId)
-            .some(
-              (row) =>
-                row.evicted_at === null &&
-                row.local_path !== null &&
-                row.storage_root !== "document",
-            );
+        let committedPin = false;
         for (let pass = 0; pass < 8; pass += 1) {
           const migrated = await migratePinnedDocumentMedia({
             documentId: change.documentId,
@@ -1144,11 +1136,18 @@ export async function applyReading(
               return unhandled;
             }
           }
-          if (!hasUnmigratedCacheMedia()) {
+          if (
+            store.pinDocumentOfflineIfMediaDurable(
+              change.documentId,
+              spaceId,
+              change.nowIso,
+            )
+          ) {
+            committedPin = true;
             break;
           }
         }
-        if (hasUnmigratedCacheMedia()) {
+        if (!committedPin) {
           return {
             ok: false,
             error: {
@@ -1157,7 +1156,6 @@ export async function applyReading(
             },
           };
         }
-        store.pinDocumentOffline(change.documentId, spaceId, change.nowIso);
         const finalSnapshot = store.getLatestSnapshot(change.documentId);
         let offlineReady = finalSnapshot !== null;
         if (offlineReady && mediaSlots.length > 0) {
