@@ -715,35 +715,54 @@ export function createMobileSearchController(deps: SearchDependencies) {
             !supplementalLoaded &&
             (overlay.needsStatusBroaden || overlay.needsProjectBroaden)
           ) {
-            supplementalLoaded = true;
-            const broadened = await fetchPage(
-              deps,
-              {
-                ...input,
-                limit: 50,
-                cursor: undefined,
-                readingStatuses: overlay.needsStatusBroaden
-                  ? [...TriageStateSchema.options]
-                  : input.readingStatuses,
-                brainStatuses: overlay.needsStatusBroaden
-                  ? undefined
-                  : input.brainStatuses,
-                projectIds: overlay.needsProjectBroaden
-                  ? undefined
-                  : input.projectIds,
-              },
-              session.access_token,
-              controller.signal,
-            );
-            if (stale()) return { ok: false, error: "stale" };
-            if (broadened.ok === false && broadened.error !== "transport")
-              return { ok: false, error: broadened.error };
-            if (broadened.ok) {
+            const broadenedSeen = new Set<string>();
+            let broadenedCursor: string | null = null;
+            let broadenedComplete = true;
+            while (true) {
+              const broadened = await fetchPage(
+                deps,
+                {
+                  ...input,
+                  limit: 50,
+                  cursor: broadenedCursor ?? undefined,
+                  readingStatuses: overlay.needsStatusBroaden
+                    ? [...TriageStateSchema.options]
+                    : input.readingStatuses,
+                  brainStatuses: overlay.needsStatusBroaden
+                    ? undefined
+                    : input.brainStatuses,
+                  projectIds: overlay.needsProjectBroaden
+                    ? undefined
+                    : input.projectIds,
+                },
+                session.access_token,
+                controller.signal,
+              );
+              if (stale()) return { ok: false, error: "stale" };
+              if (broadened.ok === false) {
+                if (broadened.error !== "transport") {
+                  return { ok: false, error: broadened.error };
+                }
+                broadenedComplete = false;
+                break;
+              }
               for (const hit of broadened.value.hits) {
                 if (overlay.isTouchedByPendingFilters(hit)) {
                   candidates.push(hit);
                 }
               }
+              const nextBroadened = broadened.value.nextCursor;
+              if (nextBroadened === null) {
+                break;
+              }
+              if (broadenedSeen.has(nextBroadened)) {
+                return { ok: false, error: "malformed_response" };
+              }
+              broadenedSeen.add(nextBroadened);
+              broadenedCursor = nextBroadened;
+            }
+            if (broadenedComplete) {
+              supplementalLoaded = true;
             }
           }
         } else {

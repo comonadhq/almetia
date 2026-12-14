@@ -882,3 +882,92 @@ test("[criterion:SEARCH-5] includes Snapshot-only and remote-only body matches a
   );
   store.close();
 });
+
+test("[criterion:SEARCH-5] paginates broadened pending-filter searches past rank 50 and rejects repeated broadened cursors", async () => {
+  const rank51DocId = "20000000-0000-4000-8000-000000000095";
+  const page2Cursor = encodeLibrarySearchCursor({
+    version: 1,
+    fingerprint: "broadened-p2",
+    effectiveMode: "hybrid",
+    kind: "document",
+    id: "20000000-0000-4000-8000-000000000050",
+    score: 0.5,
+  });
+  let repeatLoop = false;
+  const { store, controller } = await fixture(async (url) => {
+    const params = new URL(url).searchParams;
+    const statuses = (params.get("readingStatuses") ?? "").split(",");
+    const reqCursor = params.get("cursor");
+    if (!statuses.includes("archived")) {
+      return response([], null, "quasar");
+    }
+    if (repeatLoop) {
+      return response([], page2Cursor, "quasar");
+    }
+    if (reqCursor === null) {
+      const fillers = Array.from({ length: 50 }, (_, index) => ({
+        ...documentHit(
+          `20000000-0000-4000-8000-${String(100000000000 + index)}`,
+        ),
+        title: `Untouched Archived ${String(index + 1)}`,
+        snippet: "Matched <mark>quasar</mark>",
+      }));
+      return response(fillers, page2Cursor, "quasar");
+    }
+    if (reqCursor === page2Cursor) {
+      return response(
+        [
+          {
+            ...documentHit(rank51DocId),
+            title: "Evicted Rank 51",
+            snippet: "Matched <mark>quasar</mark> on page 2",
+          },
+        ],
+        null,
+        "quasar",
+      );
+    }
+    return response([], null, "quasar");
+  });
+
+  store.applyDelta({
+    ...delta,
+    documents: [
+      {
+        ...book,
+        id: rank51DocId,
+        title: "Neutral Title",
+        author: null,
+        canonicalUrl: null,
+        readingStatus: "archived",
+      },
+    ],
+  });
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: rank51DocId,
+      readingStatus: "later",
+      clientOpId: "triage-rank51-to-later",
+    },
+    { spaceId },
+  );
+
+  const onlineLater = await page(controller, {
+    ...request,
+    offline: false,
+    query: "quasar",
+    readingStatuses: ["later"],
+  });
+  expect(onlineLater.hits.map((hit) => hit.id)).toEqual([rank51DocId]);
+
+  repeatLoop = true;
+  const looped = await controller.search({
+    ...request,
+    offline: false,
+    query: "quasar",
+    readingStatuses: ["later"],
+  });
+  expect(looped).toEqual({ ok: false, error: "malformed_response" });
+  store.close();
+});
