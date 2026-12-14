@@ -553,7 +553,7 @@ describe("library-rank pure ranking", () => {
     expect(
       extractQueryPhraseClauses(
         '"spaced repetition" "memory palace" OR "active recall" or palace',
-      ),
+      ).map(({ query, phrases }) => ({ query, phrases })),
     ).toEqual([
       {
         query: '"spaced repetition" "memory palace"',
@@ -565,7 +565,7 @@ describe("library-rank pure ranking", () => {
     expect(
       extractQueryPhraseClauses(
         'OR "spaced repetition" -OR "active recall" "or" OR',
-      ),
+      ).map(({ query, phrases }) => ({ query, phrases })),
     ).toEqual([
       {
         query: '"spaced repetition" -OR "active recall" "or"',
@@ -1891,6 +1891,97 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
         mode,
       });
       expect(idsOf(nonAdjacent, "note")).toEqual([]);
+    }
+  });
+
+  test("matches quoted phrases longer than 160-char overlap across chunk boundaries and multi-chunk Document AND terms", async () => {
+    const longPhrase = Array.from(
+      { length: 40 },
+      (_, idx) => `crossword${String(idx).padStart(2, "0")}`,
+    ).join(" ");
+    expect(longPhrase.length).toBeGreaterThan(350);
+    const prefix = "preamble ".repeat(110);
+    const suffix = "epilogue ".repeat(110);
+    const fullBody = `${prefix}${longPhrase} ${suffix}`;
+    const crossDoc = await insertDocument(db, spaceId, {
+      title: "Long Boundary Essay",
+    });
+    await insertSnapshot(db, spaceId, crossDoc, fullBody);
+    await insertChunk(db, spaceId, {
+      documentId: crossDoc,
+      chunkIndex: 0,
+      content: fullBody.slice(0, 1196),
+    });
+    await insertChunk(db, spaceId, {
+      documentId: crossDoc,
+      chunkIndex: 1,
+      content: fullBody.slice(1044, 2393),
+    });
+
+    const multiChunkDoc = await insertDocument(db, spaceId, {
+      title: "Split Terms Essay",
+    });
+    const splitBody =
+      "First chapter introduces astrolabe mechanics.\n\nSecond chapter concludes with sextant calibration.";
+    await insertSnapshot(db, spaceId, multiChunkDoc, splitBody);
+    await insertChunk(db, spaceId, {
+      documentId: multiChunkDoc,
+      chunkIndex: 0,
+      content: "First chapter introduces astrolabe mechanics.",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: multiChunkDoc,
+      chunkIndex: 1,
+      content: "Second chapter concludes with sextant calibration.",
+    });
+
+    const negatedChunkDoc = await insertDocument(db, spaceId, {
+      title: "Excluded Term Essay",
+    });
+    const negBody =
+      "First chapter introduces astrolabe mechanics.\n\nSecond chapter mentions sextant and forbiddenword.";
+    await insertSnapshot(db, spaceId, negatedChunkDoc, negBody);
+    await insertChunk(db, spaceId, {
+      documentId: negatedChunkDoc,
+      chunkIndex: 0,
+      content: "First chapter introduces astrolabe mechanics.",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: negatedChunkDoc,
+      chunkIndex: 1,
+      content: "Second chapter mentions sextant and forbiddenword.",
+    });
+
+    for (const mode of MODES) {
+      const phraseHit = await searchOk(db, {
+        ...request(`"${longPhrase}"`),
+        mode,
+      });
+      expect(idsOf(phraseHit, "document")).toEqual([crossDoc]);
+      expect(hitById(phraseHit, crossDoc).matchedIn).toEqual(["body"]);
+      expect(hitById(phraseHit, crossDoc).snippet).toContain("<mark>");
+
+      const splitAnd = await searchOk(db, {
+        ...request("astrolabe sextant"),
+        mode,
+      });
+      expect(idsOf(splitAnd, "document")).toEqual(
+        [
+          multiChunkDoc,
+          negatedChunkDoc,
+          ...(mode === "hybrid" ? [ids.vectorOnly] : []),
+        ].sort(),
+      );
+      expect(hitById(splitAnd, multiChunkDoc).sources).toContain("fts");
+
+      const splitNeg = await searchOk(db, {
+        ...request("astrolabe sextant -forbiddenword"),
+        mode,
+      });
+      expect(idsOf(splitNeg, "document")).toEqual(
+        [multiChunkDoc, ...(mode === "hybrid" ? [ids.vectorOnly] : [])].sort(),
+      );
+      expect(hitById(splitNeg, multiChunkDoc).sources).toContain("fts");
     }
   });
 });

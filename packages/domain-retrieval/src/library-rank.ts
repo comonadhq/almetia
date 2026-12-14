@@ -111,9 +111,17 @@ function normalizePhrase(text: string): string {
   return text.trim().split(/\s+/).join(" ");
 }
 
+export interface LibraryNegatedTerm {
+  readonly query: string;
+  readonly phrase: string | null;
+}
+
 export interface LibraryPhraseClause {
   readonly query: string;
   readonly phrases: readonly string[];
+  readonly positiveUnquotedTerms: readonly string[];
+  readonly positiveScanTerms: readonly string[];
+  readonly negatedTerms: readonly LibraryNegatedTerm[];
 }
 
 function formatQueryToken(token: QueryToken): string {
@@ -123,6 +131,10 @@ function formatQueryToken(token: QueryToken): string {
 
 function isOrOperator(token: QueryToken): boolean {
   return !token.quoted && !token.negated && token.text.toLowerCase() === "or";
+}
+
+function extractAlnumWords(text: string): readonly string[] {
+  return text.match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
 export function extractQueryPhraseClauses(
@@ -136,9 +148,36 @@ export function extractQueryPhraseClauses(
       .filter((token) => token.quoted && !token.negated)
       .map((token) => normalizePhrase(token.text))
       .filter((phrase) => /[\p{L}\p{N}]/u.test(phrase));
+    const positiveUnquotedTerms = Array.from(
+      new Set(
+        current
+          .filter((token) => !token.quoted && !token.negated)
+          .flatMap((token) => extractAlnumWords(token.text)),
+      ),
+    );
+    const positiveScanTerms = Array.from(
+      new Set(
+        current
+          .filter((token) => !token.negated)
+          .flatMap((token) => extractAlnumWords(token.text)),
+      ),
+    ).slice(0, 24);
+    const negatedTerms: LibraryNegatedTerm[] = [];
+    for (const token of current) {
+      if (!token.negated) continue;
+      const normalized = normalizePhrase(token.text);
+      if (!/[\p{L}\p{N}]/u.test(normalized)) continue;
+      negatedTerms.push({
+        query: token.quoted ? `"${token.text}"` : token.text,
+        phrase: token.quoted ? normalized : null,
+      });
+    }
     clauses.push({
       query: current.map(formatQueryToken).join(" "),
       phrases,
+      positiveUnquotedTerms,
+      positiveScanTerms,
+      negatedTerms,
     });
     current = [];
   };

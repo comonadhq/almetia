@@ -595,21 +595,89 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       order by ds.captured_at desc, ds.id desc
       limit 1
     )`;
-    branches.push(sql`
-      select 'doc_body'::text as branch, 'document'::text as kind, c.document_id as id,
-        max(ts_rank_cd(c.tsv, ${q}))::float8 as score,
-        array['body']::text[] as matched,
-        (array_agg(c.id order by ts_rank_cd(c.tsv, ${q}) desc, c.id asc))[1] as chunk_id
-      from ${documentBodyFrom(ctx)}
-      where ${documentBodyWhere(ctx)}
-        and c.tsv @@ ${q}
-      group by c.document_id
-      having ${verifyClausePredicates(
-        ctx,
-        (phrases) => allPhrasesInFields(phrases, [latestSnapshot]),
-        (clause, clauseQ) =>
-          sql`(bool_or(c.tsv @@ ${clauseQ}) and ${allPhrasesInFields(clause.phrases, [latestSnapshot])})`,
-      )}`);
+    const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
+    const singleClause = clauses.length === 1 ? clauses[0] : undefined;
+    const isSimpleSingleTerm =
+      singleClause !== undefined &&
+      singleClause.phrases.length === 0 &&
+      singleClause.positiveUnquotedTerms.length <= 1 &&
+      singleClause.negatedTerms.length === 0;
+    const allScanTerms = Array.from(
+      new Set(clauses.flatMap((clause) => clause.positiveScanTerms)),
+    );
+    if (isSimpleSingleTerm || allScanTerms.length === 0) {
+      branches.push(sql`
+        select 'doc_body'::text as branch, 'document'::text as kind, c.document_id as id,
+          max(ts_rank_cd(c.tsv, ${q}))::float8 as score,
+          array['body']::text[] as matched,
+          (array_agg(c.id order by ts_rank_cd(c.tsv, ${q}) desc, c.id asc))[1] as chunk_id
+        from ${documentBodyFrom(ctx)}
+        where ${documentBodyWhere(ctx)}
+          and c.tsv @@ ${q}
+        group by c.document_id`);
+    } else {
+      const anyTermQ = clauseTsQuery(allScanTerms.join(" OR "));
+      const hasNegatedOnlyClause = clauses.some(
+        (clause) =>
+          clause.positiveScanTerms.length === 0 &&
+          clause.negatedTerms.length > 0,
+      );
+      const whereMatch = hasNegatedOnlyClause
+        ? sql`(c.tsv @@ ${q} or c.tsv @@ ${anyTermQ})`
+        : sql`c.tsv @@ ${anyTermQ}`;
+      const chunkScore = sql`greatest(ts_rank_cd(c.tsv, ${q}), ts_rank_cd(c.tsv, ${anyTermQ}) * 0.5)`;
+      const havingClauses = clauses.map((clause) => {
+        const checks: SQL[] = [];
+        for (const term of clause.positiveUnquotedTerms) {
+          const termQ = clauseTsQuery(term);
+          checks.push(
+            sql`(numnode(${termQ}) = 0 or bool_or(c.tsv @@ ${termQ}))`,
+          );
+        }
+        if (clause.phrases.length > 0) {
+          checks.push(allPhrasesInFields(clause.phrases, [latestSnapshot]));
+          if (clause.positiveScanTerms.length > 0) {
+            const scanQ = clauseTsQuery(clause.positiveScanTerms.join(" OR "));
+            checks.push(sql`bool_or(c.tsv @@ ${scanQ})`);
+          }
+        }
+        for (const neg of clause.negatedTerms) {
+          if (neg.phrase !== null) {
+            checks.push(sql`not ${phraseFound([latestSnapshot], neg.phrase)}`);
+          } else {
+            const negQ = clauseTsQuery(neg.query);
+            checks.push(
+              sql`(numnode(${negQ}) = 0 or not exists (
+                select 1 from public.chunks cn
+                where cn.space_id = ${ctx.spaceId}::uuid
+                  and cn.document_id = c.document_id
+                  and cn.highlight_id is null
+                  and cn.note_id is null
+                  and cn.deleted_at is null
+                  and cn.tsv @@ ${negQ}
+              ))`,
+            );
+          }
+        }
+        return checks.length === 0
+          ? sql`false`
+          : sql`(${sql.join(checks, sql` and `)})`;
+      });
+      const havingPredicate =
+        havingClauses.length === 0
+          ? sql`true`
+          : sql`(${sql.join(havingClauses, sql` or `)})`;
+      branches.push(sql`
+        select 'doc_body'::text as branch, 'document'::text as kind, c.document_id as id,
+          max(${chunkScore})::float8 as score,
+          array['body']::text[] as matched,
+          (array_agg(c.id order by ${chunkScore} desc, c.id asc))[1] as chunk_id
+        from ${documentBodyFrom(ctx)}
+        where ${documentBodyWhere(ctx)}
+          and ${whereMatch}
+        group by c.document_id
+        having ${havingPredicate}`);
+    }
   }
   if (ctx.plan.highlight === "highlights") {
     const parentTitle = canReadParentTitles(ctx);
@@ -1617,6 +1685,7 @@ function renderSnippets(
   tx: AlmetiaDb,
   query: string,
   phrases: readonly string[],
+  phraseClauses: readonly LibraryPhraseClause[],
   sources: readonly SnippetSource[],
 ): Effect.Effect<readonly string[], RetrievalError> {
   const headlineTexts = sources.flatMap((source) =>
@@ -1624,14 +1693,27 @@ function renderSnippets(
       ? [windowTextForPhraseHeadline(source.text, phrases)]
       : [],
   );
+  const fallbackTerms = Array.from(
+    new Set(phraseClauses.flatMap((clause) => clause.positiveScanTerms)),
+  );
+  const fallbackQuery =
+    fallbackTerms.length > 0 ? fallbackTerms.join(" OR ") : query;
   return Effect.map(
     headlineTexts.length === 0
       ? Effect.succeed([])
       : selectRows(
           tx,
-          sql`select ts_headline('english', x.body, websearch_to_tsquery('english', ${query}), ${HEADLINE_OPTIONS}) as headline
-            from unnest(${textArray(headlineTexts)}) with ordinality as x(body, ord)
-            order by x.ord`,
+          sql`select
+              case
+                when strpos(h.exact_headline, '<mark>') > 0 then h.exact_headline
+                else ts_headline('english', h.body, websearch_to_tsquery('english', ${fallbackQuery}), ${HEADLINE_OPTIONS})
+              end as headline
+            from (
+              select x.ord, x.body,
+                ts_headline('english', x.body, websearch_to_tsquery('english', ${query}), ${HEADLINE_OPTIONS}) as exact_headline
+              from unnest(${textArray(headlineTexts)}) with ordinality as x(body, ord)
+            ) h
+            order by h.ord`,
           HeadlineRowSchema,
         ),
     (headlines) => {
@@ -1769,6 +1851,7 @@ export function hydratePage(
       tx,
       prepared.query,
       prepared.phrases,
+      prepared.phraseClauses,
       sources,
     );
 
