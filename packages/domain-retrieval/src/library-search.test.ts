@@ -3139,6 +3139,167 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       await db.client`delete from public.highlights where id in (${matchingHl}::uuid, ${splitHl}::uuid)`;
     }
   });
+
+  test("matches short and long Notes identically on stopword OR clauses, boundary words, and stemmed negated phrases", async () => {
+    const ai = recordingAi("ok");
+    const vec = vector({ 0: 1 });
+    const core = "headmark telescope article walking dogs";
+    const shortNote = await insertNote(
+      db,
+      spaceId,
+      "Short Parity Note",
+      "short-parity-r3",
+      core,
+    );
+    await insertChunk(db, spaceId, {
+      noteId: shortNote,
+      content: core,
+      embedding: vec,
+    });
+    const placeWordAt = (
+      current: string,
+      boundaryOneBased: number,
+      word: string,
+      cutBeforeIndex: number,
+    ): string => {
+      const targetLen = boundaryOneBased - 1 - cutBeforeIndex;
+      const gap = Math.max(0, targetLen - current.length);
+      const pad = "pad ".repeat(Math.floor(gap / 4));
+      const rem = gap - pad.length;
+      return `${current}${pad}${" ".repeat(rem)}${word} `;
+    };
+    let longBody = "headmark ";
+    longBody = placeWordAt(longBody, 22_001, "telescope", 4);
+    longBody = placeWordAt(longBody, 24_001, "telescope", 4);
+    longBody = placeWordAt(longBody, 47_001, "telescope", 4);
+    longBody = placeWordAt(longBody, 48_001, "telescope", 4);
+    longBody = `${longBody}${"pad ".repeat(200)}article walking dogs ${"pad ".repeat(200)}longtailmark`;
+    expect(longBody.length).toBeGreaterThan(48_000);
+    expect(longBody.slice(22_000, 22_005)).toBe("scope");
+    expect(longBody.slice(24_000, 24_005)).toBe("scope");
+    expect(longBody.slice(47_000, 47_005)).toBe("scope");
+    expect(longBody.slice(48_000, 48_005)).toBe("scope");
+    const longNote = await insertNote(
+      db,
+      spaceId,
+      "Long Parity Note",
+      "long-parity-r3",
+      longBody,
+    );
+    await insertChunk(db, spaceId, {
+      noteId: longNote,
+      content: core,
+      embedding: vec,
+    });
+    const bodyDoc = await insertDocument(db, spaceId, {
+      title: "Stopword OR Body Check",
+      titleEmbedding: vec,
+    });
+    const docBodyText = "onlyalpha article walking dogs";
+    await insertSnapshot(db, spaceId, bodyDoc, docBodyText);
+    await insertChunk(db, spaceId, {
+      documentId: bodyDoc,
+      chunkIndex: 0,
+      content: docBodyText,
+      embedding: vec,
+    });
+
+    try {
+      const stopwordOr = await searchOk(db, {
+        ...request("the OR narwhalr3missing"),
+        mode: "lexical",
+        types: ["note", "document"],
+      });
+      expect(idsOf(stopwordOr, "note")).not.toContain(shortNote);
+      expect(idsOf(stopwordOr, "note")).not.toContain(longNote);
+      expect(idsOf(stopwordOr, "document")).not.toContain(bodyDoc);
+
+      const stopwordOrAnd = await searchOk(db, {
+        ...request("the OR onlyalpha missingpairterm"),
+        mode: "lexical",
+        types: ["document"],
+      });
+      expect(idsOf(stopwordOrAnd, "document")).not.toContain(bodyDoc);
+
+      const scopeSplit = await searchOk(db, {
+        ...request("scope"),
+        mode: "lexical",
+        types: ["note"],
+      });
+      expect(idsOf(scopeSplit, "note")).not.toContain(shortNote);
+      expect(idsOf(scopeSplit, "note")).not.toContain(longNote);
+
+      const teleSplit = await searchOk(db, {
+        ...request("tele"),
+        mode: "lexical",
+        types: ["note"],
+      });
+      expect(idsOf(teleSplit, "note")).not.toContain(shortNote);
+      expect(idsOf(teleSplit, "note")).not.toContain(longNote);
+
+      const wholeWord = await searchOk(db, {
+        ...request("telescope"),
+        mode: "lexical",
+        types: ["note"],
+      });
+      expect(idsOf(wholeWord, "note")).toContain(shortNote);
+      expect(idsOf(wholeWord, "note")).toContain(longNote);
+
+      for (const mode of MODES) {
+        const negScope = await searchOk(
+          db,
+          {
+            ...request("headmark -scope"),
+            mode,
+            types: ["note"],
+          },
+          ai,
+        );
+        expect(idsOf(negScope, "note")).toContain(shortNote);
+        expect(idsOf(negScope, "note")).toContain(longNote);
+
+        const negTele = await searchOk(
+          db,
+          {
+            ...request("headmark -tele"),
+            mode,
+            types: ["note"],
+          },
+          ai,
+        );
+        expect(idsOf(negTele, "note")).toContain(shortNote);
+        expect(idsOf(negTele, "note")).toContain(longNote);
+
+        const stemmedNegPhrase = await searchOk(
+          db,
+          {
+            ...request('article -"walked dogs"'),
+            mode,
+            types: ["note", "document"],
+          },
+          ai,
+        );
+        expect(idsOf(stemmedNegPhrase, "note")).not.toContain(shortNote);
+        expect(idsOf(stemmedNegPhrase, "note")).not.toContain(longNote);
+        expect(idsOf(stemmedNegPhrase, "document")).not.toContain(bodyDoc);
+      }
+
+      const stopwordOrVectorNeg = await searchOk(
+        db,
+        {
+          ...request("the OR quokka -telescope"),
+          mode: "hybrid",
+          types: ["note"],
+        },
+        ai,
+      );
+      expect(idsOf(stopwordOrVectorNeg, "note")).not.toContain(shortNote);
+      expect(idsOf(stopwordOrVectorNeg, "note")).not.toContain(longNote);
+    } finally {
+      await db.client`delete from public.notes where id in (${shortNote}::uuid, ${longNote}::uuid)`;
+      await db.client`delete from public.documents where id = ${bodyDoc}::uuid`;
+    }
+  });
 });
 
 describe("searchLibrary entity slots", () => {

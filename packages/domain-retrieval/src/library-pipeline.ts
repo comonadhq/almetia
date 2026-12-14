@@ -62,6 +62,12 @@ import { RawSignalScoreSchema } from "./sql-score";
 const EMBEDDING_DIMENSIONS = 1536;
 const DEFAULT_QUERY_EMBED_TIMEOUT_MS = 2_500;
 const HNSW_CHUNK_ROW_LIMIT = 800;
+const NOTE_PREFIX_CHARS = 48_000;
+const NOTE_WINDOW_CHARS = 24_000;
+const NOTE_WINDOW_STEP = 22_000;
+const NOTE_TOKEN_EDGE_CHAR = "[[:alnum:]_./@+'-]";
+const NOTE_TOKEN_LEADING_RE = "^[[:alnum:]_./@+'-]+";
+const NOTE_TOKEN_TRAILING_RE = "[[:alnum:]_./@+'-]+$";
 const SNIPPET_EXCERPT_CHARS = 240;
 const PUA_ESCAPE = "\uE000";
 const LT_SENTINEL = "\uE001";
@@ -435,23 +441,39 @@ function allPhrasesInChunkGroup(phrases: readonly string[]): SQL {
   )})`;
 }
 
-function verifyClausePredicates(
-  ctx: LibrarySliceContext,
-  forSingle: (phrases: readonly string[]) => SQL,
-  forClause: (clause: LibraryPhraseClause, clauseQ: SQL) => SQL,
-): SQL {
-  const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
-  if (!clauses.some((clause) => clause.phrases.length > 0)) {
-    return sql`true`;
-  }
-  if (clauses.length === 1) {
-    const only = clauses[0];
-    return only === undefined ? sql`true` : forSingle(only.phrases);
-  }
-  return sql`(${sql.join(
-    clauses.map((clause) => forClause(clause, clauseTsQuery(clause.query))),
-    sql` or `,
-  )})`;
+function longNoteWindowText(posCol: SQL): SQL {
+  const raw = sql`substr(n.body_markdown, ${posCol}, ${NOTE_WINDOW_CHARS})`;
+  const trimLeft = sql`(case
+    when ${posCol} > 1 and substr(n.body_markdown, ${posCol} - 1, 1) ~ ${NOTE_TOKEN_EDGE_CHAR}
+    then regexp_replace(${raw}, ${NOTE_TOKEN_LEADING_RE}, '')
+    else ${raw}
+  end)`;
+  return sql`(case
+    when ${posCol} + ${NOTE_WINDOW_CHARS} <= char_length(n.body_markdown)
+      and substr(n.body_markdown, ${posCol} + ${NOTE_WINDOW_CHARS}, 1) ~ ${NOTE_TOKEN_EDGE_CHAR}
+    then regexp_replace(${trimLeft}, ${NOTE_TOKEN_TRAILING_RE}, '')
+    else ${trimLeft}
+  end)`;
+}
+
+function longNoteTitleSlugTsv(): SQL {
+  return sql`(setweight(to_tsvector('english', coalesce(n.title, '')), 'A') || setweight(to_tsvector('english', coalesce(n.slug, '')), 'B'))`;
+}
+
+function longNoteMatchesTsQuery(termQ: SQL): SQL {
+  return sql`(${longNoteTitleSlugTsv()} @@ ${termQ} or exists (
+    select 1
+    from generate_series(1, char_length(n.body_markdown), ${NOTE_WINDOW_STEP}) as seg(pos)
+    where to_tsvector('english', ${longNoteWindowText(sql`seg.pos`)}) @@ ${termQ}
+  ))`;
+}
+
+function noteMatchesTsQuery(termQ: SQL): SQL {
+  return sql`(case
+    when char_length(n.body_markdown) <= ${NOTE_PREFIX_CHARS}
+    then n.search_tsv @@ ${termQ}
+    else ${longNoteMatchesTsQuery(termQ)}
+  end)`;
 }
 
 function verifyClausePredicatesWithNegation(
@@ -673,17 +695,23 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
         group by c.document_id`);
     } else {
       const anyTermQ = clauseTsQuery(allScanTerms.join(" OR "));
-      const hasNegatedOnlyClause = clauses.some(
-        (clause) =>
-          clause.positiveScanTerms.length === 0 &&
-          clause.negatedTerms.length > 0,
-      );
-      const whereMatch = hasNegatedOnlyClause
-        ? sql`(c.tsv @@ ${q} or c.tsv @@ ${anyTermQ})`
-        : sql`c.tsv @@ ${anyTermQ}`;
+      const emptyPositiveNegatedClause = clauses.flatMap((clause) => {
+        if (clause.negatedTerms.length === 0) return [];
+        if (clause.positiveScanTerms.length === 0) return [sql`true`];
+        const posQ = clauseTsQuery(clause.positiveScanTerms.join(" "));
+        return [sql`numnode(${posQ}) = 0`];
+      });
+      const whereMatch =
+        emptyPositiveNegatedClause.length > 0
+          ? sql`(((${sql.join(emptyPositiveNegatedClause, sql` or `)}) and c.tsv @@ ${q}) or c.tsv @@ ${anyTermQ})`
+          : sql`c.tsv @@ ${anyTermQ}`;
       const chunkScore = sql`greatest(ts_rank_cd(c.tsv, ${q}), ts_rank_cd(c.tsv, ${anyTermQ}) * 0.5)`;
       const havingClauses = clauses.map((clause) => {
-        const checks: SQL[] = [];
+        const clauseQ =
+          clause.phrases.length > 0
+            ? clauseTsQuery(relaxPositivePhrases(clause.query))
+            : clauseTsQuery(clause.query);
+        const checks: SQL[] = [sql`numnode(${clauseQ}) > 0`];
         for (const term of clause.positiveUnquotedTerms) {
           const termQ = clauseTsQuery(term);
           checks.push(
@@ -698,21 +726,22 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
           }
         }
         for (const neg of clause.negatedTerms) {
+          const negQ = clauseTsQuery(neg.query);
+          const notInChunks = sql`(numnode(${negQ}) = 0 or not exists (
+            select 1 from public.chunks cn
+            where cn.space_id = ${ctx.spaceId}::uuid
+              and cn.document_id = c.document_id
+              and cn.highlight_id is null
+              and cn.note_id is null
+              and cn.deleted_at is null
+              and cn.tsv @@ ${negQ}
+          ))`;
           if (neg.phrase !== null) {
-            checks.push(sql`not ${phraseFound([latestSnapshot], neg.phrase)}`);
-          } else {
-            const negQ = clauseTsQuery(neg.query);
             checks.push(
-              sql`(numnode(${negQ}) = 0 or not exists (
-                select 1 from public.chunks cn
-                where cn.space_id = ${ctx.spaceId}::uuid
-                  and cn.document_id = c.document_id
-                  and cn.highlight_id is null
-                  and cn.note_id is null
-                  and cn.deleted_at is null
-                  and cn.tsv @@ ${negQ}
-              ))`,
+              sql`(not ${phraseFound([latestSnapshot], neg.phrase)} and ${notInChunks})`,
             );
+          } else {
+            checks.push(notInChunks);
           }
         }
         if (ctx.plan.docTitle && clause.negatedTerms.length > 0) {
@@ -879,10 +908,6 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       )}`);
   }
   if (ctx.plan.note) {
-    const NOTE_PREFIX_CHARS = 48_000;
-    const NOTE_TAIL_START = 47_001;
-    const NOTE_TAIL_WINDOW = 40_000;
-    const NOTE_TAIL_STEP = 39_000;
     const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
     const noteQ =
       ctx.phrases.length > 0
@@ -896,70 +921,80 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       allScanTerms.length > 0
         ? clauseTsQuery(allScanTerms.join(" OR "))
         : noteQ;
-    const noteMatchesTsQuery = (termQ: SQL) =>
-      sql`(n.search_tsv @@ ${termQ} or exists (
-        select 1
-        from generate_series(${NOTE_TAIL_START}, char_length(n.body_markdown), ${NOTE_TAIL_STEP}) as seg(pos)
-        where to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})) @@ ${termQ}
-      ))`;
+    const shortNoteNegForClause = (clause: LibraryPhraseClause): SQL =>
+      negatedChecks(
+        clause.negatedTerms.filter((neg) => neg.phrase !== null),
+        (neg) =>
+          neg.phrase === null
+            ? sql`true`
+            : sql`not ${phraseFound(noteFields, neg.phrase)}`,
+      );
+    const hasNegatedPhrase = clauses.some((clause) =>
+      clause.negatedTerms.some((neg) => neg.phrase !== null),
+    );
     const longClausePredicates = clauses.map((clause) => {
-      const checks: SQL[] = [];
+      const clauseQ =
+        clause.phrases.length > 0
+          ? clauseTsQuery(relaxPositivePhrases(clause.query))
+          : clauseTsQuery(clause.query);
+      const checks: SQL[] = [sql`numnode(${clauseQ}) > 0`];
       for (const term of clause.positiveUnquotedTerms) {
         const termQ = clauseTsQuery(term);
         checks.push(
-          sql`(numnode(${termQ}) = 0 or ${noteMatchesTsQuery(termQ)})`,
+          sql`(numnode(${termQ}) = 0 or ${longNoteMatchesTsQuery(termQ)})`,
         );
       }
       if (clause.phrases.length > 0) {
         checks.push(allPhrasesInFields(clause.phrases, noteFields));
         if (clause.positiveScanTerms.length > 0) {
           const scanQ = clauseTsQuery(clause.positiveScanTerms.join(" OR "));
-          checks.push(noteMatchesTsQuery(scanQ));
+          checks.push(longNoteMatchesTsQuery(scanQ));
         }
       }
       for (const neg of clause.negatedTerms) {
+        const negQ = clauseTsQuery(neg.query);
+        const notInTsv = sql`(numnode(${negQ}) = 0 or not ${longNoteMatchesTsQuery(negQ)})`;
         if (neg.phrase !== null) {
-          checks.push(sql`not ${phraseFound(noteFields, neg.phrase)}`);
-        } else {
-          const negQ = clauseTsQuery(neg.query);
           checks.push(
-            sql`(numnode(${negQ}) = 0 or not ${noteMatchesTsQuery(negQ)})`,
+            sql`(not ${phraseFound(noteFields, neg.phrase)} and ${notInTsv})`,
           );
+        } else {
+          checks.push(notInTsv);
         }
       }
-      return checks.length === 0
-        ? sql`false`
-        : sql`(${sql.join(checks, sql` and `)})`;
+      return sql`(${sql.join(checks, sql` and `)})`;
     });
     const longNoteMatch =
       longClausePredicates.length === 0
-        ? noteMatchesTsQuery(noteQ)
+        ? longNoteMatchesTsQuery(noteQ)
         : sql`(${sql.join(longClausePredicates, sql` or `)})`;
     const shortNoteMatch = sql`(
       n.search_tsv @@ ${noteQ}
-      and ${verifyClausePredicates(
+      and ${verifyClausePredicatesWithNegation(
         ctx,
-        (phrases) => allPhrasesInFields(phrases, noteFields),
+        hasNegatedPhrase,
+        (clause) =>
+          sql`(${allPhrasesInFields(clause.phrases, noteFields)} and ${shortNoteNegForClause(clause)})`,
         (clause) => {
           const noteClauseQ =
             clause.phrases.length > 0
               ? clauseTsQuery(relaxPositivePhrases(clause.query))
               : clauseTsQuery(clause.query);
-          return sql`(n.search_tsv @@ ${noteClauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)})`;
+          return sql`(n.search_tsv @@ ${noteClauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)} and ${shortNoteNegForClause(clause)})`;
         },
       )}
     )`;
     const longNoteScore = sql`greatest(
-      ts_rank_cd(n.search_tsv, ${noteQ}),
-      ts_rank_cd(n.search_tsv, ${anyNoteTermQ}) * 0.5,
+      ts_rank_cd(${longNoteTitleSlugTsv()}, ${noteQ}),
+      ts_rank_cd(${longNoteTitleSlugTsv()}, ${anyNoteTermQ}) * 0.5,
       coalesce((
         select max(
           greatest(
-            ts_rank_cd(to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})), ${noteQ}),
-            ts_rank_cd(to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})), ${anyNoteTermQ}) * 0.5
+            ts_rank_cd(to_tsvector('english', ${longNoteWindowText(sql`seg.pos`)}), ${noteQ}),
+            ts_rank_cd(to_tsvector('english', ${longNoteWindowText(sql`seg.pos`)}), ${anyNoteTermQ}) * 0.5
           )
         )
-        from generate_series(${NOTE_TAIL_START}, char_length(n.body_markdown), ${NOTE_TAIL_STEP}) as seg(pos)
+        from generate_series(1, char_length(n.body_markdown), ${NOTE_WINDOW_STEP}) as seg(pos)
       ), 0::real)
     )`;
     branches.push(sql`
@@ -1019,11 +1054,12 @@ function docTitleNegation(
         ? sql`dt.title_tsv`
         : sql`dp.title_tsv`;
   return negatedChecks(terms, (neg) => {
-    if (neg.phrase !== null) {
-      return sql`not ${phraseFound([titleCol, authorCol], neg.phrase)}`;
-    }
     const negQ = clauseTsQuery(neg.query);
-    return sql`(numnode(${negQ}) = 0 or not (${tsvCol} @@ ${negQ}))`;
+    const notInTsv = sql`(numnode(${negQ}) = 0 or not (${tsvCol} @@ ${negQ}))`;
+    if (neg.phrase !== null) {
+      return sql`(not ${phraseFound([titleCol, authorCol], neg.phrase)} and ${notInTsv})`;
+    }
+    return notInTsv;
   });
 }
 
@@ -1034,11 +1070,8 @@ function docBodyNegation(
 ): SQL {
   const latestSnapshot = latestSnapshotSql(ctx.spaceId, documentIdExpr);
   return negatedChecks(terms, (neg) => {
-    if (neg.phrase !== null) {
-      return sql`not ${phraseFound([latestSnapshot], neg.phrase)}`;
-    }
     const negQ = clauseTsQuery(neg.query);
-    return sql`(numnode(${negQ}) = 0 or not exists (
+    const notInChunks = sql`(numnode(${negQ}) = 0 or not exists (
       select 1 from public.chunks cn
       where cn.space_id = ${ctx.spaceId}::uuid
         and cn.document_id = ${documentIdExpr}
@@ -1047,31 +1080,22 @@ function docBodyNegation(
         and cn.deleted_at is null
         and cn.tsv @@ ${negQ}
     ))`;
+    if (neg.phrase !== null) {
+      return sql`(not ${phraseFound([latestSnapshot], neg.phrase)} and ${notInChunks})`;
+    }
+    return notInChunks;
   });
 }
 
 function noteNegation(terms: readonly LibraryNegatedTerm[]): SQL {
-  const NOTE_PREFIX_CHARS = 48_000;
-  const NOTE_TAIL_START = 47_001;
-  const NOTE_TAIL_WINDOW = 40_000;
-  const NOTE_TAIL_STEP = 39_000;
   const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
   return negatedChecks(terms, (neg) => {
-    if (neg.phrase !== null) {
-      return sql`not ${phraseFound(noteFields, neg.phrase)}`;
-    }
     const negQ = clauseTsQuery(neg.query);
-    return sql`(numnode(${negQ}) = 0 or (
-      not (n.search_tsv @@ ${negQ})
-      and (
-        char_length(n.body_markdown) <= ${NOTE_PREFIX_CHARS}
-        or not exists (
-          select 1
-          from generate_series(${NOTE_TAIL_START}, char_length(n.body_markdown), ${NOTE_TAIL_STEP}) as seg(pos)
-          where to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})) @@ ${negQ}
-        )
-      )
-    ))`;
+    const notInTsv = sql`(numnode(${negQ}) = 0 or not ${noteMatchesTsQuery(negQ)})`;
+    if (neg.phrase !== null) {
+      return sql`(not ${phraseFound(noteFields, neg.phrase)} and ${notInTsv})`;
+    }
+    return notInTsv;
   });
 }
 
@@ -1082,11 +1106,12 @@ function highlightNegation(
   if (terms.length === 0) return sql`true`;
   if (ctx.plan.highlight === "chunks") {
     return negatedChecks(terms, (neg) => {
-      if (neg.phrase !== null) {
-        return sql`not ${phraseFound([sql`c.content`], neg.phrase)}`;
-      }
       const negQ = clauseTsQuery(neg.query);
-      return sql`(numnode(${negQ}) = 0 or not (c.tsv @@ ${negQ}))`;
+      const notInTsv = sql`(numnode(${negQ}) = 0 or not (c.tsv @@ ${negQ}))`;
+      if (neg.phrase !== null) {
+        return sql`(not ${phraseFound([sql`c.content`], neg.phrase)} and ${notInTsv})`;
+      }
+      return notInTsv;
     });
   }
   const hlFields = [
@@ -1097,11 +1122,12 @@ function highlightNegation(
     sql`h.attributed_to`,
   ];
   const ownCheck = negatedChecks(terms, (neg) => {
-    if (neg.phrase !== null) {
-      return sql`not ${phraseFound(hlFields, neg.phrase)}`;
-    }
     const negQ = clauseTsQuery(neg.query);
-    return sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
+    const notInTsv = sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
+    if (neg.phrase !== null) {
+      return sql`(not ${phraseFound(hlFields, neg.phrase)} and ${notInTsv})`;
+    }
+    return notInTsv;
   });
   if (!canReadParentTitles(ctx)) return ownCheck;
   return sql`(${ownCheck} and (
@@ -1122,12 +1148,21 @@ function clauseDisjunctionNegation(
 ): SQL {
   if (
     clauses.length === 0 ||
-    clauses.some((clause) => clause.negatedTerms.length === 0)
+    !clauses.some((clause) => clause.negatedTerms.length > 0)
   ) {
     return sql``;
   }
   return sql` and (${sql.join(
-    clauses.map((clause) => checkClause(clause.negatedTerms)),
+    clauses.map((clause) => {
+      if (clause.negatedTerms.length > 0) {
+        return checkClause(clause.negatedTerms);
+      }
+      const positiveQ =
+        clause.phrases.length > 0
+          ? clauseTsQuery(relaxPositivePhrases(clause.query))
+          : clauseTsQuery(clause.query);
+      return sql`numnode(${positiveQ}) > 0`;
+    }),
     sql` or `,
   )})`;
 }
