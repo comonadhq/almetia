@@ -467,6 +467,7 @@ export async function ensureDocumentMediaCached(
   const staleOnDiskEntries: {
     readonly mediaId: string;
     readonly expectedLocalPath: string;
+    readonly expectedRevision: number;
   }[] = [];
   let cachedCount = 0;
   for (const mediaId of uniqueMediaIds) {
@@ -488,6 +489,7 @@ export async function ensureDocumentMediaCached(
         staleOnDiskEntries.push({
           mediaId,
           expectedLocalPath: row.local_path,
+          expectedRevision: row.revision,
         });
       }
     } else {
@@ -513,7 +515,8 @@ export async function ensureDocumentMediaCached(
         current !== undefined &&
         current.local_path !== null &&
         current.evicted_at === null &&
-        current.local_path !== entry.expectedLocalPath
+        (current.local_path !== entry.expectedLocalPath ||
+          current.revision !== entry.expectedRevision)
       ) {
         cachedCount += 1;
       } else {
@@ -1001,13 +1004,17 @@ export async function migratePinnedDocumentMedia(
       ) {
         const sourceBytes = await options.fileBackend.readFileBytes(sourcePath);
         if (!matchesExpectedMediaBytes(sourceBytes, expectedSize, stem)) {
-          options
-            .getStore()
-            .markDocumentMediaMissingOnDisk(
-              options.documentId,
-              [{ mediaId: row.media_id, expectedLocalPath: sourcePath }],
-              nowIso,
-            );
+          options.getStore().markDocumentMediaMissingOnDisk(
+            options.documentId,
+            [
+              {
+                mediaId: row.media_id,
+                expectedLocalPath: sourcePath,
+                expectedRevision: row.revision,
+              },
+            ],
+            nowIso,
+          );
           failedMediaIds.push(row.media_id);
           failureReason = "Source media content hash did not match.";
           continue;

@@ -808,6 +808,7 @@ export interface LocalSpaceStore {
       | {
           readonly mediaId: string;
           readonly expectedLocalPath?: string | undefined;
+          readonly expectedRevision?: number | undefined;
         }
     )[],
     nowIso?: string | undefined,
@@ -1125,11 +1126,15 @@ export function createLocalSpaceStore(
           );
         }
       }
-      if (
-        readTableColumns("document_media_cache").has("storage_root") === false
-      ) {
+      const mediaCacheCols = readTableColumns("document_media_cache");
+      if (mediaCacheCols.has("storage_root") === false) {
         driver.exec(
           "alter table document_media_cache add column storage_root text not null default 'cache' check(storage_root in ('cache','document'))",
+        );
+      }
+      if (mediaCacheCols.has("revision") === false) {
+        driver.exec(
+          "alter table document_media_cache add column revision integer not null default 0",
         );
       }
       const docCols = readTableColumns("documents");
@@ -2319,7 +2324,8 @@ export function createLocalSpaceStore(
         `update document_media_cache
          set local_path = null,
              byte_size = 0,
-             evicted_at = ?
+             evicted_at = ?,
+             revision = revision + 1
          where document_id = ? and media_id = ? and evicted_at is null`,
         [nowIso, row.document_id, row.media_id],
       );
@@ -2502,7 +2508,8 @@ export function createLocalSpaceStore(
           `update document_media_cache
            set local_path = null,
                byte_size = 0,
-               evicted_at = ?
+               evicted_at = ?,
+               revision = revision + 1
            where document_id = ? and evicted_at is null`,
           [options.nowIso, candidate.document_id],
         );
@@ -2671,7 +2678,7 @@ export function createLocalSpaceStore(
         return false;
       }
       driver.run(
-        `update document_media_cache set local_path=?,storage_root=?,byte_size=coalesce(?,byte_size),last_accessed_at=?
+        `update document_media_cache set local_path=?,storage_root=?,byte_size=coalesce(?,byte_size),last_accessed_at=?,revision=revision+1
         where document_id=? and media_id=?`,
         [
           media.localPath,
@@ -2734,8 +2741,8 @@ export function createLocalSpaceStore(
       driver.run(
         `insert into document_media_cache (
           document_id, media_id, space_id, local_path, storage_root, mime_type,
-          byte_size, width, height, evicted_at, last_accessed_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?)
+          byte_size, width, height, evicted_at, last_accessed_at, revision
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?, 1)
         on conflict(document_id, media_id) do update set
           space_id = excluded.space_id,
           local_path = excluded.local_path,
@@ -2749,7 +2756,8 @@ export function createLocalSpaceStore(
           width = coalesce(excluded.width, document_media_cache.width),
           height = coalesce(excluded.height, document_media_cache.height),
           evicted_at = null,
-          last_accessed_at = excluded.last_accessed_at`,
+          last_accessed_at = excluded.last_accessed_at,
+          revision = document_media_cache.revision + 1`,
         [
           media.documentId,
           media.mediaId,
@@ -2780,7 +2788,7 @@ export function createLocalSpaceStore(
     return driver
       .all(
         `select document_id, media_id, space_id, local_path, storage_root, mime_type,
-                byte_size, width, height, evicted_at, last_accessed_at
+                byte_size, width, height, evicted_at, last_accessed_at, revision
          from document_media_cache
          where document_id = ?
          order by media_id asc`,
@@ -3896,6 +3904,9 @@ export function createLocalSpaceStore(
                 ...(entry.expectedLocalPath !== undefined
                   ? { expectedLocalPath: entry.expectedLocalPath }
                   : {}),
+                ...(entry.expectedRevision !== undefined
+                  ? { expectedRevision: entry.expectedRevision }
+                  : {}),
               },
         )
         .filter((entry) => entry.mediaId.length > 0);
@@ -3908,22 +3919,39 @@ export function createLocalSpaceStore(
               `update document_media_cache
                set local_path = null,
                    byte_size = 0,
-                   evicted_at = coalesce(evicted_at, ?)
+                   evicted_at = coalesce(evicted_at, ?),
+                   revision = revision + 1
                where document_id = ?
                  and lower(media_id) = ?
-                 and local_path = ?`,
-              [evictedAt, documentId, entry.mediaId, entry.expectedLocalPath],
+                 and local_path = ?
+                 and (? is null or revision = ?)`,
+              [
+                evictedAt,
+                documentId,
+                entry.mediaId,
+                entry.expectedLocalPath,
+                entry.expectedRevision ?? null,
+                entry.expectedRevision ?? null,
+              ],
             );
           } else {
             driver.run(
               `update document_media_cache
                set local_path = null,
                    byte_size = 0,
-                   evicted_at = coalesce(evicted_at, ?)
+                   evicted_at = coalesce(evicted_at, ?),
+                   revision = revision + 1
                where document_id = ?
                  and lower(media_id) = ?
-                 and local_path is not null`,
-              [evictedAt, documentId, entry.mediaId],
+                 and local_path is not null
+                 and (? is null or revision = ?)`,
+              [
+                evictedAt,
+                documentId,
+                entry.mediaId,
+                entry.expectedRevision ?? null,
+                entry.expectedRevision ?? null,
+              ],
             );
           }
         }

@@ -76,6 +76,7 @@ export const localDocumentMedia = sqliteTable("document_media_cache", {
   height: integer("height"),
   evictedAt: text("evicted_at"),
   lastAccessedAt: text("last_accessed_at").notNull().default(""),
+  revision: integer("revision").notNull().default(0),
 });
 
 export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
@@ -124,6 +125,7 @@ export const LocalDocumentMediaRowSchema = z.object({
   height: z.number().int().nullable(),
   evicted_at: z.string().nullable(),
   last_accessed_at: z.string(),
+  revision: z.number().int().nonnegative().default(0),
 });
 export type LocalDocumentMediaRow = z.infer<typeof LocalDocumentMediaRowSchema>;
 
@@ -587,6 +589,7 @@ create table if not exists document_media_cache (
   height integer,
   evicted_at text,
   last_accessed_at text not null default '',
+  revision integer not null default 0,
   primary key (document_id, media_id)
 );
 
