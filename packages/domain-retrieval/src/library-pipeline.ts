@@ -187,7 +187,6 @@ export interface LibrarySliceContext {
   readonly highlightProvenance: HighlightProvenance | null;
   readonly projectIds: readonly string[] | null;
   readonly query: string;
-  readonly ftsQuery: string;
   readonly phrases: readonly string[];
   readonly phraseClauses?: readonly LibraryPhraseClause[];
 }

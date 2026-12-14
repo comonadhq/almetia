@@ -1100,7 +1100,7 @@ describe("searchLibrary [control:library-search-keyset]", () => {
       const agentReq = (): LibrarySearchRequest => ({
         userId,
         spaceId,
-        grantId: hlGrantId,
+        claims: agentClaims(userId, hlGrantId),
         scopes: ["documents:read", "highlights:read"],
         query: token,
         types: ["highlight"],
