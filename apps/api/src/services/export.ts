@@ -2082,14 +2082,29 @@ async function rebuildRestoredChunks(
   }
 
   for (const note of manifest.notes) {
-    pending.push({
-      documentId: null,
-      highlightId: null,
-      noteId: note.id,
-      chunkIndex: 0,
-      content: `${note.title}\n\n${note.bodyMarkdown}`,
-      anchor: {},
-    });
+    const searchable = `${note.title}\n\n${note.bodyMarkdown}`;
+    const noteChunks = chunkMarkdown(searchable);
+    if (noteChunks.length === 0) {
+      pending.push({
+        documentId: null,
+        highlightId: null,
+        noteId: note.id,
+        chunkIndex: 0,
+        content: searchable,
+        anchor: {},
+      });
+    } else {
+      for (const tc of noteChunks) {
+        pending.push({
+          documentId: null,
+          highlightId: null,
+          noteId: note.id,
+          chunkIndex: tc.chunkIndex,
+          content: tc.content,
+          anchor: { ...tc.anchor },
+        });
+      }
+    }
   }
 
   if (pending.length === 0) return 0;

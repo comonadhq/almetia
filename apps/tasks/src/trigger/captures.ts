@@ -2150,7 +2150,32 @@ export async function executeCaptureReplay(
     if (provider === "note") {
       const noteInput = NotePayloadSchema.parse(loaded.payload);
       const searchable = `${noteInput.title}\n\n${noteInput.bodyMarkdown}`;
-      const embedding = await embedReplaySearchText(searchable);
+      const rawNoteChunks = chunkMarkdown(searchable);
+      const noteChunks =
+        rawNoteChunks.length === 0
+          ? [{ chunkIndex: 0, content: searchable, anchor: {} }]
+          : rawNoteChunks.map((piece) => ({
+              chunkIndex: piece.chunkIndex,
+              content: piece.content,
+              anchor: { ...piece.anchor },
+            }));
+      const noteEmbeddings: (readonly number[])[] = [];
+      const NOTE_EMBED_BATCH_SIZE = 64;
+      for (
+        let start = 0;
+        start < noteChunks.length;
+        start += NOTE_EMBED_BATCH_SIZE
+      ) {
+        const batch = noteChunks
+          .slice(start, start + NOTE_EMBED_BATCH_SIZE)
+          .map((piece) => piece.content);
+        const vectors = await embedTextsWithFallback(batch, {
+          aiLayer: deps.aiLayer,
+        });
+        for (let idx = 0; idx < batch.length; idx += 1) {
+          noteEmbeddings.push(vectors[idx] ?? []);
+        }
+      }
       return await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
@@ -2608,30 +2633,74 @@ export async function executeCaptureReplay(
               );
           }
 
-          const vectorValues =
-            embedding.length === 1536 ? [...embedding] : null;
-          const updatedChunks = await tx
-            .update(chunks)
-            .set({
-              content: searchable,
-              embedding: vectorValues,
-            })
-            .where(
-              and(
-                eq(chunks.spaceId, payload.spaceId),
-                eq(chunks.noteId, noteId),
-                isNull(chunks.deletedAt),
-              ),
-            )
-            .returning({ id: chunks.id });
-          if (updatedChunks.length === 0) {
-            await tx.insert(chunks).values({
-              spaceId: payload.spaceId,
-              noteId,
-              chunkIndex: 0,
-              content: searchable,
-              embedding: vectorValues,
+          const firstNoteChunk = noteChunks[0];
+          if (noteChunks.length === 1 && firstNoteChunk !== undefined) {
+            const vector = noteEmbeddings[0] ?? [];
+            const vectorValues = vector.length === 1536 ? [...vector] : null;
+            await tx
+              .update(chunks)
+              .set({ deletedAt: new Date() })
+              .where(
+                and(
+                  eq(chunks.spaceId, payload.spaceId),
+                  eq(chunks.noteId, noteId),
+                  ne(chunks.chunkIndex, 0),
+                  isNull(chunks.deletedAt),
+                ),
+              );
+            const updatedChunks = await tx
+              .update(chunks)
+              .set({
+                content: firstNoteChunk.content,
+                anchor: firstNoteChunk.anchor,
+                embedding: vectorValues,
+              })
+              .where(
+                and(
+                  eq(chunks.spaceId, payload.spaceId),
+                  eq(chunks.noteId, noteId),
+                  eq(chunks.chunkIndex, 0),
+                  isNull(chunks.deletedAt),
+                ),
+              )
+              .returning({ id: chunks.id });
+            if (updatedChunks.length === 0) {
+              await tx.insert(chunks).values({
+                spaceId: payload.spaceId,
+                noteId,
+                chunkIndex: 0,
+                content: firstNoteChunk.content,
+                anchor: firstNoteChunk.anchor,
+                embedding: vectorValues,
+              });
+            }
+          } else {
+            await tx
+              .update(chunks)
+              .set({ deletedAt: new Date() })
+              .where(
+                and(
+                  eq(chunks.spaceId, payload.spaceId),
+                  eq(chunks.noteId, noteId),
+                  isNull(chunks.deletedAt),
+                ),
+              );
+            const rowsToInsert = noteChunks.map((piece, idx) => {
+              const vector = noteEmbeddings[idx] ?? [];
+              return {
+                spaceId: payload.spaceId,
+                noteId,
+                chunkIndex: piece.chunkIndex,
+                content: piece.content,
+                anchor: piece.anchor,
+                embedding: vector.length === 1536 ? [...vector] : null,
+              };
             });
+            for (let start = 0; start < rowsToInsert.length; start += 200) {
+              await tx
+                .insert(chunks)
+                .values(rowsToInsert.slice(start, start + 200));
+            }
           }
 
           if (activeProjectId !== null) {

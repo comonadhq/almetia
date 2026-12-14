@@ -922,11 +922,13 @@ begin
     if new.title is not distinct from old.title and new.body_markdown is not distinct from old.body_markdown then
       return new;
     end if;
-    searchable := new.title || E'\n\n' || new.body_markdown;
+    searchable := left(new.title || E'\n\n' || new.body_markdown, 48000);
+    update public.chunks set deleted_at = now()
+      where space_id = new.space_id and note_id = new.id and deleted_at is null and chunk_index <> 0;
     update public.chunks set content = searchable, embedding = null
-      where space_id = new.space_id and note_id = new.id and deleted_at is null;
+      where space_id = new.space_id and note_id = new.id and deleted_at is null and chunk_index = 0;
     if not found then
-      insert into public.chunks (space_id, note_id, content) values (new.space_id, new.id, searchable);
+      insert into public.chunks (space_id, note_id, chunk_index, content) values (new.space_id, new.id, 0, searchable);
     end if;
   else
     if new.note is not distinct from old.note then

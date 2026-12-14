@@ -2036,6 +2036,46 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       });
       expect(idsOf(nonAdjacent, "note")).toEqual([]);
     }
+
+    const cjkPrefix = Array.from({ length: 32_500 }, (_, idx) => {
+      const a = String.fromCharCode(0x4e00 + Math.floor(idx / 190));
+      const b = String.fromCharCode(0x4e00 + (idx % 190));
+      const c = String.fromCharCode(0x6e00 + Math.floor(idx / 190));
+      const d = String.fromCharCode(0x6e00 + (idx % 190));
+      return `${a}${b}-${c}${d}`;
+    }).join(" ");
+    const cjkBody = `cjkheadtoken ${cjkPrefix} cjkobsidian comet tailprobe`;
+    expect(cjkBody.length).toBeGreaterThan(190_000);
+    expect(cjkBody.length).toBeLessThanOrEqual(200_000);
+    const cjkNote = await insertNote(
+      db,
+      spaceId,
+      "CJK Long Essay",
+      "cjk-long-essay",
+      cjkBody,
+    );
+    for (const mode of MODES) {
+      const tailHit = await searchOk(db, {
+        ...request("tailprobe"),
+        mode,
+      });
+      expect(idsOf(tailHit, "note")).toEqual([cjkNote]);
+      const phraseHit = await searchOk(db, {
+        ...request('"cjkobsidian comet"'),
+        mode,
+      });
+      expect(idsOf(phraseHit, "note")).toEqual([cjkNote]);
+      const splitHit = await searchOk(db, {
+        ...request("cjkheadtoken tailprobe"),
+        mode,
+      });
+      expect(idsOf(splitHit, "note")).toEqual([cjkNote]);
+      const excludedHit = await searchOk(db, {
+        ...request("cjkheadtoken -tailprobe"),
+        mode,
+      });
+      expect(idsOf(excludedHit, "note")).toEqual([]);
+    }
   });
 
   test("matches quoted phrases longer than 160-char overlap across chunk boundaries and multi-chunk Document AND terms", async () => {

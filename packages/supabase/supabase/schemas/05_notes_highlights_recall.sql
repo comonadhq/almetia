@@ -5,9 +5,9 @@ create table public.notes (
   slug text not null,
   body_markdown text not null default '',
   search_tsv tsvector generated always as (
-    setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
-    || setweight(to_tsvector('english', left(coalesce(slug, ''), 8192)), 'B')
-    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 200000)), 'B')
+    setweight(to_tsvector('english', left(coalesce(title, ''), 4096)), 'A')
+    || setweight(to_tsvector('english', left(coalesce(slug, ''), 1024)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 48000)), 'B')
   ) stored,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),

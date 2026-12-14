@@ -9,6 +9,7 @@ import {
   recallCards,
 } from "@almetia/db";
 import { embedTextsWithFallback } from "@almetia/domain-ai";
+import { chunkMarkdown } from "@almetia/domain-ingestion";
 import { clearDailyQuoteForSubject } from "./daily-quote";
 import {
   collectUniqueNoteLinks,
@@ -147,11 +148,56 @@ function serializeNoteRecord(row: typeof notes.$inferSelect): NoteRecordDto {
   };
 }
 
+const NOTE_CHUNK_EMBED_BATCH_SIZE = 64;
+const NOTE_CHUNK_INSERT_BATCH_SIZE = 200;
+const AGENT_NOTE_CHUNK_MAX_CHARS = 48_000;
+
+function buildNoteChunks(
+  title: string,
+  bodyMarkdown: string,
+): readonly {
+  readonly chunkIndex: number;
+  readonly content: string;
+  readonly anchor: Record<string, unknown>;
+}[] {
+  const searchable = `${title}\n\n${bodyMarkdown}`;
+  const pieces = chunkMarkdown(searchable);
+  if (pieces.length === 0) {
+    return [{ chunkIndex: 0, content: searchable, anchor: {} }];
+  }
+  return pieces.map((piece) => ({
+    chunkIndex: piece.chunkIndex,
+    content: piece.content,
+    anchor: { ...piece.anchor },
+  }));
+}
+
+async function embedTextsInBatches(
+  texts: readonly string[],
+): Promise<readonly (readonly number[])[]> {
+  const results: (readonly number[])[] = [];
+  for (
+    let start = 0;
+    start < texts.length;
+    start += NOTE_CHUNK_EMBED_BATCH_SIZE
+  ) {
+    const batch = texts.slice(start, start + NOTE_CHUNK_EMBED_BATCH_SIZE);
+    const vectors = await embedTextsWithFallback(batch);
+    for (let idx = 0; idx < batch.length; idx += 1) {
+      results.push(vectors[idx] ?? []);
+    }
+  }
+  return results;
+}
+
 async function embedNoteChunk(
   title: string,
   bodyMarkdown: string,
 ): Promise<readonly number[]> {
-  const searchable = `${title}\n\n${bodyMarkdown}`;
+  const searchable = `${title}\n\n${bodyMarkdown}`.slice(
+    0,
+    AGENT_NOTE_CHUNK_MAX_CHARS,
+  );
   const vectors = await embedTextsWithFallback([searchable]);
   return vectors[0] ?? [];
 }
@@ -163,31 +209,83 @@ async function upsertNoteSearchChunk(
   title: string,
   bodyMarkdown: string,
 ): Promise<void> {
-  const searchable = `${title}\n\n${bodyMarkdown}`;
-  const embedding = await embedNoteChunk(title, bodyMarkdown);
-  const vectorValues = embedding.length === 1536 ? [...embedding] : null;
-  const updated = await tx
+  const pieces = buildNoteChunks(title, bodyMarkdown);
+  const embeddings = await embedTextsInBatches(
+    pieces.map((piece) => piece.content),
+  );
+  const first = pieces[0];
+  if (pieces.length === 1 && first !== undefined) {
+    const vector = embeddings[0] ?? [];
+    const vectorValues = vector.length === 1536 ? [...vector] : null;
+    await tx
+      .update(chunks)
+      .set({ deletedAt: new Date() })
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.noteId, noteId),
+          ne(chunks.chunkIndex, 0),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    const updated = await tx
+      .update(chunks)
+      .set({
+        content: first.content,
+        anchor: first.anchor,
+        embedding: vectorValues,
+      })
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.noteId, noteId),
+          eq(chunks.chunkIndex, 0),
+          isNull(chunks.deletedAt),
+        ),
+      )
+      .returning({ id: chunks.id });
+    if (updated.length === 0) {
+      await tx.insert(chunks).values({
+        spaceId,
+        noteId,
+        chunkIndex: 0,
+        content: first.content,
+        anchor: first.anchor,
+        embedding: vectorValues,
+      });
+    }
+    return;
+  }
+
+  await tx
     .update(chunks)
-    .set({
-      content: searchable,
-      embedding: vectorValues,
-    })
+    .set({ deletedAt: new Date() })
     .where(
       and(
         eq(chunks.spaceId, spaceId),
         eq(chunks.noteId, noteId),
         isNull(chunks.deletedAt),
       ),
-    )
-    .returning({ id: chunks.id });
-  if (updated.length === 0) {
-    await tx.insert(chunks).values({
+    );
+  const rowsToInsert = pieces.map((piece, idx) => {
+    const vector = embeddings[idx] ?? [];
+    return {
       spaceId,
       noteId,
-      chunkIndex: 0,
-      content: searchable,
-      embedding: vectorValues,
-    });
+      chunkIndex: piece.chunkIndex,
+      content: piece.content,
+      anchor: piece.anchor,
+      embedding: vector.length === 1536 ? [...vector] : null,
+    };
+  });
+  for (
+    let start = 0;
+    start < rowsToInsert.length;
+    start += NOTE_CHUNK_INSERT_BATCH_SIZE
+  ) {
+    await tx
+      .insert(chunks)
+      .values(rowsToInsert.slice(start, start + NOTE_CHUNK_INSERT_BATCH_SIZE));
   }
 }
 

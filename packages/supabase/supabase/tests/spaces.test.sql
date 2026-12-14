@@ -4399,16 +4399,24 @@ values (
   (select space_a from _lib194),
   'Long Note Tail',
   'long-note-tail-194',
-  repeat('filler ', 26000) || 'tailbeacon194'
+  'headbeacon194 ' || (
+    select string_agg(
+      chr(19968 + (i / 190)) || chr(19968 + (i % 190)) || '-' || chr(28160 + (i / 190)) || chr(28160 + (i % 190)),
+      ' '
+    )
+    from generate_series(1, 32500) as g(i)
+  ) || ' tailbeacon194'
 );
 
 select ok(
   exists (
     select 1 from public.notes
     where id = '19400000-0000-4000-8000-000000000099'::uuid
-      and search_tsv @@ websearch_to_tsquery('english', 'tailbeacon194')
+      and char_length(body_markdown) > 195000
+      and search_tsv @@ websearch_to_tsquery('english', 'headbeacon194')
+      and not (search_tsv @@ websearch_to_tsquery('english', 'tailbeacon194'))
   ),
-  'notes.search_tsv indexes body_markdown past 65,536 chars up to 200,000 chars'
+  'notes.search_tsv accepts a 200,000-char unique hyphenated multibyte Note without tsvector overflow and bounds the stored prefix to 48,000 chars'
 );
 
 select is(

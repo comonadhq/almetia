@@ -18,9 +18,9 @@ create index if not exists documents_space_title_embedding_idx
 
 alter table public.notes
   add column if not exists search_tsv tsvector generated always as (
-    setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
-    || setweight(to_tsvector('english', left(coalesce(slug, ''), 8192)), 'B')
-    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 200000)), 'B')
+    setweight(to_tsvector('english', left(coalesce(title, ''), 4096)), 'A')
+    || setweight(to_tsvector('english', left(coalesce(slug, ''), 1024)), 'B')
+    || setweight(to_tsvector('english', left(coalesce(body_markdown, ''), 48000)), 'B')
   ) stored;
 
 create index if not exists notes_search_tsv_gin_idx
@@ -308,3 +308,41 @@ grant execute on function private.library_highlight_eligible(uuid, text[], text[
 
 revoke all on function private.library_visibility_digest(text[]) from public, anon;
 grant execute on function private.library_visibility_digest(text[]) to authenticated, almetia_agent;
+
+create or replace function private.reindex_agent_edit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  searchable text;
+begin
+  if tg_table_name = 'notes' then
+    if new.title is not distinct from old.title and new.body_markdown is not distinct from old.body_markdown then
+      return new;
+    end if;
+    searchable := left(new.title || E'\n\n' || new.body_markdown, 48000);
+    update public.chunks set deleted_at = now()
+      where space_id = new.space_id and note_id = new.id and deleted_at is null and chunk_index <> 0;
+    update public.chunks set content = searchable, embedding = null
+      where space_id = new.space_id and note_id = new.id and deleted_at is null and chunk_index = 0;
+    if not found then
+      insert into public.chunks (space_id, note_id, chunk_index, content) values (new.space_id, new.id, 0, searchable);
+    end if;
+  else
+    if new.note is not distinct from old.note then
+      return new;
+    end if;
+    searchable := new.text || coalesce(E'\n\nNote: ' || nullif(new.note, ''), '');
+    update public.chunks set content = searchable, embedding = null
+      where space_id = new.space_id and highlight_id = new.id and deleted_at is null;
+    if not found then
+      insert into public.chunks (space_id, document_id, highlight_id, content)
+        values (new.space_id, new.document_id, new.id, searchable);
+    end if;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function private.reindex_agent_edit() from public, anon, authenticated, almetia_agent;

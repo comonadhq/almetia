@@ -766,29 +766,102 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       )}`);
   }
   if (ctx.plan.note) {
+    const NOTE_PREFIX_CHARS = 48_000;
+    const NOTE_TAIL_START = 47_001;
+    const NOTE_TAIL_WINDOW = 40_000;
+    const NOTE_TAIL_STEP = 39_000;
     const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
     const noteQ =
       ctx.phrases.length > 0
         ? clauseTsQuery(relaxPositivePhrases(ctx.query))
         : q;
+    const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
+    const allScanTerms = Array.from(
+      new Set(clauses.flatMap((clause) => clause.positiveScanTerms)),
+    );
+    const anyNoteTermQ =
+      allScanTerms.length > 0
+        ? clauseTsQuery(allScanTerms.join(" OR "))
+        : noteQ;
+    const noteMatchesTsQuery = (termQ: SQL) =>
+      sql`(n.search_tsv @@ ${termQ} or exists (
+        select 1
+        from generate_series(${NOTE_TAIL_START}, char_length(n.body_markdown), ${NOTE_TAIL_STEP}) as seg(pos)
+        where to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})) @@ ${termQ}
+      ))`;
+    const longClausePredicates = clauses.map((clause) => {
+      const checks: SQL[] = [];
+      for (const term of clause.positiveUnquotedTerms) {
+        const termQ = clauseTsQuery(term);
+        checks.push(
+          sql`(numnode(${termQ}) = 0 or ${noteMatchesTsQuery(termQ)})`,
+        );
+      }
+      if (clause.phrases.length > 0) {
+        checks.push(allPhrasesInFields(clause.phrases, noteFields));
+        if (clause.positiveScanTerms.length > 0) {
+          const scanQ = clauseTsQuery(clause.positiveScanTerms.join(" OR "));
+          checks.push(noteMatchesTsQuery(scanQ));
+        }
+      }
+      for (const neg of clause.negatedTerms) {
+        if (neg.phrase !== null) {
+          checks.push(sql`not ${phraseFound(noteFields, neg.phrase)}`);
+        } else {
+          const negQ = clauseTsQuery(neg.query);
+          checks.push(
+            sql`(numnode(${negQ}) = 0 or not ${noteMatchesTsQuery(negQ)})`,
+          );
+        }
+      }
+      return checks.length === 0
+        ? sql`false`
+        : sql`(${sql.join(checks, sql` and `)})`;
+    });
+    const longNoteMatch =
+      longClausePredicates.length === 0
+        ? noteMatchesTsQuery(noteQ)
+        : sql`(${sql.join(longClausePredicates, sql` or `)})`;
+    const shortNoteMatch = sql`(
+      n.search_tsv @@ ${noteQ}
+      and ${verifyClausePredicates(
+        ctx,
+        (phrases) => allPhrasesInFields(phrases, noteFields),
+        (clause) => {
+          const noteClauseQ =
+            clause.phrases.length > 0
+              ? clauseTsQuery(relaxPositivePhrases(clause.query))
+              : clauseTsQuery(clause.query);
+          return sql`(n.search_tsv @@ ${noteClauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)})`;
+        },
+      )}
+    )`;
+    const longNoteScore = sql`greatest(
+      ts_rank_cd(n.search_tsv, ${noteQ}),
+      ts_rank_cd(n.search_tsv, ${anyNoteTermQ}) * 0.5,
+      coalesce((
+        select max(
+          greatest(
+            ts_rank_cd(to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})), ${noteQ}),
+            ts_rank_cd(to_tsvector('english', substr(n.body_markdown, seg.pos, ${NOTE_TAIL_WINDOW})), ${anyNoteTermQ}) * 0.5
+          )
+        )
+        from generate_series(${NOTE_TAIL_START}, char_length(n.body_markdown), ${NOTE_TAIL_STEP}) as seg(pos)
+      ), 0::real)
+    )`;
     branches.push(sql`
       select 'note'::text as branch, 'note'::text as kind, n.id as id,
-        ts_rank_cd(n.search_tsv, ${noteQ})::float8 as score,
+        (case when char_length(n.body_markdown) <= ${NOTE_PREFIX_CHARS}
+          then ts_rank_cd(n.search_tsv, ${noteQ})
+          else ${longNoteScore}
+        end)::float8 as score,
         array['note']::text[] as matched, null::uuid as chunk_id
       from public.notes n
       where ${noteWhere(ctx, "n")}
-        and n.search_tsv @@ ${noteQ}
-        and ${verifyClausePredicates(
-          ctx,
-          (phrases) => allPhrasesInFields(phrases, noteFields),
-          (clause) => {
-            const noteClauseQ =
-              clause.phrases.length > 0
-                ? clauseTsQuery(relaxPositivePhrases(clause.query))
-                : clauseTsQuery(clause.query);
-            return sql`(n.search_tsv @@ ${noteClauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)})`;
-          },
-        )}`);
+        and (
+          (char_length(n.body_markdown) <= ${NOTE_PREFIX_CHARS} and ${shortNoteMatch})
+          or (char_length(n.body_markdown) > ${NOTE_PREFIX_CHARS} and ${longNoteMatch})
+        )`);
   }
   return branches;
 }

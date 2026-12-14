@@ -594,4 +594,47 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       ),
     ).toBe(true);
   });
+
+  test("saves and chunks a 200,000-char unique hyphenated CJK Note without tsvector overflow", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const cjkBody = Array.from({ length: 33_000 }, (_, idx) => {
+      const a = String.fromCharCode(0x4e00 + Math.floor(idx / 190));
+      const b = String.fromCharCode(0x4e00 + (idx % 190));
+      const c = String.fromCharCode(0x6e00 + Math.floor(idx / 190));
+      const d = String.fromCharCode(0x6e00 + (idx % 190));
+      return `${a}${b}-${c}${d}`;
+    }).join(" ");
+    expect(cjkBody.length).toBeGreaterThan(195_000);
+    expect(cjkBody.length).toBeLessThanOrEqual(200_000);
+
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createNote(tx, spaceA, {
+          title: `CJK 200k ${uniq}`,
+          slug: `cjk-200k-${uniq}`,
+          bodyMarkdown: cjkBody,
+        }),
+    );
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") return;
+    const activeChunks = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, created.value.note.id),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(activeChunks.length).toBeGreaterThan(100);
+    expect(activeChunks.every((row) => row.content.length <= 1360)).toBe(true);
+  });
 });
