@@ -3,6 +3,7 @@ import {
   encodeHighlightListCursor,
   ListHighlightsInputSchema,
 } from "./highlights";
+import { NoteListInputSchema } from "./notes";
 import {
   classifyListCursor,
   DEFAULT_LIBRARY_READING_STATUSES,
@@ -150,8 +151,19 @@ describe("library search input", () => {
     ["a non-UUID Project", { query: "a", projectIds: ["project-1"] }],
     ["an unknown entity type", { query: "a", types: ["chunk"] }],
     ["a chronological cursor", { query: "a", cursor: encodedChronological }],
+    ["a NUL byte inside the query", { query: "spaced\0repetition" }],
+    ["a NUL-only query", { query: "\0" }],
   ])("rejects %s", (_name, input) => {
     expect(LibrarySearchInputSchema.safeParse(input).success).toBe(false);
+  });
+
+  test("rejects NUL bytes in Highlight and Note list search queries", () => {
+    expect(
+      ListHighlightsInputSchema.safeParse({ query: "hello\0world" }).success,
+    ).toBe(false);
+    expect(
+      NoteListInputSchema.safeParse({ query: "hello\0world" }).success,
+    ).toBe(false);
   });
 });
 

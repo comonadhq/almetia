@@ -277,7 +277,7 @@ export function prepareQuery(
         }),
       );
     }
-    const query = request.query.trim();
+    const query = request.query.replaceAll("\0", " ").trim();
     const hasPositiveTerms = hasPositiveSearchTerms(query);
     let cursor: LibrarySearchCursor | null = null;
     if (request.cursor !== undefined) {

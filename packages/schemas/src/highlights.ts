@@ -148,7 +148,14 @@ export const ListHighlightsInputSchema = z.strictObject({
   projectId: z.uuid().optional(),
   origin: z.enum(["document", "standalone"]).optional(),
   provenance: HighlightProvenanceSchema.optional(),
-  query: z.string().trim().max(200).optional(),
+  query: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((value) => !value.includes("\0"), {
+      message: "Query must not contain NUL bytes",
+    })
+    .optional(),
   cursor: HighlightListCursorSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });

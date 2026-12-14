@@ -104,7 +104,14 @@ export const NoteDeleteInputSchema = z.strictObject({
 export type NoteDeleteInput = z.infer<typeof NoteDeleteInputSchema>;
 
 export const NoteListInputSchema = z.strictObject({
-  query: z.string().trim().max(200).optional(),
+  query: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((value) => !value.includes("\0"), {
+      message: "Query must not contain NUL bytes",
+    })
+    .optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 export type NoteListInput = z.infer<typeof NoteListInputSchema>;

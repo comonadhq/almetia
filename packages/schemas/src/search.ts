@@ -64,7 +64,13 @@ export const LibrarySearchFiltersSchema = z.strictObject(libraryFilterShape);
 export type LibrarySearchFilters = z.infer<typeof LibrarySearchFiltersSchema>;
 
 export const LibrarySearchInputSchema = z.strictObject({
-  query: z.string().trim().max(500),
+  query: z
+    .string()
+    .trim()
+    .max(500)
+    .refine((value) => !value.includes("\0"), {
+      message: "Query must not contain NUL bytes",
+    }),
   mode: LibrarySearchModeSchema.default("hybrid"),
   ...libraryFilterShape,
   limit: z.coerce.number().int().min(1).max(50).default(20),
