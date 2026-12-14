@@ -4583,4 +4583,170 @@ try {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] returns offlineReady false when another connection clears an earlier image row while pin_offline verifies a later image", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r8-pin-postverify-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const bytes1 = new Uint8Array([1, 2, 3, 4]);
+      const hash1 = sha256BytesHex(bytes1);
+      const bytes2 = new Uint8Array([5, 6, 7, 8]);
+      const hash2 = sha256BytesHex(bytes2);
+      const md = `Two pics.\n\n![One](almetia-media:${MEDIA_1})\n\n![Two](almetia-media:${MEDIA_2})`;
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Two image pin verify",
+            author: null,
+            canonicalUrl: "https://example.com/r8-two-img",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000941",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-r8-two-img",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      const docPath1 = `file:///document/almetia-media/${SPACE_A}/${hash1}.png`;
+      const docPath2 = `file:///document/almetia-media/${SPACE_A}/${hash2}.png`;
+      files.set(docPath1, new Uint8Array(bytes1));
+      files.set(docPath2, new Uint8Array(bytes2));
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: docPath1,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: bytes1.byteLength,
+        },
+        { nowIso: NOW_ISO },
+      );
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_2,
+          spaceId: SPACE_A,
+          localPath: docPath2,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: bytes2.byteLength,
+        },
+        { nowIso: NOW_ISO },
+      );
+
+      const backendB: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download under HTTP 503");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const projection = projectMarkdownToReaderText(md);
+      let injectedLoss = false;
+      const backendA: MobileMediaFileBackend = {
+        ...backendB,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          if (!injectedLoss && path === docPath2) {
+            injectedLoss = true;
+            files.delete(docPath1);
+            await ensureDocumentMediaCached({
+              apiBaseUrl: "https://api.example.com",
+              authToken: "token-b",
+              sessionUserId: USER_ID,
+              spaceId: SPACE_A,
+              documentId: DOC_OLD,
+              mediaSlots: projection.media,
+              getStore: () => storeB,
+              fileBackend: backendB,
+              fetchFn: async () => new Response("Unavailable", { status: 503 }),
+              nowIso: NOW_ISO,
+            });
+          }
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+      };
+
+      const pinResult = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+        fileBackend: backendA,
+        nowIso: NOW_ISO,
+      });
+
+      expect(injectedLoss).toBe(true);
+      const row1 = storeB
+        .listDocumentMedia(DOC_OLD)
+        .find((row) => row.media_id === MEDIA_1);
+      expect(row1?.local_path).toBeNull();
+      expect(pinResult.ok).toBe(true);
+      if (pinResult.ok) {
+        expect(pinResult.value.offlineReady).toBe(false);
+      }
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

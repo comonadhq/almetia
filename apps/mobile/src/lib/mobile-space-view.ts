@@ -1203,6 +1203,10 @@ export async function applyReading(
             ? projectMarkdownToReaderText(finalSnapshot.markdown_content).media
             : [];
         let offlineReady = finalSnapshot !== null;
+        const verifiedMediaRows = new Map<
+          string,
+          { readonly localPath: string; readonly revision: number }
+        >();
         if (offlineReady && finalMediaSlots.length > 0) {
           const mediaById = new Map(
             store
@@ -1230,6 +1234,10 @@ export async function applyReading(
               offlineReady = false;
               break;
             }
+            verifiedMediaRows.set(id, {
+              localPath: row.local_path,
+              revision: row.revision,
+            });
           }
         }
         if (offlineReady) {
@@ -1239,6 +1247,52 @@ export async function applyReading(
             !store.isDocumentPinnedOffline(change.documentId)
           ) {
             offlineReady = false;
+          } else if (verifiedMediaRows.size > 0) {
+            const postVerifyMediaById = new Map(
+              store
+                .listDocumentMedia(change.documentId)
+                .map((row) => [row.media_id.toLowerCase(), row] as const),
+            );
+            for (const [id, expected] of verifiedMediaRows) {
+              const liveRow = postVerifyMediaById.get(id);
+              if (
+                liveRow === undefined ||
+                liveRow.evicted_at !== null ||
+                liveRow.local_path === null ||
+                liveRow.storage_root !== "document"
+              ) {
+                offlineReady = false;
+                break;
+              }
+              if (
+                liveRow.local_path !== expected.localPath ||
+                liveRow.revision !== expected.revision
+              ) {
+                if (
+                  !(await isVerifiedLocalMediaFile({
+                    fileBackend: change.fileBackend,
+                    localPath: liveRow.local_path,
+                    mimeType: liveRow.mime_type,
+                    byteSize: liveRow.byte_size,
+                  }))
+                ) {
+                  offlineReady = false;
+                  break;
+                }
+                const afterReplacementRow = store
+                  .listDocumentMedia(change.documentId)
+                  .find((row) => row.media_id.toLowerCase() === id);
+                if (
+                  afterReplacementRow === undefined ||
+                  afterReplacementRow.evicted_at !== null ||
+                  afterReplacementRow.local_path !== liveRow.local_path ||
+                  afterReplacementRow.storage_root !== "document"
+                ) {
+                  offlineReady = false;
+                  break;
+                }
+              }
+            }
           }
         }
         notifyMobileSpaceViewChange();
