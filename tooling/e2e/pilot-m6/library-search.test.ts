@@ -675,14 +675,39 @@ describe("M6 #194 Unified Hybrid Library Search E2E", () => {
         expect(textJson).toEqual(restOut);
       }
 
-      const supersededRes = await rest(
-        `/library/search?query=${encodeURIComponent(`"${SUPERSEDED_PHRASE}"`)}`,
+      for (const query of [`"${SUPERSEDED_PHRASE}"`, SUPERSEDED_PHRASE]) {
+        const supersededLexical = await rest(
+          `/library/search?query=${encodeURIComponent(query)}&mode=lexical`,
+          patMultiProjectWithSource,
+        );
+        expect(supersededLexical.status).toBe(200);
+        expect(
+          LibrarySearchOutputSchema.parse(await supersededLexical.json()).hits,
+        ).toEqual([]);
+      }
+      const supersededQuotedHybrid = await rest(
+        `/library/search?query=${encodeURIComponent(`"${SUPERSEDED_PHRASE}"`)}&mode=hybrid`,
         patMultiProjectWithSource,
       );
-      expect(supersededRes.status).toBe(200);
+      expect(supersededQuotedHybrid.status).toBe(200);
       expect(
-        LibrarySearchOutputSchema.parse(await supersededRes.json()).hits,
+        LibrarySearchOutputSchema.parse(await supersededQuotedHybrid.json())
+          .hits,
       ).toEqual([]);
+      const supersededUnquotedHybrid = await rest(
+        `/library/search?query=${encodeURIComponent(SUPERSEDED_PHRASE)}&mode=hybrid`,
+        patMultiProjectWithSource,
+      );
+      expect(supersededUnquotedHybrid.status).toBe(200);
+      const supersededHybridOut = LibrarySearchOutputSchema.parse(
+        await supersededUnquotedHybrid.json(),
+      );
+      for (const hit of supersededHybridOut.hits) {
+        if (hit.kind === "document" && hit.id === ids.docLongA) {
+          expect(hit.sources).not.toContain("fts");
+          expect(hit.snippet).not.toContain(SUPERSEDED_PHRASE);
+        }
+      }
       const retiredChunks = await db.client<{ cnt: number }[]>`
         select count(*)::int as cnt
         from public.chunks
