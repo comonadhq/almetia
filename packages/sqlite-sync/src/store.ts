@@ -803,7 +803,13 @@ export interface LocalSpaceStore {
   readonly hasLiveMediaPathReference: (localPath: string) => boolean;
   readonly markDocumentMediaMissingOnDisk: (
     documentId: string,
-    mediaIds: readonly string[],
+    mediaIds: readonly (
+      | string
+      | {
+          readonly mediaId: string;
+          readonly expectedLocalPath?: string | undefined;
+        }
+    )[],
     nowIso?: string | undefined,
   ) => void;
   readonly listPendingMediaDeletes: () => readonly string[];
@@ -3881,26 +3887,47 @@ export function createLocalSpaceStore(
         .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
     },
     markDocumentMediaMissingOnDisk(documentId, mediaIds, nowIso) {
-      const normalized = [
-        ...new Set(
-          mediaIds
-            .map((id) => id.trim().toLowerCase())
-            .filter((id) => id.length > 0),
-        ),
-      ];
-      if (normalized.length === 0) return;
+      const entries = mediaIds
+        .map((entry) =>
+          typeof entry === "string"
+            ? { mediaId: entry.trim().toLowerCase() }
+            : {
+                mediaId: entry.mediaId.trim().toLowerCase(),
+                ...(entry.expectedLocalPath !== undefined
+                  ? { expectedLocalPath: entry.expectedLocalPath }
+                  : {}),
+              },
+        )
+        .filter((entry) => entry.mediaId.length > 0);
+      if (entries.length === 0) return;
       const evictedAt = nowIso ?? new Date().toISOString();
-      const placeholders = normalized.map(() => "?").join(", ");
-      driver.run(
-        `update document_media_cache
-         set local_path = null,
-             byte_size = 0,
-             evicted_at = coalesce(evicted_at, ?)
-         where document_id = ?
-           and lower(media_id) in (${placeholders})
-           and local_path is not null`,
-        [evictedAt, documentId, ...normalized],
-      );
+      driver.transaction(() => {
+        for (const entry of entries) {
+          if (entry.expectedLocalPath !== undefined) {
+            driver.run(
+              `update document_media_cache
+               set local_path = null,
+                   byte_size = 0,
+                   evicted_at = coalesce(evicted_at, ?)
+               where document_id = ?
+                 and lower(media_id) = ?
+                 and local_path = ?`,
+              [evictedAt, documentId, entry.mediaId, entry.expectedLocalPath],
+            );
+          } else {
+            driver.run(
+              `update document_media_cache
+               set local_path = null,
+                   byte_size = 0,
+                   evicted_at = coalesce(evicted_at, ?)
+               where document_id = ?
+                 and lower(media_id) = ?
+                 and local_path is not null`,
+              [evictedAt, documentId, entry.mediaId],
+            );
+          }
+        }
+      });
     },
     listPendingMediaDeletes,
     acknowledgeMediaDeletes,

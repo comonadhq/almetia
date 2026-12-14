@@ -422,7 +422,10 @@ export async function ensureDocumentMediaCached(
 
   const nowIso = options.nowIso ?? new Date().toISOString();
   const missingIds: string[] = [];
-  const staleOnDiskIds: string[] = [];
+  const staleOnDiskEntries: {
+    readonly mediaId: string;
+    readonly expectedLocalPath: string;
+  }[] = [];
   let cachedCount = 0;
   for (const mediaId of uniqueMediaIds) {
     const row = existingByMediaId.get(mediaId);
@@ -440,21 +443,45 @@ export async function ensureDocumentMediaCached(
       if (existingOk) {
         cachedCount += 1;
       } else {
-        staleOnDiskIds.push(mediaId);
-        missingIds.push(mediaId);
+        staleOnDiskEntries.push({
+          mediaId,
+          expectedLocalPath: row.local_path,
+        });
       }
     } else {
       missingIds.push(mediaId);
     }
   }
 
-  if (staleOnDiskIds.length > 0) {
-    store.markDocumentMediaMissingOnDisk(
+  if (staleOnDiskEntries.length > 0) {
+    const liveStore = options.getStore();
+    liveStore.markDocumentMediaMissingOnDisk(
       options.documentId,
-      staleOnDiskIds,
+      staleOnDiskEntries,
       nowIso,
     );
-    notifyMobileSpaceViewChange();
+    const refreshedByMediaId = new Map<string, LocalDocumentMediaRow>();
+    for (const row of liveStore.listDocumentMedia(options.documentId)) {
+      refreshedByMediaId.set(row.media_id.toLowerCase(), row);
+    }
+    let clearedAny = false;
+    for (const entry of staleOnDiskEntries) {
+      const current = refreshedByMediaId.get(entry.mediaId);
+      if (
+        current !== undefined &&
+        current.local_path !== null &&
+        current.evicted_at === null &&
+        current.local_path !== entry.expectedLocalPath
+      ) {
+        cachedCount += 1;
+      } else {
+        clearedAny = true;
+        missingIds.push(entry.mediaId);
+      }
+    }
+    if (clearedAny) {
+      notifyMobileSpaceViewChange();
+    }
   }
 
   if (missingIds.length === 0) {
@@ -934,7 +961,7 @@ export async function migratePinnedDocumentMedia(
             .getStore()
             .markDocumentMediaMissingOnDisk(
               options.documentId,
-              [row.media_id],
+              [{ mediaId: row.media_id, expectedLocalPath: sourcePath }],
               nowIso,
             );
           failedMediaIds.push(row.media_id);
