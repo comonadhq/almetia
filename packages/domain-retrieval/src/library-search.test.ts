@@ -3070,12 +3070,12 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     });
     await insertChunk(db, spaceId, {
       highlightId: matchingHl,
-      content: `${longText}\n\n${longNoteMatch}`,
+      content: `${longText}\n\nNote: ${longNoteMatch}`,
       embedding: vector({ 0: 1 }),
     });
     await insertChunk(db, spaceId, {
       highlightId: splitHl,
-      content: `${longText}\n\n${longNoteSplit}`,
+      content: `${longText}\n\nNote: ${longNoteSplit}`,
       embedding: vector({ 0: 1 }),
     });
     try {
@@ -3264,6 +3264,60 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       await db.client`delete from public.highlights where id in (${excludedHl}::uuid, ${keeperHl}::uuid)`;
       await db.client`delete from public.notes where id in (${midLenExcludedNote}::uuid, ${midLenKeeperNote}::uuid)`;
       await db.client`delete from public.projects where id = ${stemProject}::uuid`;
+    }
+  });
+
+  test("rejects Highlight cross-field phrases consistently across highlights:read and brain:read scopes", async () => {
+    const crossHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "crossanchor crossneedle",
+      note: "crosstarget crosstail",
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: crossHl,
+      content: "crossanchor crossneedle\n\nNote: crosstarget crosstail",
+      embedding: vector({ 0: 1 }),
+    });
+    try {
+      for (const scope of ["highlights:read", "brain:read"] as const) {
+        for (const mode of MODES) {
+          for (const boundaryQuery of [
+            '"crossneedle crosstarget"',
+            '"crossneedle note crosstarget"',
+            '"note crosstarget"',
+          ]) {
+            const miss = await searchOk(db, {
+              userId,
+              spaceId,
+              scopes: [scope],
+              query: boundaryQuery,
+              mode,
+              types: ["highlight"],
+              limit: 50,
+            });
+            expect(idsOf(miss, "highlight")).not.toContain(crossHl);
+          }
+
+          for (const inFieldQuery of [
+            '"crossanchor crossneedle"',
+            '"crosstarget crosstail"',
+          ]) {
+            const hit = await searchOk(db, {
+              userId,
+              spaceId,
+              scopes: [scope],
+              query: inFieldQuery,
+              mode,
+              types: ["highlight"],
+              limit: 50,
+            });
+            expect(idsOf(hit, "highlight")).toEqual([crossHl]);
+          }
+        }
+      }
+    } finally {
+      await db.client`delete from public.highlights where id = ${crossHl}::uuid`;
     }
   });
 

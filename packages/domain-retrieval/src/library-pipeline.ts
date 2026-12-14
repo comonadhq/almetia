@@ -432,12 +432,19 @@ function allPhrasesInFields(
   )})`;
 }
 
+function highlightChunkFields(contentCol: SQL): readonly SQL[] {
+  const markerPos = sql`strpos(${contentCol}, E'\n\nNote: ')`;
+  return [
+    sql`(case when ${markerPos} > 0 then substr(${contentCol}, 1, ${markerPos} - 1) else ${contentCol} end)`,
+    sql`(case when ${markerPos} > 0 then substr(${contentCol}, ${markerPos} + 8) else '' end)`,
+  ];
+}
+
 function allPhrasesInChunkGroup(phrases: readonly string[]): SQL {
   if (phrases.length === 0) return sql`true`;
+  const chunkFields = highlightChunkFields(sql`c.content`);
   return sql`(${sql.join(
-    phrases.map(
-      (phrase) => sql`bool_or(${phraseFound([sql`c.content`], phrase)})`,
-    ),
+    phrases.map((phrase) => sql`bool_or(${phraseFound(chunkFields, phrase)})`),
     sql` and `,
   )})`;
 }
@@ -901,12 +908,13 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       clause.phrases.length > 0
         ? clauseTsQuery(relaxPositivePhrases(clause.query))
         : clauseTsQuery(clause.query);
+    const chunkFields = highlightChunkFields(sql`c.content`);
     const chunkNegForClause = (clause: LibraryPhraseClause): SQL => {
       if (clause.negatedTerms.length === 0) return sql`true`;
       return negatedChecks(clause.negatedTerms, (neg) => {
         const negQ = clauseTsQuery(neg.query);
         if (neg.phrase !== null) {
-          return sql`(bool_and(not ${phraseFound([sql`c.content`], neg.phrase)}) and (numnode(${negQ}) = 0 or bool_and(not ${textMatchesTsQuerySafe(sql`c.content`, negQ)})))`;
+          return sql`(bool_and(not ${phraseFound(chunkFields, neg.phrase)}) and (numnode(${negQ}) = 0 or bool_and(not ${fieldsMatchTsQuerySafe(chunkFields, negQ)})))`;
         }
         return sql`(numnode(${negQ}) = 0 or not bool_or(c.tsv @@ ${negQ}))`;
       });
@@ -1130,10 +1138,11 @@ function highlightNegation(
 ): SQL {
   if (terms.length === 0) return sql`true`;
   if (ctx.plan.highlight === "chunks") {
+    const chunkFields = highlightChunkFields(sql`c.content`);
     return negatedChecks(terms, (neg) => {
       const negQ = clauseTsQuery(neg.query);
       if (neg.phrase !== null) {
-        return sql`(not ${phraseFound([sql`c.content`], neg.phrase)} and (numnode(${negQ}) = 0 or not ${textMatchesTsQuerySafe(sql`c.content`, negQ)}))`;
+        return sql`(not ${phraseFound(chunkFields, neg.phrase)} and (numnode(${negQ}) = 0 or not ${fieldsMatchTsQuerySafe(chunkFields, negQ)}))`;
       }
       return sql`(numnode(${negQ}) = 0 or not (c.tsv @@ ${negQ}))`;
     });
