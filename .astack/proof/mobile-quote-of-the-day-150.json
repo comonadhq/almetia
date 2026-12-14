@@ -4,6 +4,10 @@
   "base": "2d99aa0a0605e01c8ede38a7b812e5be015912a8",
   "scope": [
     {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "MQOTD-1"
+    },
+    {
       "path": "apps/mobile/src/lib/mobile-quote.ts",
       "obligation": "MQOTD-1"
     },
