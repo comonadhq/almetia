@@ -841,6 +841,8 @@ export function createMobileSearchController(deps: SearchDependencies) {
             if (broadenedComplete) {
               supplementalLoaded = true;
             }
+            overlay = overlayFor(store, spaceId, session.user.id, input);
+            if (overlay === null) return { ok: false, error: "stale" };
           }
         } else {
           const local = overlay.broaden

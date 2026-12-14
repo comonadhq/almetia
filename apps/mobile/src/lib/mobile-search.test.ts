@@ -1227,3 +1227,67 @@ test("[criterion:SEARCH-5] matches pending Note edits with the exact FTS5 unicod
   }
   store.close();
 });
+
+test("[criterion:SEARCH-5] refreshes pending overlay after broadened requests so a Document deleted mid-request is excluded", async () => {
+  const deletedMidBroadenId = "20000000-0000-4000-8000-00000000009a";
+  let enqueueDelete: (() => void) | null = null;
+  const { store, controller } = await fixture(async (url) => {
+    const params = new URL(url).searchParams;
+    const statuses = (params.get("readingStatuses") ?? "").split(",");
+    if (!statuses.includes("archived")) {
+      return response([], null, "zenith");
+    }
+    enqueueDelete?.();
+    return response(
+      [
+        {
+          ...documentHit(deletedMidBroadenId),
+          title: "Zenith Deleted Mid-Broaden",
+          snippet: "Body mentions <mark>zenith</mark>",
+        },
+      ],
+      null,
+      "zenith",
+    );
+  });
+
+  store.applyDelta({
+    ...delta,
+    documents: [
+      {
+        ...book,
+        id: deletedMidBroadenId,
+        title: "Neutral Title",
+        readingStatus: "archived",
+      },
+    ],
+  });
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: deletedMidBroadenId,
+      readingStatus: "later",
+      clientOpId: "triage-mid-broaden",
+    },
+    { spaceId },
+  );
+  enqueueDelete = () => {
+    store.enqueueSyncOp(
+      {
+        kind: "document.delete",
+        documentId: deletedMidBroadenId,
+        clientOpId: "delete-mid-broaden",
+      },
+      { spaceId },
+    );
+  };
+
+  const result = await page(controller, {
+    ...request,
+    offline: false,
+    query: "zenith",
+    readingStatuses: ["later"],
+  });
+  expect(result.hits).toEqual([]);
+  store.close();
+});
