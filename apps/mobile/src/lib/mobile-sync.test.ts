@@ -1373,7 +1373,7 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     store.close();
   });
 
-  test("[control:b12-queue-idempotent] serializes concurrent foreground and background App Group drains through sync.push, refreshes projects-snapshot.json, and clears snapshot on HTTP 401", async () => {
+  test("[control:b12-sync-queue-idempotent] serializes concurrent foreground and background App Group drains through sync.push, refreshes projects-snapshot.json, and clears snapshot on HTTP 401", async () => {
     const spaceId = "11111111-1111-4111-8111-111111111111";
     const userId = "user-share-drain";
     const projectActiveId = "33333333-3333-4333-8333-333333333331";

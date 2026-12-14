@@ -1,0 +1,233 @@
+{
+  "version": 1,
+  "specs": ["formal/mobile-reading-patterns-s1-contract.md"],
+  "tests": [
+    "packages/sqlite-sync/src/store.test.ts",
+    "packages/sqlite-sync/src/search-index.test.ts",
+    "apps/mobile/src/test/reader-find-bar.test.tsx",
+    "apps/mobile/src/test/document-row-undo.test.tsx",
+    "apps/mobile/src/test/mobile-s1-flows.test.tsx",
+    "apps/mobile/src/lib/mobile-search.test.ts",
+    "apps/mobile/src/lib/share-capture.test.ts",
+    "apps/mobile/src/lib/share-queue.test.ts",
+    "apps/mobile/src/lib/share-intent-guard.test.ts",
+    "apps/mobile/src/lib/mobile-media.test.ts",
+    "apps/mobile/src/lib/mobile-sync.test.ts",
+    "apps/mobile/src/lib/auth/auth.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "UX-1",
+      "controls": ["mobile-reading-states-and-harness"]
+    },
+    {
+      "criterion": "CAP-1",
+      "controls": ["restart-project-key", "reading-s1-flow-laws"]
+    },
+    {
+      "criterion": "CAP-2",
+      "controls": [
+        "android-replay",
+        "finalized-ack-restart",
+        "android-write-order"
+      ]
+    },
+    {
+      "criterion": "CAP-3",
+      "controls": ["android-byte-limit"]
+    },
+    {
+      "criterion": "CAP-4",
+      "controls": ["held-share", "verified-resume", "retry-space-lock"]
+    },
+    {
+      "criterion": "CAP-5",
+      "controls": ["notice-by-event", "sync-receipt"]
+    },
+    {
+      "criterion": "CAP-6",
+      "controls": ["retry-same-event"]
+    },
+    {
+      "criterion": "CAP-7",
+      "controls": ["read-now", "sync-receipt"]
+    },
+    {
+      "criterion": "SEARCH-1",
+      "controls": [
+        "reading-s1-stale",
+        "reading-s1-space",
+        "reading-s1-citation"
+      ]
+    },
+    {
+      "criterion": "SEARCH-2",
+      "controls": [
+        "reading-s1-denied",
+        "reading-s1-transport",
+        "reading-s1-intent",
+        "reading-s1-flow-laws"
+      ]
+    },
+    {
+      "criterion": "SEARCH-3",
+      "controls": [
+        "reading-s1-literals",
+        "reading-s1-snippet",
+        "reading-s1-cache"
+      ]
+    },
+    {
+      "criterion": "SEARCH-4",
+      "controls": [
+        "reading-s1-index",
+        "reading-s1-scope",
+        "reading-s1-rollback",
+        "reading-s1-backfill",
+        "reading-s1-acks",
+        "reading-s1-brain-filter",
+        "reading-s1-cache",
+        "reading-s1-flow-laws"
+      ]
+    },
+    {
+      "criterion": "SEARCH-5",
+      "controls": [
+        "reading-s1-pages",
+        "reading-s1-overlay",
+        "reading-s1-legacy-outbox"
+      ]
+    },
+    {
+      "criterion": "SEARCH-6",
+      "controls": [
+        "reading-s1-route",
+        "reading-s1-masked",
+        "reading-s1-citation",
+        "reading-s1-private",
+        "reading-s1-flow-laws"
+      ]
+    },
+    {
+      "criterion": "SEARCH-7",
+      "controls": ["reading-s1-reset", "reading-s1-mid-page"]
+    },
+    {
+      "criterion": "CACHE-1",
+      "controls": ["reading-s1-pins", "reading-s1-wipe"]
+    },
+    {
+      "criterion": "CACHE-2",
+      "controls": ["reading-s1-pins", "reading-s1-media", "reading-s1-wipe"]
+    },
+    {
+      "criterion": "CACHE-3",
+      "controls": ["media-migrate-recovery", "reading-s1-flow-laws"]
+    },
+    {
+      "criterion": "CACHE-4",
+      "controls": ["media-migrate-recovery"]
+    },
+    {
+      "criterion": "CACHE-5",
+      "controls": ["signout-both-roots-recovery", "reading-s1-flow-laws"]
+    },
+    {
+      "criterion": "SYNC-1",
+      "controls": ["reconnect-coalesce", "reading-s1-flow-laws"]
+    },
+    {
+      "criterion": "SYNC-2",
+      "controls": ["mid-drain-disconnect"]
+    },
+    {
+      "criterion": "ROW-1",
+      "controls": ["document-row-undo", "reading-s1-flow-laws"]
+    },
+    {
+      "criterion": "ROW-2",
+      "controls": ["document-row-undo"]
+    },
+    {
+      "criterion": "ROW-3",
+      "controls": ["document-row-undo", "reading-s1-flow-laws"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing SQLite delta idempotency regression test in store.test.ts."
+    },
+    {
+      "control": "wipe-empty",
+      "kind": "regression",
+      "reason": "Preserves existing full wipe zero-row regression test in store.test.ts."
+    },
+    {
+      "control": "local-graded",
+      "kind": "regression",
+      "reason": "Preserves existing offline recall grading regression test in store.test.ts."
+    },
+    {
+      "control": "b08-sqlite-media-lru",
+      "kind": "regression",
+      "reason": "Preserves existing Document Media LRU regression test in store.test.ts."
+    },
+    {
+      "control": "b13-sqlite-search",
+      "kind": "regression",
+      "reason": "Preserves existing B13 Space document metadata search regression test in store.test.ts."
+    },
+    {
+      "control": "b12-projects-snapshot",
+      "kind": "regression",
+      "reason": "Preserves existing App Group projects snapshot regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b12-queue-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing App Group queue drain idempotency regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b12-sync-queue-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing serialized foreground and background App Group drain regression test in mobile-sync.test.ts."
+    },
+    {
+      "control": "b29-recent-projects-bounds",
+      "kind": "regression",
+      "reason": "Preserves existing recent Projects MRU cap regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-passage-project-drain",
+      "kind": "regression",
+      "reason": "Preserves existing passage Project drain regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b29-app-group-atomic-io",
+      "kind": "regression",
+      "reason": "Preserves existing iOS Share Extension atomic IO regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b14-share-queue",
+      "kind": "regression",
+      "reason": "Preserves existing staged share image queue regression test in share-queue.test.ts."
+    },
+    {
+      "control": "b14-android-share",
+      "kind": "regression",
+      "reason": "Preserves existing Android share intent deduplication regression suite in share-intent-guard.test.ts."
+    },
+    {
+      "control": "b13-reader-media",
+      "kind": "regression",
+      "reason": "Preserves existing offline Reader image caching regression suite in mobile-media.test.ts."
+    },
+    {
+      "control": "b12-signout-wipe",
+      "kind": "regression",
+      "reason": "Preserves existing App Group sign-out wipe regression test in auth.test.ts."
+    }
+  ]
+}

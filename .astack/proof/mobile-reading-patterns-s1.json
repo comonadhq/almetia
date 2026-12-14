@@ -1,0 +1,528 @@
+{
+  "version": 1,
+  "change": "mobile-reading-patterns-s1",
+  "base": "d37b27402c80af803940ac3f28f39089a4736361",
+  "scope": [
+    {
+      "path": "package.json",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/package.json",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "docs/adr/README.md",
+      "obligation": "SEARCH-1"
+    },
+    {
+      "path": "docs/adr/0016-mobile-reading-preserves-offline-identity-search-scope-and-utf16-anchors.md",
+      "obligation": "SEARCH-1"
+    },
+    {
+      "path": "docs/plans/mobile-reading-patterns.md",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/schema.ts",
+      "obligation": "SEARCH-4"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.ts",
+      "obligation": "CACHE-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/search-index.ts",
+      "obligation": "SEARCH-3"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.test.ts",
+      "obligation": "CACHE-2"
+    },
+    {
+      "path": "packages/sqlite-sync/src/search-index.test.ts",
+      "obligation": "SEARCH-4"
+    },
+    {
+      "path": "apps/mobile/src/lib/reading-states.ts",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/src/test/native.tsx",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/src/test/reader-find-bar.test.tsx",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-space-view.ts",
+      "obligation": "SEARCH-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity.ts",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-parity.test.ts",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-search.ts",
+      "obligation": "SEARCH-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-search.test.ts",
+      "obligation": "SEARCH-6"
+    },
+    {
+      "path": "apps/mobile/app/search.tsx",
+      "obligation": "SEARCH-7"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-capture.ts",
+      "obligation": "CAP-5"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-capture.test.ts",
+      "obligation": "CAP-7"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-queue.ts",
+      "obligation": "CAP-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-queue.test.ts",
+      "obligation": "CAP-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-intent-guard.ts",
+      "obligation": "CAP-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/share-intent-guard.test.ts",
+      "obligation": "CAP-4"
+    },
+    {
+      "path": "apps/mobile/app/share.tsx",
+      "obligation": "CAP-6"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-sync.ts",
+      "obligation": "SYNC-2"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-sync.test.ts",
+      "obligation": "SYNC-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/sync-active-space.ts",
+      "obligation": "SYNC-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/sync-lifecycle.ts",
+      "obligation": "SYNC-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-media.ts",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-media-fs.ts",
+      "obligation": "CACHE-4"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-media.test.ts",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/auth/sign-out.ts",
+      "obligation": "CACHE-5"
+    },
+    {
+      "path": "apps/mobile/src/lib/auth/auth.test.ts",
+      "obligation": "CACHE-5"
+    },
+    {
+      "path": "apps/mobile/app/_layout.tsx",
+      "obligation": "SYNC-1"
+    },
+    {
+      "path": "apps/mobile/app/document/[id].tsx",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/src/components/reader/ReaderSurface.tsx",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/src/components/DocumentRow.tsx",
+      "obligation": "ROW-2"
+    },
+    {
+      "path": "apps/mobile/src/components/UndoToast.tsx",
+      "obligation": "ROW-1"
+    },
+    {
+      "path": "apps/mobile/src/test/document-row-undo.test.tsx",
+      "obligation": "ROW-1"
+    },
+    {
+      "path": "apps/mobile/src/ui/native/controls.tsx",
+      "obligation": "ROW-2"
+    },
+    {
+      "path": "apps/mobile/src/ui/native/controls.ios.tsx",
+      "obligation": "ROW-2"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/_layout.tsx",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/index.tsx",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/inbox.tsx",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/library.tsx",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/more.tsx",
+      "obligation": "CAP-1"
+    },
+    {
+      "path": "apps/mobile/app/projects/index.tsx",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/app/projects/[id].tsx",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "apps/mobile/app/notes/index.tsx",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/app/notes/[id].tsx",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "apps/mobile/app/settings.tsx",
+      "obligation": "CACHE-1"
+    },
+    {
+      "path": "apps/mobile/src/test/mobile-s1-flows.test.tsx",
+      "obligation": "ROW-3"
+    },
+    {
+      "path": "formal/MobileReadingPatternsS1.tla",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "formal/MobileReadingPatternsS1.cfg",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "formal/mobile-reading-patterns-s1-contract.md",
+      "obligation": "UX-1"
+    },
+    {
+      "path": "formal/mobile-reading-patterns-s1-links.json",
+      "obligation": "UX-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "UX-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/mobile/src/lib/mobile-space-view.ts",
+      "symbol": "MobileSpaceView"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Evergreen Note",
+      "Triage State",
+      "Brain State",
+      "Sync Cursor",
+      "Document Media"
+    ],
+    "invariants": [
+      {
+        "name": "Space changes drop late search hits and source switches between online library.search and offline FTS5 reset cursors",
+        "modelRef": "NoStaleSpaceOrSourceLeak"
+      },
+      {
+        "name": "Durable Keep-offline pins keep media in Paths.document across unpinned cache eviction and release shared files only on final reference removal",
+        "modelRef": "PinnedSurvivesEviction"
+      },
+      {
+        "name": "Sign-out purge failures leave a durable marker that sweeps both Paths.cache and Paths.document on restart",
+        "modelRef": "SignOutRecoversBothRoots"
+      },
+      {
+        "name": "Revision-bound Undo restores previous Triage State only before expiry when neither concurrent pull nor newer triage intervened",
+        "modelRef": "RevisionBoundUndoSafety"
+      },
+      {
+        "name": "Capture intent deduplication retains one durable key per Space, intent, and Project across retries and restarts",
+        "modelRef": "IntentDedupOneKey"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0015-unified-hybrid-library-search-replaces-brain-search-and-scopes-by-rls.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0016-mobile-reading-preserves-offline-identity-search-scope-and-utf16-anchors.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/mobile-reading-patterns-s1-links.json",
+      "criteria": [
+        "UX-1",
+        "CAP-1",
+        "CAP-2",
+        "CAP-3",
+        "CAP-4",
+        "CAP-5",
+        "CAP-6",
+        "CAP-7",
+        "SEARCH-1",
+        "SEARCH-2",
+        "SEARCH-3",
+        "SEARCH-4",
+        "SEARCH-5",
+        "SEARCH-6",
+        "SEARCH-7",
+        "CACHE-1",
+        "CACHE-2",
+        "CACHE-3",
+        "CACHE-4",
+        "CACHE-5",
+        "SYNC-1",
+        "SYNC-2",
+        "ROW-1",
+        "ROW-2",
+        "ROW-3"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "ReadingError | ApplyReadingError",
+      "observation": "Structural equality of resolved Result values, first error preservation, and ordered Local/Remote effect traces",
+      "rejection": "Never rejects; transport, auth, and storage errors return typed ok:false Result values"
+    },
+    "objects": [
+      {
+        "name": "ReadingIntent",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "ReadingIntent"
+        }
+      },
+      {
+        "name": "ReadingChange",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "ReadingChange"
+        }
+      },
+      {
+        "name": "MobileSpaceView",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "MobileSpaceView"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "resolveReading",
+        "from": "ReadingIntent",
+        "to": "ReadingChange",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "resolveReading"
+        },
+        "effects": ["fs-read", "network", "clock"]
+      },
+      {
+        "name": "applyReading",
+        "from": "ReadingChange",
+        "to": "MobileSpaceView",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "applyReading"
+        },
+        "effects": ["fs-read", "fs-write", "network", "clock"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["resolveReading", "applyReading"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Structural equality of returned Result values, first errors, and ordered Local/Remote effect traces",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:reading-s1-flow-laws"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:reading-s1-flow-laws"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:reading-s1-flow-laws"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:reading-s1-flow-laws"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:reading-s1-flow-laws"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:reading-s1-flow-laws"
+      }
+    ],
+    "typedWitness": "apps/mobile/src/test/mobile-s1-flows.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Online library.search versus explicit transactional SQLite FTS5 fallback, cursor reset and pending mutation overlays, dual-root Paths.cache/Paths.document media migration with byte verification and sign-out recovery markers, coalesced expo-network reconnect draining, durable capture key deduplication, and revision-bound triage Undo.",
+    "callersKnow": [
+      "Mobile search queries GET /v1/library/search online, surfaces 401/402/403/aborts directly, falls back to SQLite FTS5 only on offline or transport errors, and resets cursors on source switch.",
+      "Keep-offline pins migrate Document Media to Paths.document after verifying byte size, survive 500 MiB cache eviction, and sweep both storage roots on sign-out recovery.",
+      "DocumentRow, NativeContextMenu, and revision-bound UndoToast share one overlay projection across Today, Inbox, Library, and Project detail views while keeping Triage State and Brain State independent."
+    ],
+    "deletionTest": "Removing mobile-search.ts, search-index.ts, DocumentRow.tsx, UndoToast.tsx, and dual-root migration helpers removes unified mobile search, offline FTS5 indexing, consistent row menus with Undo, and durable Keep-offline pins because readVerifiedMobileSearchView and duplicate inline row bars are deleted in this PR.",
+    "alternatives": [
+      {
+        "name": "Keep legacy readVerifiedMobileSearchView alongside library.search or use SQLite FTS5 triggers",
+        "rejectedBecause": "Duplicate search paths drift on pending overlays and UTF-16 anchor routes, while SQLite triggers break transactional rollback alignment with Sync Cursor commits."
+      },
+      {
+        "name": "Store pinned offline media only in Paths.cache and rely on edge swipe gestures for triage",
+        "rejectedBecause": "OS storage pressure silently reclaims Paths.cache, and edge swipe gestures conflict with OS back navigation on iOS and Android."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "resolveReading"
+        },
+        "modelAction": "SearchPage"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-space-view.ts",
+          "symbol": "applyReading"
+        },
+        "modelAction": "PinDocumentOffline"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/auth/sign-out.ts",
+          "symbol": "recoverPendingMobileMediaPurge"
+        },
+        "modelAction": "RecoverPendingPurgeOnRestart"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/components/UndoToast.tsx",
+          "symbol": "executeRevisionBoundUndo"
+        },
+        "modelAction": "ApplyRevisionBoundUndo"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/share-intent-guard.ts",
+          "symbol": "createShareIntentGuard"
+        },
+        "modelAction": "SubmitCapture"
+      }
+    ],
+    "omitted": [
+      "SQLite FTS5 500-Document plus 2 MiB Snapshot backfill timing, exact 10,485,760 versus 10,485,761 byte Android image staging, UTF-16 snippet boundary rendering, and Expo native runtime interactions are verified by Bun tests, jsdom mounted component tests, and simulator walks."
+    ]
+  },
+  "model": {
+    "module": "formal/MobileReadingPatternsS1.tla",
+    "config": "formal/MobileReadingPatternsS1.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (space_a, space_b), two search sources (online, fts5), four Triage States, two revisions (1, 2), two Project destinations (none, proj_a), one shared media reference counter (0..2), dual storage roots (cache, document), and one durable capture intent across restarts."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "NoStaleSpaceOrSourceLeak",
+      "PinnedSurvivesEviction",
+      "SignOutRecoversBothRoots",
+      "RevisionBoundUndoSafety",
+      "IntentDedupOneKey"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/MobileReadingPatternsS1.tla",
+    "action": "EvictUnpinnedCache",
+    "original": "  /\\ sharedRefCount' = IF docPinned THEN 1 ELSE 0",
+    "replacement": "  /\\ sharedRefCount' = 0",
+    "defect": "Zeroing the shared media reference count during cache eviction even while a Document is pinned breaks PinnedSurvivesEviction by prematurely reclaiming pinned media.",
+    "expect": {
+      "kind": "invariant",
+      "name": "PinnedSurvivesEviction"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model verifies Space and source search isolation, Keep-offline pin durability and reference counting across cache eviction, sign-out dual-root purge recovery, revision-bound triage Undo safety, and durable capture intent deduplication over bounded domains; SQLite FTS5 performance, exact byte-cap staging, mounted React Native components, and simulator rendering are verified by Bun suites and live device walks."
+  ]
+}
