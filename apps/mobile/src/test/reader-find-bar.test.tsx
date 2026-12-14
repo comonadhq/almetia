@@ -4,6 +4,14 @@ mock.module("expo", () => ({
   requireNativeView: () => null,
   requireOptionalNativeModule: () => null,
 }));
+
+import {
+  describeAllReadingStates,
+  describeReadingState,
+  type MobileSurfaceTarget,
+  READING_STATUS_STATES,
+  resolveReadingSurfaceState,
+} from "../lib/reading-states";
 import {
   act,
   cleanup,
@@ -16,13 +24,6 @@ import {
   triggerMockScrollViewLayout,
   triggerMockViewLayout,
 } from "./native";
-import {
-  describeAllReadingStates,
-  describeReadingState,
-  READING_STATUS_STATES,
-  resolveReadingSurfaceState,
-  type MobileSurfaceTarget,
-} from "../lib/reading-states";
 
 const { GEIST_MOBILE_PALETTES } =
   await import("../components/reader/geist-theme");
@@ -303,6 +304,80 @@ describe("Shared mobile reading state map and mounted RN test harness [criterion
       );
       fireEvent.click(retryButton);
       expect(retriedIds).toEqual(["media-missing-1", "media-missing-1"]);
+    } finally {
+      setNativeReaderTextViewForTests(undefined);
+    }
+  });
+
+  test("[criterion:CACHE-3] bounds the native iOS image retry bar inside a scrollable container when many images are uncached", async () => {
+    const { setNativeReaderTextViewForTests } =
+      await import("../../modules/almetia-reader-text/src");
+    const { ReaderSurface } =
+      await import("../components/reader/ReaderSurface");
+    const { DEFAULT_READER_PREFERENCES } =
+      await import("../components/reader/geist-theme");
+
+    const StubNativeView = () => <div data-testid="stub-native-reader" />;
+    const retriedIds: string[] = [];
+    const missingMedia = Array.from({ length: 40 }, (_, index) => ({
+      id: `slot-${index + 1}`,
+      mediaId: `media-missing-${index + 1}`,
+      anchorOffset: 20,
+      alt: `Diagram ${index + 1}`,
+      placement: "block" as const,
+      localPath: null,
+      width: 800,
+      height: 450,
+      state: "missing" as const,
+    }));
+
+    setNativeReaderTextViewForTests(StubNativeView);
+    try {
+      render(
+        <ReaderSurface
+          documentKey="doc-native-many-retries"
+          plainText="Article with forty images"
+          blocks={[
+            {
+              id: "b1",
+              kind: "paragraph",
+              text: "Article with forty images",
+              startOffset: 0,
+              endOffset: 25,
+            },
+          ]}
+          media={missingMedia}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={null}
+          initialProgress={0}
+          preferences={DEFAULT_READER_PREFERENCES}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={() => {}}
+          onRetryMedia={(mediaId) => {
+            retriedIds.push(mediaId);
+          }}
+        />,
+      );
+
+      const retryBar = screen.getByTestId("native-reader-retry-bar");
+      expect(retryBar.getAttribute("data-scrollview")).toBe("true");
+      const maxHeight = Number(retryBar.getAttribute("data-max-height"));
+      expect(maxHeight).toBeGreaterThan(0);
+      expect(maxHeight).toBeLessThanOrEqual(160);
+      expect(retryBar.getAttribute("data-flex-grow")).toBe("0");
+      expect(retryBar.getAttribute("data-flex-shrink")).toBe("0");
+      expect(screen.getByTestId("stub-native-reader")).toBeDefined();
+
+      fireEvent.click(
+        screen.getByLabelText("Retry image download for Diagram 1"),
+      );
+      fireEvent.click(
+        screen.getByLabelText("Retry image download for Diagram 40"),
+      );
+      expect(retriedIds).toEqual(["media-missing-1", "media-missing-40"]);
     } finally {
       setNativeReaderTextViewForTests(undefined);
     }

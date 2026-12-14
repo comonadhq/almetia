@@ -30,6 +30,8 @@ import {
 } from "../../../modules/almetia-reader-text/src";
 import type { GeistMobilePalette, ReaderPreferences } from "./geist-theme";
 
+export const MAX_NATIVE_RETRY_BAR_HEIGHT = 112;
+
 export interface ReaderSurfaceProps {
   readonly documentKey?: string | undefined;
   readonly plainText: string;
@@ -377,7 +379,9 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     return (
       <View style={[styles.native, { backgroundColor: palette.background }]}>
         {onRetryMedia !== undefined && retryableNativeMedia.length > 0 ? (
-          <View
+          <ScrollView
+            testID="native-reader-retry-bar"
+            nestedScrollEnabled
             style={[
               styles.nativeRetryBar,
               {
@@ -385,6 +389,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
                 backgroundColor: palette.surface,
               },
             ]}
+            contentContainerStyle={styles.nativeRetryBarContent}
           >
             {retryableNativeMedia.map((item) => (
               <View key={item.mediaId} style={styles.nativeRetryRow}>
@@ -417,7 +422,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
                 </Pressable>
               </View>
             ))}
-          </View>
+          </ScrollView>
         ) : null}
         <NativeView
           style={[styles.native, { backgroundColor: palette.background }]}
@@ -588,7 +593,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   nativeRetryBar: {
+    maxHeight: MAX_NATIVE_RETRY_BAR_HEIGHT,
+    flexGrow: 0,
+    flexShrink: 0,
     borderBottomWidth: 1,
+  },
+  nativeRetryBarContent: {
     paddingHorizontal: 14,
     paddingVertical: 8,
     gap: 6,

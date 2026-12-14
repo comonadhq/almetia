@@ -256,6 +256,7 @@ export function ensureMobileTestDom(): void {
 
 interface NativeCommonProps {
   readonly children?: React.ReactNode;
+  readonly style?: unknown;
   readonly testID?: string;
   readonly accessibilityLabel?: string;
   readonly accessibilityHint?: string;
@@ -354,13 +355,31 @@ interface MockViewProps extends NativeCommonProps {
   }) => void;
 }
 
+function mapLayoutMetadata(style: unknown): Record<string, string> {
+  const flat = flattenStyle(style);
+  const metadata: Record<string, string> = {};
+  if (typeof flat.maxHeight === "number") {
+    metadata["data-max-height"] = String(flat.maxHeight);
+  }
+  if (typeof flat.flexGrow === "number") {
+    metadata["data-flex-grow"] = String(flat.flexGrow);
+  }
+  if (typeof flat.flexShrink === "number") {
+    metadata["data-flex-shrink"] = String(flat.flexShrink);
+  }
+  return metadata;
+}
+
 function MockView(props: MockViewProps) {
   if (props.testID !== undefined && props.onLayout !== undefined) {
     viewLayoutHandlers.set(props.testID, props.onLayout);
   }
   return React.createElement(
     "div",
-    mapAccessibilityProps(props),
+    {
+      ...mapAccessibilityProps(props),
+      ...mapLayoutMetadata(props.style),
+    },
     props.children,
   );
 }
@@ -373,8 +392,12 @@ const MockScrollView = React.forwardRef<
   { readonly scrollTo: (options: RecordedScrollToCall) => void },
   MockScrollViewProps
 >(function MockScrollView(props, ref) {
-  activeScrollViewLayoutHandler = props.onLayout;
-  activeScrollViewContentSizeHandler = props.onContentSizeChange;
+  if (props.onLayout !== undefined) {
+    activeScrollViewLayoutHandler = props.onLayout;
+  }
+  if (props.onContentSizeChange !== undefined) {
+    activeScrollViewContentSizeHandler = props.onContentSizeChange;
+  }
   React.useImperativeHandle(ref, () => ({
     scrollTo(options: RecordedScrollToCall) {
       recordedScrollCalls.push(options);
@@ -382,7 +405,11 @@ const MockScrollView = React.forwardRef<
   }));
   return React.createElement(
     "div",
-    mapAccessibilityProps(props),
+    {
+      ...mapAccessibilityProps(props),
+      ...mapLayoutMetadata(props.style),
+      "data-scrollview": "true",
+    },
     props.children,
   );
 });
