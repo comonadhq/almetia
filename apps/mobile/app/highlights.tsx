@@ -131,23 +131,29 @@ export default function MobileHighlightsScreen() {
     view.items.some((item) => item.id === targetHighlightId);
 
   useEffect(() => {
+    const hydrateKey =
+      sessionUserId !== null && targetHighlightId !== null
+        ? `${sessionUserId}:${targetHighlightId}:${hydrateAttempt}`
+        : null;
     if (
       !view.authorized ||
       targetHighlightId === null ||
-      !isDefaultUnfilteredView ||
       hasTargetInView ||
-      sessionUserId === null
+      sessionUserId === null ||
+      hydrateKey === null
     ) {
       setHydratingTarget(false);
-      if (hasTargetInView || !isDefaultUnfilteredView) {
-        setTargetNotFound(false);
-      }
       if (hasTargetInView) {
+        setTargetNotFound(false);
         listRef.current?.scrollToOffset({ offset: 0, animated: false });
       }
       return;
     }
-    const hydrateKey = `${sessionUserId}:${targetHighlightId}:${hydrateAttempt}`;
+    if (!isDefaultUnfilteredView) {
+      setTargetNotFound(false);
+      setHydratingTarget(pendingHydrateKeyRef.current === hydrateKey);
+      return;
+    }
     if (completedHydrateKeyRef.current === hydrateKey) {
       const liveUnfiltered = readVerifiedMobileHighlightsView({
         sessionUserId,

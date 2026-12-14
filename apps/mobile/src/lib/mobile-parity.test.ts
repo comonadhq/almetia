@@ -808,6 +808,11 @@ await act(async () => { await Promise.resolve(); await Promise.resolve(); });
 await act(async () => {
   fireEvent.click(screen.getByText("Documents"));
 });
+const onDocumentsFilter = {
+  loading: screen.queryByText("Loading Highlight...") !== null,
+  retry: screen.queryByText("Retry sync") !== null,
+  syncCalls,
+};
 await act(async () => {
   fireEvent.click(screen.getByText("All"));
 });
@@ -821,6 +826,11 @@ const filterInput = screen.getByLabelText("Filter Highlights");
 await act(async () => {
   fireEvent.change(filterInput, { target: { value: "needle" } });
 });
+const withQueryActive = {
+  loading: screen.queryByText("Loading Highlight...") !== null,
+  retry: screen.queryByText("Retry sync") !== null,
+  syncCalls,
+};
 await act(async () => {
   fireEvent.change(filterInput, { target: { value: "" } });
 });
@@ -860,7 +870,7 @@ const afterDelete = {
   retry: screen.queryByText("Retry sync") !== null,
 };
 
-console.log(JSON.stringify({ afterFilterToggle, afterQueryClear, afterSyncLoaded, afterDelete }));
+console.log(JSON.stringify({ onDocumentsFilter, afterFilterToggle, withQueryActive, afterQueryClear, afterSyncLoaded, afterDelete }));
 `;
     const proc = Bun.spawnSync({
       cmd: [process.execPath, "-e", script],
@@ -873,7 +883,17 @@ console.log(JSON.stringify({ afterFilterToggle, afterQueryClear, afterSyncLoaded
     }
     const out = z
       .object({
+        onDocumentsFilter: z.object({
+          loading: z.boolean(),
+          retry: z.boolean(),
+          syncCalls: z.number(),
+        }),
         afterFilterToggle: z.object({
+          loading: z.boolean(),
+          retry: z.boolean(),
+          syncCalls: z.number(),
+        }),
+        withQueryActive: z.object({
           loading: z.boolean(),
           retry: z.boolean(),
           syncCalls: z.number(),
@@ -895,7 +915,17 @@ console.log(JSON.stringify({ afterFilterToggle, afterQueryClear, afterSyncLoaded
         }),
       })
       .parse(JSON.parse(proc.stdout.toString().trim()));
+    expect(out.onDocumentsFilter).toEqual({
+      loading: true,
+      retry: false,
+      syncCalls: 1,
+    });
     expect(out.afterFilterToggle).toEqual({
+      loading: true,
+      retry: false,
+      syncCalls: 1,
+    });
+    expect(out.withQueryActive).toEqual({
       loading: true,
       retry: false,
       syncCalls: 1,
