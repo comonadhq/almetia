@@ -386,4 +386,86 @@ describe("DocumentRow, NativeContextMenu, and revision-bound UndoToast [criterio
 
     store.close();
   });
+
+  test("[criterion:ROW-1] rejects stale Undo when newer triage returns to the same status (Archived -> Later -> Inbox -> Later)", async () => {
+    const store = await createSeededStore();
+    try {
+      const archived = queueMobileDocumentTriage({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+        readingStatus: "archived",
+      });
+      expect(archived.kind).toBe("ok");
+
+      const beforeFirstLater = findVerifiedOverlayDocumentById({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+      });
+      expect(beforeFirstLater?.reading_status).toBe("archived");
+      if (beforeFirstLater === null) throw new Error("Expected doc");
+
+      const firstLater = queueMobileDocumentTriage({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+        readingStatus: "later",
+      });
+      expect(firstLater.kind).toBe("ok");
+      if (firstLater.kind !== "ok") throw new Error("Expected ok");
+
+      const firstUndoEntry = createTriageUndoEntry({
+        document: beforeFirstLater,
+        label: "Moved to Later",
+        appliedReadingStatus: "later",
+        appliedClientOpId: firstLater.clientOpId,
+        nowMs: 1000,
+        ttlMs: 5000,
+      });
+      expect(firstUndoEntry).not.toBeNull();
+      if (firstUndoEntry === null) throw new Error("Expected undo entry");
+
+      const backToInbox = queueMobileDocumentTriage({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+        readingStatus: "inbox",
+      });
+      expect(backToInbox.kind).toBe("ok");
+
+      const secondLater = queueMobileDocumentTriage({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+        readingStatus: "later",
+      });
+      expect(secondLater.kind).toBe("ok");
+
+      const currentDoc = findVerifiedOverlayDocumentById({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+      });
+      expect(currentDoc?.reading_status).toBe("later");
+
+      const staleUndoResult = executeRevisionBoundUndo({
+        entry: firstUndoEntry,
+        currentDoc,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        nowMs: 2000,
+      });
+      expect(staleUndoResult).toEqual({ ok: false, reason: "newer_triage" });
+
+      const afterStaleUndo = findVerifiedOverlayDocumentById({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_ID,
+      });
+      expect(afterStaleUndo?.reading_status).toBe("later");
+    } finally {
+      store.close();
+    }
+  });
 });

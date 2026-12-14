@@ -1,6 +1,7 @@
 import {
   type BrainState,
   BrainStateSchema,
+  DocumentTriageSyncOpSchema,
   type TriageState,
   TriageStateSchema,
 } from "@almetia/schemas";
@@ -12,7 +13,10 @@ import {
   queueMobileDocumentTriage,
   readVerifiedMobileLibraryView,
 } from "@/lib/mobile-parity";
-import { applyReading } from "@/lib/mobile-space-view";
+import {
+  applyReading,
+  resolveAuthorizedMobileSpaceId,
+} from "@/lib/mobile-space-view";
 import { useMobileTheme } from "@/theme/theme-context";
 
 export const DEFAULT_UNDO_TOAST_TTL_MS = 5000;
@@ -25,6 +29,7 @@ export interface TriageUndoEntry {
   readonly previousBrainStatus: BrainState;
   readonly appliedReadingStatus: TriageState;
   readonly appliedBrainStatus: BrainState;
+  readonly appliedClientOpId?: string | undefined;
   readonly baseSyncSeq: number;
   readonly baseUpdatedAt: string;
   readonly createdAtMs: number;
@@ -79,6 +84,36 @@ export function findVerifiedOverlayDocumentById(params: {
   );
 }
 
+export function findLatestQueuedDocumentTriageOpId(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly documentId: string;
+}): string | null {
+  const store = params.getStore();
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: () => store,
+  });
+  if (spaceId === null) {
+    return null;
+  }
+  let latestOpId: string | null = null;
+  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    if (item.kind !== "document.triage") continue;
+    try {
+      const parsed = DocumentTriageSyncOpSchema.safeParse(
+        JSON.parse(item.payload_json),
+      );
+      if (parsed.success && parsed.data.documentId === params.documentId) {
+        latestOpId = item.client_op_id ?? item.id;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return latestOpId;
+}
+
 export function createTriageUndoEntry(params: {
   readonly document: Pick<
     LocalDocumentRow,
@@ -87,6 +122,7 @@ export function createTriageUndoEntry(params: {
   readonly label: string;
   readonly appliedReadingStatus?: TriageState;
   readonly appliedBrainStatus?: BrainState;
+  readonly appliedClientOpId?: string | undefined;
   readonly nowMs?: number;
   readonly ttlMs?: number;
 }): TriageUndoEntry | null {
@@ -109,6 +145,9 @@ export function createTriageUndoEntry(params: {
     previousBrainStatus: previousBrain.data,
     appliedReadingStatus: params.appliedReadingStatus ?? previousReading.data,
     appliedBrainStatus: params.appliedBrainStatus ?? previousBrain.data,
+    ...(params.appliedClientOpId !== undefined
+      ? { appliedClientOpId: params.appliedClientOpId }
+      : {}),
     baseSyncSeq: params.document.sync_seq,
     baseUpdatedAt: params.document.updated_at,
     createdAtMs: nowMs,
@@ -123,6 +162,7 @@ export function canApplyRevisionBoundUndo(
     "reading_status" | "brain_status" | "sync_seq" | "updated_at"
   > | null,
   nowMs: number = Date.now(),
+  latestQueuedTriageOpId?: string | null,
 ): UndoGuardResult {
   if (nowMs >= entry.expiresAtMs) {
     return { ok: false, reason: "expired" };
@@ -135,6 +175,13 @@ export function canApplyRevisionBoundUndo(
     currentDoc.updated_at !== entry.baseUpdatedAt
   ) {
     return { ok: false, reason: "concurrent_pull" };
+  }
+  if (
+    entry.appliedClientOpId !== undefined &&
+    latestQueuedTriageOpId !== undefined &&
+    latestQueuedTriageOpId !== entry.appliedClientOpId
+  ) {
+    return { ok: false, reason: "newer_triage" };
   }
   if (
     currentDoc.reading_status !== entry.appliedReadingStatus ||
@@ -155,10 +202,19 @@ export function executeRevisionBoundUndo(params: {
   readonly getStore: () => LocalSpaceStore;
   readonly nowMs?: number;
 }): UndoExecutionResult {
+  const latestQueuedTriageOpId =
+    params.entry.appliedClientOpId !== undefined
+      ? findLatestQueuedDocumentTriageOpId({
+          sessionUserId: params.sessionUserId,
+          getStore: params.getStore,
+          documentId: params.entry.documentId,
+        })
+      : undefined;
   const guard = canApplyRevisionBoundUndo(
     params.entry,
     params.currentDoc,
     params.nowMs ?? Date.now(),
+    latestQueuedTriageOpId,
   );
   if (!guard.ok) {
     return guard;
@@ -240,6 +296,7 @@ export function useDocumentRowActions(params: {
           createTriageUndoEntry({
             document: liveDoc,
             label,
+            appliedClientOpId: queued.clientOpId,
             ...(update.readingStatus !== undefined
               ? { appliedReadingStatus: update.readingStatus }
               : {}),
