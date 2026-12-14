@@ -133,8 +133,17 @@ function isOrOperator(token: QueryToken): boolean {
   return !token.quoted && !token.negated && token.text.toLowerCase() === "or";
 }
 
-function extractAlnumWords(text: string): readonly string[] {
-  return text.match(/[\p{L}\p{N}]+/gu) ?? [];
+function extractQuotedScanTerms(text: string): readonly string[] {
+  return text
+    .trim()
+    .split(/\s+/)
+    .map((word) => word.replaceAll('"', "").replace(/^-+/, ""))
+    .filter(
+      (word) =>
+        word.length > 0 &&
+        word.toLowerCase() !== "or" &&
+        /[\p{L}\p{N}]/u.test(word),
+    );
 }
 
 export function extractQueryPhraseClauses(
@@ -151,15 +160,26 @@ export function extractQueryPhraseClauses(
     const positiveUnquotedTerms = Array.from(
       new Set(
         current
-          .filter((token) => !token.quoted && !token.negated)
-          .flatMap((token) => extractAlnumWords(token.text)),
+          .filter(
+            (token) =>
+              !token.quoted &&
+              !token.negated &&
+              /[\p{L}\p{N}]/u.test(token.text),
+          )
+          .map((token) => token.text),
       ),
     );
     const positiveScanTerms = Array.from(
       new Set(
         current
           .filter((token) => !token.negated)
-          .flatMap((token) => extractAlnumWords(token.text)),
+          .flatMap((token) =>
+            token.quoted
+              ? extractQuotedScanTerms(token.text)
+              : /[\p{L}\p{N}]/u.test(token.text)
+                ? [token.text]
+                : [],
+          ),
       ),
     );
     const negatedTerms: LibraryNegatedTerm[] = [];

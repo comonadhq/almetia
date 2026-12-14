@@ -2310,6 +2310,65 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     }
   });
 
+  test("preserves compound tokens like hostnames, versions, emails, and paths in Document body search without false splits", async () => {
+    const compoundDoc = await insertDocument(db, spaceId, {
+      title: "Compound Body Essay",
+    });
+    const compoundBody =
+      "Deploy node.js via github.com release v9.8.7 contact zed@zorbmail.com under /opt/zorbpath on zorbhost.example.com.";
+    await insertSnapshot(db, spaceId, compoundDoc, compoundBody);
+    await insertChunk(db, spaceId, {
+      documentId: compoundDoc,
+      chunkIndex: 0,
+      content: compoundBody,
+    });
+
+    const decoyDoc = await insertDocument(db, spaceId, {
+      title: "Split Node JS Decoy",
+    });
+    const decoyBody =
+      "This node runs plain algorithms.\n\nA distant js helper runs separately.";
+    await insertSnapshot(db, spaceId, decoyDoc, decoyBody);
+    await insertChunk(db, spaceId, {
+      documentId: decoyDoc,
+      chunkIndex: 0,
+      content: "This node runs plain algorithms.",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: decoyDoc,
+      chunkIndex: 1,
+      content: "A distant js helper runs separately.",
+    });
+
+    try {
+      for (const token of [
+        "node.js",
+        "github.com",
+        "v9.8.7",
+        "zed@zorbmail.com",
+        "/opt/zorbpath",
+        "zorbhost.example.com",
+      ]) {
+        const res = await searchOk(db, {
+          ...request(token),
+          mode: "lexical",
+          types: ["document"],
+        });
+        expect(idsOf(res, "document")).toEqual([compoundDoc]);
+        expect(hitById(res, compoundDoc).matchedIn).toEqual(["body"]);
+      }
+
+      const quotedCompound = await searchOk(db, {
+        ...request('"deploy node.js via"'),
+        mode: "lexical",
+        types: ["document"],
+      });
+      expect(idsOf(quotedCompound, "document")).toEqual([compoundDoc]);
+    } finally {
+      await db.client`delete from public.documents where id in (${compoundDoc}::uuid, ${decoyDoc}::uuid)`;
+    }
+  });
+
   test("degrades cleanly to lexical mode when query embedding times out", async () => {
     for (const behavior of ["hang", "hang-promise"] as const) {
       const ai = recordingAi(behavior);
