@@ -689,17 +689,19 @@ test("[criterion:CAP-1] persists edited payload with durable key across crash be
     text: "Spaced repetition builds durable memory",
   });
 
-  const beforeCrash = createShareIntentGuard<{
+  interface TextShareDraft {
     readonly kind: "text";
     readonly rawText: string;
     readonly title: string;
     readonly note: string;
     readonly sourceUrl: string | null;
     readonly projectId: string | null;
-  }>(storage);
+  }
 
-  const editedDraft = {
-    kind: "text" as const,
+  const beforeCrash = createShareIntentGuard<TextShareDraft>(storage);
+
+  const editedDraft: TextShareDraft = {
+    kind: "text",
     rawText: "Spaced repetition builds durable memory",
     title: "Custom Edited Title",
     note: "My edited annotation",
@@ -713,9 +715,9 @@ test("[criterion:CAP-1] persists edited payload with durable key across crash be
     payload: editedDraft,
   });
 
-  const afterRestart = createShareIntentGuard<typeof editedDraft>(storage);
-  const uneditedHydrated = {
-    kind: "text" as const,
+  const afterRestart = createShareIntentGuard<TextShareDraft>(storage);
+  const uneditedHydrated: TextShareDraft = {
+    kind: "text",
     rawText: "Spaced repetition builds durable memory",
     title: "",
     note: "",
@@ -735,8 +737,8 @@ test("[criterion:CAP-1] persists edited payload with durable key across crash be
   });
   afterRestart.finishSubmit("succeeded");
 
-  const reSharedDifferent = createShareIntentGuard<typeof editedDraft>(storage);
-  const secondEditedDraft = {
+  const reSharedDifferent = createShareIntentGuard<TextShareDraft>(storage);
+  const secondEditedDraft: TextShareDraft = {
     ...editedDraft,
     title: "Second Title",
     note: "Different annotation in same Project",
@@ -754,7 +756,7 @@ test("[criterion:CAP-1] persists edited payload with durable key across crash be
   });
   reSharedDifferent.finishSubmit("succeeded");
 
-  const exactReplay = createShareIntentGuard<typeof editedDraft>(storage);
+  const exactReplay = createShareIntentGuard<TextShareDraft>(storage);
   const replayed = exactReplay.beginSubmit(fp, mint, editedDraft, SPACE_A);
   expect(replayed).toEqual({
     ok: true,
