@@ -260,7 +260,7 @@ export default function MobileNoteDetailScreen() {
         switch (result.kind) {
           case "loaded":
             completedHydrateKeyRef.current = hydrateKey;
-            loadDetail(true, routeId);
+            loadDetail(false, routeId);
             break;
           case "not_found":
             completedHydrateKeyRef.current = hydrateKey;

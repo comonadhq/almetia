@@ -1561,4 +1561,105 @@ console.log(JSON.stringify(result));
       hasRetry: true,
     });
   });
+
+  test("[criterion:SRCH-1] preserves unsaved Note edits made after early arrival when hydration sync finishes", () => {
+    const script = `
+import { mock } from "bun:test";
+import React from "react";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const USER_ID = "user-note-edit-probe";
+const NOTE_ID = "99999999-9999-4999-8999-999999999998";
+
+const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+
+let finishSync = null;
+const router = { replace: () => {} };
+const authVal = { session: { user: { id: USER_ID } }, userEmail: null };
+const themeVal = {
+  tokens: {
+    colors: {
+      background: "#fff", surface: "#fff", surfaceRaised: "#eee",
+      border: "#ccc", text: "#000", textMuted: "#666", textFaint: "#999",
+      accent: "#00f", onAccent: "#fff",
+    },
+    radii: { small: 4, medium: 8 },
+  },
+};
+
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children,
+  Stack: { Screen: () => null },
+  useFocusEffect: () => {},
+  useLocalSearchParams: () => ({ id: NOTE_ID }),
+  useRouter: () => router,
+}));
+mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
+mock.module("@/components/markdown/MobileMarkdownContent", () => ({ MobileMarkdownContent: () => null }));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));
+
+const { notifyMobileSpaceViewChange } = await import("./src/lib/mobile-space-view");
+
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => {
+    store.applyDelta({
+      cursorXid: 1, cursorSeq: 1, hasMore: false,
+      documents: [], snapshots: [], highlights: [], recallCards: [],
+      notes: [{
+        id: NOTE_ID, spaceId: SPACE_ID, title: "Stored Title", slug: "stored-title",
+        bodyMarkdown: "Body", syncSeq: 1, syncXid: 1,
+        updatedAt: "2026-12-14T12:00:00.000Z", deletedAt: null,
+      }],
+      projects: [], projectItems: [], captureEvents: [],
+      learningEnrolments: [], reviewEvents: [],
+    });
+    notifyMobileSpaceViewChange();
+    await new Promise((r) => { finishSync = r; });
+  },
+}));
+
+const { act, fireEvent, render, screen } = await import("./src/test/native");
+const { default: MobileNoteDetailScreen } = await import("./app/notes/[id]");
+
+render(React.createElement(MobileNoteDetailScreen));
+await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+const titleInput = screen.getByLabelText("Note title");
+await act(async () => {
+  fireEvent.change(titleInput, { target: { value: "Unsaved Edited Title" } });
+});
+const beforeFinish = titleInput.value;
+
+finishSync?.();
+await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+const afterFinish = screen.getByLabelText("Note title").value;
+
+console.log(JSON.stringify({ beforeFinish, afterFinish }));
+`;
+    const proc = Bun.spawnSync({
+      cmd: [process.execPath, "-e", script],
+      cwd: join(import.meta.dir, "../.."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(proc.stderr.toString());
+    }
+    const out = z
+      .object({
+        beforeFinish: z.string(),
+        afterFinish: z.string(),
+      })
+      .parse(JSON.parse(proc.stdout.toString().trim()));
+    expect(out).toEqual({
+      beforeFinish: "Unsaved Edited Title",
+      afterFinish: "Unsaved Edited Title",
+    });
+  });
 });
