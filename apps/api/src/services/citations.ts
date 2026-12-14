@@ -7,6 +7,7 @@ import {
   projects,
 } from "@almetia/db";
 import {
+  type ApiScope,
   buildDocumentCitation,
   buildHighlightCitation,
   buildNoteCitation,
@@ -44,10 +45,15 @@ function addToMapSet(
   }
 }
 
+export interface CitationScopeOptions {
+  readonly allowedScopes?: ReadonlySet<ApiScope> | undefined;
+}
+
 export async function resolveVisibleCitations(
   tx: AlmetiaDb,
   spaceId: string,
   request: CitationLookupRequest,
+  options?: CitationScopeOptions,
 ): Promise<ResolvedCitations> {
   const requestedDocIds = Array.from(new Set(request.documentIds ?? []));
   const requestedHighlightIds = Array.from(new Set(request.highlightIds ?? []));
@@ -66,12 +72,24 @@ export async function resolveVisibleCitations(
     };
   }
 
+  const allowedScopes = options?.allowedScopes;
+  const canReadProjects =
+    allowedScopes === undefined || allowedScopes.has("projects:read");
+  const canReadDocuments =
+    allowedScopes === undefined || allowedScopes.has("documents:read");
+  const canReadHighlights =
+    allowedScopes === undefined || allowedScopes.has("highlights:read");
+  const canReadNotes =
+    allowedScopes === undefined || allowedScopes.has("brain:read");
+
   const [visibleProjectRows, highlightRows, noteRows] = await Promise.all([
-    tx
-      .select({ id: projects.id })
-      .from(projects)
-      .where(and(eq(projects.spaceId, spaceId), isNull(projects.deletedAt))),
-    requestedHighlightIds.length > 0
+    canReadProjects
+      ? tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.spaceId, spaceId), isNull(projects.deletedAt)))
+      : Promise.resolve([]),
+    canReadHighlights && requestedHighlightIds.length > 0
       ? tx
           .select({
             id: highlights.id,
@@ -95,7 +113,7 @@ export async function resolveVisibleCitations(
             ),
           )
       : Promise.resolve([]),
-    requestedNoteIds.length > 0
+    canReadNotes && requestedNoteIds.length > 0
       ? tx
           .select({
             id: notes.id,
@@ -145,7 +163,7 @@ export async function resolveVisibleCitations(
         : undefined;
 
   const [documentRows, membershipRows] = await Promise.all([
-    uniqueDocIds.length > 0
+    canReadDocuments && uniqueDocIds.length > 0
       ? tx
           .select({
             id: documents.id,

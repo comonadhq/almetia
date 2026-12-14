@@ -3,8 +3,11 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
+import { AiError, AiService } from "@almetia/domain-ai";
 import { createInMemoryJobTransport } from "@almetia/jobs";
+import { LibrarySearchOutputSchema } from "@almetia/schemas";
 import { eq } from "drizzle-orm";
+import { Effect, Layer } from "effect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "./app";
@@ -268,6 +271,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/learning/bulk-pause-project",
       "/learning/enrolment",
       "/learning/enrolments",
+      "/library/search",
       "/media/finalize",
       "/media/resolve",
       "/media/uploads",
@@ -4129,6 +4133,596 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       expect(mcpCleared.result.structuredContent.cleared).toBe(false);
     } finally {
       await spaceDb.client`delete from auth.users where id in (${userOwner}, ${userOther})`;
+    }
+  });
+
+  test("exposes library.search across REST, MCP, and OpenAPI with narrow-PAT citations, auth-first cursors, and AI fallback", async () => {
+    const userId = randomUUID();
+    const otherUserId = randomUUID();
+    const portalBaseUrl = "https://app.almetia.test";
+    const failingAiLayer = Layer.succeed(AiService, {
+      enrichDocument: () =>
+        Effect.fail(new AiError({ operation: "enrich", message: "offline" })),
+      embedTexts: () =>
+        Effect.fail(new AiError({ operation: "embed", message: "offline" })),
+      draftRecallCard: () =>
+        Effect.fail(
+          new AiError({ operation: "draft_card", message: "offline" }),
+        ),
+      askGhostreader: () =>
+        Effect.fail(
+          new AiError({ operation: "ghostreader", message: "offline" }),
+        ),
+    });
+
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values
+        (${userId}, ${`lib-search-${userId}@almetia.test`}),
+        (${otherUserId}, ${`lib-search-${otherUserId}@almetia.test`})
+    `;
+
+    try {
+      const [ownerSpaceRow] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, userId));
+      if (ownerSpaceRow === undefined) {
+        throw new Error("Expected Space for library search test user");
+      }
+      const ownerSpaceId = ownerSpaceRow.id;
+      const jwtOwner = await signUserJwt(userId);
+
+      const app = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: createInMemoryJobTransport(),
+        portalBaseUrl,
+      });
+      const degradedApp = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: createInMemoryJobTransport(),
+        portalBaseUrl,
+        aiLayer: failingAiLayer,
+      });
+
+      const createProject = async (name: string) => {
+        const resp = await app.request("/v1/projects", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwtOwner}`,
+          },
+          body: JSON.stringify({ name }),
+        });
+        expect(resp.status).toBe(200);
+        return z
+          .object({ project: z.object({ id: z.uuid() }) })
+          .parse(await resp.json()).project.id;
+      };
+
+      const projectA = await createProject("Project Alpha");
+      const projectB = await createProject("Project Beta");
+
+      const docAId = randomUUID();
+      const docBId = randomUUID();
+      const hlAId = randomUUID();
+      const noteAId = randomUUID();
+
+      await spaceDb.client`
+        insert into public.documents (id, space_id, kind, title, author, canonical_url, reading_status, brain_status, fetch_status)
+        values
+          (${docAId}, ${ownerSpaceId}, 'web', 'Astrolabe Navigation Primer', 'Hypatia', 'https://example.test/astrolabe', 'inbox', 'none', 'ready'),
+          (${docBId}, ${ownerSpaceId}, 'web', 'Chronometer Manual', 'Harrison', 'https://example.test/chronometer', 'archived', 'evergreen', 'ready')
+      `;
+      await spaceDb.client`
+        insert into public.document_snapshots (space_id, document_id, markdown_content, extracted_with, content_hash)
+        values
+          (${ownerSpaceId}, ${docAId}, 'Astrolabe calibration relies on celestial zenith tables.', 'test', 'hash-a'),
+          (${ownerSpaceId}, ${docBId}, 'Astrolabe gears align the chronometer escapement.', 'test', 'hash-b')
+      `;
+      await spaceDb.client`
+        insert into public.chunks (space_id, document_id, chunk_index, content)
+        values
+          (${ownerSpaceId}, ${docAId}, 0, 'Astrolabe calibration relies on celestial zenith tables.'),
+          (${ownerSpaceId}, ${docBId}, 0, 'Astrolabe gears align the chronometer escapement.')
+      `;
+      await spaceDb.client`
+        insert into public.highlights (id, space_id, document_id, text, note, content_hash)
+        values
+          (${hlAId}, ${ownerSpaceId}, ${docAId}, 'Celestial zenith sighting with an astrolabe.', 'Primary sighting rule', ${`hash-${hlAId}`})
+      `;
+      await spaceDb.client`
+        insert into public.chunks (space_id, document_id, highlight_id, chunk_index, content)
+        values
+          (${ownerSpaceId}, ${docAId}, ${hlAId}, 0, 'Celestial zenith sighting with an astrolabe.')
+      `;
+      await spaceDb.client`
+        insert into public.notes (id, space_id, title, slug, body_markdown)
+        values
+          (${noteAId}, ${ownerSpaceId}, 'Astrolabe Field Synthesis', 'astrolabe-field-synthesis', 'Cross-bearing notes on astrolabe sighting.')
+      `;
+      await spaceDb.client`
+        insert into public.chunks (space_id, note_id, chunk_index, content)
+        values
+          (${ownerSpaceId}, ${noteAId}, 0, 'Astrolabe Field Synthesis Cross-bearing notes on astrolabe sighting.')
+      `;
+      await spaceDb.client`
+        insert into public.project_items (space_id, project_id, document_id)
+        values
+          (${ownerSpaceId}, ${projectA}, ${docAId}),
+          (${ownerSpaceId}, ${projectB}, ${docBId})
+      `;
+      await spaceDb.client`
+        insert into public.project_items (space_id, project_id, note_id)
+        values (${ownerSpaceId}, ${projectA}, ${noteAId})
+      `;
+
+      const openapiResp = await app.request("/v1/openapi.json");
+      expect(openapiResp.status).toBe(200);
+      const openapiDoc = z
+        .object({
+          paths: z.record(
+            z.string(),
+            z.record(z.string(), z.record(z.string(), z.unknown())),
+          ),
+        })
+        .parse(await openapiResp.json());
+      const searchOp = openapiDoc.paths["/library/search"]?.get;
+      expect(searchOp).toBeDefined();
+      expect(Array.isArray(searchOp?.parameters)).toBe(true);
+      expect(searchOp?.["x-almetia-examples"]).toBeDefined();
+
+      const restComma = await app.request(
+        `/v1/library/search?query=astrolabe&types=document,note&projectIds=${projectA}&limit=10`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(restComma.status).toBe(200);
+      const commaParsed = LibrarySearchOutputSchema.parse(
+        await restComma.json(),
+      );
+      expect(commaParsed.effectiveMode).toBe("hybrid");
+      expect(commaParsed.hits.map((hit) => hit.id).sort()).toEqual(
+        [docAId, noteAId].sort(),
+      );
+      const docHit = commaParsed.hits.find((hit) => hit.id === docAId);
+      expect(docHit?.appUrl).toBe(`${portalBaseUrl}/documents/${docAId}`);
+      expect(docHit?.citation.projectIds).toEqual([projectA]);
+      const noteHit = commaParsed.hits.find((hit) => hit.id === noteAId);
+      expect(noteHit?.appUrl).toBe(`${portalBaseUrl}/notes/${noteAId}`);
+
+      const restRepeated = await app.request(
+        `/v1/library/search?query=astrolabe&types=document&types=highlight&readingStatuses=inbox&readingStatuses=archived&limit=1`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(restRepeated.status).toBe(200);
+      const page1 = LibrarySearchOutputSchema.parse(await restRepeated.json());
+      expect(page1.hits).toHaveLength(1);
+      expect(page1.nextCursor).not.toBeNull();
+      const hybridCursor = page1.nextCursor ?? "";
+
+      const degradedModeShift = await degradedApp.request(
+        `/v1/library/search?query=astrolabe&types=document&types=highlight&readingStatuses=inbox&readingStatuses=archived&limit=1&cursor=${encodeURIComponent(hybridCursor)}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(degradedModeShift.status).toBe(400);
+
+      const degradedFresh = await degradedApp.request(
+        "/v1/library/search?query=astrolabe&limit=10",
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(degradedFresh.status).toBe(200);
+      const degradedBody = LibrarySearchOutputSchema.parse(
+        await degradedFresh.json(),
+      );
+      expect(degradedBody.requestedMode).toBe("hybrid");
+      expect(degradedBody.effectiveMode).toBe("lexical");
+      expect(degradedBody.hits.length).toBeGreaterThanOrEqual(3);
+
+      const mcpDegradedCursor = await degradedApp.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 501,
+          method: "tools/call",
+          params: {
+            name: "library_search",
+            arguments: {
+              query: "astrolabe",
+              types: ["document", "highlight"],
+              readingStatuses: ["inbox", "archived"],
+              limit: 1,
+              cursor: hybridCursor,
+            },
+          },
+        }),
+      });
+      expect(mcpDegradedCursor.status).toBe(200);
+      const mcpDegradedRpc = z
+        .object({
+          result: z.object({
+            isError: z.literal(true),
+            content: z.array(z.object({ text: z.string() })).min(1),
+          }),
+        })
+        .parse(await mcpDegradedCursor.json());
+      expect(mcpDegradedRpc.result.content[0]?.text).toContain("-32602");
+      expect(mcpDegradedRpc.result.content[0]?.text).toContain("mode_mismatch");
+
+      const mcpOk = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtOwner}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 502,
+          method: "tools/call",
+          params: {
+            name: "library_search",
+            arguments: {
+              query: "astrolabe",
+              projectIds: [projectA],
+              limit: 10,
+            },
+          },
+        }),
+      });
+      expect(mcpOk.status).toBe(200);
+      const mcpStructured = z
+        .object({
+          result: z.object({
+            structuredContent: LibrarySearchOutputSchema,
+          }),
+        })
+        .parse(await mcpOk.json()).result.structuredContent;
+      expect(mcpStructured.hits.map((hit) => hit.id).sort()).toEqual(
+        [docAId, hlAId, noteAId].sort(),
+      );
+
+      const patDocsOnly = `alm_pat_docs_only_${randomUUID().replaceAll("-", "")}`;
+      const patHlSource = `alm_pat_hl_src_${randomUUID().replaceAll("-", "")}`;
+      const patSourceOnly = `alm_pat_src_only_${randomUUID().replaceAll("-", "")}`;
+      const patRevoked = `alm_pat_revoked_${randomUUID().replaceAll("-", "")}`;
+      await spaceDb.client`
+        insert into private.api_tokens (space_id, name, token_hash, scopes, revoked_at)
+        values
+          (${ownerSpaceId}, 'docs-only', ${sha256Hex(patDocsOnly)}, ${["documents:read"]}, null),
+          (${ownerSpaceId}, 'hl-source', ${sha256Hex(patHlSource)}, ${["highlights:read", "source:read"]}, null),
+          (${ownerSpaceId}, 'source-only', ${sha256Hex(patSourceOnly)}, ${["source:read"]}, null),
+          (${ownerSpaceId}, 'revoked-pat', ${sha256Hex(patRevoked)}, ${["documents:read"]}, now())
+      `;
+
+      const docsOnlyRes = await app.request(
+        "/v1/library/search?query=zenith&limit=10",
+        { headers: { authorization: `Bearer ${patDocsOnly}` } },
+      );
+      expect(docsOnlyRes.status).toBe(200);
+      expect(
+        LibrarySearchOutputSchema.parse(await docsOnlyRes.json()).hits,
+      ).toEqual([]);
+
+      const docsOnlyTitle = await app.request(
+        "/v1/library/search?query=astrolabe&limit=10",
+        { headers: { authorization: `Bearer ${patDocsOnly}` } },
+      );
+      expect(docsOnlyTitle.status).toBe(200);
+      const docsOnlyBody = LibrarySearchOutputSchema.parse(
+        await docsOnlyTitle.json(),
+      );
+      expect(docsOnlyBody.hits.map((hit) => hit.id)).toEqual([docAId]);
+      expect(docsOnlyBody.hits[0]?.snippetMasked).toBe(true);
+      expect(docsOnlyBody.hits[0]?.citation.projectIds).toEqual([]);
+
+      const missingProjectsScope = await app.request(
+        `/v1/library/search?query=astrolabe&projectIds=${projectA}`,
+        { headers: { authorization: `Bearer ${patDocsOnly}` } },
+      );
+      expect(missingProjectsScope.status).toBe(403);
+
+      const hlSourceRes = await app.request(
+        "/v1/library/search?query=astrolabe&limit=10",
+        { headers: { authorization: `Bearer ${patHlSource}` } },
+      );
+      expect(hlSourceRes.status).toBe(200);
+      const hlSourceBody = LibrarySearchOutputSchema.parse(
+        await hlSourceRes.json(),
+      );
+      expect(hlSourceBody.hits.map((hit) => hit.kind)).toEqual(["highlight"]);
+      const hlOnlyHit = hlSourceBody.hits[0];
+      expect(hlOnlyHit?.kind).toBe("highlight");
+      if (hlOnlyHit?.kind === "highlight") {
+        expect(hlOnlyHit.citation.documentId).toBeNull();
+        expect(hlOnlyHit.citation.documentTitle).toBeNull();
+        expect(hlOnlyHit.citation.projectIds).toEqual([]);
+        expect(hlOnlyHit.appUrl).toBe(
+          `${portalBaseUrl}/highlights?edit=${encodeURIComponent(hlAId)}`,
+        );
+      }
+
+      const sourceOnlyRest = await app.request(
+        "/v1/library/search?query=astrolabe",
+        { headers: { authorization: `Bearer ${patSourceOnly}` } },
+      );
+      expect(sourceOnlyRest.status).toBe(403);
+
+      const sourceOnlyMcpList = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${patSourceOnly}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 503, method: "tools/list" }),
+      });
+      expect(sourceOnlyMcpList.status).toBe(200);
+      const sourceOnlyTools = z
+        .object({
+          result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+        })
+        .parse(await sourceOnlyMcpList.json())
+        .result.tools.map((tool) => tool.name);
+      expect(sourceOnlyTools).not.toContain("library_search");
+
+      const revokedPatCursor = await app.request(
+        `/v1/library/search?query=astrolabe&cursor=${encodeURIComponent(hybridCursor)}`,
+        { headers: { authorization: `Bearer ${patRevoked}` } },
+      );
+      expect(revokedPatCursor.status).toBe(401);
+
+      const grantToken = `alm_pat_grant_${randomUUID().replaceAll("-", "")}`;
+      const [grantTokenRow] = await spaceDb.client<{ id: string }[]>`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${ownerSpaceId}, 'search-grant-token', ${sha256Hex(grantToken)}, ${["documents:read", "projects:read"]})
+        returning id
+      `;
+      if (grantTokenRow === undefined) {
+        throw new Error("Expected api_tokens row for grant test");
+      }
+      const grantResp = await app.request("/v1/grants", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({
+          label: "Search grant",
+          projectIds: [projectA],
+          operations: ["documents:read", "projects:read"],
+          expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+          credential: { kind: "pat", apiTokenId: grantTokenRow.id },
+        }),
+      });
+      expect(grantResp.status).toBe(200);
+      const grantData = z
+        .object({ id: z.uuid() })
+        .parse(await grantResp.json());
+
+      const ungrantedProjectFilter = await app.request(
+        `/v1/library/search?query=astrolabe&projectIds=${projectB}`,
+        { headers: { authorization: `Bearer ${grantToken}` } },
+      );
+      expect(ungrantedProjectFilter.status).toBe(200);
+      expect(
+        LibrarySearchOutputSchema.parse(await ungrantedProjectFilter.json())
+          .hits,
+      ).toEqual([]);
+
+      const revokeResp = await app.request("/v1/grants/revoke", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ id: grantData.id }),
+      });
+      expect(revokeResp.status).toBe(200);
+
+      const revokedGrantCursor = await app.request(
+        `/v1/library/search?query=astrolabe&cursor=${encodeURIComponent(hybridCursor)}`,
+        { headers: { authorization: `Bearer ${grantToken}` } },
+      );
+      expect(revokedGrantCursor.status).toBe(403);
+    } finally {
+      await spaceDb.client`delete from auth.users where id in (${userId}, ${otherUserId})`;
+    }
+  });
+
+  test("highlights.list and notes.list delegate non-empty queries to searchLibrary with ranked cursors and filters [control:library-search-list-subset]", async () => {
+    const userId = randomUUID();
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}, ${`list-delegate-${userId}@almetia.test`})
+    `;
+
+    try {
+      const [ownerSpaceRow] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, userId));
+      if (ownerSpaceRow === undefined) {
+        throw new Error("Expected Space for list delegation test");
+      }
+      const ownerSpaceId = ownerSpaceRow.id;
+      const jwtOwner = await signUserJwt(userId);
+      const app = createApiApp({
+        spaceDb,
+        jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+        jobTransport: createInMemoryJobTransport(),
+      });
+
+      const projResp = await app.request("/v1/projects", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtOwner}`,
+        },
+        body: JSON.stringify({ name: "List Project" }),
+      });
+      expect(projResp.status).toBe(200);
+      const projectId = z
+        .object({ project: z.object({ id: z.uuid() }) })
+        .parse(await projResp.json()).project.id;
+
+      const docId = randomUUID();
+      await spaceDb.client`
+        insert into public.documents (id, space_id, kind, title, author, reading_status, brain_status, fetch_status)
+        values (${docId}, ${ownerSpaceId}, 'web', 'Archimedes Lever Treatise', 'Archimedes', 'inbox', 'none', 'ready')
+      `;
+      await spaceDb.client`
+        insert into public.project_items (space_id, project_id, document_id)
+        values (${ownerSpaceId}, ${projectId}, ${docId})
+      `;
+
+      const tiedHighlightIds: string[] = [];
+      for (let i = 0; i < 105; i += 1) {
+        tiedHighlightIds.push(randomUUID());
+      }
+      await spaceDb.client`
+        insert into public.highlights (id, space_id, document_id, text, content_hash)
+        select id, ${ownerSpaceId}, ${docId}, 'Fulcrum leverage principle', 'hash-' || id::text
+        from unnest(${tiedHighlightIds}::uuid[]) as id
+      `;
+      const standaloneId = randomUUID();
+      await spaceDb.client`
+        insert into public.highlights (id, space_id, document_id, text, attributed_to, provenance, content_hash)
+        values (${standaloneId}, ${ownerSpaceId}, null, 'Standalone fulcrum aphorism', 'Pappus', 'secondhand', ${`hash-${standaloneId}`})
+      `;
+
+      const collectedIds: string[] = [];
+      let cursor: string | null = null;
+      const HighlightPageSchema = z.object({
+        highlights: z.array(
+          z.object({
+            id: z.uuid(),
+            documentId: z.uuid().nullable(),
+            documentTitle: z.string().nullable(),
+          }),
+        ),
+        nextCursor: z.string().nullable(),
+      });
+
+      let firstRankedCursor = "";
+      for (let pageIndex = 0; pageIndex < 4; pageIndex += 1) {
+        const qs = new URLSearchParams({
+          query: "fulcrum",
+          origin: "document",
+          documentId: docId,
+          projectId,
+          limit: "50",
+        });
+        if (cursor !== null) qs.set("cursor", cursor);
+        const resp = await app.request(`/v1/highlights?${qs.toString()}`, {
+          headers: { authorization: `Bearer ${jwtOwner}` },
+        });
+        expect(resp.status).toBe(200);
+        const page = HighlightPageSchema.parse(await resp.json());
+        if (pageIndex === 0) {
+          firstRankedCursor = page.nextCursor ?? "";
+        }
+        for (const item of page.highlights) {
+          collectedIds.push(item.id);
+        }
+        cursor = page.nextCursor;
+        if (cursor === null) break;
+      }
+      expect(collectedIds).toHaveLength(105);
+      expect(new Set(collectedIds).size).toBe(105);
+      expect(collectedIds).not.toContain(standaloneId);
+      expect(firstRankedCursor.length).toBeGreaterThan(0);
+
+      const byParentAuthor = await app.request(
+        "/v1/highlights?query=Archimedes&limit=5",
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(byParentAuthor.status).toBe(200);
+      expect(
+        HighlightPageSchema.parse(await byParentAuthor.json()).highlights
+          .length,
+      ).toBe(5);
+
+      const singleHighlightFilter = await app.request(
+        `/v1/highlights?query=fulcrum&highlightId=${standaloneId}&origin=standalone&provenance=secondhand&limit=10`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(singleHighlightFilter.status).toBe(200);
+      expect(
+        HighlightPageSchema.parse(
+          await singleHighlightFilter.json(),
+        ).highlights.map((item) => item.id),
+      ).toEqual([standaloneId]);
+
+      const swappedToBlank = await app.request(
+        `/v1/highlights?cursor=${encodeURIComponent(firstRankedCursor)}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(swappedToBlank.status).toBe(400);
+
+      const changedFilterCursor = await app.request(
+        `/v1/highlights?query=fulcrum&origin=standalone&cursor=${encodeURIComponent(firstRankedCursor)}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(changedFilterCursor.status).toBe(400);
+
+      const chronoPage = await app.request("/v1/highlights?limit=2", {
+        headers: { authorization: `Bearer ${jwtOwner}` },
+      });
+      expect(chronoPage.status).toBe(200);
+      const chronoCursor = HighlightPageSchema.parse(
+        await chronoPage.json(),
+      ).nextCursor;
+      expect(chronoCursor).not.toBeNull();
+
+      const swappedToQuery = await app.request(
+        `/v1/highlights?query=fulcrum&cursor=${encodeURIComponent(chronoCursor ?? "")}`,
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(swappedToQuery.status).toBe(400);
+
+      const patHlOnly = `alm_pat_hl_only_${randomUUID().replaceAll("-", "")}`;
+      await spaceDb.client`
+        insert into private.api_tokens (space_id, name, token_hash, scopes)
+        values (${ownerSpaceId}, 'hl-only-list', ${sha256Hex(patHlOnly)}, ${["highlights:read"]})
+      `;
+      const hlOnlyList = await app.request(
+        "/v1/highlights?query=fulcrum&limit=2",
+        { headers: { authorization: `Bearer ${patHlOnly}` } },
+      );
+      expect(hlOnlyList.status).toBe(200);
+      const hlOnlyItems = HighlightPageSchema.parse(
+        await hlOnlyList.json(),
+      ).highlights;
+      expect(hlOnlyItems.length).toBeGreaterThan(0);
+      for (const item of hlOnlyItems) {
+        expect(item.documentId).toBeNull();
+        expect(item.documentTitle).toBeNull();
+      }
+
+      const noteSlugId = randomUUID();
+      const noteOlderId = randomUUID();
+      await spaceDb.client`
+        insert into public.notes (id, space_id, title, slug, body_markdown, updated_at)
+        values
+          (${noteSlugId}, ${ownerSpaceId}, 'Geometry Overview', 'euclid-postulate-slug', 'Plain body text.', now() - interval '1 hour'),
+          (${noteOlderId}, ${ownerSpaceId}, 'Recent Unrelated Note', 'recent-note', 'Nothing matching here.', now())
+      `;
+      const NoteListSchema = z.object({
+        notes: z.array(z.object({ id: z.uuid(), slug: z.string() })),
+      });
+      const notesBySlug = await app.request(
+        "/v1/notes?query=euclid-postulate-slug&limit=10",
+        { headers: { authorization: `Bearer ${jwtOwner}` } },
+      );
+      expect(notesBySlug.status).toBe(200);
+      expect(
+        NoteListSchema.parse(await notesBySlug.json()).notes.map((n) => n.id),
+      ).toEqual([noteSlugId]);
+
+      const notesBlank = await app.request("/v1/notes?limit=10", {
+        headers: { authorization: `Bearer ${jwtOwner}` },
+      });
+      expect(notesBlank.status).toBe(200);
+      expect(
+        NoteListSchema.parse(await notesBlank.json()).notes.map((n) => n.id),
+      ).toEqual([noteOlderId, noteSlugId]);
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${userId}`;
     }
   });
 });

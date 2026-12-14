@@ -1,4 +1,5 @@
 import type { SpaceDb } from "@almetia/db";
+import type { AiService } from "@almetia/domain-ai";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
 import {
@@ -19,6 +20,7 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import { TRPCError } from "@trpc/server";
+import type { Layer } from "effect";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -317,6 +319,8 @@ export function createMcpApp(
   telegramDeps?: TelegramDeps,
   digestDeps?: DigestDeps,
   mediaDeps?: MediaStorageDeps,
+  portalBaseUrl = "http://localhost:3601",
+  aiLayer?: Layer.Layer<AiService>,
 ): Hono {
   const mcpApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -367,6 +371,8 @@ export function createMcpApp(
       telegramDeps,
       mediaDeps,
       oauthResource: `${issuerBaseUrl}/mcp`,
+      portalBaseUrl,
+      aiLayer,
       nowMs: billingDeps?.nowMs,
     });
 

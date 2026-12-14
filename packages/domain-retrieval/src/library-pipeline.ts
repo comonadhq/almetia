@@ -94,6 +94,8 @@ export interface LibrarySearchRequest {
   readonly projectIds?: readonly string[];
   readonly readingStatuses?: readonly TriageState[];
   readonly brainStatuses?: readonly BrainState[];
+  readonly highlightId?: string;
+  readonly documentId?: string;
   readonly highlightOrigin?: "document" | "standalone";
   readonly highlightProvenance?: HighlightProvenance;
   readonly limit?: number;
@@ -107,6 +109,8 @@ interface LibraryFilters {
   readonly projectIds: readonly string[] | null;
   readonly readingStatuses: readonly TriageState[];
   readonly brainStatuses: readonly BrainState[] | null;
+  readonly highlightId: string | null;
+  readonly documentId: string | null;
   readonly highlightOrigin: "document" | "standalone" | null;
   readonly highlightProvenance: HighlightProvenance | null;
 }
@@ -161,6 +165,8 @@ export interface LibrarySliceContext {
   readonly plan: LibrarySlicePlan;
   readonly readingStatuses: readonly TriageState[];
   readonly brainStatuses: readonly BrainState[] | null;
+  readonly highlightId?: string | null;
+  readonly documentId?: string | null;
   readonly highlightOrigin: "document" | "standalone" | null;
   readonly highlightProvenance: HighlightProvenance | null;
   readonly projectIds: readonly string[] | null;
@@ -222,6 +228,16 @@ function normalizeFilters(request: LibrarySearchRequest): LibraryFilters {
       request.brainStatuses === undefined
         ? null
         : uniqueSorted(request.brainStatuses),
+    highlightId:
+      request.highlightId !== undefined &&
+      UuidSchema.safeParse(request.highlightId).success
+        ? request.highlightId
+        : null,
+    documentId:
+      request.documentId !== undefined &&
+      UuidSchema.safeParse(request.documentId).success
+        ? request.documentId
+        : null,
     highlightOrigin: request.highlightOrigin ?? null,
     highlightProvenance: request.highlightProvenance ?? null,
   };
@@ -465,8 +481,18 @@ function documentTitleWhere(ctx: LibrarySliceContext): SQL {
 }
 
 function highlightRowWhere(ctx: LibrarySliceContext): SQL {
+  const highlightFilter =
+    ctx.highlightId !== undefined && ctx.highlightId !== null
+      ? sql`and h.id = ${ctx.highlightId}::uuid`
+      : sql``;
+  const documentFilter =
+    ctx.documentId !== undefined && ctx.documentId !== null
+      ? sql`and h.document_id = ${ctx.documentId}::uuid`
+      : sql``;
   return sql`h.space_id = ${ctx.spaceId}::uuid
     and h.deleted_at is null
+    ${highlightFilter}
+    ${documentFilter}
     and ${highlightRowEligibility(ctx, sql`h.id`)}
     and ${inRequestedProjects(ctx, sql`pi.highlight_id = h.id or (h.document_id is not null and pi.document_id = h.document_id)`)}`;
 }
@@ -488,9 +514,19 @@ function highlightChunkWhere(ctx: LibrarySliceContext): SQL {
   const parentDocument = readsHighlightRow
     ? sql`h.document_id`
     : sql`c.document_id`;
+  const highlightFilter =
+    ctx.highlightId !== undefined && ctx.highlightId !== null
+      ? sql`and c.highlight_id = ${ctx.highlightId}::uuid`
+      : sql``;
+  const documentFilter =
+    ctx.documentId !== undefined && ctx.documentId !== null
+      ? sql`and ${parentDocument} = ${ctx.documentId}::uuid`
+      : sql``;
   return sql`c.space_id = ${ctx.spaceId}::uuid
     and c.highlight_id is not null
     and c.deleted_at is null
+    ${highlightFilter}
+    ${documentFilter}
     and ${eligibility}
     and ${inRequestedProjects(ctx, sql`pi.highlight_id = c.highlight_id or (${parentDocument} is not null and pi.document_id = ${parentDocument})`)}`;
 }
@@ -760,6 +796,8 @@ function fingerprintOf(prepared: PreparedSearch, digest: string): string {
     projectIds: prepared.filters.projectIds,
     readingStatuses: prepared.filters.readingStatuses,
     brainStatuses: prepared.filters.brainStatuses,
+    highlightId: prepared.filters.highlightId,
+    documentId: prepared.filters.documentId,
     highlightOrigin: prepared.filters.highlightOrigin,
     highlightProvenance: prepared.filters.highlightProvenance,
   });
@@ -883,6 +921,8 @@ function sliceContext(
     plan: prepared.plan,
     readingStatuses: prepared.filters.readingStatuses,
     brainStatuses: prepared.filters.brainStatuses,
+    highlightId: prepared.filters.highlightId,
+    documentId: prepared.filters.documentId,
     highlightOrigin: prepared.filters.highlightOrigin,
     highlightProvenance: prepared.filters.highlightProvenance,
     projectIds,

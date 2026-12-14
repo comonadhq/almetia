@@ -1,8 +1,10 @@
 import type { SpaceDb } from "@almetia/db";
+import type { AiService } from "@almetia/domain-ai";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
 import { ExtensionTokenExchangeInputSchema } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
+import type { Layer } from "effect";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
@@ -90,6 +92,87 @@ function httpStatusForTrpc(
   }
 }
 
+function stripJsonSchemaMeta(
+  value: Record<string, unknown>,
+): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "$schema") continue;
+    cleaned[key] = entry;
+  }
+  return cleaned;
+}
+
+function buildOpenApiOperationInput(
+  method: "GET" | "POST" | "PATCH" | "DELETE",
+  inputSchema: z.ZodType | undefined,
+  examples:
+    | Readonly<
+        Record<
+          string,
+          {
+            readonly summary: string;
+            readonly value: Readonly<Record<string, unknown>>;
+          }
+        >
+      >
+    | undefined,
+): Record<string, unknown> {
+  if (inputSchema === undefined) {
+    return examples !== undefined ? { "x-almetia-examples": examples } : {};
+  }
+  const jsonSchema = stripJsonSchemaMeta(
+    z.toJSONSchema(inputSchema, {
+      io: "input",
+      unrepresentable: "any",
+    }),
+  );
+  const exampleEntries = examples !== undefined ? Object.values(examples) : [];
+  if (method === "GET" || method === "DELETE") {
+    const rawProps = Reflect.get(jsonSchema, "properties");
+    const rawRequired = Reflect.get(jsonSchema, "required");
+    const requiredSet = new Set(
+      Array.isArray(rawRequired)
+        ? rawRequired.filter((item): item is string => typeof item === "string")
+        : [],
+    );
+    const parameters: Record<string, unknown>[] = [];
+    if (rawProps !== null && typeof rawProps === "object") {
+      for (const [name, propSchema] of Object.entries(rawProps)) {
+        if (propSchema === null || typeof propSchema !== "object") continue;
+        const propType = Reflect.get(propSchema, "type");
+        const firstExample = exampleEntries.find((entry) =>
+          Object.hasOwn(entry.value, name),
+        )?.value[name];
+        parameters.push({
+          name,
+          in: "query",
+          required: requiredSet.has(name),
+          ...(propType === "array" ? { style: "form", explode: true } : {}),
+          schema: propSchema,
+          ...(firstExample !== undefined ? { example: firstExample } : {}),
+        });
+      }
+    }
+    return {
+      ...(parameters.length > 0 ? { parameters } : {}),
+      ...(examples !== undefined ? { "x-almetia-examples": examples } : {}),
+    };
+  }
+  return {
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: jsonSchema,
+          ...(examples !== undefined ? { examples } : {}),
+        },
+      },
+    },
+    ...(examples !== undefined ? { "x-almetia-examples": examples } : {}),
+  };
+}
+
 export function buildOpenApiDocument(
   router: AppRouter,
 ): Record<string, unknown> {
@@ -99,12 +182,18 @@ export function buildOpenApiDocument(
   for (const door of exposed) {
     const method = door.rest.method.toLowerCase();
     const existing = paths[door.rest.path] ?? {};
+    const operationInput = buildOpenApiOperationInput(
+      door.rest.method,
+      door.inputSchema,
+      door.rest.examples,
+    );
     existing[method] = {
       operationId: door.mcp.tool,
       summary: door.mcp.title,
       description: door.mcp.description,
       "x-almetia-scope": door.scope,
       "x-almetia-lapsed-access": door.lapsedAccess,
+      ...operationInput,
       responses: {
         "200": { description: "Success" },
         "400": { description: "Validation error" },
@@ -157,6 +246,8 @@ export function createRestApp(
   digestDeps?: DigestDeps,
   mediaDeps?: MediaStorageDeps,
   extensionAuthDeps?: ExtensionAuthDeps,
+  portalBaseUrl = "http://localhost:3601",
+  aiLayer?: Layer.Layer<AiService>,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -358,6 +449,8 @@ export function createRestApp(
         mediaDeps,
         extensionAuthDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
+        portalBaseUrl,
+        aiLayer,
         nowMs: billingDeps?.nowMs,
       });
       const fn = resolveDoorCaller(caller, door.path);

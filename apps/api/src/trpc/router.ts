@@ -34,6 +34,11 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import {
+  type AiService,
+  FakeAiLayer,
+  makeGatewayAiLayer,
+} from "@almetia/domain-ai";
+import {
   claimSnapshotMediaRehost,
   countExternalMediaCandidates,
   embedDocumentTitleCandidates,
@@ -47,7 +52,13 @@ import {
   TITLE_SOURCE_USER,
   titleEmbeddingFor,
 } from "@almetia/domain-ingestion";
-import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
+import {
+  findRelatedHighlights,
+  hybridSearch,
+  type LibrarySearchCursorStale,
+  type RetrievalError,
+  searchLibrary,
+} from "@almetia/domain-retrieval";
 import {
   dispatchJob,
   dispatchJobResult,
@@ -67,6 +78,7 @@ import {
   AgentGrantPreviewInputSchema,
   AgentGrantUpdateInputSchema,
   API_SCOPES,
+  type ApiScope,
   AttachTranscriptInputSchema,
   AuthorizeOAuthClientInputSchema,
   InspectOAuthClientInputSchema,
@@ -86,10 +98,10 @@ import {
   CaptureUploadCreateInputSchema,
   type CaptureUploadProvider,
   type Citation,
+  classifyListCursor,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
   decodeDocumentListCursor,
-  decodeHighlightListCursor,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
   DismissSuggestionInputSchema,
@@ -118,6 +130,7 @@ import {
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
+  LibrarySearchInputSchema,
   ListDocumentsInputSchema,
   ListHighlightsInputSchema,
   ListPendingAgentReviewsInputSchema,
@@ -167,19 +180,20 @@ import {
   and,
   desc,
   eq,
-  ilike,
+  inArray,
   isNotNull,
   isNull,
   ne,
   or,
   sql,
 } from "drizzle-orm";
-import { Cause, Effect, Exit, Option } from "effect";
+import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { z } from "zod";
 import {
   principalHasScope,
   sessionClaimsForPrincipal,
   sha256Hex,
+  type SpacePrincipal,
 } from "../auth/jwks";
 import { authorizeOAuthClient, inspectOAuthClient } from "../oauth/consent";
 import {
@@ -299,6 +313,7 @@ import {
   createNote,
   deleteNoteById,
   getNoteById,
+  hydrateNotesByIds,
   listNoteBacklinks,
   listNotes,
   type NoteOutcome,
@@ -329,6 +344,55 @@ import {
 import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
 import { fetchTodaySummary } from "../services/today";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
+
+function effectivePrincipalScopes(
+  principal: SpacePrincipal,
+): readonly ApiScope[] {
+  if (principal.grantId === undefined) {
+    return principal.scopes;
+  }
+  const granted = new Set(principal.grantOperations ?? []);
+  return principal.scopes.filter((scope) => granted.has(scope));
+}
+
+function resolveLibraryAiLayer(ctx: {
+  readonly aiLayer?: Layer.Layer<AiService> | undefined;
+}): Layer.Layer<AiService> {
+  if (ctx.aiLayer !== undefined) {
+    return ctx.aiLayer;
+  }
+  const apiKey = process.env.AI_GATEWAY_API_KEY;
+  return apiKey !== undefined && apiKey.trim().length > 0
+    ? makeGatewayAiLayer({ apiKey })
+    : FakeAiLayer;
+}
+
+function throwLibrarySearchFailure(
+  error: RetrievalError | LibrarySearchCursorStale,
+): never {
+  switch (error._tag) {
+    case "LibrarySearchCursorStale":
+      if (error.reason === "inactive_visibility") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: error.message,
+        });
+      }
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: error.message,
+      });
+    case "RetrievalError":
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Library search failed",
+      });
+    default: {
+      const unhandled: never = error;
+      return unhandled;
+    }
+  }
+}
 
 async function resetFailedDocumentToPending(
   tx: AlmetiaDb,
@@ -5044,29 +5108,194 @@ export const appRouter = createTRPCRouter({
       })
       .input(ListHighlightsInputSchema.default({ limit: 50 }))
       .query(async ({ ctx, input }) => {
-        if (
-          input.projectId !== undefined &&
-          (!principalHasScope(ctx.principal, "projects:read") ||
-            (ctx.principal.grantId !== undefined &&
-              ctx.principal.grantOperations?.includes("projects:read") !==
-                true))
-        ) {
+        const effectiveScopes = effectivePrincipalScopes(ctx.principal);
+        const scopeSet = new Set(effectiveScopes);
+        const canReadDocuments = scopeSet.has("documents:read");
+        if (input.projectId !== undefined && !scopeSet.has("projects:read")) {
           throw new TRPCError({
             code: "FORBIDDEN",
             message: "Missing required scope: projects:read",
           });
         }
-        const decodedCursor =
-          input.cursor !== undefined
-            ? decodeHighlightListCursor(input.cursor)
-            : null;
-        if (input.cursor !== undefined && decodedCursor === null) {
+        const classifiedCursor = classifyListCursor(input.cursor, input.query);
+        if (classifiedCursor === "invalid") {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Invalid Highlight list cursor",
           });
         }
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const trimmedQuery = input.query?.trim() ?? "";
+        const dbLayer = makeSpaceDbLayer(ctx.spaceDb);
+
+        if (trimmedQuery.length > 0) {
+          const searchResult = await runDomainEffect(
+            searchLibrary({
+              userId: ctx.principal.userId,
+              claims: sessionClaimsForPrincipal(ctx.principal),
+              spaceId: ctx.principal.spaceId,
+              scopes: effectiveScopes,
+              query: trimmedQuery,
+              mode: "hybrid",
+              types: ["highlight"],
+              readingStatuses: ["inbox", "later", "archived", "discarded"],
+              ...(input.projectId !== undefined
+                ? { projectIds: [input.projectId] }
+                : {}),
+              ...(input.highlightId !== undefined
+                ? { highlightId: input.highlightId }
+                : {}),
+              ...(input.documentId !== undefined
+                ? { documentId: input.documentId }
+                : {}),
+              ...(input.origin !== undefined
+                ? { highlightOrigin: input.origin }
+                : {}),
+              ...(input.provenance !== undefined
+                ? { highlightProvenance: input.provenance }
+                : {}),
+              limit: input.limit,
+              ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+              portalBaseUrl: ctx.portalBaseUrl ?? "http://localhost:3601",
+              resolveCitations: (tx, spaceId, lookup, scopes) =>
+                resolveVisibleCitations(tx, spaceId, lookup, {
+                  allowedScopes: scopes,
+                }),
+            }),
+            Layer.merge(dbLayer, resolveLibraryAiLayer(ctx)),
+          );
+          if (!searchResult.ok) {
+            if (searchResult.kind === "failure") {
+              throwLibrarySearchFailure(searchResult.error);
+            }
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Highlights lookup failed",
+            });
+          }
+          const matchedHits = searchResult.value.hits.filter(
+            (hit) => hit.kind === "highlight",
+          );
+          if (matchedHits.length === 0) {
+            return { highlights: [], nextCursor: null };
+          }
+          const matchedIds = matchedHits.map((hit) => hit.id);
+          const hydrated = await runDomainEffect(
+            withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+              Effect.promise(async () => {
+                const baseSelect = {
+                  id: highlights.id,
+                  documentId: highlights.documentId,
+                  parentDocId: canReadDocuments
+                    ? documents.id
+                    : sql<string | null>`null`,
+                  documentTitle: canReadDocuments
+                    ? documents.title
+                    : sql<string | null>`null`,
+                  documentAuthor: canReadDocuments
+                    ? documents.author
+                    : sql<string | null>`null`,
+                  text: highlights.text,
+                  note: highlights.note,
+                  color: highlights.color,
+                  locationStart: highlights.locationStart,
+                  provenance: highlights.provenance,
+                  attributedTo: highlights.attributedTo,
+                  attributedWork: highlights.attributedWork,
+                  attributedUrl: highlights.attributedUrl,
+                  attributedLocator: highlights.attributedLocator,
+                  convertedFromDocumentId: highlights.convertedFromDocumentId,
+                  anchor: highlights.anchor,
+                  isFavorite: highlights.isFavorite,
+                  createdAt: highlights.createdAt,
+                };
+                const rows = canReadDocuments
+                  ? await tx
+                      .select(baseSelect)
+                      .from(highlights)
+                      .leftJoin(
+                        documents,
+                        and(
+                          eq(documents.spaceId, ctx.principal.spaceId),
+                          eq(documents.id, highlights.documentId),
+                          isNull(documents.deletedAt),
+                        ),
+                      )
+                      .where(
+                        and(
+                          eq(highlights.spaceId, ctx.principal.spaceId),
+                          inArray(highlights.id, matchedIds),
+                          isNull(highlights.deletedAt),
+                        ),
+                      )
+                  : await tx
+                      .select(baseSelect)
+                      .from(highlights)
+                      .where(
+                        and(
+                          eq(highlights.spaceId, ctx.principal.spaceId),
+                          inArray(highlights.id, matchedIds),
+                          isNull(highlights.deletedAt),
+                        ),
+                      );
+                return new Map(rows.map((row) => [row.id, row]));
+              }),
+            ),
+            dbLayer,
+          );
+          if (!hydrated.ok) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Highlights lookup failed",
+            });
+          }
+          const rowsById = hydrated.value;
+          return {
+            highlights: matchedHits.flatMap((hit) => {
+              const row = rowsById.get(hit.id);
+              if (row === undefined) return [];
+              const parsedProvenance = HighlightProvenanceSchema.safeParse(
+                row.provenance,
+              );
+              const parsedAnchor = HighlightAnchorSchema.safeParse(row.anchor);
+              return [
+                {
+                  id: row.id,
+                  documentId: canReadDocuments
+                    ? (row.parentDocId ?? null)
+                    : null,
+                  documentTitle: canReadDocuments
+                    ? (row.documentTitle ?? null)
+                    : null,
+                  documentAuthor: canReadDocuments
+                    ? (row.documentAuthor ?? null)
+                    : null,
+                  text: row.text,
+                  note: row.note,
+                  color: row.color,
+                  locationStart: row.locationStart,
+                  provenance: parsedProvenance.success
+                    ? parsedProvenance.data
+                    : null,
+                  attributedTo: row.attributedTo,
+                  attributedWork: row.attributedWork,
+                  attributedUrl: row.attributedUrl,
+                  attributedLocator: row.attributedLocator,
+                  convertedFromDocumentId: row.convertedFromDocumentId,
+                  anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                  isFavorite: row.isFavorite,
+                  createdAt: row.createdAt.toISOString(),
+                  citation: hit.citation,
+                },
+              ];
+            }),
+            nextCursor: searchResult.value.nextCursor,
+          };
+        }
+
+        const decodedCursor =
+          classifiedCursor !== null && classifiedCursor.kind === "chronological"
+            ? classifiedCursor
+            : null;
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(async () => {
@@ -5130,72 +5359,71 @@ export const appRouter = createTRPCRouter({
               if (input.provenance !== undefined) {
                 conditions.push(eq(highlights.provenance, input.provenance));
               }
-              const trimmedQuery = input.query?.trim();
-              if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
-                const escaped = trimmedQuery.replace(/[%_\\]/g, "\\$&");
-                const pattern = `%${escaped}%`;
-                const queryPredicate = or(
-                  ilike(highlights.text, pattern),
-                  ilike(highlights.note, pattern),
-                  ilike(highlights.chapter, pattern),
-                  ilike(highlights.attributedTo, pattern),
-                  ilike(highlights.attributedWork, pattern),
-                  ilike(documents.title, pattern),
-                  ilike(documents.author, pattern),
-                );
-                if (queryPredicate !== undefined) {
-                  conditions.push(queryPredicate);
-                }
-              }
               if (decodedCursor !== null) {
                 conditions.push(
                   sql`(${highlights.createdAt}, ${highlights.id}) < (${decodedCursor.createdAt}::timestamptz, ${decodedCursor.id}::uuid)`,
                 );
               }
-              const rows = await tx
-                .select({
-                  id: highlights.id,
-                  documentId: highlights.documentId,
-                  documentTitle: documents.title,
-                  documentAuthor: documents.author,
-                  text: highlights.text,
-                  note: highlights.note,
-                  color: highlights.color,
-                  locationStart: highlights.locationStart,
-                  provenance: highlights.provenance,
-                  attributedTo: highlights.attributedTo,
-                  attributedWork: highlights.attributedWork,
-                  attributedUrl: highlights.attributedUrl,
-                  attributedLocator: highlights.attributedLocator,
-                  convertedFromDocumentId: highlights.convertedFromDocumentId,
-                  anchor: highlights.anchor,
-                  isFavorite: highlights.isFavorite,
-                  createdAt: highlights.createdAt,
-                  cursorCreatedAt: sql<string>`to_char(${highlights.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-                })
-                .from(highlights)
-                .leftJoin(
-                  documents,
-                  and(
-                    eq(documents.spaceId, ctx.principal.spaceId),
-                    eq(documents.id, highlights.documentId),
-                    isNull(documents.deletedAt),
-                  ),
-                )
-                .where(and(...conditions))
-                .orderBy(desc(highlights.createdAt), desc(highlights.id))
-                .limit(input.limit + 1);
+              const listSelect = {
+                id: highlights.id,
+                documentId: highlights.documentId,
+                parentDocId: canReadDocuments
+                  ? documents.id
+                  : sql<string | null>`null`,
+                documentTitle: canReadDocuments
+                  ? documents.title
+                  : sql<string | null>`null`,
+                documentAuthor: canReadDocuments
+                  ? documents.author
+                  : sql<string | null>`null`,
+                text: highlights.text,
+                note: highlights.note,
+                color: highlights.color,
+                locationStart: highlights.locationStart,
+                provenance: highlights.provenance,
+                attributedTo: highlights.attributedTo,
+                attributedWork: highlights.attributedWork,
+                attributedUrl: highlights.attributedUrl,
+                attributedLocator: highlights.attributedLocator,
+                convertedFromDocumentId: highlights.convertedFromDocumentId,
+                anchor: highlights.anchor,
+                isFavorite: highlights.isFavorite,
+                createdAt: highlights.createdAt,
+                cursorCreatedAt: sql<string>`to_char(${highlights.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+              };
+              const rows = canReadDocuments
+                ? await tx
+                    .select(listSelect)
+                    .from(highlights)
+                    .leftJoin(
+                      documents,
+                      and(
+                        eq(documents.spaceId, ctx.principal.spaceId),
+                        eq(documents.id, highlights.documentId),
+                        isNull(documents.deletedAt),
+                      ),
+                    )
+                    .where(and(...conditions))
+                    .orderBy(desc(highlights.createdAt), desc(highlights.id))
+                    .limit(input.limit + 1)
+                : await tx
+                    .select(listSelect)
+                    .from(highlights)
+                    .where(and(...conditions))
+                    .orderBy(desc(highlights.createdAt), desc(highlights.id))
+                    .limit(input.limit + 1);
               const page = rows.slice(0, input.limit);
               const hasMore = rows.length > input.limit;
               const citations = await resolveVisibleCitations(
                 tx,
                 ctx.principal.spaceId,
                 { highlightIds: page.map((row) => row.id) },
+                { allowedScopes: scopeSet },
               );
               return { page, hasMore, citations };
             }),
           ),
-          layer,
+          dbLayer,
         );
         if (!result.ok) {
           throw new TRPCError({
@@ -5213,9 +5441,13 @@ export const appRouter = createTRPCRouter({
             const parsedAnchor = HighlightAnchorSchema.safeParse(row.anchor);
             return {
               id: row.id,
-              documentId: row.documentId,
-              documentTitle: row.documentTitle ?? null,
-              documentAuthor: row.documentAuthor ?? null,
+              documentId: canReadDocuments ? (row.parentDocId ?? null) : null,
+              documentTitle: canReadDocuments
+                ? (row.documentTitle ?? null)
+                : null,
+              documentAuthor: canReadDocuments
+                ? (row.documentAuthor ?? null)
+                : null,
               text: row.text,
               note: row.note,
               color: row.color,
@@ -5442,17 +5674,65 @@ export const appRouter = createTRPCRouter({
       })
       .input(NoteListInputSchema.default({ limit: 50 }))
       .query(async ({ ctx, input }) => {
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const dbLayer = makeSpaceDbLayer(ctx.spaceDb);
+        const trimmedQuery = input.query?.trim() ?? "";
+        if (trimmedQuery.length > 0) {
+          const searchResult = await runDomainEffect(
+            searchLibrary({
+              userId: ctx.principal.userId,
+              claims: sessionClaimsForPrincipal(ctx.principal),
+              spaceId: ctx.principal.spaceId,
+              scopes: effectivePrincipalScopes(ctx.principal),
+              query: trimmedQuery,
+              mode: "hybrid",
+              types: ["note"],
+              limit: input.limit,
+              portalBaseUrl: ctx.portalBaseUrl ?? "http://localhost:3601",
+              resolveCitations: (tx, spaceId, lookup, scopes) =>
+                resolveVisibleCitations(tx, spaceId, lookup, {
+                  allowedScopes: scopes,
+                }),
+            }),
+            Layer.merge(dbLayer, resolveLibraryAiLayer(ctx)),
+          );
+          if (!searchResult.ok) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Notes lookup failed",
+            });
+          }
+          const matchedIds = searchResult.value.hits
+            .filter((hit) => hit.kind === "note")
+            .map((hit) => hit.id);
+          if (matchedIds.length === 0) {
+            return { notes: [] };
+          }
+          const hydrated = await runDomainEffect(
+            withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+              Effect.promise(() =>
+                hydrateNotesByIds(tx, ctx.principal.spaceId, matchedIds),
+              ),
+            ),
+            dbLayer,
+          );
+          if (!hydrated.ok) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Notes lookup failed",
+            });
+          }
+          return { notes: hydrated.value };
+        }
+
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
               listNotes(tx, ctx.principal.spaceId, {
-                query: input.query,
                 limit: input.limit,
               }),
             ),
           ),
-          layer,
+          dbLayer,
         );
         if (!result.ok) {
           throw new TRPCError({
@@ -6534,6 +6814,115 @@ export const appRouter = createTRPCRouter({
             message: "Today quote clear failed",
           });
         }
+      }),
+  }),
+
+  library: createTRPCRouter({
+    search: scopedProcedure({
+      anyOf: ["documents:read", "highlights:read", "brain:read"],
+    })
+      .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: {
+            anyOf: ["documents:read", "highlights:read", "brain:read"],
+          },
+          projectTarget: "rls",
+        },
+        rest: {
+          method: "GET",
+          path: "/library/search",
+          examples: {
+            wholeScope: {
+              summary: "Search across all authorized Projects",
+              value: {
+                query: "spaced repetition",
+                mode: "hybrid",
+                limit: 20,
+              },
+            },
+            oneProject: {
+              summary: "Search within one authorized Project",
+              value: {
+                query: '"spaced repetition"',
+                types: ["document", "highlight"],
+                projectIds: ["11111111-1111-4111-8111-111111111111"],
+                limit: 10,
+              },
+            },
+          },
+        },
+        mcp: {
+          tool: "library_search",
+          title: "Search Library",
+          description:
+            "Searches Documents, Highlights, and Evergreen Notes in authorized Projects using hybrid PostgreSQL full-text search and pgvector embeddings with combinable filters, snippets, citations, and keyset cursors.",
+          readOnly: true,
+        },
+        scope: {
+          anyOf: ["documents:read", "highlights:read", "brain:read"],
+        },
+        lapsedAccess: "allow",
+        inputSchema: LibrarySearchInputSchema,
+      })
+      .input(LibrarySearchInputSchema)
+      .query(async ({ ctx, input }) => {
+        const effectiveScopes = effectivePrincipalScopes(ctx.principal);
+        if (
+          input.projectIds !== undefined &&
+          !effectiveScopes.includes("projects:read")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
+        const layer = Layer.merge(
+          makeSpaceDbLayer(ctx.spaceDb),
+          resolveLibraryAiLayer(ctx),
+        );
+        const result = await runDomainEffect(
+          searchLibrary({
+            userId: ctx.principal.userId,
+            claims: sessionClaimsForPrincipal(ctx.principal),
+            spaceId: ctx.principal.spaceId,
+            scopes: effectiveScopes,
+            query: input.query,
+            mode: input.mode,
+            ...(input.types !== undefined ? { types: input.types } : {}),
+            ...(input.projectIds !== undefined
+              ? { projectIds: input.projectIds }
+              : {}),
+            readingStatuses: input.readingStatuses,
+            ...(input.brainStatuses !== undefined
+              ? { brainStatuses: input.brainStatuses }
+              : {}),
+            ...(input.highlightOrigin !== undefined
+              ? { highlightOrigin: input.highlightOrigin }
+              : {}),
+            ...(input.highlightProvenance !== undefined
+              ? { highlightProvenance: input.highlightProvenance }
+              : {}),
+            limit: input.limit,
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            portalBaseUrl: ctx.portalBaseUrl ?? "http://localhost:3601",
+            resolveCitations: (tx, spaceId, lookup, scopes) =>
+              resolveVisibleCitations(tx, spaceId, lookup, {
+                allowedScopes: scopes,
+              }),
+          }),
+          layer,
+        );
+        if (!result.ok) {
+          if (result.kind === "failure") {
+            throwLibrarySearchFailure(result.error);
+          }
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Library search failed",
+          });
+        }
+        return result.value;
       }),
   }),
 

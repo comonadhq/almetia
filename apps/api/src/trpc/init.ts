@@ -1,8 +1,10 @@
 import type { SpaceDb } from "@almetia/db";
+import type { AiService } from "@almetia/domain-ai";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
 import { isSpaceEntitled, type LapsedAccessPolicy } from "@almetia/schemas";
 import { initTRPC, TRPCError } from "@trpc/server";
+import type { Layer } from "effect";
 import superjson from "superjson";
 import { z } from "zod";
 import {
@@ -24,9 +26,15 @@ import {
   recordGrantCall,
 } from "../services/grants";
 
+export interface RestDoorExample {
+  readonly summary: string;
+  readonly value: Readonly<Record<string, unknown>>;
+}
+
 export interface RestDoorMeta {
   readonly method: "GET" | "POST" | "PATCH" | "DELETE";
   readonly path: string;
+  readonly examples?: Readonly<Record<string, RestDoorExample>>;
 }
 
 export interface McpDoorMeta {
@@ -69,6 +77,8 @@ export interface TrpcContext {
   readonly mediaDeps?: MediaStorageDeps | undefined;
   readonly extensionAuthDeps?: ExtensionAuthDeps | undefined;
   readonly oauthResource?: string;
+  readonly portalBaseUrl?: string | undefined;
+  readonly aiLayer?: Layer.Layer<AiService> | undefined;
   readonly nowMs?: (() => number) | undefined;
 }
 

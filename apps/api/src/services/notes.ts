@@ -688,34 +688,11 @@ export async function listNoteBacklinks(
   };
 }
 
-/** Lists active Evergreen Notes in a Space with outgoing link and backlink counts. */
-export async function listNotes(
+async function attachNoteLinkCounts(
   tx: AlmetiaDb,
   spaceId: string,
-  input: { readonly query?: string | undefined; readonly limit: number },
+  noteRows: readonly (typeof notes.$inferSelect)[],
 ): Promise<readonly NoteSummaryDto[]> {
-  const conditions = [eq(notes.spaceId, spaceId), isNull(notes.deletedAt)];
-  const trimmedQuery = input.query?.trim();
-  if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
-    const escaped = trimmedQuery.replace(/[%_\\]/g, "\\$&");
-    const pattern = `%${escaped}%`;
-    const matchClause = or(
-      ilike(notes.title, pattern),
-      ilike(notes.slug, pattern),
-      ilike(notes.bodyMarkdown, pattern),
-    );
-    if (matchClause !== undefined) {
-      conditions.push(matchClause);
-    }
-  }
-
-  const noteRows = await tx
-    .select()
-    .from(notes)
-    .where(and(...conditions))
-    .orderBy(desc(notes.updatedAt), desc(notes.id))
-    .limit(input.limit);
-
   if (noteRows.length === 0) {
     return [];
   }
@@ -770,6 +747,59 @@ export async function listNotes(
     outgoingLinkCount: outgoingCounts.get(row.id) ?? 0,
     backlinkCount: backlinkCounts.get(row.id) ?? 0,
   }));
+}
+
+export async function hydrateNotesByIds(
+  tx: AlmetiaDb,
+  spaceId: string,
+  noteIds: readonly string[],
+): Promise<readonly NoteSummaryDto[]> {
+  if (noteIds.length === 0) {
+    return [];
+  }
+  const rows = await tx
+    .select()
+    .from(notes)
+    .where(
+      and(
+        eq(notes.spaceId, spaceId),
+        inArray(notes.id, [...noteIds]),
+        isNull(notes.deletedAt),
+      ),
+    );
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const ordered: (typeof notes.$inferSelect)[] = [];
+  for (const id of noteIds) {
+    const row = byId.get(id);
+    if (row !== undefined) {
+      ordered.push(row);
+    }
+  }
+  return attachNoteLinkCounts(tx, spaceId, ordered);
+}
+
+/** Lists active Evergreen Notes in a Space with outgoing link and backlink counts. */
+export async function listNotes(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: { readonly query?: string | undefined; readonly limit: number },
+): Promise<readonly NoteSummaryDto[]> {
+  const conditions = [eq(notes.spaceId, spaceId), isNull(notes.deletedAt)];
+  const trimmedQuery = input.query?.trim();
+  if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
+    conditions.push(
+      sql`${notes.searchTsv} @@ websearch_to_tsquery('english', ${trimmedQuery})`,
+    );
+  }
+
+  const noteRows = await tx
+    .select()
+    .from(notes)
+    .where(and(...conditions))
+    .orderBy(desc(notes.updatedAt), desc(notes.id))
+    .limit(input.limit);
+
+  return attachNoteLinkCounts(tx, spaceId, noteRows);
 }
 
 /** Loads one Evergreen Note with resolved outgoing links and incoming backlinks. */
