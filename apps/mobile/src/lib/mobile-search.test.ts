@@ -782,3 +782,103 @@ test("[criterion:SEARCH-5] matches pending Note and Highlight edits with FTS5 to
   }
   store.close();
 });
+
+test("[criterion:SEARCH-5] includes Snapshot-only and remote-only body matches after pending Archived-to-Later triage without leaking untouched Documents", async () => {
+  const archivedCachedId = "20000000-0000-4000-8000-000000000091";
+  const archivedEvictedId = "20000000-0000-4000-8000-000000000092";
+  const remoteUntouchedDiscardedId = "20000000-0000-4000-8000-000000000093";
+  const { store, controller } = await fixture(async (url) => {
+    const params = new URL(url).searchParams;
+    const statuses = (params.get("readingStatuses") ?? "").split(",");
+    const hits: LibrarySearchHit[] = [];
+    if (statuses.includes("archived")) {
+      hits.push({
+        ...documentHit(archivedEvictedId),
+        title: "Remote Evicted Title",
+        snippet: "Matched <mark>nebula</mark> on server",
+      });
+    }
+    if (statuses.includes("discarded")) {
+      hits.push({
+        ...documentHit(remoteUntouchedDiscardedId),
+        title: "Untouched Discarded Remote",
+        snippet: "Matched <mark>nebula</mark> discarded",
+      });
+    }
+    return Response.json({
+      query: params.get("query") ?? "",
+      requestedMode: "hybrid",
+      effectiveMode: "hybrid",
+      hits,
+      nextCursor: null,
+    });
+  });
+
+  store.applyDelta({
+    ...delta,
+    documents: [
+      {
+        ...book,
+        id: archivedCachedId,
+        title: "Neutral Metadata Only",
+        author: "No Match Author",
+        canonicalUrl: "https://example.com/neutral-1",
+        readingStatus: "archived",
+      },
+      {
+        ...book,
+        id: archivedEvictedId,
+        title: "Remote Evicted Title",
+        author: "No Match Author",
+        canonicalUrl: "https://example.com/neutral-2",
+        readingStatus: "archived",
+      },
+    ],
+    snapshots: [
+      {
+        ...snapshot,
+        id: "50000000-0000-4000-8000-000000000091",
+        documentId: archivedCachedId,
+        markdownContent: "Only the cached Snapshot body mentions nebula.",
+      },
+    ],
+  });
+
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: archivedCachedId,
+      readingStatus: "later",
+      clientOpId: "triage-cached-to-later",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: archivedEvictedId,
+      readingStatus: "later",
+      clientOpId: "triage-evicted-to-later",
+    },
+    { spaceId },
+  );
+
+  const offlineLater = await page(controller, {
+    ...request,
+    offline: true,
+    query: "nebula",
+    readingStatuses: ["later"],
+  });
+  expect(offlineLater.hits.map((hit) => hit.id)).toEqual([archivedCachedId]);
+
+  const onlineLater = await page(controller, {
+    ...request,
+    offline: false,
+    query: "nebula",
+    readingStatuses: ["later"],
+  });
+  expect(onlineLater.hits.map((hit) => hit.id).sort()).toEqual(
+    [archivedCachedId, archivedEvictedId].sort(),
+  );
+  store.close();
+});

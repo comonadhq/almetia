@@ -8,6 +8,7 @@ import {
   type LibrarySearchHit,
   type LibrarySearchInput,
   type LibrarySearchOutput,
+  projectMarkdownToReaderText,
   type Result,
   TriageStateSchema,
 } from "@almetia/schemas";
@@ -294,6 +295,24 @@ function matchesSearchTokens(
   return queryTokens.every((token) => fieldTokens.has(token));
 }
 
+function extractPendingBodySnippet(
+  bodyText: string | null,
+  queryTokens: readonly string[],
+  fallback: string,
+): string {
+  if (bodyText === null || bodyText.trim().length === 0) {
+    return fallback;
+  }
+  const normalizedTarget = new Set(queryTokens);
+  for (const match of bodyText.matchAll(SEARCH_TOKEN_PATTERN)) {
+    if (normalizedTarget.has(normalizeSearchToken(match[0]))) {
+      const start = Math.max(0, match.index - 80);
+      return bodyText.slice(start, start + 240);
+    }
+  }
+  return fallback;
+}
+
 function overlayFor(
   store: LocalSpaceStore,
   spaceId: string,
@@ -365,13 +384,16 @@ function overlayFor(
   }
   if (
     ops.some((op) => op.kind.startsWith("highlight.")) ||
-    membershipChanges.size > 0
+    membershipChanges.size > 0 ||
+    triage.size > 0
   ) {
     for (const h of readVerifiedMobileHighlightsView(scope).items) {
       if (
         h.pendingSync === false &&
         membershipChanges.has(h.id) === false &&
-        (h.documentId === null || membershipChanges.has(h.documentId) === false)
+        (h.documentId === null ||
+          (membershipChanges.has(h.documentId) === false &&
+            triage.has(h.documentId) === false))
       )
         continue;
       if (h.pendingSync) replaced.add(h.id);
@@ -423,20 +445,33 @@ function overlayFor(
   }
   for (const id of new Set([...triage.keys(), ...membershipChanges])) {
     const doc = store.getDocumentById(id);
-    if (doc !== null)
+    if (doc !== null) {
+      const snapshot = store.getLatestSnapshot(id);
+      const bodyText =
+        snapshot === null
+          ? null
+          : projectMarkdownToReaderText(snapshot.markdown_content).plainText;
+      const metadataFields = [doc.title, doc.author, doc.canonical_url];
       add(
         {
           kind: "document",
           id,
           documentId: id,
           title: doc.title,
-          snippet: doc.author ?? "",
+          snippet: matchesSearchTokens(queryTokens, metadataFields)
+            ? (doc.author ?? "")
+            : extractPendingBodySnippet(
+                bodyText,
+                queryTokens,
+                doc.author ?? "",
+              ),
           note: null,
           isLocalDraft: false,
           anchor: null,
         },
-        [doc.title, doc.author, doc.canonical_url],
+        [...metadataFields, bodyText],
       );
+    }
   }
 
   function belongs(hit: Candidate, doc: string | null) {
@@ -485,6 +520,13 @@ function overlayFor(
       return false;
     return input.brainStatuses?.some((status) => status === brain) ?? true;
   }
+  const needsStatusBroaden =
+    triage.size > 0 &&
+    (input.readingStatuses.length < TriageStateSchema.options.length ||
+      input.brainStatuses !== undefined);
+  const needsProjectBroaden =
+    membershipChanges.size > 0 && input.projectIds !== undefined;
+
   return {
     projects: projects.projects.map((project) => ({
       ...project,
@@ -495,6 +537,15 @@ function overlayFor(
     })),
     hasPendingWrites: outboxItems.length > 0,
     broaden: triage.size > 0 || membershipChanges.size > 0,
+    needsStatusBroaden,
+    needsProjectBroaden,
+    isTouchedByPendingFilters(hit: Candidate) {
+      const docId = documentIdOf(hit);
+      return (
+        membershipChanges.has(hit.id) ||
+        (docId !== null && (triage.has(docId) || membershipChanges.has(docId)))
+      );
+    },
     merge(candidates: readonly Candidate[]) {
       const unique = new Map<string, Candidate>();
       const protectedIds = new Set(
@@ -510,7 +561,11 @@ function overlayFor(
           .map((hit) => hit.id),
       );
       for (const hit of pending)
-        if (protectedIds.has(hit.id) === false && visible(hit))
+        if (
+          replaced.has(hit.id) &&
+          protectedIds.has(hit.id) === false &&
+          visible(hit)
+        )
           unique.set(hit.id, hit);
       for (const hit of candidates) {
         if (
@@ -521,6 +576,13 @@ function overlayFor(
           continue;
         unique.set(hit.id, hit);
       }
+      for (const hit of pending)
+        if (
+          unique.has(hit.id) === false &&
+          protectedIds.has(hit.id) === false &&
+          visible(hit)
+        )
+          unique.set(hit.id, hit);
       return [...unique.values()];
     },
   };
@@ -547,6 +609,7 @@ interface Chain {
   readonly candidates: readonly Candidate[];
   readonly cursor: string | null;
   readonly seen: ReadonlySet<string>;
+  readonly supplementalLoaded: boolean;
 }
 
 type SearchResult = Result<MobileSearchPage, MobileSearchError>;
@@ -611,6 +674,7 @@ export function createMobileSearchController(deps: SearchDependencies) {
       let candidates = [...(resume?.candidates ?? [])];
       const seen = new Set(resume?.seen);
       let cursor = resume?.cursor ?? null;
+      let supplementalLoaded = resume?.supplementalLoaded ?? false;
       let more = resume === undefined || cursor !== null || source === "fts5";
       let overlay = overlayFor(store, spaceId, session.user.id, input);
       if (overlay === null) return { ok: false, error: "unauthorized" };
@@ -633,6 +697,7 @@ export function createMobileSearchController(deps: SearchDependencies) {
             id = ++pageChainId;
             count = input.limit;
             cursor = null;
+            supplementalLoaded = false;
             seen.clear();
             candidates = [];
             hits = [];
@@ -646,6 +711,41 @@ export function createMobileSearchController(deps: SearchDependencies) {
           }
           more = cursor !== null;
           candidates.push(...result.value.hits);
+          if (
+            !supplementalLoaded &&
+            (overlay.needsStatusBroaden || overlay.needsProjectBroaden)
+          ) {
+            supplementalLoaded = true;
+            const broadened = await fetchPage(
+              deps,
+              {
+                ...input,
+                limit: 50,
+                cursor: undefined,
+                readingStatuses: overlay.needsStatusBroaden
+                  ? [...TriageStateSchema.options]
+                  : input.readingStatuses,
+                brainStatuses: overlay.needsStatusBroaden
+                  ? undefined
+                  : input.brainStatuses,
+                projectIds: overlay.needsProjectBroaden
+                  ? undefined
+                  : input.projectIds,
+              },
+              session.access_token,
+              controller.signal,
+            );
+            if (stale()) return { ok: false, error: "stale" };
+            if (broadened.ok === false && broadened.error !== "transport")
+              return { ok: false, error: broadened.error };
+            if (broadened.ok) {
+              for (const hit of broadened.value.hits) {
+                if (overlay.isTouchedByPendingFilters(hit)) {
+                  candidates.push(hit);
+                }
+              }
+            }
+          }
         } else {
           const local = overlay.broaden
             ? { query: input.query, types: input.types, includeDiscarded: true }
@@ -669,7 +769,15 @@ export function createMobileSearchController(deps: SearchDependencies) {
         hits: hits.slice(0, count).map((hit) => presentHit(hit, store)),
         next: more || hits.length > count ? { pageChainId: id, count } : null,
       };
-      chain = { key, page, candidates, cursor, seen, offline };
+      chain = {
+        key,
+        page,
+        candidates,
+        cursor,
+        seen,
+        offline,
+        supplementalLoaded,
+      };
       return { ok: true, value: page };
     } catch {
       return { ok: false, error: seq === sequence ? "unavailable" : "stale" };
