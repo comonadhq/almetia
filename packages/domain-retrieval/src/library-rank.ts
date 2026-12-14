@@ -161,7 +161,7 @@ export function extractQueryPhraseClauses(
           .filter((token) => !token.negated)
           .flatMap((token) => extractAlnumWords(token.text)),
       ),
-    ).slice(0, 24);
+    );
     const negatedTerms: LibraryNegatedTerm[] = [];
     for (const token of current) {
       if (!token.negated) continue;

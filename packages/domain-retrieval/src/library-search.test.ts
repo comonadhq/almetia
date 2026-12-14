@@ -645,6 +645,17 @@ describe("library-rank pure ranking", () => {
       note: true,
     });
   });
+
+  test("extractQueryPhraseClauses keeps more than 24 positive terms in positiveScanTerms", () => {
+    const terms = Array.from(
+      { length: 28 },
+      (_, index) => `w${String(index + 1).padStart(2, "0")}`,
+    );
+    const clauses = extractQueryPhraseClauses(terms.join(" "));
+    expect(clauses).toHaveLength(1);
+    expect(clauses[0]?.positiveUnquotedTerms).toEqual(terms);
+    expect(clauses[0]?.positiveScanTerms).toEqual(terms);
+  });
 });
 
 describe("searchLibrary [control:library-search-source-read-blind]", () => {
