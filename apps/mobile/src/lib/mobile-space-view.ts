@@ -1003,8 +1003,44 @@ export async function applyReading(
         ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
       });
       switch (migrated.kind) {
-        case "ok":
+        case "ok": {
           store.pinDocumentOffline(change.documentId, spaceId, change.nowIso);
+          const hasLateCacheMedia = store
+            .listDocumentMedia(change.documentId)
+            .some(
+              (row) =>
+                row.evicted_at === null &&
+                row.local_path !== null &&
+                row.storage_root !== "document",
+            );
+          if (hasLateCacheMedia) {
+            const lateMigrated = await migratePinnedDocumentMedia({
+              documentId: change.documentId,
+              sessionUserId: change.sessionUserId,
+              spaceId,
+              getStore: () => store,
+              fileBackend: change.fileBackend,
+              ...(change.signal !== undefined ? { signal: change.signal } : {}),
+              ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+            });
+            if (lateMigrated.kind === "storage_error") {
+              store.unpinDocumentOffline(change.documentId, change.nowIso);
+              return {
+                ok: false,
+                error: { kind: "StorageError", reason: lateMigrated.reason },
+              };
+            }
+            if (lateMigrated.kind === "cancelled") {
+              store.unpinDocumentOffline(change.documentId, change.nowIso);
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Pin migration was cancelled.",
+                },
+              };
+            }
+          }
           notifyMobileSpaceViewChange();
           return {
             ok: true,
@@ -1015,6 +1051,7 @@ export async function applyReading(
               cacheBreakdown: store.getCacheBreakdown(spaceId),
             },
           };
+        }
         case "storage_error":
           return {
             ok: false,

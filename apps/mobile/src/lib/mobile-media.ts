@@ -383,15 +383,16 @@ export async function ensureDocumentMediaCached(
           );
         };
 
-        const targetRoot: MediaStorageRoot = store.isDocumentPinnedOffline(
-          options.documentId,
-        )
-          ? "document"
-          : "cache";
-        await options.fileBackend.ensureSpaceMediaDir(
-          options.spaceId,
-          targetRoot,
-        );
+        const ensuredRoots = new Set<MediaStorageRoot>();
+        const ensureMediaRootDir = async (
+          root: MediaStorageRoot,
+        ): Promise<void> => {
+          if (ensuredRoots.has(root)) {
+            return;
+          }
+          await options.fileBackend.ensureSpaceMediaDir(options.spaceId, root);
+          ensuredRoots.add(root);
+        };
 
         for (
           let offset = 0;
@@ -441,17 +442,23 @@ export async function ensureDocumentMediaCached(
               return { kind: "cancelled" };
             }
             const ext = extensionForMediaMime(item.mimeType);
-            const targetPath = options.fileBackend.mediaFilePath(
+            const downloadRoot: MediaStorageRoot = options
+              .getStore()
+              .isDocumentPinnedOffline(options.documentId)
+              ? "document"
+              : "cache";
+            await ensureMediaRootDir(downloadRoot);
+            const downloadPath = options.fileBackend.mediaFilePath(
               options.spaceId,
               item.contentHash,
               ext,
-              targetRoot,
+              downloadRoot,
             );
             try {
               const lease = await downloadMediaPathShared(
                 options.fileBackend,
                 item.url,
-                targetPath,
+                downloadPath,
               );
               try {
                 if (!(await checkValid())) {
@@ -460,20 +467,125 @@ export async function ensureDocumentMediaCached(
                     const stillReferencedInSpace =
                       liveStore.getActiveSpaceId() === options.spaceId &&
                       liveStore.getVerifiedUserId() === options.sessionUserId &&
-                      liveStore.hasLiveMediaPathReference(targetPath);
+                      liveStore.hasLiveMediaPathReference(downloadPath);
                     if (!stillReferencedInSpace) {
-                      await options.fileBackend.deleteFileIfExists(targetPath);
+                      await options.fileBackend.deleteFileIfExists(
+                        downloadPath,
+                      );
                     }
                   }
                   return { kind: "cancelled" };
+                }
+                let finalRoot: MediaStorageRoot = downloadRoot;
+                let finalPath = downloadPath;
+                if (
+                  downloadRoot !== "document" &&
+                  options.getStore().isDocumentPinnedOffline(options.documentId)
+                ) {
+                  const copyFileVerified = options.fileBackend.copyFileVerified;
+                  if (copyFileVerified === undefined) {
+                    if (
+                      lease !== null &&
+                      !lease.hasOtherOwners() &&
+                      !options
+                        .getStore()
+                        .hasLiveMediaPathReference(downloadPath)
+                    ) {
+                      await deleteMediaPathQuietly(
+                        options.fileBackend,
+                        downloadPath,
+                      );
+                    }
+                    throw new Error(
+                      "Durable media copy backend is unavailable.",
+                    );
+                  }
+                  await ensureMediaRootDir("document");
+                  const documentPath = options.fileBackend.mediaFilePath(
+                    options.spaceId,
+                    item.contentHash,
+                    ext,
+                    "document",
+                  );
+                  const expectedSize =
+                    options.fileBackend.getFileSize !== undefined
+                      ? await options.fileBackend.getFileSize(downloadPath)
+                      : item.byteSize;
+                  let promoted = false;
+                  if (await options.fileBackend.fileExists(documentPath)) {
+                    const existingSize =
+                      options.fileBackend.getFileSize !== undefined
+                        ? await options.fileBackend.getFileSize(documentPath)
+                        : expectedSize;
+                    if (
+                      expectedSize !== null &&
+                      expectedSize > 0 &&
+                      existingSize === expectedSize
+                    ) {
+                      promoted = true;
+                    }
+                  }
+                  if (!promoted) {
+                    const copied = await copyFileVerified(
+                      downloadPath,
+                      documentPath,
+                    );
+                    if (
+                      copied.byteSize <= 0 ||
+                      (expectedSize !== null &&
+                        expectedSize > 0 &&
+                        copied.byteSize !== expectedSize)
+                    ) {
+                      if (
+                        !options
+                          .getStore()
+                          .hasLiveMediaPathReference(documentPath)
+                      ) {
+                        await deleteMediaPathQuietly(
+                          options.fileBackend,
+                          documentPath,
+                        );
+                      }
+                      throw new Error(
+                        "Copied media byte size did not match downloaded file.",
+                      );
+                    }
+                  }
+                  if (!(await checkValid())) {
+                    if (
+                      !options
+                        .getStore()
+                        .hasLiveMediaPathReference(documentPath)
+                    ) {
+                      await deleteMediaPathQuietly(
+                        options.fileBackend,
+                        documentPath,
+                      );
+                    }
+                    if (
+                      lease !== null &&
+                      !lease.hasOtherOwners() &&
+                      !options
+                        .getStore()
+                        .hasLiveMediaPathReference(downloadPath)
+                    ) {
+                      await deleteMediaPathQuietly(
+                        options.fileBackend,
+                        downloadPath,
+                      );
+                    }
+                    return { kind: "cancelled" };
+                  }
+                  finalRoot = "document";
+                  finalPath = documentPath;
                 }
                 options.getStore().upsertDocumentMediaCache(
                   {
                     documentId: options.documentId,
                     mediaId: item.mediaId.toLowerCase(),
                     spaceId: options.spaceId,
-                    localPath: targetPath,
-                    storageRoot: targetRoot,
+                    localPath: finalPath,
+                    storageRoot: finalRoot,
                     mimeType: item.mimeType,
                     byteSize: item.byteSize,
                     width: item.width,
@@ -481,6 +593,17 @@ export async function ensureDocumentMediaCached(
                   },
                   { nowIso, pinDocument: true },
                 );
+                if (
+                  finalPath !== downloadPath &&
+                  lease !== null &&
+                  !lease.hasOtherOwners() &&
+                  !options.getStore().hasLiveMediaPathReference(downloadPath)
+                ) {
+                  await deleteMediaPathQuietly(
+                    options.fileBackend,
+                    downloadPath,
+                  );
+                }
               } finally {
                 lease?.release();
               }

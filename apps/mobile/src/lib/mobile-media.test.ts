@@ -1283,4 +1283,159 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
 
     store.close();
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] promotes media downloaded during an in-flight pin into document storage instead of recording cache root", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    const md = `![Diagram](almetia-media:${MEDIA_1})`;
+    const projection = projectMarkdownToReaderText(md);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Pinned Mid-Download",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+    store.upsertDocumentSnapshot(
+      {
+        id: "40000000-0000-4000-8000-000000000499",
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        markdownContent: md,
+        extractedWith: "defuddle",
+        contentHash: "snap-pin-race",
+        syncSeq: 2,
+        syncXid: 1,
+        capturedAt: NOW_ISO,
+        deletedAt: null,
+      },
+      { nowIso: NOW_ISO, pinDocument: true },
+    );
+
+    const files = new Map<string, Uint8Array>();
+    const payload = new Uint8Array([10, 20, 30, 40, 50, 60]);
+    const gate: {
+      releaseDownload: (() => void) | null;
+      downloadStarted: (() => void) | null;
+    } = { releaseDownload: null, downloadStarted: null };
+    const downloadStartedPromise = new Promise<void>((resolve) => {
+      gate.downloadStarted = resolve;
+    });
+    const backend: MobileMediaFileBackend = {
+      mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+        `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path) => files.has(path),
+      getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+      downloadToPath: async (_url, targetPath) => {
+        gate.downloadStarted?.();
+        await new Promise<void>((resolve) => {
+          gate.releaseDownload = resolve;
+        });
+        files.set(targetPath, new Uint8Array(payload));
+      },
+      copyFileVerified: async (sourcePath, targetPath) => {
+        const bytes = files.get(sourcePath);
+        if (bytes === undefined) {
+          throw new Error("Missing source file");
+        }
+        files.set(targetPath, new Uint8Array(bytes));
+        return { byteSize: bytes.byteLength };
+      },
+      deleteFileIfExists: async (path) => {
+        files.delete(path);
+      },
+      purgeAllMedia: async () => {
+        files.clear();
+      },
+    };
+
+    const cachePath = backend.mediaFilePath(SPACE_A, HASH_1, "png", "cache");
+    const docPath = backend.mediaFilePath(SPACE_A, HASH_1, "png", "document");
+
+    const downloadPromise = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      sessionUserId: USER_ID,
+      spaceId: SPACE_A,
+      documentId: DOC_OLD,
+      mediaSlots: projection.media,
+      getStore: () => store,
+      fileBackend: backend,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId: MEDIA_1,
+                url: "https://storage.example/mid-pin.png",
+                expiresAt: "2026-12-14T16:00:00.000Z",
+                mimeType: "image/png",
+                byteSize: payload.byteLength,
+                width: 600,
+                height: 400,
+                contentHash: HASH_1,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      nowIso: NOW_ISO,
+    });
+
+    await downloadStartedPromise;
+    const pinned = await applyReading({
+      kind: "pin_offline",
+      documentId: DOC_OLD,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso: NOW_ISO,
+    });
+    expect(pinned.ok).toBe(true);
+    expect(store.isDocumentPinnedOffline(DOC_OLD)).toBe(true);
+
+    gate.releaseDownload?.();
+    const downloadResult = await downloadPromise;
+    expect(downloadResult.kind).toBe("ok");
+    if (downloadResult.kind === "ok") {
+      expect(downloadResult.downloadedCount).toBe(1);
+      expect(downloadResult.failedCount).toBe(0);
+    }
+
+    const mediaRow = store.listDocumentMedia(DOC_OLD)[0];
+    expect(mediaRow?.storage_root).toBe("document");
+    expect(mediaRow?.local_path).toBe(docPath);
+    expect(files.has(docPath)).toBe(true);
+    expect(files.has(cachePath)).toBe(false);
+
+    store.close();
+  });
 });
