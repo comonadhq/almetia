@@ -666,7 +666,18 @@ function documentShareBackend(): ImageShareBackend {
   };
 }
 
+let defaultImageShareBackendOverride: ImageShareBackend | null | undefined;
+
+export function setDefaultImageShareBackendForTests(
+  backend: ImageShareBackend | null | undefined,
+): void {
+  defaultImageShareBackendOverride = backend;
+}
+
 function resolveImageShareBackend(): ImageShareBackend | undefined {
+  if (defaultImageShareBackendOverride !== undefined) {
+    return defaultImageShareBackendOverride ?? undefined;
+  }
   if (Reflect.has(globalThis, "expo") === false) return undefined;
   return documentShareBackend();
 }
@@ -819,6 +830,27 @@ export function resolveAppGroupBackend(
     resolveImageShareBackend() ??
     null
   );
+}
+
+function resolvePendingCaptureBackends(
+  backend?: AppGroupFileBackend | null,
+): readonly AppGroupFileBackend[] {
+  if (backend !== undefined) {
+    return backend === null ? [] : [backend];
+  }
+  const primary =
+    defaultAppGroupBackendOverride !== undefined
+      ? defaultAppGroupBackendOverride
+      : createNativeAppGroupBackend(ALMETIA_APP_GROUP_ID);
+  const imageShare = resolveImageShareBackend() ?? null;
+  const backends: AppGroupFileBackend[] = [];
+  if (primary !== null) {
+    backends.push(primary);
+  }
+  if (imageShare !== null && imageShare !== primary) {
+    backends.push(imageShare);
+  }
+  return backends;
 }
 
 export interface SyncProjectsSnapshotOptions {
@@ -1610,8 +1642,8 @@ export async function submitImageShare(
 export async function drainPendingImageShares(
   options: DrainPendingImageSharesOptions,
 ): Promise<ImageShareDrainResult> {
-  const backend = resolveAppGroupBackend(options.backend);
-  if (backend === null || options.signal?.aborted) {
+  const backends = resolvePendingCaptureBackends(options.backend);
+  if (backends.length === 0 || options.signal?.aborted) {
     return {
       uploadedCount: 0,
       deferredCount: 0,
@@ -1620,29 +1652,6 @@ export async function drainPendingImageShares(
       requiresSignIn: false,
       billingRequired: false,
       aborted: Boolean(options.signal?.aborted),
-      items: [],
-    };
-  }
-
-  const allFiles = await backend.listFiles(PENDING_CAPTURES_DIR);
-  const eligibleFiles = [...allFiles]
-    .filter(
-      (fileName) =>
-        isEligibleCaptureFileName(fileName) &&
-        (options.captureId === undefined ||
-          fileName === options.captureId + ".json"),
-    )
-    .sort((left, right) => left.localeCompare(right));
-
-  if (eligibleFiles.length === 0) {
-    return {
-      uploadedCount: 0,
-      deferredCount: 0,
-      quarantinedCount: 0,
-      rejectedForeignCount: 0,
-      requiresSignIn: false,
-      billingRequired: false,
-      aborted: false,
       items: [],
     };
   }
@@ -1668,244 +1677,266 @@ export async function drainPendingImageShares(
     return currentSpace !== null && currentSpace === options.authorizedSpaceId;
   };
 
-  for (const fileName of eligibleFiles) {
-    if (!isAuthorized()) {
-      aborted = true;
-      items.push({ status: "aborted", fileName });
-      break;
-    }
+  for (const backend of backends) {
+    const allFiles = await backend.listFiles(PENDING_CAPTURES_DIR);
+    const eligibleFiles = [...allFiles]
+      .filter(
+        (fileName) =>
+          isEligibleCaptureFileName(fileName) &&
+          (options.captureId === undefined ||
+            fileName === options.captureId + ".json"),
+      )
+      .sort((left, right) => left.localeCompare(right));
 
-    const pendingPath = `${PENDING_CAPTURES_DIR}/${fileName}`;
-    const raw = await backend.readFile(pendingPath);
-    if (raw === null) {
-      items.push({ status: "already_acked", fileName });
-      continue;
-    }
-    if (!isAuthorized()) {
-      aborted = true;
-      items.push({ status: "aborted", fileName });
-      break;
-    }
-
-    const parsed = parseAppGroupCapture(raw);
-    if (!parsed.ok) {
-      const moved = await backend.moveFileAtomic(
-        pendingPath,
-        `${QUARANTINE_DIR}/${fileName}`,
-      );
-      if (moved) {
-        const orphanMedia = extractSafeMediaFileNameFromRawJson(raw);
-        if (orphanMedia !== null) {
-          await backend.deleteFile(`${PENDING_MEDIA_DIR}/${orphanMedia}`);
-        }
-        quarantinedCount += 1;
-        items.push({ status: "quarantined", fileName, reason: parsed.reason });
-      } else {
-        items.push({ status: "already_acked", fileName });
+    for (const fileName of eligibleFiles) {
+      if (!isAuthorized()) {
+        aborted = true;
+        items.push({ status: "aborted", fileName });
+        break;
       }
-      continue;
-    }
 
-    const { item } = parsed;
-    if (item.kind !== "image") {
-      continue;
-    }
-
-    if (item.spaceId !== options.authorizedSpaceId) {
-      const moved = await backend.moveFileAtomic(
-        pendingPath,
-        `${QUARANTINE_DIR}/foreign-${fileName}`,
-      );
-      if (moved) {
-        await backend.deleteFile(`${PENDING_MEDIA_DIR}/${item.mediaFileName}`);
-        rejectedForeignCount += 1;
-        items.push({
-          status: "rejected_foreign_space",
-          fileName,
-          captureId: item.captureId,
-          itemSpaceId: item.spaceId,
-        });
-      } else {
+      const pendingPath = `${PENDING_CAPTURES_DIR}/${fileName}`;
+      const raw = await backend.readFile(pendingPath);
+      if (raw === null) {
         items.push({ status: "already_acked", fileName });
+        continue;
       }
-      continue;
-    }
+      if (!isAuthorized()) {
+        aborted = true;
+        items.push({ status: "aborted", fileName });
+        break;
+      }
 
-    if (options.authToken.trim().length === 0) {
-      requiresSignIn = true;
-      deferredCount += 1;
-      items.push({
-        status: "deferred",
-        fileName,
-        captureId: item.captureId,
-        reason: "Sign in required",
-      });
-      break;
-    }
-
-    const mediaPath = `${PENDING_MEDIA_DIR}/${item.mediaFileName}`;
-    const bytes = await readStagedBytes(backend, mediaPath);
-    if (bytes === null) {
-      const stillPending = await backend.readFile(pendingPath);
-      if (stillPending === null) {
-        items.push({ status: "already_acked", fileName });
-      } else {
+      const parsed = parseAppGroupCapture(raw);
+      if (!parsed.ok) {
         const moved = await backend.moveFileAtomic(
           pendingPath,
           `${QUARANTINE_DIR}/${fileName}`,
         );
         if (moved) {
-          await backend.deleteFile(mediaPath);
+          const orphanMedia = extractSafeMediaFileNameFromRawJson(raw);
+          if (orphanMedia !== null) {
+            await backend.deleteFile(`${PENDING_MEDIA_DIR}/${orphanMedia}`);
+          }
           quarantinedCount += 1;
           items.push({
             status: "quarantined",
             fileName,
-            reason: "missing_media_file",
+            reason: parsed.reason,
           });
         } else {
           items.push({ status: "already_acked", fileName });
         }
+        continue;
       }
-      continue;
-    }
 
-    if (isAuthorized() === false) {
-      aborted = true;
-      items.push({ status: "aborted", fileName });
-      break;
-    }
+      const { item } = parsed;
+      if (item.kind !== "image") {
+        continue;
+      }
 
-    const uploaded = await uploadImageCapture({
-      apiBaseUrl: options.apiBaseUrl,
-      authToken: options.authToken,
-      provider: item.provider ?? "ios_share",
-      expectedSpaceId: item.spaceId,
-      ...(item.mediaId === undefined ? {} : { mediaId: item.mediaId }),
-      async onFinalized(mediaId) {
-        if (isAuthorized() === false)
-          throw new Error("The active Space changed.");
-        await writePendingCaptureAtomic(backend, { ...item, mediaId });
-      },
-      bytes,
-      idempotencyKey: item.captureId,
-      ...(item.title !== undefined ? { title: item.title } : {}),
-      ...(item.caption !== undefined ? { caption: item.caption } : {}),
-      ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
-      async fetchFn(url, init) {
-        if (isAuthorized() === false)
-          throw new Error("The active Space changed.");
-        return (options.fetchFn ?? fetch)(url, init);
-      },
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
-
-    switch (uploaded.status) {
-      case "uploaded": {
-        if (!isAuthorized()) {
-          aborted = true;
-          items.push({ status: "aborted", fileName });
-          break;
-        }
-        if (item.provider === "api") {
-          const saved = await backend.writeFileAtomic(
-            receiptPath(item.spaceId, item.captureId),
-            JSON.stringify(uploaded.result),
+      if (item.spaceId !== options.authorizedSpaceId) {
+        const moved = await backend.moveFileAtomic(
+          pendingPath,
+          `${QUARANTINE_DIR}/foreign-${fileName}`,
+        );
+        if (moved) {
+          await backend.deleteFile(
+            `${PENDING_MEDIA_DIR}/${item.mediaFileName}`,
           );
-          if (saved === false)
-            throw new Error("Could not store the image capture receipt.");
-        }
-        const deletedPending = await backend.deleteFile(pendingPath);
-        if (!deletedPending) {
-          deferredCount += 1;
+          rejectedForeignCount += 1;
           items.push({
-            status: "deferred",
+            status: "rejected_foreign_space",
             fileName,
             captureId: item.captureId,
-            reason: "pending_record_delete_failed",
+            itemSpaceId: item.spaceId,
           });
-          break;
+        } else {
+          items.push({ status: "already_acked", fileName });
         }
-        await backend.deleteFile(mediaPath);
-        uploadedCount += 1;
-        if (item.projectId !== undefined && item.projectId !== null) {
-          drainedSelections.push({
-            captureId: item.captureId,
-            projectId: item.projectId,
-            createdAt: item.createdAt,
-          });
-        }
-        items.push({
-          status: "uploaded",
-          fileName,
-          captureId: item.captureId,
-          documentId: uploaded.result.documentId,
-          mediaId: uploaded.result.mediaId,
-          ...(item.projectId !== undefined && item.projectId !== null
-            ? { projectId: item.projectId }
-            : {}),
-          createdAt: item.createdAt,
-        });
-        break;
+        continue;
       }
-      case "auth_required": {
+
+      if (options.authToken.trim().length === 0) {
         requiresSignIn = true;
         deferredCount += 1;
         items.push({
           status: "deferred",
           fileName,
           captureId: item.captureId,
-          reason: uploaded.reason,
+          reason: "Sign in required",
         });
         break;
       }
-      case "billing_required": {
-        billingRequired = true;
-        deferredCount += 1;
-        items.push({
-          status: "deferred",
-          fileName,
-          captureId: item.captureId,
-          reason: uploaded.reason,
-        });
-        break;
-      }
-      case "transient_failure": {
-        deferredCount += 1;
-        items.push({
-          status: "deferred",
-          fileName,
-          captureId: item.captureId,
-          reason: uploaded.reason,
-        });
-        break;
-      }
-      case "invalid_media":
-      case "permanent_failure": {
-        const moved = await backend.moveFileAtomic(
-          pendingPath,
-          `${QUARANTINE_DIR}/${fileName}`,
-        );
-        if (moved) {
-          await backend.deleteFile(mediaPath);
-          quarantinedCount += 1;
-          items.push({
-            status: "quarantined",
-            fileName,
-            reason: uploaded.reason,
-          });
-        } else {
+
+      const mediaPath = `${PENDING_MEDIA_DIR}/${item.mediaFileName}`;
+      const bytes = await readStagedBytes(backend, mediaPath);
+      if (bytes === null) {
+        const stillPending = await backend.readFile(pendingPath);
+        if (stillPending === null) {
           items.push({ status: "already_acked", fileName });
+        } else {
+          const moved = await backend.moveFileAtomic(
+            pendingPath,
+            `${QUARANTINE_DIR}/${fileName}`,
+          );
+          if (moved) {
+            await backend.deleteFile(mediaPath);
+            quarantinedCount += 1;
+            items.push({
+              status: "quarantined",
+              fileName,
+              reason: "missing_media_file",
+            });
+          } else {
+            items.push({ status: "already_acked", fileName });
+          }
         }
-        break;
+        continue;
       }
-      case "aborted": {
+
+      if (isAuthorized() === false) {
         aborted = true;
         items.push({ status: "aborted", fileName });
         break;
       }
-      default: {
-        const exhaustive: never = uploaded;
-        return exhaustive;
+
+      const uploaded = await uploadImageCapture({
+        apiBaseUrl: options.apiBaseUrl,
+        authToken: options.authToken,
+        provider: item.provider ?? "ios_share",
+        expectedSpaceId: item.spaceId,
+        ...(item.mediaId === undefined ? {} : { mediaId: item.mediaId }),
+        async onFinalized(mediaId) {
+          if (isAuthorized() === false)
+            throw new Error("The active Space changed.");
+          await writePendingCaptureAtomic(backend, { ...item, mediaId });
+        },
+        bytes,
+        idempotencyKey: item.captureId,
+        ...(item.title !== undefined ? { title: item.title } : {}),
+        ...(item.caption !== undefined ? { caption: item.caption } : {}),
+        ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
+        async fetchFn(url, init) {
+          if (isAuthorized() === false)
+            throw new Error("The active Space changed.");
+          return (options.fetchFn ?? fetch)(url, init);
+        },
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+
+      switch (uploaded.status) {
+        case "uploaded": {
+          if (!isAuthorized()) {
+            aborted = true;
+            items.push({ status: "aborted", fileName });
+            break;
+          }
+          if (item.provider === "api") {
+            const saved = await backend.writeFileAtomic(
+              receiptPath(item.spaceId, item.captureId),
+              JSON.stringify(uploaded.result),
+            );
+            if (saved === false)
+              throw new Error("Could not store the image capture receipt.");
+          }
+          const deletedPending = await backend.deleteFile(pendingPath);
+          if (!deletedPending) {
+            deferredCount += 1;
+            items.push({
+              status: "deferred",
+              fileName,
+              captureId: item.captureId,
+              reason: "pending_record_delete_failed",
+            });
+            break;
+          }
+          await backend.deleteFile(mediaPath);
+          uploadedCount += 1;
+          if (item.projectId !== undefined && item.projectId !== null) {
+            drainedSelections.push({
+              captureId: item.captureId,
+              projectId: item.projectId,
+              createdAt: item.createdAt,
+            });
+          }
+          items.push({
+            status: "uploaded",
+            fileName,
+            captureId: item.captureId,
+            documentId: uploaded.result.documentId,
+            mediaId: uploaded.result.mediaId,
+            ...(item.projectId !== undefined && item.projectId !== null
+              ? { projectId: item.projectId }
+              : {}),
+            createdAt: item.createdAt,
+          });
+          break;
+        }
+        case "auth_required": {
+          requiresSignIn = true;
+          deferredCount += 1;
+          items.push({
+            status: "deferred",
+            fileName,
+            captureId: item.captureId,
+            reason: uploaded.reason,
+          });
+          break;
+        }
+        case "billing_required": {
+          billingRequired = true;
+          deferredCount += 1;
+          items.push({
+            status: "deferred",
+            fileName,
+            captureId: item.captureId,
+            reason: uploaded.reason,
+          });
+          break;
+        }
+        case "transient_failure": {
+          deferredCount += 1;
+          items.push({
+            status: "deferred",
+            fileName,
+            captureId: item.captureId,
+            reason: uploaded.reason,
+          });
+          break;
+        }
+        case "invalid_media":
+        case "permanent_failure": {
+          const moved = await backend.moveFileAtomic(
+            pendingPath,
+            `${QUARANTINE_DIR}/${fileName}`,
+          );
+          if (moved) {
+            await backend.deleteFile(mediaPath);
+            quarantinedCount += 1;
+            items.push({
+              status: "quarantined",
+              fileName,
+              reason: uploaded.reason,
+            });
+          } else {
+            items.push({ status: "already_acked", fileName });
+          }
+          break;
+        }
+        case "aborted": {
+          aborted = true;
+          items.push({ status: "aborted", fileName });
+          break;
+        }
+        default: {
+          const exhaustive: never = uploaded;
+          return exhaustive;
+        }
+      }
+
+      if (aborted || requiresSignIn || billingRequired) {
+        break;
       }
     }
 
@@ -1914,11 +1945,18 @@ export async function drainPendingImageShares(
     }
   }
 
-  if (drainedSelections.length > 0 && !aborted && isAuthorized()) {
+  const recentProjectsBackend =
+    resolveAppGroupBackend(options.backend) ?? backends[0];
+  if (
+    drainedSelections.length > 0 &&
+    !aborted &&
+    isAuthorized() &&
+    recentProjectsBackend !== undefined
+  ) {
     await reconcileRecentProjectsFromDrained({
       spaceId: options.authorizedSpaceId,
       selections: drainedSelections,
-      backend,
+      backend: recentProjectsBackend,
     });
   }
 
@@ -1953,14 +1991,20 @@ export async function writePendingCaptureAtomic(
 export async function listPendingAppGroupCaptureIds(
   backend?: AppGroupFileBackend | null,
 ): Promise<readonly string[]> {
-  const resolved = resolveAppGroupBackend(backend);
-  if (resolved === null) {
+  const backends = resolvePendingCaptureBackends(backend);
+  if (backends.length === 0) {
     return [];
   }
-  const files = await resolved.listFiles(PENDING_CAPTURES_DIR);
-  return files
-    .filter((fileName) => isEligibleCaptureFileName(fileName))
-    .map((fileName) => fileName.slice(0, -".json".length));
+  const uniqueIds = new Set<string>();
+  for (const entry of backends) {
+    const files = await entry.listFiles(PENDING_CAPTURES_DIR);
+    for (const fileName of files) {
+      if (isEligibleCaptureFileName(fileName)) {
+        uniqueIds.add(fileName.slice(0, -".json".length));
+      }
+    }
+  }
+  return [...uniqueIds].sort((left, right) => left.localeCompare(right));
 }
 
 export async function countPendingAppGroupCaptures(
@@ -1987,11 +2031,27 @@ export async function countPendingOutboxAndAppGroup(
 export async function wipeAppGroupQueue(
   backend?: AppGroupFileBackend | null,
 ): Promise<boolean> {
-  const resolved = resolveAppGroupBackend(backend);
-  if (resolved === null) {
+  const backends = resolvePendingCaptureBackends(backend);
+  if (backends.length === 0) {
     return true;
   }
-  return resolved.wipeQueue();
+  let allWiped = true;
+  let firstError: unknown = null;
+  for (const entry of backends) {
+    try {
+      const ok = await entry.wipeQueue();
+      if (!ok) {
+        allWiped = false;
+      }
+    } catch (error) {
+      allWiped = false;
+      firstError ??= error;
+    }
+  }
+  if (firstError !== null) {
+    throw firstError;
+  }
+  return allWiped;
 }
 
 export interface InMemoryAppGroupBackend extends AppGroupFileBackend {

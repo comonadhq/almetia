@@ -1493,3 +1493,126 @@ test("[criterion:CAP-2] [control:android-write-order] commits verified bytes bef
     backend.binaryFiles.get(PENDING_MEDIA_DIR + "/" + captureId + ".gif"),
   ).toEqual(imageBytes);
 });
+
+test("[criterion:CAP-2] [criterion:CACHE-5] includes the document image share queue in iOS pending counts, sync drain, and sign-out wipe", async () => {
+  const appGroupBackend = createInMemoryAppGroupBackend();
+  const docImageBackend = createInMemoryAppGroupBackend();
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceId(SPACE_A);
+
+  queue.setDefaultAppGroupBackendForTests(appGroupBackend);
+  queue.setDefaultImageShareBackendForTests(docImageBackend);
+  try {
+    const offlineOutcome = await queue.submitImageShare({
+      apiBaseUrl: "https://api.example.test",
+      authToken: "token",
+      provider: "api",
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      idempotencyKey: captureId,
+      createdAt: "2026-12-14T10:00:00.000Z",
+      verifyAuthorizedSpace: () => SPACE_A,
+      fetchFn: async () => {
+        throw new TypeError("Offline");
+      },
+    });
+    expect(offlineOutcome).toEqual({ status: "queued" });
+    expect(await countPendingAppGroupCaptures()).toBe(1);
+    expect(await queue.countPendingOutboxAndAppGroup(store)).toBe(1);
+
+    const mediaId = "99999999-9999-4999-8999-999999999901";
+    const documentId = "99999999-9999-4999-8999-999999999902";
+    const drained = await drainPendingImageShares({
+      authorizedSpaceId: SPACE_A,
+      apiBaseUrl: "https://api.example.test",
+      authToken: "token",
+      verifyAuthorizedSpace: () => SPACE_A,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/media/uploads")) {
+          return new Response(
+            JSON.stringify({
+              mediaId,
+              storageKey: `${SPACE_A}/${mediaId}`,
+              uploadUrl: "https://uploads.example.test/put",
+              token: "tok",
+              expiresAt: "2026-12-14T11:00:00.000Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://uploads.example.test/put") {
+          return new Response(null, { status: 200 });
+        }
+        if (url.endsWith("/v1/media/finalize")) {
+          return new Response(
+            JSON.stringify({
+              media: {
+                id: mediaId,
+                spaceId: SPACE_A,
+                storageKey: `${SPACE_A}/${mediaId}`,
+                contentHash: "a".repeat(64),
+                mimeType: "image/gif",
+                byteSize: imageBytes.byteLength,
+                width: 2,
+                height: 2,
+                origin: "share",
+                sourceUrl: null,
+                status: "ready",
+                expiresAt: null,
+                createdAt: "2026-12-14T10:00:00.000Z",
+                updatedAt: "2026-12-14T10:00:00.000Z",
+              },
+              deduplicated: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/captures/image")) {
+          return new Response(
+            JSON.stringify({
+              captureEventId: "88888888-8888-4888-8888-888888888840",
+              documentId,
+              snapshotId: "88888888-8888-4888-8888-888888888842",
+              mediaId,
+              duplicate: false,
+              resolvedToInbox: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    expect(drained.uploadedCount).toBe(1);
+    expect(await countPendingAppGroupCaptures()).toBe(0);
+
+    const secondId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee45";
+    await queue.stageImageShare({
+      backend: docImageBackend,
+      captureId: secondId,
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      createdAt: "2026-12-14T10:05:00.000Z",
+    });
+    await writePendingCaptureAtomic(appGroupBackend, {
+      version: 1,
+      captureId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee46",
+      spaceId: SPACE_A,
+      kind: "url",
+      url: "https://almetia.com/post",
+      createdAt: "2026-12-14T10:06:00.000Z",
+    });
+    expect(await countPendingAppGroupCaptures()).toBe(2);
+    expect(await wipeAppGroupQueue()).toBe(true);
+    expect(await countPendingAppGroupCaptures()).toBe(0);
+    expect(appGroupBackend.files.size).toBe(0);
+    expect(docImageBackend.files.size).toBe(0);
+    expect(docImageBackend.binaryFiles.size).toBe(0);
+  } finally {
+    queue.setDefaultAppGroupBackendForTests(undefined);
+    queue.setDefaultImageShareBackendForTests(undefined);
+    store.close();
+  }
+});
