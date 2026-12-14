@@ -778,3 +778,66 @@ test("[criterion:CAP-1] persists edited payload with durable key across crash be
     );
   }
 });
+
+test("[criterion:CAP-1] clears persisted pending share with matching digest on cancel after restart so re-sharing uses the new edits", () => {
+  const storage = new Map<string, string>();
+  const fp = buildShareIntentFingerprint({
+    text: "Cancel after restart passage",
+  });
+  const digest = "sha256-digest-from-share-screen";
+  const PROJECT_B = "44444444-4444-4444-8444-444444444444";
+
+  interface TextShareDraft {
+    readonly kind: "text";
+    readonly rawText: string;
+    readonly title: string;
+    readonly note: string;
+    readonly sourceUrl: string | null;
+    readonly projectId: string | null;
+  }
+
+  const firstDraft: TextShareDraft = {
+    kind: "text",
+    rawText: "Cancel after restart passage",
+    title: "Cancelled Title",
+    note: "Cancelled Note",
+    sourceUrl: null,
+    projectId: PROJECT_A,
+  };
+  const beforeRestart = createShareIntentGuard<TextShareDraft>(storage);
+  const started = beforeRestart.beginSubmit(
+    fp,
+    () => "op-cancelled-1",
+    firstDraft,
+    SPACE_A,
+    digest,
+  );
+  expect(started.ok).toBe(true);
+  expect(storage.size).toBe(1);
+
+  const afterRestart = createShareIntentGuard<TextShareDraft>(storage);
+  afterRestart.cancelDraft(fp);
+  afterRestart.clearPendingRecord(SPACE_A, digest);
+  expect(storage.size).toBe(0);
+
+  const secondDraft: TextShareDraft = {
+    kind: "text",
+    rawText: "Cancel after restart passage",
+    title: "Fresh Title",
+    note: "Fresh Note",
+    sourceUrl: null,
+    projectId: PROJECT_B,
+  };
+  const nextStart = afterRestart.beginSubmit(
+    fp,
+    () => "op-fresh-2",
+    secondDraft,
+    SPACE_A,
+    digest,
+  );
+  expect(nextStart).toEqual({
+    ok: true,
+    idempotencyKey: "op-fresh-2",
+    payload: secondDraft,
+  });
+});

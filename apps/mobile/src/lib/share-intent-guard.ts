@@ -481,6 +481,26 @@ export function createShareIntentGuard<TPayload = unknown>(
     readonly startWipeGeneration: number;
   } | null = null;
 
+  function pendingShareStorageKey(
+    spaceId: string | undefined,
+    storageFingerprint: string | null,
+  ): string {
+    const digest =
+      storageFingerprint === null ? null : sha256Utf8Hex(storageFingerprint);
+    return JSON.stringify(["pending", spaceId, digest]);
+  }
+
+  function completedShareStorageKey(
+    spaceId: string | undefined,
+    storageFingerprint: string | null,
+    projectId: string | null,
+    payloadSignature: string,
+  ): string {
+    const digest =
+      storageFingerprint === null ? null : sha256Utf8Hex(storageFingerprint);
+    return JSON.stringify([spaceId, digest, projectId, payloadSignature]);
+  }
+
   function isActiveSubmitInvalidated(
     submitted: NonNullable<typeof activeSubmit>,
   ): boolean {
@@ -541,14 +561,10 @@ export function createShareIntentGuard<TPayload = unknown>(
         const incomingSignature = sha256Utf8Hex(
           JSON.stringify(serializableIncoming),
         );
-        const storageDigest =
-          storageFingerprint === null
-            ? null
-            : sha256Utf8Hex(storageFingerprint);
         const pendingStorageKey =
           fingerprint === null
             ? null
-            : JSON.stringify(["pending", spaceId, storageDigest]);
+            : pendingShareStorageKey(spaceId, storageFingerprint);
         const pendingRecord =
           pendingStorageKey === null
             ? null
@@ -564,12 +580,12 @@ export function createShareIntentGuard<TPayload = unknown>(
           const completedStorageKey =
             fingerprint === null
               ? null
-              : JSON.stringify([
+              : completedShareStorageKey(
                   spaceId,
-                  storageDigest,
+                  storageFingerprint,
                   restoredProjectId,
                   pendingRecord.payloadSignature,
-                ]);
+                );
           activeSubmit = {
             fingerprint,
             spaceId,
@@ -586,12 +602,12 @@ export function createShareIntentGuard<TPayload = unknown>(
           const completedStorageKey =
             fingerprint === null
               ? null
-              : JSON.stringify([
+              : completedShareStorageKey(
                   spaceId,
-                  storageDigest,
+                  storageFingerprint,
                   projectId,
                   incomingSignature,
-                ]);
+                );
           const completedRecord =
             completedStorageKey === null
               ? null
@@ -716,7 +732,7 @@ export function createShareIntentGuard<TPayload = unknown>(
       }
       clearStoredShareRecord(
         storage,
-        JSON.stringify(["pending", spaceId, storageFingerprint]),
+        pendingShareStorageKey(spaceId, storageFingerprint),
       );
     },
     isInFlight() {
