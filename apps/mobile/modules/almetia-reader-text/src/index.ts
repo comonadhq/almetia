@@ -44,6 +44,10 @@ export interface NativeScrollProgressPayload {
   readonly progress: number;
 }
 
+export interface NativeRetryMediaPayload {
+  readonly mediaId: string;
+}
+
 export interface NativeScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
@@ -74,6 +78,9 @@ export interface AlmetiaReaderTextViewProps {
   readonly onScrollProgress?:
     | ((event: { readonly nativeEvent: NativeScrollProgressPayload }) => void)
     | undefined;
+  readonly onRetryMedia?:
+    | ((event: { readonly nativeEvent: NativeRetryMediaPayload }) => void)
+    | undefined;
 }
 
 export interface NativeSelectionParityResult {
@@ -96,6 +103,14 @@ interface AlmetiaReaderTextNativeModule {
 let cachedNativeModule: AlmetiaReaderTextNativeModule | null | undefined;
 let cachedNativeView:
   ComponentType<AlmetiaReaderTextViewProps> | null | undefined;
+let testNativeViewOverride:
+  ComponentType<AlmetiaReaderTextViewProps> | null | undefined;
+
+export function setNativeReaderTextViewForTests(
+  view: ComponentType<AlmetiaReaderTextViewProps> | null | undefined,
+): void {
+  testNativeViewOverride = view;
+}
 
 function loadNativeModule(): AlmetiaReaderTextNativeModule | null {
   if (cachedNativeModule !== undefined) {
@@ -117,6 +132,9 @@ export function isNativeReaderTextAvailable(): boolean {
 }
 
 export function getNativeReaderTextView(): ComponentType<AlmetiaReaderTextViewProps> | null {
+  if (testNativeViewOverride !== undefined) {
+    return testNativeViewOverride;
+  }
   if (cachedNativeView !== undefined) {
     return cachedNativeView;
   }

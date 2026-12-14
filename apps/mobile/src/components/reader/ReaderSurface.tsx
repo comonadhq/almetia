@@ -197,31 +197,93 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     [blocks],
   );
 
+  const retryableNativeMedia = useMemo(() => {
+    const seen = new Set<string>();
+    const items: NativeReaderMediaSlotProp[] = [];
+    for (const item of media) {
+      if (item.state !== "missing" && item.state !== "evicted") continue;
+      if (seen.has(item.mediaId)) continue;
+      seen.add(item.mediaId);
+      items.push(item);
+    }
+    return items;
+  }, [media]);
+
   const NativeView = getNativeReaderTextView();
   if (NativeView !== null) {
     return (
-      <NativeView
-        style={[styles.native, { backgroundColor: palette.background }]}
-        documentKey={documentKey}
-        plainText={plainText}
-        blocks={nativeBlocks}
-        highlights={highlights}
-        matches={matches}
-        media={media}
-        scrollRequest={scrollRequest}
-        initialProgress={initialProgress}
-        fontSize={preferences.fontSize}
-        lineHeightMultiple={preferences.lineHeightMultiple}
-        fontFamily={preferences.fontFamily}
-        textColor={palette.text}
-        mutedColor={palette.textMuted}
-        backgroundColorHex={palette.background}
-        onSelectionChange={(event) => onSelectionChange(event.nativeEvent)}
-        onHighlightAction={(event) => onHighlightAction(event.nativeEvent)}
-        onScrollProgress={(event) =>
-          onScrollProgress(event.nativeEvent.progress)
-        }
-      />
+      <View style={[styles.native, { backgroundColor: palette.background }]}>
+        {onRetryMedia !== undefined && retryableNativeMedia.length > 0 ? (
+          <View
+            style={[
+              styles.nativeRetryBar,
+              {
+                borderBottomColor: palette.border,
+                backgroundColor: palette.surface,
+              },
+            ]}
+          >
+            {retryableNativeMedia.map((item) => (
+              <View key={item.mediaId} style={styles.nativeRetryRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.nativeRetryLabel,
+                    { color: palette.textMuted },
+                  ]}
+                >
+                  {item.alt.trim() || "Image"} unavailable offline
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Retry image download for ${item.alt.trim() || "image"}`}
+                  onPress={() => onRetryMedia(item.mediaId)}
+                  style={[
+                    styles.nativeRetryButton,
+                    {
+                      borderColor: palette.border,
+                      backgroundColor: palette.surfaceSubtle,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.retryButtonText, { color: palette.accent }]}
+                  >
+                    Tap to retry
+                  </Text>
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        ) : null}
+        <NativeView
+          style={[styles.native, { backgroundColor: palette.background }]}
+          documentKey={documentKey}
+          plainText={plainText}
+          blocks={nativeBlocks}
+          highlights={highlights}
+          matches={matches}
+          media={media}
+          scrollRequest={scrollRequest}
+          initialProgress={initialProgress}
+          fontSize={preferences.fontSize}
+          lineHeightMultiple={preferences.lineHeightMultiple}
+          fontFamily={preferences.fontFamily}
+          textColor={palette.text}
+          mutedColor={palette.textMuted}
+          backgroundColorHex={palette.background}
+          onSelectionChange={(event) => onSelectionChange(event.nativeEvent)}
+          onHighlightAction={(event) => onHighlightAction(event.nativeEvent)}
+          onScrollProgress={(event) =>
+            onScrollProgress(event.nativeEvent.progress)
+          }
+          onRetryMedia={
+            onRetryMedia !== undefined
+              ? (event) => onRetryMedia(event.nativeEvent.mediaId)
+              : undefined
+          }
+        />
+      </View>
     );
   }
 
@@ -361,6 +423,28 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
 const styles = StyleSheet.create({
   native: {
     flex: 1,
+  },
+  nativeRetryBar: {
+    borderBottomWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    gap: 6,
+  },
+  nativeRetryRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  nativeRetryLabel: {
+    flex: 1,
+    fontSize: 12,
+  },
+  nativeRetryButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
   },
   fallbackScroll: {
     flex: 1,

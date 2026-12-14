@@ -36,7 +36,7 @@ public final class AlmetiaReaderTextModule: Module {
     }
 
     View(AlmetiaReaderTextView.self) {
-      Events("onSelectionChange", "onHighlightAction", "onScrollProgress")
+      Events("onSelectionChange", "onHighlightAction", "onScrollProgress", "onRetryMedia")
 
       Prop("documentKey") { (view: AlmetiaReaderTextView, value: String?) in
         view.setDocumentKey(value)

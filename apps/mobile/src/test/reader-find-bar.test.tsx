@@ -1,4 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+
+mock.module("expo", () => ({
+  requireNativeView: () => null,
+  requireOptionalNativeModule: () => null,
+}));
 import { cleanup, fireEvent, render, screen } from "./native";
 import {
   describeAllReadingStates,
@@ -209,5 +214,85 @@ describe("Shared mobile reading state map and mounted RN test harness [criterion
     fireEvent.click(closeButton);
 
     expect(events).toEqual(["query:spaced", "prev", "next", "close"]);
+  });
+
+  test("[criterion:CACHE-3] exposes media retry handler and accessible retry button on the native iOS ReaderSurface branch", async () => {
+    const { setNativeReaderTextViewForTests } =
+      await import("../../modules/almetia-reader-text/src");
+    const { ReaderSurface } =
+      await import("../components/reader/ReaderSurface");
+    const { DEFAULT_READER_PREFERENCES } =
+      await import("../components/reader/geist-theme");
+
+    let capturedOnRetryMedia:
+      | ((event: {
+          readonly nativeEvent: { readonly mediaId: string };
+        }) => void)
+      | undefined;
+    const StubNativeView = (props: {
+      readonly onRetryMedia?: (event: {
+        readonly nativeEvent: { readonly mediaId: string };
+      }) => void;
+    }) => {
+      capturedOnRetryMedia = props.onRetryMedia;
+      return null;
+    };
+
+    const retriedIds: string[] = [];
+    setNativeReaderTextViewForTests(StubNativeView);
+    try {
+      render(
+        <ReaderSurface
+          documentKey="doc-native-retry"
+          plainText="Article with diagram"
+          blocks={[
+            {
+              id: "b1",
+              kind: "paragraph",
+              text: "Article with diagram",
+              startOffset: 0,
+              endOffset: 20,
+            },
+          ]}
+          media={[
+            {
+              id: "slot-1",
+              mediaId: "media-missing-1",
+              anchorOffset: 20,
+              alt: "System Diagram",
+              placement: "block",
+              localPath: null,
+              width: 800,
+              height: 450,
+              state: "missing",
+            },
+          ]}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={null}
+          initialProgress={0}
+          preferences={DEFAULT_READER_PREFERENCES}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={() => {}}
+          onRetryMedia={(mediaId) => {
+            retriedIds.push(mediaId);
+          }}
+        />,
+      );
+
+      expect(typeof capturedOnRetryMedia).toBe("function");
+      capturedOnRetryMedia?.({
+        nativeEvent: { mediaId: "media-missing-1" },
+      });
+      const retryButton = screen.getByLabelText(
+        "Retry image download for System Diagram",
+      );
+      fireEvent.click(retryButton);
+      expect(retriedIds).toEqual(["media-missing-1", "media-missing-1"]);
+    } finally {
+      setNativeReaderTextViewForTests(undefined);
+    }
   });
 });
