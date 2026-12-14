@@ -51,7 +51,7 @@ import {
   type JobTransport,
   selectTransport,
 } from "@almetia/jobs";
-import { logError, logInfo } from "@almetia/logger";
+import { logError, logInfo, logWarn } from "@almetia/logger";
 import {
   formatMediaRef,
   MAX_MEDIA_PER_DOCUMENT,
@@ -1582,6 +1582,10 @@ export interface RepairLegacyDocumentSnapshotsResult {
   readonly repairedDocumentIds: readonly string[];
 }
 
+const SNAPSHOT_TRIM_WS_CLASS =
+  "\\s\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
+const SNAPSHOT_TRIM_EDGE_RE = `^[${SNAPSHOT_TRIM_WS_CLASS}]+|[${SNAPSHOT_TRIM_WS_CLASS}]+$`;
+
 export async function repairLegacyDocumentSnapshots(
   spaceDb: SpaceDb,
   options: RepairLegacyDocumentSnapshotsOptions = {},
@@ -1604,7 +1608,14 @@ export async function repairLegacyDocumentSnapshots(
             select distinct on (ds.space_id, ds.document_id)
               ds.space_id,
               ds.document_id,
-              char_length(btrim(ds.markdown_content)) as body_len
+              char_length(
+                regexp_replace(
+                  replace(ds.markdown_content, E'\r\n', E'\n'),
+                  ${SNAPSHOT_TRIM_EDGE_RE},
+                  '',
+                  'g'
+                )
+              ) as body_len
             from public.document_snapshots ds
             where ds.space_id = ${options.spaceId}::uuid
               and ds.deleted_at is null
@@ -1616,7 +1627,12 @@ export async function repairLegacyDocumentSnapshots(
               c.document_id,
               count(*)::int as chunk_count,
               coalesce(max(char_length(c.content)), 0)::int as max_chunk_len,
-              coalesce(sum(char_length(c.content)), 0)::int as total_chunk_len,
+              max(
+                case
+                  when (c.anchor->>'charEnd') ~ '^[0-9]+$' then (c.anchor->>'charEnd')::int
+                  else null
+                end
+              ) as max_char_end,
               bool_or(c.embedding is null) as has_null_embedding
             from public.chunks c
             where c.space_id = ${options.spaceId}::uuid
@@ -1640,12 +1656,29 @@ export async function repairLegacyDocumentSnapshots(
             and bc.document_id = ls.document_id
           where ls.body_len > 0
             and (
+              s.plan in ('pro', 'core', 'beta', 'comp')
+              or (
+                s.plan = 'trial'
+                and s.trial_ends_at is not null
+                and s.trial_ends_at > now()
+              )
+            )
+            and (
               bc.chunk_count is null
               or bc.max_chunk_len > 1360
-              or (ls.body_len > 12000 and bc.total_chunk_len < ls.body_len)
+              or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
               or bc.has_null_embedding
             )
-          order by d.updated_at desc, d.id asc
+          order by
+            case
+              when bc.chunk_count is null
+                or bc.max_chunk_len > 1360
+                or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
+              then 0
+              else 1
+            end asc,
+            d.updated_at desc,
+            d.id asc
           limit ${limit}
         `
       : await spaceDb.client<
@@ -1659,7 +1692,14 @@ export async function repairLegacyDocumentSnapshots(
             select distinct on (ds.space_id, ds.document_id)
               ds.space_id,
               ds.document_id,
-              char_length(btrim(ds.markdown_content)) as body_len
+              char_length(
+                regexp_replace(
+                  replace(ds.markdown_content, E'\r\n', E'\n'),
+                  ${SNAPSHOT_TRIM_EDGE_RE},
+                  '',
+                  'g'
+                )
+              ) as body_len
             from public.document_snapshots ds
             where ds.deleted_at is null
             order by ds.space_id, ds.document_id, ds.captured_at desc, ds.id desc
@@ -1670,7 +1710,12 @@ export async function repairLegacyDocumentSnapshots(
               c.document_id,
               count(*)::int as chunk_count,
               coalesce(max(char_length(c.content)), 0)::int as max_chunk_len,
-              coalesce(sum(char_length(c.content)), 0)::int as total_chunk_len,
+              max(
+                case
+                  when (c.anchor->>'charEnd') ~ '^[0-9]+$' then (c.anchor->>'charEnd')::int
+                  else null
+                end
+              ) as max_char_end,
               bool_or(c.embedding is null) as has_null_embedding
             from public.chunks c
             where c.highlight_id is null
@@ -1693,30 +1738,55 @@ export async function repairLegacyDocumentSnapshots(
             and bc.document_id = ls.document_id
           where ls.body_len > 0
             and (
+              s.plan in ('pro', 'core', 'beta', 'comp')
+              or (
+                s.plan = 'trial'
+                and s.trial_ends_at is not null
+                and s.trial_ends_at > now()
+              )
+            )
+            and (
               bc.chunk_count is null
               or bc.max_chunk_len > 1360
-              or (ls.body_len > 12000 and bc.total_chunk_len < ls.body_len)
+              or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
               or bc.has_null_embedding
             )
-          order by d.updated_at desc, d.id asc
+          order by
+            case
+              when bc.chunk_count is null
+                or bc.max_chunk_len > 1360
+                or (ls.body_len > 12000 and (bc.max_char_end is null or bc.max_char_end < ls.body_len))
+              then 0
+              else 1
+            end asc,
+            d.updated_at desc,
+            d.id asc
           limit ${limit}
         `;
 
   const repairedDocumentIds: string[] = [];
   for (const row of candidates) {
-    const repaired = await withSpaceTransaction(
-      spaceDb,
-      { userId: row.owner_id, role: "authenticated" },
-      (tx) =>
-        repairLatestSnapshotChunks(
-          tx,
-          row.space_id,
-          row.document_id,
-          embedTexts,
-        ),
-    );
-    if (repaired) {
-      repairedDocumentIds.push(row.document_id);
+    try {
+      const repaired = await withSpaceTransaction(
+        spaceDb,
+        { userId: row.owner_id, role: "authenticated" },
+        (tx) =>
+          repairLatestSnapshotChunks(
+            tx,
+            row.space_id,
+            row.document_id,
+            embedTexts,
+          ),
+      );
+      if (repaired) {
+        repairedDocumentIds.push(row.document_id);
+      }
+    } catch (error) {
+      logWarn("task.document.repair_legacy_chunks.document_failed", {
+        spaceId: row.space_id,
+        documentId: row.document_id,
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
