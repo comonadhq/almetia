@@ -679,3 +679,106 @@ test("legacy non-SyncPushOp outbox rows do not break online or offline search [c
   expect(offline.hasPendingWrites).toBe(true);
   store.close();
 });
+
+test("[criterion:SEARCH-5] matches pending Note and Highlight edits with FTS5 token, cross-field, and diacritic semantics", async () => {
+  const noteId = "60000000-0000-4000-8000-000000000091";
+  const crossNoteId = "60000000-0000-4000-8000-000000000092";
+  const diacriticNoteId = "60000000-0000-4000-8000-000000000093";
+  const { store, controller } = await fixture(async (url) =>
+    Response.json({
+      query: new URL(url).searchParams.get("query") ?? "",
+      requestedMode: "hybrid",
+      effectiveMode: "hybrid",
+      hits: [],
+      nextCursor: null,
+    }),
+  );
+  store.applyDelta({
+    ...delta,
+    notes: [
+      {
+        ...revision,
+        id: noteId,
+        title: "Gap Note",
+        slug: "gap-note",
+        bodyMarkdown: "alpha intervening beta",
+      },
+      {
+        ...revision,
+        id: crossNoteId,
+        title: "Alpha Heading",
+        slug: "alpha-heading",
+        bodyMarkdown: "contains beta in body",
+      },
+      {
+        ...revision,
+        id: diacriticNoteId,
+        title: "Café Notes",
+        slug: "cafe-notes",
+        bodyMarkdown: "espresso",
+      },
+    ],
+  });
+  store.enqueueSyncOp(
+    {
+      kind: "note.upsert",
+      noteId,
+      title: "Gap Note",
+      slug: "gap-note",
+      bodyMarkdown: "alpha intervening beta",
+      clientOpId: "edit-gap-note",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "note.upsert",
+      noteId: crossNoteId,
+      title: "Alpha Heading",
+      slug: "alpha-heading",
+      bodyMarkdown: "contains beta in body",
+      clientOpId: "edit-cross-note",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "note.upsert",
+      noteId: diacriticNoteId,
+      title: "Café Notes",
+      slug: "cafe-notes",
+      bodyMarkdown: "espresso",
+      clientOpId: "edit-cafe-note",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "highlight.create",
+      documentId: book.id,
+      text: "Alpha passage",
+      note: "beta annotation",
+      clientOpId: "hl-cross",
+    },
+    { spaceId },
+  );
+
+  for (const offline of [true, false]) {
+    const multiword = await page(controller, {
+      ...request,
+      offline,
+      query: "alpha beta",
+    });
+    expect(multiword.hits.map((hit) => hit.id).sort()).toEqual(
+      [noteId, crossNoteId, "hl-cross"].sort(),
+    );
+
+    const diacritic = await page(controller, {
+      ...request,
+      offline,
+      query: "cafe",
+    });
+    expect(diacritic.hits.map((hit) => hit.id)).toEqual([diacriticNoteId]);
+  }
+  store.close();
+});

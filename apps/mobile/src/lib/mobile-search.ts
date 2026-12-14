@@ -265,6 +265,35 @@ interface PendingHit {
   readonly anchor: HighlightAnchor | null;
 }
 
+const SEARCH_TOKEN_PATTERN = /([\p{L}\p{N}\p{M}%_]+)/gu;
+
+function normalizeSearchToken(token: string): string {
+  return token.normalize("NFD").replaceAll(/\p{M}/gu, "").toLowerCase();
+}
+
+function extractSearchTokens(text: string): readonly string[] {
+  const raw =
+    text
+      .match(SEARCH_TOKEN_PATTERN)
+      ?.filter((term) => /[\p{L}\p{N}]/u.test(term)) ?? [];
+  return raw.map(normalizeSearchToken);
+}
+
+function matchesSearchTokens(
+  queryTokens: readonly string[],
+  fields: readonly (string | null)[],
+): boolean {
+  if (queryTokens.length === 0) return false;
+  const fieldTokens = new Set<string>();
+  for (const value of fields) {
+    if (value === null) continue;
+    for (const token of extractSearchTokens(value)) {
+      fieldTokens.add(token);
+    }
+  }
+  return queryTokens.every((token) => fieldTokens.has(token));
+}
+
 function overlayFor(
   store: LocalSpaceStore,
   spaceId: string,
@@ -330,13 +359,9 @@ function overlayFor(
   }
   const pending: PendingHit[] = [];
   const replaced = new Set<string>();
-  const needle = input.query.toLowerCase();
+  const queryTokens = extractSearchTokens(input.query);
   function add(hit: PendingHit, fields: (string | null)[]) {
-    if (
-      /[\p{L}\p{N}]/u.test(needle) &&
-      fields.some((value) => value?.toLowerCase().includes(needle))
-    )
-      pending.push(hit);
+    if (matchesSearchTokens(queryTokens, fields)) pending.push(hit);
   }
   if (
     ops.some((op) => op.kind.startsWith("highlight.")) ||
