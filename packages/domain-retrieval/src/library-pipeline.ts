@@ -33,7 +33,7 @@ import {
   type TriageState,
 } from "@almetia/schemas";
 import { type SQL, sql } from "drizzle-orm";
-import { type Cause, Effect, Exit, Fiber } from "effect";
+import { type Cause, Duration, Effect, Exit, Fiber, Option } from "effect";
 import { z } from "zod";
 import { LibrarySearchCursorStale, RetrievalError } from "./error";
 import {
@@ -58,6 +58,7 @@ import {
 import { RawSignalScoreSchema } from "./sql-score";
 
 const EMBEDDING_DIMENSIONS = 1536;
+const DEFAULT_QUERY_EMBED_TIMEOUT_MS = 2_500;
 const HNSW_CHUNK_ROW_LIMIT = 800;
 const SNIPPET_EXCERPT_CHARS = 240;
 const HEADLINE_OPTIONS =
@@ -106,6 +107,7 @@ export interface LibrarySearchRequest {
   readonly cursor?: string;
   readonly portalBaseUrl?: string | null;
   readonly resolveCitations?: LibraryCitationResolver;
+  readonly embedTimeoutMs?: number;
 }
 
 interface LibraryFilters {
@@ -303,9 +305,21 @@ export function prepareQuery(
     let queryEmbedding: readonly number[] | null = null;
     if (wantsEmbedding) {
       const ai = yield* AiService;
-      const embedded = yield* Effect.either(ai.embedTexts([query]));
+      const timeoutMs =
+        request.embedTimeoutMs !== undefined && request.embedTimeoutMs > 0
+          ? request.embedTimeoutMs
+          : DEFAULT_QUERY_EMBED_TIMEOUT_MS;
+      const embedded = yield* ai
+        .embedTexts([query])
+        .pipe(
+          Effect.either,
+          Effect.disconnect,
+          Effect.timeoutOption(Duration.millis(timeoutMs)),
+        );
       queryEmbedding =
-        embedded._tag === "Right" ? validEmbedding(embedded.right) : null;
+        Option.isSome(embedded) && embedded.value._tag === "Right"
+          ? validEmbedding(embedded.value.right)
+          : null;
     }
     const effectiveMode: LibrarySearchMode =
       wantsEmbedding && queryEmbedding === null ? "lexical" : requestedMode;

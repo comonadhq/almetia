@@ -75,7 +75,7 @@ interface RecordingAi {
 }
 
 function recordingAi(
-  behavior: "ok" | "fail" | "bad-dims",
+  behavior: "ok" | "fail" | "bad-dims" | "hang" | "hang-promise",
   embedding: readonly number[] = vector({ 0: 1 }),
 ): RecordingAi {
   const calls: string[][] = [];
@@ -94,6 +94,14 @@ function recordingAi(
             );
           case "bad-dims":
             return Effect.succeed(texts.map(() => [1, 0, 0]));
+          case "hang":
+            return Effect.never;
+          case "hang-promise":
+            return Effect.tryPromise({
+              try: () => new Promise<readonly (readonly number[])[]>(() => {}),
+              catch: () =>
+                new AiError({ operation: "embed", message: "hung promise" }),
+            });
           default: {
             const unreachable: never = behavior;
             return unreachable;
@@ -2008,6 +2016,32 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
         [multiChunkDoc, ...(mode === "hybrid" ? [ids.vectorOnly] : [])].sort(),
       );
       expect(hitById(splitNeg, multiChunkDoc).sources).toContain("fts");
+    }
+  });
+
+  test("degrades cleanly to lexical mode when query embedding times out", async () => {
+    for (const behavior of ["hang", "hang-promise"] as const) {
+      const ai = recordingAi(behavior);
+      const outcome = await Promise.race([
+        searchOk(
+          db,
+          {
+            ...request("velvet"),
+            mode: "hybrid",
+            embedTimeoutMs: 40,
+          },
+          ai,
+        ),
+        new Promise<"timed-out">((resolve) => {
+          setTimeout(() => resolve("timed-out"), 500);
+        }),
+      ]);
+      expect(outcome).not.toBe("timed-out");
+      if (outcome === "timed-out") return;
+      expect(outcome.requestedMode).toBe("hybrid");
+      expect(outcome.effectiveMode).toBe("lexical");
+      expect(idsOf(outcome, "note")).toEqual([ids.note]);
+      expect(ai.calls).toEqual([["velvet"]]);
     }
   });
 });

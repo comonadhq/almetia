@@ -11,6 +11,7 @@ import { Context, Data, Effect, Layer } from "effect";
 import { z } from "zod";
 
 export const EMBEDDING_DIMENSIONS = 1536;
+const DEFAULT_EMBED_TIMEOUT_MS = 10_000;
 
 export const EnrichmentOutputSchema = z.strictObject({
   summaryBullets: z.array(z.string().min(1)).min(1).max(5),
@@ -74,6 +75,7 @@ export interface GatewayAiConfig {
   readonly apiKey: string;
   readonly fastModel?: string;
   readonly embeddingModel?: string;
+  readonly embedTimeoutMs?: number;
 }
 
 export function makeGatewayAiLayer(
@@ -83,6 +85,10 @@ export function makeGatewayAiLayer(
   const fastModel = config.fastModel ?? "anthropic/claude-haiku-4.5";
   const embeddingModel =
     config.embeddingModel ?? "openai/text-embedding-3-small";
+  const embedTimeoutMs =
+    config.embedTimeoutMs !== undefined && config.embedTimeoutMs > 0
+      ? config.embedTimeoutMs
+      : DEFAULT_EMBED_TIMEOUT_MS;
 
   return Layer.succeed(AiService, {
     enrichDocument({ title, markdown }) {
@@ -111,10 +117,14 @@ export function makeGatewayAiLayer(
     embedTexts(texts) {
       if (texts.length === 0) return Effect.succeed([]);
       return Effect.tryPromise({
-        try: async () => {
+        try: async (signal) => {
           const result = await embedMany({
             model: gateway.textEmbeddingModel(embeddingModel),
             values: [...texts],
+            abortSignal: AbortSignal.any([
+              signal,
+              AbortSignal.timeout(embedTimeoutMs),
+            ]),
             providerOptions: {
               gateway: { zeroDataRetention: true },
             },
