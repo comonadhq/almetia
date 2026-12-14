@@ -320,6 +320,10 @@
       "obligation": "LIB-SEARCH-PARITY-1"
     },
     {
+      "path": ".github/workflows/check.yml",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
       "path": "tooling/ci/test-timings.json",
       "obligation": "LIB-SEARCH-PERF-1"
     },
