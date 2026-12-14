@@ -25,7 +25,7 @@ import {
   SyncPushInputSchema,
   type TypedNoteReference,
 } from "@almetia/schemas";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
 import {
@@ -831,6 +831,30 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       values (${spaceA}, ${grantId}, ${projectId})
     `;
 
+    const tailBefore = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            id: chunks.id,
+            content: chunks.content,
+            anchor: chunks.anchor,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    const tailRowBefore = tailBefore.find((row) =>
+      row.content.includes(`Short body 504 ${uniq}`),
+    );
+    expect(tailRowBefore).toBeDefined();
+
     const renamed = await withSpaceTransaction(
       spaceDb,
       { userId: USER_A, role: "almetia_agent", grantId },
@@ -847,7 +871,12 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       { userId: USER_A, role: "authenticated" },
       (tx) =>
         tx
-          .select({ content: chunks.content, embedding: chunks.embedding })
+          .select({
+            id: chunks.id,
+            content: chunks.content,
+            anchor: chunks.anchor,
+            hasEmbedding: sql<boolean>`${chunks.embedding} is not null`,
+          })
           .from(chunks)
           .where(
             and(
@@ -862,6 +891,8 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       row.content.includes(`Short body 504 ${uniq}`),
     );
     expect(tail).toBeDefined();
-    expect(tail?.embedding).not.toBeNull();
+    expect(tail?.id).toBe(tailRowBefore?.id);
+    expect(tail?.hasEmbedding).toBe(true);
+    expect(tail?.anchor).not.toEqual(tailRowBefore?.anchor);
   });
 });

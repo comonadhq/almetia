@@ -1093,11 +1093,35 @@ export async function updateAgentNote(
     updated.bodyMarkdown !== existing.bodyMarkdown
   ) {
     const pieces = buildNoteChunks(updated.title, updated.bodyMarkdown);
-    const embeddings = await embedTextsInBatches(
-      pieces.map((piece) => piece.content),
+    const titleOnly = updated.bodyMarkdown === existing.bodyMarkdown;
+    const previousPieces = titleOnly
+      ? buildNoteChunks(existing.title, existing.bodyMarkdown)
+      : [];
+    const embedIndexes: number[] = [];
+    for (let idx = 0; idx < pieces.length; idx += 1) {
+      const piece = pieces[idx];
+      if (
+        piece !== undefined &&
+        (!titleOnly ||
+          idx === 0 ||
+          previousPieces[idx]?.content !== piece.content)
+      ) {
+        embedIndexes.push(idx);
+      }
+    }
+    const freshEmbeddings = await embedTextsInBatches(
+      embedIndexes.map((idx) => pieces[idx]?.content ?? ""),
     );
+    const embeddingsByIndex = new Map<number, readonly number[]>();
+    for (let offset = 0; offset < embedIndexes.length; offset += 1) {
+      const targetIndex = embedIndexes[offset];
+      const vector = freshEmbeddings[offset];
+      if (targetIndex !== undefined && vector !== undefined) {
+        embeddingsByIndex.set(targetIndex, vector);
+      }
+    }
     const payload = pieces.map((piece, idx) => {
-      const vector = embeddings[idx] ?? [];
+      const vector = embeddingsByIndex.get(idx) ?? [];
       return {
         content: piece.content,
         anchor: piece.anchor,

@@ -1122,28 +1122,65 @@ begin
       and c.embedding is not null
     order by c.content, c.chunk_index asc
   ),
+  desired as (
+    select
+      (elem.ord - 1)::int as chunk_index,
+      elem.item->>'content' as content,
+      coalesce(elem.item->'anchor', '{}'::jsonb) as anchor,
+      coalesce(
+        nullif(elem.item->>'embedding', '')::extensions.vector(1536),
+        p.embedding
+      ) as embedding
+    from jsonb_array_elements(chunk_items) with ordinality as elem(item, ord)
+    left join prior p on p.content = elem.item->>'content'
+  ),
+  kept as (
+    select distinct on (c.chunk_index) c.id, c.chunk_index, d.anchor
+    from public.chunks c
+    join desired d
+      on d.chunk_index = c.chunk_index
+     and d.content = c.content
+     and (
+       (c.embedding is null and d.embedding is null)
+       or (
+         c.embedding is not null
+         and d.embedding is not null
+         and c.embedding operator(extensions.=) d.embedding
+       )
+     )
+    where c.space_id = v_space_id
+      and c.note_id = target_note_id
+      and c.deleted_at is null
+    order by c.chunk_index, c.id asc
+  ),
+  synced_anchors as (
+    update public.chunks c
+    set anchor = k.anchor
+    from kept k
+    where c.id = k.id
+      and c.anchor is distinct from k.anchor
+    returning c.id
+  ),
   retired as (
-    update public.chunks
+    update public.chunks c
     set deleted_at = now()
-    where space_id = v_space_id
-      and note_id = target_note_id
-      and deleted_at is null
-    returning id
+    where c.space_id = v_space_id
+      and c.note_id = target_note_id
+      and c.deleted_at is null
+      and c.id not in (select id from kept)
+    returning c.id
   )
   insert into public.chunks (space_id, note_id, chunk_index, content, anchor, embedding)
   select
     v_space_id,
     target_note_id,
-    (elem.ord - 1)::int,
-    elem.item->>'content',
-    coalesce(elem.item->'anchor', '{}'::jsonb),
-    coalesce(
-      nullif(elem.item->>'embedding', '')::extensions.vector(1536),
-      p.embedding
-    )
-  from jsonb_array_elements(chunk_items) with ordinality as elem(item, ord)
-  left join prior p on p.content = elem.item->>'content'
-  order by elem.ord;
+    d.chunk_index,
+    d.content,
+    d.anchor,
+    d.embedding
+  from desired d
+  where d.chunk_index not in (select chunk_index from kept)
+  order by d.chunk_index;
 end;
 $$;
 revoke all on function private.replace_agent_note_chunks(uuid, jsonb) from public, anon, authenticated;
