@@ -1211,6 +1211,58 @@ describe("B07 portal M2 regression guards", () => {
     ).toBeNull();
   });
 
+  test("Highlights opens the edit dialog when ?edit=<id> arrives while already on /highlights", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000202",
+      "Same-route Cmd+K passage",
+    );
+    window.history.replaceState(null, "", "/highlights");
+    testNavigation.searchParams = new URLSearchParams();
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [hlA] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    const view = render(<HighlightsPage />);
+    await screen.findByText("Same-route Cmd+K passage");
+    expect(
+      screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+    ).toBeNull();
+
+    testNavigation.searchParams = new URLSearchParams(`edit=${hlA.id}`);
+    view.rerender(<HighlightsPage />);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    expect(
+      within(dialog).getByRole("textbox", { name: "Passage text" }),
+    ).toHaveProperty("value", "Same-route Cmd+K passage");
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+      ).toBeNull();
+    });
+
+    testNavigation.searchParams = new URLSearchParams();
+    view.rerender(<HighlightsPage />);
+    testNavigation.searchParams = new URLSearchParams(`edit=${hlA.id}`);
+    view.rerender(<HighlightsPage />);
+
+    await screen.findByRole("dialog", { name: "Edit Standalone Highlight" });
+  });
+
   test("EditStandaloneDialog renders an edit recovery link on 409 target_conflict", async () => {
     const user = userEvent.setup();
     const hlA = makeStandaloneHighlight(
