@@ -967,6 +967,27 @@ export async function migratePinnedDocumentMedia(
   const failedMediaIds: string[] = [];
   let failureReason = "Failed to copy pinned media.";
 
+  const isAlreadyDurableOnDisk = async (mediaId: string): Promise<boolean> => {
+    const liveRow = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find((entry) => entry.media_id.toLowerCase() === mediaId.toLowerCase());
+    if (
+      liveRow === undefined ||
+      liveRow.evicted_at !== null ||
+      liveRow.local_path === null ||
+      liveRow.storage_root !== "document"
+    ) {
+      return false;
+    }
+    return isVerifiedLocalMediaFile({
+      fileBackend: options.fileBackend,
+      localPath: liveRow.local_path,
+      mimeType: liveRow.mime_type,
+      byteSize: liveRow.byte_size,
+    });
+  };
+
   for (const row of candidates) {
     if (!isStillValid()) {
       return { kind: "cancelled" };
@@ -994,6 +1015,9 @@ export async function migratePinnedDocumentMedia(
       const expectedSize =
         sourceSize ?? (row.byte_size > 0 ? row.byte_size : null);
       if (expectedSize === null || expectedSize <= 0) {
+        if (await isAlreadyDurableOnDisk(row.media_id)) {
+          continue;
+        }
         failedMediaIds.push(row.media_id);
         failureReason = "Source media file is missing or empty.";
         continue;
@@ -1015,6 +1039,9 @@ export async function migratePinnedDocumentMedia(
             ],
             nowIso,
           );
+          if (await isAlreadyDurableOnDisk(row.media_id)) {
+            continue;
+          }
           failedMediaIds.push(row.media_id);
           failureReason = "Source media content hash did not match.";
           continue;
@@ -1025,6 +1052,9 @@ export async function migratePinnedDocumentMedia(
       if (copied.byteSize !== expectedSize || copied.byteSize <= 0) {
         if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
           await deleteMediaPathQuietly(options.fileBackend, targetPath);
+        }
+        if (await isAlreadyDurableOnDisk(row.media_id)) {
+          continue;
         }
         failedMediaIds.push(row.media_id);
         failureReason = "Copied media byte size did not match source.";
@@ -1048,6 +1078,9 @@ export async function migratePinnedDocumentMedia(
         nowIso,
       });
       if (!switched) {
+        if (await isAlreadyDurableOnDisk(row.media_id)) {
+          continue;
+        }
         failedMediaIds.push(row.media_id);
         failureReason = "Media cache reference no longer exists.";
         continue;
@@ -1056,6 +1089,9 @@ export async function migratePinnedDocumentMedia(
     } catch (error) {
       if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
         await deleteMediaPathQuietly(options.fileBackend, targetPath);
+      }
+      if (await isAlreadyDurableOnDisk(row.media_id)) {
+        continue;
       }
       failedMediaIds.push(row.media_id);
       failureReason =
