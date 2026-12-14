@@ -328,6 +328,14 @@
       "obligation": "LIB-SEARCH-PERF-1"
     },
     {
+      "path": "tooling/ci-shard.ts",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
+      "path": "tooling/ci-shard.test.ts",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
       "path": "tooling/parity/doors.test.ts",
       "obligation": "LIB-SEARCH-PARITY-1"
     },
