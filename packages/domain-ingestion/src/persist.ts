@@ -412,15 +412,25 @@ async function loadLatestLiveSnapshot(
   return rows[0] ?? null;
 }
 
+interface ActiveDocumentBodyChunk {
+  readonly id: string;
+  readonly chunkIndex: number;
+  readonly content: string;
+  readonly hasEmbedding: boolean;
+}
+
 async function loadActiveDocumentBodyChunks(
   tx: AlmetiaDb,
   spaceId: string,
   documentId: string,
-): Promise<
-  readonly { readonly chunkIndex: number; readonly content: string }[]
-> {
-  return tx
-    .select({ chunkIndex: chunks.chunkIndex, content: chunks.content })
+): Promise<readonly ActiveDocumentBodyChunk[]> {
+  const rows = await tx
+    .select({
+      id: chunks.id,
+      chunkIndex: chunks.chunkIndex,
+      content: chunks.content,
+      hasEmbedding: sql<boolean>`${chunks.embedding} is not null`,
+    })
     .from(chunks)
     .where(
       and(
@@ -432,23 +442,49 @@ async function loadActiveDocumentBodyChunks(
       ),
     )
     .orderBy(asc(chunks.chunkIndex));
+  return rows.map((row) => ({
+    id: row.id,
+    chunkIndex: row.chunkIndex,
+    content: row.content,
+    hasEmbedding: Boolean(row.hasEmbedding),
+  }));
 }
 
-async function repairLatestSnapshotChunks(
+export async function repairLatestSnapshotChunks(
   tx: AlmetiaDb,
   spaceId: string,
   documentId: string,
   embedTexts: EmbedTextsFn,
-): Promise<void> {
+): Promise<boolean> {
   const latest = await loadLatestLiveSnapshot(tx, spaceId, documentId);
-  if (latest === null) return;
+  if (latest === null) return false;
   const expected = chunkMarkdown(latest.markdownContent);
   const active = await loadActiveDocumentBodyChunks(tx, spaceId, documentId);
-  if (chunksMatchExpected(active, expected)) return;
-  const embeddings = await embedTextsInBatches(
-    embedTexts,
-    expected.map((chunk) => chunk.content),
-  );
+  const textMatches = chunksMatchExpected(active, expected);
+  const missingIndices = textMatches
+    ? active.flatMap((row, index) => (row.hasEmbedding ? [] : [index]))
+    : [];
+  if (textMatches && missingIndices.length === 0) return false;
+
+  const embeddingsByIndex = new Map<number, number[]>();
+  let fullEmbeddings: readonly MaybeEmbedding[] | undefined;
+  if (textMatches) {
+    const missingTexts = missingIndices.map(
+      (index) => expected[index]?.content ?? "",
+    );
+    const backfilled = await embedTextsInBatches(embedTexts, missingTexts);
+    for (const [offset, chunkIdx] of missingIndices.entries()) {
+      const vector = validEmbeddingOrNull(backfilled[offset]);
+      if (vector !== null) embeddingsByIndex.set(chunkIdx, vector);
+    }
+    if (embeddingsByIndex.size === 0) return false;
+  } else {
+    fullEmbeddings = await embedTextsInBatches(
+      embedTexts,
+      expected.map((chunk) => chunk.content),
+    );
+  }
+
   const lockedDocs = await tx
     .select({ id: documents.id })
     .from(documents)
@@ -460,28 +496,57 @@ async function repairLatestSnapshotChunks(
       ),
     )
     .for("no key update");
-  if (lockedDocs[0] === undefined) return;
+  if (lockedDocs[0] === undefined) return false;
   const currentLatest = await loadLatestLiveSnapshot(tx, spaceId, documentId);
   if (
     currentLatest === null ||
     currentLatest.id !== latest.id ||
     currentLatest.markdownContent !== latest.markdownContent
   ) {
-    return;
+    return false;
   }
   const currentActive = await loadActiveDocumentBodyChunks(
     tx,
     spaceId,
     documentId,
   );
-  if (chunksMatchExpected(currentActive, expected)) return;
+  if (chunksMatchExpected(currentActive, expected)) {
+    let updated = 0;
+    for (const [index, row] of currentActive.entries()) {
+      if (row.hasEmbedding) continue;
+      const vector =
+        embeddingsByIndex.get(index) ??
+        validEmbeddingOrNull(fullEmbeddings?.[index]);
+      if (vector === null) continue;
+      await tx
+        .update(chunks)
+        .set({ embedding: vector })
+        .where(
+          and(
+            eq(chunks.spaceId, spaceId),
+            eq(chunks.id, row.id),
+            isNull(chunks.embedding),
+            isNull(chunks.deletedAt),
+          ),
+        );
+      updated += 1;
+    }
+    return updated > 0;
+  }
+  const replacementEmbeddings =
+    fullEmbeddings ??
+    (await embedTextsInBatches(
+      embedTexts,
+      expected.map((chunk) => chunk.content),
+    ));
   await replaceDocumentSnapshotChunks(tx, {
     spaceId,
     documentId,
     markdownContent: latest.markdownContent,
     chunks: expected,
-    embeddings,
+    embeddings: replacementEmbeddings,
   });
+  return true;
 }
 
 export interface PersistedSnapshotMediaTarget {

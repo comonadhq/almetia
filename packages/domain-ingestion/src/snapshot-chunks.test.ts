@@ -359,6 +359,69 @@ describe("Snapshot chunk replacement [control:snapshot-chunks-replace]", () => {
     expect(repaired.every((row) => row.hasEmbedding)).toBe(true);
   });
 
+  test("re-import repair backfills null body chunk embeddings after an earlier embed failure without churning when embeds still fail", async () => {
+    const body = `${longBody("nullvec", 2_200)} recoverysentinel`;
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: `rw-null-repair-${randomUUID()}`,
+          title: "Null embedding repair",
+          source_url: `https://example.com/null-repair/${randomUUID()}`,
+          category: "article",
+          location: "new",
+          html_content: `<article><p>${body}</p></article>`,
+        },
+      ],
+    });
+    let documentId = "";
+    await asOwner((tx) =>
+      persistImportBatch(tx, spaceId, batch, {
+        embedTexts: workingEmbed,
+        onFirstDocumentId: (id) => {
+          documentId = id;
+        },
+      }),
+    );
+    await asOwner(async (tx) => {
+      await tx
+        .update(chunks)
+        .set({ deletedAt: new Date() })
+        .where(
+          and(eq(chunks.documentId, documentId), isNull(chunks.deletedAt)),
+        );
+      await tx.insert(chunks).values({
+        spaceId,
+        documentId,
+        chunkIndex: 0,
+        content: body.slice(0, 12_000),
+      });
+    });
+
+    await asOwner((tx) =>
+      persistImportBatch(tx, spaceId, batch, { embedTexts: failingEmbed }),
+    );
+    const afterFailure = await activeBodyChunks(documentId);
+    expect(afterFailure.length).toBeGreaterThan(10);
+    expect(afterFailure.every((row) => !row.hasEmbedding)).toBe(true);
+
+    await asOwner((tx) =>
+      persistImportBatch(tx, spaceId, batch, { embedTexts: failingEmbed }),
+    );
+    const afterSecondFailure = await activeBodyChunks(documentId);
+    expect(afterSecondFailure.map((row) => row.id)).toEqual(
+      afterFailure.map((row) => row.id),
+    );
+
+    await asOwner((tx) =>
+      persistImportBatch(tx, spaceId, batch, { embedTexts: workingEmbed }),
+    );
+    const afterRecovery = await activeBodyChunks(documentId);
+    expect(afterRecovery.map((row) => row.content)).toEqual(
+      afterFailure.map((row) => row.content),
+    );
+    expect(afterRecovery.every((row) => row.hasEmbedding)).toBe(true);
+  });
+
   test("re-import chunk repair skips stale replacement when a newer Snapshot commits during embedding", async () => {
     const batch = parseReadwiseReaderV3({
       results: [
