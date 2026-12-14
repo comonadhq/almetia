@@ -291,6 +291,7 @@ async function insertChunk(
 interface HighlightSeed {
   readonly documentId: string | null;
   readonly text: string;
+  readonly note?: string;
   readonly provenance?: string;
   readonly attributedWork?: string;
 }
@@ -301,8 +302,8 @@ async function insertHighlight(
   seed: HighlightSeed,
 ): Promise<string> {
   const id = randomUUID();
-  await db.client`insert into public.highlights (id, space_id, document_id, text, provenance, attributed_work, content_hash)
-    values (${id}, ${spaceId}, ${seed.documentId}, ${seed.text}, ${seed.provenance ?? null}, ${seed.attributedWork ?? null}, ${randomUUID()})`;
+  await db.client`insert into public.highlights (id, space_id, document_id, text, note, provenance, attributed_work, content_hash)
+    values (${id}, ${spaceId}, ${seed.documentId}, ${seed.text}, ${seed.note ?? null}, ${seed.provenance ?? null}, ${seed.attributedWork ?? null}, ${randomUUID()})`;
   return id;
 }
 
@@ -2928,6 +2929,94 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       );
     } finally {
       await db.client`delete from public.highlights where id = ${puaHighlight}::uuid`;
+    }
+  });
+
+  test("matches and negates quoted phrases in Highlights past PostgreSQL 16,383 tsvector position clamp", async () => {
+    const longText = `${"x ".repeat(9990)}clampanchor`;
+    const longNoteMatch = `${"x ".repeat(9900)}clampneedle clamptarget`;
+    const longNoteSplit = `${"x ".repeat(9900)}clampneedle separated clamptarget`;
+    const matchingHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: longText,
+      note: longNoteMatch,
+      provenance: "verified",
+    });
+    const splitHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: longText,
+      note: longNoteSplit,
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: matchingHl,
+      content: `${longText}\n\n${longNoteMatch}`,
+      embedding: vector({ 0: 1 }),
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: splitHl,
+      content: `${longText}\n\n${longNoteSplit}`,
+      embedding: vector({ 0: 1 }),
+    });
+    try {
+      for (const mode of MODES) {
+        const res = await searchOk(db, {
+          ...request('"clampneedle clamptarget"'),
+          mode,
+          types: ["highlight"],
+        });
+        expect(idsOf(res, "highlight")).toEqual([matchingHl]);
+        expect(hitById(res, matchingHl).snippet).toContain(
+          "<mark>clampneedle</mark> <mark>clamptarget</mark>",
+        );
+
+        const brainOnly = await searchOk(db, {
+          userId,
+          spaceId,
+          scopes: ["brain:read"],
+          query: '"clampneedle clamptarget"',
+          mode,
+          types: ["highlight"],
+          limit: 50,
+        });
+        expect(idsOf(brainOnly, "highlight")).toEqual([matchingHl]);
+
+        const negatedNoDocs = await searchOk(db, {
+          userId,
+          spaceId,
+          scopes: ["highlights:read"],
+          query: 'clampanchor -"clampneedle clamptarget"',
+          mode,
+          types: ["highlight"],
+          limit: 50,
+        });
+        if (mode === "lexical") {
+          expect(idsOf(negatedNoDocs, "highlight")).toEqual([splitHl]);
+        } else {
+          expect(idsOf(negatedNoDocs, "highlight")).toContain(splitHl);
+          expect(idsOf(negatedNoDocs, "highlight")).not.toContain(matchingHl);
+        }
+
+        const negatedBrainOnly = await searchOk(db, {
+          userId,
+          spaceId,
+          scopes: ["brain:read"],
+          query: 'clampanchor -"clampneedle clamptarget"',
+          mode,
+          types: ["highlight"],
+          limit: 50,
+        });
+        if (mode === "lexical") {
+          expect(idsOf(negatedBrainOnly, "highlight")).toEqual([splitHl]);
+        } else {
+          expect(idsOf(negatedBrainOnly, "highlight")).toContain(splitHl);
+          expect(idsOf(negatedBrainOnly, "highlight")).not.toContain(
+            matchingHl,
+          );
+        }
+      }
+    } finally {
+      await db.client`delete from public.highlights where id in (${matchingHl}::uuid, ${splitHl}::uuid)`;
     }
   });
 });

@@ -747,27 +747,20 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
   }
   if (ctx.plan.highlight === "highlights") {
     const parentTitle = canReadParentTitles(ctx);
+    const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
+    const hlQ =
+      ctx.phrases.length > 0
+        ? clauseTsQuery(relaxPositivePhrases(ctx.query))
+        : q;
+    const hlClauseQ = (clause: LibraryPhraseClause): SQL =>
+      clause.phrases.length > 0
+        ? clauseTsQuery(relaxPositivePhrases(clause.query))
+        : clauseTsQuery(clause.query);
     const parentTitleMatch = (querySql: SQL) =>
       parentTitle
         ? sql`(d.id is not null and d.deleted_at is null and d.title_tsv @@ ${querySql})`
         : sql`false`;
-    const titleMatch = parentTitleMatch(q);
-    const titleScore = parentTitle
-      ? sql`case when ${titleMatch} then ts_rank_cd(d.title_tsv, ${q}) end`
-      : sql`null::real`;
-    const highlightFieldsFor = (matchSql: SQL): readonly SQL[] => [
-      sql`h.text`,
-      sql`h.note`,
-      sql`h.chapter`,
-      sql`h.attributed_work`,
-      sql`h.attributed_to`,
-      ...(parentTitle
-        ? [
-            sql`case when ${matchSql} then d.title end`,
-            sql`case when ${matchSql} then d.author end`,
-          ]
-        : []),
-    ];
+    const titleMatch = parentTitleMatch(hlQ);
     const hlOwnFields = [
       sql`h.text`,
       sql`h.note`,
@@ -775,57 +768,115 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       sql`h.attributed_work`,
       sql`h.attributed_to`,
     ];
+    const parentTitleFields = [sql`d.title`, sql`d.author`];
     const hlNegForClause = (clause: LibraryPhraseClause): SQL => {
-      if (!parentTitle || clause.negatedTerms.length === 0) return sql`true`;
+      if (clause.negatedTerms.length === 0) return sql`true`;
       const ownNeg = negatedChecks(clause.negatedTerms, (neg) => {
-        if (neg.phrase !== null) {
-          return sql`not ${phraseFound(hlOwnFields, neg.phrase)}`;
-        }
         const negQ = clauseTsQuery(neg.query);
+        if (neg.phrase !== null) {
+          return sql`(not ${phraseFound(hlOwnFields, neg.phrase)} and (numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ})))`;
+        }
         return sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
       });
+      if (!parentTitle) return ownNeg;
       return sql`(${ownNeg} and (d.id is null or d.deleted_at is not null or ${docTitleNegation(clause.negatedTerms, "d")}))`;
     };
+    const ownSliceMatch =
+      ctx.phrases.length === 0
+        ? sql`(h.search_tsv @@ ${hlQ})`
+        : clauses.length === 1 && clauses[0] !== undefined
+          ? sql`(h.search_tsv @@ ${hlQ} and ${allPhrasesInFields(clauses[0].phrases, hlOwnFields)})`
+          : sql`(${sql.join(
+              clauses.map(
+                (clause) =>
+                  sql`(h.search_tsv @@ ${hlClauseQ(clause)} and ${allPhrasesInFields(clause.phrases, hlOwnFields)})`,
+              ),
+              sql` or `,
+            )})`;
+    const titleSliceMatch = !parentTitle
+      ? sql`false`
+      : ctx.phrases.length === 0
+        ? titleMatch
+        : clauses.length === 1 && clauses[0] !== undefined
+          ? sql`(${titleMatch} and ${allPhrasesInFields(clauses[0].phrases, parentTitleFields)})`
+          : sql`(${sql.join(
+              clauses.map(
+                (clause) =>
+                  sql`(${parentTitleMatch(hlClauseQ(clause))} and ${allPhrasesInFields(clause.phrases, parentTitleFields)})`,
+              ),
+              sql` or `,
+            )})`;
+    const titleScore = parentTitle
+      ? sql`case when ${titleSliceMatch} then ts_rank_cd(d.title_tsv, ${hlQ}) end`
+      : sql`null::real`;
+    const hasNegatedPhrase = clauses.some((clause) =>
+      clause.negatedTerms.some((neg) => neg.phrase !== null),
+    );
     branches.push(sql`
       select 'highlight'::text as branch, 'highlight'::text as kind, h.id as id,
         greatest(
-          case when h.search_tsv @@ ${q} then ts_rank_cd(h.search_tsv, ${q}) end,
+          case when ${ownSliceMatch} then ts_rank_cd(h.search_tsv, ${hlQ}) end,
           ${titleScore}
         )::float8 as score,
         array_remove(array[
-          case when h.search_tsv @@ ${q} then 'highlight' end,
-          case when ${titleMatch} then 'title' end
+          case when ${ownSliceMatch} then 'highlight' end,
+          case when ${titleSliceMatch} then 'title' end
         ], null)::text[] as matched,
         null::uuid as chunk_id
       from ${highlightRowsFrom(ctx)}
       where ${highlightRowWhere(ctx)}
-        and (h.search_tsv @@ ${q} or ${titleMatch})
+        and (h.search_tsv @@ ${hlQ} or ${titleMatch})
         and ${verifyClausePredicatesWithNegation(
           ctx,
-          parentTitle,
+          parentTitle || hasNegatedPhrase,
           (clause) =>
-            sql`(${allPhrasesInFields(clause.phrases, highlightFieldsFor(titleMatch))} and ${hlNegForClause(clause)})`,
-          (clause, clauseQ) => {
-            const clauseTitleMatch = parentTitleMatch(clauseQ);
-            return sql`((h.search_tsv @@ ${clauseQ} or ${clauseTitleMatch}) and ${allPhrasesInFields(clause.phrases, highlightFieldsFor(clauseTitleMatch))} and ${hlNegForClause(clause)})`;
+            sql`((${ownSliceMatch} or ${titleSliceMatch}) and ${hlNegForClause(clause)})`,
+          (clause) => {
+            const cq = hlClauseQ(clause);
+            const clauseTitleMatch = parentTitleMatch(cq);
+            return sql`(((h.search_tsv @@ ${cq} and ${allPhrasesInFields(clause.phrases, hlOwnFields)}) or (${clauseTitleMatch} and ${allPhrasesInFields(clause.phrases, parentTitleFields)})) and ${hlNegForClause(clause)})`;
           },
         )}`);
   }
   if (ctx.plan.highlight === "chunks") {
+    const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
+    const hlQ =
+      ctx.phrases.length > 0
+        ? clauseTsQuery(relaxPositivePhrases(ctx.query))
+        : q;
+    const hlClauseQ = (clause: LibraryPhraseClause): SQL =>
+      clause.phrases.length > 0
+        ? clauseTsQuery(relaxPositivePhrases(clause.query))
+        : clauseTsQuery(clause.query);
+    const chunkNegForClause = (clause: LibraryPhraseClause): SQL => {
+      if (clause.negatedTerms.length === 0) return sql`true`;
+      return negatedChecks(clause.negatedTerms, (neg) => {
+        const negQ = clauseTsQuery(neg.query);
+        if (neg.phrase !== null) {
+          return sql`(bool_and(not ${phraseFound([sql`c.content`], neg.phrase)}) and (numnode(${negQ}) = 0 or not bool_or(c.tsv @@ ${negQ})))`;
+        }
+        return sql`(numnode(${negQ}) = 0 or not bool_or(c.tsv @@ ${negQ}))`;
+      });
+    };
+    const hasNegatedPhrase = clauses.some((clause) =>
+      clause.negatedTerms.some((neg) => neg.phrase !== null),
+    );
     branches.push(sql`
       select 'highlight'::text as branch, 'highlight'::text as kind, c.highlight_id as id,
-        max(ts_rank_cd(c.tsv, ${q}))::float8 as score,
+        max(ts_rank_cd(c.tsv, ${hlQ}))::float8 as score,
         array['highlight']::text[] as matched,
-        (array_agg(c.id order by ts_rank_cd(c.tsv, ${q}) desc, c.id asc))[1] as chunk_id
+        (array_agg(c.id order by ts_rank_cd(c.tsv, ${hlQ}) desc, c.id asc))[1] as chunk_id
       from ${highlightChunkFrom(ctx)}
       where ${highlightChunkWhere(ctx)}
-        and c.tsv @@ ${q}
+        and c.tsv @@ ${hlQ}
       group by c.highlight_id
-      having ${verifyClausePredicates(
+      having ${verifyClausePredicatesWithNegation(
         ctx,
-        (phrases) => allPhrasesInChunkGroup(phrases),
-        (clause, clauseQ) =>
-          sql`(bool_or(c.tsv @@ ${clauseQ}) and ${allPhrasesInChunkGroup(clause.phrases)})`,
+        hasNegatedPhrase,
+        (clause) =>
+          sql`(${allPhrasesInChunkGroup(clause.phrases)} and ${chunkNegForClause(clause)})`,
+        (clause) =>
+          sql`(bool_or(c.tsv @@ ${hlClauseQ(clause)}) and ${allPhrasesInChunkGroup(clause.phrases)} and ${chunkNegForClause(clause)})`,
       )}`);
   }
   if (ctx.plan.note) {
