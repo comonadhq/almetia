@@ -2656,6 +2656,21 @@ export function createLocalSpaceStore(
     }
   }
 
+  function bumpSiblingMediaPathRevisionsInTx(
+    localPath: string,
+    excludeDocumentId: string,
+    excludeMediaId: string,
+  ): void {
+    driver.run(
+      `update document_media_cache
+       set revision = revision + 1
+       where local_path = ?
+         and evicted_at is null
+         and not (document_id = ? and lower(media_id) = lower(?))`,
+      [localPath, excludeDocumentId, excludeMediaId],
+    );
+  }
+
   function updateDocumentMediaPath(
     input: UpdateDocumentMediaPathInput,
   ): boolean {
@@ -2688,6 +2703,11 @@ export function createLocalSpaceStore(
           media.documentId,
           media.mediaId,
         ],
+      );
+      bumpSiblingMediaPathRevisionsInTx(
+        media.localPath,
+        media.documentId,
+        media.mediaId,
       );
       reconcileMediaPathsInTx(previous, media.localPath, nowIso);
       evictSnapshotsToCapInTx({
@@ -2771,6 +2791,11 @@ export function createLocalSpaceStore(
           accessedAt,
           media.storageRoot ?? null,
         ],
+      );
+      bumpSiblingMediaPathRevisionsInTx(
+        media.localPath,
+        media.documentId,
+        media.mediaId,
       );
       reconcileMediaPathsInTx(previousPath, media.localPath, accessedAt);
       const extraProtectedDocumentIds =

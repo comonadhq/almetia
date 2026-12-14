@@ -5566,4 +5566,72 @@ describe("Keep offline", () => {
     expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("document");
     store.close();
   });
+
+  test("bumps revision across sibling rows sharing a repaired local media path [criterion:CACHE-3] [criterion:CACHE-4]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    const sharedPath = "/document/shared-map";
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "a",
+      localPath: sharedPath,
+      storageRoot: "document",
+    });
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      localPath: sharedPath,
+      storageRoot: "document",
+    });
+    store.pinDocumentOffline("a", spaceId, nowIso);
+    store.pinDocumentOffline("b", spaceId, nowIso);
+
+    const revABeforeUpsert = store.listDocumentMedia("a")[0]?.revision ?? 0;
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      localPath: sharedPath,
+      storageRoot: "document",
+    });
+    const revAAfterUpsert = store.listDocumentMedia("a")[0]?.revision ?? 0;
+    expect(revAAfterUpsert).toBeGreaterThan(revABeforeUpsert);
+
+    store.markDocumentMediaMissingOnDisk(
+      "a",
+      [
+        {
+          mediaId: media.mediaId,
+          expectedLocalPath: sharedPath,
+          expectedRevision: revABeforeUpsert,
+        },
+      ],
+      nowIso,
+    );
+    expect(store.listDocumentMedia("a")[0]?.local_path).toBe(sharedPath);
+    expect(store.listDocumentMedia("a")[0]?.evicted_at).toBeNull();
+
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      mediaId: "map-2",
+      localPath: "/cache/temp-map",
+      storageRoot: "document",
+    });
+    const revABeforePathUpdate = store.listDocumentMedia("a")[0]?.revision ?? 0;
+    expect(
+      store.updateDocumentMediaPath({
+        documentId: "b",
+        mediaId: "map-2",
+        localPath: sharedPath,
+        storageRoot: "document",
+        nowIso,
+      }),
+    ).toBe(true);
+    expect(store.listDocumentMedia("a")[0]?.revision ?? 0).toBeGreaterThan(
+      revABeforePathUpdate,
+    );
+    store.close();
+  });
 });

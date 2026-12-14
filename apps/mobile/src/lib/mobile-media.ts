@@ -36,7 +36,55 @@ const inFlightDownloadsByBackend = new WeakMap<
   MobileMediaFileBackend,
   Map<string, InFlightMediaDownload>
 >();
+const mediaPathRepairGenByBackend = new WeakMap<
+  MobileMediaFileBackend,
+  Map<string, number>
+>();
 const pendingPinDocuments = new Map<string, number>();
+
+function getMediaPathRepairGen(
+  backend: MobileMediaFileBackend,
+  targetPath: string,
+): number {
+  return mediaPathRepairGenByBackend.get(backend)?.get(targetPath) ?? 0;
+}
+
+function recordMediaPathRepair(
+  backend: MobileMediaFileBackend,
+  targetPath: string,
+): void {
+  let map = mediaPathRepairGenByBackend.get(backend);
+  if (map === undefined) {
+    map = new Map();
+    mediaPathRepairGenByBackend.set(backend, map);
+  }
+  map.set(targetPath, (map.get(targetPath) ?? 0) + 1);
+}
+
+async function waitForPromiseOrAbort(
+  promise: Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) {
+    return false;
+  }
+  if (signal === undefined) {
+    await promise.catch(() => undefined);
+    return true;
+  }
+  return await new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise
+      .catch(() => undefined)
+      .finally(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(!signal.aborted);
+      });
+  });
+}
 
 export function acquireDocumentPinIntent(documentId: string): () => void {
   pendingPinDocuments.set(
@@ -207,6 +255,7 @@ async function downloadMediaPathShared(params: {
             throw new Error("Downloaded media content hash did not match.");
           }
         }
+        recordMediaPathRepair(backend, targetPath);
         return true;
       } catch (error) {
         if (backend.atomicDownloadStaging !== true) {
@@ -477,12 +526,46 @@ export async function ensureDocumentMediaCached(
       row.local_path !== null &&
       row.evicted_at === null
     ) {
-      const existingOk = await isVerifiedLocalMediaFile({
+      const repairGenBefore = getMediaPathRepairGen(
+        options.fileBackend,
+        row.local_path,
+      );
+      let existingOk = await isVerifiedLocalMediaFile({
         fileBackend: options.fileBackend,
         localPath: row.local_path,
         mimeType: row.mime_type,
         byteSize: row.byte_size,
       });
+      if (!existingOk) {
+        const activeDownload = inFlightDownloadsByBackend
+          .get(options.fileBackend)
+          ?.get(row.local_path);
+        if (activeDownload !== undefined && activeDownload.owners > 0) {
+          const completed = await waitForPromiseOrAbort(
+            activeDownload.promise,
+            options.signal,
+          );
+          if (!completed || isMobileSyncInvalidated(startEpoch)) {
+            return { kind: "cancelled" };
+          }
+          existingOk = await isVerifiedLocalMediaFile({
+            fileBackend: options.fileBackend,
+            localPath: row.local_path,
+            mimeType: row.mime_type,
+            byteSize: row.byte_size,
+          });
+        } else if (
+          getMediaPathRepairGen(options.fileBackend, row.local_path) !==
+          repairGenBefore
+        ) {
+          existingOk = await isVerifiedLocalMediaFile({
+            fileBackend: options.fileBackend,
+            localPath: row.local_path,
+            mimeType: row.mime_type,
+            byteSize: row.byte_size,
+          });
+        }
+      }
       if (existingOk) {
         cachedCount += 1;
       } else {
@@ -518,7 +601,42 @@ export async function ensureDocumentMediaCached(
         (current.local_path !== entry.expectedLocalPath ||
           current.revision !== entry.expectedRevision)
       ) {
-        cachedCount += 1;
+        const repairedOk = await isVerifiedLocalMediaFile({
+          fileBackend: options.fileBackend,
+          localPath: current.local_path,
+          mimeType: current.mime_type,
+          byteSize: current.byte_size,
+        });
+        if (repairedOk) {
+          cachedCount += 1;
+        } else {
+          liveStore.markDocumentMediaMissingOnDisk(
+            options.documentId,
+            [
+              {
+                mediaId: entry.mediaId,
+                expectedLocalPath: current.local_path,
+                expectedRevision: current.revision,
+              },
+            ],
+            nowIso,
+          );
+          const afterRecheck = liveStore
+            .listDocumentMedia(options.documentId)
+            .find((row) => row.media_id.toLowerCase() === entry.mediaId);
+          if (
+            afterRecheck !== undefined &&
+            afterRecheck.local_path !== null &&
+            afterRecheck.evicted_at === null &&
+            (afterRecheck.local_path !== current.local_path ||
+              afterRecheck.revision !== current.revision)
+          ) {
+            cachedCount += 1;
+          } else {
+            clearedAny = true;
+            missingIds.push(entry.mediaId);
+          }
+        }
       } else {
         clearedAny = true;
         missingIds.push(entry.mediaId);
@@ -764,6 +882,7 @@ export async function ensureDocumentMediaCached(
                     }
                     return { kind: "cancelled" };
                   }
+                  recordMediaPathRepair(options.fileBackend, documentPath);
                   finalRoot = "document";
                   finalPath = documentPath;
                 }
@@ -1026,7 +1145,18 @@ export async function migratePinnedDocumentMedia(
         options.fileBackend.readFileBytes !== undefined &&
         SHA256_HEX_RE.test(stem)
       ) {
-        const sourceBytes = await options.fileBackend.readFileBytes(sourcePath);
+        const repairGenBefore = getMediaPathRepairGen(
+          options.fileBackend,
+          sourcePath,
+        );
+        let sourceBytes = await options.fileBackend.readFileBytes(sourcePath);
+        if (
+          !matchesExpectedMediaBytes(sourceBytes, expectedSize, stem) &&
+          getMediaPathRepairGen(options.fileBackend, sourcePath) !==
+            repairGenBefore
+        ) {
+          sourceBytes = await options.fileBackend.readFileBytes(sourcePath);
+        }
         if (!matchesExpectedMediaBytes(sourceBytes, expectedSize, stem)) {
           options.getStore().markDocumentMediaMissingOnDisk(
             options.documentId,
@@ -1042,9 +1172,30 @@ export async function migratePinnedDocumentMedia(
           if (await isAlreadyDurableOnDisk(row.media_id)) {
             continue;
           }
-          failedMediaIds.push(row.media_id);
-          failureReason = "Source media content hash did not match.";
-          continue;
+          const refreshedRow = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (item) =>
+                item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+            );
+          const repairedAtSource =
+            refreshedRow !== undefined &&
+            refreshedRow.evicted_at === null &&
+            refreshedRow.local_path === sourcePath &&
+            refreshedRow.revision !== row.revision &&
+            matchesExpectedMediaBytes(
+              await options.fileBackend.readFileBytes(sourcePath),
+              refreshedRow.byte_size > 0
+                ? refreshedRow.byte_size
+                : expectedSize,
+              stem,
+            );
+          if (!repairedAtSource) {
+            failedMediaIds.push(row.media_id);
+            failureReason = "Source media content hash did not match.";
+            continue;
+          }
         }
       }
 
@@ -1061,6 +1212,7 @@ export async function migratePinnedDocumentMedia(
         continue;
       }
       const verifiedSize = copied.byteSize;
+      recordMediaPathRepair(options.fileBackend, targetPath);
 
       if (!isStillValid()) {
         if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
