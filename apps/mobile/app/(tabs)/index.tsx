@@ -9,6 +9,7 @@ import {
   View,
 } from "react-native";
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
+import { MobileQuoteOfTheDayCard } from "@/components/MobileQuoteOfTheDayCard";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import {
@@ -32,6 +33,7 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
+import { useMobileTodayQuote } from "@/lib/use-mobile-quote";
 import { useMobileTheme } from "@/theme/theme-context";
 
 export default function MobileTodayScreen() {
@@ -44,6 +46,11 @@ export default function MobileTodayScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const todayQuote = useMobileTodayQuote({
+    sessionUserId,
+    spaceId: today?.authorized ? today.spaceId : null,
+    authToken: session?.access_token ?? null,
+  });
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
@@ -87,13 +94,14 @@ export default function MobileTodayScreen() {
           }),
       });
       reload();
+      await todayQuote.refresh({ silent: true });
       if (outcome.syncError !== null) {
         setSyncError(outcome.syncError);
       }
     } finally {
       setRefreshing(false);
     }
-  }, [reload]);
+  }, [reload, todayQuote.refresh]);
 
   const handleRetryFailed = useCallback(
     async (id: string) => {
@@ -240,6 +248,19 @@ export default function MobileTodayScreen() {
         </View>
       ) : (
         <>
+          {todayQuote.activeQuote !== null ? (
+            <MobileQuoteOfTheDayCard
+              quote={todayQuote.activeQuote}
+              clearing={todayQuote.busy && todayQuote.busyAction === "clear"}
+              errorMessage={todayQuote.error}
+              onClear={() => {
+                if (todayQuote.activeQuote !== null) {
+                  void todayQuote.clearDisplayed(todayQuote.activeQuote);
+                }
+              }}
+            />
+          ) : null}
+
           <View
             style={[
               styles.card,

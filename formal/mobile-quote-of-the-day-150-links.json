@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "specs": ["formal/mobile-quote-of-the-day-150-contract.md"],
+  "tests": ["apps/mobile/src/lib/mobile-quote.test.ts"],
+  "links": [
+    {
+      "criterion": "MQOTD-1",
+      "controls": ["mobile-quote-rest", "mobile-quote-controller"]
+    },
+    {
+      "criterion": "MQOTD-2",
+      "controls": ["mobile-quote-card", "mobile-quote-controller"]
+    },
+    {
+      "criterion": "MQOTD-3",
+      "controls": ["mobile-quote-controller"]
+    },
+    {
+      "criterion": "MQOTD-4",
+      "controls": ["mobile-quote-rest", "mobile-quote-controller"]
+    },
+    {
+      "criterion": "MQOTD-5",
+      "controls": ["mobile-quote-controller"]
+    },
+    {
+      "criterion": "MQOTD-6",
+      "controls": ["mobile-quote-controller"]
+    }
+  ]
+}

@@ -1,0 +1,259 @@
+{
+  "version": 1,
+  "change": "mobile-quote-of-the-day-150",
+  "base": "2d99aa0a0605e01c8ede38a7b812e5be015912a8",
+  "scope": [
+    {
+      "path": "apps/mobile/src/lib/mobile-quote.ts",
+      "obligation": "MQOTD-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-quote.test.ts",
+      "obligation": "MQOTD-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/use-mobile-quote.ts",
+      "obligation": "MQOTD-4"
+    },
+    {
+      "path": "apps/mobile/src/components/MobileQuoteOfTheDayCard.tsx",
+      "obligation": "MQOTD-2"
+    },
+    {
+      "path": "apps/mobile/src/components/MobileReviewPinQuoteButton.tsx",
+      "obligation": "MQOTD-1"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/index.tsx",
+      "obligation": "MQOTD-2"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/review.tsx",
+      "obligation": "MQOTD-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "MQOTD-6"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "MQOTD-6"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "MQOTD-1"
+    },
+    {
+      "path": "formal/MobileDailyQuote.tla",
+      "obligation": "MQOTD-5"
+    },
+    {
+      "path": "formal/MobileDailyQuote.cfg",
+      "obligation": "MQOTD-5"
+    },
+    {
+      "path": "formal/mobile-quote-of-the-day-150-contract.md",
+      "obligation": "MQOTD-1"
+    },
+    {
+      "path": "formal/mobile-quote-of-the-day-150-links.json",
+      "obligation": "MQOTD-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/mobile/src/lib/mobile-quote.ts",
+      "symbol": "createMobileQuoteController"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Evergreen Note",
+      "Recall Card",
+      "Review Event",
+      "Quote of the Day"
+    ],
+    "invariants": [
+      {
+        "name": "Mobile Quote of the Day never writes FSRS recall state or Review Events",
+        "modelRef": "ZeroFsrsWrites"
+      },
+      {
+        "name": "Active mobile Quote of the Day state stays bound to the authenticated Space and clears on sign-out or Space switch",
+        "modelRef": "NoCrossSpaceQuoteLeak"
+      },
+      {
+        "name": "Mobile Quote of the Day permits at most one in-flight pin or clear write scoped to the active Space and sync epoch",
+        "modelRef": "SingleWriteLock"
+      },
+      {
+        "name": "Mobile Quote of the Day read and write ordering never applies an observedAt older than the latest confirmed state",
+        "modelRef": "MonotonicObservedAt"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/mobile-quote-of-the-day-150-links.json",
+      "criteria": [
+        "MQOTD-1",
+        "MQOTD-2",
+        "MQOTD-3",
+        "MQOTD-4",
+        "MQOTD-5",
+        "MQOTD-6"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "TodayQuote",
+        "link": {
+          "path": "packages/schemas/src/today.ts",
+          "symbol": "TodayQuote"
+        }
+      },
+      {
+        "name": "MobileTodayQuoteCardModel",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-quote.ts",
+          "symbol": "MobileTodayQuoteCardModel"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "resolveMobileTodayQuoteCard",
+        "from": "TodayQuote",
+        "to": "MobileTodayQuoteCardModel",
+        "link": {
+          "path": "apps/mobile/src/lib/mobile-quote.ts",
+          "symbol": "resolveMobileTodayQuoteCard"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of kind, kindLabel, href, linkLabel, and attribution on MobileTodayQuoteCardModel",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:mobile-quote-card"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:mobile-quote-card"
+      }
+    ],
+    "typedWitness": "apps/mobile/src/lib/mobile-quote.test.ts"
+  },
+  "abstraction": {
+    "hides": "REST /v1/today/quote edge schema parsing, single-flight write locking, observedAt monotonicity, buffered read reconciliation, midnight expiry with clock-skew protection, and mobile sync-lifecycle auth invalidation.",
+    "callersKnow": [
+      "Today and Daily Review tabs share one Quote of the Day controller snapshot so pins and clears reflect across tabs immediately with zero FSRS mutations.",
+      "Sign-out, auth invalidation, and Space switch clear Quote of the Day state immediately and discard in-flight network replies.",
+      "resolveMobileTodayQuoteCard maps Document Highlights, Standalone Highlights, and Evergreen Notes to typed Expo Router links with deduplicated attribution."
+    ],
+    "deletionTest": "Removing mobile-quote.ts, use-mobile-quote.ts, MobileQuoteOfTheDayCard.tsx, and MobileReviewPinQuoteButton.tsx removes Quote of the Day display on mobile Today and pinning from mobile Daily Review.",
+    "alternatives": [
+      {
+        "name": "Widen the 11-table SQLite sync protocol for daily_quotes",
+        "rejectedBecause": "Adding a new synced SQLite table and sync.pull/sync.push op widens API and offline sync complexity when /v1/today/quote already serves owner_only reads, pins, and conditional clears cleanly."
+      },
+      {
+        "name": "Keep independent local React state inside Today and Daily Review tabs",
+        "rejectedBecause": "Separate tab state lags behind cross-tab pin and clear actions and duplicates observedAt ordering, write locking, and auth-invalidation cleanup."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-quote.ts",
+          "symbol": "pinMobileTodayQuote"
+        },
+        "modelAction": "FinishPin"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-quote.ts",
+          "symbol": "clearMobileTodayQuote"
+        },
+        "modelAction": "FinishClear"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-quote.ts",
+          "symbol": "fetchMobileTodayQuote"
+        },
+        "modelAction": "ApplyRead"
+      },
+      {
+        "concrete": {
+          "path": "apps/mobile/src/lib/mobile-quote.ts",
+          "symbol": "createMobileQuoteController"
+        },
+        "modelAction": "SwitchOrSignOut"
+      }
+    ],
+    "omitted": [
+      "Expo Router navigation rendering, iOS AppState delivery timing, React Native layout wrapping, and EAS cloud Xcode compilation are verified by unit tests, React Doctor, typecheck, and EAS build."
+    ]
+  },
+  "model": {
+    "module": "formal/MobileDailyQuote.tla",
+    "config": "formal/MobileDailyQuote.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (space_a, space_b) plus signed-out none, two local days (1, 2), three targets (h1, n1 in space_a; h2 in space_b), and bounded syncEpoch and observedAt ticks in 0..2."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "ZeroFsrsWrites",
+      "NoCrossSpaceQuoteLeak",
+      "SingleWriteLock",
+      "MonotonicObservedAt"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/MobileDailyQuote.tla",
+    "action": "SwitchOrSignOut",
+    "original": "  /\\ clientQuote' = \"none\"",
+    "replacement": "  /\\ clientQuote' = clientQuote",
+    "defect": "Leaving clientQuote populated across Space switch or sign-out leaks Space A's Quote of the Day into Space B or signed-out UI.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoCrossSpaceQuoteLeak"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model checks zero FSRS writes, single in-flight write locking, observedAt monotonicity, midnight expiry, and Space-switch/sign-out isolation over bounded domains; REST edge parsing, clock-skew timers, Geist tokens, and Expo tab wiring are verified by Bun unit tests, oxlint, typecheck, and React Doctor."
+  ]
+}

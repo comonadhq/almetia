@@ -68,6 +68,7 @@
     "apps/mobile/src/lib/mobile-media.test.ts": 30,
     "apps/mobile/src/lib/mobile-notes.test.ts": 144,
     "apps/mobile/src/lib/mobile-parity.test.ts": 25,
+    "apps/mobile/src/lib/mobile-quote.test.ts": 100,
     "apps/mobile/src/lib/mobile-review.test.ts": 261,
     "apps/mobile/src/lib/mobile-space-view.test.ts": 1021,
     "apps/mobile/src/lib/mobile-sync.test.ts": 88,
