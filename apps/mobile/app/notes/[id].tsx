@@ -71,7 +71,9 @@ export default function MobileNoteDetailScreen() {
   const [syncing, setSyncing] = useState(false);
   const [hydratingMissingNote, setHydratingMissingNote] = useState(false);
   const [hydrateAttempt, setHydrateAttempt] = useState(0);
-  const attemptedHydrateKeyRef = useRef<string | null>(null);
+  const pendingHydrateKeyRef = useRef<string | null>(null);
+  const completedHydrateKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
   const hydratedBaseRef = useRef<{
     baseSyncSeq: number | null;
     baseUpdatedAt: string | null;
@@ -80,6 +82,13 @@ export default function MobileNoteDetailScreen() {
   const lastHydratedSessionRef = useRef<string | null>(sessionUserId);
   const navigationTokenRef = useRef(0);
   const trackedDraftSlugRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
@@ -183,6 +192,9 @@ export default function MobileNoteDetailScreen() {
     }
     skipNextRouteHydrationRef.current = null;
     trackedDraftSlugRef.current = null;
+    pendingHydrateKeyRef.current = null;
+    completedHydrateKeyRef.current = null;
+    setHydratingMissingNote(false);
     navigationTokenRef.current += 1;
     loadDetail(true, routeId);
   }, [loadDetail, routeId, sessionUserId]);
@@ -204,16 +216,19 @@ export default function MobileNoteDetailScreen() {
       sessionUserId === null
     ) {
       setHydratingMissingNote(false);
-      return undefined;
+      return;
     }
     const hydrateKey = `${sessionUserId}:${routeId}:${hydrateAttempt}`;
-    if (attemptedHydrateKeyRef.current === hydrateKey) {
+    if (completedHydrateKeyRef.current === hydrateKey) {
       setHydratingMissingNote(false);
-      return undefined;
+      return;
     }
-    attemptedHydrateKeyRef.current = hydrateKey;
+    if (pendingHydrateKeyRef.current === hydrateKey) {
+      setHydratingMissingNote(true);
+      return;
+    }
+    pendingHydrateKeyRef.current = hydrateKey;
     const startedToken = navigationTokenRef.current;
-    let cancelled = false;
     setHydratingMissingNote(true);
     void (async () => {
       try {
@@ -227,19 +242,30 @@ export default function MobileNoteDetailScreen() {
               confirmPendingChanges: confirmPendingSpaceSwitchChanges,
             }),
           isCurrentNavigation: () =>
-            !cancelled &&
+            mountedRef.current &&
             navigationTokenRef.current === startedToken &&
             sessionUserIdRef.current === sessionUserId,
           onReplaceRoute: replaceActiveRoute,
         });
-        if (cancelled || navigationTokenRef.current !== startedToken) {
+        if (pendingHydrateKeyRef.current === hydrateKey) {
+          pendingHydrateKeyRef.current = null;
+        }
+        if (
+          !mountedRef.current ||
+          navigationTokenRef.current !== startedToken ||
+          sessionUserIdRef.current !== sessionUserId
+        ) {
           return;
         }
         switch (result.kind) {
           case "loaded":
+            completedHydrateKeyRef.current = hydrateKey;
             loadDetail(true, routeId);
             break;
           case "not_found":
+            completedHydrateKeyRef.current = hydrateKey;
+            setView(result.detail);
+            break;
           case "unauthorized":
             setView(result.detail);
             break;
@@ -250,15 +276,23 @@ export default function MobileNoteDetailScreen() {
             return unhandled;
           }
         }
+      } catch {
+        if (
+          mountedRef.current &&
+          navigationTokenRef.current === startedToken &&
+          sessionUserIdRef.current === sessionUserId
+        ) {
+          completedHydrateKeyRef.current = hydrateKey;
+        }
       } finally {
-        if (!cancelled) {
+        if (pendingHydrateKeyRef.current === hydrateKey) {
+          pendingHydrateKeyRef.current = null;
+        }
+        if (mountedRef.current && navigationTokenRef.current === startedToken) {
           setHydratingMissingNote(false);
         }
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [
     hydrateAttempt,
     loadDetail,
@@ -414,7 +448,8 @@ export default function MobileNoteDetailScreen() {
               accessibilityRole="button"
               accessibilityLabel="Retry Note sync"
               onPress={() => {
-                attemptedHydrateKeyRef.current = null;
+                pendingHydrateKeyRef.current = null;
+                completedHydrateKeyRef.current = null;
                 setHydrateAttempt((prev) => prev + 1);
               }}
               style={[

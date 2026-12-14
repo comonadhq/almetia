@@ -42,7 +42,11 @@ export default function MobileHighlightsScreen() {
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
   const listRef = useRef<FlatList<MobileHighlightItem> | null>(null);
   const navigationTokenRef = useRef(0);
-  const attemptedHydrateKeyRef = useRef<string | null>(null);
+  const pendingHydrateKeyRef = useRef<string | null>(null);
+  const completedHydrateKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const reloadRef = useRef<() => void>(() => {});
+  const isDefaultUnfilteredViewRef = useRef(true);
 
   const [filter, setFilter] = useState<HighlightFilter>("all");
   const [query, setQuery] = useState("");
@@ -65,6 +69,13 @@ export default function MobileHighlightsScreen() {
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
   }, [sessionUserId]);
 
@@ -78,6 +89,10 @@ export default function MobileHighlightsScreen() {
       }),
     );
   }, [filter, query]);
+
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
 
   useEffect(() => subscribeMobileSpaceView(reload), [reload]);
 
@@ -93,7 +108,9 @@ export default function MobileHighlightsScreen() {
 
   useEffect(() => {
     navigationTokenRef.current += 1;
-    attemptedHydrateKeyRef.current = null;
+    pendingHydrateKeyRef.current = null;
+    completedHydrateKeyRef.current = null;
+    setHydratingTarget(false);
     setTargetNotFound(false);
     if (targetHighlightId !== null) {
       setFilter("all");
@@ -106,6 +123,9 @@ export default function MobileHighlightsScreen() {
     [targetHighlightId, view.items],
   );
   const isDefaultUnfilteredView = filter === "all" && query.trim().length === 0;
+  useEffect(() => {
+    isDefaultUnfilteredViewRef.current = isDefaultUnfilteredView;
+  }, [isDefaultUnfilteredView]);
   const hasTargetInView =
     targetHighlightId !== null &&
     view.items.some((item) => item.id === targetHighlightId);
@@ -125,17 +145,34 @@ export default function MobileHighlightsScreen() {
       if (hasTargetInView) {
         listRef.current?.scrollToOffset({ offset: 0, animated: false });
       }
-      return undefined;
+      return;
     }
     const hydrateKey = `${sessionUserId}:${targetHighlightId}:${hydrateAttempt}`;
-    if (attemptedHydrateKeyRef.current === hydrateKey) {
+    if (completedHydrateKeyRef.current === hydrateKey) {
+      const liveUnfiltered = readVerifiedMobileHighlightsView({
+        sessionUserId,
+        getStore: getMobileSpaceStore,
+        filter: "all",
+        query: "",
+      });
+      if (liveUnfiltered.items.some((item) => item.id === targetHighlightId)) {
+        setView(liveUnfiltered);
+        setHydratingTarget(false);
+        setTargetNotFound(false);
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        return;
+      }
       setHydratingTarget(false);
       setTargetNotFound(true);
-      return undefined;
+      return;
     }
-    attemptedHydrateKeyRef.current = hydrateKey;
+    if (pendingHydrateKeyRef.current === hydrateKey) {
+      setHydratingTarget(true);
+      setTargetNotFound(false);
+      return;
+    }
+    pendingHydrateKeyRef.current = hydrateKey;
     const startedToken = navigationTokenRef.current;
-    let cancelled = false;
     setHydratingTarget(true);
     setTargetNotFound(false);
     void (async () => {
@@ -150,25 +187,38 @@ export default function MobileHighlightsScreen() {
               confirmPendingChanges: confirmPendingSpaceSwitchChanges,
             }),
           isCurrentNavigation: () =>
-            !cancelled &&
+            mountedRef.current &&
             navigationTokenRef.current === startedToken &&
             sessionUserIdRef.current === sessionUserId,
         });
-        if (cancelled || navigationTokenRef.current !== startedToken) {
+        if (pendingHydrateKeyRef.current === hydrateKey) {
+          pendingHydrateKeyRef.current = null;
+        }
+        if (
+          !mountedRef.current ||
+          navigationTokenRef.current !== startedToken ||
+          sessionUserIdRef.current !== sessionUserId
+        ) {
           return;
         }
         switch (result.kind) {
           case "loaded":
-            setView(result.view);
+            completedHydrateKeyRef.current = hydrateKey;
+            reloadRef.current();
             setTargetNotFound(false);
-            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+            if (isDefaultUnfilteredViewRef.current) {
+              listRef.current?.scrollToOffset({ offset: 0, animated: false });
+            }
             break;
           case "not_found":
-            setView(result.view);
-            setTargetNotFound(true);
+            completedHydrateKeyRef.current = hydrateKey;
+            reloadRef.current();
+            if (isDefaultUnfilteredViewRef.current) {
+              setTargetNotFound(true);
+            }
             break;
           case "unauthorized":
-            setView(result.view);
+            reloadRef.current();
             setTargetNotFound(false);
             break;
           case "cancelled":
@@ -178,15 +228,26 @@ export default function MobileHighlightsScreen() {
             return unhandled;
           }
         }
+      } catch {
+        if (
+          mountedRef.current &&
+          navigationTokenRef.current === startedToken &&
+          sessionUserIdRef.current === sessionUserId
+        ) {
+          completedHydrateKeyRef.current = hydrateKey;
+          if (isDefaultUnfilteredViewRef.current) {
+            setTargetNotFound(true);
+          }
+        }
       } finally {
-        if (!cancelled) {
+        if (pendingHydrateKeyRef.current === hydrateKey) {
+          pendingHydrateKeyRef.current = null;
+        }
+        if (mountedRef.current && navigationTokenRef.current === startedToken) {
           setHydratingTarget(false);
         }
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [
     hasTargetInView,
     hydrateAttempt,
@@ -356,7 +417,8 @@ export default function MobileHighlightsScreen() {
                   accessibilityRole="button"
                   accessibilityLabel="Retry Highlight sync"
                   onPress={() => {
-                    attemptedHydrateKeyRef.current = null;
+                    pendingHydrateKeyRef.current = null;
+                    completedHydrateKeyRef.current = null;
                     setHydrateAttempt((prev) => prev + 1);
                   }}
                   style={[

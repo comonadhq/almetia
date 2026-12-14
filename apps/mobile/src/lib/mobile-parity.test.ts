@@ -6,6 +6,7 @@ import {
   flushOutbox,
   openAutoSqlite,
 } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import { saveMobileNoteDraft } from "./mobile-notes";
 import {
   filterAvailableProjectDocuments,
@@ -732,5 +733,187 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
     expect(screenSource).toContain("hydrateMissingMobileHighlight");
     expect(screenSource).toContain("orderMobileHighlightsForTarget");
     store.close();
+  });
+
+  test("[criterion:SEARCH-6] keeps Highlight hydration loading state across filter and query switches until sync finishes", () => {
+    const script = `
+import { mock } from "bun:test";
+import React from "react";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const USER_ID = "user-hl-filter-probe";
+const REMOTE_HL_ID = "90000000-0000-4000-8000-000000000077";
+
+const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+
+let finishSync = null;
+let syncCalls = 0;
+const authVal = { session: { user: { id: USER_ID } }, userEmail: null };
+const themeVal = {
+  tokens: {
+    colors: {
+      background: "#fff", surface: "#fff", surfaceRaised: "#eee",
+      border: "#ccc", text: "#000", textMuted: "#666", textFaint: "#999",
+      accent: "#00f", onAccent: "#fff",
+    },
+    radii: { small: 4, medium: 8 },
+  },
+};
+
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children,
+  useFocusEffect: () => {},
+  useLocalSearchParams: () => ({ highlightId: REMOTE_HL_ID }),
+}));
+mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
+mock.module("@/components/markdown/MobileMarkdownContent", () => ({ MobileMarkdownContent: () => null }));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));
+
+const { notifyMobileSpaceViewChange } = await import("./src/lib/mobile-space-view");
+
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => {
+    syncCalls += 1;
+    await new Promise((r) => { finishSync = r; });
+    store.applyDelta({
+      cursorXid: 1, cursorSeq: 1, hasMore: false,
+      documents: [], snapshots: [], recallCards: [], notes: [],
+      projects: [], projectItems: [], captureEvents: [],
+      learningEnrolments: [], reviewEvents: [],
+      highlights: [{
+        id: REMOTE_HL_ID, spaceId: SPACE_ID, documentId: null,
+        text: "Remote synced quote", note: null, color: "amber",
+        provenance: "unverified", attributedTo: null, attributedWork: "Book",
+        attributedUrl: null, attributedLocator: null, convertedFromDocumentId: null,
+        locationStart: "0", contentHash: "hash-remote-hl-77", anchor: null,
+        syncSeq: 1, syncXid: 1, updatedAt: "2026-12-14T12:00:00.000Z", deletedAt: null,
+      }],
+    });
+    notifyMobileSpaceViewChange();
+  },
+}));
+
+const { act, fireEvent, render, screen } = await import("./src/test/native");
+const { default: MobileHighlightsScreen } = await import("./app/highlights");
+
+render(React.createElement(MobileHighlightsScreen));
+await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+await act(async () => {
+  fireEvent.click(screen.getByText("Documents"));
+});
+await act(async () => {
+  fireEvent.click(screen.getByText("All"));
+});
+const afterFilterToggle = {
+  loading: screen.queryByText("Loading Highlight...") !== null,
+  retry: screen.queryByText("Retry sync") !== null,
+  syncCalls,
+};
+
+const filterInput = screen.getByLabelText("Filter Highlights");
+await act(async () => {
+  fireEvent.change(filterInput, { target: { value: "needle" } });
+});
+await act(async () => {
+  fireEvent.change(filterInput, { target: { value: "" } });
+});
+const afterQueryClear = {
+  loading: screen.queryByText("Loading Highlight...") !== null,
+  retry: screen.queryByText("Retry sync") !== null,
+  syncCalls,
+};
+
+finishSync?.();
+await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+const afterSyncLoaded = {
+  loading: screen.queryByText("Loading Highlight...") !== null,
+  retry: screen.queryByText("Retry sync") !== null,
+  hasQuote: screen.queryByText("Remote synced quote") !== null,
+  syncCalls,
+};
+
+store.applyDelta({
+  cursorXid: 1, cursorSeq: 2, hasMore: false,
+  documents: [], snapshots: [], recallCards: [], notes: [],
+  projects: [], projectItems: [], captureEvents: [],
+  learningEnrolments: [], reviewEvents: [],
+  highlights: [{
+    id: REMOTE_HL_ID, spaceId: SPACE_ID, documentId: null,
+    text: "Remote synced quote", note: null, color: "amber",
+    provenance: "unverified", attributedTo: null, attributedWork: "Book",
+    attributedUrl: null, attributedLocator: null, convertedFromDocumentId: null,
+    locationStart: "0", contentHash: "hash-remote-hl-77", anchor: null,
+    syncSeq: 2, syncXid: 1, updatedAt: "2026-12-14T12:05:00.000Z",
+    deletedAt: "2026-12-14T12:05:00.000Z",
+  }],
+});
+await act(async () => { notifyMobileSpaceViewChange(); await Promise.resolve(); });
+const afterDelete = {
+  loading: screen.queryByText("Loading Highlight...") !== null,
+  retry: screen.queryByText("Retry sync") !== null,
+};
+
+console.log(JSON.stringify({ afterFilterToggle, afterQueryClear, afterSyncLoaded, afterDelete }));
+`;
+    const proc = Bun.spawnSync({
+      cmd: [process.execPath, "-e", script],
+      cwd: join(import.meta.dir, "../.."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(proc.stderr.toString());
+    }
+    const out = z
+      .object({
+        afterFilterToggle: z.object({
+          loading: z.boolean(),
+          retry: z.boolean(),
+          syncCalls: z.number(),
+        }),
+        afterQueryClear: z.object({
+          loading: z.boolean(),
+          retry: z.boolean(),
+          syncCalls: z.number(),
+        }),
+        afterSyncLoaded: z.object({
+          loading: z.boolean(),
+          retry: z.boolean(),
+          hasQuote: z.boolean(),
+          syncCalls: z.number(),
+        }),
+        afterDelete: z.object({
+          loading: z.boolean(),
+          retry: z.boolean(),
+        }),
+      })
+      .parse(JSON.parse(proc.stdout.toString().trim()));
+    expect(out.afterFilterToggle).toEqual({
+      loading: true,
+      retry: false,
+      syncCalls: 1,
+    });
+    expect(out.afterQueryClear).toEqual({
+      loading: true,
+      retry: false,
+      syncCalls: 1,
+    });
+    expect(out.afterSyncLoaded).toEqual({
+      loading: false,
+      retry: false,
+      hasQuote: true,
+      syncCalls: 1,
+    });
+    expect(out.afterDelete).toEqual({
+      loading: false,
+      retry: true,
+    });
   });
 });
