@@ -526,6 +526,78 @@ function overlayFor(
       input.brainStatuses !== undefined);
   const needsProjectBroaden =
     membershipChanges.size > 0 && input.projectIds !== undefined;
+  const localHighlightsById =
+    needsStatusBroaden &&
+    needsProjectBroaden &&
+    (input.types === undefined || input.types.includes("highlight"))
+      ? new Map(store.listHighlights().map((row) => [row.id, row.document_id]))
+      : null;
+  let needsDualBroaden = false;
+  if (needsStatusBroaden && needsProjectBroaden) {
+    for (const id of membershipChanges) {
+      if (triage.has(id)) {
+        needsDualBroaden = true;
+        break;
+      }
+      if (localHighlightsById !== null) {
+        const parentDocId = localHighlightsById.get(id);
+        if (parentDocId !== undefined) {
+          if (parentDocId !== null && triage.has(parentDocId)) {
+            needsDualBroaden = true;
+            break;
+          }
+        } else if (
+          store.getDocumentById(id) === null &&
+          store.getNoteById(id) === null
+        ) {
+          needsDualBroaden = true;
+          break;
+        }
+      }
+    }
+  }
+  const broadenedPasses: {
+    readonly broadenStatus: boolean;
+    readonly broadenProjects: boolean;
+    readonly admit: (hit: Candidate) => boolean;
+  }[] = [];
+  if (needsStatusBroaden) {
+    broadenedPasses.push({
+      broadenStatus: true,
+      broadenProjects: false,
+      admit(hit) {
+        const docId = documentIdOf(hit);
+        return docId !== null && triage.has(docId);
+      },
+    });
+  }
+  if (needsProjectBroaden) {
+    broadenedPasses.push({
+      broadenStatus: false,
+      broadenProjects: true,
+      admit(hit) {
+        const docId = documentIdOf(hit);
+        return (
+          membershipChanges.has(hit.id) ||
+          (docId !== null && membershipChanges.has(docId))
+        );
+      },
+    });
+  }
+  if (needsDualBroaden) {
+    broadenedPasses.push({
+      broadenStatus: true,
+      broadenProjects: true,
+      admit(hit) {
+        const docId = documentIdOf(hit);
+        return (
+          docId !== null &&
+          triage.has(docId) &&
+          (membershipChanges.has(hit.id) || membershipChanges.has(docId))
+        );
+      },
+    });
+  }
 
   return {
     projects: projects.projects.map((project) => ({
@@ -537,15 +609,7 @@ function overlayFor(
     })),
     hasPendingWrites: outboxItems.length > 0,
     broaden: triage.size > 0 || membershipChanges.size > 0,
-    needsStatusBroaden,
-    needsProjectBroaden,
-    isTouchedByPendingFilters(hit: Candidate) {
-      const docId = documentIdOf(hit);
-      return (
-        membershipChanges.has(hit.id) ||
-        (docId !== null && (triage.has(docId) || membershipChanges.has(docId)))
-      );
-    },
+    broadenedPasses,
     merge(candidates: readonly Candidate[]) {
       const unique = new Map<string, Candidate>();
       const protectedIds = new Set(
@@ -711,55 +775,57 @@ export function createMobileSearchController(deps: SearchDependencies) {
           }
           more = cursor !== null;
           candidates.push(...result.value.hits);
-          if (
-            !supplementalLoaded &&
-            (overlay.needsStatusBroaden || overlay.needsProjectBroaden)
-          ) {
-            const broadenedSeen = new Set<string>();
-            let broadenedCursor: string | null = null;
+          if (!supplementalLoaded && overlay.broadenedPasses.length > 0) {
             let broadenedComplete = true;
-            while (true) {
-              const broadened = await fetchPage(
-                deps,
-                {
-                  ...input,
-                  limit: 50,
-                  cursor: broadenedCursor ?? undefined,
-                  readingStatuses: overlay.needsStatusBroaden
-                    ? [...TriageStateSchema.options]
-                    : input.readingStatuses,
-                  brainStatuses: overlay.needsStatusBroaden
-                    ? undefined
-                    : input.brainStatuses,
-                  projectIds: overlay.needsProjectBroaden
-                    ? undefined
-                    : input.projectIds,
-                },
-                session.access_token,
-                controller.signal,
-              );
-              if (stale()) return { ok: false, error: "stale" };
-              if (broadened.ok === false) {
-                if (broadened.error !== "transport") {
-                  return { ok: false, error: broadened.error };
+            for (const pass of overlay.broadenedPasses) {
+              const broadenedSeen = new Set<string>();
+              let broadenedCursor: string | null = null;
+              while (true) {
+                const broadened = await fetchPage(
+                  deps,
+                  {
+                    ...input,
+                    limit: 50,
+                    cursor: broadenedCursor ?? undefined,
+                    readingStatuses: pass.broadenStatus
+                      ? [...TriageStateSchema.options]
+                      : input.readingStatuses,
+                    brainStatuses: pass.broadenStatus
+                      ? undefined
+                      : input.brainStatuses,
+                    projectIds: pass.broadenProjects
+                      ? undefined
+                      : input.projectIds,
+                  },
+                  session.access_token,
+                  controller.signal,
+                );
+                if (stale()) return { ok: false, error: "stale" };
+                if (broadened.ok === false) {
+                  if (broadened.error !== "transport") {
+                    return { ok: false, error: broadened.error };
+                  }
+                  broadenedComplete = false;
+                  break;
                 }
-                broadenedComplete = false;
+                for (const hit of broadened.value.hits) {
+                  if (pass.admit(hit)) {
+                    candidates.push(hit);
+                  }
+                }
+                const nextBroadened = broadened.value.nextCursor;
+                if (nextBroadened === null) {
+                  break;
+                }
+                if (broadenedSeen.has(nextBroadened)) {
+                  return { ok: false, error: "malformed_response" };
+                }
+                broadenedSeen.add(nextBroadened);
+                broadenedCursor = nextBroadened;
+              }
+              if (!broadenedComplete) {
                 break;
               }
-              for (const hit of broadened.value.hits) {
-                if (overlay.isTouchedByPendingFilters(hit)) {
-                  candidates.push(hit);
-                }
-              }
-              const nextBroadened = broadened.value.nextCursor;
-              if (nextBroadened === null) {
-                break;
-              }
-              if (broadenedSeen.has(nextBroadened)) {
-                return { ok: false, error: "malformed_response" };
-              }
-              broadenedSeen.add(nextBroadened);
-              broadenedCursor = nextBroadened;
             }
             if (broadenedComplete) {
               supplementalLoaded = true;

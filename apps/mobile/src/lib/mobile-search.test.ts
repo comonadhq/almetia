@@ -971,3 +971,166 @@ test("[criterion:SEARCH-5] paginates broadened pending-filter searches past rank
   expect(looped).toEqual({ ok: false, error: "malformed_response" });
   store.close();
 });
+
+test("[criterion:SEARCH-5] combined status and Project filters exclude hits that satisfy only one pending axis while keeping dual-pending hits", async () => {
+  const archivedAddedToProjectId = "20000000-0000-4000-8000-000000000096";
+  const movedToLaterOutsideProjectId = "20000000-0000-4000-8000-000000000097";
+  const movedToLaterAndAddedId = "20000000-0000-4000-8000-000000000098";
+  const serverHitsById = new Map<
+    string,
+    {
+      readonly readingStatus: "archived" | "later";
+      readonly projectIds: readonly string[];
+      readonly hit: LibrarySearchHit;
+    }
+  >([
+    [
+      archivedAddedToProjectId,
+      {
+        readingStatus: "archived",
+        projectIds: [],
+        hit: {
+          ...documentHit(archivedAddedToProjectId),
+          title: "Archived Added To P",
+          snippet: "Body mentions <mark>pulsar</mark>",
+        },
+      },
+    ],
+    [
+      movedToLaterOutsideProjectId,
+      {
+        readingStatus: "archived",
+        projectIds: [],
+        hit: {
+          ...documentHit(movedToLaterOutsideProjectId),
+          title: "Later Outside P",
+          snippet: "Body mentions <mark>pulsar</mark>",
+        },
+      },
+    ],
+    [
+      movedToLaterAndAddedId,
+      {
+        readingStatus: "archived",
+        projectIds: [],
+        hit: {
+          ...documentHit(movedToLaterAndAddedId),
+          title: "Later And In P",
+          snippet: "Body mentions <mark>pulsar</mark>",
+        },
+      },
+    ],
+  ]);
+
+  const { store, controller } = await fixture(async (url) => {
+    const params = new URL(url).searchParams;
+    const statuses = new Set((params.get("readingStatuses") ?? "").split(","));
+    const requestedProjects = params.get("projectIds")
+      ? new Set((params.get("projectIds") ?? "").split(","))
+      : null;
+    const hits: LibrarySearchHit[] = [];
+    for (const entry of serverHitsById.values()) {
+      if (!statuses.has(entry.readingStatus)) continue;
+      if (
+        requestedProjects !== null &&
+        !entry.projectIds.some((id) => requestedProjects.has(id))
+      ) {
+        continue;
+      }
+      hits.push(entry.hit);
+    }
+    return response(hits, null, "pulsar");
+  });
+
+  store.applyDelta({
+    ...delta,
+    projects: [
+      {
+        ...revision,
+        id: projectId,
+        name: "Physics",
+        descriptionMarkdown: "",
+        status: "active",
+      },
+    ],
+    documents: [
+      {
+        ...book,
+        id: archivedAddedToProjectId,
+        title: "Neutral A",
+        readingStatus: "archived",
+      },
+      {
+        ...book,
+        id: movedToLaterOutsideProjectId,
+        title: "Neutral B",
+        readingStatus: "archived",
+      },
+      {
+        ...book,
+        id: movedToLaterAndAddedId,
+        title: "Neutral C",
+        readingStatus: "archived",
+      },
+    ],
+  });
+
+  store.enqueueSyncOp(
+    {
+      kind: "project.items.add",
+      projectId,
+      items: [{ kind: "document", documentId: archivedAddedToProjectId }],
+      clientOpId: "add-a-to-p",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: movedToLaterOutsideProjectId,
+      readingStatus: "later",
+      clientOpId: "triage-b-to-later",
+    },
+    { spaceId },
+  );
+
+  const onlySingleAxis = await page(controller, {
+    ...request,
+    offline: false,
+    query: "pulsar",
+    readingStatuses: ["later"],
+    projectIds: [projectId],
+  });
+  expect(onlySingleAxis.hits.map((hit) => hit.id)).toEqual([]);
+
+  store.enqueueSyncOp(
+    {
+      kind: "project.items.add",
+      projectId,
+      items: [{ kind: "document", documentId: movedToLaterAndAddedId }],
+      clientOpId: "add-c-to-p",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: movedToLaterAndAddedId,
+      readingStatus: "later",
+      clientOpId: "triage-c-to-later",
+    },
+    { spaceId },
+  );
+
+  const withDualAxis = await page(controller, {
+    ...request,
+    offline: false,
+    query: "pulsar",
+    readingStatuses: ["later"],
+    projectIds: [projectId],
+  });
+  expect(withDualAxis.hits.map((hit) => hit.id)).toEqual([
+    movedToLaterAndAddedId,
+  ]);
+  store.close();
+});
