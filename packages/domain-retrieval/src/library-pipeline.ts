@@ -433,13 +433,29 @@ function allPhrasesInFields(
   )})`;
 }
 
+function eligibleDocumentsSet(
+  readingStatuses: readonly string[] | null,
+  brainStatuses: readonly string[] | null,
+): SQL {
+  return sql`private.library_eligible_document_ids(${nullableTextArray(readingStatuses)}, ${nullableTextArray(brainStatuses)})`;
+}
+
+function eligibleHighlightsSet(
+  readingStatuses: readonly string[] | null,
+  brainStatuses: readonly string[] | null,
+  highlightOrigin: string | null,
+  highlightProvenance: string | null,
+): SQL {
+  return sql`private.library_eligible_highlights(${nullableTextArray(readingStatuses)}, ${nullableTextArray(brainStatuses)}, ${nullableText(highlightOrigin)}, ${nullableText(highlightProvenance)})`;
+}
+
 function highlightChunkFields(ctx: LibrarySliceContext): readonly SQL[] {
   return ctx.isAgent
-    ? [sql`hp.parts[1]`, sql`hp.parts[2]`]
+    ? [sql`eh.highlight_text`, sql`eh.highlight_note`]
     : [sql`h.text`, sql`h.note`];
 }
 
-function highlightChunkTsv(ctx: LibrarySliceContext): SQL {
+function highlightChunkTsvExpr(ctx: LibrarySliceContext): SQL {
   const [textField, noteField] = highlightChunkFields(ctx);
   return sql`(setweight(to_tsvector('english', left(coalesce(${textField}, ''), 65536)), 'B') || setweight(to_tsvector('english', left(coalesce(${noteField}, ''), 32768)), 'B'))`;
 }
@@ -559,7 +575,7 @@ function highlightRowEligibility(
   highlightId: SQL,
 ): SQL {
   if (ctx.isAgent) {
-    return sql`private.library_highlight_eligible(${highlightId}, ${textArray(ctx.readingStatuses)}, ${nullableTextArray(ctx.brainStatuses)}, ${nullableText(ctx.highlightOrigin)}, ${nullableText(ctx.highlightProvenance)})`;
+    return sql`coalesce(${highlightId} in (select eh.highlight_id from ${eligibleHighlightsSet(ctx.readingStatuses, ctx.brainStatuses, ctx.highlightOrigin, ctx.highlightProvenance)} eh), false)`;
   }
   const origin =
     ctx.highlightOrigin === null
@@ -599,7 +615,7 @@ function documentBodyFrom(ctx: LibrarySliceContext): SQL {
 
 function documentBodyWhere(ctx: LibrarySliceContext): SQL {
   const eligible = ctx.isAgent
-    ? sql`private.library_document_eligible(c.document_id, ${textArray(ctx.readingStatuses)}, ${nullableTextArray(ctx.brainStatuses)})`
+    ? sql`coalesce(c.document_id in (select ed.document_id from ${eligibleDocumentsSet(ctx.readingStatuses, ctx.brainStatuses)} as ed(document_id)), false)`
     : documentStatus(ctx);
   return sql`c.space_id = ${ctx.spaceId}::uuid
     and c.document_id is not null and c.highlight_id is null and c.note_id is null
@@ -637,24 +653,33 @@ function highlightRowWhere(ctx: LibrarySliceContext): SQL {
 
 function highlightChunkFrom(
   ctx: LibrarySliceContext,
-  includeParts = false,
+  mode: "fts" | "vector",
 ): SQL {
   if (ctx.plan.highlight === "highlights") {
     return sql`public.chunks c join public.highlights h on h.space_id = c.space_id and h.id = c.highlight_id${ctx.isAgent ? sql`` : sql` ${HIGHLIGHT_PARENT_JOIN}`}`;
   }
   if (!ctx.isAgent) {
-    return sql`public.chunks c join public.highlights h on h.space_id = c.space_id and h.id = c.highlight_id ${HIGHLIGHT_PARENT_JOIN}`;
+    const base = sql`public.chunks c join public.highlights h on h.space_id = c.space_id and h.id = c.highlight_id ${HIGHLIGHT_PARENT_JOIN}`;
+    return mode === "fts"
+      ? sql`${base} cross join lateral (select ${highlightChunkTsvExpr(ctx)} as tsv offset 0) ct`
+      : base;
   }
-  return includeParts
-    ? sql`public.chunks c cross join lateral (select private.library_highlight_chunk_parts(c.highlight_id) as parts) hp`
+  return mode === "fts"
+    ? sql`public.chunks c join ${eligibleHighlightsSet(ctx.readingStatuses, ctx.brainStatuses, ctx.highlightOrigin, ctx.highlightProvenance)} eh on eh.highlight_id = c.highlight_id cross join lateral (select ${highlightChunkTsvExpr(ctx)} as tsv offset 0) ct`
     : sql`public.chunks c`;
 }
 
-function highlightChunkWhere(ctx: LibrarySliceContext): SQL {
+function highlightChunkWhere(
+  ctx: LibrarySliceContext,
+  skipAgentEligibility = false,
+): SQL {
   const readsHighlightRow = !ctx.isAgent || ctx.plan.highlight === "highlights";
-  const eligibility = readsHighlightRow
-    ? highlightRowEligibility(ctx, sql`h.id`)
-    : highlightRowEligibility(ctx, sql`c.highlight_id`);
+  const eligibility =
+    ctx.isAgent && skipAgentEligibility
+      ? sql`true`
+      : readsHighlightRow
+        ? highlightRowEligibility(ctx, sql`h.id`)
+        : highlightRowEligibility(ctx, sql`c.highlight_id`);
   const parentDocument = readsHighlightRow
     ? sql`h.document_id`
     : sql`c.document_id`;
@@ -683,7 +708,7 @@ function noteWhere(ctx: LibrarySliceContext, alias: "n" | "c"): SQL {
     and ${inRequestedProjects(ctx, projectTarget)}`;
 }
 
-function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
+export function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
   const q = tsQuery(ctx);
   const branches: SQL[] = [];
   if (ctx.plan.docTitle) {
@@ -936,7 +961,7 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
         ? clauseTsQuery(relaxPositivePhrases(ctx.query))
         : q;
     const chunkFields = highlightChunkFields(ctx);
-    const chunkTsv = highlightChunkTsv(ctx);
+    const chunkTsv = sql`ct.tsv`;
     const chunkPrefilter =
       clauses.length === 0
         ? sql`c.tsv @@ ${hlQ}`
@@ -977,8 +1002,8 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
         max(ts_rank_cd(${chunkTsv}, ${hlQ}))::float8 as score,
         array['highlight']::text[] as matched,
         (array_agg(c.id order by ts_rank_cd(c.tsv, ${hlQ}) desc, c.id asc))[1] as chunk_id
-      from ${highlightChunkFrom(ctx, true)}
-      where ${highlightChunkWhere(ctx)}
+      from ${highlightChunkFrom(ctx, "fts")}
+      where ${highlightChunkWhere(ctx, ctx.isAgent)}
         and ${chunkPrefilter}
         and ${chunkMatch}
       group by c.highlight_id`);
@@ -1297,17 +1322,34 @@ export function libraryVectorSources(
     const hlNeg = clauseDisjunctionNegation(clauses, (terms) =>
       highlightNegation(ctx, terms),
     );
-    sources.push({
-      branch: "highlight",
-      kind: "highlight",
-      matched: "highlight",
-      from: highlightChunkFrom(ctx, hasNegations),
-      where: sql`${highlightChunkWhere(ctx)}${hlNeg}`,
-      entityId: sql`c.highlight_id`,
-      chunkId: sql`c.id`,
-      embedding: sql`c.embedding`,
-      hnswRowLimit: HNSW_CHUNK_ROW_LIMIT,
-    });
+    if (ctx.isAgent && ctx.plan.highlight === "chunks") {
+      const eligibilityWithNegation = hasNegations
+        ? sql`and coalesce(c.highlight_id in (select eh.highlight_id from ${eligibleHighlightsSet(ctx.readingStatuses, ctx.brainStatuses, ctx.highlightOrigin, ctx.highlightProvenance)} eh where true${hlNeg}), false)`
+        : sql`and ${highlightRowEligibility(ctx, sql`c.highlight_id`)}`;
+      sources.push({
+        branch: "highlight",
+        kind: "highlight",
+        matched: "highlight",
+        from: highlightChunkFrom(ctx, "vector"),
+        where: sql`${highlightChunkWhere(ctx, true)} ${eligibilityWithNegation}`,
+        entityId: sql`c.highlight_id`,
+        chunkId: sql`c.id`,
+        embedding: sql`c.embedding`,
+        hnswRowLimit: HNSW_CHUNK_ROW_LIMIT,
+      });
+    } else {
+      sources.push({
+        branch: "highlight",
+        kind: "highlight",
+        matched: "highlight",
+        from: highlightChunkFrom(ctx, "vector"),
+        where: sql`${highlightChunkWhere(ctx)}${hlNeg}`,
+        entityId: sql`c.highlight_id`,
+        chunkId: sql`c.id`,
+        embedding: sql`c.embedding`,
+        hnswRowLimit: HNSW_CHUNK_ROW_LIMIT,
+      });
+    }
   }
   if (ctx.plan.note) {
     const nNeg = clauseDisjunctionNegation(clauses, (terms) =>
@@ -1767,10 +1809,15 @@ function contentWatermark(prepared: PreparedSearch): SQL {
               where c.space_id = ${prepared.spaceId}::uuid
                 and c.document_id is not null and c.highlight_id is null and c.note_id is null
                 and c.deleted_at is null
-                and private.library_document_eligible(
-                  c.document_id,
-                  ${textArray(prepared.filters.readingStatuses)},
-                  ${nullableTextArray(prepared.filters.brainStatuses)}
+                and coalesce(
+                  c.document_id in (
+                    select ed.document_id
+                    from ${eligibleDocumentsSet(
+                      prepared.filters.readingStatuses,
+                      prepared.filters.brainStatuses,
+                    )} as ed(document_id)
+                  ),
+                  false
                 )
             )`
           : sql`(
@@ -1819,7 +1866,13 @@ function contentWatermark(prepared: PreparedSearch): SQL {
               from public.highlights h
               where h.space_id = ${prepared.spaceId}::uuid
                 and h.deleted_at is null
-                and private.library_highlight_eligible(h.id, null, null, null, null)
+                and coalesce(
+                  h.id in (
+                    select eh.highlight_id
+                    from ${eligibleHighlightsSet(null, null, null, null)} eh
+                  ),
+                  false
+                )
             )`
           : sql`(
               select 'hp:' || encode(
@@ -1871,7 +1924,13 @@ function contentWatermark(prepared: PreparedSearch): SQL {
         where c.space_id = ${prepared.spaceId}::uuid
           and c.highlight_id is not null
           and c.deleted_at is null
-          and private.library_highlight_eligible(c.highlight_id, null, null, null, null)
+          and coalesce(
+            c.highlight_id in (
+              select eh.highlight_id
+              from ${eligibleHighlightsSet(null, null, null, null)} eh
+            ),
+            false
+          )
       )`);
     }
   }

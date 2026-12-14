@@ -23,6 +23,7 @@ import { Effect, Either, Layer } from "effect";
 import { z } from "zod";
 import type { LibrarySearchCursorStale, RetrievalError } from "./error";
 import {
+  ftsBranches,
   hnswVectorStatement,
   type LibrarySliceContext,
   libraryVectorSources,
@@ -3868,6 +3869,7 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
 
   afterAll(async () => {
     await db.client`delete from auth.users where id in (${userId}, ${otherUserId})`;
+    await db.client`vacuum analyze public.chunks, public.documents`;
     await db.close();
   }, 120_000);
 
@@ -3991,4 +3993,385 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
     expect(ownerHybrid.effectiveMode).toBe("hybrid");
     expect(idsOf(ownerHybrid, "document")).toContain(hiddenDoc);
   }, 300_000);
+});
+
+describe("searchLibrary agent set-returning eligibility plans", () => {
+  let db: SpaceDb;
+  let userId = "";
+  let spaceId = "";
+  let brainGrantId = "";
+  let highlightGrantId = "";
+  let bodyGrantId = "";
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    ({ userId, spaceId } = await createOwner(db));
+    const granted = await insertProject(db, spaceId, "BulkGranted");
+    const docId = await insertDocument(db, spaceId, {
+      title: "Quasar Bulk Reference",
+      titleEmbedding: vector({ 5: 1, 6: 0.2 }),
+    });
+    await addItem(db, spaceId, granted, { documentId: docId });
+    await insertSnapshot(db, spaceId, docId, "quasar bulk body text");
+    await insertChunk(db, spaceId, {
+      documentId: docId,
+      content: "quasar bulk body text",
+      embedding: vector({ 5: 1, 7: 0.2 }),
+    });
+    const zeros = `'${ZERO_TAIL_1534}'::extensions.vector`;
+    const vecExpr = `('[0,0,0,0,0,1]'::extensions.vector
+      || extensions.subvector(${zeros}, 1, 1 + (g % 1490)::int)
+      || ('[' || (0.001 + (g % 7919) * 0.0001)::text || ']')::extensions.vector
+      || extensions.subvector(${zeros}, 1, 1528 - (g % 1490)::int))`;
+    await db.client.unsafe(
+      `with inserted_h as (
+        insert into public.highlights (space_id, text, note, provenance, content_hash)
+        select
+          $1::uuid,
+          'Bulk highlight ' || g || ' about quasar astrophysics',
+          case when g % 2 = 0 then 'pulsar note ' || g else 'nebula note ' || g end,
+          'verified',
+          md5($1::text || '-bulk-' || g::text)
+        from generate_series(1, 400) g
+        returning id, text, note
+      ),
+      numbered as (
+        select id, text, note, row_number() over () as g from inserted_h
+      ),
+      pi_ins as (
+        insert into public.project_items (space_id, project_id, highlight_id)
+        select $1::uuid, $2::uuid, id from numbered
+        returning highlight_id
+      )
+      insert into public.chunks (space_id, highlight_id, content, embedding)
+      select $1::uuid, id, text || E'\\n\\nNote: ' || note, ${vecExpr}
+      from numbered`,
+      [spaceId, granted],
+    );
+    await db.client`analyze public.highlights, public.project_items, public.chunks`;
+    brainGrantId = await createGrant(db, spaceId, ["brain:read"], [granted]);
+    highlightGrantId = await createGrant(
+      db,
+      spaceId,
+      ["highlights:read"],
+      [granted],
+    );
+    bodyGrantId = await createGrant(
+      db,
+      spaceId,
+      ["brain:read", "source:read"],
+      [granted],
+    );
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id = ${userId}`;
+    await db.close();
+  }, 60_000);
+
+  test("agent search avoids per-row eligibility calls and preserves HNSW scans", async () => {
+    const brainScopes = new Set<ApiScope>(["brain:read"]);
+    const brainContext = (query: string): LibrarySliceContext => ({
+      spaceId,
+      isAgent: true,
+      scopes: brainScopes,
+      plan: planLibrarySlices({
+        scopes: brainScopes,
+        types: ["highlight"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: null,
+      query,
+      phrases: extractQuotedPhrases(query),
+      phraseClauses: extractQueryPhraseClauses(query),
+    });
+    const bodyScopes = new Set<ApiScope>(["brain:read", "source:read"]);
+    const bodyContext: LibrarySliceContext = {
+      spaceId,
+      isAgent: true,
+      scopes: bodyScopes,
+      plan: planLibrarySlices({
+        scopes: bodyScopes,
+        types: ["document"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: null,
+      query: "quasar",
+      phrases: [],
+      phraseClauses: extractQueryPhraseClauses("quasar"),
+    };
+    const hlReadScopes = new Set<ApiScope>(["highlights:read"]);
+    const hlReadContext: LibrarySliceContext = {
+      spaceId,
+      isAgent: true,
+      scopes: hlReadScopes,
+      plan: planLibrarySlices({
+        scopes: hlReadScopes,
+        types: ["highlight"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: null,
+      query: "quasar",
+      phrases: [],
+      phraseClauses: extractQueryPhraseClauses("quasar"),
+    };
+    const vecLit = vectorLiteral(vector({ 5: 1 }));
+    const brainFtsNoNeg = ftsBranches(brainContext("quasar"))[0];
+    const brainFtsNeg = ftsBranches(brainContext("quasar -pulsar"))[0];
+    const hlReadFts = ftsBranches(hlReadContext)[0];
+    const bodyFts = ftsBranches(bodyContext)[0];
+    const hlNoNegSource = libraryVectorSources(brainContext("quasar")).find(
+      (source) => source.branch === "highlight",
+    );
+    const hlNegSource = libraryVectorSources(
+      brainContext("quasar -pulsar"),
+    ).find((source) => source.branch === "highlight");
+    const docBodySource = libraryVectorSources(bodyContext).find(
+      (source) => source.branch === "doc_body",
+    );
+    if (
+      brainFtsNoNeg === undefined ||
+      brainFtsNeg === undefined ||
+      hlReadFts === undefined ||
+      bodyFts === undefined ||
+      hlNoNegSource === undefined ||
+      hlNegSource === undefined ||
+      docBodySource === undefined
+    ) {
+      throw new Error("Missing search branch");
+    }
+
+    interface PlanNode {
+      "Node Type"?: string | undefined;
+      "Function Name"?: string | undefined;
+      "Actual Loops"?: number | undefined;
+      Plans?: readonly PlanNode[] | undefined;
+    }
+    const PlanNodeSchema: z.ZodType<PlanNode> = z.lazy(() =>
+      z.object({
+        "Node Type": z.string().optional(),
+        "Function Name": z.string().optional(),
+        "Actual Loops": z.number().optional(),
+        Plans: z.array(PlanNodeSchema).optional(),
+      }),
+    );
+    const ExplainRowSchema = z.object({
+      "QUERY PLAN": z.array(z.object({ Plan: PlanNodeSchema })),
+    });
+    const collectFunctionLoops = (
+      rows: Iterable<unknown>,
+      fnName: string,
+    ): readonly number[] => {
+      const parsed = z.array(ExplainRowSchema).parse(Array.from(rows));
+      const loops: number[] = [];
+      const visit = (node: PlanNode): void => {
+        if (
+          node["Node Type"] === "Function Scan" &&
+          node["Function Name"] === fnName &&
+          node["Actual Loops"] !== undefined
+        ) {
+          loops.push(node["Actual Loops"]);
+        }
+        for (const child of node.Plans ?? []) {
+          visit(child);
+        }
+      };
+      for (const row of parsed) {
+        for (const item of row["QUERY PLAN"]) {
+          visit(item.Plan);
+        }
+      }
+      return loops;
+    };
+
+    const plans = await withSpaceTransaction(
+      db,
+      agentClaims(userId, brainGrantId),
+      async (tx) => {
+        const ftsNoNegRows = await tx.execute(
+          sql`explain (analyze, format json) ${brainFtsNoNeg}`,
+        );
+        const ftsNegRows = await tx.execute(
+          sql`explain (analyze, format json) ${brainFtsNeg}`,
+        );
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_bitmapscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const hlNoNegRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(hlNoNegSource, vecLit)}`,
+        );
+        const hlNegRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(hlNegSource, vecLit)}`,
+        );
+        return {
+          ftsNoNeg: {
+            text: JSON.stringify(Array.from(ftsNoNegRows)),
+            loops: collectFunctionLoops(
+              ftsNoNegRows,
+              "library_eligible_highlights",
+            ),
+          },
+          ftsNeg: {
+            text: JSON.stringify(Array.from(ftsNegRows)),
+            loops: collectFunctionLoops(
+              ftsNegRows,
+              "library_eligible_highlights",
+            ),
+          },
+          hlNoNeg: {
+            text: JSON.stringify(Array.from(hlNoNegRows)),
+            loops: collectFunctionLoops(
+              hlNoNegRows,
+              "library_eligible_highlights",
+            ),
+          },
+          hlNeg: {
+            text: JSON.stringify(Array.from(hlNegRows)),
+            loops: collectFunctionLoops(
+              hlNegRows,
+              "library_eligible_highlights",
+            ),
+          },
+        };
+      },
+    );
+    const hlReadPlan = await withSpaceTransaction(
+      db,
+      agentClaims(userId, highlightGrantId),
+      async (tx) => {
+        const rows = await tx.execute(
+          sql`explain (analyze, format json) ${hlReadFts}`,
+        );
+        return {
+          text: JSON.stringify(Array.from(rows)),
+          loops: collectFunctionLoops(rows, "library_eligible_highlights"),
+        };
+      },
+    );
+    const bodyPlans = await withSpaceTransaction(
+      db,
+      agentClaims(userId, bodyGrantId),
+      async (tx) => {
+        const ftsRows = await tx.execute(
+          sql`explain (analyze, format json) ${bodyFts}`,
+        );
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_bitmapscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const hnswRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(docBodySource, vecLit)}`,
+        );
+        return {
+          fts: {
+            text: JSON.stringify(Array.from(ftsRows)),
+            loops: collectFunctionLoops(
+              ftsRows,
+              "library_eligible_document_ids",
+            ),
+          },
+          hnsw: {
+            text: JSON.stringify(Array.from(hnswRows)),
+            loops: collectFunctionLoops(
+              hnswRows,
+              "library_eligible_document_ids",
+            ),
+          },
+        };
+      },
+    );
+
+    for (const item of [plans.ftsNoNeg, plans.ftsNeg, hlReadPlan]) {
+      expect(item.loops).toEqual([1]);
+      expect(item.text).not.toContain("library_highlight_eligible");
+      expect(item.text).not.toContain("library_highlight_chunk_parts");
+    }
+    for (const item of [plans.hlNoNeg, plans.hlNeg]) {
+      expect(item.loops).toEqual([1]);
+      expect(item.text).toContain('"Index Name":"chunks_embedding_hnsw_idx"');
+      expect(item.text).not.toContain("library_highlight_eligible");
+      expect(item.text).not.toContain("library_highlight_chunk_parts");
+      expect(item.text).not.toContain("WindowAgg");
+      expect(item.text).not.toContain("Nested Loop");
+    }
+    expect(bodyPlans.fts.loops).toEqual([1]);
+    expect(bodyPlans.fts.text).not.toContain("library_document_eligible");
+    expect(bodyPlans.hnsw.loops).toEqual([1]);
+    expect(bodyPlans.hnsw.text).toContain(
+      '"Index Name":"chunks_embedding_hnsw_idx"',
+    );
+    expect(bodyPlans.hnsw.text).not.toContain("library_document_eligible");
+    expect(bodyPlans.hnsw.text).not.toContain("WindowAgg");
+
+    const brainLexicalStart = performance.now();
+    const brainLexical = await searchOk(db, {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, brainGrantId),
+      scopes: ["brain:read"],
+      query: "quasar",
+      mode: "lexical",
+      types: ["highlight"],
+      limit: 50,
+    });
+    const brainLexicalMs = performance.now() - brainLexicalStart;
+    expect(brainLexical.hits).toHaveLength(50);
+    expect(brainLexical.nextCursor).not.toBeNull();
+    expect(brainLexicalMs).toBeLessThan(2000);
+
+    const brainNegStart = performance.now();
+    const brainNeg = await searchOk(db, {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, brainGrantId),
+      scopes: ["brain:read"],
+      query: "quasar -pulsar",
+      mode: "hybrid",
+      types: ["highlight"],
+      limit: 50,
+    });
+    const brainNegMs = performance.now() - brainNegStart;
+    expect(brainNeg.effectiveMode).toBe("hybrid");
+    expect(brainNeg.hits).toHaveLength(50);
+    expect(
+      brainNeg.hits.every(
+        (hit) => !hit.snippet.toLowerCase().includes("pulsar"),
+      ),
+    ).toBe(true);
+    expect(brainNegMs).toBeLessThan(2000);
+
+    const hlLexicalStart = performance.now();
+    const hlLexical = await searchOk(db, {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, highlightGrantId),
+      scopes: ["highlights:read"],
+      query: "quasar",
+      mode: "lexical",
+      types: ["highlight"],
+      limit: 50,
+    });
+    const hlLexicalMs = performance.now() - hlLexicalStart;
+    expect(hlLexical.hits).toHaveLength(50);
+    expect(hlLexical.nextCursor).not.toBeNull();
+    expect(hlLexicalMs).toBeLessThan(2000);
+  }, 60_000);
 });

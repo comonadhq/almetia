@@ -343,10 +343,25 @@ as $$
     where d.id = target_document_id
       and d.deleted_at is null
       and d.space_id in (select private.space_ids_for_user())
-      and d.id in (select private.grant_document_ids('source:read'))
-      and (
-        d.id in (select private.grant_document_ids('documents:read'))
-        or d.id in (select private.grant_document_ids('brain:read'))
+      and exists (
+        select 1
+        from public.project_items pi
+        where pi.space_id = d.space_id
+          and pi.document_id = d.id
+          and pi.deleted_at is null
+          and pi.project_id in (select private.granted_project_ids('source:read'))
+      )
+      and exists (
+        select 1
+        from public.project_items pi
+        where pi.space_id = d.space_id
+          and pi.document_id = d.id
+          and pi.deleted_at is null
+          and pi.project_id in (
+            select private.granted_project_ids('documents:read')
+            union
+            select private.granted_project_ids('brain:read')
+          )
       )
       and (
         allowed_reading_statuses is null
@@ -357,6 +372,62 @@ as $$
         or d.brain_status = any(allowed_brain_statuses)
       )
   )
+$$;
+
+create or replace function private.library_eligible_document_ids(
+  allowed_reading_statuses text[],
+  allowed_brain_statuses text[]
+)
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  with user_spaces as materialized (
+    select space_id from private.space_ids_for_user() as space_id
+  ),
+  source_projects as materialized (
+    select project_id from private.granted_project_ids('source:read') as project_id
+  ),
+  meta_projects as materialized (
+    select project_id from private.granted_project_ids('documents:read') as project_id
+    union
+    select project_id from private.granted_project_ids('brain:read') as project_id
+  ),
+  source_docs as (
+    select distinct pi.space_id, pi.document_id
+    from public.project_items pi
+    where pi.space_id in (select space_id from user_spaces)
+      and pi.project_id in (select project_id from source_projects)
+      and pi.document_id is not null
+      and pi.deleted_at is null
+  ),
+  meta_docs as (
+    select distinct pi.space_id, pi.document_id
+    from public.project_items pi
+    where pi.space_id in (select space_id from user_spaces)
+      and pi.project_id in (select project_id from meta_projects)
+      and pi.document_id is not null
+      and pi.deleted_at is null
+  )
+  select d.id
+  from source_docs sd
+  join meta_docs md
+    on md.space_id = sd.space_id
+   and md.document_id = sd.document_id
+  join public.documents d
+    on d.space_id = sd.space_id
+   and d.id = sd.document_id
+  where d.deleted_at is null
+    and (
+      allowed_reading_statuses is null
+      or d.reading_status = any(allowed_reading_statuses)
+    )
+    and (
+      allowed_brain_statuses is null
+      or d.brain_status = any(allowed_brain_statuses)
+    )
 $$;
 
 create or replace function private.library_highlight_eligible(
@@ -382,8 +453,35 @@ as $$
       and h.deleted_at is null
       and h.space_id in (select private.space_ids_for_user())
       and (
-        h.id in (select private.grant_highlight_ids('brain:read'))
-        or h.id in (select private.grant_highlight_ids('highlights:read'))
+        exists (
+          select 1
+          from public.project_items pi
+          where pi.space_id = h.space_id
+            and pi.highlight_id = h.id
+            and pi.deleted_at is null
+            and pi.project_id in (
+              select private.granted_project_ids('brain:read')
+              union
+              select private.granted_project_ids('highlights:read')
+            )
+        )
+        or (
+          h.document_id is not null
+          and d.id is not null
+          and d.deleted_at is null
+          and exists (
+            select 1
+            from public.project_items pi
+            where pi.space_id = d.space_id
+              and pi.document_id = d.id
+              and pi.deleted_at is null
+              and pi.project_id in (
+                select private.granted_project_ids('brain:read')
+                union
+                select private.granted_project_ids('highlights:read')
+              )
+          )
+        )
       )
       and (
         required_origin is null
@@ -400,7 +498,14 @@ as $$
           d.id is not null
           and d.deleted_at is null
           and (
-            d.id not in (select private.grant_document_ids('documents:read'))
+            not exists (
+              select 1
+              from public.project_items pi
+              where pi.space_id = d.space_id
+                and pi.document_id = d.id
+                and pi.deleted_at is null
+                and pi.project_id in (select private.granted_project_ids('documents:read'))
+            )
             or (
               (
                 allowed_reading_statuses is null
@@ -415,6 +520,120 @@ as $$
         )
       )
   )
+$$;
+
+create or replace function private.library_eligible_highlights(
+  allowed_reading_statuses text[],
+  allowed_brain_statuses text[],
+  required_origin text,
+  required_provenance text
+)
+returns table (
+  highlight_id uuid,
+  highlight_text text,
+  highlight_note text
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  with user_spaces as materialized (
+    select space_id from private.space_ids_for_user() as space_id
+  ),
+  read_projects as materialized (
+    select project_id from private.granted_project_ids('brain:read') as project_id
+    union
+    select project_id from private.granted_project_ids('highlights:read') as project_id
+  ),
+  doc_read_projects as materialized (
+    select project_id from private.granted_project_ids('documents:read') as project_id
+  ),
+  doc_read_ids as materialized (
+    select distinct pi.space_id, pi.document_id
+    from public.project_items pi
+    join public.documents d
+      on d.space_id = pi.space_id
+     and d.id = pi.document_id
+     and d.deleted_at is null
+    where pi.space_id in (select space_id from user_spaces)
+      and pi.project_id in (select project_id from doc_read_projects)
+      and pi.document_id is not null
+      and pi.deleted_at is null
+  ),
+  read_docs as (
+    select distinct pi.space_id, pi.document_id
+    from public.project_items pi
+    join public.documents d_inh
+      on d_inh.space_id = pi.space_id
+     and d_inh.id = pi.document_id
+     and d_inh.deleted_at is null
+    where pi.space_id in (select space_id from user_spaces)
+      and pi.project_id in (select project_id from read_projects)
+      and pi.document_id is not null
+      and pi.deleted_at is null
+  ),
+  granted_highlight_ids as (
+    select pi.space_id, pi.highlight_id
+    from public.project_items pi
+    where pi.space_id in (select space_id from user_spaces)
+      and pi.project_id in (select project_id from read_projects)
+      and pi.highlight_id is not null
+      and pi.deleted_at is null
+    union
+    select h_inh.space_id, h_inh.id as highlight_id
+    from read_docs rd
+    join public.highlights h_inh
+      on h_inh.space_id = rd.space_id
+     and h_inh.document_id = rd.document_id
+     and h_inh.deleted_at is null
+  )
+  select
+    h.id as highlight_id,
+    h.text as highlight_text,
+    coalesce(h.note, '') as highlight_note
+  from granted_highlight_ids gh
+  join public.highlights h
+    on h.space_id = gh.space_id
+   and h.id = gh.highlight_id
+  left join public.documents d
+    on d.space_id = h.space_id
+   and d.id = h.document_id
+  where h.deleted_at is null
+    and (
+      required_origin is null
+      or (required_origin = 'document' and h.document_id is not null)
+      or (required_origin = 'standalone' and h.document_id is null)
+    )
+    and (
+      required_provenance is null
+      or h.provenance = required_provenance
+    )
+    and (
+      h.document_id is null
+      or (
+        d.id is not null
+        and d.deleted_at is null
+        and (
+          not exists (
+            select 1
+            from doc_read_ids dr
+            where dr.space_id = d.space_id
+              and dr.document_id = d.id
+          )
+          or (
+            (
+              allowed_reading_statuses is null
+              or d.reading_status = any(allowed_reading_statuses)
+            )
+            and (
+              allowed_brain_statuses is null
+              or d.brain_status = any(allowed_brain_statuses)
+            )
+          )
+        )
+      )
+    )
 $$;
 
 create or replace function private.library_highlight_chunk_parts(
@@ -434,8 +653,37 @@ as $$
         and h.deleted_at is null
         and h.space_id in (select private.space_ids_for_user())
         and (
-          h.id in (select private.grant_highlight_ids('brain:read'))
-          or h.id in (select private.grant_highlight_ids('highlights:read'))
+          exists (
+            select 1
+            from public.project_items pi
+            where pi.space_id = h.space_id
+              and pi.highlight_id = h.id
+              and pi.deleted_at is null
+              and pi.project_id in (
+                select private.granted_project_ids('brain:read')
+                union
+                select private.granted_project_ids('highlights:read')
+              )
+          )
+          or (
+            h.document_id is not null
+            and exists (
+              select 1
+              from public.documents dp
+              join public.project_items pi
+                on pi.space_id = dp.space_id
+               and pi.document_id = dp.id
+               and pi.deleted_at is null
+              where dp.space_id = h.space_id
+                and dp.id = h.document_id
+                and dp.deleted_at is null
+                and pi.project_id in (
+                  select private.granted_project_ids('brain:read')
+                  union
+                  select private.granted_project_ids('highlights:read')
+                )
+            )
+          )
         )
     ),
     array[]::text[]
@@ -1189,8 +1437,14 @@ grant execute on function private.replace_agent_note_chunks(uuid, jsonb) to alme
 revoke all on function private.library_document_eligible(uuid, text[], text[]) from public, anon, authenticated;
 grant execute on function private.library_document_eligible(uuid, text[], text[]) to almetia_agent;
 
+revoke all on function private.library_eligible_document_ids(text[], text[]) from public, anon, authenticated;
+grant execute on function private.library_eligible_document_ids(text[], text[]) to almetia_agent;
+
 revoke all on function private.library_highlight_eligible(uuid, text[], text[], text, text) from public, anon, authenticated;
 grant execute on function private.library_highlight_eligible(uuid, text[], text[], text, text) to almetia_agent;
+
+revoke all on function private.library_eligible_highlights(text[], text[], text, text) from public, anon, authenticated;
+grant execute on function private.library_eligible_highlights(text[], text[], text, text) to almetia_agent;
 
 revoke all on function private.library_highlight_chunk_parts(uuid) from public, anon, authenticated;
 grant execute on function private.library_highlight_chunk_parts(uuid) to almetia_agent;

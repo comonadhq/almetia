@@ -1,6 +1,6 @@
 begin;
 
-select plan(447);
+select plan(455);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4442,7 +4442,11 @@ select is(
 select ok(
   not has_function_privilege('anon', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
   and not has_function_privilege('public', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
+  and not has_function_privilege('anon', 'private.library_eligible_document_ids(text[], text[])', 'EXECUTE')
+  and not has_function_privilege('public', 'private.library_eligible_document_ids(text[], text[])', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_highlight_eligible(uuid, text[], text[], text, text)', 'EXECUTE')
+  and not has_function_privilege('anon', 'private.library_eligible_highlights(text[], text[], text, text)', 'EXECUTE')
+  and not has_function_privilege('public', 'private.library_eligible_highlights(text[], text[], text, text)', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_highlight_chunk_parts(uuid)', 'EXECUTE')
   and not has_function_privilege('public', 'private.library_highlight_chunk_parts(uuid)', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_visibility_digest(text[])', 'EXECUTE'),
@@ -4473,6 +4477,14 @@ select is(
   'library_document_eligible filters out discarded Document when excluded'
 );
 select is(
+  (
+    select array_agg(id order by id)
+    from private.library_eligible_document_ids(array['inbox','later','archived'], array['none','reference','evergreen']) as id
+  ),
+  (select array[doc_a] from _lib194),
+  'library_eligible_document_ids returns only granted active Documents for documents:read plus source:read'
+);
+select is(
   private.document_search_eligible((select doc_a from _lib194), 'all'),
   false,
   'legacy document_search_eligible still requires brain:read for routing and related consumers'
@@ -4490,6 +4502,14 @@ select is(
   private.library_document_eligible((select doc_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
   false,
   'library_document_eligible returns false without source:read'
+);
+select is(
+  (
+    select count(*)::integer
+    from private.library_eligible_document_ids(array['inbox','later','archived'], array['none','reference','evergreen'])
+  ),
+  0,
+  'library_eligible_document_ids returns 0 rows without source:read'
 );
 reset role;
 
@@ -4520,6 +4540,25 @@ select is(
   false,
   'library_highlight_eligible hides ungranted Project B Highlight'
 );
+select ok(
+  exists (
+    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
+    where eh.highlight_id = (select hl_a from _lib194)
+  )
+  and exists (
+    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
+    where eh.highlight_id = (select hl_discarded from _lib194)
+  )
+  and exists (
+    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
+    where eh.highlight_id = (select hl_standalone from _lib194)
+  )
+  and not exists (
+    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
+    where eh.highlight_id = (select hl_private from _lib194)
+  ),
+  'library_eligible_highlights admits granted Highlights without parent status leak and hides ungranted Project B Highlight'
+);
 reset role;
 
 update public.agent_grants set operations = array['documents:read','highlights:read','source:read'] where id = (select grant_id from _lib194);
@@ -4528,6 +4567,15 @@ select is(
   private.library_highlight_eligible((select hl_discarded from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], null, null),
   false,
   'library_highlight_eligible excludes Highlight on granted discarded parent when grant has documents:read'
+);
+select is(
+  (
+    select count(*)::integer
+    from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
+    where eh.highlight_id = (select hl_discarded from _lib194)
+  ),
+  0,
+  'library_eligible_highlights excludes Highlight on granted discarded parent when grant has documents:read'
 );
 reset role;
 
@@ -4540,6 +4588,21 @@ select ok(
   and private.library_highlight_eligible((select hl_private from _lib194), array['archived'], array['reference'], null, null)
   and private.library_highlight_eligible((select hl_private from _lib194), array['discarded'], array['none'], null, null),
   'library_highlight_eligible ignores ungranted parent Document reading_status, brain_status, and discarded bit for directly shared Highlights'
+);
+select ok(
+  exists (
+    select 1 from private.library_eligible_highlights(array['inbox'], array['evergreen'], null, null) eh
+    where eh.highlight_id = (select hl_private from _lib194)
+  )
+  and exists (
+    select 1 from private.library_eligible_highlights(array['archived'], array['reference'], null, null) eh
+    where eh.highlight_id = (select hl_private from _lib194)
+  )
+  and exists (
+    select 1 from private.library_eligible_highlights(array['discarded'], array['none'], null, null) eh
+    where eh.highlight_id = (select hl_private from _lib194)
+  ),
+  'library_eligible_highlights ignores ungranted parent Document status for directly shared Highlights'
 );
 reset role;
 update public.agent_grants set operations = array['highlights:read','source:read'] where id = (select grant_id from _lib194);
@@ -4600,6 +4663,18 @@ select throws_ok(
   'authenticated role cannot call private.library_highlight_chunk_parts'
 );
 select throws_ok(
+  $$select * from private.library_eligible_document_ids(null, null)$$,
+  '42501',
+  null,
+  'authenticated role cannot call private.library_eligible_document_ids'
+);
+select throws_ok(
+  $$select * from private.library_eligible_highlights(null, null, null, null)$$,
+  '42501',
+  null,
+  'authenticated role cannot call private.library_eligible_highlights'
+);
+select throws_ok(
   $$select private.replace_agent_note_chunks((select note_a from _lib194), '[{"content":"x","anchor":{},"embedding":null}]'::jsonb)$$,
   '42501',
   null,
@@ -4617,6 +4692,21 @@ select is(
   private.library_highlight_chunk_parts((select hl_private from _lib194)),
   array[]::text[],
   'library_highlight_chunk_parts returns empty array for an ungranted Highlight'
+);
+select ok(
+  exists (
+    select 1
+    from private.library_eligible_highlights(null, null, null, null) eh
+    where eh.highlight_id = (select hl_a from _lib194)
+      and eh.highlight_text = E'Wayfinding literal\n\nNote: inside text'
+      and eh.highlight_note = 'Actual note tail'
+  )
+  and not exists (
+    select 1
+    from private.library_eligible_highlights(null, null, null, null) eh
+    where eh.highlight_id = (select hl_private from _lib194)
+  ),
+  'library_eligible_highlights returns exact text and note for granted brain:read Highlight and hides ungranted Highlight'
 );
 select throws_ok(
   $$select private.replace_agent_note_chunks('19400000-0000-4000-8000-000000000099'::uuid, '[{"content":"x","anchor":{},"embedding":null}]'::jsonb)$$,
@@ -4661,8 +4751,10 @@ select ok(
   (select count(*) from public.chunks where space_id = (select space_a from _lib194)) = 0
   and (select count(*) from public.notes where space_id = (select space_a from _lib194)) = 0
   and private.library_highlight_chunk_parts((select hl_a from _lib194)) = array[]::text[]
+  and not exists (select 1 from private.library_eligible_document_ids(null, null))
+  and not exists (select 1 from private.library_eligible_highlights(null, null, null, null))
   and private.library_visibility_digest(array['brain:read','source:read']) is null,
-  'revoked grant blocks all chunks, notes, and visibility digest immediately'
+  'revoked grant blocks all chunks, notes, eligible sets, and visibility digest immediately'
 );
 reset role;
 
