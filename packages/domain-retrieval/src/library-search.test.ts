@@ -3300,6 +3300,31 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       await db.client`delete from public.documents where id = ${bodyDoc}::uuid`;
     }
   });
+
+  test("windows long phrase headlines around newline-separated matches without advancing past the match", async () => {
+    const newlineBody = `${"leadline\n".repeat(4_500)}cobalt\nmeridian\n${"endline\n".repeat(200)}trailing space`;
+    expect(newlineBody.length).toBeGreaterThan(36_000);
+    const newlineNote = await insertNote(
+      db,
+      spaceId,
+      "Newline Headline Note",
+      "newline-headline-r3",
+      newlineBody,
+    );
+    try {
+      const res = await searchOk(db, {
+        ...request('"cobalt meridian"'),
+        mode: "lexical",
+        types: ["note"],
+      });
+      expect(idsOf(res, "note")).toEqual([newlineNote]);
+      const snippet = hitById(res, newlineNote).snippet;
+      expect(snippet).toContain("<mark>cobalt</mark>");
+      expect(snippet).toContain("<mark>meridian</mark>");
+    } finally {
+      await db.client`delete from public.notes where id = ${newlineNote}::uuid`;
+    }
+  });
 });
 
 describe("searchLibrary entity slots", () => {

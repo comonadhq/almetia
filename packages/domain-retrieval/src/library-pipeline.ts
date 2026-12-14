@@ -2413,11 +2413,17 @@ function windowTextForPhraseHeadline(
     const matchEnd = matchStart + (match[2]?.length ?? 0);
     const rawStart = Math.max(0, matchStart - HEADLINE_WINDOW_RADIUS);
     const rawEnd = Math.min(text.length, matchEnd + HEADLINE_WINDOW_RADIUS);
-    const start =
-      rawStart === 0 ? 0 : Math.max(rawStart, text.indexOf(" ", rawStart) + 1);
-    const endSpace = text.lastIndexOf(" ", rawEnd);
-    const end =
-      rawEnd === text.length || endSpace <= matchEnd ? rawEnd : endSpace;
+    let start = rawStart;
+    if (start > 0) {
+      while (start < matchStart && !/\s/.test(text[start] ?? "")) start += 1;
+      while (start < matchStart && /\s/.test(text[start] ?? "")) start += 1;
+    }
+    let end = rawEnd;
+    if (end < text.length) {
+      while (end > matchEnd && !/\s/.test(text[end - 1] ?? "")) end -= 1;
+      while (end > matchEnd && /\s/.test(text[end - 1] ?? "")) end -= 1;
+      if (end <= matchEnd) end = rawEnd;
+    }
     return text.slice(start, end);
   }
   return text;
