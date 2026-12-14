@@ -4000,11 +4000,13 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
   let userId = "";
   let spaceId = "";
   let grantedProjectId = "";
+  let grantedDocId = "";
   let inheritedHighlightId = "";
   let brainGrantId = "";
   let brainProjectGrantId = "";
   let highlightGrantId = "";
   let bodyGrantId = "";
+  let docBodyGrantId = "";
 
   beforeAll(async () => {
     db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
@@ -4013,8 +4015,9 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     grantedProjectId = granted;
     const docId = await insertDocument(db, spaceId, {
       title: "Quasar Bulk Reference",
-      titleEmbedding: vector({ 5: 1, 6: 0.2 }),
+      titleEmbedding: vector({ 5: 1 }),
     });
+    grantedDocId = docId;
     await addItem(db, spaceId, granted, { documentId: docId });
     await insertSnapshot(db, spaceId, docId, "quasar bulk body text");
     await insertChunk(db, spaceId, {
@@ -4080,6 +4083,12 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
       db,
       spaceId,
       ["brain:read", "source:read"],
+      [granted],
+    );
+    docBodyGrantId = await createGrant(
+      db,
+      spaceId,
+      ["documents:read", "source:read", "projects:read"],
       [granted],
     );
   });
@@ -4533,5 +4542,193 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     expect(ownerProjectHnsw.text).not.toContain('"Node Type":"Materialize"');
     expect(ownerProjectHnsw.text).not.toContain("Nested Loop");
     expect(ownerProjectHnsw.text).not.toContain("WindowAgg");
+
+    const ownerDocNegCtx = (
+      projectIds: readonly string[] | null,
+    ): LibrarySliceContext => ({
+      spaceId,
+      isAgent: false,
+      scopes: ownerScopes,
+      plan: planLibrarySlices({
+        scopes: ownerScopes,
+        types: ["document"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds,
+      query: "quasar -pulsar",
+      phrases: [],
+      phraseClauses: extractQueryPhraseClauses("quasar -pulsar"),
+    });
+    const ownerTitleNegVec = libraryVectorSources(ownerDocNegCtx(null)).find(
+      (source) => source.branch === "doc_title",
+    );
+    const ownerBodyNegVec = libraryVectorSources(ownerDocNegCtx(null)).find(
+      (source) => source.branch === "doc_body",
+    );
+    const ownerBodyProjectNegVec = libraryVectorSources(
+      ownerDocNegCtx([grantedProjectId]),
+    ).find((source) => source.branch === "doc_body");
+    const ownerHlByDocVec = libraryVectorSources({
+      ...ownerProjectCtx,
+      projectIds: null,
+      documentId: grantedDocId,
+      query: "quasar -pulsar",
+      phraseClauses: extractQueryPhraseClauses("quasar -pulsar"),
+    }).find((source) => source.branch === "highlight");
+    const ownerHlByIdVec = libraryVectorSources({
+      ...ownerProjectCtx,
+      projectIds: null,
+      highlightId: inheritedHighlightId,
+      query: "quasar -pulsar",
+      phraseClauses: extractQueryPhraseClauses("quasar -pulsar"),
+    }).find((source) => source.branch === "highlight");
+    const agentDocScopes = new Set<ApiScope>([
+      "documents:read",
+      "source:read",
+      "projects:read",
+    ]);
+    const agentBodyNegVec = libraryVectorSources({
+      spaceId,
+      isAgent: true,
+      scopes: agentDocScopes,
+      plan: planLibrarySlices({
+        scopes: agentDocScopes,
+        types: ["document"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: [grantedProjectId],
+      query: "quasar -pulsar",
+      phrases: [],
+      phraseClauses: extractQueryPhraseClauses("quasar -pulsar"),
+    }).find((source) => source.branch === "doc_body");
+    if (
+      ownerTitleNegVec === undefined ||
+      ownerBodyNegVec === undefined ||
+      ownerBodyProjectNegVec === undefined ||
+      ownerHlByDocVec === undefined ||
+      ownerHlByIdVec === undefined ||
+      agentBodyNegVec === undefined
+    ) {
+      throw new Error("Missing negation or ID-filtered vector branch");
+    }
+
+    const ownerNegPlans = await withSpaceTransaction(
+      db,
+      ownerClaims(userId),
+      async (tx) => {
+        const defaultBodyRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerBodyNegVec, vecLit)}`,
+        );
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_bitmapscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const forcedTitleRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerTitleNegVec, vecLit)}`,
+        );
+        const forcedBodyRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerBodyNegVec, vecLit)}`,
+        );
+        const forcedBodyProjRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerBodyProjectNegVec, vecLit)}`,
+        );
+        const forcedHlDocRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerHlByDocVec, vecLit)}`,
+        );
+        const forcedHlIdRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerHlByIdVec, vecLit)}`,
+        );
+        return {
+          defaultBody: {
+            text: JSON.stringify(Array.from(defaultBodyRows)),
+            rows: rootActualRows(defaultBodyRows),
+          },
+          forcedTitle: {
+            text: JSON.stringify(Array.from(forcedTitleRows)),
+            rows: rootActualRows(forcedTitleRows),
+          },
+          forcedBody: {
+            text: JSON.stringify(Array.from(forcedBodyRows)),
+            rows: rootActualRows(forcedBodyRows),
+          },
+          forcedBodyProj: {
+            text: JSON.stringify(Array.from(forcedBodyProjRows)),
+            rows: rootActualRows(forcedBodyProjRows),
+          },
+          forcedHlDoc: {
+            text: JSON.stringify(Array.from(forcedHlDocRows)),
+            rows: rootActualRows(forcedHlDocRows),
+          },
+          forcedHlId: {
+            text: JSON.stringify(Array.from(forcedHlIdRows)),
+            rows: rootActualRows(forcedHlIdRows),
+          },
+        };
+      },
+    );
+    const agentBodyNegPlan = await withSpaceTransaction(
+      db,
+      agentClaims(userId, docBodyGrantId),
+      async (tx) => {
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_bitmapscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const rows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(agentBodyNegVec, vecLit)}`,
+        );
+        return {
+          text: JSON.stringify(Array.from(rows)),
+          rows: rootActualRows(rows),
+          loops: collectFunctionLoops(rows, "library_eligible_document_ids"),
+        };
+      },
+    );
+
+    expect(ownerNegPlans.defaultBody.rows).toBeGreaterThan(0);
+    expect(ownerNegPlans.defaultBody.text).not.toContain('"Join Filter"');
+    expect(ownerNegPlans.defaultBody.text).not.toContain(
+      '"Node Type":"Materialize"',
+    );
+    expect(ownerNegPlans.defaultBody.text).not.toContain('"Join Type":"Anti"');
+    expect(ownerNegPlans.forcedTitle.rows).toBeGreaterThan(0);
+    expect(ownerNegPlans.forcedTitle.text).toContain(
+      '"Index Name":"documents_title_embedding_hnsw_idx"',
+    );
+    expect(ownerNegPlans.forcedTitle.text).not.toContain('"Join Filter"');
+    expect(ownerNegPlans.forcedTitle.text).not.toContain(
+      '"Node Type":"Materialize"',
+    );
+    expect(ownerNegPlans.forcedTitle.text).not.toContain("Nested Loop");
+    expect(ownerNegPlans.forcedTitle.text).not.toContain("WindowAgg");
+    expect(ownerNegPlans.forcedTitle.text).not.toContain('"Join Type":"Anti"');
+    for (const item of [
+      ownerNegPlans.forcedBody,
+      ownerNegPlans.forcedBodyProj,
+      ownerNegPlans.forcedHlDoc,
+      ownerNegPlans.forcedHlId,
+      agentBodyNegPlan,
+    ]) {
+      expect(item.rows).toBeGreaterThan(0);
+      expect(item.text).toContain('"Index Name":"chunks_embedding_hnsw_idx"');
+      expect(item.text).not.toContain('"Join Filter"');
+      expect(item.text).not.toContain('"Node Type":"Materialize"');
+      expect(item.text).not.toContain("Nested Loop");
+      expect(item.text).not.toContain("WindowAgg");
+      expect(item.text).not.toContain('"Join Type":"Anti"');
+    }
+    expect(agentBodyNegPlan.loops).toEqual([1]);
   }, 60_000);
 });
