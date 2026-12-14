@@ -57,8 +57,10 @@ import {
 import {
   createReadingProgressDebouncer,
   createScrollJumpRequest,
+  parseReaderHighlightRouteParams,
   type ReadingProgressDebouncer,
   resolveFocusedPinDocumentId,
+  resolveInitialReaderJumpOffset,
   type ScrollJumpRequest,
 } from "@/lib/reader-anchors";
 import { useMobileTheme } from "@/theme/theme-context";
@@ -79,8 +81,25 @@ const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
 };
 
 export default function MobileDocumentReaderScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, highlightId, snapshotId, startOffset, endOffset } =
+    useLocalSearchParams<{
+      id?: string;
+      highlightId?: string;
+      snapshotId?: string;
+      startOffset?: string;
+      endOffset?: string;
+    }>();
   const documentId = typeof id === "string" && id.length > 0 ? id : null;
+  const routeHighlightTarget = useMemo(
+    () =>
+      parseReaderHighlightRouteParams({
+        highlightId,
+        snapshotId,
+        startOffset,
+        endOffset,
+      }),
+    [endOffset, highlightId, snapshotId, startOffset],
+  );
   const { session, userEmail } = useMobileAuth();
   const { scheme, tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
@@ -555,10 +574,34 @@ export default function MobileDocumentReaderScreen() {
   );
 
   const readerDocumentKey = view.document?.id ?? documentId ?? "";
+  const routeJumpOffset = useMemo(
+    () =>
+      resolveInitialReaderJumpOffset({
+        target: routeHighlightTarget,
+        plainTextLength: projection?.plainText.length ?? 0,
+        activeSnapshotId: view.snapshot?.id ?? null,
+        resolvedHighlights: resolvedHighlights.items,
+      }),
+    [
+      projection?.plainText.length,
+      resolvedHighlights.items,
+      routeHighlightTarget,
+      view.snapshot?.id,
+    ],
+  );
+  const routeScrollRequest = useMemo<ScrollJumpRequest | null>(
+    () =>
+      routeJumpOffset !== null && readerDocumentKey.length > 0
+        ? { offset: routeJumpOffset, requestId: 1 }
+        : null,
+    [readerDocumentKey, routeJumpOffset],
+  );
   const activeScrollRequest =
     scrollRequest !== null && scrollRequest.documentKey === readerDocumentKey
       ? scrollRequest.request
-      : null;
+      : routeScrollRequest;
+  const effectiveInitialProgress =
+    routeHighlightTarget !== null ? 0 : initialProgress;
 
   const jumpToOffset = useCallback(
     (offset: number) => {
@@ -568,12 +611,12 @@ export default function MobileDocumentReaderScreen() {
         request: createScrollJumpRequest(
           prev !== null && prev.documentKey === readerDocumentKey
             ? prev.request
-            : null,
+            : routeScrollRequest,
           offset,
         ),
       }));
     },
-    [readerDocumentKey],
+    [readerDocumentKey, routeScrollRequest],
   );
 
   const handleStepMatch = useCallback(
@@ -833,7 +876,7 @@ export default function MobileDocumentReaderScreen() {
           highlights={resolvedHighlights.spans}
           matches={matchSpans}
           scrollRequest={activeScrollRequest}
-          initialProgress={initialProgress}
+          initialProgress={effectiveInitialProgress}
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {

@@ -201,4 +201,68 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       }),
     ).toBeNull();
   });
+
+  test("[criterion:SEARCH-6] parses Highlight route offsets and resolves initial Reader jump without falling back to saved progress", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const screenSource = readFileSync(
+      join(import.meta.dir, "..", "..", "app", "document", "[id].tsx"),
+      "utf8",
+    );
+    expect(screenSource).toContain("parseReaderHighlightRouteParams");
+    expect(screenSource).toContain("resolveInitialReaderJumpOffset");
+
+    const anchors = await import("./reader-anchors");
+    const target = anchors.parseReaderHighlightRouteParams({
+      highlightId: "30000000-0000-4000-8000-000000000001",
+      snapshotId: "50000000-0000-4000-8000-000000000001",
+      startOffset: "10",
+      endOffset: "16",
+    });
+    expect(target).toEqual({
+      highlightId: "30000000-0000-4000-8000-000000000001",
+      snapshotId: "50000000-0000-4000-8000-000000000001",
+      startOffset: 10,
+      endOffset: 16,
+    });
+
+    expect(
+      anchors.resolveInitialReaderJumpOffset({
+        target,
+        plainTextLength: 40,
+        activeSnapshotId: "50000000-0000-4000-8000-000000000001",
+        resolvedHighlights: [],
+      }),
+    ).toBe(10);
+
+    expect(
+      anchors.resolveInitialReaderJumpOffset({
+        target,
+        plainTextLength: 40,
+        activeSnapshotId: "50000000-0000-4000-8000-000000000099",
+        resolvedHighlights: [
+          {
+            id: "30000000-0000-4000-8000-000000000001",
+            startOffset: 14,
+          },
+        ],
+      }),
+    ).toBe(14);
+
+    expect(
+      anchors.resolveInitialReaderJumpOffset({
+        target,
+        plainTextLength: 40,
+        activeSnapshotId: "50000000-0000-4000-8000-000000000099",
+        resolvedHighlights: [],
+      }),
+    ).toBeNull();
+
+    expect(
+      anchors.parseReaderHighlightRouteParams({
+        startOffset: "bad",
+        endOffset: "16",
+      }),
+    ).toBeNull();
+  });
 });

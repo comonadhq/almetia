@@ -464,3 +464,82 @@ export function resolveFocusedPinDocumentId(params: {
   }
   return params.documentId;
 }
+
+export interface ReaderHighlightRouteTarget {
+  readonly highlightId: string | null;
+  readonly snapshotId: string | null;
+  readonly startOffset: number | null;
+  readonly endOffset: number | null;
+}
+
+export function parseReaderHighlightRouteParams(params: {
+  readonly highlightId?: string | string[] | undefined;
+  readonly snapshotId?: string | string[] | undefined;
+  readonly startOffset?: string | string[] | undefined;
+  readonly endOffset?: string | string[] | undefined;
+}): ReaderHighlightRouteTarget | null {
+  const readSingle = (value: string | string[] | undefined): string | null => {
+    const raw = Array.isArray(value) ? value[0] : value;
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  };
+  const parseNonNegativeInt = (raw: string | null): number | null => {
+    if (raw === null || !/^\d+$/.test(raw)) return null;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const highlightId = readSingle(params.highlightId);
+  const snapshotId = readSingle(params.snapshotId);
+  const startOffset = parseNonNegativeInt(readSingle(params.startOffset));
+  const endOffset = parseNonNegativeInt(readSingle(params.endOffset));
+  if (highlightId === null && startOffset === null) {
+    return null;
+  }
+  if (startOffset !== null && endOffset !== null && endOffset <= startOffset) {
+    return highlightId === null
+      ? null
+      : { highlightId, snapshotId, startOffset: null, endOffset: null };
+  }
+  return { highlightId, snapshotId, startOffset, endOffset };
+}
+
+export function resolveInitialReaderJumpOffset(params: {
+  readonly target: ReaderHighlightRouteTarget | null;
+  readonly plainTextLength: number;
+  readonly activeSnapshotId: string | null;
+  readonly resolvedHighlights: readonly {
+    readonly id: string;
+    readonly startOffset: number | null;
+  }[];
+}): number | null {
+  const { target, plainTextLength, activeSnapshotId, resolvedHighlights } =
+    params;
+  if (target === null || plainTextLength <= 0) {
+    return null;
+  }
+  if (target.highlightId !== null) {
+    const matched = resolvedHighlights.find(
+      (item) => item.id === target.highlightId,
+    );
+    if (
+      matched !== undefined &&
+      matched.startOffset !== null &&
+      matched.startOffset >= 0 &&
+      matched.startOffset < plainTextLength
+    ) {
+      return matched.startOffset;
+    }
+  }
+  if (
+    target.startOffset !== null &&
+    target.startOffset < plainTextLength &&
+    (target.snapshotId === null ||
+      activeSnapshotId === null ||
+      target.snapshotId === activeSnapshotId) &&
+    (target.endOffset === null || target.endOffset <= plainTextLength)
+  ) {
+    return target.startOffset;
+  }
+  return null;
+}

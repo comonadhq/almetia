@@ -250,7 +250,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
         const viewportHeight = fallbackViewportHeightRef.current;
         if (viewportHeight <= 0) return;
         const maxScroll = Math.max(0, contentHeight - viewportHeight);
-        if (initialProgress > 0 && maxScroll > 0) {
+        if (scrollRequest === null && initialProgress > 0 && maxScroll > 0) {
           fallbackScrollRef.current?.scrollTo({
             y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
             animated: false,
