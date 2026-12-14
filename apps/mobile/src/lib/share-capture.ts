@@ -944,20 +944,31 @@ function isNetworkOnline(state: MobileSyncNetworkState): boolean {
 export function startMobileSyncBootstrap(
   options: MobileSyncBootstrapOptions,
 ): () => void {
-  const scheduler = createCoalescedSyncScheduler(options.runDrain);
   let active = true;
   let isOnline = true;
   let wasOffline = false;
+  let hasNetworkEvent = false;
+  let pendingWhileOffline = false;
+
+  const scheduler = createCoalescedSyncScheduler(async () => {
+    if (!active || !isOnline) {
+      pendingWhileOffline = true;
+      return;
+    }
+    pendingWhileOffline = false;
+    await options.runDrain();
+  });
 
   if (options.getInitialNetworkState !== undefined) {
     void options
       .getInitialNetworkState()
       .then((state) => {
-        if (!active) return;
+        if (!active || hasNetworkEvent) return;
         const online = isNetworkOnline(state);
         isOnline = online;
         if (!online) {
           wasOffline = true;
+          scheduler.cancelPending();
         }
       })
       .catch(() => undefined);
@@ -966,18 +977,27 @@ export function startMobileSyncBootstrap(
   const stopForegroundDrain = startForegroundShareDrainBootstrap({
     initialState: options.initialAppState,
     subscribeAppState: options.subscribeAppState,
-    drain: () => scheduler.trigger(),
+    drain: () => {
+      if (!isOnline) {
+        pendingWhileOffline = true;
+        return Promise.resolve();
+      }
+      return scheduler.trigger();
+    },
   });
 
   const stopNetwork = options.subscribeNetwork((state) => {
+    hasNetworkEvent = true;
     const online = isNetworkOnline(state);
     isOnline = online;
     if (!online) {
       wasOffline = true;
+      scheduler.cancelPending();
       return;
     }
-    if (wasOffline) {
+    if (wasOffline || pendingWhileOffline) {
       wasOffline = false;
+      pendingWhileOffline = false;
       void scheduler.trigger().catch(() => undefined);
     }
   });
@@ -985,6 +1005,8 @@ export function startMobileSyncBootstrap(
   const stopOutbox = subscribeMobileOutboxEnqueued(() => {
     if (isOnline) {
       void scheduler.trigger().catch(() => undefined);
+    } else {
+      pendingWhileOffline = true;
     }
   });
 

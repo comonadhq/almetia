@@ -2216,4 +2216,132 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
       store.close();
     }
   });
+
+  test("[criterion:SYNC-1] ignores stale initial network probe results after live events and cancels pending follow-up drains on disconnect", async () => {
+    const captureModule = await import("./share-capture");
+    const { notifyMobileOutboxEnqueued } = await import("./sync-lifecycle");
+
+    {
+      let emitNetwork: (state: {
+        readonly isConnected?: boolean | null;
+        readonly isInternetReachable?: boolean | null;
+      }) => void = () => {};
+      const probeGate: {
+        resolve: ((state: { readonly isConnected: boolean }) => void) | null;
+      } = { resolve: null };
+      let runs = 0;
+
+      const stop = captureModule.startMobileSyncBootstrap({
+        initialAppState: "background",
+        subscribeAppState: () => () => {},
+        subscribeNetwork: (listener) => {
+          emitNetwork = listener;
+          return () => {};
+        },
+        getInitialNetworkState: () =>
+          new Promise((resolve) => {
+            probeGate.resolve = resolve;
+          }),
+        runDrain: async () => {
+          runs += 1;
+        },
+      });
+      try {
+        emitNetwork({ isConnected: true, isInternetReachable: true });
+        probeGate.resolve?.({ isConnected: false });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        notifyMobileOutboxEnqueued();
+        await Promise.resolve();
+        expect(runs).toBe(1);
+      } finally {
+        stop();
+      }
+    }
+
+    {
+      let emitNetwork: (state: {
+        readonly isConnected?: boolean | null;
+        readonly isInternetReachable?: boolean | null;
+      }) => void = () => {};
+      const probeGate: {
+        resolve: ((state: { readonly isConnected: boolean }) => void) | null;
+      } = { resolve: null };
+      let runs = 0;
+
+      const stop = captureModule.startMobileSyncBootstrap({
+        initialAppState: "background",
+        subscribeAppState: () => () => {},
+        subscribeNetwork: (listener) => {
+          emitNetwork = listener;
+          return () => {};
+        },
+        getInitialNetworkState: () =>
+          new Promise((resolve) => {
+            probeGate.resolve = resolve;
+          }),
+        runDrain: async () => {
+          runs += 1;
+        },
+      });
+      try {
+        emitNetwork({ isConnected: false, isInternetReachable: false });
+        probeGate.resolve?.({ isConnected: true });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        notifyMobileOutboxEnqueued();
+        await Promise.resolve();
+        expect(runs).toBe(0);
+      } finally {
+        stop();
+      }
+    }
+
+    {
+      let emitNetwork: (state: {
+        readonly isConnected?: boolean | null;
+        readonly isInternetReachable?: boolean | null;
+      }) => void = () => {};
+      const drainGate: { releaseFirst: (() => void) | null } = {
+        releaseFirst: null,
+      };
+      let runs = 0;
+
+      const stop = captureModule.startMobileSyncBootstrap({
+        initialAppState: "active",
+        subscribeAppState: () => () => {},
+        subscribeNetwork: (listener) => {
+          emitNetwork = listener;
+          return () => {};
+        },
+        runDrain: async () => {
+          runs += 1;
+          if (runs === 1) {
+            await new Promise<void>((resolve) => {
+              drainGate.releaseFirst = resolve;
+            });
+          }
+        },
+      });
+      try {
+        await Promise.resolve();
+        expect(runs).toBe(1);
+        notifyMobileOutboxEnqueued();
+        emitNetwork({ isConnected: false, isInternetReachable: false });
+        drainGate.releaseFirst?.();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runs).toBe(1);
+
+        emitNetwork({ isConnected: true, isInternetReachable: true });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runs).toBe(2);
+      } finally {
+        stop();
+      }
+    }
+  });
 });
