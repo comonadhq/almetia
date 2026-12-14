@@ -209,14 +209,14 @@ function SearchResults({ page }: { readonly page: MobileSearchPage }) {
   const {
     tokens: { colors, radii },
   } = useMobileTheme();
-  const card = [
+  const card = StyleSheet.flatten([
     styles.card,
     {
       backgroundColor: colors.surface,
       borderColor: colors.border,
       borderRadius: radii.medium,
     },
-  ];
+  ]);
   return (
     <>
       {page.hits.map((hit) => (

@@ -74,13 +74,13 @@ export default function MobileMoreScreen() {
           <Link key={item.href} href={item.href} asChild>
             <Pressable
               accessibilityRole="button"
-              style={[
+              style={StyleSheet.flatten([
                 styles.row,
                 index > 0 && {
                   borderTopWidth: 1,
                   borderTopColor: tokens.colors.separator,
                 },
-              ]}
+              ])}
             >
               <View style={styles.rowText}>
                 <Text style={[styles.rowTitle, { color: tokens.colors.text }]}>
@@ -105,14 +105,14 @@ export default function MobileMoreScreen() {
       <Link href="/login" asChild>
         <Pressable
           accessibilityRole="button"
-          style={[
+          style={StyleSheet.flatten([
             styles.accountCard,
             {
               backgroundColor: tokens.colors.surface,
               borderColor: tokens.colors.border,
               borderRadius: tokens.radii.medium,
             },
-          ]}
+          ])}
         >
           <View style={styles.rowText}>
             <Text style={[styles.rowTitle, { color: tokens.colors.text }]}>

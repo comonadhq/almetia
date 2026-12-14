@@ -155,14 +155,14 @@ export default function MobileInboxScreen() {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Save link or passage"
-                  style={[
+                  style={StyleSheet.flatten([
                     styles.addButton,
                     {
                       borderColor: tokens.colors.border,
                       backgroundColor: tokens.colors.surfaceRaised,
                       borderRadius: tokens.radii.small,
                     },
-                  ]}
+                  ])}
                 >
                   <Text
                     style={[styles.addLabel, { color: tokens.colors.accent }]}

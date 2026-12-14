@@ -206,14 +206,14 @@ export default function MobileProjectsScreen() {
             asChild
           >
             <Pressable
-              style={[
+              style={StyleSheet.flatten([
                 styles.card,
                 {
                   backgroundColor: tokens.colors.surface,
                   borderColor: tokens.colors.border,
                   borderRadius: tokens.radii.medium,
                 },
-              ]}
+              ])}
             >
               <View style={styles.titleRow}>
                 <Text

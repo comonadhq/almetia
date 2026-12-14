@@ -289,14 +289,14 @@ export default function MobileProjectDetailScreen() {
             >
               <Pressable
                 accessibilityRole="button"
-                style={[
+                style={StyleSheet.flatten([
                   styles.secondaryButton,
                   {
                     borderColor: tokens.colors.border,
                     backgroundColor: tokens.colors.surfaceRaised,
                     borderRadius: tokens.radii.small,
                   },
-                ]}
+                ])}
               >
                 <Text
                   style={[styles.linkText, { color: tokens.colors.accent }]}
@@ -448,14 +448,14 @@ export default function MobileProjectDetailScreen() {
               asChild
             >
               <Pressable
-                style={[
+                style={StyleSheet.flatten([
                   styles.itemCard,
                   {
                     backgroundColor: tokens.colors.surface,
                     borderColor: tokens.colors.border,
                     borderRadius: tokens.radii.medium,
                   },
-                ]}
+                ])}
               >
                 <Text style={[styles.itemTitle, { color: tokens.colors.text }]}>
                   {note.title}

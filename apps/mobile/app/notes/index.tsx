@@ -338,14 +338,14 @@ export default function MobileNotesScreen() {
             asChild
           >
             <Pressable
-              style={[
+              style={StyleSheet.flatten([
                 styles.noteCard,
                 {
                   backgroundColor: tokens.colors.surface,
                   borderColor: tokens.colors.border,
                   borderRadius: tokens.radii.medium,
                 },
-              ]}
+              ])}
             >
               <View style={styles.noteTopRow}>
                 <Text

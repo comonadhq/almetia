@@ -305,14 +305,14 @@ export default function MobileSettingsScreen() {
         <Link href="/login" asChild>
           <Pressable
             accessibilityRole="button"
-            style={[
+            style={StyleSheet.flatten([
               styles.secondaryButton,
               {
                 borderColor: tokens.colors.border,
                 backgroundColor: tokens.colors.surfaceRaised,
                 borderRadius: tokens.radii.small,
               },
-            ]}
+            ])}
           >
             <Text style={[styles.buttonText, { color: tokens.colors.accent }]}>
               {session !== null ? "Manage Account" : "Sign in"}

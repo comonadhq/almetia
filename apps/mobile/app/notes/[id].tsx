@@ -627,14 +627,14 @@ export default function MobileNoteDetailScreen() {
                   asChild
                 >
                   <Pressable
-                    style={[
+                    style={StyleSheet.flatten([
                       styles.linkCard,
                       {
                         borderColor: tokens.colors.border,
                         backgroundColor: tokens.colors.surfaceRaised,
                         borderRadius: tokens.radii.small,
                       },
-                    ]}
+                    ])}
                   >
                     <View style={styles.cardTopRow}>
                       <Text

@@ -186,14 +186,14 @@ export default function MobileTodayScreen() {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Save link or passage"
-              style={[
+              style={StyleSheet.flatten([
                 styles.syncButton,
                 {
                   borderColor: tokens.colors.border,
                   backgroundColor: tokens.colors.surfaceRaised,
                   borderRadius: tokens.radii.small,
                 },
-              ]}
+              ])}
             >
               <Text style={[styles.syncLabel, { color: tokens.colors.accent }]}>
                 + Save
@@ -267,13 +267,13 @@ export default function MobileTodayScreen() {
           <Link href="/login" asChild>
             <Pressable
               accessibilityRole="button"
-              style={[
+              style={StyleSheet.flatten([
                 styles.primaryButton,
                 {
                   backgroundColor: tokens.colors.accent,
                   borderRadius: tokens.radii.small,
                 },
-              ]}
+              ])}
             >
               <Text
                 style={[styles.primaryLabel, { color: tokens.colors.onAccent }]}
@@ -327,13 +327,13 @@ export default function MobileTodayScreen() {
             <Link href="/(tabs)/review" asChild>
               <Pressable
                 accessibilityRole="button"
-                style={[
+                style={StyleSheet.flatten([
                   styles.primaryButton,
                   {
                     backgroundColor: tokens.colors.accent,
                     borderRadius: tokens.radii.small,
                   },
-                ]}
+                ])}
               >
                 <Text
                   style={[
@@ -492,14 +492,14 @@ export default function MobileTodayScreen() {
               {today.activeProjects.map((project) => (
                 <Link key={project.id} href={`/projects/${project.id}`} asChild>
                   <Pressable
-                    style={[
+                    style={StyleSheet.flatten([
                       styles.rowCard,
                       {
                         backgroundColor: tokens.colors.surface,
                         borderColor: tokens.colors.border,
                         borderRadius: tokens.radii.medium,
                       },
-                    ]}
+                    ])}
                   >
                     <Text
                       style={[styles.rowTitle, { color: tokens.colors.text }]}
