@@ -994,6 +994,98 @@ export function reconcileMobileNoteEditorAfterSync(params: {
   };
 }
 
+export interface HydrateMissingMobileNoteDetailOptions {
+  readonly routeId: string | null;
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly syncSpace: (expectedUserId: string) => Promise<unknown>;
+  readonly isCurrentNavigation?: () => boolean;
+  readonly onReplaceRoute?: (nextRouteId: string) => void;
+}
+
+export type HydrateMissingMobileNoteDetailResult =
+  | {
+      readonly kind: "loaded";
+      readonly detail: VerifiedNoteDetailView;
+      readonly synced: boolean;
+    }
+  | { readonly kind: "not_found"; readonly detail: VerifiedNoteDetailView }
+  | { readonly kind: "unauthorized"; readonly detail: VerifiedNoteDetailView }
+  | { readonly kind: "cancelled" };
+
+export async function hydrateMissingMobileNoteDetail(
+  options: HydrateMissingMobileNoteDetailOptions,
+): Promise<HydrateMissingMobileNoteDetailResult> {
+  const initial = reloadVerifiedNoteDetail({
+    routeId: options.routeId,
+    trackedDraftSlug: null,
+    sessionUserId: options.sessionUserId,
+    getStore: options.getStore,
+    ...(options.onReplaceRoute !== undefined
+      ? { onReplaceRoute: options.onReplaceRoute }
+      : {}),
+  });
+  if (!initial.detail.authorized) {
+    return { kind: "unauthorized", detail: initial.detail };
+  }
+  if (initial.detail.note !== null) {
+    return { kind: "loaded", detail: initial.detail, synced: false };
+  }
+  if (
+    options.routeId === null ||
+    options.routeId.length === 0 ||
+    options.routeId.startsWith(DRAFT_ROUTE_PREFIX) ||
+    options.sessionUserId === null ||
+    options.sessionUserId.length === 0
+  ) {
+    return { kind: "not_found", detail: initial.detail };
+  }
+
+  try {
+    await options.syncSpace(options.sessionUserId);
+  } catch {
+    if (options.isCurrentNavigation?.() === false) {
+      return { kind: "cancelled" };
+    }
+    const fallback = reloadVerifiedNoteDetail({
+      routeId: options.routeId,
+      trackedDraftSlug: null,
+      sessionUserId: options.sessionUserId,
+      getStore: options.getStore,
+      ...(options.onReplaceRoute !== undefined
+        ? { onReplaceRoute: options.onReplaceRoute }
+        : {}),
+    });
+    if (!fallback.detail.authorized) {
+      return { kind: "unauthorized", detail: fallback.detail };
+    }
+    if (fallback.detail.note !== null) {
+      return { kind: "loaded", detail: fallback.detail, synced: true };
+    }
+    return { kind: "not_found", detail: fallback.detail };
+  }
+
+  if (options.isCurrentNavigation?.() === false) {
+    return { kind: "cancelled" };
+  }
+  const after = reloadVerifiedNoteDetail({
+    routeId: options.routeId,
+    trackedDraftSlug: null,
+    sessionUserId: options.sessionUserId,
+    getStore: options.getStore,
+    ...(options.onReplaceRoute !== undefined
+      ? { onReplaceRoute: options.onReplaceRoute }
+      : {}),
+  });
+  if (!after.detail.authorized) {
+    return { kind: "unauthorized", detail: after.detail };
+  }
+  if (after.detail.note !== null) {
+    return { kind: "loaded", detail: after.detail, synced: true };
+  }
+  return { kind: "not_found", detail: after.detail };
+}
+
 export function appendCanonicalLinkToMarkdown(
   bodyMarkdown: string,
   candidate: MobileNoteLinkCandidate,

@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   createLocalSpaceStore,
   flushOutbox,
@@ -10,6 +12,7 @@ import { z } from "zod";
 import {
   appendCanonicalLinkToMarkdown,
   commitMobileNoteDraftEdit,
+  hydrateMissingMobileNoteDetail,
   readVerifiedNoteDetail,
   readVerifiedNotesView,
   reconcileMobileNoteEditorAfterSync,
@@ -1350,6 +1353,101 @@ describe("mobile offline Evergreen Notes", () => {
     expect(listAfterFix.notes[0]?.slug).toBe("unique-fixed-slug");
     expect(listAfterFix.notes[0]?.syncFailed).toBe(false);
     expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(1);
+    store.close();
+  });
+
+  test("[criterion:SRCH-1] hydrates an uncached remote Note via Space sync before showing missing state", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    const remoteNoteId = "99999999-9999-4999-8999-999999999991";
+
+    let syncCalls = 0;
+    const loaded = await hydrateMissingMobileNoteDetail({
+      routeId: remoteNoteId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async (expectedUserId) => {
+        syncCalls += 1;
+        expect(expectedUserId).toBe(USER_ID);
+        store.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 5,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [
+            {
+              id: remoteNoteId,
+              spaceId: SPACE_ID,
+              title: "Created on Desktop",
+              slug: "created-on-desktop",
+              bodyMarkdown: "Synced from another device.",
+              syncSeq: 5,
+              syncXid: 1,
+              updatedAt: "2026-12-14T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          projects: [],
+          projectItems: [],
+          captureEvents: [],
+          learningEnrolments: [],
+          reviewEvents: [],
+        });
+      },
+    });
+    expect(syncCalls).toBe(1);
+    expect(loaded.kind).toBe("loaded");
+    if (loaded.kind === "loaded") {
+      expect(loaded.synced).toBe(true);
+      expect(loaded.detail.note?.id).toBe(remoteNoteId);
+      expect(loaded.detail.note?.title).toBe("Created on Desktop");
+    }
+
+    const cachedAgain = await hydrateMissingMobileNoteDetail({
+      routeId: remoteNoteId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async () => {
+        syncCalls += 1;
+      },
+    });
+    expect(syncCalls).toBe(1);
+    expect(cachedAgain.kind).toBe("loaded");
+    if (cachedAgain.kind === "loaded") {
+      expect(cachedAgain.synced).toBe(false);
+    }
+
+    const offlineMissing = await hydrateMissingMobileNoteDetail({
+      routeId: "99999999-9999-4999-8999-999999999992",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async () => {
+        throw new Error("Offline");
+      },
+    });
+    expect(offlineMissing.kind).toBe("not_found");
+
+    let current = true;
+    const cancelled = await hydrateMissingMobileNoteDetail({
+      routeId: "99999999-9999-4999-8999-999999999993",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async () => {
+        current = false;
+      },
+      isCurrentNavigation: () => current,
+    });
+    expect(cancelled.kind).toBe("cancelled");
+
+    const screenSource = readFileSync(
+      join(import.meta.dir, "../../app/notes/[id].tsx"),
+      "utf8",
+    );
+    expect(screenSource).toContain("hydrateMissingMobileNoteDetail");
     store.close();
   });
 });

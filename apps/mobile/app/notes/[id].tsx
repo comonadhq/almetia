@@ -25,6 +25,7 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   appendCanonicalLinkToMarkdown,
   commitMobileNoteDraftEdit,
+  hydrateMissingMobileNoteDetail,
   type MobileNoteLinkCandidate,
   reconcileMobileNoteEditorAfterSync,
   reloadVerifiedNoteDetail,
@@ -68,6 +69,9 @@ export default function MobileNoteDetailScreen() {
   const [showLinkPicker, setShowLinkPicker] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [hydratingMissingNote, setHydratingMissingNote] = useState(false);
+  const [hydrateAttempt, setHydrateAttempt] = useState(0);
+  const attemptedHydrateKeyRef = useRef<string | null>(null);
   const hydratedBaseRef = useRef<{
     baseSyncSeq: number | null;
     baseUpdatedAt: string | null;
@@ -126,7 +130,15 @@ export default function MobileNoteDetailScreen() {
       } else if (hydrateFields) {
         trackedDraftSlugRef.current = null;
       }
-      if (hydrateFields) {
+      const shouldHydrateEmptyForm =
+        !hydrateFields &&
+        next.note !== null &&
+        hydratedBaseRef.current.baseSyncSeq === null &&
+        hydratedBaseRef.current.baseUpdatedAt === null &&
+        titleRef.current.length === 0 &&
+        slugRef.current.length === 0 &&
+        bodyMarkdownRef.current.length === 0;
+      if (hydrateFields || shouldHydrateEmptyForm) {
         if (next.note !== null) {
           setTitle(next.note.title);
           setSlug(next.note.slug);
@@ -136,6 +148,9 @@ export default function MobileNoteDetailScreen() {
             baseUpdatedAt: next.note.baseUpdatedAt,
           };
         } else {
+          setTitle("");
+          setSlug("");
+          setBodyMarkdown("");
           hydratedBaseRef.current = { baseSyncSeq: null, baseUpdatedAt: null };
         }
       } else if (
@@ -179,6 +194,78 @@ export default function MobileNoteDetailScreen() {
       }),
     [loadDetail],
   );
+
+  useEffect(() => {
+    if (
+      !view.authorized ||
+      view.note !== null ||
+      routeId === null ||
+      routeId.startsWith("draft:") ||
+      sessionUserId === null
+    ) {
+      return undefined;
+    }
+    const hydrateKey = `${sessionUserId}:${routeId}:${hydrateAttempt}`;
+    if (attemptedHydrateKeyRef.current === hydrateKey) {
+      return undefined;
+    }
+    attemptedHydrateKeyRef.current = hydrateKey;
+    const startedToken = navigationTokenRef.current;
+    let cancelled = false;
+    setHydratingMissingNote(true);
+    void (async () => {
+      try {
+        const result = await hydrateMissingMobileNoteDetail({
+          routeId,
+          sessionUserId,
+          getStore: getMobileSpaceStore,
+          syncSpace: (expectedUserId) =>
+            syncActiveMobileSpace({
+              expectedUserId,
+              confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+            }),
+          isCurrentNavigation: () =>
+            !cancelled &&
+            navigationTokenRef.current === startedToken &&
+            sessionUserIdRef.current === sessionUserId,
+          onReplaceRoute: replaceActiveRoute,
+        });
+        if (cancelled || navigationTokenRef.current !== startedToken) {
+          return;
+        }
+        switch (result.kind) {
+          case "loaded":
+            loadDetail(true, routeId);
+            break;
+          case "not_found":
+          case "unauthorized":
+            setView(result.detail);
+            break;
+          case "cancelled":
+            break;
+          default: {
+            const unhandled: never = result;
+            return unhandled;
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setHydratingMissingNote(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    hydrateAttempt,
+    loadDetail,
+    replaceActiveRoute,
+    routeId,
+    sessionUserId,
+    view.authorized,
+    view.note,
+  ]);
 
   useFocusEffect(
     useCallback(() => {
@@ -309,11 +396,46 @@ export default function MobileNoteDetailScreen() {
     >
       <Stack.Screen options={{ title: view.note?.title ?? "Note" }} />
       {!view.authorized || view.note === null ? (
-        <Text style={[styles.empty, { color: tokens.colors.textMuted }]}>
-          {view.authorized
-            ? "Note not found in the local Space cache."
-            : "Sign in to open Evergreen Notes."}
-        </Text>
+        <View style={styles.section}>
+          <Text style={[styles.empty, { color: tokens.colors.textMuted }]}>
+            {!view.authorized
+              ? "Sign in to open Evergreen Notes."
+              : hydratingMissingNote
+                ? "Loading Note..."
+                : "Note not found in the local Space cache."}
+          </Text>
+          {view.authorized &&
+          !hydratingMissingNote &&
+          routeId !== null &&
+          !routeId.startsWith("draft:") ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Retry Note sync"
+              onPress={() => {
+                attemptedHydrateKeyRef.current = null;
+                setHydrateAttempt((prev) => prev + 1);
+              }}
+              style={[
+                styles.secondaryButton,
+                {
+                  borderColor: tokens.colors.border,
+                  backgroundColor: tokens.colors.surfaceRaised,
+                  borderRadius: tokens.radii.small,
+                  alignSelf: "flex-start",
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.secondaryButtonText,
+                  { color: tokens.colors.text },
+                ]}
+              >
+                Retry sync
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : (
         <>
           <View

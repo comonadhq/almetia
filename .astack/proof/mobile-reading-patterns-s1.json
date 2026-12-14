@@ -164,6 +164,10 @@
       "obligation": "SYNC-1"
     },
     {
+      "path": "apps/mobile/src/lib/mobile-notes.test.ts",
+      "obligation": "SEARCH-6"
+    },
+    {
       "path": "apps/mobile/src/lib/mobile-review.ts",
       "obligation": "SYNC-1"
     },
