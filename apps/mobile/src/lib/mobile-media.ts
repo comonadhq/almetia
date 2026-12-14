@@ -77,6 +77,14 @@ function getInFlightDownloadMap(
   return map;
 }
 
+function hasInFlightDownload(
+  backend: MobileMediaFileBackend,
+  targetPath: string,
+): boolean {
+  const entry = inFlightDownloadsByBackend.get(backend)?.get(targetPath);
+  return entry !== undefined && entry.owners > 0;
+}
+
 async function deleteMediaPathQuietly(
   backend: MobileMediaFileBackend,
   targetPath: string,
@@ -772,10 +780,13 @@ export async function ensureDocumentMediaCached(
                   storedRow.local_path !== null;
                 const downloadPathStoredForDocument =
                   mediaCached && storedRow?.local_path === downloadPath;
+                const hasOtherDownloadOwners =
+                  lease !== null
+                    ? lease.hasOtherOwners()
+                    : hasInFlightDownload(options.fileBackend, downloadPath);
                 if (
                   !downloadPathStoredForDocument &&
-                  lease !== null &&
-                  !lease.hasOtherOwners() &&
+                  !hasOtherDownloadOwners &&
                   !options.getStore().hasLiveMediaPathReference(downloadPath)
                 ) {
                   await deleteMediaPathQuietly(

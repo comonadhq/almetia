@@ -2884,4 +2884,155 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
       }
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] removes an unreferenced stale cache file after a rejected late write even without a download lease", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r5-stale-cache-cleanup-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([1, 2, 3, 4]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Figure.\n\n![One](almetia-media:${MEDIA_1})`;
+      const projection = projectMarkdownToReaderText(md);
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Reused cache cleanup doc",
+            author: null,
+            canonicalUrl: "https://example.com/reused-cache-cleanup",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000995",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-reused-cache-cleanup",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(cachePath, new Uint8Array(validBytes));
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Expected pre-existing valid cache file reuse");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const storeAWithRace: typeof storeA = {
+        ...storeA,
+        upsertDocumentMediaCache(rawMedia, opts) {
+          files.set(docPath, new Uint8Array(validBytes));
+          storeB.upsertDocumentMediaCache(
+            {
+              documentId: DOC_OLD,
+              mediaId: MEDIA_1,
+              spaceId: SPACE_A,
+              localPath: docPath,
+              storageRoot: "document",
+              mimeType: "image/png",
+              byteSize: validBytes.byteLength,
+            },
+            { nowIso: NOW_ISO },
+          );
+          storeB.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+          return storeA.upsertDocumentMediaCache(rawMedia, opts);
+        },
+      };
+
+      const result = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => storeAWithRace,
+        fileBackend: backend,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  url: "https://media.example.com/1.png",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: validHash,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        nowIso: NOW_ISO,
+      });
+
+      expect(result.kind).toBe("ok");
+      expect(files.has(docPath)).toBe(true);
+      expect(files.has(cachePath)).toBe(false);
+      expect(storeB.listDocumentMedia(DOC_OLD)[0]?.local_path).toBe(docPath);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
