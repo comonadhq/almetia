@@ -38,7 +38,6 @@ import { z } from "zod";
 import { LibrarySearchCursorStale, RetrievalError } from "./error";
 import {
   capBranchCandidates,
-  commonNegatedTerms,
   extractQueryPhraseClauses,
   extractQuotedPhrases,
   hasAnySlice,
@@ -1117,19 +1116,33 @@ function highlightNegation(
   ))`;
 }
 
+function clauseDisjunctionNegation(
+  clauses: readonly LibraryPhraseClause[],
+  checkClause: (terms: readonly LibraryNegatedTerm[]) => SQL,
+): SQL {
+  if (
+    clauses.length === 0 ||
+    clauses.some((clause) => clause.negatedTerms.length === 0)
+  ) {
+    return sql``;
+  }
+  return sql` and (${sql.join(
+    clauses.map((clause) => checkClause(clause.negatedTerms)),
+    sql` or `,
+  )})`;
+}
+
 export function libraryVectorSources(
   ctx: LibrarySliceContext,
 ): readonly LibraryVectorSource[] {
   const sources: LibraryVectorSource[] = [];
   const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
-  const sharedNegated = commonNegatedTerms(clauses);
   if (ctx.plan.docTitle) {
-    const titleNeg =
-      sharedNegated.length === 0
-        ? sql``
-        : ctx.plan.docBody
-          ? sql` and ${docTitleNegation(sharedNegated, "d")} and ${docBodyNegation(ctx, sharedNegated, sql`d.id`)}`
-          : sql` and ${docTitleNegation(sharedNegated, "d")}`;
+    const titleNeg = clauseDisjunctionNegation(clauses, (terms) =>
+      ctx.plan.docBody
+        ? sql`(${docTitleNegation(terms, "d")} and ${docBodyNegation(ctx, terms, sql`d.id`)})`
+        : docTitleNegation(terms, "d"),
+    );
     sources.push({
       branch: "doc_title",
       kind: "document",
@@ -1143,18 +1156,17 @@ export function libraryVectorSources(
     });
   }
   if (ctx.plan.docBody) {
-    const bodyNeg =
-      sharedNegated.length === 0
-        ? sql``
-        : ctx.plan.docTitle
-          ? sql` and ${docBodyNegation(ctx, sharedNegated, sql`c.document_id`)} and not exists (
-              select 1 from public.documents dt
-              where dt.space_id = ${ctx.spaceId}::uuid
-                and dt.id = c.document_id
-                and dt.deleted_at is null
-                and not ${docTitleNegation(sharedNegated, "dt")}
-            )`
-          : sql` and ${docBodyNegation(ctx, sharedNegated, sql`c.document_id`)}`;
+    const bodyNeg = clauseDisjunctionNegation(clauses, (terms) =>
+      ctx.plan.docTitle
+        ? sql`(${docBodyNegation(ctx, terms, sql`c.document_id`)} and not exists (
+            select 1 from public.documents dt
+            where dt.space_id = ${ctx.spaceId}::uuid
+              and dt.id = c.document_id
+              and dt.deleted_at is null
+              and not ${docTitleNegation(terms, "dt")}
+          ))`
+        : docBodyNegation(ctx, terms, sql`c.document_id`),
+    );
     sources.push({
       branch: "doc_body",
       kind: "document",
@@ -1168,10 +1180,9 @@ export function libraryVectorSources(
     });
   }
   if (ctx.plan.highlight !== null) {
-    const hlNeg =
-      sharedNegated.length === 0
-        ? sql``
-        : sql` and ${highlightNegation(ctx, sharedNegated)}`;
+    const hlNeg = clauseDisjunctionNegation(clauses, (terms) =>
+      highlightNegation(ctx, terms),
+    );
     sources.push({
       branch: "highlight",
       kind: "highlight",
@@ -1185,10 +1196,9 @@ export function libraryVectorSources(
     });
   }
   if (ctx.plan.note) {
-    const nNeg =
-      sharedNegated.length === 0
-        ? sql``
-        : sql` and ${noteNegation(sharedNegated)}`;
+    const nNeg = clauseDisjunctionNegation(clauses, (terms) =>
+      noteNegation(terms),
+    );
     sources.push({
       branch: "note",
       kind: "note",

@@ -241,29 +241,6 @@ export function normalizeSearchQuery(query: string): string {
     .join(" OR ");
 }
 
-export function commonNegatedTerms(
-  clauses: readonly LibraryPhraseClause[],
-): readonly LibraryNegatedTerm[] {
-  const first = clauses[0];
-  if (first === undefined || first.negatedTerms.length === 0) return [];
-  const keyOf = (term: LibraryNegatedTerm) =>
-    `${term.phrase === null ? "t" : "p"}:${term.query.toLowerCase()}`;
-  const restKeySets = clauses
-    .slice(1)
-    .map((clause) => new Set(clause.negatedTerms.map(keyOf)));
-  const seen = new Set<string>();
-  const shared: LibraryNegatedTerm[] = [];
-  for (const term of first.negatedTerms) {
-    const key = keyOf(term);
-    if (seen.has(key)) continue;
-    if (restKeySets.every((keys) => keys.has(key))) {
-      seen.add(key);
-      shared.push(term);
-    }
-  }
-  return shared;
-}
-
 export function extractQuotedPhrases(query: string): readonly string[] {
   return tokenizeQuery(query)
     .filter((token) => token.quoted && !token.negated)

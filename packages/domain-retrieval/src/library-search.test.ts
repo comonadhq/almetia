@@ -2711,6 +2711,126 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     }
   });
 
+  test("enforces distinct OR-clause exclusions on hybrid vector candidates across Documents, Highlights, and Notes", async () => {
+    const ai = recordingAi("ok");
+    const vec = vector({ 0: 1 });
+    const excludedDoc = await insertDocument(db, spaceId, {
+      title: "Moonstone",
+      titleEmbedding: vec,
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      excludedDoc,
+      "saffron safflower botanical record",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: excludedDoc,
+      chunkIndex: 0,
+      content: "saffron safflower botanical record",
+      embedding: vec,
+    });
+
+    const keeperDoc = await insertDocument(db, spaceId, {
+      title: "Moonstone",
+      titleEmbedding: vec,
+    });
+    await insertSnapshot(db, spaceId, keeperDoc, "saffron clean record");
+    await insertChunk(db, spaceId, {
+      documentId: keeperDoc,
+      chunkIndex: 0,
+      content: "saffron clean record",
+      embedding: vec,
+    });
+
+    const excludedHl = await insertHighlight(db, spaceId, {
+      documentId: excludedDoc,
+      text: "safflower petal note",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: excludedDoc,
+      highlightId: excludedHl,
+      content: "safflower petal note",
+      embedding: vec,
+    });
+
+    const keeperHl = await insertHighlight(db, spaceId, {
+      documentId: keeperDoc,
+      text: "saffron petal note",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: keeperDoc,
+      highlightId: keeperHl,
+      content: "saffron petal note",
+      embedding: vec,
+    });
+
+    const excludedNote = await insertNote(
+      db,
+      spaceId,
+      "Moonstone",
+      "moonstone-safflower-r3",
+      "safflower study note",
+    );
+    await insertChunk(db, spaceId, {
+      noteId: excludedNote,
+      content: "Moonstone\n\nsafflower study note",
+      embedding: vec,
+    });
+
+    const keeperNote = await insertNote(
+      db,
+      spaceId,
+      "Moonstone",
+      "moonstone-clean-r3",
+      "saffron study note",
+    );
+    await insertChunk(db, spaceId, {
+      noteId: keeperNote,
+      content: "Moonstone\n\nsaffron study note",
+      embedding: vec,
+    });
+
+    try {
+      for (const mode of MODES) {
+        const res = await searchOk(
+          db,
+          {
+            ...request("saffron -safflower OR quokka -moonstone"),
+            mode,
+          },
+          ai,
+        );
+        expect(idsOf(res, "document")).not.toContain(excludedDoc);
+        expect(idsOf(res, "document")).toContain(keeperDoc);
+        expect(idsOf(res, "highlight")).not.toContain(excludedHl);
+        expect(idsOf(res, "highlight")).toContain(keeperHl);
+        expect(idsOf(res, "note")).not.toContain(excludedNote);
+        expect(idsOf(res, "note")).toContain(keeperNote);
+      }
+
+      const blindNoSource = await searchOk(
+        db,
+        {
+          userId,
+          spaceId,
+          scopes: ["documents:read"],
+          query: "saffron -safflower OR quokka -moonstone",
+          mode: "hybrid",
+          types: ["document"],
+          limit: 50,
+        },
+        ai,
+      );
+      expect(idsOf(blindNoSource, "document")).toContain(excludedDoc);
+      expect(idsOf(blindNoSource, "document")).toContain(keeperDoc);
+    } finally {
+      await db.client`delete from public.highlights where id in (${excludedHl}::uuid, ${keeperHl}::uuid)`;
+      await db.client`delete from public.notes where id in (${excludedNote}::uuid, ${keeperNote}::uuid)`;
+      await db.client`delete from public.documents where id in (${excludedDoc}::uuid, ${keeperDoc}::uuid)`;
+    }
+  });
+
   test("applies scope-aware entity-wide negation across Document title, body, and Highlight FTS while preserving OR clauses", async () => {
     const titleHitBodyNeg = await insertDocument(db, spaceId, {
       title: "Ftsalpha Title Only",
