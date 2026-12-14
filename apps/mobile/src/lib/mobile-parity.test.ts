@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   createLocalSpaceStore,
   flushOutbox,
@@ -10,6 +12,8 @@ import {
   formatBrainStatusLabel,
   formatDocumentKindLabel,
   formatReadingStatusLabel,
+  hydrateMissingMobileHighlight,
+  orderMobileHighlightsForTarget,
   queueMobileDocumentTriage,
   queueMobileProjectCreate,
   queueMobileProjectItemsChange,
@@ -575,6 +579,158 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
     store.wipe();
     expect(store.resolveCreatedProjectId(SPACE_ID, draftId)).toBeNull();
 
+    store.close();
+  });
+
+  test("[criterion:SEARCH-6] hydrates an uncached remote Highlight via Space sync and moves it to the top of Highlights", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    const localHighlightId = "90000000-0000-4000-8000-000000000001";
+    const remoteHighlightId = "90000000-0000-4000-8000-000000000002";
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: localHighlightId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Older local standalone quote",
+          note: null,
+          color: "amber",
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Local Book",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          locationStart: "0",
+          contentHash: "hash-local-hl-1",
+          anchor: null,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-14T12:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    let syncCalls = 0;
+    const loaded = await hydrateMissingMobileHighlight({
+      highlightId: remoteHighlightId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async (expectedUserId) => {
+        syncCalls += 1;
+        expect(expectedUserId).toBe(USER_ID);
+        store.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [
+            {
+              id: remoteHighlightId,
+              spaceId: SPACE_ID,
+              documentId: null,
+              text: "Standalone quote created on desktop",
+              note: "Remote annotation",
+              color: "amber",
+              provenance: "unverified",
+              attributedTo: null,
+              attributedWork: "Desktop Book",
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              locationStart: "0",
+              contentHash: "hash-remote-hl-2",
+              anchor: null,
+              syncSeq: 2,
+              syncXid: 1,
+              updatedAt: "2026-12-14T12:00:00.000Z",
+              deletedAt: null,
+            },
+          ],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+          captureEvents: [],
+          learningEnrolments: [],
+          reviewEvents: [],
+        });
+      },
+    });
+    expect(syncCalls).toBe(1);
+    expect(loaded.kind).toBe("loaded");
+    if (loaded.kind === "loaded") {
+      expect(loaded.synced).toBe(true);
+      expect(loaded.highlight.id).toBe(remoteHighlightId);
+      const ordered = orderMobileHighlightsForTarget(
+        loaded.view.items,
+        remoteHighlightId,
+      );
+      expect(ordered.map((item) => item.id)).toEqual([
+        remoteHighlightId,
+        localHighlightId,
+      ]);
+    }
+
+    const cachedAgain = await hydrateMissingMobileHighlight({
+      highlightId: remoteHighlightId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async () => {
+        syncCalls += 1;
+      },
+    });
+    expect(syncCalls).toBe(1);
+    expect(cachedAgain.kind).toBe("loaded");
+    if (cachedAgain.kind === "loaded") {
+      expect(cachedAgain.synced).toBe(false);
+    }
+
+    const offlineMissing = await hydrateMissingMobileHighlight({
+      highlightId: "90000000-0000-4000-8000-000000000099",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async () => {
+        throw new Error("Offline");
+      },
+    });
+    expect(offlineMissing.kind).toBe("not_found");
+
+    let current = true;
+    const cancelled = await hydrateMissingMobileHighlight({
+      highlightId: "90000000-0000-4000-8000-000000000098",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      syncSpace: async () => {
+        current = false;
+      },
+      isCurrentNavigation: () => current,
+    });
+    expect(cancelled.kind).toBe("cancelled");
+
+    const screenSource = readFileSync(
+      join(import.meta.dir, "../../app/highlights.tsx"),
+      "utf8",
+    );
+    expect(screenSource).toContain("useLocalSearchParams");
+    expect(screenSource).toContain("hydrateMissingMobileHighlight");
+    expect(screenSource).toContain("orderMobileHighlightsForTarget");
     store.close();
   });
 });

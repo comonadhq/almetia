@@ -275,9 +275,7 @@ function listOverlayDocuments(
           deletedIds.add(parsed.data.documentId);
         }
       }
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return [...byId.values()].filter((doc) => !deletedIds.has(doc.id));
 }
@@ -411,9 +409,7 @@ function listOverlayHighlights(
           });
         }
       }
-    } catch {
-      continue;
-    }
+    } catch {}
   }
 
   return [...pendingCreated, ...byId.values()];
@@ -556,9 +552,7 @@ function listOverlayProjectsWithMemberships(
           else entry.noteIds.delete(subject.noteId);
         }
       }
-    } catch {
-      continue;
-    }
+    } catch {}
   }
 
   const allEntries = [
@@ -768,6 +762,118 @@ export function readVerifiedMobileHighlightsView(
     items,
     failedItems: listFailedOutboxEntries(store, spaceId),
   };
+}
+
+export function orderMobileHighlightsForTarget(
+  items: readonly MobileHighlightItem[],
+  targetHighlightId: string | null | undefined,
+): readonly MobileHighlightItem[] {
+  const normalizedTarget = targetHighlightId?.trim() ?? "";
+  if (normalizedTarget.length === 0) {
+    return items;
+  }
+  const index = items.findIndex((item) => item.id === normalizedTarget);
+  if (index <= 0) {
+    return items;
+  }
+  const target = items[index];
+  if (target === undefined) {
+    return items;
+  }
+  return [target, ...items.slice(0, index), ...items.slice(index + 1)];
+}
+
+export interface HydrateMissingMobileHighlightOptions {
+  readonly highlightId: string | null;
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly syncSpace: (expectedUserId: string) => Promise<unknown>;
+  readonly isCurrentNavigation?: () => boolean;
+}
+
+export type HydrateMissingMobileHighlightResult =
+  | {
+      readonly kind: "loaded";
+      readonly view: MobileHighlightsView;
+      readonly highlight: MobileHighlightItem;
+      readonly synced: boolean;
+    }
+  | { readonly kind: "not_found"; readonly view: MobileHighlightsView }
+  | { readonly kind: "unauthorized"; readonly view: MobileHighlightsView }
+  | { readonly kind: "cancelled" };
+
+export async function hydrateMissingMobileHighlight(
+  options: HydrateMissingMobileHighlightOptions,
+): Promise<HydrateMissingMobileHighlightResult> {
+  const targetId = options.highlightId?.trim() ?? "";
+  const initial = readVerifiedMobileHighlightsView({
+    sessionUserId: options.sessionUserId,
+    getStore: options.getStore,
+    filter: "all",
+    query: "",
+  });
+  if (!initial.authorized) {
+    return { kind: "unauthorized", view: initial };
+  }
+  const existing =
+    targetId.length > 0
+      ? initial.items.find((item) => item.id === targetId)
+      : undefined;
+  if (existing !== undefined) {
+    return {
+      kind: "loaded",
+      view: initial,
+      highlight: existing,
+      synced: false,
+    };
+  }
+  if (
+    targetId.length === 0 ||
+    options.sessionUserId === null ||
+    options.sessionUserId.length === 0
+  ) {
+    return { kind: "not_found", view: initial };
+  }
+
+  try {
+    await options.syncSpace(options.sessionUserId);
+  } catch {
+    if (options.isCurrentNavigation?.() === false) {
+      return { kind: "cancelled" };
+    }
+    const fallback = readVerifiedMobileHighlightsView({
+      sessionUserId: options.sessionUserId,
+      getStore: options.getStore,
+      filter: "all",
+      query: "",
+    });
+    if (!fallback.authorized) {
+      return { kind: "unauthorized", view: fallback };
+    }
+    const found = fallback.items.find((item) => item.id === targetId);
+    if (found !== undefined) {
+      return { kind: "loaded", view: fallback, highlight: found, synced: true };
+    }
+    return { kind: "not_found", view: fallback };
+  }
+
+  if (options.isCurrentNavigation?.() === false) {
+    return { kind: "cancelled" };
+  }
+  const after = readVerifiedMobileHighlightsView({
+    sessionUserId: options.sessionUserId,
+    getStore: options.getStore,
+    filter: "all",
+    query: "",
+  });
+  if (!after.authorized) {
+    return { kind: "unauthorized", view: after };
+  }
+  const found = after.items.find((item) => item.id === targetId);
+  if (found !== undefined) {
+    return { kind: "loaded", view: after, highlight: found, synced: true };
+  }
+  return { kind: "not_found", view: after };
 }
 
 export function readVerifiedMobileProjectsView(

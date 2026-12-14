@@ -200,6 +200,10 @@
       "obligation": "CACHE-3"
     },
     {
+      "path": "apps/mobile/app/highlights.tsx",
+      "obligation": "SEARCH-6"
+    },
+    {
       "path": "apps/mobile/src/components/reader/ReaderSurface.tsx",
       "obligation": "CACHE-3"
     },
