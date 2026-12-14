@@ -980,7 +980,7 @@ describe("B19 Agent Grant lifecycle", () => {
       expect(discardedRes.status).toBe(200);
       expect(
         searchSchema.parse(await discardedRes.json()).hits.map((hit) => hit.id),
-      ).not.toContain(discardedHighlightId);
+      ).toContain(discardedHighlightId);
 
       await db.client`update private.api_tokens set scopes = array['brain:read'] where id = ${searchTokenId}`;
       await db.client`update public.agent_grants set operations = array['brain:read'] where api_token_id = ${searchTokenId}`;

@@ -1288,7 +1288,12 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     const output = await ownerSearch(["highlights:read"]);
     expect(output.hits.every((hit) => hit.kind === "highlight")).toBe(true);
     expect(idsOf(output, "highlight")).toEqual(
-      [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
+      [
+        ids.hInbox,
+        ids.hStandalone,
+        ids.hEvergreen,
+        ids.hDiscardedParent,
+      ].sort(),
     );
     const inbox = hitById(output, ids.hInbox);
     expect(inbox).toMatchObject({
@@ -1328,7 +1333,12 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     ]) {
       expect(idsOf(output, "document")).toEqual([]);
       expect(idsOf(output, "highlight")).toEqual(
-        [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
+        [
+          ids.hInbox,
+          ids.hStandalone,
+          ids.hEvergreen,
+          ids.hDiscardedParent,
+        ].sort(),
       );
       expect(idsOf(output, "note")).toEqual([ids.note]);
       expect(hitById(output, ids.hStandalone)).toMatchObject({
@@ -1358,7 +1368,12 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     ]);
     expect(idsOf(highlightAndSource, "document")).toEqual([]);
     expect(idsOf(highlightAndSource, "highlight")).toEqual(
-      [ids.hInbox, ids.hStandalone, ids.hEvergreen].sort(),
+      [
+        ids.hInbox,
+        ids.hStandalone,
+        ids.hEvergreen,
+        ids.hDiscardedParent,
+      ].sort(),
     );
   });
 
@@ -1436,12 +1451,17 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     }
   });
 
-  test("an agent with highlights:read alone sees parent filters without parent metadata", async () => {
+  test("an agent with highlights:read alone ignores parent status filters and hides parent metadata", async () => {
     const output = await agentSearch(["highlights:read"], {
       readingStatuses: ["discarded"],
     });
     expect(idsOf(output, "highlight")).toEqual(
-      [ids.hDiscardedParent, ids.hStandalone].sort(),
+      [
+        ids.hInbox,
+        ids.hStandalone,
+        ids.hEvergreen,
+        ids.hDiscardedParent,
+      ].sort(),
     );
     expect(hitById(output, ids.hDiscardedParent)).toMatchObject({
       title: null,
@@ -1449,9 +1469,44 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     });
   });
 
-  test("status filters never leak reading_status or brain_status of an ungranted parent Document", async () => {
+  test("status filters never leak reading_status or brain_status of an unreadable or ungranted parent Document", async () => {
     const sharedProject = await insertProject(db, spaceId, "Shared Direct");
     const privateProject = await insertProject(db, spaceId, "Private Parent");
+    const grantedArchivedDoc = await insertDocument(db, spaceId, {
+      title: "Granted archived reference doc",
+      readingStatus: "archived",
+      brainStatus: "reference",
+    });
+    const grantedInboxDoc = await insertDocument(db, spaceId, {
+      title: "Granted inbox none doc",
+      readingStatus: "inbox",
+      brainStatus: "none",
+    });
+    await addItem(db, spaceId, sharedProject, {
+      documentId: grantedArchivedDoc,
+    });
+    await addItem(db, spaceId, sharedProject, {
+      documentId: grantedInboxDoc,
+    });
+    const grantedArchivedHl = await insertHighlight(db, spaceId, {
+      documentId: grantedArchivedDoc,
+      text: "Granted archived p1oracle passage",
+    });
+    const grantedInboxHl = await insertHighlight(db, spaceId, {
+      documentId: grantedInboxDoc,
+      text: "Granted inbox p1oracle passage",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: grantedArchivedDoc,
+      highlightId: grantedArchivedHl,
+      content: "Granted archived p1oracle passage",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: grantedInboxDoc,
+      highlightId: grantedInboxHl,
+      content: "Granted inbox p1oracle passage",
+    });
+
     const privateParentDoc = await insertDocument(db, spaceId, {
       title: "Secret archived reference doc",
       readingStatus: "archived",
@@ -1493,21 +1548,31 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
       highlightId: discardedDirectlyShared,
     });
 
-    const scopeSets: readonly (readonly ApiScope[])[] = [
+    const expectedBothDirect = [
+      directlySharedHighlight,
+      discardedDirectlyShared,
+    ].sort();
+    const expectedBothGranted = [grantedArchivedHl, grantedInboxHl].sort();
+    const probes: readonly Partial<
+      Pick<LibrarySearchRequest, "readingStatuses" | "brainStatuses">
+    >[] = [
+      { readingStatuses: ["inbox"] },
+      { readingStatuses: ["archived"] },
+      { readingStatuses: ["discarded"] },
+      { brainStatuses: ["evergreen"] },
+      { brainStatuses: ["reference"] },
+      { brainStatuses: ["none"] },
+    ];
+
+    for (const scopes of [
       ["documents:read", "highlights:read", "projects:read"],
       ["highlights:read", "source:read"],
       ["highlights:read"],
       ["brain:read"],
-    ];
-
-    for (const scopes of scopeSets) {
+    ] as readonly (readonly ApiScope[])[]) {
       const grant = await createGrant(db, spaceId, scopes, [sharedProject]);
-      const runWith = (
-        overrides: Partial<
-          Pick<LibrarySearchRequest, "readingStatuses" | "brainStatuses">
-        >,
-      ) =>
-        searchOk(db, {
+      for (const overrides of probes) {
+        const directRes = await searchOk(db, {
           userId,
           spaceId,
           claims: agentClaims(userId, grant),
@@ -1518,25 +1583,39 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
           limit: 20,
           ...overrides,
         });
+        expect(idsOf(directRes, "highlight")).toEqual(expectedBothDirect);
 
-      expect(
-        idsOf(await runWith({ readingStatuses: ["inbox"] }), "highlight"),
-      ).toEqual([directlySharedHighlight]);
-      expect(
-        idsOf(await runWith({ readingStatuses: ["archived"] }), "highlight"),
-      ).toEqual([directlySharedHighlight]);
-      expect(
-        idsOf(await runWith({ readingStatuses: ["discarded"] }), "highlight"),
-      ).toEqual([directlySharedHighlight]);
-      expect(
-        idsOf(await runWith({ brainStatuses: ["evergreen"] }), "highlight"),
-      ).toEqual([directlySharedHighlight]);
-      expect(
-        idsOf(await runWith({ brainStatuses: ["reference"] }), "highlight"),
-      ).toEqual([directlySharedHighlight]);
-      expect(
-        idsOf(await runWith({ brainStatuses: ["none"] }), "highlight"),
-      ).toEqual([directlySharedHighlight]);
+        if (!scopes.includes("documents:read")) {
+          const grantedRes = await searchOk(db, {
+            userId,
+            spaceId,
+            claims: agentClaims(userId, grant),
+            scopes,
+            query: "p1oracle",
+            types: ["highlight"],
+            mode: "lexical",
+            limit: 20,
+            ...overrides,
+          });
+          expect(idsOf(grantedRes, "highlight")).toEqual(expectedBothGranted);
+        }
+      }
+    }
+
+    for (const ownerScopes of [["highlights:read"], ["brain:read"]] as const) {
+      for (const overrides of probes) {
+        const ownerRes = await searchOk(db, {
+          userId,
+          spaceId,
+          scopes: ownerScopes,
+          query: "p1oracle",
+          types: ["highlight"],
+          mode: "lexical",
+          limit: 20,
+          ...overrides,
+        });
+        expect(idsOf(ownerRes, "highlight")).toEqual(expectedBothGranted);
+      }
     }
   });
 

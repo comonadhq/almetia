@@ -485,8 +485,11 @@ function highlightRowEligibility(
     ctx.highlightProvenance === null
       ? sql`true`
       : sql`h.provenance = ${ctx.highlightProvenance}`;
+  const parentEligible = ctx.scopes.has("documents:read")
+    ? sql`(h.document_id is null or (d.id is not null and ${documentStatus(ctx)}))`
+    : sql`(h.document_id is null or (d.id is not null and d.deleted_at is null))`;
   return sql`h.deleted_at is null
-    and (h.document_id is null or (d.id is not null and ${documentStatus(ctx)}))
+    and ${parentEligible}
     and ${origin} and ${provenance}`;
 }
 
