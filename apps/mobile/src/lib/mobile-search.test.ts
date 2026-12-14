@@ -1134,3 +1134,96 @@ test("[criterion:SEARCH-5] combined status and Project filters exclude hits that
   ]);
   store.close();
 });
+
+test("[criterion:SEARCH-5] matches pending Note edits with the exact FTS5 unicode61 diacritic rules for Vietnamese and Greek", async () => {
+  const vnNoteId = "30000000-0000-4000-8000-000000000098";
+  const grNoteId = "30000000-0000-4000-8000-000000000099";
+  const { store, controller } = await fixture(async (url) =>
+    response([], null, new URL(url).searchParams.get("query") ?? ""),
+  );
+
+  store.applyDelta({
+    ...delta,
+    notes: [
+      {
+        ...revision,
+        id: vnNoteId,
+        title: "Tiếng Việt",
+        slug: "tieng-viet",
+        bodyMarkdown: "Tiếng",
+      },
+      {
+        ...revision,
+        id: grNoteId,
+        title: "Ελληνικά",
+        slug: "ellinika",
+        bodyMarkdown: "άλλος",
+      },
+    ],
+  });
+
+  const beforeVn = await page(controller, {
+    ...request,
+    offline: true,
+    query: "tieng",
+  });
+  const beforeGr = await page(controller, {
+    ...request,
+    offline: true,
+    query: "αλλος",
+  });
+  expect(beforeVn.hits).toEqual([]);
+  expect(beforeGr.hits).toEqual([]);
+
+  store.enqueueSyncOp(
+    {
+      kind: "note.upsert",
+      noteId: vnNoteId,
+      title: "Tiếng Việt",
+      slug: "tieng-viet",
+      bodyMarkdown: "Tiếng",
+      clientOpId: "noop-vn-edit",
+    },
+    { spaceId },
+  );
+  store.enqueueSyncOp(
+    {
+      kind: "note.upsert",
+      noteId: grNoteId,
+      title: "Ελληνικά",
+      slug: "ellinika",
+      bodyMarkdown: "άλλος",
+      clientOpId: "noop-gr-edit",
+    },
+    { spaceId },
+  );
+
+  for (const offline of [true, false]) {
+    const afterVn = await page(controller, {
+      ...request,
+      offline,
+      query: "tieng",
+    });
+    const afterGr = await page(controller, {
+      ...request,
+      offline,
+      query: "αλλος",
+    });
+    expect(afterVn.hits).toEqual([]);
+    expect(afterGr.hits).toEqual([]);
+
+    const exactVn = await page(controller, {
+      ...request,
+      offline,
+      query: "tiếng",
+    });
+    const exactGr = await page(controller, {
+      ...request,
+      offline,
+      query: "άλλος",
+    });
+    expect(exactVn.hits.map((hit) => hit.id)).toEqual([vnNoteId]);
+    expect(exactGr.hits.map((hit) => hit.id)).toEqual([grNoteId]);
+  }
+  store.close();
+});

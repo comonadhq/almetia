@@ -280,21 +280,6 @@ function extractSearchTokens(text: string): readonly string[] {
   return raw.map(normalizeSearchToken);
 }
 
-function matchesSearchTokens(
-  queryTokens: readonly string[],
-  fields: readonly (string | null)[],
-): boolean {
-  if (queryTokens.length === 0) return false;
-  const fieldTokens = new Set<string>();
-  for (const value of fields) {
-    if (value === null) continue;
-    for (const token of extractSearchTokens(value)) {
-      fieldTokens.add(token);
-    }
-  }
-  return queryTokens.every((token) => fieldTokens.has(token));
-}
-
 function extractPendingBodySnippet(
   bodyText: string | null,
   queryTokens: readonly string[],
@@ -376,11 +361,19 @@ function overlayFor(
       }
     }
   }
-  const pending: PendingHit[] = [];
+  const pendingCandidates: {
+    readonly hit: PendingHit;
+    readonly searchText: string;
+  }[] = [];
   const replaced = new Set<string>();
   const queryTokens = extractSearchTokens(input.query);
   function add(hit: PendingHit, fields: (string | null)[]) {
-    if (matchesSearchTokens(queryTokens, fields)) pending.push(hit);
+    const searchText = fields
+      .filter((value): value is string => value !== null && value.length > 0)
+      .join(" ");
+    if (searchText.length > 0) {
+      pendingCandidates.push({ hit, searchText });
+    }
   }
   if (
     ops.some((op) => op.kind.startsWith("highlight.")) ||
@@ -439,7 +432,7 @@ function overlayFor(
           isLocalDraft: n.noteId === null,
           anchor: null,
         },
-        [n.title, n.bodyMarkdown, n.slug],
+        [n.title, n.bodyMarkdown],
       );
     }
   }
@@ -452,13 +445,19 @@ function overlayFor(
           ? null
           : projectMarkdownToReaderText(snapshot.markdown_content).plainText;
       const metadataFields = [doc.title, doc.author, doc.canonical_url];
+      const metadataText = metadataFields
+        .filter((value): value is string => value !== null && value.length > 0)
+        .join(" ");
+      const metadataMatched =
+        metadataText.length > 0 &&
+        store.matchLocalSearchTexts(input.query, [metadataText]).has(0);
       add(
         {
           kind: "document",
           id,
           documentId: id,
           title: doc.title,
-          snippet: matchesSearchTokens(queryTokens, metadataFields)
+          snippet: metadataMatched
             ? (doc.author ?? "")
             : extractPendingBodySnippet(
                 bodyText,
@@ -471,6 +470,18 @@ function overlayFor(
         },
         [...metadataFields, bodyText],
       );
+    }
+  }
+  const matchedPendingIndices = store.matchLocalSearchTexts(
+    input.query,
+    pendingCandidates.map((entry) => entry.searchText),
+  );
+  const pending: PendingHit[] = [];
+  for (let index = 0; index < pendingCandidates.length; index += 1) {
+    if (!matchedPendingIndices.has(index)) continue;
+    const entry = pendingCandidates[index];
+    if (entry !== undefined) {
+      pending.push(entry.hit);
     }
   }
 

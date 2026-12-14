@@ -29,6 +29,7 @@ import {
 import {
   type LocalLibrarySearchHit,
   type LocalLibrarySearchParams,
+  matchLocalSearchTexts,
   refreshSearchIndexInTx,
   searchLocalLibrary,
 } from "./search-index";
@@ -828,6 +829,10 @@ export interface LocalSpaceStore {
   readonly searchLocalLibrary: (
     params: LocalLibrarySearchParams,
   ) => readonly LocalLibrarySearchHit[];
+  readonly matchLocalSearchTexts: (
+    query: string,
+    candidates: readonly string[],
+  ) => ReadonlySet<number>;
   readonly rebuildSearchIndex: () => void;
   readonly searchLocalSpace: (
     query: string,
@@ -3654,6 +3659,9 @@ export function createLocalSpaceStore(
     applyDelta,
     searchLocalLibrary(params) {
       return searchLocalLibrary(driver, params);
+    },
+    matchLocalSearchTexts(query, candidates) {
+      return matchLocalSearchTexts(driver, query, candidates);
     },
     rebuildSearchIndex() {
       driver.transaction(rebuildSearchIndexInTx);

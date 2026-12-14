@@ -151,17 +151,61 @@ function safeSnippet(text: string, matches: ReadonlySet<string>): string {
     .join("");
 }
 
+function buildLocalFtsMatchQuery(query: string): {
+  readonly terms: readonly string[];
+  readonly match: string;
+} | null {
+  const terms =
+    query.match(tokenPattern)?.filter((term) => /[\p{L}\p{N}]/u.test(term)) ??
+    [];
+  if (terms.length === 0) return null;
+  return {
+    terms,
+    match: terms.map((term) => `"${term}"`).join(" AND "),
+  };
+}
+
+export function matchLocalSearchTexts(
+  driver: SqliteDriver,
+  query: string,
+  candidates: readonly string[],
+): ReadonlySet<number> {
+  if (candidates.length === 0) return new Set();
+  const built = buildLocalFtsMatchQuery(query);
+  if (built === null) return new Set();
+  driver.exec(
+    `create virtual table if not exists temp.library_search_probe_fts using fts5(
+      search_text, tokenize = "unicode61 tokenchars '%_'"
+    )`,
+  );
+  return driver.transaction(() => {
+    driver.run("delete from temp.library_search_probe_fts");
+    for (let index = 0; index < candidates.length; index += 1) {
+      driver.run(
+        "insert into temp.library_search_probe_fts(rowid, search_text) values (?, ?)",
+        [index + 1, candidates[index] ?? ""],
+      );
+    }
+    const matched = new Set<number>();
+    for (const row of driver.all(
+      "select rowid from temp.library_search_probe_fts where library_search_probe_fts match ?",
+      [built.match],
+    )) {
+      matched.add(z.number().int().parse(row.rowid) - 1);
+    }
+    driver.run("delete from temp.library_search_probe_fts");
+    return matched;
+  });
+}
+
 export function searchLocalLibrary(
   driver: SqliteDriver,
   input: LocalLibrarySearchParams,
 ): readonly LocalLibrarySearchHit[] {
   const filters = SearchParamsSchema.parse(input);
-  const terms =
-    filters.query
-      .match(tokenPattern)
-      ?.filter((term) => /[\p{L}\p{N}]/u.test(term)) ?? [];
-  if (terms.length === 0) return [];
-  const match = terms.map((term) => `"${term}"`).join(" AND ");
+  const built = buildLocalFtsMatchQuery(filters.query);
+  if (built === null) return [];
+  const { terms, match } = built;
   const predicates = ["library_search_fts match ?", "f.space_id = ?"];
   const params: SqliteParam[] = [match, filters.spaceId];
   if (filters.types !== undefined) {
