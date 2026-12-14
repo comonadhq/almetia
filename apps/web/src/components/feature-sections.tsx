@@ -271,10 +271,10 @@ export function OpenDoorsSection() {
             </div>
             <div>
               <p className="text-muted-foreground">
-                # Search your Evergreen Second Brain via REST
+                # Search Documents, Highlights, and Notes via REST
               </p>
               <pre className="mt-1.5 overflow-x-auto rounded-material-base bg-background p-3 text-foreground">
-                {`curl -s "https://api.almetia.com/v1/brain/search?q=spaced+repetition" \\
+                {`curl -s "https://api.almetia.com/v1/library/search?query=spaced+repetition&types=document,highlight,note" \\
   -H "Authorization: Bearer alm_pat_..."`}
               </pre>
             </div>

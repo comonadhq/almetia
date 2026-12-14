@@ -317,10 +317,11 @@ function BrainPreview() {
           </div>
           <pre className="mt-3 overflow-x-auto leading-relaxed text-foreground">
             {`POST https://api.almetia.com/mcp
-tool: brain_search
+tool: library_search
 args: {
   "query": "fsrs retention",
-  "brainScope": "evergreen"
+  "types": ["document", "highlight", "note"],
+  "brainStatuses": ["evergreen"]
 }`}
           </pre>
         </div>
