@@ -38,12 +38,14 @@ import { z } from "zod";
 import { LibrarySearchCursorStale, RetrievalError } from "./error";
 import {
   capBranchCandidates,
+  extractQueryPhraseClauses,
   extractQuotedPhrases,
   hasAnySlice,
   hasPositiveSearchTerms,
   LIBRARY_BRANCH_ENTITY_CAP,
   LIBRARY_EXACT_VECTOR_MAX,
   type LibraryEntityCandidate,
+  type LibraryPhraseClause,
   type LibrarySlicePlan,
   pageLibraryEntities,
   planLibrarySlices,
@@ -122,6 +124,7 @@ export interface PreparedSearch {
   readonly scopeList: readonly ApiScope[];
   readonly query: string;
   readonly phrases: readonly string[];
+  readonly phraseClauses: readonly LibraryPhraseClause[];
   readonly hasPositiveTerms: boolean;
   readonly requestedMode: LibrarySearchMode;
   readonly effectiveMode: LibrarySearchMode;
@@ -172,6 +175,7 @@ export interface LibrarySliceContext {
   readonly projectIds: readonly string[] | null;
   readonly query: string;
   readonly phrases: readonly string[];
+  readonly phraseClauses?: readonly LibraryPhraseClause[];
 }
 
 export interface LibraryVectorSource {
@@ -323,6 +327,7 @@ export function prepareQuery(
       phrases: extractQuotedPhrases(query).filter((phrase) =>
         /[\p{L}\p{N}]/u.test(phrase),
       ),
+      phraseClauses: extractQueryPhraseClauses(query),
       hasPositiveTerms,
       requestedMode,
       effectiveMode,
@@ -363,8 +368,12 @@ function nullableText(value: string | null): SQL {
   return value === null ? sql`null::text` : sql`${value}::text`;
 }
 
+function clauseTsQuery(query: string): SQL {
+  return sql`websearch_to_tsquery('english', ${query})`;
+}
+
 function tsQuery(ctx: LibrarySliceContext): SQL {
-  return sql`websearch_to_tsquery('english', ${ctx.query})`;
+  return clauseTsQuery(ctx.query);
 }
 
 function normalizedText(expr: SQL): SQL {
@@ -379,25 +388,44 @@ function phraseFound(fields: readonly SQL[], phrase: string): SQL {
   )})`;
 }
 
-function phrasesInFields(
-  ctx: LibrarySliceContext,
+function allPhrasesInFields(
+  phrases: readonly string[],
   fields: readonly SQL[],
 ): SQL {
-  if (ctx.phrases.length === 0 || fields.length === 0) return sql`true`;
-  return sql.join(
-    ctx.phrases.map((phrase) => phraseFound(fields, phrase)),
+  if (phrases.length === 0 || fields.length === 0) return sql`true`;
+  return sql`(${sql.join(
+    phrases.map((phrase) => phraseFound(fields, phrase)),
     sql` and `,
-  );
+  )})`;
 }
 
-function phrasesInChunkGroup(ctx: LibrarySliceContext): SQL {
-  if (ctx.phrases.length === 0) return sql`true`;
-  return sql.join(
-    ctx.phrases.map(
+function allPhrasesInChunkGroup(phrases: readonly string[]): SQL {
+  if (phrases.length === 0) return sql`true`;
+  return sql`(${sql.join(
+    phrases.map(
       (phrase) => sql`bool_or(${phraseFound([sql`c.content`], phrase)})`,
     ),
     sql` and `,
-  );
+  )})`;
+}
+
+function verifyClausePredicates(
+  ctx: LibrarySliceContext,
+  forSingle: (phrases: readonly string[]) => SQL,
+  forClause: (clause: LibraryPhraseClause, clauseQ: SQL) => SQL,
+): SQL {
+  const clauses = ctx.phraseClauses ?? extractQueryPhraseClauses(ctx.query);
+  if (!clauses.some((clause) => clause.phrases.length > 0)) {
+    return sql`true`;
+  }
+  if (clauses.length === 1) {
+    const only = clauses[0];
+    return only === undefined ? sql`true` : forSingle(only.phrases);
+  }
+  return sql`(${sql.join(
+    clauses.map((clause) => forClause(clause, clauseTsQuery(clause.query))),
+    sql` or `,
+  )})`;
 }
 
 function documentStatus(ctx: LibrarySliceContext): SQL {
@@ -543,6 +571,7 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
   const q = tsQuery(ctx);
   const branches: SQL[] = [];
   if (ctx.plan.docTitle) {
+    const titleFields = [sql`d.title`, sql`d.author`];
     branches.push(sql`
       select 'doc_title'::text as branch, 'document'::text as kind, d.id as id,
         ts_rank_cd(d.title_tsv, ${q})::float8 as score,
@@ -550,7 +579,12 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       from public.documents d
       where ${documentTitleWhere(ctx)}
         and d.title_tsv @@ ${q}
-        and ${phrasesInFields(ctx, [sql`d.title`, sql`d.author`])}`);
+        and ${verifyClausePredicates(
+          ctx,
+          (phrases) => allPhrasesInFields(phrases, titleFields),
+          (clause, clauseQ) =>
+            sql`(d.title_tsv @@ ${clauseQ} and ${allPhrasesInFields(clause.phrases, titleFields)})`,
+        )}`);
   }
   if (ctx.plan.docBody) {
     const latestSnapshot = sql`(
@@ -568,17 +602,24 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       where ${documentBodyWhere(ctx)}
         and c.tsv @@ ${q}
       group by c.document_id
-      having ${phrasesInFields(ctx, [latestSnapshot])}`);
+      having ${verifyClausePredicates(
+        ctx,
+        (phrases) => allPhrasesInFields(phrases, [latestSnapshot]),
+        (clause, clauseQ) =>
+          sql`(bool_or(c.tsv @@ ${clauseQ}) and ${allPhrasesInFields(clause.phrases, [latestSnapshot])})`,
+      )}`);
   }
   if (ctx.plan.highlight === "highlights") {
     const parentTitle = canReadParentTitles(ctx);
-    const titleMatch = parentTitle
-      ? sql`(d.id is not null and d.deleted_at is null and d.title_tsv @@ ${q})`
-      : sql`false`;
+    const parentTitleMatch = (querySql: SQL) =>
+      parentTitle
+        ? sql`(d.id is not null and d.deleted_at is null and d.title_tsv @@ ${querySql})`
+        : sql`false`;
+    const titleMatch = parentTitleMatch(q);
     const titleScore = parentTitle
       ? sql`case when ${titleMatch} then ts_rank_cd(d.title_tsv, ${q}) end`
       : sql`null::real`;
-    const fields = [
+    const highlightFieldsFor = (matchSql: SQL): readonly SQL[] => [
       sql`h.text`,
       sql`h.note`,
       sql`h.chapter`,
@@ -586,8 +627,8 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       sql`h.attributed_to`,
       ...(parentTitle
         ? [
-            sql`case when ${titleMatch} then d.title end`,
-            sql`case when ${titleMatch} then d.author end`,
+            sql`case when ${matchSql} then d.title end`,
+            sql`case when ${matchSql} then d.author end`,
           ]
         : []),
     ];
@@ -605,7 +646,15 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       from ${highlightRowsFrom(ctx)}
       where ${highlightRowWhere(ctx)}
         and (h.search_tsv @@ ${q} or ${titleMatch})
-        and ${phrasesInFields(ctx, fields)}`);
+        and ${verifyClausePredicates(
+          ctx,
+          (phrases) =>
+            allPhrasesInFields(phrases, highlightFieldsFor(titleMatch)),
+          (clause, clauseQ) => {
+            const clauseTitleMatch = parentTitleMatch(clauseQ);
+            return sql`((h.search_tsv @@ ${clauseQ} or ${clauseTitleMatch}) and ${allPhrasesInFields(clause.phrases, highlightFieldsFor(clauseTitleMatch))})`;
+          },
+        )}`);
   }
   if (ctx.plan.highlight === "chunks") {
     branches.push(sql`
@@ -617,9 +666,15 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       where ${highlightChunkWhere(ctx)}
         and c.tsv @@ ${q}
       group by c.highlight_id
-      having ${phrasesInChunkGroup(ctx)}`);
+      having ${verifyClausePredicates(
+        ctx,
+        (phrases) => allPhrasesInChunkGroup(phrases),
+        (clause, clauseQ) =>
+          sql`(bool_or(c.tsv @@ ${clauseQ}) and ${allPhrasesInChunkGroup(clause.phrases)})`,
+      )}`);
   }
   if (ctx.plan.note) {
+    const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
     branches.push(sql`
       select 'note'::text as branch, 'note'::text as kind, n.id as id,
         ts_rank_cd(n.search_tsv, ${q})::float8 as score,
@@ -627,7 +682,12 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       from public.notes n
       where ${noteWhere(ctx, "n")}
         and n.search_tsv @@ ${q}
-        and ${phrasesInFields(ctx, [sql`n.title`, sql`n.slug`, sql`n.body_markdown`])}`);
+        and ${verifyClausePredicates(
+          ctx,
+          (phrases) => allPhrasesInFields(phrases, noteFields),
+          (clause, clauseQ) =>
+            sql`(n.search_tsv @@ ${clauseQ} and ${allPhrasesInFields(clause.phrases, noteFields)})`,
+        )}`);
   }
   return branches;
 }
@@ -928,6 +988,7 @@ function sliceContext(
     projectIds,
     query: prepared.query,
     phrases: prepared.phrases,
+    phraseClauses: prepared.phraseClauses,
   };
 }
 

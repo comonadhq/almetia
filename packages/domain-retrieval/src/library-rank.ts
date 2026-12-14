@@ -111,6 +111,48 @@ function normalizePhrase(text: string): string {
   return text.trim().split(/\s+/).join(" ");
 }
 
+export interface LibraryPhraseClause {
+  readonly query: string;
+  readonly phrases: readonly string[];
+}
+
+function formatQueryToken(token: QueryToken): string {
+  const prefix = token.negated ? "-" : "";
+  return token.quoted ? `${prefix}"${token.text}"` : `${prefix}${token.text}`;
+}
+
+function isOrOperator(token: QueryToken): boolean {
+  return !token.quoted && !token.negated && token.text.toLowerCase() === "or";
+}
+
+export function extractQueryPhraseClauses(
+  query: string,
+): readonly LibraryPhraseClause[] {
+  const clauses: LibraryPhraseClause[] = [];
+  let current: QueryToken[] = [];
+  const flush = () => {
+    if (current.length === 0) return;
+    const phrases = current
+      .filter((token) => token.quoted && !token.negated)
+      .map((token) => normalizePhrase(token.text))
+      .filter((phrase) => /[\p{L}\p{N}]/u.test(phrase));
+    clauses.push({
+      query: current.map(formatQueryToken).join(" "),
+      phrases,
+    });
+    current = [];
+  };
+  for (const token of tokenizeQuery(query)) {
+    if (isOrOperator(token)) {
+      flush();
+    } else {
+      current.push(token);
+    }
+  }
+  flush();
+  return clauses;
+}
+
 export function extractQuotedPhrases(query: string): readonly string[] {
   return tokenizeQuery(query)
     .filter((token) => token.quoted && !token.negated)

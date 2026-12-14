@@ -30,6 +30,7 @@ import {
 } from "./library-pipeline";
 import {
   capBranchCandidates,
+  extractQueryPhraseClauses,
   extractQuotedPhrases,
   hasPositiveSearchTerms,
   type LibraryEntityCandidate,
@@ -549,6 +550,28 @@ describe("library-rank pure ranking", () => {
       ),
     ).toEqual(["silver lantern", "spaced out"]);
     expect(extractQuotedPhrases('""')).toEqual([]);
+    expect(
+      extractQueryPhraseClauses(
+        '"spaced repetition" "memory palace" OR "active recall" or palace',
+      ),
+    ).toEqual([
+      {
+        query: '"spaced repetition" "memory palace"',
+        phrases: ["spaced repetition", "memory palace"],
+      },
+      { query: '"active recall"', phrases: ["active recall"] },
+      { query: "palace", phrases: [] },
+    ]);
+    expect(
+      extractQueryPhraseClauses(
+        'OR "spaced repetition" -OR "active recall" "or" OR',
+      ),
+    ).toEqual([
+      {
+        query: '"spaced repetition" -OR "active recall" "or"',
+        phrases: ["spaced repetition", "active recall", "or"],
+      },
+    ]);
   });
 
   test("detects positive search terms before any embedding call", () => {
@@ -1589,6 +1612,80 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       mode: "lexical",
     });
     expect(idsOf(lexicalPhrase, "document")).toEqual([ids.crossChunk]);
+  });
+
+  test("quoted phrases preserve OR semantics across documents, highlights, brain-only chunks, notes, and mixed unquoted clauses", async () => {
+    const orTitleDoc = await insertDocument(db, spaceId, {
+      title: "Active Recall Primer",
+    });
+    const orUnquotedDoc = await insertDocument(db, spaceId, {
+      title: "Architecture",
+    });
+    await insertSnapshot(
+      db,
+      spaceId,
+      orUnquotedDoc,
+      "A bright palace overlooks the bay",
+    );
+    await insertChunk(db, spaceId, {
+      documentId: orUnquotedDoc,
+      content: "A bright palace overlooks the bay",
+    });
+    const orHighlight = await insertHighlight(db, spaceId, {
+      documentId: orUnquotedDoc,
+      text: "Daily spaced repetition builds retention",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: orUnquotedDoc,
+      highlightId: orHighlight,
+      content: "Daily spaced repetition builds retention",
+    });
+    const orNote = await insertNote(
+      db,
+      spaceId,
+      "Study note",
+      "study-note",
+      "Use active recall every morning",
+    );
+
+    for (const mode of MODES) {
+      const eitherPhrase = await searchOk(db, {
+        ...request('"silver lantern harbor" OR "active recall"'),
+        mode,
+      });
+      expect(idsOf(eitherPhrase, "document")).toEqual(
+        [ids.crossChunk, orTitleDoc].sort(),
+      );
+      expect(idsOf(eitherPhrase, "note")).toEqual([orNote]);
+
+      const mixed = await searchOk(db, {
+        ...request('"silver lantern harbor" OR palace'),
+        mode,
+      });
+      expect(idsOf(mixed, "document")).toEqual(
+        [ids.crossChunk, orUnquotedDoc].sort(),
+      );
+
+      const andOr = await searchOk(db, {
+        ...request(
+          '"silver lantern harbor" "memory palace" OR "active recall"',
+        ),
+        mode,
+      });
+      expect(idsOf(andOr, "document")).toEqual([orTitleDoc]);
+      expect(idsOf(andOr, "note")).toEqual([orNote]);
+    }
+
+    const brainOnly = await searchOk(db, {
+      userId,
+      spaceId,
+      scopes: ["brain:read"],
+      query: '"spaced repetition" OR "active recall"',
+      mode: "lexical",
+      limit: 50,
+    });
+    expect(idsOf(brainOnly, "highlight")).toEqual([orHighlight]);
+    expect(idsOf(brainOnly, "note")).toEqual([orNote]);
   });
 });
 
