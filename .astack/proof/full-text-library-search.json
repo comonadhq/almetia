@@ -24,10 +24,6 @@
       "obligation": "LIB-SEARCH-PARITY-1"
     },
     {
-      "path": "docs/plans/full-text-library-search.md",
-      "obligation": "LIB-SEARCH-PARITY-1"
-    },
-    {
       "path": "packages/supabase/supabase/schemas/04_sources_documents.sql",
       "obligation": "LIB-SEARCH-DB-1"
     },
