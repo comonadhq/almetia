@@ -2611,18 +2611,23 @@ export function createLocalSpaceStore(
     );
   }
 
-  function previousMediaPath(
+  const MediaStorageStateRowSchema = z.object({
+    storage_root: z.string(),
+    local_path: z.string().nullable(),
+    evicted_at: z.string().nullable(),
+  });
+
+  function readMediaStorageState(
     documentId: string,
     mediaId: string,
-  ): string | null {
+  ): z.infer<typeof MediaStorageStateRowSchema> | null {
     const [row] = driver.all(
-      `select local_path from document_media_cache
-      where document_id=? and media_id=? and evicted_at is null and local_path is not null`,
+      `select storage_root, local_path, evicted_at
+       from document_media_cache
+       where document_id = ? and media_id = ?`,
       [documentId, mediaId],
     );
-    return row === undefined
-      ? null
-      : PendingMediaDeleteRowSchema.parse(row).local_path;
+    return row === undefined ? null : MediaStorageStateRowSchema.parse(row);
   }
 
   function reconcileMediaPathsInTx(
@@ -2644,8 +2649,21 @@ export function createLocalSpaceStore(
     const media = UpdateDocumentMediaPathInputSchema.parse(input);
     const nowIso = media.nowIso ?? new Date().toISOString();
     return driver.transaction(() => {
-      const previous = previousMediaPath(media.documentId, media.mediaId);
-      if (previous === null) return false;
+      const existing = readMediaStorageState(media.documentId, media.mediaId);
+      const previous =
+        existing !== null &&
+        existing.evicted_at === null &&
+        existing.local_path !== null
+          ? existing.local_path
+          : null;
+      if (previous === null || existing === null) return false;
+      if (
+        media.storageRoot !== "document" &&
+        (existing.storage_root === "document" ||
+          isDocumentPinnedOffline(media.documentId))
+      ) {
+        return false;
+      }
       driver.run(
         `update document_media_cache set local_path=?,storage_root=?,byte_size=coalesce(?,byte_size),last_accessed_at=?
         where document_id=? and media_id=?`,
@@ -2677,7 +2695,36 @@ export function createLocalSpaceStore(
     const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
     const accessedAt = options?.nowIso ?? new Date().toISOString();
     return driver.transaction(() => {
-      const previousPath = previousMediaPath(media.documentId, media.mediaId);
+      const existing = readMediaStorageState(media.documentId, media.mediaId);
+      const previousPath =
+        existing !== null &&
+        existing.evicted_at === null &&
+        existing.local_path !== null
+          ? existing.local_path
+          : null;
+      const incomingRoot = media.storageRoot ?? "cache";
+      if (incomingRoot !== "document") {
+        const existingIsLiveDurable =
+          existing !== null &&
+          previousPath !== null &&
+          existing.storage_root === "document";
+        const wouldDowngradeDurable =
+          existingIsLiveDurable &&
+          (previousPath !== media.localPath || media.storageRoot === "cache");
+        if (
+          wouldDowngradeDurable ||
+          (media.storageRoot === "cache" &&
+            isDocumentPinnedOffline(media.documentId))
+        ) {
+          return {
+            evictedDocumentIds: [],
+            evictedMediaPaths: listPendingMediaDeletes(),
+            freedBytes: 0,
+            remainingBytes: readTotalSnapshotBytes(),
+            autoCachePaused: isSnapshotAutoCachePaused(),
+          };
+        }
+      }
       driver.run(
         `insert into document_media_cache (
           document_id, media_id, space_id, local_path, storage_root, mime_type,

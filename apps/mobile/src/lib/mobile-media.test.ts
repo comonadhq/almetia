@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   buildAttachmentOffsetMap,
   projectMarkdownToReaderText,
@@ -15,8 +18,8 @@ import {
   computeAspectPlaceholderHeight,
   drainPendingMediaDeletes,
   ensureDocumentMediaCached,
-  migratePinnedDocumentMedia,
   type MobileMediaFileBackend,
+  migratePinnedDocumentMedia,
   purgeLocalMediaCache,
   recoverMediaStorageOnStartup,
   resolveVerifiedCachedMediaUri,
@@ -2163,5 +2166,186 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
     expect(result.ok).toBe(true);
     expect([...(files.get(docPath) ?? [])]).toEqual([1, 2, 3, 4]);
     store.close();
+  });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] rejects a late cache-root write after another runtime pinned and stored durable media", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r4-late-cache-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const driverC = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    const storeC = createLocalSpaceStore(driverC);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeC.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const md = `Two figures.\n\n![One](almetia-media:${MEDIA_1})\n\n![Two](almetia-media:${MEDIA_2})`;
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Late cache write race doc",
+            author: null,
+            canonicalUrl: "https://example.com/late-cache-write",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000999",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-late-cache-write",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath1 = `file:///cache/almetia-media/${SPACE_A}/${HASH_1}.png`;
+      const docPath1 = `file:///document/almetia-media/${SPACE_A}/${HASH_1}.png`;
+      const docPath2 = `file:///document/almetia-media/${SPACE_A}/${HASH_2}.png`;
+      const cachePath2 = `file:///cache/almetia-media/${SPACE_A}/${HASH_2}.png`;
+      files.set(cachePath1, new Uint8Array([1, 2, 3, 4]));
+      files.set(cachePath2, new Uint8Array([5, 6, 7, 8]));
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath1,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: 4,
+        },
+        { nowIso: NOW_ISO },
+      );
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array([5, 6, 7, 8]));
+        },
+        copyFileVerified: async (sourcePath, targetPath) => {
+          const src = files.get(sourcePath);
+          if (src === undefined) {
+            throw new Error("missing source");
+          }
+          files.set(targetPath, new Uint8Array(src));
+          return { byteSize: src.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const fetchFn = async (url: string) => {
+        if (url.includes("/v1/media/resolve")) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_2,
+                  url: "https://media.example.com/2.png",
+                  mimeType: "image/png",
+                  byteSize: 4,
+                  width: 100,
+                  height: 100,
+                  contentHash: HASH_2,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const pinResult = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-b",
+        fetchFn,
+        getStore: () => storeB,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      expect(pinResult.ok).toBe(true);
+      if (pinResult.ok) {
+        expect(pinResult.value.offlineReady).toBe(true);
+      }
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_2,
+          spaceId: SPACE_A,
+          localPath: cachePath2,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: 4,
+        },
+        { nowIso: NOW_ISO },
+      );
+
+      expect(storeC.isDocumentPinnedOffline(DOC_OLD)).toBe(true);
+      expect(
+        storeC.listDocumentMedia(DOC_OLD).map((row) => row.storage_root),
+      ).toEqual(["document", "document"]);
+      expect(
+        storeC.listDocumentMedia(DOC_OLD).map((row) => row.local_path),
+      ).toEqual([docPath1, docPath2]);
+      expect(storeC.listPendingMediaDeletes()).toEqual([]);
+
+      await drainPendingMediaDeletes(storeA, backend);
+      expect(files.has(docPath1)).toBe(true);
+      expect(files.has(docPath2)).toBe(true);
+    } finally {
+      storeC.close();
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -224,16 +224,20 @@ export async function drainPendingMediaDeletes(
     return [];
   }
   const removed: string[] = [];
+  const skippedLive: string[] = [];
   for (const path of pending) {
+    if (store.hasLiveMediaPathReference(path)) {
+      skippedLive.push(path);
+      continue;
+    }
     try {
       await fileBackend.deleteFileIfExists(path);
       removed.push(path);
-    } catch {
-      continue;
-    }
+    } catch {}
   }
-  if (removed.length > 0) {
-    store.acknowledgeMediaDeletes(removed);
+  const acknowledged = [...removed, ...skippedLive];
+  if (acknowledged.length > 0) {
+    store.acknowledgeMediaDeletes(acknowledged);
   }
   return removed;
 }
@@ -600,10 +604,11 @@ export async function ensureDocumentMediaCached(
                   finalRoot = "document";
                   finalPath = documentPath;
                 }
+                const normalizedMediaId = item.mediaId.toLowerCase();
                 options.getStore().upsertDocumentMediaCache(
                   {
                     documentId: options.documentId,
-                    mediaId: item.mediaId.toLowerCase(),
+                    mediaId: normalizedMediaId,
                     spaceId: options.spaceId,
                     localPath: finalPath,
                     storageRoot: finalRoot,
@@ -614,8 +619,16 @@ export async function ensureDocumentMediaCached(
                   },
                   { nowIso, pinDocument: true },
                 );
+                const storedRow = options
+                  .getStore()
+                  .listDocumentMedia(options.documentId)
+                  .find((row) => row.media_id === normalizedMediaId);
+                const downloadPathStoredForDocument =
+                  storedRow !== undefined &&
+                  storedRow.evicted_at === null &&
+                  storedRow.local_path === downloadPath;
                 if (
-                  finalPath !== downloadPath &&
+                  !downloadPathStoredForDocument &&
                   lease !== null &&
                   !lease.hasOtherOwners() &&
                   !options.getStore().hasLiveMediaPathReference(downloadPath)
