@@ -776,4 +776,92 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
     expect(tailAfterBody).toBeDefined();
     expect(tailAfterBody?.embedding).not.toBeNull();
   });
+
+  test("allows agent updates on heading-heavy Notes that produce more than 500 chunks", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const headingBody = Array.from(
+      { length: 505 },
+      (_, idx) => `# Section ${idx}\n\nShort body ${idx} ${uniq}`,
+    ).join("\n\n");
+    expect(headingBody.length).toBeLessThan(200_000);
+
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createNote(tx, spaceA, {
+          title: `Heading Heavy ${uniq}`,
+          slug: `heading-heavy-${uniq}`,
+          bodyMarkdown: headingBody,
+        }),
+    );
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") return;
+    const noteId = created.value.note.id;
+
+    const projectId = randomUUID();
+    const tokenId = randomUUID();
+    const grantId = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(projects).values({
+          id: projectId,
+          spaceId: spaceA,
+          name: `Heading Project ${uniq}`,
+        });
+        await tx.insert(projectItems).values({
+          spaceId: spaceA,
+          projectId,
+          noteId,
+        });
+      },
+    );
+    await spaceDb.client`
+      insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${tokenId}, ${spaceA}, ${`heading-note-${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, ${["brain:read", "brain:write"]})
+    `;
+    await spaceDb.client`
+      insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+      values (${grantId}, ${spaceA}, ${tokenId}, ${`heading-note-${uniq}`}, ${["brain:read", "brain:write"]}, now() + interval '1 day')
+    `;
+    await spaceDb.client`
+      insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (${spaceA}, ${grantId}, ${projectId})
+    `;
+
+    const renamed = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: noteId,
+          title: `Heading Heavy Renamed ${uniq}`,
+        }),
+    );
+    expect(renamed.kind).toBe("ok");
+
+    const active = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ content: chunks.content, embedding: chunks.embedding })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(active.length).toBeGreaterThan(500);
+    const tail = active.find((row) =>
+      row.content.includes(`Short body 504 ${uniq}`),
+    );
+    expect(tail).toBeDefined();
+    expect(tail?.embedding).not.toBeNull();
+  });
 });

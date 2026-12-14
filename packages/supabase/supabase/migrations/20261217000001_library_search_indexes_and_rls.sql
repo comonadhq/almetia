@@ -408,7 +408,7 @@ begin
     raise exception 'chunk_items must be a JSON array' using errcode = '22023';
   end if;
   v_count := jsonb_array_length(chunk_items);
-  if v_count < 1 or v_count > 500 then
+  if v_count < 1 or v_count > 50000 then
     raise exception 'chunk_items length out of range' using errcode = '22023';
   end if;
   if exists (
