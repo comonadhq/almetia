@@ -862,6 +862,10 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       sql`h.attributed_to`,
     ];
     const parentTitleFields = [sql`d.title`, sql`d.author`];
+    const parentTitleSliceForClause = (clause: LibraryPhraseClause): SQL =>
+      !parentTitle
+        ? sql`false`
+        : sql`(${parentTitleMatchClause(clause)} and ${allPhrasesInFields(clause.phrases, parentTitleFields)})`;
     const hlNegForClause = (clause: LibraryPhraseClause): SQL => {
       if (clause.negatedTerms.length === 0) return sql`true`;
       const ownNeg = negatedChecks(clause.negatedTerms, (neg) => {
@@ -891,11 +895,11 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       : !hasNegatedPhrase && ctx.phrases.length === 0
         ? titlePrefilter
         : clauses.length === 1 && clauses[0] !== undefined
-          ? sql`(${parentTitleMatchClause(clauses[0])} and ${allPhrasesInFields(clauses[0].phrases, parentTitleFields)})`
+          ? parentTitleSliceForClause(clauses[0])
           : sql`(${sql.join(
               clauses.map(
                 (clause) =>
-                  sql`(${parentTitleMatchClause(clause)} and ${allPhrasesInFields(clause.phrases, parentTitleFields)} and ${hlNegForClause(clause)})`,
+                  sql`(${parentTitleSliceForClause(clause)} and ${hlNegForClause(clause)})`,
               ),
               sql` or `,
             )})`;
@@ -922,7 +926,7 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
           (clause) =>
             sql`((${ownSliceMatch} or ${titleSliceMatch}) and ${hlNegForClause(clause)})`,
           (clause) =>
-            sql`(((${tsvMatchesClause(sql`h.search_tsv`, clause)} and ${allPhrasesInFields(clause.phrases, hlOwnFields)}) or (${parentTitleMatchClause(clause)} and ${allPhrasesInFields(clause.phrases, parentTitleFields)})) and ${hlNegForClause(clause)})`,
+            sql`(((${tsvMatchesClause(sql`h.search_tsv`, clause)} and ${allPhrasesInFields(clause.phrases, hlOwnFields)}) or ${parentTitleSliceForClause(clause)}) and ${hlNegForClause(clause)})`,
         )}`);
   }
   if (ctx.plan.highlight === "chunks") {

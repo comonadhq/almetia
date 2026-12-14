@@ -3475,6 +3475,36 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
         expect(idsOf(posSyntheticWord, "highlight")).toEqual([
           literalWithNoteHl,
         ]);
+
+        for (const mode of MODES) {
+          const phraseOrTerm = await runQuery(
+            '"edgealpha note edgebeta" OR edgegamma',
+            mode,
+          );
+          expect(idsOf(phraseOrTerm, "highlight")).toEqual(
+            [literalNoNoteHl, literalWithNoteHl, plainWithNoteHl].sort(),
+          );
+
+          const termOrPhrase = await runQuery(
+            'zebrafishmissing OR "edgegamma note edgedelta"',
+            mode,
+          );
+          expect(idsOf(termOrPhrase, "highlight")).toEqual([literalWithNoteHl]);
+
+          const phraseOrNegated = await runQuery(
+            '"edgealpha note edgebeta" OR -edgeeps',
+            mode,
+          );
+          expect(idsOf(phraseOrNegated, "highlight")).toContain(
+            literalNoNoteHl,
+          );
+          expect(idsOf(phraseOrNegated, "highlight")).not.toContain(
+            literalWithNoteHl,
+          );
+          expect(idsOf(phraseOrNegated, "highlight")).not.toContain(
+            plainWithNoteHl,
+          );
+        }
       }
     } finally {
       await db.client`delete from public.agent_grants where id in (${hlReadGrant}::uuid, ${brainReadGrant}::uuid)`;
