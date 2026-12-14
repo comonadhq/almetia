@@ -2031,11 +2031,11 @@ function decodeHeadlineOutput(rendered: string, hasPrefix: boolean): string {
   return escapeSnippetHtml(stripped)
     .replaceAll(LT_SENTINEL, "&lt;")
     .replaceAll(GT_SENTINEL, "&gt;")
+    .replaceAll(MARK_START_SENTINEL, "<mark>")
+    .replaceAll(MARK_STOP_SENTINEL, "</mark>")
     .replace(/\uE000([\uE010-\uE014])/g, (_match, code: string) =>
       String.fromCharCode(0xe000 + (code.charCodeAt(0) - 0xe010)),
-    )
-    .replaceAll(MARK_START_SENTINEL, "<mark>")
-    .replaceAll(MARK_STOP_SENTINEL, "</mark>");
+    );
 }
 
 function excerpt(text: string): string {

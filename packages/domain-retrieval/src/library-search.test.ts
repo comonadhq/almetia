@@ -2688,6 +2688,24 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     expect(hitById(vectorHit, tagHighlight).snippet).toBe(
       "&lt;mark&gt;raw&lt;/mark&gt; and &lt;foo&gt; tagprobe &amp; stars",
     );
+
+    const puaHighlight = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "prefix \uE003fake\uE004 and puaprobe",
+      provenance: "verified",
+    });
+    try {
+      const puaHit = await searchOk(db, {
+        ...request("puaprobe"),
+        mode: "lexical",
+        types: ["highlight"],
+      });
+      expect(hitById(puaHit, puaHighlight).snippet).toBe(
+        "prefix \uE003fake\uE004 and <mark>puaprobe</mark>",
+      );
+    } finally {
+      await db.client`delete from public.highlights where id = ${puaHighlight}::uuid`;
+    }
   });
 });
 
