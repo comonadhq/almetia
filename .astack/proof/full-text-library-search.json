@@ -68,12 +68,20 @@
       "obligation": "LIB-SEARCH-SCHEMA-1"
     },
     {
+      "path": "packages/schemas/src/notes.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
       "path": "packages/schemas/src/index.ts",
       "obligation": "LIB-SEARCH-SCHEMA-1"
     },
     {
       "path": "packages/schemas/src/search.test.ts",
       "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/domain-ai/src/service.ts",
+      "obligation": "LIB-SEARCH-UX-1"
     },
     {
       "path": "packages/ui/src/components/command.tsx",
@@ -240,6 +248,10 @@
       "obligation": "LIB-SEARCH-DATA-1"
     },
     {
+      "path": "apps/api/src/services/youtube.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
       "path": "apps/api/src/doors.test.ts",
       "obligation": "LIB-SEARCH-UX-1"
     },
@@ -266,6 +278,10 @@
     {
       "path": "apps/app/src/components/settings/agent-grant-form.tsx",
       "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
     },
     {
       "path": "apps/app/src/app/(portal)/search/page.tsx",
@@ -360,12 +376,32 @@
       "obligation": "LIB-SEARCH-SCOPE-1"
     },
     {
+      "path": "formal/b05-projects-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/b06-highlights-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/b14-share-image-links.json",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "formal/b20-mcp-client-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
       "path": "formal/library-search-contract.md",
       "obligation": "LIB-SEARCH-PARITY-1"
     },
     {
       "path": "formal/library-search-links.json",
       "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/quote-of-the-day-150-links.json",
+      "obligation": "LIB-SEARCH-DB-1"
     }
   ],
   "domain": {
@@ -587,7 +623,7 @@
     "config": "formal/LibrarySearch.cfg",
     "dependencies": [],
     "bounds": [
-      "Two Spaces (space_a, space_b), two Projects in space_a (proj_a granted, proj_c ungranted), six entities (Document, overlapping Document, unfiled Document, cross-Space Document, Highlight, Evergreen Note), six actors (two owners and four agent scope profiles), two membership epochs, two Snapshot versions, and two search modes (hybrid, lexical)."
+      "Two Spaces (space_a, space_b), two Projects in space_a (proj_a granted, proj_c ungranted), seven entities (Document, body-only Document, overlapping Document, unfiled Document, cross-Space Document, Highlight, Evergreen Note), six actors (two owners and four agent scope profiles), two membership epochs, two Snapshot versions, and two search modes (hybrid, lexical)."
     ],
     "fairness": [],
     "invariants": [

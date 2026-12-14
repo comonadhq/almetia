@@ -3,7 +3,7 @@ EXTENDS Naturals
 
 Spaces == {"space_a", "space_b"}
 Projects == {"proj_a", "proj_c"}
-Entities == {"doc_a", "doc_overlap", "doc_unfiled", "doc_b", "hl_a", "note_a"}
+Entities == {"doc_a", "doc_body_only", "doc_overlap", "doc_unfiled", "doc_b", "hl_a", "note_a"}
 Modes == {"hybrid", "lexical"}
 MaybeMode == Modes \cup {"none"}
 Actors == {
@@ -16,6 +16,7 @@ Actors == {
 }
 FilterProjects == {"all", "proj_a", "proj_c"}
 Errors == {"none", "forbidden_403", "revoked_401", "stale_400"}
+Versions == {1, 2}
 
 ActorSpace(a) == IF a = "owner_b" THEN "space_b" ELSE "space_a"
 IsAgent(a) == a \in {"agent_no_source", "agent_with_source", "agent_hl_source", "agent_source_only"}
@@ -32,7 +33,7 @@ ActorGrantedProjects(a) ==
 
 EntitySpace(e) == IF e = "doc_b" THEN "space_b" ELSE "space_a"
 EntityProjects(e) ==
-  IF e = "doc_a" \/ e = "hl_a" \/ e = "note_a" THEN {"proj_a"}
+  IF e \in {"doc_a", "doc_body_only", "hl_a", "note_a"} THEN {"proj_a"}
   ELSE IF e = "doc_overlap" THEN {"proj_a", "proj_c"}
   ELSE {}
 
@@ -60,7 +61,8 @@ EntityInScope(a, e, filterProj) ==
   /\ IF filterProj = "all" THEN TRUE ELSE filterProj \in (EntityProjects(e) \cap ActorGrantedProjects(a))
 
 EntityReadable(a, e, includeBody) ==
-  IF EntityKind(e) = "document" THEN (CanReadDocTitle(a) \/ includeBody)
+  IF e = "doc_body_only" THEN includeBody
+  ELSE IF EntityKind(e) = "document" THEN (CanReadDocTitle(a) \/ includeBody)
   ELSE IF EntityKind(e) = "highlight" THEN CanReadHighlight(a)
   ELSE CanReadNote(a)
 
@@ -73,16 +75,17 @@ VARIABLES
   revoked,
   membershipEpoch,
   snapshotVersion,
-  activeChunkVersion,
+  activeChunkVersions,
   cursorIssued,
   cursorEpoch,
   cursorMode,
   cursorActor,
   lastActor,
   lastMode,
+  lastFilter,
   lastResult,
   lastResultProjects,
-  lastReadBody,
+  lastResultChunkVersions,
   lastSucceeded,
   lastError
 
@@ -90,16 +93,17 @@ vars == <<
   revoked,
   membershipEpoch,
   snapshotVersion,
-  activeChunkVersion,
+  activeChunkVersions,
   cursorIssued,
   cursorEpoch,
   cursorMode,
   cursorActor,
   lastActor,
   lastMode,
+  lastFilter,
   lastResult,
   lastResultProjects,
-  lastReadBody,
+  lastResultChunkVersions,
   lastSucceeded,
   lastError
 >>
@@ -107,17 +111,18 @@ vars == <<
 TypeOK ==
   /\ revoked \in BOOLEAN
   /\ membershipEpoch \in {1, 2}
-  /\ snapshotVersion \in {1, 2}
-  /\ activeChunkVersion \in {1, 2}
+  /\ snapshotVersion \in Versions
+  /\ activeChunkVersions \in SUBSET Versions
   /\ cursorIssued \in BOOLEAN
   /\ cursorEpoch \in {0, 1, 2}
   /\ cursorMode \in MaybeMode
   /\ cursorActor \in Actors
   /\ lastActor \in Actors
   /\ lastMode \in Modes
+  /\ lastFilter \in FilterProjects
   /\ lastResult \in SUBSET Entities
   /\ lastResultProjects \in SUBSET Projects
-  /\ lastReadBody \in BOOLEAN
+  /\ lastResultChunkVersions \in SUBSET Versions
   /\ lastSucceeded \in BOOLEAN
   /\ lastError \in Errors
 
@@ -125,16 +130,17 @@ Init ==
   /\ revoked = FALSE
   /\ membershipEpoch = 1
   /\ snapshotVersion = 1
-  /\ activeChunkVersion = 1
+  /\ activeChunkVersions = {1}
   /\ cursorIssued = FALSE
   /\ cursorEpoch = 0
   /\ cursorMode = "none"
   /\ cursorActor = "owner_a"
   /\ lastActor = "owner_a"
   /\ lastMode = "hybrid"
+  /\ lastFilter = "all"
   /\ lastResult = {}
   /\ lastResultProjects = {}
-  /\ lastReadBody = FALSE
+  /\ lastResultChunkVersions = {}
   /\ lastSucceeded = FALSE
   /\ lastError = "none"
 
@@ -144,20 +150,21 @@ ExecuteSearch(a, m, filterProj) ==
   /\ filterProj \in FilterProjects
   /\ lastActor' = a
   /\ lastMode' = m
+  /\ lastFilter' = filterProj
   /\ IF IsAgent(a) /\ revoked THEN
        /\ lastSucceeded' = FALSE
        /\ lastError' = "revoked_401"
        /\ lastResult' = {}
        /\ lastResultProjects' = {}
-       /\ lastReadBody' = FALSE
-       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
+       /\ lastResultChunkVersions' = {}
+       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
      ELSE IF ~CanAdmit(a) \/ (filterProj /= "all" /\ ~("projects" \in ActorScopes(a))) THEN
        /\ lastSucceeded' = FALSE
        /\ lastError' = "forbidden_403"
        /\ lastResult' = {}
        /\ lastResultProjects' = {}
-       /\ lastReadBody' = FALSE
-       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
+       /\ lastResultChunkVersions' = {}
+       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
      ELSE
        LET allowSearchBody == CanReadDocBody(a)
            res == { e \in Entities : EntityInScope(a, e, filterProj) /\ EntityReadable(a, e, allowSearchBody) }
@@ -165,12 +172,12 @@ ExecuteSearch(a, m, filterProj) ==
           /\ lastError' = "none"
           /\ lastResult' = res
           /\ lastResultProjects' = VisibleProjectsFor(a, res)
-          /\ lastReadBody' = allowSearchBody
+          /\ lastResultChunkVersions' = IF allowSearchBody THEN activeChunkVersions ELSE {}
           /\ cursorIssued' = TRUE
           /\ cursorEpoch' = membershipEpoch
           /\ cursorMode' = m
           /\ cursorActor' = a
-          /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion>>
+          /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions>>
 
 PageWithCursor(a, m) ==
   /\ cursorIssued
@@ -178,27 +185,28 @@ PageWithCursor(a, m) ==
   /\ m \in Modes
   /\ lastActor' = a
   /\ lastMode' = m
+  /\ lastFilter' = "all"
   /\ IF IsAgent(a) /\ revoked THEN
        /\ lastSucceeded' = FALSE
        /\ lastError' = "revoked_401"
        /\ lastResult' = {}
        /\ lastResultProjects' = {}
-       /\ lastReadBody' = FALSE
-       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
+       /\ lastResultChunkVersions' = {}
+       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
      ELSE IF ~CanAdmit(a) THEN
        /\ lastSucceeded' = FALSE
        /\ lastError' = "forbidden_403"
        /\ lastResult' = {}
        /\ lastResultProjects' = {}
-       /\ lastReadBody' = FALSE
-       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
+       /\ lastResultChunkVersions' = {}
+       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
      ELSE IF cursorActor /= a \/ cursorEpoch /= membershipEpoch \/ cursorMode /= m THEN
        /\ lastSucceeded' = FALSE
        /\ lastError' = "stale_400"
        /\ lastResult' = {}
        /\ lastResultProjects' = {}
-       /\ lastReadBody' = FALSE
-       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
+       /\ lastResultChunkVersions' = {}
+       /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
      ELSE
        LET allowBody == CanReadDocBody(a)
            res == { e \in Entities : EntityInScope(a, e, "all") /\ EntityReadable(a, e, allowBody) }
@@ -206,8 +214,8 @@ PageWithCursor(a, m) ==
           /\ lastError' = "none"
           /\ lastResult' = res
           /\ lastResultProjects' = VisibleProjectsFor(a, res)
-          /\ lastReadBody' = allowBody
-          /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
+          /\ lastResultChunkVersions' = IF allowBody THEN activeChunkVersions ELSE {}
+          /\ UNCHANGED <<revoked, membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor>>
 
 MutateMembership ==
   /\ membershipEpoch = 1
@@ -215,20 +223,20 @@ MutateMembership ==
   /\ lastSucceeded' = FALSE
   /\ lastResult' = {}
   /\ lastResultProjects' = {}
-  /\ lastReadBody' = FALSE
+  /\ lastResultChunkVersions' = {}
   /\ lastError' = "none"
-  /\ UNCHANGED <<revoked, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor, lastActor, lastMode>>
+  /\ UNCHANGED <<revoked, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor, lastActor, lastMode, lastFilter>>
 
 ReplaceSnapshot ==
   /\ snapshotVersion = 1
   /\ snapshotVersion' = 2
-  /\ activeChunkVersion' = 2
+  /\ activeChunkVersions' = {2}
   /\ lastSucceeded' = FALSE
   /\ lastResult' = {}
   /\ lastResultProjects' = {}
-  /\ lastReadBody' = FALSE
+  /\ lastResultChunkVersions' = {}
   /\ lastError' = "none"
-  /\ UNCHANGED <<revoked, membershipEpoch, cursorIssued, cursorEpoch, cursorMode, cursorActor, lastActor, lastMode>>
+  /\ UNCHANGED <<revoked, membershipEpoch, cursorIssued, cursorEpoch, cursorMode, cursorActor, lastActor, lastMode, lastFilter>>
 
 RevokeGrant ==
   /\ ~revoked
@@ -236,9 +244,9 @@ RevokeGrant ==
   /\ lastSucceeded' = FALSE
   /\ lastResult' = {}
   /\ lastResultProjects' = {}
-  /\ lastReadBody' = FALSE
+  /\ lastResultChunkVersions' = {}
   /\ lastError' = "none"
-  /\ UNCHANGED <<membershipEpoch, snapshotVersion, activeChunkVersion, cursorIssued, cursorEpoch, cursorMode, cursorActor, lastActor, lastMode>>
+  /\ UNCHANGED <<membershipEpoch, snapshotVersion, activeChunkVersions, cursorIssued, cursorEpoch, cursorMode, cursorActor, lastActor, lastMode, lastFilter>>
 
 Next ==
   \/ \E a \in Actors, m \in Modes, f \in FilterProjects : ExecuteSearch(a, m, f)
@@ -249,19 +257,42 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+BodyFreeReadable(a, e) ==
+  CASE e = "doc_body_only" -> FALSE
+    [] e \in {"doc_a", "doc_overlap", "doc_unfiled", "doc_b"} -> "documents" \in ActorScopes(a)
+    [] e = "hl_a" -> ("highlights" \in ActorScopes(a) \/ "brain" \in ActorScopes(a))
+    [] OTHER -> "brain" \in ActorScopes(a)
+
+GroundTruthAllowed(a, f) ==
+  CASE a = "owner_b" -> IF f = "all" THEN {"doc_b"} ELSE {}
+    [] a = "owner_a" ->
+         IF f = "all" THEN {"doc_a", "doc_body_only", "doc_overlap", "doc_unfiled", "hl_a", "note_a"}
+         ELSE IF f = "proj_a" THEN {"doc_a", "doc_body_only", "doc_overlap", "hl_a", "note_a"}
+         ELSE {"doc_overlap"}
+    [] a = "agent_with_source" ->
+         IF f \in {"all", "proj_a"} THEN {"doc_a", "doc_body_only", "doc_overlap", "hl_a", "note_a"} ELSE {}
+    [] a = "agent_no_source" ->
+         IF f \in {"all", "proj_a"} THEN {"doc_a", "doc_overlap", "hl_a", "note_a"} ELSE {}
+    [] a = "agent_hl_source" ->
+         IF f = "all" THEN {"hl_a"} ELSE {}
+    [] OTHER -> {}
+
+GroundTruthProjects(a) ==
+  CASE a \in {"owner_a", "owner_b"} -> {"proj_a", "proj_c"}
+    [] a \in {"agent_no_source", "agent_with_source"} -> {"proj_a"}
+    [] OTHER -> {}
+
 SourceReadBlindness ==
-  lastReadBody =>
-    /\ "source" \in ActorScopes(lastActor)
-    /\ ("documents" \in ActorScopes(lastActor) \/ "brain" \in ActorScopes(lastActor))
+  (lastSucceeded /\ (~("source" \in ActorScopes(lastActor)) \/ (~("documents" \in ActorScopes(lastActor)) /\ ~("brain" \in ActorScopes(lastActor))))) =>
+    /\ ~("doc_body_only" \in lastResult)
+    /\ \A e \in lastResult : BodyFreeReadable(lastActor, e)
 
 NoCrossSpaceOrUngrantedLeak ==
   lastSucceeded =>
-    /\ CanAdmit(lastActor)
-    /\ \A e \in lastResult : EntitySpace(e) = ActorSpace(lastActor)
-    /\ (IsAgent(lastActor) =>
-         /\ ~revoked
-         /\ ~("doc_unfiled" \in lastResult)
-         /\ lastResultProjects \subseteq ActorGrantedProjects(lastActor))
+    /\ lastActor /= "agent_source_only"
+    /\ lastResult \subseteq GroundTruthAllowed(lastActor, lastFilter)
+    /\ lastResultProjects \subseteq GroundTruthProjects(lastActor)
+    /\ (IsAgent(lastActor) => ~revoked)
 
 RevokedGrantDeniedBeforeCursor ==
   (revoked /\ IsAgent(lastActor) /\ lastError /= "none") =>
@@ -272,6 +303,7 @@ StaleOrModeShiftCursorRejected ==
     (cursorActor = lastActor /\ cursorEpoch = membershipEpoch /\ cursorMode = lastMode)
 
 AtomicSnapshotVersion ==
-  activeChunkVersion = snapshotVersion
+  /\ activeChunkVersions = {snapshotVersion}
+  /\ lastSucceeded => lastResultChunkVersions \subseteq {snapshotVersion}
 
 ====
