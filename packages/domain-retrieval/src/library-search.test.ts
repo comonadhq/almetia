@@ -3140,6 +3140,133 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     }
   });
 
+  test("excludes stemmed negated phrases past PostgreSQL 16,383 position clamp in Highlights and mid-length Notes across owner and agent scopes", async () => {
+    const ai = recordingAi("ok");
+    const vec = vector({ 0: 1 });
+    const stemProject = await insertProject(db, spaceId, "Stem Neg Clamp");
+    const longText = `${"x ".repeat(9990)}stemclampanchor`;
+    const walkingNote = `${"x ".repeat(9900)}walking dogs`;
+    const cleanNote = `${"x ".repeat(9900)}clean cats`;
+    const excludedHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: longText,
+      note: walkingNote,
+      provenance: "verified",
+    });
+    const keeperHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: longText,
+      note: cleanNote,
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: excludedHl,
+      content: `${longText}\n\nNote: ${walkingNote}`,
+      embedding: vec,
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: keeperHl,
+      content: `${longText}\n\nNote: ${cleanNote}`,
+      embedding: vec,
+    });
+    await addItem(db, spaceId, stemProject, { highlightId: excludedHl });
+    await addItem(db, spaceId, stemProject, { highlightId: keeperHl });
+
+    const midLenExcludedNote = await insertNote(
+      db,
+      spaceId,
+      "Mid Length Stem Excluded",
+      "mid-stem-excluded-r4",
+      `${"x ".repeat(18_000)}stemclampanchor walking dogs`,
+    );
+    const midLenKeeperNote = await insertNote(
+      db,
+      spaceId,
+      "Mid Length Stem Keeper",
+      "mid-stem-keeper-r4",
+      `${"x ".repeat(18_000)}stemclampanchor clean cats`,
+    );
+    await insertChunk(db, spaceId, {
+      noteId: midLenExcludedNote,
+      content: "stemclampanchor walking dogs",
+      embedding: vec,
+    });
+    await insertChunk(db, spaceId, {
+      noteId: midLenKeeperNote,
+      content: "stemclampanchor clean cats",
+      embedding: vec,
+    });
+
+    const hlAgentGrant = await createGrant(
+      db,
+      spaceId,
+      ["highlights:read"],
+      [stemProject],
+    );
+    const brainAgentGrant = await createGrant(
+      db,
+      spaceId,
+      ["brain:read"],
+      [stemProject],
+    );
+
+    try {
+      const highlightCases: readonly {
+        readonly claims?: SpaceClaims;
+        readonly scopes: readonly ApiScope[];
+      }[] = [
+        { scopes: ["highlights:read"] },
+        { scopes: ["brain:read"] },
+        {
+          claims: agentClaims(userId, hlAgentGrant),
+          scopes: ["highlights:read"],
+        },
+        {
+          claims: agentClaims(userId, brainAgentGrant),
+          scopes: ["brain:read"],
+        },
+      ];
+      for (const mode of MODES) {
+        for (const testCase of highlightCases) {
+          const res = await searchOk(
+            db,
+            {
+              userId,
+              spaceId,
+              ...(testCase.claims !== undefined
+                ? { claims: testCase.claims }
+                : {}),
+              scopes: testCase.scopes,
+              query: 'stemclampanchor -"walked dogs"',
+              mode,
+              types: ["highlight"],
+              limit: 50,
+            },
+            ai,
+          );
+          expect(idsOf(res, "highlight")).toContain(keeperHl);
+          expect(idsOf(res, "highlight")).not.toContain(excludedHl);
+        }
+
+        const noteRes = await searchOk(
+          db,
+          {
+            ...request('stemclampanchor -"walked dogs"'),
+            mode,
+            types: ["note"],
+          },
+          ai,
+        );
+        expect(idsOf(noteRes, "note")).toContain(midLenKeeperNote);
+        expect(idsOf(noteRes, "note")).not.toContain(midLenExcludedNote);
+      }
+    } finally {
+      await db.client`delete from public.highlights where id in (${excludedHl}::uuid, ${keeperHl}::uuid)`;
+      await db.client`delete from public.notes where id in (${midLenExcludedNote}::uuid, ${midLenKeeperNote}::uuid)`;
+      await db.client`delete from public.projects where id = ${stemProject}::uuid`;
+    }
+  });
+
   test("matches short and long Notes identically on stopword OR clauses, boundary words, and stemmed negated phrases", async () => {
     const ai = recordingAi("ok");
     const vec = vector({ 0: 1 });

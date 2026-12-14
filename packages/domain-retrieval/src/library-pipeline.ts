@@ -442,19 +442,43 @@ function allPhrasesInChunkGroup(phrases: readonly string[]): SQL {
   )})`;
 }
 
-function longNoteWindowText(posCol: SQL): SQL {
-  const raw = sql`substr(n.body_markdown, ${posCol}, ${NOTE_WINDOW_CHARS})`;
+function windowTextAt(expr: SQL, posCol: SQL): SQL {
+  const raw = sql`substr(${expr}, ${posCol}, ${NOTE_WINDOW_CHARS})`;
   const trimLeft = sql`(case
-    when ${posCol} > 1 and substr(n.body_markdown, ${posCol} - 1, 1) ~ ${NOTE_TOKEN_EDGE_CHAR}
+    when ${posCol} > 1 and substr(${expr}, ${posCol} - 1, 1) ~ ${NOTE_TOKEN_EDGE_CHAR}
     then regexp_replace(${raw}, ${NOTE_TOKEN_LEADING_RE}, '')
     else ${raw}
   end)`;
   return sql`(case
-    when ${posCol} + ${NOTE_WINDOW_CHARS} <= char_length(n.body_markdown)
-      and substr(n.body_markdown, ${posCol} + ${NOTE_WINDOW_CHARS}, 1) ~ ${NOTE_TOKEN_EDGE_CHAR}
+    when ${posCol} + ${NOTE_WINDOW_CHARS} <= char_length(${expr})
+      and substr(${expr}, ${posCol} + ${NOTE_WINDOW_CHARS}, 1) ~ ${NOTE_TOKEN_EDGE_CHAR}
     then regexp_replace(${trimLeft}, ${NOTE_TOKEN_TRAILING_RE}, '')
     else ${trimLeft}
   end)`;
+}
+
+function longNoteWindowText(posCol: SQL): SQL {
+  return windowTextAt(sql`n.body_markdown`, posCol);
+}
+
+function textMatchesTsQuerySafe(expr: SQL, termQ: SQL): SQL {
+  const textExpr = sql`coalesce(${expr}, '')`;
+  return sql`(case
+    when char_length(${textExpr}) <= ${NOTE_WINDOW_CHARS}
+    then to_tsvector('english', ${textExpr}) @@ ${termQ}
+    else exists (
+      select 1
+      from generate_series(1, char_length(${textExpr}), ${NOTE_WINDOW_STEP}) as seg(pos)
+      where to_tsvector('english', ${windowTextAt(textExpr, sql`seg.pos`)}) @@ ${termQ}
+    )
+  end)`;
+}
+
+function fieldsMatchTsQuerySafe(fields: readonly SQL[], termQ: SQL): SQL {
+  return sql`(${sql.join(
+    fields.map((field) => textMatchesTsQuerySafe(field, termQ)),
+    sql` or `,
+  )})`;
 }
 
 function longNoteTitleSlugTsv(): SQL {
@@ -803,7 +827,7 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       const ownNeg = negatedChecks(clause.negatedTerms, (neg) => {
         const negQ = clauseTsQuery(neg.query);
         if (neg.phrase !== null) {
-          return sql`(not ${phraseFound(hlOwnFields, neg.phrase)} and (numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ})))`;
+          return sql`(not ${phraseFound(hlOwnFields, neg.phrase)} and (numnode(${negQ}) = 0 or not ${fieldsMatchTsQuerySafe(hlOwnFields, negQ)}))`;
         }
         return sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
       });
@@ -882,7 +906,7 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
       return negatedChecks(clause.negatedTerms, (neg) => {
         const negQ = clauseTsQuery(neg.query);
         if (neg.phrase !== null) {
-          return sql`(bool_and(not ${phraseFound([sql`c.content`], neg.phrase)}) and (numnode(${negQ}) = 0 or not bool_or(c.tsv @@ ${negQ})))`;
+          return sql`(bool_and(not ${phraseFound([sql`c.content`], neg.phrase)}) and (numnode(${negQ}) = 0 or bool_and(not ${textMatchesTsQuerySafe(sql`c.content`, negQ)})))`;
         }
         return sql`(numnode(${negQ}) = 0 or not bool_or(c.tsv @@ ${negQ}))`;
       });
@@ -925,10 +949,11 @@ function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
     const shortNoteNegForClause = (clause: LibraryPhraseClause): SQL =>
       negatedChecks(
         clause.negatedTerms.filter((neg) => neg.phrase !== null),
-        (neg) =>
-          neg.phrase === null
-            ? sql`true`
-            : sql`not ${phraseFound(noteFields, neg.phrase)}`,
+        (neg) => {
+          if (neg.phrase === null) return sql`true`;
+          const negQ = clauseTsQuery(neg.query);
+          return sql`(not ${phraseFound(noteFields, neg.phrase)} and (numnode(${negQ}) = 0 or not ${fieldsMatchTsQuerySafe(noteFields, negQ)}))`;
+        },
       );
     const hasNegatedPhrase = clauses.some((clause) =>
       clause.negatedTerms.some((neg) => neg.phrase !== null),
@@ -1092,11 +1117,10 @@ function noteNegation(terms: readonly LibraryNegatedTerm[]): SQL {
   const noteFields = [sql`n.title`, sql`n.slug`, sql`n.body_markdown`];
   return negatedChecks(terms, (neg) => {
     const negQ = clauseTsQuery(neg.query);
-    const notInTsv = sql`(numnode(${negQ}) = 0 or not ${noteMatchesTsQuery(negQ)})`;
     if (neg.phrase !== null) {
-      return sql`(not ${phraseFound(noteFields, neg.phrase)} and ${notInTsv})`;
+      return sql`(not ${phraseFound(noteFields, neg.phrase)} and (numnode(${negQ}) = 0 or not ${fieldsMatchTsQuerySafe(noteFields, negQ)}))`;
     }
-    return notInTsv;
+    return sql`(numnode(${negQ}) = 0 or not ${noteMatchesTsQuery(negQ)})`;
   });
 }
 
@@ -1108,11 +1132,10 @@ function highlightNegation(
   if (ctx.plan.highlight === "chunks") {
     return negatedChecks(terms, (neg) => {
       const negQ = clauseTsQuery(neg.query);
-      const notInTsv = sql`(numnode(${negQ}) = 0 or not (c.tsv @@ ${negQ}))`;
       if (neg.phrase !== null) {
-        return sql`(not ${phraseFound([sql`c.content`], neg.phrase)} and ${notInTsv})`;
+        return sql`(not ${phraseFound([sql`c.content`], neg.phrase)} and (numnode(${negQ}) = 0 or not ${textMatchesTsQuerySafe(sql`c.content`, negQ)}))`;
       }
-      return notInTsv;
+      return sql`(numnode(${negQ}) = 0 or not (c.tsv @@ ${negQ}))`;
     });
   }
   const hlFields = [
@@ -1124,11 +1147,10 @@ function highlightNegation(
   ];
   const ownCheck = negatedChecks(terms, (neg) => {
     const negQ = clauseTsQuery(neg.query);
-    const notInTsv = sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
     if (neg.phrase !== null) {
-      return sql`(not ${phraseFound(hlFields, neg.phrase)} and ${notInTsv})`;
+      return sql`(not ${phraseFound(hlFields, neg.phrase)} and (numnode(${negQ}) = 0 or not ${fieldsMatchTsQuerySafe(hlFields, negQ)}))`;
     }
-    return notInTsv;
+    return sql`(numnode(${negQ}) = 0 or not (h.search_tsv @@ ${negQ}))`;
   });
   if (!canReadParentTitles(ctx)) return ownCheck;
   return sql`(${ownCheck} and (
