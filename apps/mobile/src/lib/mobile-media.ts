@@ -206,7 +206,6 @@ async function downloadMediaPathShared(params: {
         }
         return true;
       } catch (error) {
-        const stillReferenced = isLiveReferencedSafely();
         const hasVerifiedBytes =
           backend.readFileBytes !== undefined &&
           (await isVerifiedExistingMediaFile({
@@ -216,7 +215,7 @@ async function downloadMediaPathShared(params: {
             expectedByteSize: params.expectedByteSize,
             hasLiveSqlRef: false,
           }));
-        if (!stillReferenced && !hasVerifiedBytes) {
+        if (!hasVerifiedBytes && !isLiveReferencedSafely()) {
           await deleteMediaPathQuietly(backend, targetPath);
         }
         throw error;

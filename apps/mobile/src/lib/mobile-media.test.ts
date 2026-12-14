@@ -3035,4 +3035,180 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] re-checks live SQLite references after awaiting corrupt file read during download failure cleanup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-r6-ref-after-read-"));
+    const dbPath = join(dir, "space.sqlite");
+    const driverA = await openAutoSqlite(dbPath);
+    const driverB = await openAutoSqlite(dbPath);
+    const storeA = createLocalSpaceStore(driverA);
+    const storeB = createLocalSpaceStore(driverB);
+    try {
+      storeA.initSchema();
+      storeB.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([1, 2, 3, 4]);
+      const corruptBytes = new Uint8Array([1, 2, 3, 9]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Figure.\n\n![One](almetia-media:${MEDIA_1})`;
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Ref check after read doc",
+            author: null,
+            canonicalUrl: "https://example.com/ref-after-read",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      storeA.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000994",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-ref-after-read",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(docPath, new Uint8Array(corruptBytes));
+      let readCallsA = 0;
+      const gate: {
+        entered: (() => void) | null;
+        release: (() => void) | null;
+      } = { entered: null, release: null };
+      const enteredPromise = new Promise<void>((resolve) => {
+        gate.entered = resolve;
+      });
+      const releasePromise = new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+
+      const backendA: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          readCallsA += 1;
+          const snapshot = files.get(path);
+          if (readCallsA === 2 && path === docPath) {
+            gate.entered?.();
+            await releasePromise;
+          }
+          return snapshot === undefined ? null : new Uint8Array(snapshot);
+        },
+        downloadToPath: async () => {
+          throw new Error("Transient download error");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const backendB: MobileMediaFileBackend = {
+        ...backendA,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array(validBytes));
+        },
+      };
+
+      const fetchFn = async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId: MEDIA_1,
+                url: "https://media.example.com/1.png",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                width: 100,
+                height: 100,
+                contentHash: validHash,
+                expiresAt: NOW_ISO,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+
+      const runA = applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-a",
+        fetchFn,
+        getStore: () => storeA,
+        fileBackend: backendA,
+        nowIso: NOW_ISO,
+      });
+
+      await enteredPromise;
+      const pinB = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-b",
+        fetchFn,
+        getStore: () => storeB,
+        fileBackend: backendB,
+        nowIso: NOW_ISO,
+      });
+      expect(pinB.ok).toBe(true);
+      if (pinB.ok) {
+        expect(pinB.value.offlineReady).toBe(true);
+      }
+      expect([...(files.get(docPath) ?? [])]).toEqual([1, 2, 3, 4]);
+
+      gate.release?.();
+      await runA;
+
+      expect(files.has(docPath)).toBe(true);
+      expect([...(files.get(docPath) ?? [])]).toEqual([1, 2, 3, 4]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
