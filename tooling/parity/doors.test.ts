@@ -259,6 +259,34 @@ describe("parity:doors [control:parity-doors]", () => {
         }),
       }),
     });
+    const rebuiltDoc = buildOpenApiDocument(appRouter);
+    const rebuiltPaths = Reflect.get(rebuiltDoc, "paths");
+    const rebuiltSearchPath =
+      rebuiltPaths !== null && typeof rebuiltPaths === "object"
+        ? Reflect.get(rebuiltPaths, "/library/search")
+        : undefined;
+    const rebuiltGetOp =
+      rebuiltSearchPath !== null && typeof rebuiltSearchPath === "object"
+        ? Reflect.get(rebuiltSearchPath, "get")
+        : undefined;
+    const rebuiltExamples =
+      rebuiltGetOp !== null && typeof rebuiltGetOp === "object"
+        ? Reflect.get(rebuiltGetOp, "x-almetia-examples")
+        : undefined;
+    const rebuiltWholeScope =
+      rebuiltExamples !== null && typeof rebuiltExamples === "object"
+        ? Reflect.get(rebuiltExamples, "wholeScope")
+        : undefined;
+    const rebuiltWholeScopeValue =
+      rebuiltWholeScope !== null && typeof rebuiltWholeScope === "object"
+        ? Reflect.get(rebuiltWholeScope, "value")
+        : undefined;
+    expect(
+      rebuiltWholeScopeValue !== null &&
+        typeof rebuiltWholeScopeValue === "object"
+        ? Reflect.get(rebuiltWholeScopeValue, "query")
+        : undefined,
+    ).toBeTypeOf("string");
   });
 
   test("every portalOnly procedure declares non-empty reason, owner_only policy, and valid lapsedAccess [criterion:B09-PARITY-1]", () => {

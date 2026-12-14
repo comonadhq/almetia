@@ -119,7 +119,9 @@ function buildOpenApiOperationInput(
     | undefined,
 ): Record<string, unknown> {
   if (inputSchema === undefined) {
-    return examples !== undefined ? { "x-almetia-examples": examples } : {};
+    return examples !== undefined
+      ? { "x-almetia-examples": structuredClone(examples) }
+      : {};
   }
   const jsonSchema = stripJsonSchemaMeta(
     z.toJSONSchema(inputSchema, {
@@ -150,13 +152,17 @@ function buildOpenApiOperationInput(
           required: requiredSet.has(name),
           ...(propType === "array" ? { style: "form", explode: true } : {}),
           schema: propSchema,
-          ...(firstExample !== undefined ? { example: firstExample } : {}),
+          ...(firstExample !== undefined
+            ? { example: structuredClone(firstExample) }
+            : {}),
         });
       }
     }
     return {
       ...(parameters.length > 0 ? { parameters } : {}),
-      ...(examples !== undefined ? { "x-almetia-examples": examples } : {}),
+      ...(examples !== undefined
+        ? { "x-almetia-examples": structuredClone(examples) }
+        : {}),
     };
   }
   return {
@@ -165,11 +171,15 @@ function buildOpenApiOperationInput(
       content: {
         "application/json": {
           schema: jsonSchema,
-          ...(examples !== undefined ? { examples } : {}),
+          ...(examples !== undefined
+            ? { examples: structuredClone(examples) }
+            : {}),
         },
       },
     },
-    ...(examples !== undefined ? { "x-almetia-examples": examples } : {}),
+    ...(examples !== undefined
+      ? { "x-almetia-examples": structuredClone(examples) }
+      : {}),
   };
 }
 
