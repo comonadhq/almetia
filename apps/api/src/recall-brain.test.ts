@@ -233,7 +233,6 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     };
     expect(noteBody.linksCreated).toBe(1);
 
-    // 6. Hybrid search via MCP brain_search excludes inbox noise by default
     const mcpSearch = await app.request("/mcp", {
       method: "POST",
       headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt1}` },
@@ -242,8 +241,8 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
         id: 1,
         method: "tools/call",
         params: {
-          name: "brain_search",
-          arguments: { query: "metis", scope: "evergreen" },
+          name: "library_search",
+          arguments: { query: "metis", brainStatuses: ["evergreen"] },
         },
       }),
     });
@@ -259,13 +258,9 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       parsedSearch.hits.some((h) => h.title === "Inbox Noise About Metis"),
     ).toBe(false);
 
-    // 7. REST search with scope=all includes the inbox item, while User 2 sees 0 hits
-    const restAll = await app.request(
-      "/v1/brain/search?query=metis&scope=all",
-      {
-        headers: { authorization: `Bearer ${jwt1}` },
-      },
-    );
+    const restAll = await app.request("/v1/library/search?query=metis", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
     expect(restAll.status).toBe(200);
     const restAllBody = (await restAll.json()) as {
       hits: { title: string | null }[];
@@ -274,12 +269,9 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       restAllBody.hits.some((h) => h.title === "Inbox Noise About Metis"),
     ).toBe(true);
 
-    const user2Search = await app.request(
-      "/v1/brain/search?query=metis&scope=all",
-      {
-        headers: { authorization: `Bearer ${jwt2}` },
-      },
-    );
+    const user2Search = await app.request("/v1/library/search?query=metis", {
+      headers: { authorization: `Bearer ${jwt2}` },
+    });
     expect(user2Search.status).toBe(200);
     const user2Body = (await user2Search.json()) as { hits: unknown[] };
     expect(user2Body.hits).toEqual([]);
@@ -1013,7 +1005,7 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     expect(directStillUnchanged?.convertedFromDocumentId).toBeNull();
 
     const searchStandaloneResp = await app.request(
-      "/v1/brain/search?query=triangulation&scope=evergreen",
+      "/v1/library/search?query=triangulation&brainStatuses=evergreen",
       { headers: { authorization: `Bearer ${jwt1}` } },
     );
     expect(searchStandaloneResp.status).toBe(200);
@@ -1021,8 +1013,12 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       .object({
         hits: z.array(
           z.object({
-            highlightId: z.string().nullable(),
-            documentId: z.string().nullable(),
+            kind: z.enum(["document", "highlight", "note"]),
+            id: z.string(),
+            citation: z.object({
+              kind: z.string(),
+              documentId: z.string().nullable().optional(),
+            }),
           }),
         ),
       })
@@ -1030,13 +1026,17 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     expect(
       searchStandalone.hits.some(
         (h) =>
-          h.highlightId === createdDirect.highlight.id && h.documentId === null,
+          h.kind === "highlight" &&
+          h.id === createdDirect.highlight.id &&
+          h.citation.documentId === null,
       ),
     ).toBe(true);
     expect(
       searchStandalone.hits.some(
         (h) =>
-          h.highlightId === anchoredHl.highlight.id && h.documentId === null,
+          h.kind === "highlight" &&
+          h.id === anchoredHl.highlight.id &&
+          h.citation.documentId === null,
       ),
     ).toBe(true);
 

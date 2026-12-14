@@ -54,7 +54,6 @@ import {
 } from "@almetia/domain-ingestion";
 import {
   findRelatedHighlights,
-  hybridSearch,
   type LibrarySearchCursorStale,
   type RetrievalError,
   searchLibrary,
@@ -1104,13 +1103,6 @@ const UpgradeActiveCardInputSchema = z.strictObject({
   mode: z.enum(["cloze", "qa"]),
   front: z.string().min(1).max(4000).optional(),
   back: z.string().max(4000).optional(),
-});
-
-const BrainSearchInputSchema = z.strictObject({
-  query: z.string().min(1).max(500),
-  scope: z.enum(["evergreen", "all"]).default("evergreen"),
-  projectId: z.uuid().optional(),
-  limit: z.coerce.number().int().min(1).max(30).default(10),
 });
 
 const ListProjectsInputSchema = z.strictObject({
@@ -6927,138 +6919,6 @@ export const appRouter = createTRPCRouter({
   }),
 
   brain: createTRPCRouter({
-    search: scopedProcedure("brain:read")
-      .meta({
-        agentPolicy: {
-          access: "granted",
-          operation: "brain:read",
-          projectTarget: "rls",
-        },
-        rest: { method: "GET", path: "/brain/search" },
-        mcp: {
-          tool: "brain_search",
-          title: "Hybrid Search Second Brain",
-          description:
-            "Searches Evergreen Documents, Highlights, and Notes with Postgres FTS and pgvector Reciprocal Rank Fusion. Pass scope=all to include unread inbox items.",
-          readOnly: true,
-        },
-        scope: "brain:read",
-        lapsedAccess: "allow",
-        inputSchema: BrainSearchInputSchema,
-      })
-      .input(BrainSearchInputSchema)
-      .query(async ({ ctx, input }) => {
-        if (
-          input.projectId !== undefined &&
-          (!principalHasScope(ctx.principal, "projects:read") ||
-            (ctx.principal.grantId !== undefined &&
-              ctx.principal.grantOperations?.includes("projects:read") !==
-                true))
-        ) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: "Missing required scope: projects:read",
-          });
-        }
-        const queryEmbedding = await embedQueryText(input.query);
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          hybridSearch({
-            userId: ctx.principal.userId,
-            claims: sessionClaimsForPrincipal(ctx.principal),
-            spaceId: ctx.principal.spaceId,
-            query: input.query,
-            queryEmbedding,
-            scope: input.scope,
-            ...(input.projectId !== undefined
-              ? { projectId: input.projectId }
-              : {}),
-            limit: input.limit,
-          }),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Second-brain search failed",
-          });
-        }
-        const searchHits = result.value.hits;
-        const documentIds: string[] = [];
-        const highlightIds: string[] = [];
-        const noteIds: string[] = [];
-        for (const hit of searchHits) {
-          if (hit.highlightId !== null) {
-            highlightIds.push(hit.highlightId);
-          } else if (hit.noteId !== null) {
-            noteIds.push(hit.noteId);
-          } else if (hit.documentId !== null) {
-            documentIds.push(hit.documentId);
-          }
-        }
-        const citationResult = await runDomainEffect(
-          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-            Effect.promise(() =>
-              resolveVisibleCitations(tx, ctx.principal.spaceId, {
-                documentIds,
-                highlightIds,
-                noteIds,
-              }),
-            ),
-          ),
-          layer,
-        );
-        if (!citationResult.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Failed to resolve search citations",
-          });
-        }
-        const citations = citationResult.value;
-        return {
-          ...result.value,
-          hits: searchHits.map((hit) => {
-            const citation: Citation =
-              hit.highlightId !== null
-                ? (citations.highlights.get(hit.highlightId) ??
-                  buildHighlightCitation(
-                    { highlightId: hit.highlightId, projectIds: [] },
-                    citations.visibleProjectIds,
-                  ))
-                : hit.noteId !== null
-                  ? (citations.notes.get(hit.noteId) ??
-                    buildNoteCitation(
-                      {
-                        noteId: hit.noteId,
-                        title: hit.title,
-                        projectIds: [],
-                      },
-                      citations.visibleProjectIds,
-                    ))
-                  : buildDocumentCitation(
-                      {
-                        documentId:
-                          hit.documentId ??
-                          "00000000-0000-4000-8000-000000000000",
-                        title: hit.title,
-                        projectIds: [],
-                      },
-                      citations.visibleProjectIds,
-                    );
-            const resolvedDocCitation =
-              hit.highlightId === null &&
-              hit.noteId === null &&
-              hit.documentId !== null
-                ? citations.documents.get(hit.documentId)
-                : undefined;
-            return {
-              ...hit,
-              citation: resolvedDocCitation ?? citation,
-            };
-          }),
-        };
-      }),
-
     relatedHighlights: scopedProcedure("brain:read")
       .meta({
         agentPolicy: {

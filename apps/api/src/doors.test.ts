@@ -227,7 +227,6 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/billing/status",
       "/brain/ghostreader",
       "/brain/related-highlights",
-      "/brain/search",
       "/captures",
       "/captures/detail",
       "/captures/discard",
@@ -450,7 +449,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     );
   });
 
-  test("round-trips projects across /trpc, /v1, and /mcp and enforces projects:read on brain.search projectId", async () => {
+  test("round-trips projects across /trpc, /v1, and /mcp and enforces projects:read on library.search projectIds", async () => {
     const patBrainOnly = "alm_pat_brain_only_project_scope_probe_1234";
     const patBrainAndProjects = "alm_pat_brain_and_projects_scope_probe_1234";
     await spaceDb.client`
@@ -526,13 +525,13 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     ).toMatchObject({ project: { id: projectId, name: "Doors Project" } });
 
     const brainOnlySearch = await app.request(
-      `/v1/brain/search?query=doors&projectId=${projectId}`,
+      `/v1/library/search?query=doors&projectIds=${projectId}`,
       { headers: { authorization: `Bearer ${patBrainOnly}` } },
     );
     expect(brainOnlySearch.status).toBe(403);
 
     const scopedSearch = await app.request(
-      `/v1/brain/search?query=doors&projectId=${projectId}`,
+      `/v1/library/search?query=doors&projectIds=${projectId}`,
       { headers: { authorization: `Bearer ${patBrainAndProjects}` } },
     );
     expect(scopedSearch.status).toBe(200);

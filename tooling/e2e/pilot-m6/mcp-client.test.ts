@@ -346,7 +346,7 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(toolNames).toContain("highlights_list");
       expect(toolNames).toContain("notes_get");
       expect(toolNames).toContain("review_daily");
-      expect(toolNames).toContain("brain_search");
+      expect(toolNames).toContain("library_search");
       expect(toolNames).toContain("brain_related_highlights");
       expect(toolNames).not.toContain("space_me");
       expect(toolNames).not.toContain("highlights_create");
@@ -488,8 +488,11 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(reviewText).not.toContain(cardB);
 
       const searchCall = await session.client.callTool({
-        name: "brain_search",
-        arguments: { query: "SextantBearingToken", scope: "evergreen" },
+        name: "library_search",
+        arguments: {
+          query: "SextantBearingToken",
+          brainStatuses: ["evergreen"],
+        },
       });
       const searchText =
         TextContentSchema.parse(searchCall.content)[0]?.text ?? "{}";
@@ -497,8 +500,8 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         .object({
           hits: z.array(
             z.object({
-              highlightId: z.string().nullable(),
-              noteId: z.string().nullable(),
+              kind: z.enum(["document", "highlight", "note"]),
+              id: z.string(),
               citation: CitationSchema,
             }),
           ),
@@ -514,8 +517,8 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       expect(searchText).not.toContain(noteB);
 
       const noSourceSearch = await session.client.callTool({
-        name: "brain_search",
-        arguments: { query: "AstrolabeCalibrationToken", scope: "all" },
+        name: "library_search",
+        arguments: { query: "AstrolabeCalibrationToken" },
       });
       const noSourceHits = z
         .object({ hits: z.array(z.unknown()) })
@@ -564,15 +567,15 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
       });
 
       const withSourceSearch = await session.client.callTool({
-        name: "brain_search",
-        arguments: { query: "AstrolabeCalibrationToken", scope: "all" },
+        name: "library_search",
+        arguments: { query: "AstrolabeCalibrationToken" },
       });
       const sourceSearchParsed = z
         .object({
           hits: z.array(
             z.object({
-              documentId: z.string().nullable(),
-              highlightId: z.string().nullable(),
+              kind: z.enum(["document", "highlight", "note"]),
+              id: z.string(),
               citation: CitationSchema,
             }),
           ),
@@ -580,8 +583,8 @@ describe("B20 live @modelcontextprotocol/sdk client harness", () => {
         .parse(withSourceSearch.structuredContent);
       expect(sourceSearchParsed.hits).toEqual([
         expect.objectContaining({
-          documentId: docA1,
-          highlightId: null,
+          kind: "document",
+          id: docA1,
           citation: expect.objectContaining({
             kind: "document",
             documentId: docA1,

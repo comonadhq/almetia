@@ -3,6 +3,7 @@ import {
   bootSpaceDb,
   chunks,
   documents,
+  documentSnapshots,
   highlights,
   notes,
   projectItems,
@@ -11,11 +12,13 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { AiService, FakeAiLayer } from "@almetia/domain-ai";
 import { makeSpaceDbLayer } from "@almetia/runtime";
+import type { ApiScope } from "@almetia/schemas";
 import { eq } from "drizzle-orm";
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
+import { searchLibrary } from "./library-search";
 import { findRelatedHighlights } from "./related";
-import { hybridSearch } from "./search";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -23,16 +26,36 @@ const DB_URL =
 
 const USER_1 = "e5551111-1111-4111-8111-111111111111";
 
+const ALL_READ_SCOPES: readonly ApiScope[] = [
+  "documents:read",
+  "highlights:read",
+  "brain:read",
+  "source:read",
+  "projects:read",
+];
+
 function unitVector(hotIndex: number): number[] {
   return Array.from({ length: 1536 }, (_, i) => (i === hotIndex ? 1 : 0));
 }
 
-describe("hybridSearch projectId filter", () => {
+function searchLayer(spaceDb: SpaceDb, embedding: readonly number[]) {
+  const aiLayer = Layer.effect(
+    AiService,
+    Effect.map(AiService, (base) => ({
+      ...base,
+      embedTexts: (texts: readonly string[]) =>
+        Effect.succeed(texts.map(() => [...embedding])),
+    })),
+  ).pipe(Layer.provide(FakeAiLayer));
+  return Layer.merge(makeSpaceDbLayer(spaceDb), aiLayer);
+}
+
+describe("searchLibrary projectIds filter", () => {
   let spaceDb: SpaceDb;
   let spaceId = "";
   let projectAlphaId = "";
   let projectDeletedId = "";
-  let memberDocId = "";
+  let inheritedHlId = "";
   let explicitHlId = "";
   let noteInsideId = "";
   let outsideDocId = "";
@@ -112,7 +135,6 @@ describe("hybridSearch projectId filter", () => {
         }
         projectAlphaId = projAlpha.id;
         projectDeletedId = projDeleted.id;
-        memberDocId = docIn.id;
         outsideDocId = docOut.id;
 
         const [hlInherited] = await tx
@@ -160,6 +182,7 @@ describe("hybridSearch projectId filter", () => {
         ) {
           throw new Error("Expected seed highlights and note");
         }
+        inheritedHlId = hlInherited.id;
         explicitHlId = hlExplicit.id;
         noteInsideId = noteIn.id;
 
@@ -176,6 +199,14 @@ describe("hybridSearch projectId filter", () => {
           { spaceId, projectId: projAlpha.id, noteId: noteIn.id },
           { spaceId, projectId: projDeleted.id, documentId: docOut.id },
         ]);
+
+        await tx.insert(documentSnapshots).values({
+          spaceId,
+          documentId: docOut.id,
+          markdownContent: "Astrolabe chapter only in outside document",
+          extractedWith: "test",
+          contentHash: "search-doc-out-snap",
+        });
 
         await tx.insert(chunks).values([
           {
@@ -234,38 +265,41 @@ describe("hybridSearch projectId filter", () => {
   });
 
   test("returns only active explicit and inherited hits for an active Project and excludes deleted records", async () => {
-    const layer = makeSpaceDbLayer(spaceDb);
+    const layer = searchLayer(spaceDb, unitVector(0));
     const filtered = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_1,
           spaceId,
+          scopes: ALL_READ_SCOPES,
           query: "astrolabe",
-          queryEmbedding: unitVector(0),
-          scope: "evergreen",
-          projectId: projectAlphaId,
+          brainStatuses: ["evergreen"],
+          projectIds: [projectAlphaId],
           limit: 10,
         }),
         layer,
       ),
     );
 
-    const contents = filtered.hits.map((h) => h.content);
-    expect(contents).toHaveLength(3);
-    expect(contents).toContain(
-      "Astrolabe calibration inherited from member book",
+    const snippets = filtered.hits.map((h) =>
+      h.snippet.replaceAll(/<\/?mark>/g, ""),
     );
-    expect(contents).toContain(
-      "Astrolabe azimuth explicit highlight from outside book",
-    );
-    expect(contents).toContain("Astrolabe note inside alpha project");
-    expect(filtered.hits.some((h) => h.documentId === memberDocId)).toBe(true);
-    expect(filtered.hits.some((h) => h.highlightId === explicitHlId)).toBe(
-      true,
-    );
-    expect(filtered.hits.some((h) => h.noteId === noteInsideId)).toBe(true);
+    expect(filtered.hits).toHaveLength(3);
     expect(
-      contents.some(
+      filtered.hits.some(
+        (h) => h.kind === "highlight" && h.id === inheritedHlId,
+      ),
+    ).toBe(true);
+    expect(
+      filtered.hits.some(
+        (h) => h.kind === "highlight" && h.id === explicitHlId,
+      ),
+    ).toBe(true);
+    expect(
+      filtered.hits.some((h) => h.kind === "note" && h.id === noteInsideId),
+    ).toBe(true);
+    expect(
+      snippets.some(
         (c) =>
           c.includes("tombstoned") ||
           c.includes("outside document") ||
@@ -275,13 +309,12 @@ describe("hybridSearch projectId filter", () => {
 
     const deletedProjRes = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_1,
           spaceId,
+          scopes: ALL_READ_SCOPES,
           query: "astrolabe",
-          queryEmbedding: unitVector(0),
-          scope: "all",
-          projectId: projectDeletedId,
+          projectIds: [projectDeletedId],
         }),
         layer,
       ),
@@ -290,12 +323,11 @@ describe("hybridSearch projectId filter", () => {
 
     const unfiltered = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_1,
           spaceId,
+          scopes: ALL_READ_SCOPES,
           query: "astrolabe",
-          queryEmbedding: unitVector(0),
-          scope: "all",
           limit: 10,
         }),
         layer,
@@ -304,19 +336,22 @@ describe("hybridSearch projectId filter", () => {
     expect(
       unfiltered.hits.some(
         (h) =>
-          h.documentId === outsideDocId &&
-          h.content.includes("outside document"),
+          h.kind === "document" &&
+          h.id === outsideDocId &&
+          h.snippet.replaceAll(/<\/?mark>/g, "").includes("outside document"),
       ),
     ).toBe(true);
     expect(
-      unfiltered.hits.some((h) => h.content.includes("soft-deleted")),
+      unfiltered.hits.some((h) =>
+        h.snippet.replaceAll(/<\/?mark>/g, "").includes("soft-deleted"),
+      ),
     ).toBe(false);
   });
 });
 
 const USER_STANDALONE = "e5552222-2222-4222-8222-222222222222";
 
-describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () => {
+describe("Standalone Highlights in searchLibrary and findRelatedHighlights", () => {
   let spaceDb: SpaceDb;
   let spaceId = "";
   let readingDocId = "";
@@ -503,15 +538,15 @@ describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () =
   });
 
   test("includes Standalone Highlights in evergreen search, Project filter, and related Highlights with nullable documentId", async () => {
-    const layer = makeSpaceDbLayer(spaceDb);
+    const layer = searchLayer(spaceDb, unitVector(1));
     const evergreen = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_STANDALONE,
           spaceId,
+          scopes: ALL_READ_SCOPES,
           query: "chronometer",
-          queryEmbedding: unitVector(1),
-          scope: "evergreen",
+          brainStatuses: ["evergreen"],
           limit: 10,
         }),
         layer,
@@ -519,41 +554,54 @@ describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () =
     );
 
     const attributedHit = evergreen.hits.find(
-      (h) => h.highlightId === standaloneWorkHlId,
+      (h) => h.kind === "highlight" && h.id === standaloneWorkHlId,
     );
     const unattributedHit = evergreen.hits.find(
-      (h) => h.highlightId === standaloneUnattributedHlId,
+      (h) => h.kind === "highlight" && h.id === standaloneUnattributedHlId,
     );
     expect(attributedHit).toBeDefined();
-    expect(attributedHit?.documentId).toBeNull();
+    expect(
+      attributedHit?.citation.kind === "highlight"
+        ? attributedHit.citation.documentId
+        : "not-highlight",
+    ).toBeNull();
     expect(attributedHit?.title).toBe("Metamorphosis Insectorum");
     expect(unattributedHit).toBeDefined();
-    expect(unattributedHit?.documentId).toBeNull();
-    expect(unattributedHit?.title).toBeNull();
-    expect(evergreen.hits.some((h) => h.documentId === nonEvergreenDocId)).toBe(
-      false,
-    );
     expect(
-      evergreen.hits.some((h) => h.content.includes("deleted standalone")),
+      unattributedHit?.citation.kind === "highlight"
+        ? unattributedHit.citation.documentId
+        : "not-highlight",
+    ).toBeNull();
+    expect(unattributedHit?.title).toBeNull();
+    expect(
+      evergreen.hits.some(
+        (h) =>
+          h.id === nonEvergreenDocId ||
+          (h.citation.kind === "highlight" &&
+            h.citation.documentId === nonEvergreenDocId),
+      ),
+    ).toBe(false);
+    expect(
+      evergreen.hits.some((h) =>
+        h.snippet.replaceAll(/<\/?mark>/g, "").includes("deleted standalone"),
+      ),
     ).toBe(false);
 
     const projectFiltered = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_STANDALONE,
           spaceId,
+          scopes: ALL_READ_SCOPES,
           query: "chronometer",
-          queryEmbedding: unitVector(1),
-          scope: "evergreen",
-          projectId: standaloneProjectId,
+          brainStatuses: ["evergreen"],
+          projectIds: [standaloneProjectId],
           limit: 10,
         }),
         layer,
       ),
     );
-    expect(projectFiltered.hits.map((h) => h.highlightId)).toEqual([
-      standaloneWorkHlId,
-    ]);
+    expect(projectFiltered.hits.map((h) => h.id)).toEqual([standaloneWorkHlId]);
 
     const related = await Effect.runPromise(
       Effect.provide(

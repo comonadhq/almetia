@@ -677,16 +677,19 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(restoredCard?.spaceId).toBe(spaceBId);
     expect(restoredCard?.reps).toBe(2);
 
-    // Search rebuilt chunks via brain.search
     const searchResp = await app.request(
-      "/v1/brain/search?query=legibility&scope=evergreen",
+      "/v1/library/search?query=legibility&brainStatuses=evergreen",
       { headers: { authorization: `Bearer ${jwtB}` } },
     );
     expect(searchResp.status).toBe(200);
     const searchBody = (await searchResp.json()) as {
-      hits: { documentId: string | null }[];
+      hits: { kind: string; id: string }[];
     };
-    expect(searchBody.hits.some((hit) => hit.documentId === doc1Id)).toBe(true);
+    expect(
+      searchBody.hits.some(
+        (hit) => hit.kind === "document" && hit.id === doc1Id,
+      ),
+    ).toBe(true);
 
     // 8. Same-Space idempotent replay skips review_events and produces zero duplicate chunks
     const chunksBeforeReplay = await spaceDb.db

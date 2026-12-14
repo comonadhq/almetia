@@ -43,12 +43,11 @@ const HighlightsListSchema = z.object({
   ),
 });
 
-const BrainSearchSchema = z.object({
+const LibrarySearchSchema = z.object({
   hits: z.array(
     z.object({
-      documentId: z.uuid().nullable(),
-      highlightId: z.uuid().nullable(),
-      noteId: z.uuid().nullable(),
+      kind: z.enum(["document", "highlight", "note"]),
+      id: z.uuid(),
       citation: CitationSchema,
     }),
   ),
@@ -396,7 +395,7 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
       expect(toolNames).toContain("projects_get");
       expect(toolNames).toContain("documents_get");
       expect(toolNames).toContain("highlights_list");
-      expect(toolNames).toContain("brain_search");
+      expect(toolNames).toContain("library_search");
       expect(toolNames).toContain("review_daily");
       expect(toolNames).toContain("review_record_events");
       expect(toolNames).not.toContain("space_me");
@@ -421,10 +420,13 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
       expect(listedProjects.projects.map((p) => p.id)).toEqual([projectA]);
 
       const searchNoSourceCall = await studyClient.client.callTool({
-        name: "brain_search",
-        arguments: { query: "ActiveRecallAlpha", scope: "evergreen" },
+        name: "library_search",
+        arguments: {
+          query: "ActiveRecallAlpha",
+          brainStatuses: ["evergreen"],
+        },
       });
-      const searchNoSource = BrainSearchSchema.parse(
+      const searchNoSource = LibrarySearchSchema.parse(
         searchNoSourceCall.structuredContent,
       );
       expect(searchNoSource.hits.length).toBeGreaterThanOrEqual(2);
@@ -432,17 +434,17 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
         JSON.stringify(searchNoSourceCall.structuredContent),
       ).not.toContain("PrivateBeta");
       for (const hit of searchNoSource.hits) {
-        expect(hit.documentId).not.toBe(docB);
-        expect(hit.highlightId).not.toBe(hlB);
-        expect(hit.noteId).not.toBe(noteB);
+        expect(hit.id).not.toBe(docB);
+        expect(hit.id).not.toBe(hlB);
+        expect(hit.id).not.toBe(noteB);
         expect(hit.citation.projectIds).toEqual([projectA]);
       }
 
-      const snapshotSearchBlocked = BrainSearchSchema.parse(
+      const snapshotSearchBlocked = LibrarySearchSchema.parse(
         (
           await studyClient.client.callTool({
-            name: "brain_search",
-            arguments: { query: "SnapshotSecretAlpha", scope: "all" },
+            name: "library_search",
+            arguments: { query: "SnapshotSecretAlpha" },
           })
         ).structuredContent,
       );
@@ -742,10 +744,10 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
       );
 
       const snapshotSearchElevatedCall = await sourceClient.client.callTool({
-        name: "brain_search",
-        arguments: { query: "SnapshotSecretAlpha", scope: "all" },
+        name: "library_search",
+        arguments: { query: "SnapshotSecretAlpha" },
       });
-      const snapshotSearchElevated = BrainSearchSchema.parse(
+      const snapshotSearchElevated = LibrarySearchSchema.parse(
         snapshotSearchElevatedCall.structuredContent,
       );
       expect(snapshotSearchElevated.hits.length).toBeGreaterThanOrEqual(1);
@@ -753,7 +755,8 @@ describe("Milestone M6 full end-to-end journey (OAuth, isolation, source:read, M
         JSON.stringify(snapshotSearchElevatedCall.structuredContent),
       ).not.toContain("PrivateBeta");
       for (const hit of snapshotSearchElevated.hits) {
-        expect(hit.documentId).toBe(docA);
+        expect(hit.kind).toBe("document");
+        expect(hit.id).toBe(docA);
         expect(hit.citation.projectIds).toEqual([]);
       }
 

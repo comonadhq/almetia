@@ -435,7 +435,7 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     expect(await bobListResp.json()).toEqual({ projects: [] });
 
     const forbiddenSearch = await app.request(
-      `/v1/brain/search?query=sextant&projectId=${projectOne.id}`,
+      `/v1/library/search?query=sextant&projectIds=${projectOne.id}`,
       { headers: { authorization: `Bearer ${patBrainOnly}` } },
     );
     expect(forbiddenSearch.status).toBe(403);
@@ -451,11 +451,11 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
         id: 1,
         method: "tools/call",
         params: {
-          name: "brain_search",
+          name: "library_search",
           arguments: {
             query: "sextant",
-            scope: "evergreen",
-            projectId: projectOne.id,
+            brainStatuses: ["evergreen"],
+            projectIds: [projectOne.id],
           },
         },
       }),
@@ -466,12 +466,16 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     };
     const searchHits = (
       JSON.parse(mcpSearchBody.result.content[0]?.text ?? "{}") as {
-        hits: { content: string }[];
+        hits: { snippet: string }[];
       }
     ).hits;
     expect(searchHits).toHaveLength(3);
     expect(
-      searchHits.some((h) => h.content.includes("outside every Project")),
+      searchHits.some((h) =>
+        h.snippet
+          .replaceAll(/<\/?mark>/g, "")
+          .includes("outside every Project"),
+      ),
     ).toBe(false);
 
     const driver = await openAutoSqlite(":memory:");
@@ -518,7 +522,7 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     expect(deleteResp.status).toBe(200);
 
     const deletedSearch = await app.request(
-      `/v1/brain/search?query=sextant&projectId=${projectOne.id}`,
+      `/v1/library/search?query=sextant&projectIds=${projectOne.id}`,
       { headers: { authorization: `Bearer ${patBrainProjects}` } },
     );
     expect(deletedSearch.status).toBe(200);

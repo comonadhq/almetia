@@ -3,14 +3,18 @@ import {
   bootSpaceDb,
   chunks,
   documents,
+  documentSnapshots,
   notes,
   type SpaceDb,
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { AiService, FakeAiLayer } from "@almetia/domain-ai";
 import { makeSpaceDbLayer } from "@almetia/runtime";
-import { Effect } from "effect";
+import type { ApiScope } from "@almetia/schemas";
+import { Effect, Layer } from "effect";
 import { capPerDocument, mmrDiversify } from "./diversify";
+import { searchLibrary } from "./library-search";
 import {
   assignCompetitionRanks,
   compareFusedRows,
@@ -18,8 +22,27 @@ import {
   type RankedList,
   reciprocalRankFusion,
 } from "./rrf";
-import { hybridSearch } from "./search";
 import { RawSignalScoreSchema } from "./sql-score";
+
+const ALL_READ_SCOPES: readonly ApiScope[] = [
+  "documents:read",
+  "highlights:read",
+  "brain:read",
+  "source:read",
+  "projects:read",
+];
+
+function searchLayer(spaceDb: SpaceDb, embedding: readonly number[]) {
+  const aiLayer = Layer.effect(
+    AiService,
+    Effect.map(AiService, (base) => ({
+      ...base,
+      embedTexts: (texts: readonly string[]) =>
+        Effect.succeed(texts.map(() => [...embedding])),
+    })),
+  ).pipe(Layer.provide(FakeAiLayer));
+  return Layer.merge(makeSpaceDbLayer(spaceDb), aiLayer);
+}
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -397,8 +420,8 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
           .values({
             spaceId: space1Id,
             title: "Metis Synthesis Note",
-            slug: "metis-synthesis-note",
-            bodyMarkdown: "Metis links adaptive judgment to practical craft.",
+            slug: "synthesis-note",
+            bodyMarkdown: "Links adaptive judgment to practical craft.",
           })
           .returning({ id: notes.id });
 
@@ -409,6 +432,25 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
         ) {
           throw new Error("Failed to seed test records");
         }
+
+        await tx.insert(documentSnapshots).values([
+          {
+            spaceId: space1Id,
+            documentId: evergreenDoc.id,
+            markdownContent:
+              "Metis is practical cunning intelligence forged through craft and navigation.",
+            extractedWith: "test",
+            contentHash: "ret-evergreen-snap",
+          },
+          {
+            spaceId: space1Id,
+            documentId: inboxDoc.id,
+            markdownContent:
+              "Unread inbox link mentioning metis intelligence that must stay hidden by default.",
+            extractedWith: "test",
+            contentHash: "ret-inbox-snap",
+          },
+        ]);
 
         await tx.insert(chunks).values([
           {
@@ -445,18 +487,17 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
     await spaceDb.close();
   });
 
-  test("excludes none inbox Documents by default, includes them under scope=all, and enforces Space RLS", async () => {
-    const layer = makeSpaceDbLayer(spaceDb);
-    const queryEmbedding = unitVector(0);
+  test("excludes none inbox Documents under brainStatuses=evergreen, includes them by default, and enforces Space RLS", async () => {
+    const layer = searchLayer(spaceDb, unitVector(0));
 
     const evergreenRes = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_1,
           spaceId: space1Id,
+          scopes: ALL_READ_SCOPES,
           query: "metis",
-          queryEmbedding,
-          scope: "evergreen",
+          brainStatuses: ["evergreen"],
         }),
         layer,
       ),
@@ -473,12 +514,11 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
 
     const allRes = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_1,
           spaceId: space1Id,
+          scopes: ALL_READ_SCOPES,
           query: "metis",
-          queryEmbedding,
-          scope: "all",
         }),
         layer,
       ),
@@ -488,15 +528,13 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
       allRes.hits.some((h) => h.title === "Unread Inbox Metis Article"),
     ).toBe(true);
 
-    // Cross-Space isolation: User 2 sees 0 results
     const otherSpaceRes = await Effect.runPromise(
       Effect.provide(
-        hybridSearch({
+        searchLibrary({
           userId: USER_2,
           spaceId: space2Id,
+          scopes: ALL_READ_SCOPES,
           query: "metis",
-          queryEmbedding,
-          scope: "all",
         }),
         layer,
       ),
@@ -529,8 +567,8 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
             .values({
               spaceId: tieSpace.id,
               title: "Metis Synthesis Note",
-              slug: "metis-synthesis-note-tie",
-              bodyMarkdown: "Metis links adaptive judgment to practical craft.",
+              slug: "synthesis-note-tie",
+              bodyMarkdown: "Links adaptive judgment to practical craft.",
             })
             .returning({ id: notes.id });
 
@@ -551,7 +589,7 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
             .values({
               spaceId: tieSpace.id,
               kind: "book",
-              title: "Double Astrolabe Manual",
+              title: "Astrolabe Guide and Astrolabe Manual",
               readingStatus: "archived",
               brainStatus: "evergreen",
               fetchStatus: "ready",
@@ -563,8 +601,8 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
             .values({
               spaceId: tieSpace.id,
               title: "Single Astrolabe Note",
-              slug: "single-astrolabe-note-tie",
-              bodyMarkdown: "Astrolabe note with one occurrence.",
+              slug: "single-instrument-note-tie",
+              bodyMarkdown: "Instrument note with one occurrence.",
             })
             .returning({ id: notes.id });
 
@@ -573,8 +611,8 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
             .values({
               spaceId: tieSpace.id,
               title: "Zero Vector Metis Note",
-              slug: "zero-vector-metis-note-tie",
-              bodyMarkdown: "Metis note with a zero embedding vector.",
+              slug: "zero-vector-note-tie",
+              bodyMarkdown: "Note with an unnormalized zero embedding vector.",
             })
             .returning({ id: notes.id });
 
@@ -587,6 +625,25 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
           ) {
             throw new Error("Failed to seed tie regression records");
           }
+
+          await tx.insert(documentSnapshots).values([
+            {
+              spaceId: tieSpace.id,
+              documentId: evergreenDoc.id,
+              markdownContent:
+                "Metis is practical cunning intelligence forged through craft and navigation.",
+              extractedWith: "test",
+              contentHash: "ret-tie-evergreen-snap",
+            },
+            {
+              spaceId: tieSpace.id,
+              documentId: strongFtsDoc.id,
+              markdownContent:
+                "Astrolabe calibration astrolabe guide astrolabe measurements.",
+              extractedWith: "test",
+              contentHash: "ret-tie-strong-snap",
+            },
+          ]);
 
           await tx.insert(chunks).values([
             {
@@ -632,17 +689,16 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
         },
       );
 
-      const layer = makeSpaceDbLayer(spaceDb);
       const ftsTieRes = await Effect.runPromise(
         Effect.provide(
-          hybridSearch({
+          searchLibrary({
             userId: tieUser,
             spaceId: tieSpace.id,
+            scopes: ALL_READ_SCOPES,
             query: "metis",
-            queryEmbedding: unitVector(0),
-            scope: "evergreen",
+            brainStatuses: ["evergreen"],
           }),
-          layer,
+          searchLayer(spaceDb, unitVector(0)),
         ),
       );
 
@@ -660,19 +716,19 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
 
       const vecTieRes = await Effect.runPromise(
         Effect.provide(
-          hybridSearch({
+          searchLibrary({
             userId: tieUser,
             spaceId: tieSpace.id,
+            scopes: ALL_READ_SCOPES,
             query: "astrolabe",
-            queryEmbedding: unitVector(2),
-            scope: "evergreen",
+            brainStatuses: ["evergreen"],
           }),
-          layer,
+          searchLayer(spaceDb, unitVector(2)),
         ),
       );
 
       expect(vecTieRes.hits.slice(0, 2).map((h) => h.title)).toEqual([
-        "Double Astrolabe Manual",
+        "Astrolabe Guide and Astrolabe Manual",
         "Single Astrolabe Note",
       ]);
       expect(vecTieRes.hits[0]?.score).toBeGreaterThan(
@@ -729,11 +785,19 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
                 Array.from({ length: 30 }, (_, idx) => ({
                   spaceId: ownedSpace.id,
                   title: `Sextant Decoy Note ${idx + 1}`,
-                  slug: `sextant-decoy-note-${caseIndex}-${idx + 1}`,
-                  bodyMarkdown: "Sextant decoy note.",
+                  slug: `decoy-note-a-${caseIndex}-${idx + 1}`,
+                  bodyMarkdown: "Observation decoy note.",
                 })),
               )
               .returning({ id: notes.id });
+
+            await tx.insert(documentSnapshots).values({
+              spaceId: ownedSpace.id,
+              documentId: exactDoc.id,
+              markdownContent: "Sextant calibration guide for clear skies.",
+              extractedWith: "test",
+              contentHash: `ret-split-exact-snap-${caseIndex}`,
+            });
 
             await tx.insert(chunks).values([
               {
@@ -759,7 +823,7 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
               .values({
                 spaceId: ownedSpace.id,
                 kind: "book",
-                title: "Chronometer Exact Guide",
+                title: "Chronometer Exact Chronometer Guide",
                 readingStatus: "archived",
                 brainStatus: "evergreen",
                 fetchStatus: "ready",
@@ -775,11 +839,20 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
                 Array.from({ length: 30 }, (_, idx) => ({
                   spaceId: ownedSpace.id,
                   title: `Chronometer Decoy Note ${idx + 1}`,
-                  slug: `chronometer-decoy-note-${caseIndex}-${idx + 1}`,
-                  bodyMarkdown: "Chronometer decoy note.",
+                  slug: `decoy-note-b-${caseIndex}-${idx + 1}`,
+                  bodyMarkdown: "Instrument decoy note.",
                 })),
               )
               .returning({ id: notes.id });
+
+            await tx.insert(documentSnapshots).values({
+              spaceId: ownedSpace.id,
+              documentId: strongFtsDoc.id,
+              markdownContent:
+                "Chronometer calibration chronometer log chronometer drift.",
+              extractedWith: "test",
+              contentHash: `ret-split-strong-snap-${caseIndex}`,
+            });
 
             await tx.insert(chunks).values([
               {
@@ -803,38 +876,39 @@ describe("@almetia/domain-retrieval live Postgres hybrid FTS + pgvector search",
           },
         );
 
-        const layer = makeSpaceDbLayer(spaceDb);
         const ftsSplitRes = await Effect.runPromise(
           Effect.provide(
-            hybridSearch({
+            searchLibrary({
               userId: splitUser,
               spaceId: ownedSpace.id,
+              scopes: ALL_READ_SCOPES,
               query: "sextant",
-              queryEmbedding: unitVector(5),
-              scope: "evergreen",
+              brainStatuses: ["evergreen"],
               limit: 1,
             }),
-            layer,
+            searchLayer(spaceDb, unitVector(5)),
           ),
         );
         expect(ftsSplitRes.hits[0]?.title).toBe("Exact Sextant Manual");
-        expect(ftsSplitRes.hits[0]?.score).toBeCloseTo(2 / 61, 10);
+        expect(ftsSplitRes.hits[0]?.score).toBeCloseTo(2.5 / 61, 10);
 
         const vecSplitRes = await Effect.runPromise(
           Effect.provide(
-            hybridSearch({
+            searchLibrary({
               userId: splitUser,
               spaceId: ownedSpace.id,
+              scopes: ALL_READ_SCOPES,
               query: "chronometer",
-              queryEmbedding: unitVector(7),
-              scope: "evergreen",
+              brainStatuses: ["evergreen"],
               limit: 1,
             }),
-            layer,
+            searchLayer(spaceDb, unitVector(7)),
           ),
         );
-        expect(vecSplitRes.hits[0]?.title).toBe("Chronometer Exact Guide");
-        expect(vecSplitRes.hits[0]?.score).toBeCloseTo(2 / 61, 10);
+        expect(vecSplitRes.hits[0]?.title).toBe(
+          "Chronometer Exact Chronometer Guide",
+        );
+        expect(vecSplitRes.hits[0]?.score).toBeCloseTo(2.5 / 61, 10);
       } finally {
         await spaceDb.client`delete from auth.users where id = ${splitUser}`;
       }
