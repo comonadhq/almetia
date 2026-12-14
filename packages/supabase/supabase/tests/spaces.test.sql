@@ -1,6 +1,6 @@
 begin;
 
-select plan(444);
+select plan(447);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4443,6 +4443,8 @@ select ok(
   not has_function_privilege('anon', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
   and not has_function_privilege('public', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_highlight_eligible(uuid, text[], text[], text, text)', 'EXECUTE')
+  and not has_function_privilege('anon', 'private.library_highlight_chunk_parts(uuid)', 'EXECUTE')
+  and not has_function_privilege('public', 'private.library_highlight_chunk_parts(uuid)', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_visibility_digest(text[])', 'EXECUTE'),
   'library search helper functions revoke execute from anon and public'
 );
@@ -4586,7 +4588,17 @@ select ok(
 reset role;
 
 update public.agent_grants set operations = array['brain:read','brain:write'] where id = (select grant_id from _lib194);
+update public.highlights
+set text = E'Wayfinding literal\n\nNote: inside text',
+    note = 'Actual note tail'
+where id = (select hl_a from _lib194);
 set local role authenticated;
+select throws_ok(
+  $$select private.library_highlight_chunk_parts((select hl_a from _lib194))$$,
+  '42501',
+  null,
+  'authenticated role cannot call private.library_highlight_chunk_parts'
+);
 select throws_ok(
   $$select private.replace_agent_note_chunks((select note_a from _lib194), '[{"content":"x","anchor":{},"embedding":null}]'::jsonb)$$,
   '42501',
@@ -4596,6 +4608,16 @@ select throws_ok(
 reset role;
 
 set local role almetia_agent;
+select is(
+  private.library_highlight_chunk_parts((select hl_a from _lib194)),
+  array[E'Wayfinding literal\n\nNote: inside text', 'Actual note tail'],
+  'library_highlight_chunk_parts returns exact text and note for a brain:read Highlight with literal Note marker'
+);
+select is(
+  private.library_highlight_chunk_parts((select hl_private from _lib194)),
+  array[]::text[],
+  'library_highlight_chunk_parts returns empty array for an ungranted Highlight'
+);
 select throws_ok(
   $$select private.replace_agent_note_chunks('19400000-0000-4000-8000-000000000099'::uuid, '[{"content":"x","anchor":{},"embedding":null}]'::jsonb)$$,
   '42501',
@@ -4638,6 +4660,7 @@ set local role almetia_agent;
 select ok(
   (select count(*) from public.chunks where space_id = (select space_a from _lib194)) = 0
   and (select count(*) from public.notes where space_id = (select space_a from _lib194)) = 0
+  and private.library_highlight_chunk_parts((select hl_a from _lib194)) = array[]::text[]
   and private.library_visibility_digest(array['brain:read','source:read']) is null,
   'revoked grant blocks all chunks, notes, and visibility digest immediately'
 );

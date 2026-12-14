@@ -417,6 +417,31 @@ as $$
   )
 $$;
 
+create or replace function private.library_highlight_chunk_parts(
+  target_highlight_id uuid
+)
+returns text[]
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce(
+    (
+      select array[h.text, coalesce(h.note, '')]
+      from public.highlights h
+      where h.id = target_highlight_id
+        and h.deleted_at is null
+        and h.space_id in (select private.space_ids_for_user())
+        and (
+          h.id in (select private.grant_highlight_ids('brain:read'))
+          or h.id in (select private.grant_highlight_ids('highlights:read'))
+        )
+    ),
+    array[]::text[]
+  )
+$$;
+
 create or replace function private.library_visibility_digest(requested_ops text[])
 returns text
 language plpgsql
@@ -1129,6 +1154,9 @@ grant execute on function private.library_document_eligible(uuid, text[], text[]
 
 revoke all on function private.library_highlight_eligible(uuid, text[], text[], text, text) from public, anon, authenticated;
 grant execute on function private.library_highlight_eligible(uuid, text[], text[], text, text) to almetia_agent;
+
+revoke all on function private.library_highlight_chunk_parts(uuid) from public, anon, authenticated;
+grant execute on function private.library_highlight_chunk_parts(uuid) to almetia_agent;
 
 revoke all on function private.library_visibility_digest(text[]) from public, anon;
 grant execute on function private.library_visibility_digest(text[]) to authenticated, almetia_agent;

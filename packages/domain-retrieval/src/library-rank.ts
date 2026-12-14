@@ -259,6 +259,16 @@ export function relaxPositivePhrases(query: string): string {
     .join(" ");
 }
 
+export function relaxClauseForTsv(clause: LibraryPhraseClause): string {
+  const parts: string[] = [...clause.positiveScanTerms];
+  for (const neg of clause.negatedTerms) {
+    if (neg.phrase === null) {
+      parts.push(`-${neg.query}`);
+    }
+  }
+  return parts.join(" ");
+}
+
 export function positiveSearchQueryText(query: string): string {
   return tokenizeQuery(query)
     .filter((token) => !token.negated && !isOrOperator(token))

@@ -37,6 +37,7 @@ import {
   pageLibraryEntities,
   planLibrarySlices,
   rankLibraryEntities,
+  relaxClauseForTsv,
   type RankedLibraryEntity,
 } from "./library-rank";
 import { type LibrarySearchRequest, searchLibrary } from "./library-search";
@@ -656,6 +657,17 @@ describe("library-rank pure ranking", () => {
     expect(clauses).toHaveLength(1);
     expect(clauses[0]?.positiveUnquotedTerms).toEqual(terms);
     expect(clauses[0]?.positiveScanTerms).toEqual(terms);
+  });
+
+  test("relaxClauseForTsv strips quoted negated phrases while keeping positive terms and unquoted negations", () => {
+    const clauses = extractQueryPhraseClauses(
+      '"edgealpha note" -excluded -"edgedelta note edgeeps" OR -"only negated"',
+    );
+    expect(clauses).toHaveLength(2);
+    expect(clauses[0] ? relaxClauseForTsv(clauses[0]) : "").toBe(
+      "edgealpha note -excluded",
+    );
+    expect(clauses[1] ? relaxClauseForTsv(clauses[1]) : "").toBe("");
   });
 });
 
@@ -3318,6 +3330,156 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
       }
     } finally {
       await db.client`delete from public.highlights where id = ${crossHl}::uuid`;
+    }
+  });
+
+  test("keeps Highlight text and note boundaries exact when text contains literal Note markers", async () => {
+    const ai = recordingAi("ok", vector({ 0: 1 }));
+    const edgeProject = await insertProject(db, spaceId, "Highlight Edge R5");
+    const literalNoNoteHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "edgealpha\n\nNote: edgebeta",
+      provenance: "verified",
+    });
+    const literalWithNoteHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "edgegamma\n\nNote: edgedelta",
+      note: "edgeeps",
+      provenance: "verified",
+    });
+    const plainWithNoteHl = await insertHighlight(db, spaceId, {
+      documentId: null,
+      text: "edgegamma edgedelta",
+      note: "edgeeps",
+      provenance: "verified",
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: literalNoNoteHl,
+      content: "edgealpha\n\nNote: edgebeta",
+      embedding: vector({ 0: 1 }),
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: literalWithNoteHl,
+      content: "edgegamma\n\nNote: edgedelta\n\nNote: edgeeps",
+      embedding: vector({ 0: 1 }),
+    });
+    await insertChunk(db, spaceId, {
+      highlightId: plainWithNoteHl,
+      content: "edgegamma edgedelta\n\nNote: edgeeps",
+      embedding: vector({ 0: 1 }),
+    });
+    await addItem(db, spaceId, edgeProject, { highlightId: literalNoNoteHl });
+    await addItem(db, spaceId, edgeProject, { highlightId: literalWithNoteHl });
+    await addItem(db, spaceId, edgeProject, { highlightId: plainWithNoteHl });
+    const hlReadGrant = await createGrant(
+      db,
+      spaceId,
+      ["highlights:read"],
+      [edgeProject],
+    );
+    const brainReadGrant = await createGrant(
+      db,
+      spaceId,
+      ["brain:read"],
+      [edgeProject],
+    );
+    const callers: readonly {
+      readonly label: string;
+      readonly scopes: readonly ApiScope[];
+      readonly claims?: SpaceClaims;
+    }[] = [
+      { label: "owner highlights:read", scopes: ["highlights:read"] },
+      { label: "owner brain:read", scopes: ["brain:read"] },
+      {
+        label: "agent highlights:read",
+        scopes: ["highlights:read"],
+        claims: agentClaims(userId, hlReadGrant),
+      },
+      {
+        label: "agent brain:read",
+        scopes: ["brain:read"],
+        claims: agentClaims(userId, brainReadGrant),
+      },
+    ];
+    try {
+      for (const caller of callers) {
+        const runQuery = (query: string, mode: (typeof MODES)[number]) =>
+          searchOk(
+            db,
+            {
+              userId,
+              spaceId,
+              ...(caller.claims === undefined ? {} : { claims: caller.claims }),
+              scopes: caller.scopes,
+              query,
+              mode,
+              types: ["highlight"],
+              limit: 50,
+            },
+            ai,
+          );
+        for (const mode of MODES) {
+          const literalHit = await runQuery('"edgealpha note edgebeta"', mode);
+          expect(idsOf(literalHit, "highlight")).toEqual([literalNoNoteHl]);
+
+          const withNoteHit = await runQuery(
+            '"edgegamma note edgedelta"',
+            mode,
+          );
+          expect(idsOf(withNoteHit, "highlight")).toEqual([literalWithNoteHl]);
+
+          const crossWithNote = await runQuery(
+            '"edgedelta note edgeeps"',
+            mode,
+          );
+          expect(idsOf(crossWithNote, "highlight")).toEqual([]);
+
+          const crossPlain = await runQuery('"edgedelta edgeeps"', mode);
+          expect(idsOf(crossPlain, "highlight")).toEqual([]);
+
+          const negInsideText = await runQuery(
+            'edgegamma -"edgegamma note edgedelta"',
+            mode,
+          );
+          expect(idsOf(negInsideText, "highlight")).toContain(plainWithNoteHl);
+          expect(idsOf(negInsideText, "highlight")).not.toContain(
+            literalWithNoteHl,
+          );
+
+          const negCrossNote = await runQuery(
+            'edgegamma -"edgedelta note edgeeps"',
+            mode,
+          );
+          expect(idsOf(negCrossNote, "highlight")).toContain(literalWithNoteHl);
+          expect(idsOf(negCrossNote, "highlight")).toContain(plainWithNoteHl);
+
+          const negCrossPlain = await runQuery(
+            'edgegamma -"edgedelta edgeeps"',
+            mode,
+          );
+          expect(idsOf(negCrossPlain, "highlight")).toContain(
+            literalWithNoteHl,
+          );
+          expect(idsOf(negCrossPlain, "highlight")).toContain(plainWithNoteHl);
+
+          const negSyntheticWord = await runQuery("edgegamma -note", mode);
+          expect(idsOf(negSyntheticWord, "highlight")).toContain(
+            plainWithNoteHl,
+          );
+          expect(idsOf(negSyntheticWord, "highlight")).not.toContain(
+            literalWithNoteHl,
+          );
+        }
+
+        const posSyntheticWord = await runQuery("edgeeps note", "lexical");
+        expect(idsOf(posSyntheticWord, "highlight")).toEqual([
+          literalWithNoteHl,
+        ]);
+      }
+    } finally {
+      await db.client`delete from public.agent_grants where id in (${hlReadGrant}::uuid, ${brainReadGrant}::uuid)`;
+      await db.client`delete from public.highlights where id in (${literalNoNoteHl}::uuid, ${literalWithNoteHl}::uuid, ${plainWithNoteHl}::uuid)`;
+      await db.client`delete from public.projects where id = ${edgeProject}::uuid`;
     }
   });
 
