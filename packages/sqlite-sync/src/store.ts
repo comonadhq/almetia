@@ -22,9 +22,18 @@ import {
   type SyncDeltaPayload,
   SyncDeltaPayloadSchema,
   SyncSnapshotSchema,
+  type UpdateDocumentMediaPathInput,
+  UpdateDocumentMediaPathInputSchema,
   UpsertDocumentMediaCacheInputSchema,
 } from "./schema";
+import {
+  type LocalLibrarySearchHit,
+  type LocalLibrarySearchParams,
+  refreshSearchIndexInTx,
+  searchLocalLibrary,
+} from "./search-index";
 
+export * from "./search-index";
 export type { DocumentDownloadState, SyncCursor };
 
 export const DEFAULT_SNAPSHOT_CACHE_CAP_BYTES = 500 * 1024 * 1024;
@@ -47,6 +56,15 @@ export interface SnapshotCacheStats {
   readonly evictedCount: number;
   readonly autoCachePaused: boolean;
   readonly pinnedDocumentId: string | null;
+}
+
+export interface CacheBreakdown {
+  readonly totalBytes: number;
+  readonly pinnedBytes: number;
+  readonly unpinnedBytes: number;
+  readonly pinnedCount: number;
+  readonly autoCachePaused: boolean;
+  readonly capBytes: number;
 }
 
 export interface SnapshotEvictionReport {
@@ -733,6 +751,24 @@ export interface LocalSpaceStore {
     documentId: string,
   ) => DocumentDownloadState;
   readonly setPinnedDocumentId: (documentId: string | null) => void;
+  readonly pinDocumentOffline: (
+    documentId: string,
+    spaceId: string,
+    nowIso?: string,
+  ) => void;
+  readonly unpinDocumentOffline: (
+    documentId: string,
+    nowIso?: string,
+  ) => SnapshotEvictionReport;
+  readonly isDocumentPinnedOffline: (documentId: string) => boolean;
+  readonly listPinnedOfflineDocumentIds: (
+    spaceId?: string,
+  ) => readonly string[];
+  readonly getCacheBreakdown: (spaceId?: string) => CacheBreakdown;
+  readonly updateDocumentMediaPath: (
+    input: UpdateDocumentMediaPathInput,
+  ) => boolean;
+  readonly listAllLiveMediaPaths: () => readonly string[];
   readonly getSnapshotCacheStats: () => SnapshotCacheStats;
   readonly touchDocumentSnapshot: (documentId: string, nowIso?: string) => void;
   readonly evictSnapshotsToCap: (options?: {
@@ -789,6 +825,10 @@ export interface LocalSpaceStore {
   readonly listProjectItems: (
     projectId?: string,
   ) => readonly LocalProjectItemRow[];
+  readonly searchLocalLibrary: (
+    params: LocalLibrarySearchParams,
+  ) => readonly LocalLibrarySearchHit[];
+  readonly rebuildSearchIndex: () => void;
   readonly searchLocalSpace: (
     query: string,
     limit?: number,
@@ -1054,6 +1094,7 @@ export function createLocalSpaceStore(
 
   function initSchema(): void {
     driver.transaction(() => {
+      const hadSearchIndex = tableExists("library_search_fts");
       const hadSyncMetaTable = tableExists("sync_meta");
       const hadCaptureEventsTable = tableExists("capture_events");
       const hadKnowledgeLinksTable = tableExists("knowledge_links");
@@ -1067,6 +1108,13 @@ export function createLocalSpaceStore(
             `alter table ${table} add column sync_xid integer not null default 0`,
           );
         }
+      }
+      if (
+        readTableColumns("document_media_cache").has("storage_root") === false
+      ) {
+        driver.exec(
+          "alter table document_media_cache add column storage_root text not null default 'cache' check(storage_root in ('cache','document'))",
+        );
       }
       const docCols = readTableColumns("documents");
       if (!docCols.has("reading_progress")) {
@@ -1202,7 +1250,21 @@ export function createLocalSpaceStore(
       ) {
         evictSnapshotsToCapInTx();
       }
+      if (
+        (hadSearchIndex === false ||
+          readMetaNumber("library_search_version") !== 1) &&
+        driver.all(
+          "select id from documents union all select id from highlights union all select id from notes limit 1",
+        ).length > 0
+      ) {
+        rebuildSearchIndexInTx();
+      }
     });
+  }
+
+  function rebuildSearchIndexInTx(): void {
+    refreshSearchIndexInTx(driver);
+    writeMeta("library_search_version", "1");
   }
 
   function readMetaNumber(key: string): number {
@@ -1729,6 +1791,7 @@ export function createLocalSpaceStore(
               updatedAt,
             ],
           );
+          refreshSearchIndexInTx(driver, { noteIds: [noteId] });
           return 0;
         }
       }
@@ -1777,6 +1840,7 @@ export function createLocalSpaceStore(
           `update documents set ${updates.join(", ")} where id = ?`,
           updateParams,
         );
+        refreshSearchIndexInTx(driver, { documentIds: [localRow.id] });
         break;
       }
       case "project": {
@@ -1851,6 +1915,7 @@ export function createLocalSpaceStore(
           `update highlights set ${updates.join(", ")} where id = ?`,
           updateParams,
         );
+        refreshSearchIndexInTx(driver, { highlightIds: [localRow.id] });
         break;
       }
       case "note": {
@@ -1874,6 +1939,7 @@ export function createLocalSpaceStore(
           `update notes set ${updates.join(", ")} where id = ?`,
           updateParams,
         );
+        refreshSearchIndexInTx(driver, { noteIds: [localRow.id] });
         break;
       }
       default: {
@@ -2139,43 +2205,50 @@ export function createLocalSpaceStore(
     return rows.map((row) => parseAcknowledgedEntityRevisionRow(row));
   }
 
-  function readTotalMediaBytes(): number {
-    const rows = driver.all(
-      `select coalesce(sum(media_bytes), 0) as total_bytes
-       from (
+  const liveMedia = `select m.* from document_media_cache m
+    join documents d on d.id=m.document_id and d.space_id=m.space_id
+    where m.evicted_at is null and m.local_path is not null and d.deleted_at is null
+      and exists (select 1 from document_snapshots s where s.document_id=m.document_id
+        and s.space_id=m.space_id and s.deleted_at is null)`;
+
+  function readTotalMediaBytes(spaceId?: string, pinnedOnly = false): number {
+    const [row] = driver.all(
+      `select coalesce(sum(media_bytes), 0) as total_bytes from (
          select m.local_path, max(m.byte_size) as media_bytes
-         from document_media_cache m
-         inner join documents d on d.id = m.document_id
-         where m.evicted_at is null
-           and m.local_path is not null
-           and d.deleted_at is null
-           and exists (
-             select 1 from document_snapshots ds
-             where ds.document_id = m.document_id and ds.deleted_at is null
-           )
+         from (${liveMedia}) m
+         where (? is null or m.space_id = ?)
          group by m.local_path
+         ${pinnedOnly ? "having max(m.document_id in (select document_id from pinned_offline_documents))" : ""}
        )`,
+      [spaceId ?? null, spaceId ?? null],
     );
-    const first = rows[0];
-    return first === undefined
-      ? 0
-      : TotalBytesRowSchema.parse(first).total_bytes;
+    return TotalBytesRowSchema.parse(row).total_bytes;
+  }
+
+  function hasLiveMediaPathReference(localPath: string): boolean {
+    return (
+      driver.all(`select 1 from (${liveMedia}) where local_path = ? limit 1`, [
+        localPath,
+      ]).length > 0
+    );
   }
 
   const PendingMediaDeleteRowSchema = z.object({
     local_path: z.string(),
   });
 
-  function enqueuePendingMediaDeleteInTx(
+  function queueUnreferencedMediaInTx(
     localPath: string,
     queuedAt: string,
-  ): void {
+  ): boolean {
+    if (hasLiveMediaPathReference(localPath)) return false;
     driver.run(
       `insert into pending_media_deletes (local_path, queued_at)
        values (?, ?)
        on conflict(local_path) do update set queued_at = excluded.queued_at`,
       [localPath, queuedAt],
     );
+    return true;
   }
 
   function listPendingMediaDeletes(): readonly string[] {
@@ -2183,18 +2256,7 @@ export function createLocalSpaceStore(
       .all(
         `select p.local_path
          from pending_media_deletes p
-         where not exists (
-           select 1
-           from document_media_cache m
-           inner join documents d on d.id = m.document_id
-           where m.local_path = p.local_path
-             and m.evicted_at is null
-             and d.deleted_at is null
-             and exists (
-               select 1 from document_snapshots ds
-               where ds.document_id = m.document_id and ds.deleted_at is null
-             )
-         )
+         where not exists (select 1 from (${liveMedia}) m where m.local_path=p.local_path)
          order by p.queued_at asc, p.local_path asc`,
       )
       .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
@@ -2219,7 +2281,7 @@ export function createLocalSpaceStore(
   ): void {
     const orphanRows = driver
       .all(
-        `select m.document_id, m.media_id, m.space_id, m.local_path, m.mime_type, m.byte_size, m.width, m.height, m.evicted_at, m.last_accessed_at
+        `select m.document_id, m.media_id, m.space_id, m.local_path, m.storage_root, m.mime_type, m.byte_size, m.width, m.height, m.evicted_at, m.last_accessed_at
          from document_media_cache m
          left join documents d on d.id = m.document_id
          where m.evicted_at is null
@@ -2250,39 +2312,46 @@ export function createLocalSpaceStore(
       if (row.local_path === null || seenEvictedPaths.has(row.local_path)) {
         continue;
       }
-      const remainingRefs = driver.all(
-        `select count(*) as count
-         from document_media_cache m
-         inner join documents d on d.id = m.document_id
-         where m.local_path = ?
-           and m.evicted_at is null
-           and d.deleted_at is null
-           and exists (
-             select 1 from document_snapshots ds
-             where ds.document_id = m.document_id and ds.deleted_at is null
-           )`,
-        [row.local_path],
-      )[0];
-      const refCount =
-        remainingRefs === undefined
-          ? 0
-          : CountRowSchema.parse(remainingRefs).count;
-      if (refCount === 0) {
-        enqueuePendingMediaDeleteInTx(row.local_path, nowIso);
+      if (queueUnreferencedMediaInTx(row.local_path, nowIso)) {
         seenEvictedPaths.add(row.local_path);
         evictedMediaPaths.push(row.local_path);
       }
     }
   }
 
-  function readTotalSnapshotBytes(): number {
-    const rows = driver.all(
-      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+  function readTotalSnapshotBytes(
+    spaceId?: string,
+    pinnedOnly = false,
+  ): number {
+    const [row] = driver.all(
+      `select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots
+       where deleted_at is null and (? is null or space_id = ?)
+       ${pinnedOnly ? "and document_id in (select document_id from pinned_offline_documents)" : ""}`,
+      [spaceId ?? null, spaceId ?? null],
     );
-    const first = rows[0];
-    const snapshotBytes =
-      first === undefined ? 0 : TotalBytesRowSchema.parse(first).total_bytes;
-    return snapshotBytes + readTotalMediaBytes();
+    return (
+      TotalBytesRowSchema.parse(row).total_bytes +
+      readTotalMediaBytes(spaceId, pinnedOnly)
+    );
+  }
+
+  function isDocumentPinnedOffline(documentId: string): boolean {
+    return (
+      driver.all(
+        "select 1 from pinned_offline_documents where document_id = ?",
+        [documentId],
+      ).length > 0
+    );
+  }
+
+  function listPinnedOfflineDocumentIds(spaceId?: string): readonly string[] {
+    return driver
+      .all(
+        `select document_id from pinned_offline_documents
+      where ? is null or space_id = ? order by pinned_at, document_id`,
+        [spaceId ?? null, spaceId ?? null],
+      )
+      .map((row) => z.string().parse(row.document_id));
   }
 
   function isSnapshotAutoCachePaused(): boolean {
@@ -2332,6 +2401,7 @@ export function createLocalSpaceStore(
        inner join documents d on d.id = ds.document_id
        where ds.deleted_at is null
          and d.deleted_at is null
+         and ds.document_id not in (select document_id from pinned_offline_documents)
          and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
          and (? is null or ds.document_id <> ?)`,
       [pinnedDocumentId, pinnedDocumentId],
@@ -2386,6 +2456,7 @@ export function createLocalSpaceStore(
            inner join documents d on d.id = ds.document_id
            where ds.deleted_at is null
              and d.deleted_at is null
+             and ds.document_id not in (select document_id from pinned_offline_documents)
              and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
              ${exclusionClause}
            group by ds.document_id, ds.space_id
@@ -2401,7 +2472,7 @@ export function createLocalSpaceStore(
         const beforeBytes = remainingBytes;
         const docMediaRows = driver
           .all(
-            `select document_id, media_id, space_id, local_path, mime_type, byte_size, width, height, evicted_at, last_accessed_at
+            `select document_id, media_id, space_id, local_path, storage_root, mime_type, byte_size, width, height, evicted_at, last_accessed_at
              from document_media_cache
              where document_id = ? and evicted_at is null and local_path is not null`,
             [candidate.document_id],
@@ -2421,25 +2492,10 @@ export function createLocalSpaceStore(
         );
         for (const mediaRow of docMediaRows) {
           if (mediaRow.local_path === null) continue;
-          const remainingRefs = driver.all(
-            `select count(*) as count
-             from document_media_cache m
-             inner join documents d on d.id = m.document_id
-             where m.local_path = ?
-               and m.evicted_at is null
-               and d.deleted_at is null
-               and exists (
-                 select 1 from document_snapshots ds
-                 where ds.document_id = m.document_id and ds.deleted_at is null
-               )`,
-            [mediaRow.local_path],
-          )[0];
-          const refCount =
-            remainingRefs === undefined
-              ? 0
-              : CountRowSchema.parse(remainingRefs).count;
-          if (refCount === 0 && !seenEvictedPaths.has(mediaRow.local_path)) {
-            enqueuePendingMediaDeleteInTx(mediaRow.local_path, options.nowIso);
+          if (
+            seenEvictedPaths.has(mediaRow.local_path) === false &&
+            queueUnreferencedMediaInTx(mediaRow.local_path, options.nowIso)
+          ) {
             seenEvictedPaths.add(mediaRow.local_path);
             evictedMediaPaths.push(mediaRow.local_path);
           }
@@ -2465,6 +2521,7 @@ export function createLocalSpaceStore(
       }
     }
 
+    refreshSearchIndexInTx(driver, { snapshotDocumentIds: evictedDocumentIds });
     return {
       evictedDocumentIds,
       evictedMediaPaths,
@@ -2544,6 +2601,62 @@ export function createLocalSpaceStore(
     );
   }
 
+  function previousMediaPath(
+    documentId: string,
+    mediaId: string,
+  ): string | null {
+    const [row] = driver.all(
+      `select local_path from document_media_cache
+      where document_id=? and media_id=? and evicted_at is null and local_path is not null`,
+      [documentId, mediaId],
+    );
+    return row === undefined
+      ? null
+      : PendingMediaDeleteRowSchema.parse(row).local_path;
+  }
+
+  function reconcileMediaPathsInTx(
+    previousPath: string | null,
+    localPath: string,
+    nowIso: string,
+  ): void {
+    driver.run("delete from pending_media_deletes where local_path = ?", [
+      localPath,
+    ]);
+    if (previousPath !== null && previousPath !== localPath) {
+      queueUnreferencedMediaInTx(previousPath, nowIso);
+    }
+  }
+
+  function updateDocumentMediaPath(
+    input: UpdateDocumentMediaPathInput,
+  ): boolean {
+    const media = UpdateDocumentMediaPathInputSchema.parse(input);
+    const nowIso = media.nowIso ?? new Date().toISOString();
+    return driver.transaction(() => {
+      const previous = previousMediaPath(media.documentId, media.mediaId);
+      if (previous === null) return false;
+      driver.run(
+        `update document_media_cache set local_path=?,storage_root=?,byte_size=coalesce(?,byte_size),last_accessed_at=?
+        where document_id=? and media_id=?`,
+        [
+          media.localPath,
+          media.storageRoot,
+          media.byteSize ?? null,
+          nowIso,
+          media.documentId,
+          media.mediaId,
+        ],
+      );
+      reconcileMediaPathsInTx(previous, media.localPath, nowIso);
+      evictSnapshotsToCapInTx({
+        nowIso,
+        extraProtectedDocumentIds: [media.documentId],
+      });
+      return true;
+    });
+  }
+
   function upsertDocumentMediaCache(
     rawMedia: z.input<typeof UpsertDocumentMediaCacheInputSchema>,
     options?: {
@@ -2554,25 +2667,20 @@ export function createLocalSpaceStore(
     const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
     const accessedAt = options?.nowIso ?? new Date().toISOString();
     return driver.transaction(() => {
-      const prevRows = driver.all(
-        `select local_path
-         from document_media_cache
-         where document_id = ? and media_id = ? and evicted_at is null and local_path is not null
-         limit 1`,
-        [media.documentId, media.mediaId],
-      );
-      const previousPath =
-        prevRows[0] !== undefined
-          ? PendingMediaDeleteRowSchema.parse(prevRows[0]).local_path
-          : null;
+      const previousPath = previousMediaPath(media.documentId, media.mediaId);
       driver.run(
         `insert into document_media_cache (
-          document_id, media_id, space_id, local_path, mime_type,
+          document_id, media_id, space_id, local_path, storage_root, mime_type,
           byte_size, width, height, evicted_at, last_accessed_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, null, ?)
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?)
         on conflict(document_id, media_id) do update set
           space_id = excluded.space_id,
           local_path = excluded.local_path,
+          storage_root = case
+            when document_media_cache.local_path = excluded.local_path and ? is null
+              then document_media_cache.storage_root
+            else excluded.storage_root
+          end,
           mime_type = excluded.mime_type,
           byte_size = excluded.byte_size,
           width = coalesce(excluded.width, document_media_cache.width),
@@ -2584,38 +2692,16 @@ export function createLocalSpaceStore(
           media.mediaId,
           media.spaceId,
           media.localPath,
+          media.storageRoot ?? "cache",
           media.mimeType,
           media.byteSize,
           media.width ?? null,
           media.height ?? null,
           accessedAt,
+          media.storageRoot ?? null,
         ],
       );
-      driver.run("delete from pending_media_deletes where local_path = ?", [
-        media.localPath,
-      ]);
-      if (previousPath !== null && previousPath !== media.localPath) {
-        const remainingPrev = driver.all(
-          `select count(*) as count
-           from document_media_cache m
-           inner join documents d on d.id = m.document_id
-           where m.local_path = ?
-             and m.evicted_at is null
-             and d.deleted_at is null
-             and exists (
-               select 1 from document_snapshots ds
-               where ds.document_id = m.document_id and ds.deleted_at is null
-             )`,
-          [previousPath],
-        )[0];
-        const prevRefCount =
-          remainingPrev === undefined
-            ? 0
-            : CountRowSchema.parse(remainingPrev).count;
-        if (prevRefCount === 0) {
-          enqueuePendingMediaDeleteInTx(previousPath, accessedAt);
-        }
-      }
+      reconcileMediaPathsInTx(previousPath, media.localPath, accessedAt);
       const extraProtectedDocumentIds =
         options?.pinDocument !== false ? [media.documentId] : [];
       return evictSnapshotsToCapInTx({
@@ -2630,7 +2716,7 @@ export function createLocalSpaceStore(
   ): readonly LocalDocumentMediaRow[] {
     return driver
       .all(
-        `select document_id, media_id, space_id, local_path, mime_type,
+        `select document_id, media_id, space_id, local_path, storage_root, mime_type,
                 byte_size, width, height, evicted_at, last_accessed_at
          from document_media_cache
          where document_id = ?
@@ -2693,6 +2779,9 @@ export function createLocalSpaceStore(
       driver.run("delete from evicted_snapshots where document_id = ?", [
         snap.documentId,
       ]);
+      refreshSearchIndexInTx(driver, {
+        snapshotDocumentIds: [snap.documentId],
+      });
       const extraProtectedDocumentIds =
         options?.pinDocument !== false ? [snap.documentId] : [];
       return evictSnapshotsToCapInTx({
@@ -2888,6 +2977,7 @@ export function createLocalSpaceStore(
         const byteSize = computeUtf8ByteLength(snap.markdownContent);
         const isUnpinnedNewSnapshot =
           snap.documentId !== pinnedDocumentId &&
+          isDocumentPinnedOffline(snap.documentId) === false &&
           !hasActiveSnapshotForDocument(snap.documentId);
         if (isUnpinnedNewSnapshot) {
           if (isSnapshotAutoCachePaused()) {
@@ -2920,6 +3010,11 @@ export function createLocalSpaceStore(
         }
       }
 
+      if (deletedDocumentInDelta) {
+        driver.run(
+          "delete from pinned_offline_documents where document_id in (select id from documents where deleted_at is not null)",
+        );
+      }
       if (deletedDocumentInDelta || tombstoneSnapshots.length > 0) {
         reclaimOrphanedDeletedMediaInTx(
           new Date().toISOString(),
@@ -3369,6 +3464,12 @@ export function createLocalSpaceStore(
         );
       }
 
+      refreshSearchIndexInTx(driver, {
+        documentIds: payload.documents.map((doc) => doc.id),
+        snapshotDocumentIds: payload.snapshots.map((snap) => snap.documentId),
+        highlightIds: payload.highlights.map((hl) => hl.id),
+        noteIds: payload.notes.map((note) => note.id),
+      });
       if (observedSpaceId !== null && getActiveSpaceId() === null) {
         setActiveSpaceId(observedSpaceId);
       }
@@ -3551,6 +3652,12 @@ export function createLocalSpaceStore(
     assignUnassignedOutboxSpace,
     getTableRowCounts,
     applyDelta,
+    searchLocalLibrary(params) {
+      return searchLocalLibrary(driver, params);
+    },
+    rebuildSearchIndex() {
+      driver.transaction(rebuildSearchIndexInTx);
+    },
     listDocuments() {
       return driver
         .all(
@@ -3607,7 +3714,7 @@ export function createLocalSpaceStore(
            byte_size, last_accessed_at, sync_seq, sync_xid, captured_at
          from document_snapshots
          where deleted_at is null and document_id = ?
-         order by captured_at desc limit 1`,
+         order by captured_at desc, id desc limit 1`,
         [documentId],
       );
       const first = rows[0];
@@ -3624,6 +3731,36 @@ export function createLocalSpaceStore(
       ) {
         evictSnapshotsToCap();
       }
+    },
+    pinDocumentOffline(documentId, spaceId, nowIso) {
+      driver.run(
+        `insert into pinned_offline_documents(document_id,space_id,pinned_at)
+        select id,space_id,? from documents where id=? and space_id=? and deleted_at is null
+        on conflict(document_id) do nothing`,
+        [nowIso ?? new Date().toISOString(), documentId, spaceId],
+      );
+    },
+    unpinDocumentOffline(documentId, nowIso) {
+      return driver.transaction(() => {
+        driver.run("delete from pinned_offline_documents where document_id=?", [
+          documentId,
+        ]);
+        return evictSnapshotsToCapInTx({ nowIso });
+      });
+    },
+    isDocumentPinnedOffline,
+    listPinnedOfflineDocumentIds,
+    getCacheBreakdown(spaceId) {
+      const totalBytes = readTotalSnapshotBytes(spaceId);
+      const pinnedBytes = readTotalSnapshotBytes(spaceId, true);
+      return {
+        totalBytes,
+        pinnedBytes,
+        unpinnedBytes: totalBytes - pinnedBytes,
+        pinnedCount: listPinnedOfflineDocumentIds(spaceId).length,
+        autoCachePaused: isSnapshotAutoCachePaused(),
+        capBytes: snapshotCacheCapBytes,
+      };
     },
     getSnapshotCacheStats,
     touchDocumentSnapshot,
@@ -3650,17 +3787,14 @@ export function createLocalSpaceStore(
       }
       return PendingMediaDeleteRowSchema.parse(first).local_path;
     },
-    hasLiveMediaPathReference(localPath) {
-      if (localPath.length === 0) return false;
-      const rows = driver.all(
-        `select count(*) as count
-         from document_media_cache
-         where local_path = ?
-           and evicted_at is null`,
-        [localPath],
-      );
-      const first = rows[0];
-      return first !== undefined && CountRowSchema.parse(first).count > 0;
+    hasLiveMediaPathReference,
+    updateDocumentMediaPath,
+    listAllLiveMediaPaths() {
+      return driver
+        .all(
+          `select distinct local_path from (${liveMedia}) order by local_path`,
+        )
+        .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
     },
     markDocumentMediaMissingOnDisk(documentId, mediaIds, nowIso) {
       const normalized = [
@@ -4673,6 +4807,7 @@ export function createLocalSpaceStore(
             params.updatedAt,
           ],
         );
+        refreshSearchIndexInTx(driver, { highlightIds: [params.entityId] });
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },
@@ -4880,9 +5015,9 @@ export function createLocalSpaceStore(
       return CountRowSchema.parse(first).count;
     },
     wipe() {
-      inFlightOutboxCounts.clear();
-      pinnedDocumentId = null;
       driver.transaction(() => {
+        driver.run("delete from library_search_fts");
+        driver.run("delete from pinned_offline_documents");
         driver.run("delete from documents");
         driver.run("delete from document_snapshots");
         driver.run("delete from evicted_snapshots");
@@ -4902,6 +5037,8 @@ export function createLocalSpaceStore(
         driver.run("delete from acknowledged_reviews");
         driver.run("delete from acknowledged_entity_revisions");
       });
+      inFlightOutboxCounts.clear();
+      pinnedDocumentId = null;
     },
     getStats,
     close() {

@@ -49,11 +49,27 @@ export const localEvictedSnapshots = sqliteTable("evicted_snapshots", {
   evictedAt: text("evicted_at").notNull(),
 });
 
+export const localPinnedOfflineDocuments = sqliteTable(
+  "pinned_offline_documents",
+  {
+    documentId: text("document_id").primaryKey(),
+    spaceId: text("space_id").notNull(),
+    pinnedAt: text("pinned_at").notNull(),
+  },
+);
+
+const storageRoots = ["cache", "document"] as const;
+export const MediaStorageRootSchema = z.enum(storageRoots);
+export type MediaStorageRoot = z.infer<typeof MediaStorageRootSchema>;
+
 export const localDocumentMedia = sqliteTable("document_media_cache", {
   documentId: text("document_id").notNull(),
   mediaId: text("media_id").notNull(),
   spaceId: text("space_id").notNull().default(""),
   localPath: text("local_path"),
+  storageRoot: text("storage_root", { enum: storageRoots })
+    .notNull()
+    .default("cache"),
   mimeType: text("mime_type").notNull(),
   byteSize: integer("byte_size").notNull().default(0),
   width: integer("width"),
@@ -72,6 +88,7 @@ export const UpsertDocumentMediaCacheInputSchema = z.object({
   mediaId: z.string().min(1),
   spaceId: z.string().min(1),
   localPath: z.string().min(1),
+  storageRoot: MediaStorageRootSchema.optional(),
   mimeType: z.string().min(1),
   byteSize: z.number().int().nonnegative(),
   width: z.number().int().positive().nullable().optional(),
@@ -81,11 +98,26 @@ export type UpsertDocumentMediaCacheInput = z.infer<
   typeof UpsertDocumentMediaCacheInputSchema
 >;
 
+export const UpdateDocumentMediaPathInputSchema =
+  UpsertDocumentMediaCacheInputSchema.pick({
+    documentId: true,
+    mediaId: true,
+    localPath: true,
+  }).extend({
+    storageRoot: MediaStorageRootSchema,
+    byteSize: UpsertDocumentMediaCacheInputSchema.shape.byteSize.optional(),
+    nowIso: z.string().optional(),
+  });
+export type UpdateDocumentMediaPathInput = z.infer<
+  typeof UpdateDocumentMediaPathInputSchema
+>;
+
 export const LocalDocumentMediaRowSchema = z.object({
   document_id: z.string(),
   media_id: z.string(),
   space_id: z.string(),
   local_path: z.string().nullable(),
+  storage_root: MediaStorageRootSchema,
   mime_type: z.string(),
   byte_size: z.number().int().nonnegative(),
   width: z.number().int().nullable(),
@@ -493,6 +525,11 @@ export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
 export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
 
 export const LOCAL_SQLITE_TABLES_DDL = `
+create virtual table if not exists library_search_fts using fts5(
+  kind unindexed, id unindexed, space_id unindexed, document_id unindexed,
+  search_text, tokenize = "unicode61 tokenchars '%_'"
+);
+
 create table if not exists documents (
   id text primary key,
   space_id text not null,
@@ -532,11 +569,18 @@ create table if not exists evicted_snapshots (
   evicted_at text not null
 );
 
+create table if not exists pinned_offline_documents (
+  document_id text primary key,
+  space_id text not null,
+  pinned_at text not null
+);
+
 create table if not exists document_media_cache (
   document_id text not null,
   media_id text not null,
   space_id text not null default '',
   local_path text,
+  storage_root text not null default 'cache' check(storage_root in ('cache','document')),
   mime_type text not null,
   byte_size integer not null default 0,
   width integer,
@@ -545,6 +589,9 @@ create table if not exists document_media_cache (
   last_accessed_at text not null default '',
   primary key (document_id, media_id)
 );
+
+create index if not exists idx_document_media_cache_path
+  on document_media_cache (local_path) where evicted_at is null;
 
 create index if not exists idx_document_media_cache_media_id
   on document_media_cache (media_id);
@@ -753,6 +800,7 @@ create table if not exists acknowledged_entity_revisions (
 export const LOCAL_SQLITE_INDEXES_DDL = `
 create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
 create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
+create index if not exists document_snapshots_latest_idx on document_snapshots (document_id, captured_at desc, id desc) where deleted_at is null;
 create index if not exists document_snapshots_doc_accessed_idx on document_snapshots (document_id, last_accessed_at);
 create index if not exists highlights_doc_idx on highlights (document_id);
 create index if not exists highlights_space_xid_seq_idx on highlights (space_id, sync_xid, sync_seq);

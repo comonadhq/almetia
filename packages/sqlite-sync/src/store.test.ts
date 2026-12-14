@@ -5319,3 +5319,233 @@ describe("@almetia/sqlite-sync", () => {
     store.close();
   });
 });
+
+describe("Keep offline", () => {
+  const spaceId = "offline";
+  const nowIso = "2026-12-14T10:00:00Z";
+  const documents = ["a", "b"].map((id) => ({
+    id,
+    spaceId,
+    kind: "book",
+    title: "Archive",
+    author: null,
+    canonicalUrl: null,
+    readingStatus: id === "a" ? "archived" : "later",
+    readingProgress: id === "a" ? 0 : 0.9,
+    brainStatus: "reference",
+    fetchStatus: "ready",
+    syncSeq: 1,
+    updatedAt: nowIso,
+    deletedAt: null,
+  }));
+  const page = {
+    documents,
+    snapshots: documents.map(({ id }) => ({
+      id,
+      spaceId,
+      documentId: id,
+      markdownContent: "voyage",
+      extractedWith: "test",
+      contentHash: id,
+      syncSeq: 1,
+      capturedAt: nowIso,
+      deletedAt: null,
+    })),
+    cursorSeq: 1,
+    hasMore: false,
+    highlights: [],
+    notes: [],
+    recallCards: [],
+  } satisfies SyncDeltaPayload;
+  const media = {
+    spaceId,
+    mediaId: "map",
+    localPath: "/cache/map",
+    mimeType: "image/png",
+    byteSize: 50,
+  };
+
+  test("pins survive restart and release a shared file only on final eviction [criterion:CACHE-1] [criterion:CACHE-2] [control:reading-s1-pins] [prop:reading-s1-local]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    let fail = false;
+    const store = createLocalSpaceStore({
+      ...driver,
+      run(sql, params) {
+        driver.run(sql, params);
+        if (fail && sql.includes("insert into evicted_snapshots"))
+          throw new Error("eviction failed");
+      },
+    });
+    store.initSchema();
+    store.applyDelta(page);
+    const capBytes = 500 * 1024 * 1024;
+    for (const documentId of ["a", "b"])
+      store.pinDocumentOffline(documentId, spaceId, nowIso);
+    for (const documentId of ["a", "b"])
+      store.upsertDocumentMediaCache(
+        { ...media, documentId, byteSize: capBytes },
+        { pinDocument: false },
+      );
+    const reopened = createLocalSpaceStore(driver);
+    reopened.initSchema();
+    expect(reopened.listPinnedOfflineDocumentIds(spaceId)).toEqual(["a", "b"]);
+    expect(reopened.listPinnedOfflineDocumentIds("other")).toEqual([]);
+    expect(reopened.getCacheBreakdown(spaceId)).toEqual({
+      totalBytes: capBytes + 12,
+      pinnedBytes: capBytes + 12,
+      unpinnedBytes: 0,
+      pinnedCount: 2,
+      autoCachePaused: true,
+      capBytes,
+    });
+    expect(reopened.getCacheBreakdown("other").totalBytes).toBe(0);
+    expect(reopened.evictSnapshotsToCap().evictedDocumentIds).toEqual([]);
+    fail = true;
+    expect(() => store.unpinDocumentOffline("a", nowIso)).toThrow(
+      "eviction failed",
+    );
+    expect(store.isDocumentPinnedOffline("a")).toBe(true);
+    expect(store.getLatestSnapshot("a")?.markdown_content).toBe("voyage");
+    fail = false;
+    store.unpinDocumentOffline("a", nowIso);
+    expect(store.isDocumentPinnedOffline("a")).toBe(false);
+    expect(
+      store
+        .searchLocalLibrary({ spaceId, query: "voyage" })
+        .map((hit) => hit.id),
+    ).toEqual(["b"]);
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.listAllLiveMediaPaths()).toEqual([media.localPath]);
+    store.unpinDocumentOffline("b", nowIso);
+    expect(store.listPendingMediaDeletes()).toEqual([media.localPath]);
+    expect(store.listAllLiveMediaPaths()).toEqual([]);
+    expect(store.getCacheBreakdown()).toEqual({
+      totalBytes: 0,
+      pinnedBytes: 0,
+      unpinnedBytes: 0,
+      pinnedCount: 0,
+      autoCachePaused: false,
+      capBytes,
+    });
+    store.close();
+  });
+
+  test("migrates cache paths, switches roots, and reclaims only the last reference [criterion:CACHE-2] [control:reading-s1-media]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`create table document_media_cache (
+      document_id text not null,media_id text not null,space_id text not null,
+      local_path text,mime_type text not null,byte_size integer not null,
+      width integer,height integer,evicted_at text,last_accessed_at text not null,
+      primary key(document_id,media_id));
+      insert into document_media_cache values ('a','map','offline','/cache/map','image/png',50,null,null,null,'today');`);
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("cache");
+    store.upsertDocumentMediaCache({ ...media, documentId: "b" });
+    store.pinDocumentOffline("a", spaceId);
+    expect(store.getCacheBreakdown().pinnedBytes).toBe(56);
+    expect(store.getCacheBreakdown().unpinnedBytes).toBe(6);
+    const move = {
+      mediaId: "map",
+      localPath: "/document/map",
+      storageRoot: "document",
+      nowIso,
+    } as const;
+    store.updateDocumentMediaPath({ ...move, documentId: "a", byteSize: 51 });
+    expect(store.listDocumentMedia("a")[0]).toMatchObject({
+      local_path: move.localPath,
+      storage_root: "document",
+      byte_size: 51,
+    });
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "a",
+      localPath: move.localPath,
+      byteSize: 51,
+    });
+    expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("document");
+    expect(driver.all("select local_path from pending_media_deletes")).toEqual(
+      [],
+    );
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.listAllLiveMediaPaths()).toEqual([
+      media.localPath,
+      move.localPath,
+    ]);
+    store.updateDocumentMediaPath({ ...move, documentId: "b" });
+    expect(store.listPendingMediaDeletes()).toEqual([media.localPath]);
+    expect(driver.all("select local_path from pending_media_deletes")).toEqual([
+      { local_path: media.localPath },
+    ]);
+    expect(store.listDocumentMedia("b")[0]?.byte_size).toBe(50);
+    for (const id of ["a", "b"]) {
+      store.applyDelta({
+        ...page,
+        documents: documents
+          .filter((doc) => doc.id === id)
+          .map((doc) => ({ ...doc, syncSeq: 2, deletedAt: nowIso })),
+        snapshots: [],
+      });
+      expect(store.listPendingMediaDeletes()).toEqual(
+        id === "a" ? [media.localPath] : [media.localPath, move.localPath],
+      );
+    }
+    expect(store.listPinnedOfflineDocumentIds()).toEqual([]);
+    store.close();
+  });
+
+  test("rolls back both storage roots, pins and search together on failed wipe [criterion:CACHE-1] [criterion:CACHE-2] [control:reading-s1-wipe]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    let fail = false;
+    const store = createLocalSpaceStore({
+      ...driver,
+      run(sql, params) {
+        driver.run(sql, params);
+        if (fail && sql === "delete from sync_meta")
+          throw new Error("wipe failed");
+      },
+    });
+    store.initSchema();
+    store.applyDelta(page);
+    store.pinDocumentOffline("a", spaceId);
+    store.upsertDocumentMediaCache({ ...media, documentId: "a" });
+    store.updateDocumentMediaPath({
+      documentId: "a",
+      mediaId: "map",
+      localPath: "/document/map",
+      storageRoot: "document",
+    });
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "b",
+      localPath: "/cache/other",
+    });
+    fail = true;
+    expect(() => store.wipe()).toThrow("wipe failed");
+    expect(store.getCursor()).toBe(1);
+    expect(store.listPinnedOfflineDocumentIds()).toEqual(["a"]);
+    expect(store.listPendingMediaDeletes()).toEqual([media.localPath]);
+    expect(store.listAllLiveMediaPaths()).toEqual([
+      "/cache/other",
+      "/document/map",
+    ]);
+    expect(store.searchLocalLibrary({ spaceId, query: "voyage" })).toHaveLength(
+      2,
+    );
+    fail = false;
+    store.wipe();
+    expect(store.getCursor()).toBe(0);
+    expect(store.listPinnedOfflineDocumentIds()).toEqual([]);
+    expect(store.listPendingMediaDeletes()).toEqual([]);
+    expect(store.listAllLiveMediaPaths()).toEqual([]);
+    expect(
+      store.searchLocalLibrary({
+        spaceId,
+        query: "voyage",
+        includeDiscarded: true,
+      }),
+    ).toEqual([]);
+    store.close();
+  });
+});
