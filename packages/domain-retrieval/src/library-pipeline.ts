@@ -49,6 +49,7 @@ import {
   type LibrarySlicePlan,
   pageLibraryEntities,
   planLibrarySlices,
+  positiveSearchQueryText,
   type RankedLibraryEntity,
   rankLibraryEntities,
   sortMatchedIn,
@@ -1049,14 +1050,15 @@ export function loadCandidates(
   prepared: PreparedSearch,
 ): Effect.Effect<CandidateSet, RetrievalError | LibrarySearchCursorStale> {
   return Effect.gen(function* () {
+    const positiveQuery = positiveSearchQueryText(prepared.query);
     const [gate] = yield* selectRows(
       tx,
       sql`select
           ${visibilityDigest(prepared)} as digest,
-          case
-            when numnode(websearch_to_tsquery('english', ${prepared.query})) = 0 then false
-            else not (''::tsvector @@ websearch_to_tsquery('english', ${prepared.query}))
-          end as searchable`,
+          (
+            numnode(websearch_to_tsquery('english', ${prepared.query})) > 0
+            and numnode(websearch_to_tsquery('english', ${positiveQuery})) > 0
+          ) as searchable`,
       GateRowSchema,
     );
     const digest = gate?.digest ?? null;

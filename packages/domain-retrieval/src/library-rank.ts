@@ -160,9 +160,19 @@ export function extractQuotedPhrases(query: string): readonly string[] {
     .filter((phrase) => phrase.length > 0);
 }
 
+export function positiveSearchQueryText(query: string): string {
+  return tokenizeQuery(query)
+    .filter((token) => !token.negated && !isOrOperator(token))
+    .map(formatQueryToken)
+    .join(" ");
+}
+
 export function hasPositiveSearchTerms(query: string): boolean {
   return tokenizeQuery(query).some(
-    (token) => !token.negated && /[\p{L}\p{N}]/u.test(token.text),
+    (token) =>
+      !token.negated &&
+      !isOrOperator(token) &&
+      /[\p{L}\p{N}]/u.test(token.text),
   );
 }
 

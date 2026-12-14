@@ -1686,6 +1686,19 @@ describe("searchLibrary [control:library-search-phrase-fts]", () => {
     });
     expect(idsOf(brainOnly, "highlight")).toEqual([orHighlight]);
     expect(idsOf(brainOnly, "note")).toEqual([orNote]);
+
+    for (const mode of MODES) {
+      const mixedOrNeg = await searchOk(db, {
+        ...request("velvet OR -calm"),
+        mode,
+      });
+      expect(idsOf(mixedOrNeg, "note")).toContain(ids.note);
+      const stopwordOrNeg = await searchOk(db, {
+        ...request("the OR -calm"),
+        mode,
+      });
+      expect(stopwordOrNeg.hits).toEqual([]);
+    }
   });
 });
 
