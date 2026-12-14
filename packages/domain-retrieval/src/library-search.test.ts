@@ -3067,16 +3067,6 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
     const otherDoc = await insertDocument(db, other.spaceId, {
       title: "Comet hidden",
     });
-    await db.client.unsafe(
-      `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
-       select $1, $2, g, 'comet hidden ' || g, ${near} from generate_series(1, 15000) g`,
-      [other.spaceId, otherDoc],
-    );
-    await db.client.unsafe(
-      `insert into public.documents (space_id, kind, title, title_embedding)
-       select $1, 'web', 'Comet hidden ' || g, ${near} from generate_series(1, 1000) g`,
-      [other.spaceId],
-    );
     const hiddenProject = await insertProject(db, spaceId, "Hidden");
     const hiddenDoc = await insertDocument(db, spaceId, {
       title: "Comet hidden here",
@@ -3084,11 +3074,23 @@ describe("searchLibrary [control:library-search-hnsw-isolation] [control:library
     });
     await addItem(db, spaceId, hiddenProject, { documentId: hiddenDoc });
     await insertSnapshot(db, spaceId, hiddenDoc, "comet hidden body");
-    await db.client.unsafe(
-      `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
-       select $1, $2, g, 'comet hidden ' || g, ${near} from generate_series(1, 5000) g`,
-      [spaceId, hiddenDoc],
-    );
+    await Promise.all([
+      db.client.unsafe(
+        `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
+         select $1, $2, g, 'comet hidden', ${near} from generate_series(1, 14000) g`,
+        [other.spaceId, otherDoc],
+      ),
+      db.client.unsafe(
+        `insert into public.documents (space_id, kind, title, title_embedding)
+         select $1, 'web', 'Comet hidden ' || g, ${near} from generate_series(1, 1000) g`,
+        [other.spaceId],
+      ),
+      db.client.unsafe(
+        `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
+         select $1, $2, g, 'comet hidden', ${near} from generate_series(1, 5000) g`,
+        [spaceId, hiddenDoc],
+      ),
+    ]);
     await db.client`analyze public.chunks, public.documents, public.document_snapshots`;
 
     const after = await collectPages(db, request);

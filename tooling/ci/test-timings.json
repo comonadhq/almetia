@@ -101,7 +101,7 @@
     "packages/domain-recall/src/digest.test.ts": 50,
     "packages/domain-recall/src/learning.test.ts": 171,
     "packages/domain-recall/src/scheduler.test.ts": 15,
-    "packages/domain-retrieval/src/library-search.test.ts": 28000,
+    "packages/domain-retrieval/src/library-search.test.ts": 45000,
     "packages/domain-retrieval/src/related.test.ts": 244,
     "packages/domain-retrieval/src/retrieval.test.ts": 158,
     "packages/domain-retrieval/src/routing.test.ts": 220,
