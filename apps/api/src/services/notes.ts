@@ -150,7 +150,6 @@ function serializeNoteRecord(row: typeof notes.$inferSelect): NoteRecordDto {
 
 const NOTE_CHUNK_EMBED_BATCH_SIZE = 64;
 const NOTE_CHUNK_INSERT_BATCH_SIZE = 200;
-const AGENT_NOTE_CHUNK_MAX_CHARS = 48_000;
 
 function buildNoteChunks(
   title: string,
@@ -188,18 +187,6 @@ async function embedTextsInBatches(
     }
   }
   return results;
-}
-
-async function embedNoteChunk(
-  title: string,
-  bodyMarkdown: string,
-): Promise<readonly number[]> {
-  const searchable = `${title}\n\n${bodyMarkdown}`.slice(
-    0,
-    AGENT_NOTE_CHUNK_MAX_CHARS,
-  );
-  const vectors = await embedTextsWithFallback([searchable]);
-  return vectors[0] ?? [];
 }
 
 async function upsertNoteSearchChunk(
@@ -1105,13 +1092,21 @@ export async function updateAgentNote(
     updated.title !== existing.title ||
     updated.bodyMarkdown !== existing.bodyMarkdown
   ) {
-    const embedding = await embedNoteChunk(updated.title, updated.bodyMarkdown);
-    if (embedding.length === 1536) {
-      const vectorLiteral = `[${embedding.join(",")}]`;
-      await tx.execute(
-        sql`select private.set_agent_chunk_embedding('note', ${updated.id}::uuid, ${vectorLiteral}::extensions.vector(1536))`,
-      );
-    }
+    const pieces = buildNoteChunks(updated.title, updated.bodyMarkdown);
+    const embeddings = await embedTextsInBatches(
+      pieces.map((piece) => piece.content),
+    );
+    const payload = pieces.map((piece, idx) => {
+      const vector = embeddings[idx] ?? [];
+      return {
+        content: piece.content,
+        anchor: piece.anchor,
+        embedding: vector.length === 1536 ? `[${vector.join(",")}]` : null,
+      };
+    });
+    await tx.execute(
+      sql`select private.replace_agent_note_chunks(${updated.id}::uuid, ${JSON.stringify(payload)}::jsonb)`,
+    );
   }
   const detail = await getNoteById(tx, spaceId, input.id);
   if (detail.kind !== "ok") return detail;

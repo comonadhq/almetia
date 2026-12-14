@@ -1,6 +1,6 @@
 begin;
 
-select plan(439);
+select plan(444);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4582,6 +4582,54 @@ update _lib194_digests set after_member_digest = private.library_visibility_dige
 select ok(
   (select before_digest is not null and length(before_digest) = 64 and after_member_digest is not null and before_digest <> after_member_digest from _lib194_digests),
   'library_visibility_digest works without projects:read and changes on Project Membership edit'
+);
+reset role;
+
+update public.agent_grants set operations = array['brain:read','brain:write'] where id = (select grant_id from _lib194);
+set local role authenticated;
+select throws_ok(
+  $$select private.replace_agent_note_chunks((select note_a from _lib194), '[{"content":"x","anchor":{},"embedding":null}]'::jsonb)$$,
+  '42501',
+  null,
+  'authenticated role cannot call private.replace_agent_note_chunks'
+);
+reset role;
+
+set local role almetia_agent;
+select throws_ok(
+  $$select private.replace_agent_note_chunks('19400000-0000-4000-8000-000000000099'::uuid, '[{"content":"x","anchor":{},"embedding":null}]'::jsonb)$$,
+  '42501',
+  null,
+  'replace_agent_note_chunks denies an ungranted Note'
+);
+select throws_ok(
+  $$select private.replace_agent_note_chunks((select note_a from _lib194), '[]'::jsonb)$$,
+  '22023',
+  null,
+  'replace_agent_note_chunks rejects an empty chunk list'
+);
+select lives_ok(
+  $$select private.replace_agent_note_chunks(
+    (select note_a from _lib194),
+    jsonb_build_array(
+      jsonb_build_object('content', 'Chunk zero body', 'anchor', '{"charStart":0,"charEnd":15}'::jsonb, 'embedding', '[' || array_to_string(array_fill(0.01::real, array[1536]), ',') || ']'),
+      jsonb_build_object('content', 'Chunk one tail', 'anchor', '{"charStart":15,"charEnd":29}'::jsonb, 'embedding', '[' || array_to_string(array_fill(0.02::real, array[1536]), ',') || ']')
+    )
+  )$$,
+  'replace_agent_note_chunks replaces multi-chunk Note chunks and embeddings for an authorized agent'
+);
+update public.notes set title = 'Wayfinding Renamed 194' where id = (select note_a from _lib194);
+select ok(
+  (select count(*) from public.chunks where note_id = (select note_a from _lib194) and deleted_at is null) = 2
+  and exists (
+    select 1 from public.chunks
+    where note_id = (select note_a from _lib194)
+      and deleted_at is null
+      and chunk_index = 1
+      and content = 'Chunk one tail'
+      and embedding is not null
+  ),
+  'title-only agent update on a multi-chunk Note preserves chunk_index > 0 rows and embeddings'
 );
 reset role;
 

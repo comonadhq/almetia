@@ -317,18 +317,46 @@ set search_path = ''
 as $$
 declare
   searchable text;
+  has_multi_chunks boolean;
 begin
   if tg_table_name = 'notes' then
     if new.title is not distinct from old.title and new.body_markdown is not distinct from old.body_markdown then
       return new;
     end if;
-    searchable := left(new.title || E'\n\n' || new.body_markdown, 48000);
+    searchable := new.title || E'\n\n' || new.body_markdown;
+    if new.body_markdown is not distinct from old.body_markdown then
+      select exists (
+        select 1
+        from public.chunks
+        where space_id = new.space_id
+          and note_id = new.id
+          and deleted_at is null
+          and chunk_index > 0
+      )
+      into has_multi_chunks;
+      if has_multi_chunks then
+        update public.chunks
+        set content = left(searchable, 1200), embedding = null
+        where space_id = new.space_id
+          and note_id = new.id
+          and deleted_at is null
+          and chunk_index = 0;
+        return new;
+      end if;
+    end if;
     update public.chunks set deleted_at = now()
-      where space_id = new.space_id and note_id = new.id and deleted_at is null and chunk_index <> 0;
-    update public.chunks set content = searchable, embedding = null
-      where space_id = new.space_id and note_id = new.id and deleted_at is null and chunk_index = 0;
-    if not found then
-      insert into public.chunks (space_id, note_id, chunk_index, content) values (new.space_id, new.id, 0, searchable);
+      where space_id = new.space_id and note_id = new.id and deleted_at is null;
+    if char_length(searchable) <= 1200 then
+      insert into public.chunks (space_id, note_id, chunk_index, content)
+      values (new.space_id, new.id, 0, searchable);
+    else
+      insert into public.chunks (space_id, note_id, chunk_index, content)
+      select
+        new.space_id,
+        new.id,
+        (row_number() over (order by seg.pos) - 1)::int,
+        substr(searchable, seg.pos, 1200)
+      from generate_series(1, char_length(searchable), 1040) as seg(pos);
     end if;
   else
     if new.note is not distinct from old.note then
@@ -346,3 +374,85 @@ begin
 end;
 $$;
 revoke all on function private.reindex_agent_edit() from public, anon, authenticated, almetia_agent;
+
+create or replace function private.replace_agent_note_chunks(
+  target_note_id uuid,
+  chunk_items jsonb
+)
+returns void
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_space_id uuid;
+  v_count int;
+begin
+  if current_setting('role', true) <> 'almetia_agent' then
+    raise exception 'almetia_agent role required' using errcode = '42501';
+  end if;
+  select n.space_id
+  into v_space_id
+  from public.notes n
+  where n.id = target_note_id
+    and n.deleted_at is null
+    and n.space_id in (select private.space_ids_for_user())
+    and n.id in (select private.grant_note_ids('brain:write'))
+    and private.space_is_entitled(n.space_id)
+  for update;
+  if v_space_id is null then
+    raise exception 'note write denied' using errcode = '42501';
+  end if;
+  if chunk_items is null or jsonb_typeof(chunk_items) <> 'array' then
+    raise exception 'chunk_items must be a JSON array' using errcode = '22023';
+  end if;
+  v_count := jsonb_array_length(chunk_items);
+  if v_count < 1 or v_count > 500 then
+    raise exception 'chunk_items length out of range' using errcode = '22023';
+  end if;
+  if exists (
+    select 1
+    from jsonb_array_elements(chunk_items) as elem(item)
+    where jsonb_typeof(elem.item) <> 'object'
+      or elem.item->>'content' is null
+      or char_length(elem.item->>'content') > 48000
+      or jsonb_typeof(coalesce(elem.item->'anchor', '{}'::jsonb)) <> 'object'
+  ) then
+    raise exception 'invalid chunk item payload' using errcode = '22023';
+  end if;
+  with prior as (
+    select distinct on (c.content) c.content, c.embedding
+    from public.chunks c
+    where c.space_id = v_space_id
+      and c.note_id = target_note_id
+      and c.deleted_at is null
+      and c.embedding is not null
+    order by c.content, c.chunk_index asc
+  ),
+  retired as (
+    update public.chunks
+    set deleted_at = now()
+    where space_id = v_space_id
+      and note_id = target_note_id
+      and deleted_at is null
+    returning id
+  )
+  insert into public.chunks (space_id, note_id, chunk_index, content, anchor, embedding)
+  select
+    v_space_id,
+    target_note_id,
+    (elem.ord - 1)::int,
+    elem.item->>'content',
+    coalesce(elem.item->'anchor', '{}'::jsonb),
+    coalesce(
+      nullif(elem.item->>'embedding', '')::extensions.vector(1536),
+      p.embedding
+    )
+  from jsonb_array_elements(chunk_items) with ordinality as elem(item, ord)
+  left join prior p on p.content = elem.item->>'content'
+  order by elem.ord;
+end;
+$$;
+revoke all on function private.replace_agent_note_chunks(uuid, jsonb) from public, anon, authenticated;
+grant execute on function private.replace_agent_note_chunks(uuid, jsonb) to almetia_agent;

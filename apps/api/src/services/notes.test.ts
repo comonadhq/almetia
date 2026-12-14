@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -36,6 +36,7 @@ import {
   listNotes,
   type NoteOutcome,
   reconcileNoteLinks,
+  updateAgentNote,
   updateNoteById,
 } from "./notes";
 import { pullSpaceDelta, pushSpaceOps } from "./sync";
@@ -636,5 +637,143 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
     );
     expect(activeChunks.length).toBeGreaterThan(100);
     expect(activeChunks.every((row) => row.content.length <= 1360)).toBe(true);
+  });
+
+  test("preserves full chunk coverage and embeddings when an agent updates a 200,000-char Note title or body", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const bodyBase =
+      "Agent searchable commonplace paragraph with distinct prose. ".repeat(
+        3_300,
+      );
+    const initialBody = `${bodyBase}agenttailmarker${uniq}`;
+    expect(initialBody.length).toBeGreaterThan(190_000);
+    expect(initialBody.length).toBeLessThanOrEqual(200_000);
+
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createNote(tx, spaceA, {
+          title: `Agent Long Note ${uniq}`,
+          slug: `agent-long-${uniq}`,
+          bodyMarkdown: initialBody,
+        }),
+    );
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") return;
+    const noteId = created.value.note.id;
+
+    const projectId = randomUUID();
+    const tokenId = randomUUID();
+    const grantId = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(projects).values({
+          id: projectId,
+          spaceId: spaceA,
+          name: `Agent Note Project ${uniq}`,
+        });
+        await tx.insert(projectItems).values({
+          spaceId: spaceA,
+          projectId,
+          noteId,
+        });
+      },
+    );
+    await spaceDb.client`
+      insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${tokenId}, ${spaceA}, ${`agent-note-${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, ${["brain:read", "brain:write"]})
+    `;
+    await spaceDb.client`
+      insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+      values (${grantId}, ${spaceA}, ${tokenId}, ${`agent-note-${uniq}`}, ${["brain:read", "brain:write"]}, now() + interval '1 day')
+    `;
+    await spaceDb.client`
+      insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (${spaceA}, ${grantId}, ${projectId})
+    `;
+
+    const titleUpdated = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: noteId,
+          title: `Agent Renamed Title ${uniq}`,
+        }),
+    );
+    expect(titleUpdated.kind).toBe("ok");
+
+    const chunksAfterTitle = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            chunkIndex: chunks.chunkIndex,
+            content: chunks.content,
+            embedding: chunks.embedding,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(chunksAfterTitle.length).toBeGreaterThan(100);
+    expect(chunksAfterTitle.every((row) => row.content.length <= 1360)).toBe(
+      true,
+    );
+    const tailAfterTitle = chunksAfterTitle.find((row) =>
+      row.content.includes(`agenttailmarker${uniq}`),
+    );
+    expect(tailAfterTitle).toBeDefined();
+    expect(tailAfterTitle?.embedding).not.toBeNull();
+
+    const editedBody = `${bodyBase}agenteditedtail${uniq}`;
+    const bodyUpdated = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: noteId,
+          bodyMarkdown: editedBody,
+        }),
+    );
+    expect(bodyUpdated.kind).toBe("ok");
+
+    const chunksAfterBody = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            chunkIndex: chunks.chunkIndex,
+            content: chunks.content,
+            embedding: chunks.embedding,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(chunksAfterBody.length).toBeGreaterThan(100);
+    expect(chunksAfterBody.every((row) => row.content.length <= 1360)).toBe(
+      true,
+    );
+    const tailAfterBody = chunksAfterBody.find((row) =>
+      row.content.includes(`agenteditedtail${uniq}`),
+    );
+    expect(tailAfterBody).toBeDefined();
+    expect(tailAfterBody?.embedding).not.toBeNull();
   });
 });
