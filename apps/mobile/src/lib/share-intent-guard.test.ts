@@ -681,7 +681,7 @@ test("[criterion:CAP-4] [control:retry-space-lock] blocks a retry in another Spa
   );
 });
 
-test("[criterion:CAP-1] persists edited payload with durable key across crash before ack and mints a fresh key when re-sharing with different edits", () => {
+test("[criterion:CAP-1] persists edited payload with durable key across crash before ack and mints a fresh key when re-sharing with different edits", async () => {
   const storage = new Map<string, string>();
   let next = 0;
   const mint = () => `op-${String(++next)}`;
@@ -763,4 +763,18 @@ test("[criterion:CAP-1] persists edited payload with durable key across crash be
     idempotencyKey: "op-1",
     payload: editedDraft,
   });
+
+  const { createHash } = await import("node:crypto");
+  const { sha256BytesHex } = await import("./share-intent-guard");
+  for (const sample of [
+    new Uint8Array([]),
+    new TextEncoder().encode("abc"),
+    new Uint8Array([1, 2, 3, 4]),
+    new Uint8Array([1, 2, 3, 9]),
+    new TextEncoder().encode("a".repeat(200)),
+  ]) {
+    expect(sha256BytesHex(sample)).toBe(
+      createHash("sha256").update(sample).digest("hex"),
+    );
+  }
 });

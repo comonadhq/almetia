@@ -24,22 +24,22 @@ import {
   drainPendingAppGroupShares,
   type SerializedShareDrainOptions,
 } from "./mobile-sync";
+import { classifySharedText, parseBareHttpUrl } from "./share-classify";
+import type { ShareKeyStore } from "./share-intent-guard";
+import {
+  type AppGroupFileBackend,
+  drainAppGroupShareQueue,
+  type ImageShareBackend,
+  type ShareDrainResult,
+  submitImageShare,
+  syncProjectsSnapshot,
+  wipeAppGroupQueue,
+} from "./share-queue";
 import {
   createCoalescedSyncScheduler,
   notifyMobileOutboxEnqueued,
   subscribeMobileOutboxEnqueued,
 } from "./sync-lifecycle";
-import type { ShareKeyStore } from "./share-intent-guard";
-import { classifySharedText, parseBareHttpUrl } from "./share-classify";
-import {
-  type AppGroupFileBackend,
-  drainAppGroupShareQueue,
-  type ShareDrainResult,
-  syncProjectsSnapshot,
-  submitImageShare,
-  type ImageShareBackend,
-  wipeAppGroupQueue,
-} from "./share-queue";
 
 export {
   drainAppGroupShareQueue,
@@ -493,7 +493,7 @@ export async function saveSharedContent(
       fetchFn,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
-    if (verifyAuthorizedSpace() === null)
+    if (verifyAuthorizedSpace() !== spaceId)
       return {
         mode: "space_switch_required",
         contentKind: "image",
@@ -614,7 +614,7 @@ export async function saveSharedContent(
   const syncOp: SyncPushOp = parsedOp.data;
 
   const queueOffline = (reason?: string): SaveSharedContentResult => {
-    if (verifyAuthorizedSpace() === null) {
+    if (verifyAuthorizedSpace() !== spaceId) {
       return {
         mode: "space_switch_required",
         contentKind,
@@ -648,8 +648,24 @@ export async function saveSharedContent(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
 
+    if (verifyAuthorizedSpace() !== spaceId) {
+      return {
+        mode: "space_switch_required",
+        contentKind,
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+      };
+    }
+
     if (resp.ok) {
-      const parsedReply = SyncPushResultSchema.safeParse(await resp.json());
+      const rawReply: unknown = await resp.json();
+      if (verifyAuthorizedSpace() !== spaceId) {
+        return {
+          mode: "space_switch_required",
+          contentKind,
+          reason: SPACE_SWITCH_REQUIRED_REASON,
+        };
+      }
+      const parsedReply = SyncPushResultSchema.safeParse(rawReply);
       if (!parsedReply.success) {
         return queueOffline("Unexpected sync response");
       }
@@ -692,6 +708,13 @@ export async function saveSharedContent(
     }
 
     const reason = await readResponseReason(resp);
+    if (verifyAuthorizedSpace() !== spaceId) {
+      return {
+        mode: "space_switch_required",
+        contentKind,
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+      };
+    }
     if (resp.status === 402) {
       return { mode: "billing_required", contentKind, reason };
     }

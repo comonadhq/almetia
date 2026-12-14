@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import * as capture from "./share-capture";
 import {
+  countPendingAppGroupCaptures,
   createInMemoryAppGroupBackend,
   drainPendingImageShares,
-  countPendingAppGroupCaptures,
 } from "./share-queue";
 
 const spaceId = "11111111-1111-4111-8111-111111111111";
@@ -329,4 +329,177 @@ test("[criterion:CAP-7] [criterion:CAP-5] [control:sync-receipt] carries the Cap
     resolvedToInbox: true,
   });
   store.close();
+});
+
+test("[criterion:CACHE-5] [criterion:CAP-1] late share responses after local wipe, sign-out, or Space switch never restore share keys or expose passage text", async () => {
+  const {
+    performMobileLocalWipe,
+    performMobileSignOut,
+    performMobileSpaceSwitch,
+  } = await import("./auth/sign-out");
+  const {
+    buildShareIntentFingerprint,
+    clearShareKeyNamespace,
+    createPrefixedShareKeyStore,
+    createShareIntentGuard,
+  } = await import("./share-intent-guard");
+
+  const secretPassage = "Confidential passage text never left on disk";
+  const secretNote = "Private annotation text";
+  const fp = buildShareIntentFingerprint({ text: secretPassage });
+  const digest = "digest-fp-1";
+  const spaceB = "22222222-2222-4222-8222-222222222222";
+  const userId = "owner-share-1";
+  const captureEventId = "55555555-5555-4555-8555-555555555555";
+  const entityId = "66666666-6666-4666-8666-666666666666";
+
+  for (const mode of ["wipe", "signout", "switch"] as const) {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+
+    const kv = new Map<string, string>();
+    const kvBackend = {
+      getAllKeysSync: () => [...kv.keys()],
+      getItemSync: (key: string) => kv.get(key) ?? null,
+      setItemSync: (key: string, value: string) => {
+        kv.set(key, value);
+      },
+      removeItemSync: (key: string) => kv.delete(key),
+    };
+    const shareStore = createPrefixedShareKeyStore(kvBackend);
+    const guard =
+      createShareIntentGuard<capture.SharedContentPayload>(shareStore);
+    const opId = `op-${mode}-1`;
+    const draft: capture.SharedContentPayload = {
+      kind: "text",
+      rawText: secretPassage,
+      title: "Private Title",
+      note: secretNote,
+      sourceUrl: null,
+      projectId: null,
+    };
+
+    const started = guard.beginSubmit(fp, () => opId, draft, spaceId, digest);
+    expect(started.ok).toBe(true);
+    if (!started.ok) throw new Error("Expected ok");
+
+    const gate: { release: (() => void) | null; entered: (() => void) | null } =
+      { release: null, entered: null };
+    const enteredPromise = new Promise<void>((resolve) => {
+      gate.entered = resolve;
+    });
+
+    const savePromise = capture.saveSharedContent({
+      payload: started.payload,
+      idempotencyKey: started.idempotencyKey,
+      store,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId,
+      spaceId,
+      verifyAuthorizedSpace: () =>
+        store.getVerifiedUserId() === userId ? store.getActiveSpaceId() : null,
+      fetchFn: async () => {
+        gate.entered?.();
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        return Response.json({
+          results: [
+            {
+              clientOpId: opId,
+              kind: "highlight.standalone.create",
+              status: "applied",
+              replayed: false,
+              captureEventId,
+              resolvedToInbox: false,
+              entityId,
+            },
+          ],
+          serverTime: timestamp,
+        });
+      },
+    });
+
+    await enteredPromise;
+    const authStorage = {
+      getItem: async () => null,
+      setItem: async () => {},
+      removeItem: async () => {},
+      clearAll: async () => {},
+    };
+    const clearShareKeys = () => {
+      clearShareKeyNamespace(kvBackend);
+    };
+    if (mode === "wipe") {
+      await performMobileLocalWipe({
+        store,
+        storage: authStorage,
+        clearShareKeys,
+        wipeAppGroup: async () => true,
+      });
+    } else if (mode === "signout") {
+      await performMobileSignOut({
+        store,
+        storage: authStorage,
+        force: true,
+        clearShareKeys,
+        wipeAppGroup: async () => true,
+      });
+    } else {
+      await performMobileSpaceSwitch({
+        store,
+        nextSpaceId: spaceB,
+        force: true,
+        clearSessionKeys: false,
+        clearProjectsSnapshot: async () => true,
+        clearShareKeys,
+        wipeAppGroup: async () => true,
+      });
+    }
+    expect([...kv.keys()]).toEqual([]);
+
+    gate.release?.();
+    const saveResult = await savePromise;
+    expect(saveResult.mode).toBe("space_switch_required");
+
+    guard.finishSubmit("succeeded", fp);
+    expect([...kv.keys()]).toEqual([]);
+    store.close();
+  }
+
+  const kvCompleted = new Map<string, string>();
+  const kvCompletedBackend = {
+    getAllKeysSync: () => [...kvCompleted.keys()],
+    getItemSync: (key: string) => kvCompleted.get(key) ?? null,
+    setItemSync: (key: string, value: string) => {
+      kvCompleted.set(key, value);
+    },
+    removeItemSync: (key: string) => kvCompleted.delete(key),
+  };
+  const guardNormal = createShareIntentGuard(
+    createPrefixedShareKeyStore(kvCompletedBackend),
+  );
+  guardNormal.beginSubmit(
+    fp,
+    () => "op-normal-1",
+    {
+      kind: "text" as const,
+      rawText: secretPassage,
+      title: "Private Title",
+      note: secretNote,
+      sourceUrl: null,
+      projectId: null,
+    },
+    spaceId,
+    digest,
+  );
+  guardNormal.finishSubmit("succeeded", fp);
+  for (const [k, v] of kvCompleted.entries()) {
+    expect(k).not.toContain(secretPassage);
+    expect(k).not.toContain(secretNote);
+    expect(v).not.toContain(secretPassage);
+    expect(v).not.toContain(secretNote);
+  }
 });

@@ -811,7 +811,8 @@ function useShareForm() {
         setHeld({ payload: submitted, userId: owner, spaceId: space });
       }
       const succeeded =
-        result.mode === "uploaded" || result.mode === "queued_offline";
+        (result.mode === "uploaded" || result.mode === "queued_offline") &&
+        authorizedSpace(owner) === space;
       const finished = guard.finishSubmit(
         succeeded
           ? "succeeded"
