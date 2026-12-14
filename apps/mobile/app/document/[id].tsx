@@ -359,16 +359,12 @@ export default function MobileDocumentReaderScreen() {
   );
 
   const handleRetryMedia = useCallback(
-    (mediaId: string) => {
+    (_mediaId: string) => {
       if (documentId === null || !view.authorized) return;
-      getMobileSpaceStore().markDocumentMediaMissingOnDisk(
-        documentId,
-        [mediaId],
-        new Date().toISOString(),
-      );
+      reloadView();
       setMediaRetryTick((prev) => prev + 1);
     },
-    [documentId, view.authorized],
+    [documentId, reloadView, view.authorized],
   );
 
   useEffect(() => {

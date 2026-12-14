@@ -7,6 +7,7 @@ import {
   projectMarkdownToReaderText,
 } from "@almetia/schemas";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import {
   createChunkedSecureStorage,
   performMobileLocalWipe,
@@ -3814,5 +3815,194 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
       storeA.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] stale Reader retry button never clears a newly stored durable media reference under HTTP 503", () => {
+    const script = `
+import { mock } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import React from "react";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { sha256BytesHex } from "./src/lib/share-intent-guard";
+
+const SPACE_ID = "10000000-0000-4000-8000-000000000010";
+globalThis.__DEV__ = false;
+const USER_ID = "user-reader-retry";
+const DOC_ID = "20000000-0000-4000-8000-000000000011";
+const MEDIA_ID = "50000000-0000-4000-8000-000000000001";
+const NOW_ISO = "2026-12-14T12:00:00.000Z";
+
+const dir = mkdtempSync(join(tmpdir(), "almetia-r7-stale-retry-"));
+const dbPath = join(dir, "space.sqlite");
+const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+
+try {
+  storeA.initSchema();
+  storeB.initSchema();
+  storeA.setActiveSpaceOwner(SPACE_ID, USER_ID);
+  storeA.applyDelta({
+    cursorXid: 1, cursorSeq: 1, hasMore: false,
+    documents: [{
+      id: DOC_ID, spaceId: SPACE_ID, kind: "web", title: "Reader Retry Doc",
+      author: null, canonicalUrl: "https://example.com/reader-retry",
+      readingStatus: "inbox", brainStatus: "evergreen", fetchStatus: "ready",
+      readingProgress: 0, syncSeq: 1, syncXid: 1, updatedAt: NOW_ISO, deletedAt: null,
+    }],
+    snapshots: [], highlights: [], recallCards: [], notes: [],
+    projects: [], projectItems: [], captureEvents: [],
+    learningEnrolments: [], reviewEvents: [],
+  });
+  storeA.upsertDocumentSnapshot({
+    id: "40000000-0000-4000-8000-000000000971",
+    spaceId: SPACE_ID,
+    documentId: DOC_ID,
+    markdownContent: "Article body.\\n\\n![Diagram](almetia-media:" + MEDIA_ID + ")",
+    extractedWith: "defuddle",
+    contentHash: "snap-reader-retry",
+    syncSeq: 2,
+    syncXid: 1,
+    capturedAt: NOW_ISO,
+    deletedAt: null,
+  }, { nowIso: NOW_ISO, pinDocument: true });
+
+  const validBytes = new Uint8Array([7, 8, 9, 10]);
+  const validHash = sha256BytesHex(validBytes);
+  const docPath = "file:///document/almetia-media/" + SPACE_ID + "/" + validHash + ".png";
+  const files = new Map();
+
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return new Response("Unavailable", { status: 503 });
+  };
+
+  const authVal = { session: { user: { id: USER_ID }, access_token: "token-1" }, userEmail: null };
+  const themeVal = {
+    scheme: "light",
+    tokens: {
+      colors: {
+        background: "#fff", surface: "#fff", surfaceRaised: "#eee",
+        border: "#ccc", text: "#000", textMuted: "#666", textFaint: "#999",
+        accent: "#00f", onAccent: "#fff",
+      },
+      radii: { small: 4, medium: 8 },
+    },
+  };
+
+  mock.module("expo", () => ({
+    requireNativeView: () => null,
+    requireOptionalNativeModule: () => null,
+  }));
+  const router = { push: () => {}, replace: () => {}, back: () => {} };
+  mock.module("expo-router", () => ({
+    Stack: { Screen: () => null },
+    useFocusEffect: (cb) => {
+      React.useEffect(() => cb(), [cb]);
+    },
+    useLocalSearchParams: () => ({ id: DOC_ID }),
+    useRouter: () => router,
+  }));
+  mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
+  mock.module("@/lib/auth/supabase", () => ({ DEFAULT_MOBILE_API_URL: "https://api.example.com" }));
+  mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => storeA }));
+  mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
+  mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));
+  mock.module("@/lib/mobile-media-fs", () => ({
+    createExpoMediaFileBackend: () => ({
+      mediaFilePath: (spaceId, hash, ext, root = "cache") =>
+        "file:///" + root + "/almetia-media/" + spaceId + "/" + hash + "." + ext,
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path) => files.has(path),
+      getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+      readFileBytes: async (path) => {
+        const existing = files.get(path);
+        return existing === undefined ? null : new Uint8Array(existing);
+      },
+      downloadToPath: async () => {
+        throw new Error("Should not download under HTTP 503");
+      },
+      deleteFileIfExists: async (path) => {
+        files.delete(path);
+      },
+      purgeAllMedia: async () => {
+        files.clear();
+      },
+    }),
+  }));
+
+  const { act, fireEvent, render, screen } = await import("./src/test/native");
+  const { setNativeReaderTextViewForTests } = await import("./modules/almetia-reader-text/src");
+  setNativeReaderTextViewForTests(null);
+  const { default: MobileDocumentReaderScreen } = await import("./app/document/[id]");
+
+  render(React.createElement(MobileDocumentReaderScreen));
+  for (let i = 0; i < 6; i += 1) {
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  }
+
+  const retryBtn = screen.getByLabelText("Retry image download for Diagram");
+  const fetchBeforeRetry = fetchCalls;
+
+  files.set(docPath, new Uint8Array(validBytes));
+  storeB.upsertDocumentMediaCache({
+    documentId: DOC_ID,
+    mediaId: MEDIA_ID,
+    spaceId: SPACE_ID,
+    localPath: docPath,
+    storageRoot: "document",
+    mimeType: "image/png",
+    byteSize: validBytes.byteLength,
+  }, { nowIso: NOW_ISO });
+  storeB.pinDocumentOffline(DOC_ID, SPACE_ID, NOW_ISO);
+
+  await act(async () => {
+    fireEvent.click(retryBtn);
+  });
+  for (let i = 0; i < 6; i += 1) {
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  }
+
+  const rowAfter = storeB.listDocumentMedia(DOC_ID)[0] ?? null;
+  console.log(JSON.stringify({
+    localPath: rowAfter?.local_path ?? null,
+    storageRoot: rowAfter?.storage_root ?? null,
+    evictedAt: rowAfter?.evicted_at ?? null,
+    expectedDocPath: docPath,
+    fetchAfterRetry: fetchCalls - fetchBeforeRetry,
+    stillShowingRetry: screen.queryByLabelText("Retry image download for Diagram") !== null,
+  }));
+} finally {
+  storeB.close();
+  storeA.close();
+  rmSync(dir, { recursive: true, force: true });
+}
+`;
+    const proc = Bun.spawnSync({
+      cmd: [process.execPath, "-e", script],
+      cwd: join(import.meta.dir, "../.."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(proc.stderr.toString());
+    }
+    const out = z
+      .object({
+        localPath: z.string().nullable(),
+        storageRoot: z.string().nullable(),
+        evictedAt: z.string().nullable(),
+        expectedDocPath: z.string(),
+        fetchAfterRetry: z.number(),
+        stillShowingRetry: z.boolean(),
+      })
+      .parse(JSON.parse(proc.stdout.toString().trim()));
+    expect(out.localPath).toBe(out.expectedDocPath);
+    expect(out.storageRoot).toBe("document");
+    expect(out.evictedAt).toBeNull();
+    expect(out.fetchAfterRetry).toBe(0);
+    expect(out.stillShowingRetry).toBe(false);
   });
 });
