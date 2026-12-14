@@ -25,6 +25,7 @@ import {
   applyReading,
   resetMobileSpaceVerificationState,
 } from "./mobile-space-view";
+import { syncMobileSpace } from "./mobile-sync";
 import { mapNativeSelection } from "./reader-anchors";
 import { invalidateMobileSyncForAuth } from "./sync-lifecycle";
 
@@ -1435,6 +1436,219 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
     expect(mediaRow?.local_path).toBe(docPath);
     expect(files.has(docPath)).toBe(true);
     expect(files.has(cachePath)).toBe(false);
+
+    store.close();
+  });
+
+  test("[criterion:CACHE-3] fetches missing Snapshot and media before reporting an offline pin as ready and backfills pending pins on reconnect", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+    const md = `Evicted offline article.\n\n![Figure](almetia-media:${MEDIA_1})`;
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_OLD,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Evicted Article",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: DOC_NEW,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Pinned While Offline",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    const files = new Map<string, Uint8Array>();
+    const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const backend: MobileMediaFileBackend = {
+      mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+        `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path) => files.has(path),
+      getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+      downloadToPath: async (_url, targetPath) => {
+        files.set(targetPath, new Uint8Array(payload));
+      },
+      copyFileVerified: async (sourcePath, targetPath) => {
+        const bytes = files.get(sourcePath);
+        if (bytes === undefined) throw new Error("Missing source");
+        files.set(targetPath, new Uint8Array(bytes));
+        return { byteSize: bytes.byteLength };
+      },
+      deleteFileIfExists: async (path) => {
+        files.delete(path);
+      },
+      purgeAllMedia: async () => {
+        files.clear();
+      },
+    };
+
+    const onlineFetch = async (url: string) => {
+      if (url.endsWith("/v1/space/me")) {
+        return Response.json({ id: SPACE_A });
+      }
+      if (url.includes("/v1/sync/pull")) {
+        return Response.json({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [],
+          snapshots: [],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+          captureEvents: [],
+          learningEnrolments: [],
+          reviewEvents: [],
+        });
+      }
+      if (url.includes("/v1/documents/detail")) {
+        const docId = new URL(url).searchParams.get("documentId") ?? DOC_OLD;
+        return Response.json({
+          document: { id: docId, spaceId: SPACE_A },
+          snapshot: {
+            id:
+              docId === DOC_OLD
+                ? "40000000-0000-4000-8000-000000000501"
+                : "40000000-0000-4000-8000-000000000502",
+            markdownContent: md,
+            contentHash: `hash-${docId}`,
+            extractedWith: "defuddle",
+            syncSeq: 3,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+          },
+        });
+      }
+      if (url.endsWith("/v1/media/resolve")) {
+        return Response.json({
+          items: [
+            {
+              mediaId: MEDIA_1,
+              url: "https://storage.example/evicted-pin.png",
+              expiresAt: "2026-12-14T16:00:00.000Z",
+              mimeType: "image/png",
+              byteSize: payload.byteLength,
+              width: 800,
+              height: 400,
+              contentHash: HASH_1,
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const onlinePin = await applyReading({
+      kind: "pin_offline",
+      documentId: DOC_OLD,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      fileBackend: backend,
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      fetchFn: onlineFetch,
+      nowIso: NOW_ISO,
+    });
+    expect(onlinePin.ok).toBe(true);
+    if (onlinePin.ok) {
+      expect(onlinePin.value.offlineReady).toBe(true);
+    }
+    expect(store.getLatestSnapshot(DOC_OLD)).not.toBeNull();
+    expect(store.listDocumentMedia(DOC_OLD)[0]?.storage_root).toBe("document");
+
+    const offlinePin = await applyReading({
+      kind: "pin_offline",
+      documentId: DOC_NEW,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      fileBackend: backend,
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      fetchFn: async () => {
+        throw new TypeError("Offline");
+      },
+      nowIso: NOW_ISO,
+    });
+    expect(offlinePin.ok).toBe(true);
+    if (offlinePin.ok) {
+      expect(offlinePin.value.offlineReady).toBe(false);
+    }
+    expect(store.isDocumentPinnedOffline(DOC_NEW)).toBe(true);
+    expect(store.getLatestSnapshot(DOC_NEW)).toBeNull();
+
+    const synced = await syncMobileSpace({
+      store,
+      apiBaseUrl: "https://api.almetia.com",
+      authToken: "token-1",
+      userId: USER_ID,
+      fetchFn: onlineFetch,
+      nowIso: NOW_ISO,
+      hydratePinnedDocumentMedia: async ({
+        documentId,
+        spaceId,
+        markdownContent,
+        signal,
+      }) => {
+        const slots = projectMarkdownToReaderText(markdownContent).media;
+        if (slots.length === 0) return;
+        await ensureDocumentMediaCached({
+          apiBaseUrl: "https://api.almetia.com",
+          authToken: "token-1",
+          sessionUserId: USER_ID,
+          spaceId,
+          documentId,
+          mediaSlots: slots,
+          getStore: () => store,
+          fileBackend: backend,
+          fetchFn: onlineFetch,
+          signal,
+          nowIso: NOW_ISO,
+        });
+      },
+    });
+    expect(synced.requiresSignIn).toBe(false);
+    expect(store.getLatestSnapshot(DOC_NEW)).not.toBeNull();
+    expect(store.listDocumentMedia(DOC_NEW)[0]?.storage_root).toBe("document");
 
     store.close();
   });

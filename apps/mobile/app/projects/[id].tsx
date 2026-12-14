@@ -20,6 +20,7 @@ import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
@@ -41,6 +42,7 @@ export default function MobileProjectDetailScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
   const lastSessionUserIdRef = useRef<string | null>(sessionUserId);
   const activeProjectIdRef = useRef(projectId);
   const trackedDraftNameRef = useRef<string | null>(null);
@@ -97,16 +99,20 @@ export default function MobileProjectDetailScreen() {
     const sessionChanged = lastSessionUserIdRef.current !== sessionUserId;
     lastSessionUserIdRef.current = sessionUserId;
     sessionUserIdRef.current = sessionUserId;
+    accessTokenRef.current = session?.access_token ?? null;
     if (sessionChanged || activeProjectIdRef.current !== projectId) {
       activeProjectIdRef.current = projectId;
       trackedDraftNameRef.current = null;
     }
     reload(projectId);
-  }, [projectId, reload, sessionUserId]);
+  }, [projectId, reload, session?.access_token, sessionUserId]);
 
   const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const getAuthToken = useCallback(() => accessTokenRef.current, []);
   const rowActions = useDocumentRowActions({
     getSessionUserId,
+    getAuthToken,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
     getStore: getMobileSpaceStore,
     getFileBackend: createExpoMediaFileBackend,
     spaceId: detail?.authorized ? detail.spaceId : null,

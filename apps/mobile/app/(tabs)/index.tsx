@@ -14,6 +14,7 @@ import { MobileQuoteOfTheDayCard } from "@/components/MobileQuoteOfTheDayCard";
 import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import {
   discardFailedOutboxEntry,
   retryFailedOutboxEntry,
@@ -42,6 +43,7 @@ export default function MobileTodayScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
 
   const [today, setToday] = useState<MobileTodayView | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -55,7 +57,8 @@ export default function MobileTodayScreen() {
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
-  }, [sessionUserId]);
+    accessTokenRef.current = session?.access_token ?? null;
+  }, [session?.access_token, sessionUserId]);
 
   const reload = useCallback(() => {
     setToday(
@@ -143,8 +146,11 @@ export default function MobileTodayScreen() {
   );
 
   const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const getAuthToken = useCallback(() => accessTokenRef.current, []);
   const rowActions = useDocumentRowActions({
     getSessionUserId,
+    getAuthToken,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
     getStore: getMobileSpaceStore,
     getFileBackend: createExpoMediaFileBackend,
     spaceId: today?.authorized ? today.spaceId : null,

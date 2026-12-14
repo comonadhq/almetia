@@ -15,6 +15,7 @@ import { DocumentRow } from "@/components/DocumentRow";
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
 import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import {
   discardFailedOutboxEntry,
   retryFailedOutboxEntry,
@@ -65,6 +66,7 @@ export default function MobileLibraryScreen() {
   const { tokens } = useMobileTheme();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
 
   const [readingFilter, setReadingFilter] =
     useState<LibraryReadingFilter>("all");
@@ -82,7 +84,8 @@ export default function MobileLibraryScreen() {
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
-  }, [sessionUserId]);
+    accessTokenRef.current = session?.access_token ?? null;
+  }, [session?.access_token, sessionUserId]);
 
   const reload = useCallback(() => {
     setLibrary(
@@ -109,8 +112,11 @@ export default function MobileLibraryScreen() {
   }, [reload, sessionUserId]);
 
   const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const getAuthToken = useCallback(() => accessTokenRef.current, []);
   const rowActions = useDocumentRowActions({
     getSessionUserId,
+    getAuthToken,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
     getStore: getMobileSpaceStore,
     getFileBackend: createExpoMediaFileBackend,
     spaceId: library.spaceId,

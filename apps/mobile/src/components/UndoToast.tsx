@@ -184,13 +184,22 @@ export function executeRevisionBoundUndo(params: {
 
 export function useDocumentRowActions(params: {
   readonly getSessionUserId: () => string | null;
+  readonly getAuthToken?: () => string | null;
+  readonly apiBaseUrl?: string;
   readonly getStore: () => LocalSpaceStore;
   readonly getFileBackend: () => MobileMediaFileBackend;
   readonly spaceId: string | null;
   readonly onReload: () => void;
 }) {
-  const { getSessionUserId, getStore, getFileBackend, spaceId, onReload } =
-    params;
+  const {
+    getSessionUserId,
+    getAuthToken,
+    apiBaseUrl,
+    getStore,
+    getFileBackend,
+    spaceId,
+    onReload,
+  } = params;
   const [undoEntry, setUndoEntry] = useState<TriageUndoEntry | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -276,24 +285,49 @@ export function useDocumentRowActions(params: {
       if (userId === null) {
         return;
       }
-      void applyReading({
-        kind: nextPinned ? "pin_offline" : "unpin_offline",
-        documentId,
-        sessionUserId: userId,
-        getStore,
-        fileBackend: getFileBackend(),
-      }).then((outcome) => {
+      const authToken = getAuthToken?.() ?? undefined;
+      void applyReading(
+        nextPinned
+          ? {
+              kind: "pin_offline",
+              documentId,
+              sessionUserId: userId,
+              getStore,
+              fileBackend: getFileBackend(),
+              ...(apiBaseUrl !== undefined ? { apiBaseUrl } : {}),
+              ...(authToken !== undefined ? { authToken } : {}),
+              getCurrentSessionUserId: getSessionUserId,
+            }
+          : {
+              kind: "unpin_offline",
+              documentId,
+              sessionUserId: userId,
+              getStore,
+              fileBackend: getFileBackend(),
+            },
+      ).then((outcome) => {
         if (!outcome.ok) {
           setActionNotice(outcome.error.reason);
-        } else {
+        } else if (!nextPinned) {
+          setActionNotice("Removed offline pin.");
+        } else if (outcome.value.offlineReady === false) {
           setActionNotice(
-            nextPinned ? "Pinned for offline reading." : "Removed offline pin.",
+            "Pinned. Offline copy will finish downloading when online.",
           );
+        } else {
+          setActionNotice("Pinned for offline reading.");
         }
         onReload();
       });
     },
-    [getFileBackend, getSessionUserId, getStore, onReload],
+    [
+      apiBaseUrl,
+      getAuthToken,
+      getFileBackend,
+      getSessionUserId,
+      getStore,
+      onReload,
+    ],
   );
 
   const dismissUndo = useCallback(() => {

@@ -1,3 +1,4 @@
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import { Alert } from "react-native";
 import {
   dailyRecallWidget,
@@ -11,6 +12,8 @@ import {
 import { getMobileSpaceStore, getOpenMobileSpaceStore } from "./local-db";
 import {
   drainPendingMediaDeletes,
+  ensureDocumentMediaCached,
+  migratePinnedDocumentMedia,
   recoverMediaStorageOnStartup,
 } from "./mobile-media";
 import { createExpoMediaFileBackend } from "./mobile-media-fs";
@@ -75,6 +78,44 @@ export async function syncActiveMobileSpace(
         dailyRecallWidget.updateSnapshot(props);
       },
       resetWidget: resetDailyRecallWidget,
+      hydratePinnedDocumentMedia: async ({
+        documentId,
+        spaceId,
+        markdownContent,
+        authToken,
+        userId,
+        signal,
+      }) => {
+        if (userId === undefined || userId.length === 0) {
+          return;
+        }
+        const mediaSlots = projectMarkdownToReaderText(markdownContent).media;
+        if (mediaSlots.length === 0) {
+          return;
+        }
+        const fileBackend = createExpoMediaFileBackend();
+        await ensureDocumentMediaCached({
+          apiBaseUrl: DEFAULT_MOBILE_API_URL,
+          authToken,
+          sessionUserId: userId,
+          spaceId,
+          documentId,
+          mediaSlots,
+          getStore: getMobileSpaceStore,
+          fileBackend,
+          signal,
+          getCurrentSessionUserId: async () =>
+            (await getMobileSession())?.user.id ?? null,
+        });
+        await migratePinnedDocumentMedia({
+          documentId,
+          sessionUserId: userId,
+          spaceId,
+          getStore: getMobileSpaceStore,
+          fileBackend,
+          signal,
+        });
+      },
     },
     options,
   );

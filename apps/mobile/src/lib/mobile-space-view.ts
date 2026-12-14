@@ -2,6 +2,7 @@ import {
   type Result,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
+  projectMarkdownToReaderText,
 } from "@almetia/schemas";
 import {
   type CacheBreakdown,
@@ -19,6 +20,7 @@ import {
 } from "./auth/sign-out";
 import {
   drainPendingMediaDeletes,
+  ensureDocumentMediaCached,
   migratePinnedDocumentMedia,
   type MobileMediaFileBackend,
 } from "./mobile-media";
@@ -30,6 +32,7 @@ import {
   type ActiveMobileSpaceSyncDependencies,
   type ActiveMobileSpaceSyncOptions,
   type ActiveMobileSpaceSyncOutcome,
+  ensureDocumentSnapshot,
   isTrustedOfflineCache,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
@@ -732,6 +735,7 @@ export interface ExecuteActiveMobileSpaceSyncDependencies {
   readonly updateWidget: ActiveMobileSpaceSyncDependencies["updateWidget"];
   readonly resetWidget?: () => Promise<void> | void;
   readonly appGroupBackend?: AppGroupFileBackend | null;
+  readonly hydratePinnedDocumentMedia?: ActiveMobileSpaceSyncDependencies["hydratePinnedDocumentMedia"];
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
 }
@@ -778,6 +782,9 @@ export async function executeActiveMobileSpaceSync(
       : {}),
     ...(deps.appGroupBackend !== undefined
       ? { appGroupBackend: deps.appGroupBackend }
+      : {}),
+    ...(deps.hydratePinnedDocumentMedia !== undefined
+      ? { hydratePinnedDocumentMedia: deps.hydratePinnedDocumentMedia }
       : {}),
     switchSpace: deps.switchSpace,
     updateWidget: deps.updateWidget,
@@ -924,6 +931,7 @@ export interface MobileSpaceView {
   readonly pinnedDocumentIds: readonly string[];
   readonly cacheBreakdown: CacheBreakdown | null;
   readonly evictedCount?: number | undefined;
+  readonly offlineReady?: boolean | undefined;
 }
 
 export type ApplyReadingChange =
@@ -934,6 +942,11 @@ export type ApplyReadingChange =
       readonly sessionUserId: string;
       readonly getStore: () => LocalSpaceStore;
       readonly fileBackend: MobileMediaFileBackend;
+      readonly apiBaseUrl?: string | undefined;
+      readonly authToken?: string | undefined;
+      readonly fetchFn?: SyncFetch | undefined;
+      readonly getCurrentSessionUserId?:
+        (() => Promise<string | null> | string | null) | undefined;
       readonly signal?: AbortSignal | undefined;
       readonly nowIso?: string | undefined;
     }
@@ -993,6 +1006,101 @@ export async function applyReading(
           error: { kind: "Conflict", reason: "Active Space is not verified." },
         };
       }
+      const canFetchOnline =
+        change.apiBaseUrl !== undefined &&
+        change.apiBaseUrl.trim().length > 0 &&
+        change.authToken !== undefined &&
+        change.authToken.trim().length > 0;
+      let snapshot = store.getLatestSnapshot(change.documentId);
+      if (snapshot === null && canFetchOnline) {
+        try {
+          const fetched = await ensureDocumentSnapshot({
+            getStore: () => store,
+            documentId: change.documentId,
+            apiBaseUrl: change.apiBaseUrl ?? "",
+            authToken: change.authToken ?? "",
+            sessionUserId: change.sessionUserId,
+            ...(change.getCurrentSessionUserId !== undefined
+              ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
+              : {}),
+            authorizeSpace: () =>
+              resolveAuthorizedMobileSpaceId({
+                sessionUserId: change.sessionUserId,
+                getStore: () => store,
+              }),
+            ...(change.fetchFn !== undefined
+              ? { fetchFn: change.fetchFn }
+              : {}),
+            ...(change.signal !== undefined ? { signal: change.signal } : {}),
+            ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+          });
+          if (fetched.kind === "cancelled") {
+            return {
+              ok: false,
+              error: {
+                kind: "Conflict",
+                reason: "Pin download was cancelled.",
+              },
+            };
+          }
+        } catch {
+          if (change.signal?.aborted) {
+            return {
+              ok: false,
+              error: {
+                kind: "Conflict",
+                reason: "Pin download was cancelled.",
+              },
+            };
+          }
+        }
+        snapshot = store.getLatestSnapshot(change.documentId);
+      }
+      const mediaSlots =
+        snapshot !== null
+          ? projectMarkdownToReaderText(snapshot.markdown_content).media
+          : [];
+      if (mediaSlots.length > 0 && canFetchOnline) {
+        try {
+          const mediaResult = await ensureDocumentMediaCached({
+            apiBaseUrl: change.apiBaseUrl ?? "",
+            authToken: change.authToken ?? "",
+            sessionUserId: change.sessionUserId,
+            spaceId,
+            documentId: change.documentId,
+            mediaSlots,
+            getStore: () => store,
+            fileBackend: change.fileBackend,
+            ...(change.fetchFn !== undefined
+              ? { fetchFn: change.fetchFn }
+              : {}),
+            ...(change.getCurrentSessionUserId !== undefined
+              ? { getCurrentSessionUserId: change.getCurrentSessionUserId }
+              : {}),
+            ...(change.signal !== undefined ? { signal: change.signal } : {}),
+            ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+          });
+          if (mediaResult.kind === "cancelled") {
+            return {
+              ok: false,
+              error: {
+                kind: "Conflict",
+                reason: "Pin media download was cancelled.",
+              },
+            };
+          }
+        } catch {
+          if (change.signal?.aborted) {
+            return {
+              ok: false,
+              error: {
+                kind: "Conflict",
+                reason: "Pin media download was cancelled.",
+              },
+            };
+          }
+        }
+      }
       const migrated = await migratePinnedDocumentMedia({
         documentId: change.documentId,
         sessionUserId: change.sessionUserId,
@@ -1041,6 +1149,32 @@ export async function applyReading(
               };
             }
           }
+          const finalSnapshot = store.getLatestSnapshot(change.documentId);
+          let offlineReady = finalSnapshot !== null;
+          if (offlineReady && mediaSlots.length > 0) {
+            const mediaById = new Map(
+              store
+                .listDocumentMedia(change.documentId)
+                .map((row) => [row.media_id.toLowerCase(), row] as const),
+            );
+            const checkedIds = new Set<string>();
+            for (const slot of mediaSlots) {
+              const id = slot.mediaId.toLowerCase();
+              if (checkedIds.has(id)) continue;
+              checkedIds.add(id);
+              const row = mediaById.get(id);
+              if (
+                row === undefined ||
+                row.evicted_at !== null ||
+                row.local_path === null ||
+                row.storage_root !== "document" ||
+                !(await change.fileBackend.fileExists(row.local_path))
+              ) {
+                offlineReady = false;
+                break;
+              }
+            }
+          }
           notifyMobileSpaceViewChange();
           return {
             ok: true,
@@ -1049,6 +1183,7 @@ export async function applyReading(
               searchPage: null,
               pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
               cacheBreakdown: store.getCacheBreakdown(spaceId),
+              offlineReady,
             },
           };
         }
