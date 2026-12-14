@@ -2714,13 +2714,13 @@ export function createLocalSpaceStore(
           existing !== null &&
           previousPath !== null &&
           existing.storage_root === "document";
-        const wouldDowngradeDurable =
+        const preservesExistingDurable =
           existingIsLiveDurable &&
-          (previousPath !== media.localPath || media.storageRoot === "cache");
+          previousPath === media.localPath &&
+          media.storageRoot === undefined;
         if (
-          wouldDowngradeDurable ||
-          (media.storageRoot === "cache" &&
-            isDocumentPinnedOffline(media.documentId))
+          !preservesExistingDurable &&
+          (existingIsLiveDurable || isDocumentPinnedOffline(media.documentId))
         ) {
           return {
             evictedDocumentIds: [],

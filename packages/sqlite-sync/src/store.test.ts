@@ -5383,7 +5383,7 @@ describe("Keep offline", () => {
       store.pinDocumentOffline(documentId, spaceId, nowIso);
     for (const documentId of ["a", "b"])
       store.upsertDocumentMediaCache(
-        { ...media, documentId, byteSize: capBytes },
+        { ...media, documentId, byteSize: capBytes, storageRoot: "document" },
         { pinDocument: false },
       );
     const reopened = createLocalSpaceStore(driver);
@@ -5508,7 +5508,6 @@ describe("Keep offline", () => {
     });
     store.initSchema();
     store.applyDelta(page);
-    store.pinDocumentOffline("a", spaceId);
     store.upsertDocumentMediaCache({ ...media, documentId: "a" });
     store.updateDocumentMediaPath({
       documentId: "a",
@@ -5516,6 +5515,7 @@ describe("Keep offline", () => {
       localPath: "/document/map",
       storageRoot: "document",
     });
+    store.pinDocumentOffline("a", spaceId);
     store.upsertDocumentMediaCache({
       ...media,
       documentId: "b",
@@ -5546,6 +5546,24 @@ describe("Keep offline", () => {
         includeDiscarded: true,
       }),
     ).toEqual([]);
+    store.close();
+  });
+
+  test("rejects omitted storageRoot cache inserts on offline-pinned Documents [criterion:CACHE-3]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    store.pinDocumentOffline("a", spaceId, nowIso);
+    store.upsertDocumentMediaCache({ ...media, documentId: "a" });
+    expect(store.listDocumentMedia("a")).toEqual([]);
+    store.upsertDocumentMediaCache({
+      ...media,
+      documentId: "a",
+      localPath: "/document/map",
+      storageRoot: "document",
+    });
+    expect(store.listDocumentMedia("a")[0]?.storage_root).toBe("document");
     store.close();
   });
 });
