@@ -4345,6 +4345,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
       '"Index Name":"chunks_embedding_hnsw_idx"',
     );
     expect(bodyPlans.hnsw.text).not.toContain("WindowAgg");
+    expect(bodyPlans.hnsw.text).not.toContain("Nested Loop");
 
     const brainLexicalStart = performance.now();
     const brainLexical = await searchOk(db, {
@@ -4479,5 +4480,58 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
       limit: 20,
     });
     expect(idsOf(projectSearch, "highlight")).toEqual([inheritedHighlightId]);
+
+    const ownerScopes = new Set<ApiScope>(ALL_READ);
+    const ownerProjectCtx: LibrarySliceContext = {
+      spaceId,
+      isAgent: false,
+      scopes: ownerScopes,
+      plan: planLibrarySlices({
+        scopes: ownerScopes,
+        types: ["highlight"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: [grantedProjectId],
+      query: "quasar",
+      phrases: [],
+      phraseClauses: extractQueryPhraseClauses("quasar"),
+    };
+    const ownerProjectVec = libraryVectorSources(ownerProjectCtx).find(
+      (source) => source.branch === "highlight",
+    );
+    if (ownerProjectVec === undefined) {
+      throw new Error("Missing owner project-filtered Highlight branch");
+    }
+    const ownerProjectHnsw = await withSpaceTransaction(
+      db,
+      ownerClaims(userId),
+      async (tx) => {
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_bitmapscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const rows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(ownerProjectVec, vecLit)}`,
+        );
+        return {
+          text: JSON.stringify(Array.from(rows)),
+          rows: rootActualRows(rows),
+        };
+      },
+    );
+    expect(ownerProjectHnsw.rows).toBeGreaterThan(0);
+    expect(ownerProjectHnsw.text).toContain(
+      '"Index Name":"chunks_embedding_hnsw_idx"',
+    );
+    expect(ownerProjectHnsw.text).not.toContain('"Join Filter"');
+    expect(ownerProjectHnsw.text).not.toContain('"Node Type":"Materialize"');
+    expect(ownerProjectHnsw.text).not.toContain("Nested Loop");
+    expect(ownerProjectHnsw.text).not.toContain("WindowAgg");
   }, 60_000);
 });
