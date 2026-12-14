@@ -359,6 +359,92 @@ describe("Snapshot chunk replacement [control:snapshot-chunks-replace]", () => {
     expect(repaired.every((row) => row.hasEmbedding)).toBe(true);
   });
 
+  test("re-import chunk repair skips stale replacement when a newer Snapshot commits during embedding", async () => {
+    const batch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: `rw-race-${randomUUID()}`,
+          title: "Concurrent repair race",
+          category: "article",
+          location: "new",
+          html_content: "<article><p>legacy snapshot alpha body</p></article>",
+        },
+      ],
+    });
+    let documentId = "";
+    await asOwner((tx) =>
+      persistImportBatch(tx, spaceId, batch, {
+        embedTexts: workingEmbed,
+        onFirstDocumentId: (id) => {
+          documentId = id;
+        },
+      }),
+    );
+    await asOwner(async (tx) => {
+      await tx
+        .update(chunks)
+        .set({ deletedAt: new Date() })
+        .where(
+          and(eq(chunks.documentId, documentId), isNull(chunks.deletedAt)),
+        );
+      await tx.insert(chunks).values({
+        spaceId,
+        documentId,
+        chunkIndex: 0,
+        content: "stale legacy slice",
+      });
+    });
+
+    let notifyEmbedStarted: (() => void) | undefined;
+    const embedStarted = new Promise<void>((resolve) => {
+      notifyEmbedStarted = resolve;
+    });
+    let releaseEmbed: (() => void) | undefined;
+    const embedGate = new Promise<void>((resolve) => {
+      releaseEmbed = resolve;
+    });
+
+    const repairPromise = asOwner((tx) =>
+      persistImportBatch(tx, spaceId, batch, {
+        embedTexts: async (texts) => {
+          notifyEmbedStarted?.();
+          await embedGate;
+          return workingEmbed(texts);
+        },
+      }),
+    );
+
+    try {
+      await embedStarted;
+      const newerMarkdown = "fresh concurrent transcript omega";
+      await asOwner(async (tx) => {
+        await tx.insert(documentSnapshots).values({
+          spaceId,
+          documentId,
+          markdownContent: newerMarkdown,
+          sanitizedHtml: `<p>${newerMarkdown}</p>`,
+          extractedWith: "defuddle",
+          contentHash: randomUUID(),
+          capturedAt: new Date(Date.now() + 60_000),
+        });
+        await replaceDocumentSnapshotChunks(tx, {
+          spaceId,
+          documentId,
+          markdownContent: newerMarkdown,
+          embeddings: [fakeVector(newerMarkdown)],
+        });
+      });
+    } finally {
+      releaseEmbed?.();
+    }
+    await repairPromise;
+
+    const active = await activeBodyChunks(documentId);
+    expect(active.map((row) => row.content)).toEqual([
+      "fresh concurrent transcript omega",
+    ]);
+  });
+
   test("inserting a Document writes a 1536-dim title_embedding and writes null when the embed call fails", async () => {
     const titles = [`Embedded ${randomUUID()}`, `Unembedded ${randomUUID()}`];
     const ids: string[] = [];

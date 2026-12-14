@@ -375,14 +375,30 @@ export async function chunkAndEmbedSnapshot(
   return { chunks: textChunks, embeddings };
 }
 
-async function repairLatestSnapshotChunks(
+function chunksMatchExpected(
+  active: readonly { readonly chunkIndex: number; readonly content: string }[],
+  expected: readonly TextChunk[],
+): boolean {
+  return (
+    active.length === expected.length &&
+    expected.every(
+      (chunk, index) =>
+        active[index]?.chunkIndex === chunk.chunkIndex &&
+        active[index]?.content === chunk.content,
+    )
+  );
+}
+
+async function loadLatestLiveSnapshot(
   tx: AlmetiaDb,
   spaceId: string,
   documentId: string,
-  embedTexts: EmbedTextsFn,
-): Promise<void> {
-  const latestSnaps = await tx
-    .select({ markdownContent: documentSnapshots.markdownContent })
+): Promise<{ readonly id: string; readonly markdownContent: string } | null> {
+  const rows = await tx
+    .select({
+      id: documentSnapshots.id,
+      markdownContent: documentSnapshots.markdownContent,
+    })
     .from(documentSnapshots)
     .where(
       and(
@@ -391,12 +407,19 @@ async function repairLatestSnapshotChunks(
         isNull(documentSnapshots.deletedAt),
       ),
     )
-    .orderBy(desc(documentSnapshots.capturedAt))
+    .orderBy(desc(documentSnapshots.capturedAt), desc(documentSnapshots.id))
     .limit(1);
-  const latest = latestSnaps[0];
-  if (latest === undefined) return;
-  const expected = chunkMarkdown(latest.markdownContent);
-  const active = await tx
+  return rows[0] ?? null;
+}
+
+async function loadActiveDocumentBodyChunks(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+): Promise<
+  readonly { readonly chunkIndex: number; readonly content: string }[]
+> {
+  return tx
     .select({ chunkIndex: chunks.chunkIndex, content: chunks.content })
     .from(chunks)
     .where(
@@ -409,18 +432,49 @@ async function repairLatestSnapshotChunks(
       ),
     )
     .orderBy(asc(chunks.chunkIndex));
-  const upToDate =
-    active.length === expected.length &&
-    expected.every(
-      (chunk, index) =>
-        active[index]?.chunkIndex === chunk.chunkIndex &&
-        active[index]?.content === chunk.content,
-    );
-  if (upToDate) return;
+}
+
+async function repairLatestSnapshotChunks(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  embedTexts: EmbedTextsFn,
+): Promise<void> {
+  const latest = await loadLatestLiveSnapshot(tx, spaceId, documentId);
+  if (latest === null) return;
+  const expected = chunkMarkdown(latest.markdownContent);
+  const active = await loadActiveDocumentBodyChunks(tx, spaceId, documentId);
+  if (chunksMatchExpected(active, expected)) return;
   const embeddings = await embedTextsInBatches(
     embedTexts,
     expected.map((chunk) => chunk.content),
   );
+  const lockedDocs = await tx
+    .select({ id: documents.id })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, documentId),
+        isNull(documents.deletedAt),
+      ),
+    )
+    .for("no key update");
+  if (lockedDocs[0] === undefined) return;
+  const currentLatest = await loadLatestLiveSnapshot(tx, spaceId, documentId);
+  if (
+    currentLatest === null ||
+    currentLatest.id !== latest.id ||
+    currentLatest.markdownContent !== latest.markdownContent
+  ) {
+    return;
+  }
+  const currentActive = await loadActiveDocumentBodyChunks(
+    tx,
+    spaceId,
+    documentId,
+  );
+  if (chunksMatchExpected(currentActive, expected)) return;
   await replaceDocumentSnapshotChunks(tx, {
     spaceId,
     documentId,
