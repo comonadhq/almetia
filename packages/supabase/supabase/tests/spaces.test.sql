@@ -4268,7 +4268,7 @@ select is(
   'hard deleting a pinned Note cascades delete to daily_quotes'
 );
 
--- Unified hybrid library search (#194): bounded tsvector GIN, title_embedding HNSW, scoped vector indexes, and RLS.
+-- [control:pgtap-library-search] [criterion:LIB-SEARCH-DB-1] Unified hybrid library search (#194): bounded tsvector GIN, title_embedding HNSW, scoped vector indexes, and RLS.
 create temporary table _lib194 as select
   gen_random_uuid() as user_a,
   gen_random_uuid() as user_b,

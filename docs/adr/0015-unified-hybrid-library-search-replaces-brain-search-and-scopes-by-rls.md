@@ -39,10 +39,23 @@ Quoted phrases require an `fts` match, blank or punctuation-only or stopword-onl
 
 Terms. Space, Document, Snapshot, Highlight, Standalone Highlight, Project, Project Membership, Agent Grant, Evergreen Note, Triage State, Brain State
 
-None. No code exists yet. Session S1 adds the `domain` block to this ADR in Step 9 once Step 3 and Step 4 declare the controls in tests.
-Law `L1` guarantees that removing `source:read` leaves hits, ranks, and snippets identical to a library with zero Document body chunks.
-Law `L2` guarantees duplicate-free, limit-invariant pages and fail-closed stale cursors.
-Law `L3` guarantees idempotent single-transaction Snapshot chunk replacement.
+```domain
+context Brain
+agg  LibrarySearch @ packages/domain-retrieval/src/library-search.ts: LibrarySearchPage, SearchLibrary -> PageServed
+inv  I1 LibrarySearch: an agent without source:read gets the same hits, ranks and snippets as with zero Document body chunks
+inv  I2 LibrarySearch: a page holds one hit per entity, ranks ignore pageSize and cursor, and a stale cursor fails closed
+cap  SpaceDb [network] @ packages/runtime/src/index.ts: searchRead(read), chunksWrite(write)
+cap  Ai [network] @ packages/domain-ai/src/service.ts: embedTexts(read)
+step prepareQuery : LibrarySearchRequest -> Eff<Ai.embedTexts, never, PreparedSearch>
+step loadCandidates : PreparedSearch -> Eff<SpaceDb.searchRead, RetrievalError | LibrarySearchCursorStale, CandidateSet>
+step rankEntities : CandidateSet -> RankedPage
+step hydratePage : RankedPage -> Eff<SpaceDb.searchRead, RetrievalError, LibrarySearchPage>
+flow searchLibrary = prepareQuery >=> loadCandidates >=> rankEntities >=> hydratePage
+law  L1 I1 removing source:read leaves hits, ranks and snippets equal to a library with no body chunks   check: prop library-search-source-read-blind
+law  L2 I2 every page sequence is duplicate-free, limit-invariant, and a changed fingerprint returns LibrarySearchCursorStale   check: prop library-search-keyset
+law  L3 SpaceDb a Snapshot reindex replaces all its chunks in one transaction and a retry yields the same chunk set   check: prop snapshot-chunks-replace
+rung R3
+```
 
 ## Consequences
 

@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "specs": ["formal/library-search-contract.md"],
+  "tests": [
+    "packages/supabase/supabase/tests/spaces.test.sql",
+    "packages/schemas/src/search.test.ts",
+    "packages/domain-retrieval/src/library-search.test.ts",
+    "packages/domain-ingestion/src/snapshot-chunks.test.ts",
+    "apps/api/src/doors.test.ts",
+    "apps/app/src/test/app-shell.test.tsx",
+    "apps/app/src/test/portal-m2.test.tsx",
+    "tooling/e2e/pilot-m6/library-search.test.ts",
+    "tooling/parity/doors.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "LIB-SEARCH-PARITY-1",
+      "controls": ["parity-doors", "e2e-library-search-parity"]
+    },
+    {
+      "criterion": "LIB-SEARCH-SCOPE-1",
+      "controls": [
+        "library-search-source-read-blind",
+        "library-search-owner-pat-scopes",
+        "library-search-project-no-oracle",
+        "library-search-hnsw-isolation",
+        "e2e-library-search-scope-fixtures"
+      ]
+    },
+    {
+      "criterion": "LIB-SEARCH-CURSOR-1",
+      "controls": ["library-search-keyset", "e2e-library-search-cursor-errors"]
+    },
+    {
+      "criterion": "LIB-SEARCH-UX-1",
+      "controls": [
+        "library-search-phrase-fts",
+        "library-search-list-subset",
+        "cmdk-library-search",
+        "cmdk-abort-focus",
+        "search-stale-filter",
+        "search-url-history",
+        "search-filters-paging",
+        "e2e-library-search-query-lists"
+      ]
+    },
+    {
+      "criterion": "LIB-SEARCH-PERF-1",
+      "controls": ["library-search-hnsw-no-window", "e2e-library-search-p95"]
+    },
+    {
+      "criterion": "LIB-SEARCH-DB-1",
+      "controls": ["pgtap-library-search"]
+    },
+    {
+      "criterion": "LIB-SEARCH-SCHEMA-1",
+      "controls": ["library-search-schemas"]
+    },
+    {
+      "criterion": "LIB-SEARCH-DATA-1",
+      "controls": ["snapshot-chunks-replace"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "pgtap-space-isolation",
+      "kind": "regression",
+      "reason": "Preserves existing Space isolation pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "captures-rls-42501",
+      "kind": "regression",
+      "reason": "Preserves existing Captures RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "sync-ops-rls-42501",
+      "kind": "regression",
+      "reason": "Preserves existing sync ops RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "learning-rls-sync",
+      "kind": "regression",
+      "reason": "Preserves existing Learning RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b16-repeat-imports-uploads",
+      "kind": "regression",
+      "reason": "Preserves existing repeat imports pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b17-space-delete-cascade",
+      "kind": "regression",
+      "reason": "Preserves existing Space delete cascade pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b19-grant-sql",
+      "kind": "regression",
+      "reason": "Preserves existing Agent Grant SQL pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "b06-media-rls",
+      "kind": "regression",
+      "reason": "Preserves existing media RLS pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "pgtap-daily-quotes",
+      "kind": "regression",
+      "reason": "Preserves existing daily quotes pgTAP assertions in spaces.test.sql."
+    },
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "Preserves existing three-door authentication parity tests in doors.test.ts."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves existing Today review count parity tests in doors.test.ts."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves existing Today summary RLS parity tests in doors.test.ts."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves existing Library filter parity tests in doors.test.ts."
+    },
+    {
+      "control": "b05-highlights-paging",
+      "kind": "regression",
+      "reason": "Preserves existing Highlights pagination parity tests in doors.test.ts."
+    },
+    {
+      "control": "b09-captures-page-doors",
+      "kind": "regression",
+      "reason": "Preserves existing Captures door parity tests in doors.test.ts."
+    },
+    {
+      "control": "b10-documents-url-lookup",
+      "kind": "regression",
+      "reason": "Preserves existing Document URL lookup door tests in doors.test.ts."
+    },
+    {
+      "control": "daily-quote-rls-and-doors",
+      "kind": "regression",
+      "reason": "Preserves existing Quote of the Day door parity tests in doors.test.ts."
+    },
+    {
+      "control": "b01-sidebar-ssr-collapse",
+      "kind": "regression",
+      "reason": "Preserves existing collapsible sidebar and hotkey tests in app-shell.test.tsx."
+    },
+    {
+      "control": "reader-project-26-membership",
+      "kind": "regression",
+      "reason": "Preserves existing Reader Project membership tests in portal-m2.test.tsx."
+    },
+    {
+      "control": "reader-retry-reloads-projects",
+      "kind": "regression",
+      "reason": "Preserves existing Reader retry reload tests in portal-m2.test.tsx."
+    },
+    {
+      "control": "reader-retry-clears-stale-suggestions",
+      "kind": "regression",
+      "reason": "Preserves existing Reader stale suggestion tests in portal-m2.test.tsx."
+    },
+    {
+      "control": "reader-projects-parallel-load",
+      "kind": "regression",
+      "reason": "Preserves existing Reader parallel Project load tests in portal-m2.test.tsx."
+    }
+  ]
+}

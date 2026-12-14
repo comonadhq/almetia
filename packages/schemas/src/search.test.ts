@@ -54,7 +54,7 @@ function rawCursorWith(override: string): string {
     .replace(/=+$/, "");
 }
 
-describe("library search cursor", () => {
+describe("library search cursor [criterion:LIB-SEARCH-SCHEMA-1] [control:library-search-schemas]", () => {
   test("round-trips every field exactly through base64url", () => {
     expect(encodedRanked).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(decodeLibrarySearchCursor(encodedRanked)).toEqual(rankedCursor);
