@@ -1050,6 +1050,147 @@ describe("searchLibrary [control:library-search-keyset]", () => {
     }
   });
 
+  test("Highlight-only cursor invalidates on parent Document status, title, or soft-delete changes without leaking ungranted status", async () => {
+    const ai = recordingAi("ok");
+    const token = "hlparentcursor77";
+    const docIds: string[] = [];
+    const hlIds: string[] = [];
+    const projId = await insertProject(db, spaceId, "HL Parent Cursor");
+    let hlGrantId = "";
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const docId = await insertDocument(db, spaceId, {
+          title: `Parent Doc ${i}`,
+          readingStatus: i === 0 ? "discarded" : "later",
+          brainStatus: "evergreen",
+        });
+        docIds.push(docId);
+        await addItem(db, spaceId, projId, { documentId: docId });
+        const hlId = await insertHighlight(db, spaceId, {
+          documentId: docId,
+          text:
+            i === 0
+              ? `${token} ${token} ${token} restored champion`
+              : `${token} regular item ${i}`,
+        });
+        hlIds.push(hlId);
+        await insertChunk(db, spaceId, {
+          documentId: docId,
+          highlightId: hlId,
+          content: `${token} item ${i}`,
+          embedding: vector({ 0: i === 0 ? 1 : 0.9 - i * 0.1 }),
+        });
+      }
+      hlGrantId = await createGrant(
+        db,
+        spaceId,
+        ["documents:read", "highlights:read"],
+        [projId],
+      );
+
+      const ownerReq = (): LibrarySearchRequest => ({
+        userId,
+        spaceId,
+        scopes: ["documents:read", "highlights:read"],
+        query: token,
+        types: ["highlight"],
+        mode: "hybrid",
+        limit: 2,
+      });
+      const agentReq = (): LibrarySearchRequest => ({
+        userId,
+        spaceId,
+        grantId: hlGrantId,
+        scopes: ["documents:read", "highlights:read"],
+        query: token,
+        types: ["highlight"],
+        mode: "hybrid",
+        limit: 2,
+      });
+      const noDocsReq = (): LibrarySearchRequest => ({
+        userId,
+        spaceId,
+        scopes: ["highlights:read"],
+        query: token,
+        types: ["highlight"],
+        mode: "hybrid",
+        limit: 2,
+      });
+
+      const ownerPage1 = await searchOk(db, ownerReq(), ai);
+      const agentPage1 = await searchOk(db, agentReq(), ai);
+      const noDocsPage1 = await searchOk(db, noDocsReq(), ai);
+      if (
+        ownerPage1.nextCursor === null ||
+        agentPage1.nextCursor === null ||
+        noDocsPage1.nextCursor === null
+      ) {
+        throw new Error("Expected Highlight cursors");
+      }
+
+      const restoredDoc = docIds[0] ?? "";
+      await db.client`update public.documents set reading_status = 'later' where id = ${restoredDoc}::uuid`;
+
+      expect(
+        await staleReason(
+          db,
+          { ...ownerReq(), cursor: ownerPage1.nextCursor },
+          ai,
+        ),
+      ).toBe("fingerprint_mismatch");
+      expect(
+        await staleReason(
+          db,
+          { ...agentReq(), cursor: agentPage1.nextCursor },
+          ai,
+        ),
+      ).toBe("fingerprint_mismatch");
+      expect(
+        await staleReason(
+          db,
+          { ...noDocsReq(), cursor: noDocsPage1.nextCursor },
+          ai,
+        ),
+      ).toBe("success");
+
+      const lexicalPage1 = await searchOk(db, {
+        ...ownerReq(),
+        mode: "lexical",
+      });
+      if (lexicalPage1.nextCursor === null) {
+        throw new Error("Expected lexical Highlight cursor");
+      }
+      await db.client`update public.documents set title = ${`Renamed ${token}`} where id = ${docIds[1] ?? ""}::uuid`;
+      expect(
+        await staleReason(db, {
+          ...ownerReq(),
+          mode: "lexical",
+          cursor: lexicalPage1.nextCursor,
+        }),
+      ).toBe("fingerprint_mismatch");
+
+      await db.client`update public.documents set deleted_at = now() where id = ${restoredDoc}::uuid`;
+      expect(
+        await staleReason(
+          db,
+          { ...noDocsReq(), cursor: noDocsPage1.nextCursor },
+          ai,
+        ),
+      ).toBe("fingerprint_mismatch");
+    } finally {
+      if (hlGrantId !== "") {
+        await db.client`delete from public.agent_grants where id = ${hlGrantId}::uuid`;
+      }
+      await db.client`delete from public.projects where id = ${projId}::uuid`;
+      for (const hlId of hlIds) {
+        await db.client`delete from public.highlights where id = ${hlId}::uuid`;
+      }
+      for (const docId of docIds) {
+        await db.client`delete from public.documents where id = ${docId}::uuid`;
+      }
+    }
+  });
+
   test("explicit lexical mode never embeds and AI failure degrades hybrid to lexical", async () => {
     const lexicalAi = recordingAi("ok");
     await searchOk(db, { ...base(), limit: 3 }, lexicalAi);

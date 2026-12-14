@@ -1221,7 +1221,12 @@ function visibilityDigest(prepared: PreparedSearch): SQL {
 
 function contentWatermark(prepared: PreparedSearch): SQL {
   const parts: SQL[] = [];
-  if (prepared.plan.docTitle) {
+  const readsDocuments = prepared.scopes.has("documents:read");
+  const isAgent = prepared.claims.role === "almetia_agent";
+  if (
+    prepared.plan.docTitle ||
+    (prepared.plan.highlight !== null && readsDocuments)
+  ) {
     parts.push(sql`(
       select 'd:' || count(*)::text || ':' || coalesce(max(d.sync_seq), 0)::text
       from public.documents d
@@ -1248,6 +1253,36 @@ function contentWatermark(prepared: PreparedSearch): SQL {
       from public.highlights h
       where h.space_id = ${prepared.spaceId}::uuid and h.deleted_at is null
     )`);
+    if (!readsDocuments) {
+      parts.push(
+        isAgent
+          ? sql`(
+              select 'hp:' || count(*)::text
+              from public.highlights h
+              where h.space_id = ${prepared.spaceId}::uuid
+                and h.deleted_at is null
+                and private.library_highlight_eligible(h.id, null, null, null, null)
+            )`
+          : sql`(
+              select 'hp:' || count(*)::text
+              from public.highlights h
+              left join public.documents d
+                on d.space_id = h.space_id
+               and d.id = h.document_id
+              where h.space_id = ${prepared.spaceId}::uuid
+                and h.deleted_at is null
+                and (h.document_id is null or (d.id is not null and d.deleted_at is null))
+            )`,
+      );
+    }
+    if (prepared.effectiveMode === "hybrid") {
+      parts.push(sql`(
+        select 'hc:' || count(*)::text || ':' || coalesce(max(extract(epoch from c.updated_at)), 0)::text
+        from public.chunks c
+        where c.space_id = ${prepared.spaceId}::uuid
+          and c.highlight_id is not null and c.deleted_at is null
+      )`);
+    }
   } else if (prepared.plan.highlight === "chunks") {
     parts.push(sql`(
       select 'hc:' || count(*)::text || ':' || coalesce(max(extract(epoch from c.updated_at)), 0)::text
@@ -1255,6 +1290,16 @@ function contentWatermark(prepared: PreparedSearch): SQL {
       where c.space_id = ${prepared.spaceId}::uuid
         and c.highlight_id is not null and c.deleted_at is null
     )`);
+    if (!readsDocuments && isAgent) {
+      parts.push(sql`(
+        select 'hp:' || count(*)::text
+        from public.chunks c
+        where c.space_id = ${prepared.spaceId}::uuid
+          and c.highlight_id is not null
+          and c.deleted_at is null
+          and private.library_highlight_eligible(c.highlight_id, null, null, null, null)
+      )`);
+    }
   }
   if (prepared.plan.note) {
     parts.push(sql`(
