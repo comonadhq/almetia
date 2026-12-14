@@ -136,16 +136,56 @@
       "obligation": "CACHE-4"
     },
     {
+      "path": "apps/mobile/src/lib/mobile-media-fs.test.ts",
+      "obligation": "CACHE-4"
+    },
+    {
       "path": "apps/mobile/src/lib/mobile-media.test.ts",
       "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/src/lib/local-db.ts",
+      "obligation": "CACHE-5"
     },
     {
       "path": "apps/mobile/src/lib/auth/sign-out.ts",
       "obligation": "CACHE-5"
     },
     {
+      "path": "apps/mobile/src/lib/auth/supabase.ts",
+      "obligation": "CACHE-5"
+    },
+    {
       "path": "apps/mobile/src/lib/auth/auth.test.ts",
       "obligation": "CACHE-5"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-notes.ts",
+      "obligation": "SYNC-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/mobile-review.ts",
+      "obligation": "SYNC-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/reader-anchors.ts",
+      "obligation": "SEARCH-6"
+    },
+    {
+      "path": "apps/mobile/src/lib/reader-anchors.test.ts",
+      "obligation": "SEARCH-6"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/src/index.ts",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/ios/AlmetiaReaderTextModule.swift",
+      "obligation": "CACHE-3"
+    },
+    {
+      "path": "apps/mobile/modules/almetia-reader-text/ios/AlmetiaReaderTextView.swift",
+      "obligation": "CACHE-3"
     },
     {
       "path": "apps/mobile/app/_layout.tsx",
