@@ -1,8 +1,8 @@
 import {
-  type Result,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
   projectMarkdownToReaderText,
+  type Result,
 } from "@almetia/schemas";
 import {
   type CacheBreakdown,
@@ -19,16 +19,23 @@ import {
   performMobileLocalWipe,
 } from "./auth/sign-out";
 import {
-  acquireDocumentPinIntent,
-  drainPendingMediaDeletes,
-  ensureDocumentMediaCached,
-  migratePinnedDocumentMedia,
-  type MobileMediaFileBackend,
-} from "./mobile-media";
-import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
 } from "./failed-outbox";
+import {
+  acquireDocumentPinIntent,
+  drainPendingMediaDeletes,
+  ensureDocumentMediaCached,
+  isVerifiedLocalMediaFile,
+  type MobileMediaFileBackend,
+  migratePinnedDocumentMedia,
+} from "./mobile-media";
+import type {
+  createMobileSearchController,
+  MobileSearchError,
+  MobileSearchPage,
+  MobileSearchRequest,
+} from "./mobile-search";
 import {
   type ActiveMobileSpaceSyncDependencies,
   type ActiveMobileSpaceSyncOptions,
@@ -37,15 +44,10 @@ import {
   isTrustedOfflineCache,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
-import type {
-  createMobileSearchController,
-  MobileSearchRequest,
-  MobileSearchPage,
-  MobileSearchError,
-} from "./mobile-search";
 import type { AppGroupFileBackend } from "./share-queue";
 
 export { isTrustedOfflineCache };
+
 import {
   getActiveMobileSessionUserId,
   getMobileSyncEpoch,
@@ -288,9 +290,7 @@ function readPendingDocumentProgressMap(
       if (parsed.success) {
         byDocId.set(parsed.data.documentId, parsed.data.readingProgress);
       }
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return byDocId;
 }
@@ -511,9 +511,7 @@ export function readVerifiedDocumentReaderView(params: {
             : null,
         sync_seq: 0,
       });
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   const highlights = [...pendingHighlights, ...syncedHighlights];
   const media = store.listDocumentMedia(params.documentId);
@@ -1175,7 +1173,12 @@ export async function applyReading(
               row.evicted_at !== null ||
               row.local_path === null ||
               row.storage_root !== "document" ||
-              !(await change.fileBackend.fileExists(row.local_path))
+              !(await isVerifiedLocalMediaFile({
+                fileBackend: change.fileBackend,
+                localPath: row.local_path,
+                mimeType: row.mime_type,
+                byteSize: row.byte_size,
+              }))
             ) {
               offlineReady = false;
               break;

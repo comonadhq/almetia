@@ -30,6 +30,7 @@ import {
 } from "./mobile-space-view";
 import { syncMobileSpace } from "./mobile-sync";
 import { mapNativeSelection } from "./reader-anchors";
+import { sha256BytesHex } from "./share-intent-guard";
 import { invalidateMobileSyncForAuth } from "./sync-lifecycle";
 
 const USER_ID = "user-b13-media";
@@ -2347,5 +2348,194 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
       storeA.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] verifies content hash before reusing an existing durable file during online pin", async () => {
+    const validBytes = new Uint8Array([1, 2, 3, 4]);
+    const corruptBytes = new Uint8Array([1, 2, 3, 9]);
+    const validHash = sha256BytesHex(validBytes);
+    const md = `One figure.\n\n![One](almetia-media:${MEDIA_1})`;
+
+    const runScenario = async (options: {
+      readonly includeReadFileBytes: boolean;
+      readonly initialDocBytes: Uint8Array;
+      readonly downloadBytes: Uint8Array;
+    }) => {
+      const driver = await openAutoSqlite(":memory:");
+      const store = createLocalSpaceStore(driver);
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Corrupt durable target doc",
+            author: null,
+            canonicalUrl: "https://example.com/corrupt-durable",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      store.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000998",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md,
+          extractedWith: "defuddle",
+          contentHash: "snap-corrupt-durable",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(cachePath, new Uint8Array(validBytes));
+      files.set(docPath, new Uint8Array(options.initialDocBytes));
+      let downloadCalls = 0;
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        ...(options.includeReadFileBytes
+          ? {
+              readFileBytes: async (path: string) => {
+                const existing = files.get(path);
+                return existing === undefined ? null : new Uint8Array(existing);
+              },
+            }
+          : {}),
+        downloadToPath: async (_url, targetPath) => {
+          downloadCalls += 1;
+          files.set(targetPath, new Uint8Array(options.downloadBytes));
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const fetchFn = async (url: string) => {
+        if (url.includes("/v1/media/resolve")) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  url: "https://media.example.com/1.png",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: validHash,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const pinResult = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-pin",
+        fetchFn,
+        getStore: () => store,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      const finalBytes = files.get(docPath);
+      const pinned = store.isDocumentPinnedOffline(DOC_OLD);
+      const mediaRows = store.listDocumentMedia(DOC_OLD);
+      store.close();
+      return { pinResult, downloadCalls, finalBytes, pinned, mediaRows };
+    };
+
+    const withHashCheck = await runScenario({
+      includeReadFileBytes: true,
+      initialDocBytes: corruptBytes,
+      downloadBytes: validBytes,
+    });
+    expect(withHashCheck.pinResult.ok).toBe(true);
+    if (withHashCheck.pinResult.ok) {
+      expect(withHashCheck.pinResult.value.offlineReady).toBe(true);
+    }
+    expect(withHashCheck.downloadCalls).toBe(1);
+    expect([...(withHashCheck.finalBytes ?? [])]).toEqual([1, 2, 3, 4]);
+    expect(withHashCheck.pinned).toBe(true);
+    expect(withHashCheck.mediaRows).toHaveLength(1);
+
+    const validReuse = await runScenario({
+      includeReadFileBytes: true,
+      initialDocBytes: validBytes,
+      downloadBytes: validBytes,
+    });
+    expect(validReuse.pinResult.ok).toBe(true);
+    if (validReuse.pinResult.ok) {
+      expect(validReuse.pinResult.value.offlineReady).toBe(true);
+    }
+    expect(validReuse.downloadCalls).toBe(0);
+    expect([...(validReuse.finalBytes ?? [])]).toEqual([1, 2, 3, 4]);
+
+    const corruptDownload = await runScenario({
+      includeReadFileBytes: true,
+      initialDocBytes: corruptBytes,
+      downloadBytes: corruptBytes,
+    });
+    expect(corruptDownload.pinResult.ok).toBe(true);
+    if (corruptDownload.pinResult.ok) {
+      expect(corruptDownload.pinResult.value.offlineReady).toBe(false);
+    }
+    expect(corruptDownload.downloadCalls).toBe(1);
+    expect(corruptDownload.finalBytes).toBeUndefined();
+    expect(corruptDownload.mediaRows).toEqual([]);
+
+    const withoutReadFileBytes = await runScenario({
+      includeReadFileBytes: false,
+      initialDocBytes: corruptBytes,
+      downloadBytes: validBytes,
+    });
+    expect(withoutReadFileBytes.pinResult.ok).toBe(true);
+    if (withoutReadFileBytes.pinResult.ok) {
+      expect(withoutReadFileBytes.pinResult.value.offlineReady).toBe(true);
+    }
+    expect(withoutReadFileBytes.downloadCalls).toBe(1);
+    expect([...(withoutReadFileBytes.finalBytes ?? [])]).toEqual([1, 2, 3, 4]);
   });
 });

@@ -7,6 +7,11 @@ import {
   performMobileSpaceSwitch,
 } from "./auth/sign-out";
 import { recoverMediaStorageOnStartup } from "./mobile-media";
+import {
+  applyReading,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
+import { sha256BytesHex } from "./share-intent-guard";
 
 const files = new Map<string, Uint8Array>();
 const dirs = new Set<string>(["file:///cache", "file:///document"]);
@@ -179,6 +184,7 @@ const { createExpoMediaFileBackend } = await import("./mobile-media-fs");
 
 describe("@almetia/mobile Expo media file backend", () => {
   beforeEach(() => {
+    resetMobileSpaceVerificationState();
     files.clear();
     dirs.clear();
     dirs.add("file:///cache");
@@ -448,5 +454,116 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect([...files.keys()].filter((key) => key.includes(".tmp-"))).toEqual(
       [],
     );
+  });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] replaces a pre-existing corrupt durable file through Expo readFileBytes hash verification", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-expo-hash";
+    const docId = "22222222-2222-4222-8222-222222222222";
+    const mediaId = "33333333-3333-4333-8333-333333333333";
+    const nowIso = "2026-12-10T00:00:00.000Z";
+    const validBytes = new Uint8Array([1, 2, 3, 4]);
+    const validHash = sha256BytesHex(validBytes);
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Expo corrupt target doc",
+          author: null,
+          canonicalUrl: "https://example.com/expo-corrupt",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444444",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-expo-corrupt",
+          capturedAt: nowIso,
+          syncSeq: 1,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const docPath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    files.set(cachePath, new Uint8Array(validBytes));
+    files.set(docPath, new Uint8Array([1, 2, 3, 9]));
+
+    expect([...((await backend.readFileBytes?.(docPath)) ?? [])]).toEqual([
+      1, 2, 3, 9,
+    ]);
+    expect(await backend.readFileBytes?.("file:///document/missing.png")).toBe(
+      null,
+    );
+
+    const pinResult = await applyReading({
+      kind: "pin_offline",
+      documentId: docId,
+      sessionUserId: userId,
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-expo",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId,
+                url: "https://media.example.com/valid.png",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                width: 100,
+                height: 100,
+                contentHash: validHash,
+                expiresAt: nowIso,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(pinResult.ok).toBe(true);
+    if (pinResult.ok) {
+      expect(pinResult.value.offlineReady).toBe(true);
+    }
+    expect([...((await backend.readFileBytes?.(docPath)) ?? [])]).toEqual([
+      1, 2, 3, 4,
+    ]);
+    store.close();
   });
 });

@@ -57,9 +57,7 @@ function sweepDirectoryRecursive(
         try {
           entry.delete();
           swept.push(uri);
-        } catch {
-          continue;
-        }
+        } catch {}
       }
     }
   }
@@ -164,6 +162,17 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       return null;
     }
   },
+  async readFileBytes(path) {
+    try {
+      const file = new File(path);
+      if (!file.exists) {
+        return null;
+      }
+      return await file.bytes();
+    } catch {
+      return null;
+    }
+  },
   async downloadToPath(url, targetPath) {
     const target = new File(targetPath);
     const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -232,9 +241,7 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     for (const root of ["cache", "document"] as const) {
       try {
         sweepDirectoryRecursive(getRootMediaDirectory(root), livePaths, swept);
-      } catch {
-        continue;
-      }
+      } catch {}
     }
     return swept;
   },

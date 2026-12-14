@@ -15,6 +15,7 @@ import {
   notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { sha256BytesHex } from "./share-intent-guard";
 import {
   getMobileSyncEpoch,
   isMobileSyncInvalidated,
@@ -87,26 +88,104 @@ async function deleteMediaPathQuietly(
   }
 }
 
-async function downloadMediaPathShared(
-  backend: MobileMediaFileBackend,
-  url: string,
-  targetPath: string,
-): Promise<{
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function matchesExpectedMediaBytes(
+  bytes: Uint8Array | null,
+  expectedByteSize: number,
+  expectedContentHash: string,
+): boolean {
+  if (bytes === null) {
+    return false;
+  }
+  if (expectedByteSize > 0 && bytes.byteLength !== expectedByteSize) {
+    return false;
+  }
+  return sha256BytesHex(bytes) === expectedContentHash.toLowerCase();
+}
+
+export async function isVerifiedLocalMediaFile(params: {
+  readonly fileBackend: MobileMediaFileBackend;
+  readonly localPath: string;
+  readonly mimeType: string;
+  readonly byteSize: number;
+}): Promise<boolean> {
+  if (!(await params.fileBackend.fileExists(params.localPath))) {
+    return false;
+  }
+  if (params.fileBackend.readFileBytes === undefined) {
+    return true;
+  }
+  const { stem } = parseCachedMediaFileName(params.localPath, params.mimeType);
+  if (!SHA256_HEX_RE.test(stem)) {
+    return true;
+  }
+  return matchesExpectedMediaBytes(
+    await params.fileBackend.readFileBytes(params.localPath),
+    params.byteSize,
+    stem,
+  );
+}
+
+async function isVerifiedExistingMediaFile(params: {
+  readonly backend: MobileMediaFileBackend;
+  readonly targetPath: string;
+  readonly expectedContentHash: string;
+  readonly expectedByteSize: number;
+  readonly hasLiveSqlRef: boolean;
+}): Promise<boolean> {
+  if (!(await params.backend.fileExists(params.targetPath))) {
+    return false;
+  }
+  if (params.backend.readFileBytes !== undefined) {
+    const bytes = await params.backend.readFileBytes(params.targetPath);
+    return matchesExpectedMediaBytes(
+      bytes,
+      params.expectedByteSize,
+      params.expectedContentHash,
+    );
+  }
+  return params.hasLiveSqlRef;
+}
+
+async function downloadMediaPathShared(params: {
+  readonly backend: MobileMediaFileBackend;
+  readonly url: string;
+  readonly targetPath: string;
+  readonly expectedContentHash: string;
+  readonly expectedByteSize: number;
+  readonly hasLiveSqlRef: boolean;
+}): Promise<{
   readonly hasOtherOwners: () => boolean;
   readonly release: () => void;
 } | null> {
+  const { backend, url, targetPath } = params;
   const map = getInFlightDownloadMap(backend);
   let entry = map.get(targetPath);
   if (entry === undefined) {
     const promise = (async (): Promise<boolean> => {
-      if (await backend.fileExists(targetPath)) {
+      if (await isVerifiedExistingMediaFile(params)) {
         return false;
       }
       try {
         await backend.downloadToPath(url, targetPath);
+        if (backend.readFileBytes !== undefined) {
+          const downloadedBytes = await backend.readFileBytes(targetPath);
+          if (
+            !matchesExpectedMediaBytes(
+              downloadedBytes,
+              params.expectedByteSize,
+              params.expectedContentHash,
+            )
+          ) {
+            throw new Error("Downloaded media content hash did not match.");
+          }
+        }
         return true;
       } catch (error) {
-        await deleteMediaPathQuietly(backend, targetPath);
+        if (!params.hasLiveSqlRef) {
+          await deleteMediaPathQuietly(backend, targetPath);
+        }
         throw error;
       }
     })();
@@ -172,6 +251,7 @@ export interface MobileMediaFileBackend {
   readonly deleteFileIfExists: (path: string) => Promise<void>;
   readonly purgeAllMedia: () => Promise<void>;
   readonly getFileSize?: (path: string) => Promise<number | null>;
+  readonly readFileBytes?: (path: string) => Promise<Uint8Array | null>;
   readonly copyFileVerified?: (
     sourcePath: string,
     targetPath: string,
@@ -351,7 +431,13 @@ export async function ensureDocumentMediaCached(
       row.local_path !== null &&
       row.evicted_at === null
     ) {
-      if (await options.fileBackend.fileExists(row.local_path)) {
+      const existingOk = await isVerifiedLocalMediaFile({
+        fileBackend: options.fileBackend,
+        localPath: row.local_path,
+        mimeType: row.mime_type,
+        byteSize: row.byte_size,
+      });
+      if (existingOk) {
         cachedCount += 1;
       } else {
         staleOnDiskIds.push(mediaId);
@@ -493,11 +579,17 @@ export async function ensureDocumentMediaCached(
             );
             try {
               await ensureMediaRootDir(downloadRoot);
-              const lease = await downloadMediaPathShared(
-                options.fileBackend,
-                item.url,
-                downloadPath,
-              );
+              const lease = await downloadMediaPathShared({
+                backend: options.fileBackend,
+                url: item.url,
+                targetPath: downloadPath,
+                expectedContentHash: item.contentHash,
+                expectedByteSize: item.byteSize,
+                hasLiveSqlRef: options
+                  .getStore()
+                  .hasLiveMediaPathReference(downloadPath),
+              });
+              let mediaCached = false;
               try {
                 if (!(await checkValid())) {
                   if (lease !== null && !lease.hasOtherOwners()) {
@@ -623,10 +715,12 @@ export async function ensureDocumentMediaCached(
                   .getStore()
                   .listDocumentMedia(options.documentId)
                   .find((row) => row.media_id === normalizedMediaId);
-                const downloadPathStoredForDocument =
+                mediaCached =
                   storedRow !== undefined &&
                   storedRow.evicted_at === null &&
-                  storedRow.local_path === downloadPath;
+                  storedRow.local_path !== null;
+                const downloadPathStoredForDocument =
+                  mediaCached && storedRow?.local_path === downloadPath;
                 if (
                   !downloadPathStoredForDocument &&
                   lease !== null &&
@@ -641,8 +735,12 @@ export async function ensureDocumentMediaCached(
               } finally {
                 lease?.release();
               }
-              downloadedCount += 1;
-              cachedCount += 1;
+              if (mediaCached) {
+                downloadedCount += 1;
+                cachedCount += 1;
+              } else {
+                failedCount += 1;
+              }
             } catch {
               failedCount += 1;
             }
@@ -825,6 +923,24 @@ export async function migratePinnedDocumentMedia(
         failedMediaIds.push(row.media_id);
         failureReason = "Source media file is missing or empty.";
         continue;
+      }
+      if (
+        options.fileBackend.readFileBytes !== undefined &&
+        SHA256_HEX_RE.test(stem)
+      ) {
+        const sourceBytes = await options.fileBackend.readFileBytes(sourcePath);
+        if (!matchesExpectedMediaBytes(sourceBytes, expectedSize, stem)) {
+          options
+            .getStore()
+            .markDocumentMediaMissingOnDisk(
+              options.documentId,
+              [row.media_id],
+              nowIso,
+            );
+          failedMediaIds.push(row.media_id);
+          failureReason = "Source media content hash did not match.";
+          continue;
+        }
       }
 
       const copied = await copyFileVerified(sourcePath, targetPath);
