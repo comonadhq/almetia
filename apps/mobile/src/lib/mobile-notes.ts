@@ -25,6 +25,7 @@ import {
   type MobileSpaceVerificationState,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
 const DRAFT_ROUTE_PREFIX = "draft:";
 
@@ -658,6 +659,7 @@ export function saveMobileNoteDraft(params: {
       ? { createdAtIso: params.createdAtIso }
       : {}),
   });
+  notifyMobileOutboxEnqueued();
   return {
     kind: "ok",
     routeId: draft.noteId ?? `${DRAFT_ROUTE_PREFIX}${draft.clientOpId}`,

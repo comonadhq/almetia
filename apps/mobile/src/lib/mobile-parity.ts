@@ -37,6 +37,7 @@ import {
   notifyMobileSpaceViewChange,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
 export type LibraryReadingFilter =
   "all" | "inbox" | "later" | "archived" | "discarded";
@@ -1046,6 +1047,7 @@ export function queueMobileDocumentTriage(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }
 
@@ -1097,6 +1099,7 @@ export function queueMobileStandaloneHighlight(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }
 
@@ -1134,6 +1137,7 @@ export function queueMobileStandaloneHighlightUpdate(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }
 
@@ -1168,6 +1172,7 @@ export function queueMobileProjectCreate(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }
 
@@ -1212,6 +1217,7 @@ export function queueMobileProjectUpdate(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }
 
@@ -1250,6 +1256,7 @@ export function queueMobileProjectLearningPause(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }
 
@@ -1289,5 +1296,6 @@ export function queueMobileProjectItemsChange(
     ...(params.nowIso !== undefined ? { createdAtIso: params.nowIso } : {}),
   });
   notifyMobileSpaceViewChange();
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId };
 }

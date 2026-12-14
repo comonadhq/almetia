@@ -22,6 +22,7 @@ const syncResultEpochs = new WeakMap<object, number>();
 const invalidationListeners = new Set<
   (reason: MobileSyncInvalidationReason) => void
 >();
+const outboxEnqueuedListeners = new Set<() => void>();
 
 function abortActiveMobileSyncControllers(keepSignal?: AbortSignal): void {
   for (const [signal, entry] of activeSyncs) {
@@ -63,6 +64,21 @@ export function subscribeMobileSyncInvalidation(
   return () => {
     invalidationListeners.delete(listener);
   };
+}
+
+export function subscribeMobileOutboxEnqueued(
+  listener: () => void,
+): () => void {
+  outboxEnqueuedListeners.add(listener);
+  return () => {
+    outboxEnqueuedListeners.delete(listener);
+  };
+}
+
+export function notifyMobileOutboxEnqueued(): void {
+  for (const listener of outboxEnqueuedListeners) {
+    listener();
+  }
 }
 
 export function notifyMobileLocalDataCleared(): void {

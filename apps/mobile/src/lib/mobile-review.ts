@@ -47,6 +47,7 @@ import {
   type MobileSpaceVerificationState,
   resolveAuthorizedMobileSpaceId,
 } from "./mobile-space-view";
+import { notifyMobileOutboxEnqueued } from "./sync-lifecycle";
 
 const UuidSchema = z.uuid();
 
@@ -1194,6 +1195,7 @@ export function recordMobileReviewEvent(params: {
       },
       { spaceId, createdAtIso: event.reviewedAt },
     );
+    notifyMobileOutboxEnqueued();
   }
 
   let foldedCard: RecallCardState | null = null;
@@ -1393,6 +1395,7 @@ export function toggleMobileLearningEnrolment(params: {
     },
     { spaceId },
   );
+  notifyMobileOutboxEnqueued();
   return { kind: "ok", clientOpId, status: params.status };
 }
 

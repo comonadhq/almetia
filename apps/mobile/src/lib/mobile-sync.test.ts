@@ -2060,4 +2060,160 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
 
     store.close();
   });
+
+  test("[criterion:SYNC-1] drains triage queued during an active pull automatically via startMobileSyncBootstrap without waiting for reconnect", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const layoutSource = readFileSync(
+      join(import.meta.dir, "..", "..", "app", "_layout.tsx"),
+      "utf8",
+    );
+    expect(layoutSource).toContain("startMobileSyncBootstrap");
+
+    const captureModule = await import("./share-capture");
+    const parityModule = await import("./mobile-parity");
+    expect(typeof captureModule.startMobileSyncBootstrap).toBe("function");
+
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-mid-drain-bootstrap";
+    const docId = "22222222-2222-4222-8222-222222222299";
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Mid-drain doc",
+          author: null,
+          canonicalUrl: "https://example.com/mid-drain",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    let emitNetwork: (state: {
+      readonly isConnected?: boolean | null;
+      readonly isInternetReachable?: boolean | null;
+    }) => void = () => {};
+    let runs = 0;
+    const pushed: string[] = [];
+    const gate: {
+      firstRunStarted: (() => void) | null;
+      releaseFirstRun: (() => void) | null;
+      secondRunDone: (() => void) | null;
+      thirdRunDone: (() => void) | null;
+    } = {
+      firstRunStarted: null,
+      releaseFirstRun: null,
+      secondRunDone: null,
+      thirdRunDone: null,
+    };
+    const firstRunStartedPromise = new Promise<void>((resolve) => {
+      gate.firstRunStarted = resolve;
+    });
+    const secondRunDonePromise = new Promise<void>((resolve) => {
+      gate.secondRunDone = resolve;
+    });
+    const thirdRunDonePromise = new Promise<void>((resolve) => {
+      gate.thirdRunDone = resolve;
+    });
+
+    const stop = captureModule.startMobileSyncBootstrap({
+      initialAppState: "active",
+      subscribeAppState: () => () => {},
+      subscribeNetwork: (listener) => {
+        emitNetwork = listener;
+        return () => {
+          emitNetwork = () => {};
+        };
+      },
+      runDrain: async () => {
+        runs += 1;
+        const currentRun = runs;
+        if (currentRun === 1) {
+          gate.firstRunStarted?.();
+          await new Promise<void>((resolve) => {
+            gate.releaseFirstRun = resolve;
+          });
+          return;
+        }
+        for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+          pushed.push(item.id);
+          store.deleteOutboxItem(item.id);
+        }
+        if (currentRun === 2) {
+          gate.secondRunDone?.();
+        }
+        if (currentRun === 3) {
+          gate.thirdRunDone?.();
+        }
+      },
+    });
+
+    try {
+      await firstRunStartedPromise;
+      const queued = parityModule.queueMobileDocumentTriage({
+        sessionUserId: userId,
+        getStore: () => store,
+        documentId: docId,
+        readingStatus: "later",
+        clientOpId: "mid-drain",
+      });
+      expect(queued).toEqual({ kind: "ok", clientOpId: "mid-drain" });
+
+      gate.releaseFirstRun?.();
+      await secondRunDonePromise;
+
+      expect(runs).toBe(2);
+      expect(pushed).toEqual(["mid-drain"]);
+      expect(store.listOutbox({ spaceId, status: "queued" })).toEqual([]);
+
+      emitNetwork({ isConnected: false, isInternetReachable: false });
+      const offlineQueued = parityModule.queueMobileDocumentTriage({
+        sessionUserId: userId,
+        getStore: () => store,
+        documentId: docId,
+        readingStatus: "archived",
+        clientOpId: "queued-offline",
+      });
+      expect(offlineQueued).toEqual({
+        kind: "ok",
+        clientOpId: "queued-offline",
+      });
+      await Promise.resolve();
+      expect(runs).toBe(2);
+
+      emitNetwork({ isConnected: true, isInternetReachable: true });
+      await thirdRunDonePromise;
+      expect(runs).toBe(3);
+      expect(pushed).toEqual(["mid-drain", "queued-offline"]);
+      expect(store.listOutbox({ spaceId, status: "queued" })).toEqual([]);
+    } finally {
+      stop();
+      store.close();
+    }
+  });
 });

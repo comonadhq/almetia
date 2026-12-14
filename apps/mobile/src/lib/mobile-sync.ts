@@ -54,6 +54,7 @@ import {
   isMobileSyncInvalidated,
   isMobileSyncSignalInvalidated,
   MobileSyncAbortedError,
+  notifyMobileOutboxEnqueued,
   raceMobileSyncWithAbort,
   recordMobileSyncResultEpoch,
   runWithMobileSyncAbort,
@@ -193,6 +194,7 @@ export function queueOfflineSyncOp(
   options?: { readonly spaceId?: string; readonly createdAtIso?: string },
 ): void {
   store.enqueueSyncOp(op, options);
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineHighlight(
@@ -229,6 +231,7 @@ export function queueOfflineHighlight(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineCapture(
@@ -263,6 +266,7 @@ export function queueOfflineCapture(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineProjectCreate(
@@ -285,6 +289,7 @@ export function queueOfflineProjectCreate(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineProjectUpdate(
@@ -319,6 +324,7 @@ export function queueOfflineProjectUpdate(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineProjectItemsAdd(
@@ -339,6 +345,7 @@ export function queueOfflineProjectItemsAdd(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 const PendingDocumentProgressPayloadSchema = z.object({
@@ -427,6 +434,7 @@ export function queueOfflineDocumentProgress(
       ...(input.spaceId !== undefined ? { spaceId: input.spaceId } : {}),
       supersedeIds,
     });
+    notifyMobileOutboxEnqueued();
     return;
   }
 
@@ -434,6 +442,7 @@ export function queueOfflineDocumentProgress(
     nextOp,
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineDocumentTriage(
@@ -468,6 +477,7 @@ export function queueOfflineDocumentTriage(
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
+  notifyMobileOutboxEnqueued();
 }
 
 export function queueOfflineReview(
@@ -482,7 +492,7 @@ export function queueOfflineReview(
     readonly spaceId?: string | undefined;
   },
 ): RecordedReview {
-  return recordReview(store, {
+  const recorded = recordReview(store, {
     id: input.id,
     cardId: input.cardId,
     rating: input.rating,
@@ -491,6 +501,8 @@ export function queueOfflineReview(
     reviewDurationMs: input.reviewDurationMs,
     spaceId: input.spaceId,
   });
+  notifyMobileOutboxEnqueued();
+  return recorded;
 }
 
 export function isTrustedOfflineCache(

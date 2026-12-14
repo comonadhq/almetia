@@ -24,6 +24,11 @@ import {
   drainPendingAppGroupShares,
   type SerializedShareDrainOptions,
 } from "./mobile-sync";
+import {
+  createCoalescedSyncScheduler,
+  notifyMobileOutboxEnqueued,
+  subscribeMobileOutboxEnqueued,
+} from "./sync-lifecycle";
 import type { ShareKeyStore } from "./share-intent-guard";
 import { classifySharedText, parseBareHttpUrl } from "./share-classify";
 import {
@@ -622,6 +627,7 @@ export async function saveSharedContent(
         spaceId,
         createdAtIso: nowIso,
       });
+      notifyMobileOutboxEnqueued();
     }
     return {
       mode: "queued_offline",
@@ -912,4 +918,81 @@ export function startForegroundShareDrainBootstrap(
       runDrain();
     }
   });
+}
+
+export interface MobileSyncNetworkState {
+  readonly isConnected?: boolean | null | undefined;
+  readonly isInternetReachable?: boolean | null | undefined;
+}
+
+export interface MobileSyncBootstrapOptions {
+  readonly initialAppState: string | null | undefined;
+  readonly subscribeAppState: (
+    listener: (nextState: string) => void,
+  ) => () => void;
+  readonly subscribeNetwork: (
+    listener: (state: MobileSyncNetworkState) => void,
+  ) => () => void;
+  readonly getInitialNetworkState?: () => Promise<MobileSyncNetworkState>;
+  readonly runDrain: () => Promise<void>;
+}
+
+function isNetworkOnline(state: MobileSyncNetworkState): boolean {
+  return state.isConnected === true && state.isInternetReachable !== false;
+}
+
+export function startMobileSyncBootstrap(
+  options: MobileSyncBootstrapOptions,
+): () => void {
+  const scheduler = createCoalescedSyncScheduler(options.runDrain);
+  let active = true;
+  let isOnline = true;
+  let wasOffline = false;
+
+  if (options.getInitialNetworkState !== undefined) {
+    void options
+      .getInitialNetworkState()
+      .then((state) => {
+        if (!active) return;
+        const online = isNetworkOnline(state);
+        isOnline = online;
+        if (!online) {
+          wasOffline = true;
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  const stopForegroundDrain = startForegroundShareDrainBootstrap({
+    initialState: options.initialAppState,
+    subscribeAppState: options.subscribeAppState,
+    drain: () => scheduler.trigger(),
+  });
+
+  const stopNetwork = options.subscribeNetwork((state) => {
+    const online = isNetworkOnline(state);
+    isOnline = online;
+    if (!online) {
+      wasOffline = true;
+      return;
+    }
+    if (wasOffline) {
+      wasOffline = false;
+      void scheduler.trigger().catch(() => undefined);
+    }
+  });
+
+  const stopOutbox = subscribeMobileOutboxEnqueued(() => {
+    if (isOnline) {
+      void scheduler.trigger().catch(() => undefined);
+    }
+  });
+
+  return () => {
+    active = false;
+    stopOutbox();
+    stopForegroundDrain();
+    stopNetwork();
+    scheduler.cancelPending();
+  };
 }

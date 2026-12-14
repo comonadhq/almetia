@@ -9,14 +9,13 @@ import { bootstrapBackgroundSync, register } from "@/lib/background-sync";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   drainForegroundSharedCaptures,
-  startForegroundShareDrainBootstrap,
+  startMobileSyncBootstrap,
 } from "@/lib/share-capture";
 import {
   buildShareIntentFingerprint,
   createShareIntentGuard,
 } from "@/lib/share-intent-guard";
 import {
-  createReconnectSyncScheduler,
   recoverMobileMediaStorage,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
@@ -43,45 +42,30 @@ function BackgroundSyncBootstrap() {
     const userId = session.user.id;
     void bootstrap(true);
 
-    const reconnectScheduler = createReconnectSyncScheduler(async () => {
-      await drainForegroundSharedCaptures({
-        sessionUserId: userId,
-        getStore: getMobileSpaceStore,
-        syncActiveSpace: () =>
-          syncActiveMobileSpace({ expectedUserId: userId }),
-      });
-    });
-
-    const stopForegroundDrain = startForegroundShareDrainBootstrap({
-      initialState: AppState.currentState,
+    return startMobileSyncBootstrap({
+      initialAppState: AppState.currentState,
       subscribeAppState: (listener) => {
         const subscription = AppState.addEventListener("change", listener);
         return () => {
           subscription.remove();
         };
       },
-      drain: () => reconnectScheduler.trigger(),
+      subscribeNetwork: (listener) => {
+        const subscription = Network.addNetworkStateListener(listener);
+        return () => {
+          subscription.remove();
+        };
+      },
+      getInitialNetworkState: () => Network.getNetworkStateAsync(),
+      runDrain: async () => {
+        await drainForegroundSharedCaptures({
+          sessionUserId: userId,
+          getStore: getMobileSpaceStore,
+          syncActiveSpace: () =>
+            syncActiveMobileSpace({ expectedUserId: userId }),
+        });
+      },
     });
-
-    let wasOffline = false;
-    const networkSub = Network.addNetworkStateListener((state) => {
-      const isOnline =
-        state.isConnected === true && state.isInternetReachable !== false;
-      if (!isOnline) {
-        wasOffline = true;
-        return;
-      }
-      if (wasOffline) {
-        wasOffline = false;
-        void reconnectScheduler.trigger();
-      }
-    });
-
-    return () => {
-      stopForegroundDrain();
-      networkSub.remove();
-      reconnectScheduler.cancelPending();
-    };
   }, [loading, session]);
 
   return null;
