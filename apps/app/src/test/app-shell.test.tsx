@@ -476,6 +476,17 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     const emptyInput = await openPaletteFrom(trigger);
     expect(inputValue(emptyInput)).toBe("");
     expect(screen.getByRole("option", { name: /Feeds/ })).toBeTruthy();
+    expect(screen.getByRole("listbox").className).toContain(
+      "max-h-[min(28rem,60dvh)]",
+    );
+    await user.type(emptyInput, "recall");
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(inputValue(emptyInput)).toBe("");
+    });
+    expect(requests[1]?.signal?.aborted).toBe(true);
+    expect(screen.getByRole("option", { name: /Feeds/ })).toBeTruthy();
     await user.keyboard("{Escape}");
     await waitFor(() => {
       expect(
@@ -486,9 +497,9 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
 
     const failing = await openPaletteFrom(trigger);
     await user.type(failing, "review");
-    await waitFor(() => expect(requests).toHaveLength(2));
+    await waitFor(() => expect(requests).toHaveLength(3));
     await act(async () => {
-      requests[1]?.respond(
+      requests[2]?.respond(
         new Response(
           JSON.stringify({
             error: {

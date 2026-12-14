@@ -1060,7 +1060,7 @@ function CommandPaletteBody({
         {describeLibraryStatus(library.status, searching, hits.length)}
       </CommandStatus>
       <CommandEmpty>No matching destination.</CommandEmpty>
-      <CommandList>
+      <CommandList className="max-h-[min(28rem,60dvh)]">
         {sections.map((section, index) => (
           <Fragment key={section.label}>
             {index > 0 ? <CommandSeparator /> : null}

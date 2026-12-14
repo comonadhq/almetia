@@ -88,6 +88,8 @@ describe("Menu, Command, Tooltip, and Toast keyboard interaction", () => {
     const input = await screen.findByRole("combobox", {
       name: "Search destinations",
     });
+    const emptyEl = document.querySelector('[data-slot="command-empty"]');
+    expect(emptyEl?.className).toContain("empty:p-0");
     await user.type(input, "set");
     await user.keyboard("{Enter}");
     await waitFor(() => {
@@ -135,8 +137,9 @@ describe("Menu, Command, Tooltip, and Toast keyboard interaction", () => {
 
     render(<AsyncPaletteFixture />);
     const input = screen.getByRole("combobox", { name: "Search library" });
-    const status = () =>
-      document.querySelector('[data-slot="command-status"]')?.textContent;
+    const statusEl = document.querySelector('[data-slot="command-status"]');
+    expect(statusEl?.className).toContain("empty:p-0");
+    const status = () => statusEl?.textContent;
 
     await user.type(input, "s");
     await waitFor(() => {

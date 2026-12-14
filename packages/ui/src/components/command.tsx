@@ -76,7 +76,7 @@ export function CommandEmpty({
   return (
     <SdkCommandEmpty
       className={partClass(
-        "px-3 py-6 text-center text-sm text-muted-foreground",
+        "px-3 py-6 text-center text-sm text-muted-foreground empty:p-0",
         className,
       )}
       {...props}
@@ -91,7 +91,7 @@ export function CommandStatus({
   return (
     <SdkCommandStatus
       className={partClass(
-        "px-3 py-1.5 text-xs text-muted-foreground",
+        "px-3 py-1.5 text-xs text-muted-foreground empty:p-0",
         className,
       )}
       {...props}
