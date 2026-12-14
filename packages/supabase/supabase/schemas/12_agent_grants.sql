@@ -400,12 +400,31 @@ as $$
           d.id is not null
           and d.deleted_at is null
           and (
-            allowed_reading_statuses is null
-            or d.reading_status = any(allowed_reading_statuses)
-          )
-          and (
-            allowed_brain_statuses is null
-            or d.brain_status = any(allowed_brain_statuses)
+            not exists (
+              select 1
+              from public.project_items pi
+              join public.agent_grant_projects gp
+                on gp.space_id = pi.space_id
+               and gp.project_id = pi.project_id
+              join public.projects p
+                on p.space_id = pi.space_id
+               and p.id = pi.project_id
+               and p.deleted_at is null
+              where gp.grant_id = private.current_grant_id()
+                and pi.space_id = d.space_id
+                and pi.document_id = d.id
+                and pi.deleted_at is null
+            )
+            or (
+              (
+                allowed_reading_statuses is null
+                or d.reading_status = any(allowed_reading_statuses)
+              )
+              and (
+                allowed_brain_statuses is null
+                or d.brain_status = any(allowed_brain_statuses)
+              )
+            )
           )
         )
       )

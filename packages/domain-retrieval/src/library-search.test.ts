@@ -1404,6 +1404,77 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     });
   });
 
+  test("status filters never leak reading_status or brain_status of an ungranted parent Document", async () => {
+    const sharedProject = await insertProject(db, spaceId, "Shared Direct");
+    const privateProject = await insertProject(db, spaceId, "Private Parent");
+    const privateParentDoc = await insertDocument(db, spaceId, {
+      title: "Secret archived reference doc",
+      readingStatus: "archived",
+      brainStatus: "reference",
+    });
+    await addItem(db, spaceId, privateProject, {
+      documentId: privateParentDoc,
+    });
+    const directlySharedHighlight = await insertHighlight(db, spaceId, {
+      documentId: privateParentDoc,
+      text: "Direct shared oracleprobe passage",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: privateParentDoc,
+      highlightId: directlySharedHighlight,
+      content: "Direct shared oracleprobe passage",
+    });
+    await addItem(db, spaceId, sharedProject, {
+      highlightId: directlySharedHighlight,
+    });
+
+    const scopeSets: readonly (readonly ApiScope[])[] = [
+      ["documents:read", "highlights:read", "projects:read"],
+      ["highlights:read", "source:read"],
+      ["highlights:read"],
+      ["brain:read"],
+    ];
+
+    for (const scopes of scopeSets) {
+      const grant = await createGrant(db, spaceId, scopes, [sharedProject]);
+      const runWith = (
+        overrides: Partial<
+          Pick<LibrarySearchRequest, "readingStatuses" | "brainStatuses">
+        >,
+      ) =>
+        searchOk(db, {
+          userId,
+          spaceId,
+          claims: agentClaims(userId, grant),
+          scopes,
+          query: "oracleprobe",
+          types: ["highlight"],
+          mode: "lexical",
+          limit: 20,
+          ...overrides,
+        });
+
+      expect(
+        idsOf(await runWith({ readingStatuses: ["inbox"] }), "highlight"),
+      ).toEqual([directlySharedHighlight]);
+      expect(
+        idsOf(await runWith({ readingStatuses: ["archived"] }), "highlight"),
+      ).toEqual([directlySharedHighlight]);
+      expect(
+        idsOf(await runWith({ readingStatuses: ["discarded"] }), "highlight"),
+      ).toEqual([directlySharedHighlight]);
+      expect(
+        idsOf(await runWith({ brainStatuses: ["evergreen"] }), "highlight"),
+      ).toEqual([directlySharedHighlight]);
+      expect(
+        idsOf(await runWith({ brainStatuses: ["reference"] }), "highlight"),
+      ).toEqual([directlySharedHighlight]);
+      expect(
+        idsOf(await runWith({ brainStatuses: ["none"] }), "highlight"),
+      ).toEqual([directlySharedHighlight]);
+    }
+  });
+
   test("builds absolute portal URLs without trailing slashes", async () => {
     const output = await ownerSearch(["documents:read"], {
       portalBaseUrl: "https://app.almetia.test///",

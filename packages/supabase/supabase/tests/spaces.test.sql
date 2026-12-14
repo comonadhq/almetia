@@ -1,6 +1,6 @@
 begin;
 
-select plan(437);
+select plan(438);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4510,6 +4510,23 @@ select is(
   false,
   'library_highlight_eligible hides ungranted Project B Highlight'
 );
+reset role;
+
+update public.documents set reading_status = 'archived', brain_status = 'reference' where id = (select doc_b from _lib194);
+insert into public.project_items (space_id, project_id, highlight_id)
+select space_a, proj_a, hl_private from _lib194;
+set local role almetia_agent;
+select ok(
+  private.library_highlight_eligible((select hl_private from _lib194), array['inbox'], array['evergreen'], null, null)
+  and private.library_highlight_eligible((select hl_private from _lib194), array['archived'], array['reference'], null, null),
+  'library_highlight_eligible ignores ungranted parent Document reading_status and brain_status for directly shared Highlights'
+);
+reset role;
+delete from public.project_items
+where space_id = (select space_a from _lib194)
+  and project_id = (select proj_a from _lib194)
+  and highlight_id = (select hl_private from _lib194);
+set local role almetia_agent;
 select is(
   private.highlight_search_eligible((select hl_a from _lib194), 'all'),
   false,
