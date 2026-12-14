@@ -150,6 +150,9 @@ export interface MobileMediaFileBackend {
   readonly sweepLeftoverMedia?: (
     livePaths: ReadonlySet<string>,
   ) => Promise<readonly string[]>;
+  readonly purgeUnreferencedMedia?: (
+    livePaths: ReadonlySet<string>,
+  ) => Promise<readonly string[]>;
   readonly markPendingMediaPurge?: () => Promise<void> | void;
   readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly hasPendingMediaPurge?: () => Promise<boolean> | boolean;
@@ -864,31 +867,48 @@ export async function recoverMediaStorageOnStartup(options: {
   readonly getStore: () => LocalSpaceStore;
   readonly fileBackend: MobileMediaFileBackend;
 }): Promise<RecoverMediaStorageResult> {
+  const store = options.getStore();
   const pendingPurge =
     options.fileBackend.hasPendingMediaPurge !== undefined
       ? await options.fileBackend.hasPendingMediaPurge()
       : false;
+  let recoveredPendingPurge = false;
+  const sweptPaths: string[] = [];
   if (pendingPurge) {
-    await options.fileBackend.purgeAllMedia();
+    const livePaths = new Set(store.listAllLiveMediaPaths());
+    if (livePaths.size === 0) {
+      await options.fileBackend.purgeAllMedia();
+    } else if (options.fileBackend.purgeUnreferencedMedia !== undefined) {
+      sweptPaths.push(
+        ...(await options.fileBackend.purgeUnreferencedMedia(livePaths)),
+      );
+    } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
+      sweptPaths.push(
+        ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
+      );
+    } else {
+      throw new Error(
+        "Cannot safely recover pending media purge while live media paths exist.",
+      );
+    }
     await options.fileBackend.clearPendingMediaPurge?.();
-    return {
-      recoveredPendingPurge: true,
-      deletedPaths: [],
-      sweptPaths: [],
-    };
+    recoveredPendingPurge = true;
   }
-  const store = options.getStore();
   const deletedPaths = await drainPendingMediaDeletes(
     store,
     options.fileBackend,
   );
-  const livePaths = new Set(store.listAllLiveMediaPaths());
-  const sweptPaths =
+  if (
+    !recoveredPendingPurge &&
     options.fileBackend.sweepLeftoverMedia !== undefined
-      ? await options.fileBackend.sweepLeftoverMedia(livePaths)
-      : [];
+  ) {
+    const livePaths = new Set(store.listAllLiveMediaPaths());
+    sweptPaths.push(
+      ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
+    );
+  }
   return {
-    recoveredPendingPurge: false,
+    recoveredPendingPurge,
     deletedPaths,
     sweptPaths,
   };

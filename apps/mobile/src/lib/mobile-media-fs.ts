@@ -65,6 +65,55 @@ function sweepDirectoryRecursive(
   }
 }
 
+function purgeUnreferencedDirectoryRecursive(
+  dir: Directory,
+  livePaths: ReadonlySet<string>,
+  swept: string[],
+  isRoot: boolean,
+): { readonly hasLiveFiles: boolean; readonly firstError: unknown } {
+  if (!dir.exists) {
+    return { hasLiveFiles: false, firstError: null };
+  }
+  let hasLiveFiles = false;
+  let firstError: unknown = null;
+  for (const entry of dir.list()) {
+    if (entry instanceof Directory) {
+      const child = purgeUnreferencedDirectoryRecursive(
+        entry,
+        livePaths,
+        swept,
+        false,
+      );
+      if (child.hasLiveFiles) {
+        hasLiveFiles = true;
+      }
+      firstError ??= child.firstError;
+    } else if (entry instanceof File) {
+      const uri = entry.uri;
+      if (livePaths.has(uri) && !entry.name.includes(".tmp-")) {
+        hasLiveFiles = true;
+        continue;
+      }
+      try {
+        entry.delete();
+        swept.push(uri);
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+  }
+  if (!isRoot && !hasLiveFiles && firstError === null) {
+    try {
+      if (dir.exists && dir.list().length === 0) {
+        dir.delete();
+      }
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  return { hasLiveFiles, firstError };
+}
+
 function purgeBothMediaRoots(): void {
   const roots: readonly MediaStorageRoot[] = ["cache", "document"];
   let firstError: unknown = null;
@@ -177,6 +226,27 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       } catch {
         continue;
       }
+    }
+    return swept;
+  },
+  async purgeUnreferencedMedia(livePaths) {
+    const swept: string[] = [];
+    let firstError: unknown = null;
+    for (const root of ["cache", "document"] as const) {
+      try {
+        const result = purgeUnreferencedDirectoryRecursive(
+          getRootMediaDirectory(root),
+          livePaths,
+          swept,
+          true,
+        );
+        firstError ??= result.firstError;
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError !== null) {
+      throw firstError;
     }
     return swept;
   },

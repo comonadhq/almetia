@@ -1365,4 +1365,29 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
 
     store.close();
   });
+
+  test("[criterion:CACHE-5] surfaces media purge errors on wipe and sign-out when no durable purge marker is configured", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceId("11111111-1111-4111-8111-111111111111");
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-6"}');
+
+    await expect(
+      performMobileSignOut({
+        store,
+        storage,
+        force: true,
+        getPendingCount: () => 0,
+        getPendingAppGroupCount: () => 0,
+        purgeLocalMedia: async () => {
+          throw new Error("Disk busy during purge");
+        },
+        wipeAppGroup: async () => true,
+      }),
+    ).rejects.toThrow("Disk busy during purge");
+    expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
+    store.close();
+  });
 });

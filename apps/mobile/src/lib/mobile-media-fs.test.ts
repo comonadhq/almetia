@@ -133,6 +133,11 @@ class MockFile {
     this.uri = destination.uri;
   }
   delete(): void {
+    for (const prefix of failDeletePrefixes) {
+      if (this.uri === prefix || this.uri.startsWith(`${prefix}/`)) {
+        throw new Error(`Simulated delete failure for ${this.uri}`);
+      }
+    }
     files.delete(this.uri);
   }
   static async downloadFileAsync(
@@ -280,6 +285,125 @@ describe("@almetia/mobile Expo media file backend", () => {
     });
     expect(recoveredSwitch.recoveredPendingPurge).toBe(true);
     expect(await backend.fileExists(docMedia)).toBe(false);
+    expect(await backend.hasPendingMediaPurge?.()).toBe(false);
+    store.close();
+  });
+
+  test("[criterion:CACHE-5] startup purge recovery deletes stale Space A media without deleting new Space B pins", async () => {
+    const mediaFsModule = await import("./mobile-media-fs");
+    const backend = createExpoMediaFileBackend();
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const docB = "33333333-3333-4333-8333-333333333333";
+    const mediaB = "44444444-4444-4444-8444-444444444444";
+    const staleSpaceAPath = backend.mediaFilePath(
+      spaceA,
+      "stale-a",
+      "png",
+      "document",
+    );
+    await backend.ensureSpaceMediaDir(spaceA, "document");
+    files.set(staleSpaceAPath, new Uint8Array([1, 2, 3]));
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+    failDeletePrefixes = ["file:///document/almetia-media"];
+
+    const switchResult = await performMobileSpaceSwitch({
+      store,
+      nextSpaceId: spaceB,
+      force: true,
+      clearSessionKeys: false,
+      getPendingAppGroupCount: () => 0,
+      clearProjectsSnapshot: async () => true,
+      wipeAppGroup: async () => true,
+      ...mediaFsModule.createExpoMediaPurgeOptions(),
+    });
+    expect(switchResult.status).toBe("switched");
+    expect(await backend.hasPendingMediaPurge?.()).toBe(true);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docB,
+          spaceId: spaceB,
+          kind: "web",
+          title: "Space B pinned doc",
+          author: null,
+          canonicalUrl: "https://example.com/b",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "55555555-5555-4555-8555-555555555555",
+          documentId: docB,
+          spaceId: spaceB,
+          markdownContent: "Space B body with image",
+          wordCount: 5,
+          readingMinutes: 1,
+          extractedWith: "readability",
+          contentHash: "a".repeat(64),
+          capturedAt: "2026-12-10T00:00:00.000Z",
+          syncSeq: 1,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+    const pinnedSpaceBPath = backend.mediaFilePath(
+      spaceB,
+      "pinned-b",
+      "png",
+      "document",
+    );
+    await backend.ensureSpaceMediaDir(spaceB, "document");
+    files.set(pinnedSpaceBPath, new Uint8Array([9, 8, 7, 6]));
+    store.upsertDocumentMediaCache({
+      documentId: docB,
+      mediaId: mediaB,
+      spaceId: spaceB,
+      localPath: pinnedSpaceBPath,
+      storageRoot: "document",
+      mimeType: "image/png",
+      byteSize: 4,
+    });
+    store.pinDocumentOffline(docB, spaceB, "2026-12-10T00:01:00.000Z");
+
+    failDeletePrefixes = [staleSpaceAPath];
+    await expect(
+      recoverMediaStorageOnStartup({
+        getStore: () => store,
+        fileBackend: backend,
+      }),
+    ).rejects.toThrow("Simulated delete failure");
+    expect(await backend.hasPendingMediaPurge?.()).toBe(true);
+    expect(await backend.fileExists(pinnedSpaceBPath)).toBe(true);
+
+    failDeletePrefixes = [];
+    const recovered = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+    expect(recovered.recoveredPendingPurge).toBe(true);
+    expect(await backend.fileExists(staleSpaceAPath)).toBe(false);
+    expect(await backend.fileExists(pinnedSpaceBPath)).toBe(true);
+    expect(store.listAllLiveMediaPaths()).toEqual([pinnedSpaceBPath]);
     expect(await backend.hasPendingMediaPurge?.()).toBe(false);
     store.close();
   });

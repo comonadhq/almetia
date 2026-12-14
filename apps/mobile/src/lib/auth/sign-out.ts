@@ -89,19 +89,25 @@ export async function performMobileLocalWipe(
         wipe(store);
       }
       await params.deleteLocalDatabaseFile?.();
-      let mediaPurgeSucceeded = true;
+      let mediaPurgeError: unknown = null;
       if (params.purgeLocalMedia !== undefined) {
         try {
           await params.purgeLocalMedia();
-        } catch {
-          mediaPurgeSucceeded = false;
+        } catch (error) {
+          mediaPurgeError = error;
         }
       }
-      if (mediaPurgeSucceeded) {
+      if (mediaPurgeError === null) {
         await params.clearPendingMediaPurge?.();
       }
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
+      if (
+        mediaPurgeError !== null &&
+        params.markPendingMediaPurge === undefined
+      ) {
+        throw mediaPurgeError;
+      }
     } finally {
       try {
         await params.resetWidget?.();
@@ -413,19 +419,25 @@ export async function performMobileSpaceSwitch(
     await params.markPendingMediaPurge?.();
     wipe(params.store);
     await params.deleteLocalDatabaseFile?.();
-    let mediaPurgeSucceeded = true;
+    let mediaPurgeError: unknown = null;
     if (params.purgeLocalMedia !== undefined) {
       try {
         await params.purgeLocalMedia();
-      } catch {
-        mediaPurgeSucceeded = false;
+      } catch (error) {
+        mediaPurgeError = error;
       }
     }
-    if (mediaPurgeSucceeded) {
+    if (mediaPurgeError === null) {
       await params.clearPendingMediaPurge?.();
     }
     if (params.clearSessionKeys !== false) {
       await params.storage?.clearAll();
+    }
+    if (
+      mediaPurgeError !== null &&
+      params.markPendingMediaPurge === undefined
+    ) {
+      throw mediaPurgeError;
     }
   } finally {
     try {
