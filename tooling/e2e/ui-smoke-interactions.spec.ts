@@ -343,6 +343,8 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
         ),
       ).toBeVisible();
       await expect(searchResults.locator("mark").first()).toBeVisible();
+      await expect(page).toHaveURL(/\/search\?q=Commonplace/);
+      await expect(page).toHaveTitle("Search · Almetia");
       expect(await runSeriousAxeCheck(page)).toEqual([]);
 
       await page.getByRole("button", { name: "Notes", exact: true }).click();

@@ -589,7 +589,10 @@ describe("B07 portal M2 regression guards", () => {
     await user.type(queryInput, "metis");
     await user.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => expect(searches).toHaveLength(1));
-    expect(testNavigation.pushed).toEqual(["/search?q=metis"]);
+    expect(window.location.pathname + window.location.search).toBe(
+      "/search?q=metis",
+    );
+    expect(testNavigation.pushed).toEqual([]);
 
     await user.click(screen.getByRole("combobox", { name: "Project filter" }));
     await user.click(await screen.findByRole("option", { name: "Project 2" }));
@@ -729,7 +732,10 @@ describe("B07 portal M2 regression guards", () => {
       query: "metis",
       ...DEFAULT_SEARCH_INPUT,
     });
-    expect(testNavigation.pushed).toEqual(["/search?q=metis"]);
+    expect(window.location.pathname + window.location.search).toBe(
+      "/search?q=metis",
+    );
+    expect(testNavigation.pushed).toEqual([]);
 
     testNavigation.searchParams = new URLSearchParams("q=metis");
     view.rerender(<SearchPage />);

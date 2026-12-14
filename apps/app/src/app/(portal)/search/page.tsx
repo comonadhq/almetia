@@ -33,7 +33,7 @@ import {
 } from "@almetia/ui";
 import { BookText, Search } from "lucide-react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { type FormEvent, Suspense, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
@@ -576,7 +576,6 @@ function SearchResultsSection({
 }
 
 function SearchPageContent() {
-  const router = useRouter();
   const urlQuery = useSearchParams().get("q") ?? "";
   const [syncedUrlQuery, setSyncedUrlQuery] = useState(urlQuery);
   const [query, setQuery] = useState(urlQuery);
@@ -603,13 +602,9 @@ function SearchPageContent() {
     if (trimmed !== urlQuery.trim()) {
       const nextUrl =
         trimmed.length > 0
-          ? (`/search?q=${encodeURIComponent(trimmed)}` as const)
-          : ("/search" as const);
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        window.history.pushState(null, "", nextUrl);
-      } else {
-        router.push(nextUrl);
-      }
+          ? `/search?q=${encodeURIComponent(trimmed)}`
+          : "/search";
+      window.history.pushState(null, "", nextUrl);
     }
   }
 
