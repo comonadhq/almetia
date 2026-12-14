@@ -22,10 +22,10 @@ import {
   readVerifiedMobileLibraryView,
   readVerifiedMobileProjectDetailView,
   readVerifiedMobileProjectsView,
-  readVerifiedMobileSearchView,
   readVerifiedMobileTodayView,
   reloadVerifiedMobileProjectDetailView,
 } from "./mobile-parity";
+import { createMobileSearchController } from "./mobile-search";
 import { resetMobileSpaceVerificationState } from "./mobile-space-view";
 
 const USER_ID = "user-b13-parity";
@@ -334,54 +334,59 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
       [DOC_INBOX_ID, DOC_LATER_ID].sort(),
     );
 
-    const search = readVerifiedMobileSearchView({
-      ...scope,
-      query: "Systems",
+    const controller = createMobileSearchController({
+      getStore: scope.getStore,
+      apiBaseUrl: "https://api.example",
     });
-    expect(search.authorized).toBe(true);
-    expect(search.documents.map((d) => d.id)).toEqual([DOC_LATER_ID]);
-    expect(search.highlights.map((h) => h.id)).toEqual([HL_STANDALONE_ID]);
-    expect(search.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
+    async function search(query: string) {
+      const result = await controller.search({
+        session: { user: { id: USER_ID }, access_token: "offline" },
+        offline: true,
+        query,
+      });
+      if (result.ok === false) throw new Error(result.error);
+      return result.value;
+    }
+    const systems = await search("Systems");
+    expect(
+      systems.hits
+        .filter((hit) => hit.kind === "document")
+        .map((hit) => hit.id),
+    ).toEqual([DOC_LATER_ID]);
+    expect(
+      systems.hits
+        .filter((hit) => hit.kind === "highlight")
+        .map((hit) => hit.id),
+    ).toEqual([HL_STANDALONE_ID]);
+    expect(systems.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
 
-    const draftHighlightSearch = readVerifiedMobileSearchView({
-      ...scope,
-      query: "clarity",
+    const draftHighlightSearch = await search("clarity");
+    expect(draftHighlightSearch.hits).toHaveLength(1);
+    expect(draftHighlightSearch.hits[0]).toMatchObject({
+      kind: "highlight",
+      isLocalDraft: true,
+      pendingSync: true,
     });
-    expect(draftHighlightSearch.highlights.length).toBe(1);
-    expect(draftHighlightSearch.highlights[0]?.isLocalDraft).toBe(true);
-    expect(draftHighlightSearch.highlights[0]?.pendingSync).toBe(true);
 
-    const editedHighlightSearch = readVerifiedMobileSearchView({
-      ...scope,
-      query: "Updated standalone note",
-    });
-    expect(editedHighlightSearch.highlights.map((h) => h.id)).toEqual([
+    const editedHighlightSearch = await search("Updated standalone note");
+    expect(editedHighlightSearch.hits.map((hit) => hit.id)).toEqual([
       HL_STANDALONE_ID,
     ]);
-    expect(editedHighlightSearch.highlights[0]?.note).toBe(
-      "Updated standalone note",
-    );
-    expect(editedHighlightSearch.highlights[0]?.pendingSync).toBe(true);
-    expect(editedHighlightSearch.highlights[0]?.isLocalDraft).toBe(false);
-
-    const draftProjectSearch = readVerifiedMobileSearchView({
-      ...scope,
-      query: "Local-First Craft",
+    expect(editedHighlightSearch.hits[0]).toMatchObject({
+      kind: "highlight",
+      note: "Updated standalone note",
+      pendingSync: true,
+      isLocalDraft: false,
     });
-    expect(draftProjectSearch.projects.length).toBe(1);
+    expect((await search("Initial note")).hits).toEqual([]);
+
+    const draftProjectSearch = await search("Local-First Craft");
+    expect(draftProjectSearch.projects).toHaveLength(1);
     expect(draftProjectSearch.projects[0]?.isLocalDraft).toBe(true);
-
-    const editedProjectSearch = readVerifiedMobileSearchView({
-      ...scope,
-      query: "roadmap",
-    });
-    expect(editedProjectSearch.projects.map((p) => p.id)).toEqual([PROJECT_ID]);
-
-    const discardedSearch = readVerifiedMobileSearchView({
-      ...scope,
-      query: "Discarded",
-    });
-    expect(discardedSearch.documents).toEqual([]);
+    expect((await search("roadmap")).projects.map((p) => p.id)).toEqual([
+      PROJECT_ID,
+    ]);
+    expect((await search("Discarded")).hits).toEqual([]);
 
     const savedNote = saveMobileNoteDraft({
       sessionUserId: USER_ID,
@@ -391,13 +396,16 @@ describe("B13 mobile parity data controllers [control:b13-mobile-parity]", () =>
       createdAtIso: NOW_ISO,
     });
     expect(savedNote.kind).toBe("ok");
-    const noteSearch = readVerifiedMobileSearchView({
-      ...scope,
-      query: "synthesis note keyword",
-    });
-    expect(noteSearch.notes.map((n) => n.title)).toEqual([
+    const noteSearch = await search("synthesis note keyword");
+    expect(noteSearch.hits.map((hit) => hit.title)).toEqual([
       "Offline Synthesis Draft",
     ]);
+    expect(noteSearch.hits[0]?.kind).toBe("note");
+    if (savedNote.kind === "ok")
+      expect(noteSearch.hits[0]?.route).toEqual({
+        pathname: "/notes/[id]",
+        params: { id: savedNote.routeId },
+      });
 
     const twelveDocs = Array.from({ length: 12 }, (_, idx) => ({
       id: `doc-${idx + 1}`,

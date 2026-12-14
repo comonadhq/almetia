@@ -1,5 +1,11 @@
+import {
+  BrainStateSchema,
+  LibrarySearchEntityKindSchema,
+  TriageStateSchema,
+} from "@almetia/schemas";
+import { useNetworkState } from "expo-network";
 import { Link, useFocusEffect } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -8,232 +14,346 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { readVerifiedMobileSearchView } from "@/lib/mobile-parity";
-import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
+import {
+  createMobileSearchController,
+  type MobileSearchError,
+  type MobileSearchPage,
+  type MobileSearchRequest,
+} from "@/lib/mobile-search";
+import {
+  resolveReading,
+  subscribeMobileSpaceView,
+} from "@/lib/mobile-space-view";
+import {
+  describeReadingState,
+  resolveReadingSurfaceState,
+} from "@/lib/reading-states";
 import { useMobileTheme } from "@/theme/theme-context";
 
-export default function MobileSearchScreen() {
-  const { session, userEmail } = useMobileAuth();
-  const { tokens } = useMobileTheme();
-  const sessionUserId = session?.user.id ?? userEmail ?? null;
-  const [query, setQuery] = useState("");
-  const [refreshTick, setRefreshTick] = useState(0);
+type Filters = Pick<
+  MobileSearchRequest,
+  "types" | "readingStatuses" | "brainStatuses"
+>;
+const filters = [
+  { field: "types", options: LibrarySearchEntityKindSchema.options },
+  { field: "readingStatuses", options: TriageStateSchema.options },
+  { field: "brainStatuses", options: BrainStateSchema.options },
+] as const;
+const labels = {
+  document: "Documents",
+  highlight: "Highlights",
+  note: "Notes",
+  inbox: "Inbox",
+  later: "Later",
+  archived: "Archived",
+  discarded: "Discarded",
+  none: "Unsorted",
+  reference: "Reference",
+  evergreen: "Evergreen",
+};
 
-  const bump = useCallback(() => {
-    setRefreshTick((prev) => prev + 1);
-  }, []);
+function FilterChips({
+  value,
+  onChange,
+}: {
+  readonly value: Filters;
+  readonly onChange: (next: Filters) => void;
+}) {
+  const {
+    tokens: { colors, radii },
+  } = useMobileTheme();
+  return (
+    <View style={styles.chips}>
+      {filters.map((group) =>
+        group.options.map((option) => {
+          const selected = value[group.field]?.[0] === option;
+          return (
+            <Pressable
+              key={option}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              onPress={() =>
+                onChange({
+                  ...value,
+                  [group.field]: selected ? undefined : [option],
+                })
+              }
+              style={[
+                styles.chip,
+                {
+                  borderRadius: radii.large,
+                  borderColor: selected ? colors.accent : colors.border,
+                  backgroundColor: selected ? colors.accent : colors.surface,
+                },
+              ]}
+            >
+              <Text style={{ color: selected ? colors.onAccent : colors.text }}>
+                {labels[option]}
+              </Text>
+            </Pressable>
+          );
+        }),
+      )}
+    </View>
+  );
+}
 
-  useEffect(() => subscribeMobileSpaceView(bump), [bump]);
+const failures = {
+  unauthorized: "Sign in to search your verified Space.",
+  forbidden: "You do not have access to this search.",
+  payment_required: "Check your subscription to continue.",
+  aborted: "Search canceled.",
+  malformed_response: "The server sent an invalid search result.",
+  http_error: "The server could not complete your search.",
+  invalid_input: "Check the search text and filters.",
+  unavailable: "Your library is unavailable.",
+  stale: "Search changed. Try again.",
+} satisfies Record<MobileSearchError, string>;
 
+interface SearchState {
+  readonly request: MobileSearchRequest;
+  readonly loading: boolean;
+  readonly error: MobileSearchError | null;
+  readonly page: MobileSearchPage | null;
+}
+
+function useSearch(request: MobileSearchRequest) {
+  const [controller] = useState(() =>
+    createMobileSearchController({
+      getStore: getMobileSpaceStore,
+      apiBaseUrl: DEFAULT_MOBILE_API_URL,
+    }),
+  );
+  const [state, setState] = useState<SearchState | null>(null);
+  const run = useCallback(
+    async (previous?: MobileSearchPage) => {
+      const next = previous?.next;
+      const pending = {
+        request,
+        loading: true,
+        error: null,
+        page: previous ?? null,
+      };
+      setState(pending);
+      const result = await resolveReading(
+        next
+          ? { kind: "searchMore", controller, request, next }
+          : { kind: "search", controller, request },
+      );
+      setState((current) =>
+        current === pending
+          ? {
+              request,
+              loading: false,
+              error: result.ok ? null : result.error.reason,
+              page: result.ok ? result.value.page : null,
+            }
+          : current,
+      );
+    },
+    [controller, request],
+  );
   useFocusEffect(
     useCallback(() => {
-      bump();
-    }, [bump]),
+      const refresh = () => {
+        void run();
+      };
+      const unsubscribe = subscribeMobileSpaceView(refresh);
+      refresh();
+      return () => {
+        unsubscribe();
+        controller.cancel();
+      };
+    }, [controller, run]),
   );
+  return { state: state?.request === request ? state : null, run };
+}
 
-  const results = useMemo(() => {
-    void refreshTick;
-    return readVerifiedMobileSearchView({
-      sessionUserId,
-      getStore: getMobileSpaceStore,
-      query,
-    });
-  }, [query, refreshTick, sessionUserId]);
+function ResultsStatus({ state }: { readonly state: SearchState | null }) {
+  const { scheme } = useMobileTheme();
+  const page = state?.page;
+  const isEmpty = (page?.hits.length ?? 0) + (page?.projects.length ?? 0) === 0;
+  const offline = page?.source === "fts5";
+  const status = resolveReadingSurfaceState({
+    isLoading: state?.loading ?? true,
+    isEmpty,
+    isOffline: offline,
+    hasPendingWrites: page?.hasPendingWrites ?? false,
+    hasFailure: Boolean(state?.error),
+  });
+  const info = describeReadingState(status, { scheme });
+  const source =
+    page && status !== "offline" ? (offline ? "Offline · " : "Online · ") : "";
+  const message = state?.error
+    ? failures[state.error]
+    : status === "empty"
+      ? "No matches"
+      : info.label;
+  return (
+    <Text
+      accessibilityRole={info.accessibilityRole}
+      accessibilityLiveRegion={info.accessibilityLiveRegion}
+      style={[styles.meta, { color: info.textColor }]}
+    >
+      {source}
+      {message}
+      {page && isEmpty && status !== "empty" ? " · No matches" : null}
+    </Text>
+  );
+}
 
-  const totalMatches =
-    results.documents.length +
-    results.highlights.length +
-    results.notes.length +
-    results.projects.length;
+function SearchResults({ page }: { readonly page: MobileSearchPage }) {
+  const {
+    tokens: { colors, radii },
+  } = useMobileTheme();
+  const card = [
+    styles.card,
+    {
+      backgroundColor: colors.surface,
+      borderColor: colors.border,
+      borderRadius: radii.medium,
+    },
+  ];
+  return (
+    <>
+      {page.hits.map((hit) => (
+        <Link key={hit.id} href={hit.route} asChild>
+          <Pressable style={card} accessibilityRole="link">
+            <Text style={[styles.meta, { color: colors.textMuted }]}>
+              {labels[hit.kind]}
+              {hit.pendingSync ? " · Queued" : ""}
+            </Text>
+            {hit.title ? (
+              <Text
+                numberOfLines={2}
+                style={[styles.title, { color: colors.text }]}
+              >
+                {hit.title}
+              </Text>
+            ) : null}
+            <Text numberOfLines={4} style={{ color: colors.textMuted }}>
+              {hit.segments.map((segment) => (
+                <Text
+                  key={segment.start}
+                  style={
+                    segment.marked
+                      ? [styles.mark, { color: colors.text }]
+                      : undefined
+                  }
+                >
+                  {segment.text}
+                </Text>
+              ))}
+            </Text>
+          </Pressable>
+        </Link>
+      ))}
+      {page.projects.length > 0 ? (
+        <Text
+          accessibilityRole="header"
+          style={[styles.title, { color: colors.text }]}
+        >
+          Projects on this device
+        </Text>
+      ) : null}
+      {page.projects.map((project) => (
+        <Link key={project.id} href={project.route} asChild>
+          <Pressable accessibilityRole="link" style={card}>
+            <Text style={[styles.title, { color: colors.text }]}>
+              {project.name}
+            </Text>
+            {project.pendingSync ? (
+              <Text style={{ color: colors.textMuted }}>Queued</Text>
+            ) : null}
+          </Pressable>
+        </Link>
+      ))}
+    </>
+  );
+}
 
+function SearchResponse({
+  request,
+}: {
+  readonly request: MobileSearchRequest;
+}) {
+  const {
+    tokens: { colors },
+  } = useMobileTheme();
+  const { state, run } = useSearch(request);
+  const page = state?.page;
+  return (
+    <>
+      <ResultsStatus state={state} />
+      {page ? <SearchResults page={page} /> : null}
+      {state?.error || page?.next ? (
+        <Pressable
+          accessibilityRole="button"
+          disabled={state?.loading}
+          style={styles.action}
+          onPress={() => void run(page ?? undefined)}
+        >
+          <Text style={[styles.title, { color: colors.accent }]}>
+            {state?.error
+              ? "Try again"
+              : state?.loading
+                ? "Loading…"
+                : "Load more"}
+          </Text>
+        </Pressable>
+      ) : null}
+    </>
+  );
+}
+
+export default function MobileSearchScreen() {
+  const { session } = useMobileAuth();
+  const {
+    tokens: { colors, radii },
+  } = useMobileTheme();
+  const network = useNetworkState();
+  const offline =
+    network.isConnected === false || network.isInternetReachable === false;
+  const [query, setQuery] = useState("");
+  const [selection, setSelection] = useState<Filters>({});
+  const request = useMemo(
+    () => ({ query, session, offline, ...selection }),
+    [query, session, offline, selection],
+  );
   return (
     <ScrollView
-      style={[styles.screen, { backgroundColor: tokens.colors.background }]}
+      style={[styles.screen, { backgroundColor: colors.background }]}
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
       <TextInput
         value={query}
         onChangeText={setQuery}
-        placeholder="Search Documents, Highlights, Notes, Projects..."
-        placeholderTextColor={tokens.colors.textFaint}
-        autoFocus
-        accessibilityLabel="Search local Space"
+        placeholder="Search your library and Projects"
+        placeholderTextColor={colors.textFaint}
+        accessibilityLabel="Search your library"
+        maxLength={500}
+        returnKeyType="search"
         style={[
           styles.searchInput,
           {
-            borderColor: tokens.colors.border,
-            backgroundColor: tokens.colors.surface,
-            color: tokens.colors.text,
-            borderRadius: tokens.radii.small,
+            borderColor: colors.border,
+            backgroundColor: colors.surface,
+            color: colors.text,
+            borderRadius: radii.small,
           },
         ]}
       />
-
+      <FilterChips value={selection} onChange={setSelection} />
       {query.trim().length === 0 ? (
-        <Text style={[styles.hint, { color: tokens.colors.textMuted }]}>
-          Type to search your offline Space instantly.
-        </Text>
-      ) : totalMatches === 0 ? (
-        <Text style={[styles.hint, { color: tokens.colors.textMuted }]}>
-          No matches for "{query.trim()}".
+        <Text style={{ color: colors.textMuted }}>
+          Search Documents, Highlights, Notes, and Projects.
         </Text>
       ) : (
-        <>
-          {results.documents.length > 0 ? (
-            <View style={styles.group}>
-              <Text
-                style={[styles.sectionTitle, { color: tokens.colors.text }]}
-              >
-                Documents ({String(results.documents.length)})
-              </Text>
-              {results.documents.map((doc) => (
-                <Link key={doc.id} href={`/document/${doc.id}`} asChild>
-                  <Pressable
-                    style={[
-                      styles.card,
-                      {
-                        backgroundColor: tokens.colors.surface,
-                        borderColor: tokens.colors.border,
-                        borderRadius: tokens.radii.medium,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[styles.title, { color: tokens.colors.text }]}
-                      numberOfLines={2}
-                    >
-                      {doc.title}
-                    </Text>
-                    {doc.author ? (
-                      <Text
-                        style={[
-                          styles.meta,
-                          { color: tokens.colors.textMuted },
-                        ]}
-                      >
-                        {doc.author}
-                      </Text>
-                    ) : null}
-                  </Pressable>
-                </Link>
-              ))}
-            </View>
-          ) : null}
-
-          {results.highlights.length > 0 ? (
-            <View style={styles.group}>
-              <Text
-                style={[styles.sectionTitle, { color: tokens.colors.text }]}
-              >
-                Highlights ({String(results.highlights.length)})
-              </Text>
-              {results.highlights.map((hl) => (
-                <View
-                  key={hl.id}
-                  style={[
-                    styles.card,
-                    {
-                      backgroundColor: tokens.colors.surface,
-                      borderColor: tokens.colors.border,
-                      borderRadius: tokens.radii.medium,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[styles.body, { color: tokens.colors.text }]}
-                    numberOfLines={3}
-                  >
-                    {hl.text}
-                  </Text>
-                  {hl.note !== null && hl.note.trim().length > 0 ? (
-                    <MobileMarkdownContent markdown={hl.note} compact />
-                  ) : null}
-                  <Text
-                    style={[styles.meta, { color: tokens.colors.textMuted }]}
-                  >
-                    {hl.sourceTitle}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
-
-          {results.notes.length > 0 ? (
-            <View style={styles.group}>
-              <Text
-                style={[styles.sectionTitle, { color: tokens.colors.text }]}
-              >
-                Notes ({String(results.notes.length)})
-              </Text>
-              {results.notes.map((note) => (
-                <Link
-                  key={note.id}
-                  href={{ pathname: "/notes/[id]", params: { id: note.id } }}
-                  asChild
-                >
-                  <Pressable
-                    style={[
-                      styles.card,
-                      {
-                        backgroundColor: tokens.colors.surface,
-                        borderColor: tokens.colors.border,
-                        borderRadius: tokens.radii.medium,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.title, { color: tokens.colors.text }]}>
-                      {note.title}
-                    </Text>
-                    <Text
-                      style={[styles.meta, { color: tokens.colors.textMuted }]}
-                    >
-                      /{note.slug}
-                    </Text>
-                  </Pressable>
-                </Link>
-              ))}
-            </View>
-          ) : null}
-
-          {results.projects.length > 0 ? (
-            <View style={styles.group}>
-              <Text
-                style={[styles.sectionTitle, { color: tokens.colors.text }]}
-              >
-                Projects ({String(results.projects.length)})
-              </Text>
-              {results.projects.map((project) => (
-                <Link
-                  key={project.id}
-                  href={{
-                    pathname: "/projects/[id]",
-                    params: { id: project.id },
-                  }}
-                  asChild
-                >
-                  <Pressable
-                    style={[
-                      styles.card,
-                      {
-                        backgroundColor: tokens.colors.surface,
-                        borderColor: tokens.colors.border,
-                        borderRadius: tokens.radii.medium,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.title, { color: tokens.colors.text }]}>
-                      {project.name}
-                    </Text>
-                  </Pressable>
-                </Link>
-              ))}
-            </View>
-          ) : null}
-        </>
+        <SearchResponse request={request} />
       )}
     </ScrollView>
   );
@@ -246,13 +366,18 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 15,
+    fontSize: 16,
   },
-  hint: { fontSize: 13 },
-  group: { gap: 8 },
-  sectionTitle: { fontSize: 15, fontWeight: "700" },
+  chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  chip: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    minHeight: 40,
+    justifyContent: "center",
+  },
   card: { borderWidth: 1, padding: 12, gap: 4 },
-  title: { fontSize: 15, fontWeight: "600" },
-  body: { fontSize: 14, lineHeight: 20 },
-  meta: { fontSize: 12 },
+  title: { fontSize: 16, fontWeight: "600" },
+  mark: { fontWeight: "700" },
+  meta: { fontSize: 13 },
+  action: { minHeight: 44, alignItems: "center", justifyContent: "center" },
 });

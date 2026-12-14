@@ -28,7 +28,6 @@ import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
 } from "./failed-outbox";
-import { readVerifiedNotesView } from "./mobile-notes";
 import {
   readVerifiedMobileReviewSession,
   type VerifiedMobileReviewSession,
@@ -144,15 +143,6 @@ export interface MobileProjectDetailView {
   readonly notes: readonly LocalNoteRow[];
   readonly availableDocuments: readonly LocalDocumentRow[];
   readonly failedItems: readonly FailedOutboxEntry[];
-}
-
-export interface MobileSearchView {
-  readonly authorized: boolean;
-  readonly query: string;
-  readonly documents: readonly LocalDocumentRow[];
-  readonly highlights: readonly MobileHighlightItem[];
-  readonly notes: readonly LocalNoteRow[];
-  readonly projects: readonly MobileProjectSummary[];
 }
 
 export type MobileQueueOutcome =
@@ -980,83 +970,34 @@ export function filterAvailableProjectDocuments(
   );
 }
 
-export function readVerifiedMobileSearchView(
+export function readVerifiedMobileProjectSearch(
   params: MobileAuthScopeParams & {
     readonly query: string;
-    readonly limit?: number | undefined;
+    readonly projectIds?: ReadonlySet<string> | undefined;
   },
-): MobileSearchView {
+) {
   const { spaceId, store } = resolveScopeStore(params);
-  const trimmed = params.query.trim();
-  if (spaceId === null || store === null || trimmed.length === 0) {
-    return {
-      authorized: spaceId !== null,
-      query: trimmed,
-      documents: [],
-      highlights: [],
-      notes: [],
-      projects: [],
-    };
-  }
-  const limit = Math.max(1, params.limit ?? 25);
-  const needle = trimmed.toLowerCase();
-  const docs = listOverlayDocuments(store, spaceId);
-  const docsById = new Map(docs.map((doc) => [doc.id, doc]));
-  const documents = docs
-    .filter(
-      (doc) =>
-        doc.reading_status !== "discarded" &&
-        matchesSearchNeedle(needle, [doc.title, doc.author, doc.canonical_url]),
-    )
-    .slice(0, limit);
-  const highlights = listOverlayHighlights(store, spaceId, docsById)
-    .filter((hl) =>
-      matchesSearchNeedle(needle, [
-        hl.text,
-        hl.note,
-        hl.attributedWork,
-        hl.attributedTo,
-        hl.sourceTitle,
-      ]),
-    )
-    .slice(0, limit);
-  const notesView = readVerifiedNotesView({
-    sessionUserId: params.sessionUserId,
-    getStore: () => store,
-    ...(params.previousUserId !== undefined
-      ? { previousUserId: params.previousUserId }
-      : {}),
-    ...(params.verification !== undefined
-      ? { verification: params.verification }
-      : {}),
-  });
-  const notes: LocalNoteRow[] = notesView.notes
-    .filter((note) =>
-      matchesSearchNeedle(needle, [note.title, note.slug, note.bodyMarkdown]),
-    )
-    .slice(0, limit)
-    .map((note) => ({
-      id: note.id,
-      title: note.title,
-      slug: note.slug,
-      body_markdown: note.bodyMarkdown,
-      updated_at: note.updatedAt,
-      sync_seq: note.syncSeq,
-    }));
-  const { projects: allProjects } = listOverlayProjectsWithMemberships(
+  if (spaceId === null || store === null) return null;
+  const { projects, memberships } = listOverlayProjectsWithMemberships(
     store,
     spaceId,
   );
-  const projects = allProjects
-    .filter((p) => matchesSearchNeedle(needle, [p.name, p.descriptionMarkdown]))
-    .slice(0, limit);
+  const needle = params.query.trim().toLowerCase();
+  const selected = projects.filter(
+    (project) => params.projectIds?.has(project.id) ?? true,
+  );
   return {
-    authorized: true,
-    query: trimmed,
-    documents,
-    highlights,
-    notes,
-    projects,
+    projects: selected.filter(
+      (project) =>
+        /[\p{L}\p{N}]/u.test(needle) &&
+        matchesSearchNeedle(needle, [
+          project.name,
+          project.descriptionMarkdown,
+        ]),
+    ),
+    memberships: selected.flatMap(
+      (project) => memberships.get(project.id) ?? [],
+    ),
   };
 }
 

@@ -1,0 +1,654 @@
+import {
+  type HighlightAnchor,
+  HighlightAnchorSchema,
+  type SyncPushOp,
+  SyncPushOpSchema,
+  LibrarySearchInputSchema,
+  LibrarySearchOutputSchema,
+  type LibrarySearchHit,
+  type LibrarySearchInput,
+  type LibrarySearchOutput,
+  type Result,
+  TriageStateSchema,
+} from "@almetia/schemas";
+import type { LocalSpaceStore, SyncFetch } from "@almetia/sqlite-sync";
+import { readVerifiedNotesView } from "./mobile-notes";
+import {
+  readVerifiedMobileProjectSearch,
+  readVerifiedMobileHighlightsView,
+} from "./mobile-parity";
+import {
+  getMobileSyncEpoch,
+  getActiveMobileSessionUserId,
+} from "./sync-lifecycle";
+import {
+  type ActiveMobileSpaceSession,
+  resolveAuthorizedMobileSpaceId,
+} from "./mobile-space-view";
+
+export interface MobileSearchRequest extends Partial<
+  Pick<
+    LibrarySearchInput,
+    "types" | "readingStatuses" | "brainStatuses" | "projectIds" | "limit"
+  >
+> {
+  readonly session: ActiveMobileSpaceSession | null;
+  readonly offline: boolean;
+  readonly query: string;
+  readonly includeDiscarded?: boolean;
+}
+
+export type MobileSearchError =
+  | "unauthorized"
+  | "payment_required"
+  | "forbidden"
+  | "aborted"
+  | "malformed_response"
+  | "http_error"
+  | "invalid_input"
+  | "unavailable"
+  | "stale";
+
+interface SearchDependencies {
+  readonly getStore: () => LocalSpaceStore;
+  readonly apiBaseUrl: string;
+  readonly fetchFn?: SyncFetch;
+}
+
+function searchInput(request: MobileSearchRequest) {
+  return LibrarySearchInputSchema.safeParse({
+    query: request.query,
+    types: request.types,
+    readingStatuses:
+      request.readingStatuses ??
+      (request.includeDiscarded ? TriageStateSchema.options : undefined),
+    brainStatuses: request.brainStatuses,
+    projectIds: request.projectIds,
+    limit: request.limit,
+  });
+}
+
+function isAbort(error: unknown) {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    error.name === "AbortError"
+  );
+}
+
+function citationMatches(hit: LibrarySearchHit) {
+  switch (hit.kind) {
+    case "document":
+      return hit.citation.documentId === hit.id;
+    case "highlight":
+      return hit.citation.highlightId === hit.id;
+    case "note":
+      return hit.citation.noteId === hit.id;
+    default: {
+      const unreachable: never = hit;
+      return unreachable;
+    }
+  }
+}
+
+async function fetchPage(
+  deps: SearchDependencies,
+  input: LibrarySearchInput,
+  token: string,
+  signal: AbortSignal,
+): Promise<Result<LibrarySearchOutput, MobileSearchError | "transport">> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined)
+      params.set(key, Array.isArray(value) ? value.join(",") : String(value));
+  }
+  const url = `${deps.apiBaseUrl}/v1/library/search?${params.toString()}`;
+  let response: Response;
+  try {
+    response = await (deps.fetchFn ?? fetch)(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      error: signal.aborted || isAbort(error) ? "aborted" : "transport",
+    };
+  }
+  if (response.ok === false) {
+    switch (response.status) {
+      case 401:
+        return { ok: false, error: "unauthorized" };
+      case 402:
+        return { ok: false, error: "payment_required" };
+      case 403:
+        return { ok: false, error: "forbidden" };
+      default:
+        return { ok: false, error: "http_error" };
+    }
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    return {
+      ok: false,
+      error: isAbort(error) ? "aborted" : "malformed_response",
+    };
+  }
+  const parsed = LibrarySearchOutputSchema.safeParse(body);
+  if (
+    parsed.success === false ||
+    parsed.data.query !== input.query ||
+    parsed.data.hits.every(citationMatches) === false
+  )
+    return { ok: false, error: "malformed_response" };
+  return { ok: true, value: parsed.data };
+}
+
+type CachedHit = ReturnType<LocalSpaceStore["searchLocalLibrary"]>[number];
+type Candidate = LibrarySearchHit | CachedHit | PendingHit;
+interface Segment {
+  readonly start: number;
+  readonly text: string;
+  readonly marked: boolean;
+}
+
+export function parseSearchSnippet(snippet: string): readonly Segment[] {
+  const segments: Segment[] = [];
+  let start = 0;
+  function append(text: string, marked: boolean) {
+    if (text.length === 0) return;
+    segments.push({
+      start,
+      marked,
+      text: text
+        .replaceAll("&lt;", "<")
+        .replaceAll("&gt;", ">")
+        .replaceAll("&amp;", "&"),
+    });
+  }
+  for (const mark of snippet.matchAll(/<mark>(.*?)<\/mark>/gs)) {
+    append(snippet.slice(start, mark.index), false);
+    start = mark.index + 6;
+    append(mark[1] ?? "", true);
+    start = mark.index + mark[0].length;
+  }
+  append(snippet.slice(start), false);
+  return segments;
+}
+
+function documentIdOf(hit: Candidate) {
+  if ("documentId" in hit) return hit.documentId;
+  if (hit.kind === "note") return null;
+  return hit.citation.documentId;
+}
+
+function cachedAnchor(store: LocalSpaceStore, documentId: string, id: string) {
+  const json = store
+    .listHighlights(documentId)
+    .find((row) => row.id === id)?.anchor_json;
+  if (json === undefined || json === null) return null;
+  try {
+    return HighlightAnchorSchema.safeParse(JSON.parse(json)).data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function destination(hit: Candidate, store: LocalSpaceStore) {
+  const { id } = hit;
+  if (hit.kind === "document")
+    return { pathname: "/document/[id]", params: { id } } as const;
+  if (hit.kind === "note")
+    return { pathname: "/notes/[id]", params: { id } } as const;
+  const documentId = documentIdOf(hit);
+  const safe = {
+    pathname: "/highlights",
+    params: { highlightId: id },
+  } as const;
+  if (documentId === null || ("snippetMasked" in hit && hit.snippetMasked))
+    return safe;
+  const anchor =
+    "citation" in hit
+      ? hit.citation.anchor
+      : "anchor" in hit && hit.isLocalDraft
+        ? hit.anchor
+        : cachedAnchor(store, documentId, id);
+  if (
+    anchor === null ||
+    anchor.endOffset - anchor.startOffset !== anchor.exact.length
+  )
+    return safe;
+  return {
+    pathname: "/document/[id]",
+    params: {
+      id: documentId,
+      highlightId: id,
+      snapshotId: anchor.snapshotId,
+      startOffset: String(anchor.startOffset),
+      endOffset: String(anchor.endOffset),
+    },
+  } as const;
+}
+
+function presentHit(hit: Candidate, store: LocalSpaceStore) {
+  const masked = "snippetMasked" in hit && hit.snippetMasked;
+  const pending = "isLocalDraft" in hit;
+  const segments = masked
+    ? [{ start: 0, text: "Preview unavailable.", marked: false }]
+    : pending
+      ? [{ start: 0, text: hit.snippet, marked: false }]
+      : parseSearchSnippet(hit.snippet);
+  return {
+    id: hit.id,
+    kind: hit.kind,
+    title: hit.title,
+    segments,
+    route: destination(hit, store),
+    pendingSync: pending,
+    isLocalDraft: pending && hit.isLocalDraft,
+    note: pending ? hit.note : null,
+  };
+}
+
+interface PendingHit {
+  readonly kind: LibrarySearchHit["kind"];
+  readonly id: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly note: string | null;
+  readonly isLocalDraft: boolean;
+  readonly documentId: string | null;
+  readonly anchor: HighlightAnchor | null;
+}
+
+function overlayFor(
+  store: LocalSpaceStore,
+  spaceId: string,
+  sessionUserId: string,
+  input: LibrarySearchInput,
+) {
+  const scope = { sessionUserId, getStore: () => store };
+  const projectIds = input.projectIds && new Set(input.projectIds);
+  const projects = readVerifiedMobileProjectSearch({
+    ...scope,
+    query: input.query,
+    projectIds,
+  });
+  if (projects === null) return null;
+  const { memberships } = projects;
+  const outboxItems = store.listOutbox({ spaceId, status: "queued" });
+  const ops: SyncPushOp[] = [];
+  for (const item of outboxItems) {
+    try {
+      const parsed = SyncPushOpSchema.safeParse(JSON.parse(item.payload_json));
+      if (parsed.success) ops.push(parsed.data);
+    } catch {
+      continue;
+    }
+  }
+  const deleted = new Set<string>();
+  const triage = new Map<string, { reading?: string; brain?: string }>();
+  const anchors = new Map<string, HighlightAnchor>();
+  const added = new Set<string>();
+  const membershipChanges = new Set<string>();
+  const deletedProjects = new Set<string>();
+  for (const op of ops) {
+    if (op.kind === "document.delete") deleted.add(op.documentId);
+    if (op.kind === "document.triage") {
+      const current = triage.get(op.documentId) ?? {};
+      if (op.readingStatus !== undefined) current.reading = op.readingStatus;
+      if (op.brainStatus !== undefined) current.brain = op.brainStatus;
+      triage.set(op.documentId, current);
+    }
+    if (op.kind === "highlight.create" && op.anchor)
+      anchors.set(op.clientOpId, op.anchor);
+    if (op.kind === "project.delete") deletedProjects.add(op.id);
+    if (
+      op.kind === "highlight.standalone.create" &&
+      op.projectId &&
+      projectIds?.has(op.projectId)
+    )
+      added.add(op.clientOpId);
+    if (
+      (op.kind === "project.items.add" || op.kind === "project.items.remove") &&
+      projectIds?.has(op.projectId)
+    ) {
+      for (const item of op.items) {
+        const id =
+          item.kind === "document"
+            ? item.documentId
+            : item.kind === "note"
+              ? item.noteId
+              : item.highlightId;
+        membershipChanges.add(id);
+      }
+    }
+  }
+  const pending: PendingHit[] = [];
+  const replaced = new Set<string>();
+  const needle = input.query.toLowerCase();
+  function add(hit: PendingHit, fields: (string | null)[]) {
+    if (
+      /[\p{L}\p{N}]/u.test(needle) &&
+      fields.some((value) => value?.toLowerCase().includes(needle))
+    )
+      pending.push(hit);
+  }
+  if (
+    ops.some((op) => op.kind.startsWith("highlight.")) ||
+    membershipChanges.size > 0
+  ) {
+    for (const h of readVerifiedMobileHighlightsView(scope).items) {
+      if (
+        h.pendingSync === false &&
+        membershipChanges.has(h.id) === false &&
+        (h.documentId === null || membershipChanges.has(h.documentId) === false)
+      )
+        continue;
+      if (h.pendingSync) replaced.add(h.id);
+      add(
+        {
+          kind: "highlight",
+          id: h.id,
+          documentId: h.documentId,
+          title: h.sourceTitle,
+          snippet: [h.text, h.note].filter(Boolean).join(" · "),
+          note: h.note,
+          isLocalDraft: h.isLocalDraft,
+          anchor: anchors.get(h.id) ?? null,
+        },
+        [
+          h.text,
+          h.note,
+          h.attributedTo,
+          h.attributedWork,
+          h.attributedUrl,
+          h.attributedLocator,
+          h.sourceTitle,
+        ],
+      );
+    }
+  }
+  if (
+    ops.some((op) => op.kind === "note.upsert") ||
+    membershipChanges.size > 0
+  ) {
+    for (const n of readVerifiedNotesView(scope).notes) {
+      if (n.pendingSync === false && membershipChanges.has(n.id) === false)
+        continue;
+      if (n.pendingSync) replaced.add(n.id);
+      add(
+        {
+          kind: "note",
+          id: n.id,
+          documentId: null,
+          title: n.title,
+          snippet: n.bodyMarkdown.slice(0, 240),
+          note: null,
+          isLocalDraft: n.noteId === null,
+          anchor: null,
+        },
+        [n.title, n.bodyMarkdown, n.slug],
+      );
+    }
+  }
+  for (const id of new Set([...triage.keys(), ...membershipChanges])) {
+    const doc = store.getDocumentById(id);
+    if (doc !== null)
+      add(
+        {
+          kind: "document",
+          id,
+          documentId: id,
+          title: doc.title,
+          snippet: doc.author ?? "",
+          note: null,
+          isLocalDraft: false,
+          anchor: null,
+        },
+        [doc.title, doc.author, doc.canonical_url],
+      );
+  }
+
+  function belongs(hit: Candidate, doc: string | null) {
+    if (projectIds === undefined) return true;
+    if (added.has(hit.id)) return true;
+    if (
+      "citation" in hit &&
+      membershipChanges.has(hit.id) === false &&
+      (doc === null || membershipChanges.has(doc) === false)
+    ) {
+      return (
+        deletedProjects.size === 0 ||
+        hit.citation.projectIds.some(
+          (id) => projectIds.has(id) && deletedProjects.has(id) === false,
+        )
+      );
+    }
+    return memberships.some(
+      (group) =>
+        (doc !== null && group.documentIds.has(doc)) ||
+        group.highlightIds.has(hit.id) ||
+        group.noteIds.has(hit.id),
+    );
+  }
+
+  function visible(hit: Candidate) {
+    if (input.types && input.types.includes(hit.kind) === false) return false;
+    const id = documentIdOf(hit);
+    if (id !== null && deleted.has(id)) return false;
+    if (belongs(hit, id) === false) return false;
+    const change = id === null ? undefined : triage.get(id);
+    if (
+      change === undefined &&
+      ("citation" in hit ||
+        ("score" in hit && triage.size === 0 && membershipChanges.size === 0))
+    )
+      return true;
+    const doc = id === null ? null : store.getDocumentById(id);
+    if (id !== null && doc === null && "isLocalDraft" in hit) return false;
+    const reading = change?.reading ?? doc?.reading_status;
+    const brain = change?.brain ?? doc?.brain_status ?? "evergreen";
+    if (
+      reading !== undefined &&
+      input.readingStatuses.some((status) => status === reading) === false
+    )
+      return false;
+    return input.brainStatuses?.some((status) => status === brain) ?? true;
+  }
+  return {
+    projects: projects.projects.map((project) => ({
+      ...project,
+      route: {
+        pathname: "/projects/[id]",
+        params: { id: project.id },
+      } as const,
+    })),
+    hasPendingWrites: outboxItems.length > 0,
+    broaden: triage.size > 0 || membershipChanges.size > 0,
+    merge(candidates: readonly Candidate[]) {
+      const unique = new Map<string, Candidate>();
+      const protectedIds = new Set(
+        candidates
+          .filter(
+            (hit) =>
+              "citation" in hit &&
+              (hit.snippetMasked ||
+                (hit.kind === "highlight" &&
+                  hit.citation.documentId === null &&
+                  hit.citation.provenance === null)),
+          )
+          .map((hit) => hit.id),
+      );
+      for (const hit of pending)
+        if (protectedIds.has(hit.id) === false && visible(hit))
+          unique.set(hit.id, hit);
+      for (const hit of candidates) {
+        if (
+          (replaced.has(hit.id) && protectedIds.has(hit.id) === false) ||
+          unique.has(hit.id) ||
+          visible(hit) === false
+        )
+          continue;
+        unique.set(hit.id, hit);
+      }
+      return [...unique.values()];
+    },
+  };
+}
+
+interface Continuation {
+  readonly pageChainId: number;
+  readonly count: number;
+}
+
+export interface MobileSearchPage {
+  readonly source: "library.search" | "fts5";
+  readonly pageChainId: number;
+  readonly hits: readonly ReturnType<typeof presentHit>[];
+  readonly projects: NonNullable<ReturnType<typeof overlayFor>>["projects"];
+  readonly hasPendingWrites: boolean;
+  readonly next: Continuation | null;
+}
+
+interface Chain {
+  readonly offline: boolean;
+  readonly key: string;
+  readonly page: MobileSearchPage;
+  readonly candidates: readonly Candidate[];
+  readonly cursor: string | null;
+  readonly seen: ReadonlySet<string>;
+}
+
+type SearchResult = Result<MobileSearchPage, MobileSearchError>;
+
+export function createMobileSearchController(deps: SearchDependencies) {
+  let sequence = 0;
+  let pageChainId = 0;
+  let active: AbortController | undefined;
+  let chain: Chain | undefined;
+
+  function cancel() {
+    sequence++;
+    active?.abort();
+    chain = undefined;
+  }
+
+  async function search(
+    request: MobileSearchRequest,
+    next?: Continuation,
+  ): Promise<SearchResult> {
+    if (next !== undefined && next !== chain?.page.next)
+      return { ok: false, error: "stale" };
+    const previous = next === undefined ? undefined : chain;
+    cancel();
+    const controller = new AbortController();
+    active = controller;
+    const seq = sequence;
+    const { session, offline } = request;
+    if (session === null || session.access_token.length === 0)
+      return { ok: false, error: "unauthorized" };
+    const parsed = searchInput(request);
+    if (parsed.success === false) return { ok: false, error: "invalid_input" };
+    const input = parsed.data;
+    try {
+      const store = deps.getStore();
+      const epoch = getMobileSyncEpoch();
+      function authorizedSpace() {
+        const userId = getActiveMobileSessionUserId();
+        if (userId !== undefined && userId !== session?.user.id) return null;
+        return resolveAuthorizedMobileSpaceId({
+          sessionUserId: session?.user.id ?? null,
+          getStore: () => store,
+          currentSyncEpoch: epoch,
+        });
+      }
+      const spaceId = authorizedSpace();
+      if (spaceId === null) return { ok: false, error: "unauthorized" };
+      const key = JSON.stringify([
+        spaceId,
+        session.user.id,
+        session.access_token,
+        epoch,
+        input,
+      ]);
+      if (previous !== undefined && previous.key !== key)
+        return { ok: false, error: "stale" };
+      const stale = () => seq !== sequence || spaceId !== authorizedSpace();
+      const resume = previous?.offline === offline ? previous : undefined;
+      let id = resume?.page.pageChainId ?? ++pageChainId;
+      let count = (resume?.page.hits.length ?? 0) + input.limit;
+      let source = resume?.page.source ?? (offline ? "fts5" : "library.search");
+      let candidates = [...(resume?.candidates ?? [])];
+      const seen = new Set(resume?.seen);
+      let cursor = resume?.cursor ?? null;
+      let more = resume === undefined || cursor !== null || source === "fts5";
+      let overlay = overlayFor(store, spaceId, session.user.id, input);
+      if (overlay === null) return { ok: false, error: "unauthorized" };
+      let hits = overlay.merge(candidates);
+      while (more && (hits.length < count || candidates.length === 0)) {
+        if (source === "library.search") {
+          const result = await fetchPage(
+            deps,
+            { ...input, cursor: cursor ?? undefined },
+            session.access_token,
+            controller.signal,
+          );
+          if (stale()) return { ok: false, error: "stale" };
+          if (result.ok === false && result.error !== "transport")
+            return { ok: false, error: result.error };
+          overlay = overlayFor(store, spaceId, session.user.id, input);
+          if (overlay === null) return { ok: false, error: "stale" };
+          if (result.ok === false) {
+            source = "fts5";
+            id = ++pageChainId;
+            count = input.limit;
+            cursor = null;
+            seen.clear();
+            candidates = [];
+            hits = [];
+            continue;
+          }
+          cursor = result.value.nextCursor;
+          if (cursor !== null) {
+            if (seen.has(cursor))
+              return { ok: false, error: "malformed_response" };
+            seen.add(cursor);
+          }
+          more = cursor !== null;
+          candidates.push(...result.value.hits);
+        } else {
+          const local = overlay.broaden
+            ? { query: input.query, types: input.types, includeDiscarded: true }
+            : input;
+          const rows = store.searchLocalLibrary({
+            ...local,
+            spaceId,
+            limit: input.limit + 1,
+            offset: candidates.length,
+          });
+          candidates.push(...rows.slice(0, input.limit));
+          more = rows.length > input.limit;
+        }
+        hits = overlay.merge(candidates);
+      }
+      const page = {
+        source,
+        projects: overlay.projects,
+        hasPendingWrites: overlay.hasPendingWrites,
+        pageChainId: id,
+        hits: hits.slice(0, count).map((hit) => presentHit(hit, store)),
+        next: more || hits.length > count ? { pageChainId: id, count } : null,
+      };
+      chain = { key, page, candidates, cursor, seen, offline };
+      return { ok: true, value: page };
+    } catch {
+      return { ok: false, error: seq === sequence ? "unavailable" : "stale" };
+    }
+  }
+  return { search, cancel };
+}

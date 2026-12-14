@@ -1,4 +1,5 @@
 import {
+  type Result,
   DocumentUpdateProgressSyncOpSchema,
   HighlightCreateSyncOpSchema,
 } from "@almetia/schemas";
@@ -21,6 +22,12 @@ import {
   isTrustedOfflineCache,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
+import type {
+  createMobileSearchController,
+  MobileSearchRequest,
+  MobileSearchPage,
+  MobileSearchError,
+} from "./mobile-search";
 import type { AppGroupFileBackend } from "./share-queue";
 
 export { isTrustedOfflineCache };
@@ -781,4 +788,51 @@ export function readAuthorizedRecallCards(params: {
     params.nowIso ?? new Date().toISOString(),
     params.limit ?? 15,
   );
+}
+
+export type ReadingIntent = {
+  readonly controller: ReturnType<typeof createMobileSearchController>;
+  readonly request: MobileSearchRequest;
+} & (
+  | { readonly kind: "search" }
+  | {
+      readonly kind: "searchMore";
+      readonly next: NonNullable<MobileSearchPage["next"]>;
+    }
+);
+
+export interface ReadingChange {
+  readonly kind: "search";
+  readonly page: MobileSearchPage;
+}
+
+export type ReadingError =
+  | {
+      readonly kind: "Unauthorized";
+      readonly reason: "unauthorized" | "forbidden";
+    }
+  | { readonly kind: "InvalidInput"; readonly reason: "invalid_input" }
+  | {
+      readonly kind: "Unavailable";
+      readonly reason: Exclude<
+        MobileSearchError,
+        "unauthorized" | "forbidden" | "invalid_input"
+      >;
+    };
+
+export async function resolveReading(
+  intent: ReadingIntent,
+): Promise<Result<ReadingChange, ReadingError>> {
+  const result = await intent.controller.search(
+    intent.request,
+    intent.kind === "searchMore" ? intent.next : undefined,
+  );
+  if (result.ok)
+    return { ok: true, value: { kind: "search", page: result.value } };
+  const reason = result.error;
+  if (reason === "unauthorized" || reason === "forbidden")
+    return { ok: false, error: { kind: "Unauthorized", reason } };
+  if (reason === "invalid_input")
+    return { ok: false, error: { kind: "InvalidInput", reason } };
+  return { ok: false, error: { kind: "Unavailable", reason } };
 }
