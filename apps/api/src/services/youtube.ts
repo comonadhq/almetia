@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
 import { parseTranscript } from "@almetia/connectors";
 import {
-  chunks,
   documentSnapshots,
   documents,
   type SpaceDb,
   withSpaceTransaction,
 } from "@almetia/db";
-import { chunkMarkdown, sanitize } from "@almetia/domain-ingestion";
+import {
+  chunkMarkdown,
+  replaceDocumentSnapshotChunks,
+  sanitize,
+} from "@almetia/domain-ingestion";
 import { logError } from "@almetia/logger";
 import type {
   AttachTranscriptInput,
@@ -147,45 +150,13 @@ export async function attachDocumentTranscript(
           ),
         );
 
-      await tx
-        .update(chunks)
-        .set({ deletedAt: new Date() })
-        .where(
-          and(
-            eq(chunks.spaceId, principal.spaceId),
-            eq(chunks.documentId, doc.id),
-            isNull(chunks.highlightId),
-            isNull(chunks.noteId),
-            isNull(chunks.deletedAt),
-          ),
-        );
-
-      if (extractedChunks.length > 0) {
-        const rowsToInsert = extractedChunks.map((chunk, index) => {
-          const vector = chunkEmbeddings[index];
-          return {
-            spaceId: principal.spaceId,
-            documentId: doc.id,
-            chunkIndex: chunk.chunkIndex,
-            content: chunk.content,
-            anchor: { ...chunk.anchor },
-            embedding:
-              vector !== null && vector !== undefined && vector.length === 1536
-                ? [...vector]
-                : null,
-          };
-        });
-        const CHUNK_INSERT_BATCH_SIZE = 200;
-        for (
-          let start = 0;
-          start < rowsToInsert.length;
-          start += CHUNK_INSERT_BATCH_SIZE
-        ) {
-          await tx
-            .insert(chunks)
-            .values(rowsToInsert.slice(start, start + CHUNK_INSERT_BATCH_SIZE));
-        }
-      }
+      const chunksCreated = await replaceDocumentSnapshotChunks(tx, {
+        spaceId: principal.spaceId,
+        documentId: doc.id,
+        markdownContent: parsed.value.markdown,
+        chunks: extractedChunks,
+        embeddings: chunkEmbeddings,
+      });
 
       return {
         documentId: doc.id,
@@ -193,7 +164,7 @@ export async function attachDocumentTranscript(
         format: parsed.value.format,
         cueCount: parsed.value.cues.length,
         wordCount: parsed.value.wordCount,
-        chunksCreated: extractedChunks.length,
+        chunksCreated,
       };
     },
   );

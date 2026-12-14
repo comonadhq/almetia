@@ -33,6 +33,7 @@ import {
   makeDefaultWebFetchLayer,
   markSnapshotMediaRehostDispatched,
   type RehostStorageClient,
+  repairLatestSnapshotChunks,
   replaceDocumentSnapshotChunks,
   rewriteMarkdownImageUrls,
   sanitize,
@@ -1567,5 +1568,184 @@ export const enrichDocumentTask = schemaTask({
       snapshotId: payload.snapshotId,
     });
     return { status: "dispatched", snapshotId: payload.snapshotId };
+  },
+});
+
+export interface RepairLegacyDocumentSnapshotsOptions {
+  readonly spaceId?: string | undefined;
+  readonly limit?: number | undefined;
+  readonly aiLayer?: ReturnType<typeof resolveAiLayer> | undefined;
+}
+
+export interface RepairLegacyDocumentSnapshotsResult {
+  readonly scanned: number;
+  readonly repairedDocumentIds: readonly string[];
+}
+
+export async function repairLegacyDocumentSnapshots(
+  spaceDb: SpaceDb,
+  options: RepairLegacyDocumentSnapshotsOptions = {},
+): Promise<RepairLegacyDocumentSnapshotsResult> {
+  const limit = Math.max(1, Math.min(options.limit ?? 25, 200));
+  const aiLayer = options.aiLayer ?? resolveAiLayer();
+  const embedTexts = (texts: readonly string[]) =>
+    embedTextsWithFallback(texts, { aiLayer });
+
+  const candidates =
+    options.spaceId !== undefined
+      ? await spaceDb.client<
+          {
+            readonly space_id: string;
+            readonly owner_id: string;
+            readonly document_id: string;
+          }[]
+        >`
+          with latest_snaps as (
+            select distinct on (ds.space_id, ds.document_id)
+              ds.space_id,
+              ds.document_id,
+              char_length(btrim(ds.markdown_content)) as body_len
+            from public.document_snapshots ds
+            where ds.space_id = ${options.spaceId}::uuid
+              and ds.deleted_at is null
+            order by ds.space_id, ds.document_id, ds.captured_at desc, ds.id desc
+          ),
+          body_chunks as (
+            select
+              c.space_id,
+              c.document_id,
+              count(*)::int as chunk_count,
+              coalesce(max(char_length(c.content)), 0)::int as max_chunk_len,
+              coalesce(sum(char_length(c.content)), 0)::int as total_chunk_len,
+              bool_or(c.embedding is null) as has_null_embedding
+            from public.chunks c
+            where c.space_id = ${options.spaceId}::uuid
+              and c.highlight_id is null
+              and c.note_id is null
+              and c.deleted_at is null
+            group by c.space_id, c.document_id
+          )
+          select
+            ls.space_id::text as space_id,
+            s.owner_id::text as owner_id,
+            ls.document_id::text as document_id
+          from latest_snaps ls
+          join public.spaces s on s.id = ls.space_id
+          join public.documents d
+            on d.space_id = ls.space_id
+            and d.id = ls.document_id
+            and d.deleted_at is null
+          left join body_chunks bc
+            on bc.space_id = ls.space_id
+            and bc.document_id = ls.document_id
+          where ls.body_len > 0
+            and (
+              bc.chunk_count is null
+              or bc.max_chunk_len > 1360
+              or (ls.body_len > 12000 and bc.total_chunk_len < ls.body_len)
+              or bc.has_null_embedding
+            )
+          order by d.updated_at desc, d.id asc
+          limit ${limit}
+        `
+      : await spaceDb.client<
+          {
+            readonly space_id: string;
+            readonly owner_id: string;
+            readonly document_id: string;
+          }[]
+        >`
+          with latest_snaps as (
+            select distinct on (ds.space_id, ds.document_id)
+              ds.space_id,
+              ds.document_id,
+              char_length(btrim(ds.markdown_content)) as body_len
+            from public.document_snapshots ds
+            where ds.deleted_at is null
+            order by ds.space_id, ds.document_id, ds.captured_at desc, ds.id desc
+          ),
+          body_chunks as (
+            select
+              c.space_id,
+              c.document_id,
+              count(*)::int as chunk_count,
+              coalesce(max(char_length(c.content)), 0)::int as max_chunk_len,
+              coalesce(sum(char_length(c.content)), 0)::int as total_chunk_len,
+              bool_or(c.embedding is null) as has_null_embedding
+            from public.chunks c
+            where c.highlight_id is null
+              and c.note_id is null
+              and c.deleted_at is null
+            group by c.space_id, c.document_id
+          )
+          select
+            ls.space_id::text as space_id,
+            s.owner_id::text as owner_id,
+            ls.document_id::text as document_id
+          from latest_snaps ls
+          join public.spaces s on s.id = ls.space_id
+          join public.documents d
+            on d.space_id = ls.space_id
+            and d.id = ls.document_id
+            and d.deleted_at is null
+          left join body_chunks bc
+            on bc.space_id = ls.space_id
+            and bc.document_id = ls.document_id
+          where ls.body_len > 0
+            and (
+              bc.chunk_count is null
+              or bc.max_chunk_len > 1360
+              or (ls.body_len > 12000 and bc.total_chunk_len < ls.body_len)
+              or bc.has_null_embedding
+            )
+          order by d.updated_at desc, d.id asc
+          limit ${limit}
+        `;
+
+  const repairedDocumentIds: string[] = [];
+  for (const row of candidates) {
+    const repaired = await withSpaceTransaction(
+      spaceDb,
+      { userId: row.owner_id, role: "authenticated" },
+      (tx) =>
+        repairLatestSnapshotChunks(
+          tx,
+          row.space_id,
+          row.document_id,
+          embedTexts,
+        ),
+    );
+    if (repaired) {
+      repairedDocumentIds.push(row.document_id);
+    }
+  }
+
+  if (repairedDocumentIds.length > 0) {
+    logInfo("task.document.repair_legacy_chunks.completed", {
+      scanned: candidates.length,
+      repaired: repairedDocumentIds.length,
+    });
+  }
+
+  return { scanned: candidates.length, repairedDocumentIds };
+}
+
+export const repairLegacyDocumentSnapshotsTask = schedules.task({
+  id: "document.repair_legacy_chunks",
+  cron: "*/15 * * * *",
+  queue: almetiaDbQueue,
+  run: async () => {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error(
+        "DATABASE_URL is required for document.repair_legacy_chunks task",
+      );
+    }
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    try {
+      return await repairLegacyDocumentSnapshots(spaceDb);
+    } finally {
+      await spaceDb.close();
+    }
   },
 });

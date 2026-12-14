@@ -34,6 +34,7 @@ import triggerConfig, {
 } from "../../trigger.config";
 import {
   executeCacheDocumentUrl,
+  repairLegacyDocumentSnapshots,
   runCacheAndEnrichPipeline,
   STALL_TIMEOUT_MS,
   sweepStalled,
@@ -1948,5 +1949,117 @@ describe("cache_url title_embedding and Snapshot chunk replacement [control:snap
         row.content.includes(FIXTURE_PAGES[1]?.body.slice(0, 40) ?? "missing"),
       ),
     ).toBe(true);
+  });
+
+  test("repairLegacyDocumentSnapshots repairs legacy oversized web and transcript Documents idempotently", async () => {
+    const webBody = `${Array.from({ length: 2_300 }, (_, i) => `webword${i}`).join(" ")} webtailmarker`;
+    const transcriptBody = `${Array.from({ length: 700 }, (_, i) => `cueword${i}`).join(" ")} cuetailmarker`;
+    const [webDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Legacy Web Cache",
+        canonicalUrl: `https://example.com/legacy-web-${randomUUID()}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const [videoDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "Legacy Video Transcript",
+        canonicalUrl: `https://www.youtube.com/watch?v=legacy${randomUUID().slice(0, 6)}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    if (webDoc === undefined || videoDoc === undefined) {
+      throw new Error("Expected legacy web and video Documents");
+    }
+    await spaceDb.db.insert(documentSnapshots).values([
+      {
+        spaceId,
+        documentId: webDoc.id,
+        markdownContent: webBody,
+        sanitizedHtml: null,
+        extractedWith: "defuddle",
+        contentHash: randomUUID(),
+      },
+      {
+        spaceId,
+        documentId: videoDoc.id,
+        markdownContent: transcriptBody,
+        sanitizedHtml: null,
+        extractedWith: "youtube_transcript_txt",
+        contentHash: randomUUID(),
+      },
+    ]);
+    await spaceDb.db.insert(chunks).values([
+      {
+        spaceId,
+        documentId: webDoc.id,
+        chunkIndex: 0,
+        content: webBody.slice(0, 12_000),
+      },
+      {
+        spaceId,
+        documentId: videoDoc.id,
+        chunkIndex: 0,
+        content: transcriptBody,
+      },
+    ]);
+
+    const first = await repairLegacyDocumentSnapshots(spaceDb, {
+      spaceId,
+      limit: 10,
+      aiLayer: FakeAiLayer,
+    });
+    expect(first.repairedDocumentIds).toContain(webDoc.id);
+    expect(first.repairedDocumentIds).toContain(videoDoc.id);
+
+    const webChunks = await spaceDb.db
+      .select({ content: chunks.content, embedding: chunks.embedding })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, webDoc.id),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(webChunks.length).toBeGreaterThan(10);
+    expect(webChunks.every((row) => row.content.length <= 1360)).toBe(true);
+    expect(webChunks.every((row) => row.embedding !== null)).toBe(true);
+    expect(webChunks.some((row) => row.content.includes("webtailmarker"))).toBe(
+      true,
+    );
+
+    const videoChunks = await spaceDb.db
+      .select({ content: chunks.content, embedding: chunks.embedding })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, videoDoc.id),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(videoChunks.length).toBeGreaterThan(2);
+    expect(videoChunks.every((row) => row.content.length <= 1360)).toBe(true);
+    expect(videoChunks.every((row) => row.embedding !== null)).toBe(true);
+    expect(
+      videoChunks.some((row) => row.content.includes("cuetailmarker")),
+    ).toBe(true);
+
+    const second = await repairLegacyDocumentSnapshots(spaceDb, {
+      spaceId,
+      limit: 10,
+      aiLayer: FakeAiLayer,
+    });
+    expect(second.scanned).toBe(0);
+    expect(second.repairedDocumentIds).toEqual([]);
   });
 });
