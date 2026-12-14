@@ -838,11 +838,21 @@ export function createMobileSearchController(deps: SearchDependencies) {
                 break;
               }
             }
-            if (broadenedComplete) {
-              supplementalLoaded = true;
-            }
             overlay = overlayFor(store, spaceId, session.user.id, input);
             if (overlay === null) return { ok: false, error: "stale" };
+            if (!broadenedComplete) {
+              source = "fts5";
+              id = ++pageChainId;
+              count = input.limit;
+              cursor = null;
+              supplementalLoaded = false;
+              more = true;
+              seen.clear();
+              candidates = [];
+              hits = [];
+              continue;
+            }
+            supplementalLoaded = true;
           }
         } else {
           const local = overlay.broaden

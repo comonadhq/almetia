@@ -1291,3 +1291,62 @@ test("[criterion:SEARCH-5] refreshes pending overlay after broadened requests so
   expect(result.hits).toEqual([]);
   store.close();
 });
+
+test("[criterion:SEARCH-2] [criterion:SEARCH-5] falls back to FTS5 when a broadened pending-filter page hits a transport error", async () => {
+  const docId = "20000000-0000-4000-8000-00000000009b";
+  const page2Cursor = encodeLibrarySearchCursor({
+    version: 1,
+    fingerprint: "broadened-err-p2",
+    effectiveMode: "hybrid",
+    kind: "document",
+    id: "20000000-0000-4000-8000-000000000050",
+    score: 0.5,
+  });
+  const { store, controller } = await fixture(async (url) => {
+    const params = new URL(url).searchParams;
+    const statuses = (params.get("readingStatuses") ?? "").split(",");
+    const reqCursor = params.get("cursor");
+    if (!statuses.includes("archived")) {
+      return response([], null, "solstice");
+    }
+    if (reqCursor === null) {
+      return response(
+        [documentHit("20000000-0000-4000-8000-000000000050")],
+        page2Cursor,
+        "solstice",
+      );
+    }
+    throw new TypeError("offline during broadened page 2");
+  });
+
+  store.applyDelta({
+    ...delta,
+    documents: [
+      {
+        ...book,
+        id: docId,
+        title: "Solstice Local Title",
+        readingStatus: "archived",
+      },
+    ],
+  });
+  store.enqueueSyncOp(
+    {
+      kind: "document.triage",
+      documentId: docId,
+      readingStatus: "later",
+      clientOpId: "triage-solstice",
+    },
+    { spaceId },
+  );
+
+  const result = await page(controller, {
+    ...request,
+    offline: false,
+    query: "solstice",
+    readingStatuses: ["later"],
+  });
+  expect(result.source).toBe("fts5");
+  expect(result.hits.map((hit) => hit.id)).toEqual([docId]);
+  store.close();
+});
