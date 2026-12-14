@@ -62,11 +62,13 @@ export interface MobileLocalWipeParams {
 async function runAppGroupWipe(
   wipeAppGroup: (() => Promise<boolean | void> | boolean | void) | undefined,
 ): Promise<void> {
-  if (wipeAppGroup !== undefined) {
-    await wipeAppGroup();
-    return;
+  const wiped =
+    wipeAppGroup !== undefined
+      ? await wipeAppGroup()
+      : await wipeAppGroupQueue();
+  if (wiped === false) {
+    throw new Error("Failed to wipe pending shared capture queue.");
   }
-  await wipeAppGroupQueue();
 }
 
 function resolveWipeStore(

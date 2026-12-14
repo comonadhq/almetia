@@ -10,7 +10,9 @@ import {
   PROJECTS_SNAPSHOT_FILE,
   QUARANTINE_DIR,
   setDefaultAppGroupBackendForTests,
+  setDefaultImageShareBackendForTests,
   syncProjectsSnapshot,
+  wipeAppGroupQueue,
   writePendingCaptureAtomic,
 } from "../share-queue";
 import {
@@ -1389,5 +1391,80 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     ).rejects.toThrow("Disk busy during purge");
     expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
     store.close();
+  });
+
+  test("[criterion:CACHE-5] rejects sign-out and Space switch when pending capture wipe returns false", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const nativeBackend = createInMemoryAppGroupBackend();
+    const documentBackend = createInMemoryAppGroupBackend();
+    const failingNativeBackend: AppGroupFileBackend = {
+      ...nativeBackend,
+      async wipeQueue() {
+        return false;
+      },
+    };
+    const nativeId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const docId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    await writePendingCaptureAtomic(nativeBackend, {
+      version: 1,
+      captureId: nativeId,
+      spaceId: spaceA,
+      kind: "url",
+      url: "https://example.com/native",
+      createdAt: "2026-12-10T00:00:00.000Z",
+    });
+    await writePendingCaptureAtomic(documentBackend, {
+      version: 1,
+      captureId: docId,
+      spaceId: spaceA,
+      kind: "url",
+      url: "https://example.com/document",
+      createdAt: "2026-12-10T00:00:01.000Z",
+    });
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-7"}');
+
+    setDefaultAppGroupBackendForTests(failingNativeBackend);
+    setDefaultImageShareBackendForTests({
+      ...documentBackend,
+      writeBinaryFile: documentBackend.writeBinaryFile,
+    });
+    try {
+      await expect(
+        performMobileSignOut({
+          store,
+          storage,
+          force: true,
+          wipeAppGroup: wipeAppGroupQueue,
+        }),
+      ).rejects.toThrow("Failed to wipe pending shared capture queue.");
+      expect(await documentBackend.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await nativeBackend.listFiles(PENDING_CAPTURES_DIR)).toEqual([
+        `${nativeId}.json`,
+      ]);
+
+      store.setActiveSpaceId(spaceA);
+      await expect(
+        performMobileSpaceSwitch({
+          store,
+          nextSpaceId: spaceB,
+          force: true,
+          clearSessionKeys: false,
+          clearProjectsSnapshot: async () => true,
+          wipeAppGroup: wipeAppGroupQueue,
+        }),
+      ).rejects.toThrow("Failed to wipe pending shared capture queue.");
+      expect(store.getActiveSpaceId()).not.toBe(spaceB);
+    } finally {
+      setDefaultAppGroupBackendForTests(undefined);
+      setDefaultImageShareBackendForTests(undefined);
+      store.close();
+    }
   });
 });
