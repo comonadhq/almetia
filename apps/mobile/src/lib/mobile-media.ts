@@ -1,12 +1,14 @@
 import {
   extensionForMediaMime,
   MAX_MEDIA_RESOLVE_IDS,
+  MediaMimeSchema,
   MediaResolveResultSchema,
   type ReaderMediaSlot,
 } from "@almetia/schemas";
 import type {
   LocalDocumentMediaRow,
   LocalSpaceStore,
+  MediaStorageRoot,
   SyncFetch,
 } from "@almetia/sqlite-sync";
 import {
@@ -130,12 +132,27 @@ export interface MobileMediaFileBackend {
     spaceId: string,
     contentHash: string,
     extension: string,
+    root?: MediaStorageRoot,
   ) => string;
-  readonly ensureSpaceMediaDir: (spaceId: string) => Promise<void>;
+  readonly ensureSpaceMediaDir: (
+    spaceId: string,
+    root?: MediaStorageRoot,
+  ) => Promise<void>;
   readonly fileExists: (path: string) => Promise<boolean>;
   readonly downloadToPath: (url: string, targetPath: string) => Promise<void>;
   readonly deleteFileIfExists: (path: string) => Promise<void>;
   readonly purgeAllMedia: () => Promise<void>;
+  readonly getFileSize?: (path: string) => Promise<number | null>;
+  readonly copyFileVerified?: (
+    sourcePath: string,
+    targetPath: string,
+  ) => Promise<{ readonly byteSize: number }>;
+  readonly sweepLeftoverMedia?: (
+    livePaths: ReadonlySet<string>,
+  ) => Promise<readonly string[]>;
+  readonly markPendingMediaPurge?: () => Promise<void> | void;
+  readonly clearPendingMediaPurge?: () => Promise<void> | void;
+  readonly hasPendingMediaPurge?: () => Promise<boolean> | boolean;
 }
 
 export interface EnsureDocumentMediaCachedOptions {
@@ -366,7 +383,15 @@ export async function ensureDocumentMediaCached(
           );
         };
 
-        await options.fileBackend.ensureSpaceMediaDir(options.spaceId);
+        const targetRoot: MediaStorageRoot = store.isDocumentPinnedOffline(
+          options.documentId,
+        )
+          ? "document"
+          : "cache";
+        await options.fileBackend.ensureSpaceMediaDir(
+          options.spaceId,
+          targetRoot,
+        );
 
         for (
           let offset = 0;
@@ -420,6 +445,7 @@ export async function ensureDocumentMediaCached(
               options.spaceId,
               item.contentHash,
               ext,
+              targetRoot,
             );
             try {
               const lease = await downloadMediaPathShared(
@@ -447,6 +473,7 @@ export async function ensureDocumentMediaCached(
                     mediaId: item.mediaId.toLowerCase(),
                     spaceId: options.spaceId,
                     localPath: targetPath,
+                    storageRoot: targetRoot,
                     mimeType: item.mimeType,
                     byteSize: item.byteSize,
                     width: item.width,
@@ -499,6 +526,249 @@ export async function ensureDocumentMediaCached(
     }
     throw error;
   }
+}
+
+export interface MigratePinnedDocumentMediaOptions {
+  readonly documentId: string;
+  readonly sessionUserId: string;
+  readonly spaceId: string;
+  readonly getStore: () => LocalSpaceStore;
+  readonly fileBackend: MobileMediaFileBackend;
+  readonly signal?: AbortSignal | undefined;
+  readonly syncEpoch?: number | undefined;
+  readonly nowIso?: string | undefined;
+}
+
+export type MigratePinnedDocumentMediaResult =
+  | {
+      readonly kind: "ok";
+      readonly migratedCount: number;
+      readonly deletedPaths: readonly string[];
+    }
+  | {
+      readonly kind: "storage_error";
+      readonly migratedCount: number;
+      readonly failedMediaIds: readonly string[];
+      readonly reason: string;
+    }
+  | { readonly kind: "cancelled" };
+
+function parseCachedMediaFileName(
+  localPath: string,
+  mimeType: string,
+): { readonly stem: string; readonly extension: string } {
+  const fileName = localPath.split("/").pop() ?? "";
+  const dotIndex = fileName.lastIndexOf(".");
+  if (dotIndex > 0 && dotIndex < fileName.length - 1) {
+    return {
+      stem: fileName.slice(0, dotIndex),
+      extension: fileName.slice(dotIndex + 1),
+    };
+  }
+  const parsedMime = MediaMimeSchema.safeParse(mimeType);
+  return {
+    stem: fileName.length > 0 ? fileName : "media",
+    extension: parsedMime.success
+      ? extensionForMediaMime(parsedMime.data)
+      : "bin",
+  };
+}
+
+export async function migratePinnedDocumentMedia(
+  options: MigratePinnedDocumentMediaOptions,
+): Promise<MigratePinnedDocumentMediaResult> {
+  const startEpoch = options.syncEpoch ?? getMobileSyncEpoch();
+  const isStillValid = (): boolean => {
+    if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+      return false;
+    }
+    const liveStore = options.getStore();
+    return (
+      liveStore.getActiveSpaceId() === options.spaceId &&
+      liveStore.getVerifiedUserId() === options.sessionUserId
+    );
+  };
+  if (!isStillValid()) {
+    return { kind: "cancelled" };
+  }
+
+  const store = options.getStore();
+  const candidates = store
+    .listDocumentMedia(options.documentId)
+    .filter(
+      (row) =>
+        row.evicted_at === null &&
+        row.local_path !== null &&
+        row.storage_root !== "document",
+    );
+  if (candidates.length === 0) {
+    const deletedPaths = await drainPendingMediaDeletes(
+      store,
+      options.fileBackend,
+    );
+    return { kind: "ok", migratedCount: 0, deletedPaths };
+  }
+
+  const copyFileVerified = options.fileBackend.copyFileVerified;
+  if (copyFileVerified === undefined) {
+    return {
+      kind: "storage_error",
+      migratedCount: 0,
+      failedMediaIds: candidates.map((row) => row.media_id),
+      reason: "Durable media copy backend is unavailable.",
+    };
+  }
+
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  await options.fileBackend.ensureSpaceMediaDir(options.spaceId, "document");
+
+  let migratedCount = 0;
+  const failedMediaIds: string[] = [];
+  let failureReason = "Failed to copy pinned media.";
+
+  for (const row of candidates) {
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
+    const sourcePath = row.local_path;
+    if (sourcePath === null) continue;
+    const { stem, extension } = parseCachedMediaFileName(
+      sourcePath,
+      row.mime_type,
+    );
+    const targetPath = options.fileBackend.mediaFilePath(
+      options.spaceId,
+      stem,
+      extension,
+      "document",
+    );
+
+    try {
+      const sourceSize =
+        options.fileBackend.getFileSize !== undefined
+          ? await options.fileBackend.getFileSize(sourcePath)
+          : row.byte_size > 0
+            ? row.byte_size
+            : null;
+      const expectedSize =
+        sourceSize ?? (row.byte_size > 0 ? row.byte_size : null);
+      if (expectedSize === null || expectedSize <= 0) {
+        failedMediaIds.push(row.media_id);
+        failureReason = "Source media file is missing or empty.";
+        continue;
+      }
+
+      let verifiedSize: number | null = null;
+      if (await options.fileBackend.fileExists(targetPath)) {
+        const existingSize =
+          options.fileBackend.getFileSize !== undefined
+            ? await options.fileBackend.getFileSize(targetPath)
+            : expectedSize;
+        if (existingSize === expectedSize) {
+          verifiedSize = existingSize;
+        }
+      }
+
+      if (verifiedSize === null) {
+        const copied = await copyFileVerified(sourcePath, targetPath);
+        if (copied.byteSize !== expectedSize || copied.byteSize <= 0) {
+          if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
+            await deleteMediaPathQuietly(options.fileBackend, targetPath);
+          }
+          failedMediaIds.push(row.media_id);
+          failureReason = "Copied media byte size did not match source.";
+          continue;
+        }
+        verifiedSize = copied.byteSize;
+      }
+
+      if (!isStillValid()) {
+        if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
+          await deleteMediaPathQuietly(options.fileBackend, targetPath);
+        }
+        return { kind: "cancelled" };
+      }
+
+      const switched = options.getStore().updateDocumentMediaPath({
+        documentId: options.documentId,
+        mediaId: row.media_id,
+        localPath: targetPath,
+        storageRoot: "document",
+        byteSize: verifiedSize,
+        nowIso,
+      });
+      if (!switched) {
+        failedMediaIds.push(row.media_id);
+        failureReason = "Media cache reference no longer exists.";
+        continue;
+      }
+      migratedCount += 1;
+    } catch (error) {
+      if (!options.getStore().hasLiveMediaPathReference(targetPath)) {
+        await deleteMediaPathQuietly(options.fileBackend, targetPath);
+      }
+      failedMediaIds.push(row.media_id);
+      failureReason =
+        error instanceof Error ? error.message : "Failed to copy pinned media.";
+    }
+  }
+
+  const deletedPaths = await drainPendingMediaDeletes(
+    options.getStore(),
+    options.fileBackend,
+  );
+  if (migratedCount > 0 || deletedPaths.length > 0) {
+    notifyMobileSpaceViewChange();
+  }
+  if (failedMediaIds.length > 0) {
+    return {
+      kind: "storage_error",
+      migratedCount,
+      failedMediaIds,
+      reason: failureReason,
+    };
+  }
+  return { kind: "ok", migratedCount, deletedPaths };
+}
+
+export interface RecoverMediaStorageResult {
+  readonly recoveredPendingPurge: boolean;
+  readonly deletedPaths: readonly string[];
+  readonly sweptPaths: readonly string[];
+}
+
+export async function recoverMediaStorageOnStartup(options: {
+  readonly getStore: () => LocalSpaceStore;
+  readonly fileBackend: MobileMediaFileBackend;
+}): Promise<RecoverMediaStorageResult> {
+  const pendingPurge =
+    options.fileBackend.hasPendingMediaPurge !== undefined
+      ? await options.fileBackend.hasPendingMediaPurge()
+      : false;
+  if (pendingPurge) {
+    await options.fileBackend.purgeAllMedia();
+    await options.fileBackend.clearPendingMediaPurge?.();
+    return {
+      recoveredPendingPurge: true,
+      deletedPaths: [],
+      sweptPaths: [],
+    };
+  }
+  const store = options.getStore();
+  const deletedPaths = await drainPendingMediaDeletes(
+    store,
+    options.fileBackend,
+  );
+  const livePaths = new Set(store.listAllLiveMediaPaths());
+  const sweptPaths =
+    options.fileBackend.sweepLeftoverMedia !== undefined
+      ? await options.fileBackend.sweepLeftoverMedia(livePaths)
+      : [];
+  return {
+    recoveredPendingPurge: false,
+    deletedPaths,
+    sweptPaths,
+  };
 }
 
 export function buildNativeReaderMediaProps(

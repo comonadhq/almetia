@@ -52,6 +52,8 @@ export interface MobileLocalWipeParams {
   readonly storage: MobileAuthStorage;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly purgeLocalMedia?: () => Promise<void> | void;
+  readonly markPendingMediaPurge?: () => Promise<void> | void;
+  readonly clearPendingMediaPurge?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
   readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
@@ -81,12 +83,23 @@ export async function performMobileLocalWipe(
 ): Promise<void> {
   await withMobileSyncSuspended(async () => {
     try {
+      await params.markPendingMediaPurge?.();
       const store = resolveWipeStore(params);
       if (store !== null) {
         wipe(store);
       }
       await params.deleteLocalDatabaseFile?.();
-      await params.purgeLocalMedia?.();
+      let mediaPurgeSucceeded = true;
+      if (params.purgeLocalMedia !== undefined) {
+        try {
+          await params.purgeLocalMedia();
+        } catch {
+          mediaPurgeSucceeded = false;
+        }
+      }
+      if (mediaPurgeSucceeded) {
+        await params.clearPendingMediaPurge?.();
+      }
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
     } finally {
@@ -97,6 +110,19 @@ export async function performMobileLocalWipe(
       }
     }
   });
+}
+
+export async function recoverPendingMobileMediaPurge(params: {
+  readonly hasPendingMediaPurge: () => Promise<boolean> | boolean;
+  readonly purgeLocalMedia: () => Promise<void> | void;
+  readonly clearPendingMediaPurge: () => Promise<void> | void;
+}): Promise<boolean> {
+  if (!(await params.hasPendingMediaPurge())) {
+    return false;
+  }
+  await params.purgeLocalMedia();
+  await params.clearPendingMediaPurge();
+  return true;
 }
 
 export interface MobileSignOutParams extends MobileLocalWipeParams {

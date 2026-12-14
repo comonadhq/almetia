@@ -184,6 +184,60 @@ export function serializeMobileSync<T>(
   return next;
 }
 
+export interface CoalescedSyncScheduler {
+  readonly trigger: () => Promise<void>;
+  readonly cancelPending: () => void;
+  readonly isRunning: () => boolean;
+}
+
+export function createCoalescedSyncScheduler(
+  run: () => Promise<void>,
+): CoalescedSyncScheduler {
+  let activeCycle: Promise<void> | null = null;
+  let pendingFollowUp = false;
+  let scheduledEpoch = getMobileSyncEpoch();
+
+  function startCycle(): Promise<void> {
+    let cycle: Promise<void> | null = null;
+    cycle = (async () => {
+      try {
+        while (true) {
+          await run();
+          if (!pendingFollowUp || isMobileSyncInvalidated(scheduledEpoch)) {
+            pendingFollowUp = false;
+            break;
+          }
+          pendingFollowUp = false;
+        }
+      } finally {
+        if (activeCycle === cycle) {
+          activeCycle = null;
+        }
+      }
+    })();
+    activeCycle = cycle;
+    return cycle;
+  }
+
+  return {
+    trigger() {
+      scheduledEpoch = getMobileSyncEpoch();
+      if (activeCycle !== null) {
+        pendingFollowUp = true;
+        return activeCycle;
+      }
+      pendingFollowUp = false;
+      return startCycle();
+    },
+    cancelPending() {
+      pendingFollowUp = false;
+    },
+    isRunning() {
+      return activeCycle !== null;
+    },
+  };
+}
+
 export async function runWithMobileSyncAbort<T>(
   epoch: number,
   operation: (signal: AbortSignal) => Promise<T>,

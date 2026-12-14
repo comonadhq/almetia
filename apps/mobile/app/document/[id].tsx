@@ -94,6 +94,7 @@ export default function MobileDocumentReaderScreen() {
     theme: scheme,
   }));
   const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaRetryTick, setMediaRetryTick] = useState(0);
   const [showPrefs, setShowPrefs] = useState(false);
   const [showFind, setShowFind] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
@@ -338,7 +339,21 @@ export default function MobileDocumentReaderScreen() {
     [mediaLoading, mediaSlots, view.media],
   );
 
+  const handleRetryMedia = useCallback(
+    (mediaId: string) => {
+      if (documentId === null || !view.authorized) return;
+      getMobileSpaceStore().markDocumentMediaMissingOnDisk(
+        documentId,
+        [mediaId],
+        new Date().toISOString(),
+      );
+      setMediaRetryTick((prev) => prev + 1);
+    },
+    [documentId, view.authorized],
+  );
+
   useEffect(() => {
+    void mediaRetryTick;
     if (
       !isFocused ||
       !view.authorized ||
@@ -379,6 +394,7 @@ export default function MobileDocumentReaderScreen() {
     authToken,
     documentId,
     isFocused,
+    mediaRetryTick,
     mediaSlots,
     sessionUserId,
     view.authorized,
@@ -834,6 +850,7 @@ export default function MobileDocumentReaderScreen() {
             handleSaveSelection(actionSelection, selectedColor, "");
           }}
           onScrollProgress={handleScrollProgress}
+          onRetryMedia={handleRetryMedia}
         />
       ) : (
         <View style={styles.offlineContainer}>

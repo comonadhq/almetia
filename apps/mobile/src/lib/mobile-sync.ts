@@ -43,6 +43,8 @@ import {
   wipeAppGroupQueue,
 } from "./share-queue";
 import {
+  type CoalescedSyncScheduler,
+  createCoalescedSyncScheduler,
   getActiveMobileSessionUserId,
   getActiveMobileSyncEpoch,
   getMobileSyncEpoch,
@@ -75,6 +77,8 @@ export {
   type OutboxReplyAction,
 } from "@almetia/sqlite-sync";
 export {
+  type CoalescedSyncScheduler,
+  createCoalescedSyncScheduler,
   getMobileSyncEpoch,
   invalidateMobileSync,
   isMobileSyncInvalidated,

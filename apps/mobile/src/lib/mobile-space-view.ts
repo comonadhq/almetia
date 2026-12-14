@@ -4,6 +4,7 @@ import {
   HighlightCreateSyncOpSchema,
 } from "@almetia/schemas";
 import type {
+  CacheBreakdown,
   DocumentDownloadState,
   LocalDocumentMediaRow,
   LocalDocumentRow,
@@ -11,6 +12,15 @@ import type {
   LocalSpaceStore,
   SyncFetch,
 } from "@almetia/sqlite-sync";
+import {
+  type MobileLocalWipeParams,
+  performMobileLocalWipe,
+} from "./auth/sign-out";
+import {
+  drainPendingMediaDeletes,
+  migratePinnedDocumentMedia,
+  type MobileMediaFileBackend,
+} from "./mobile-media";
 import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
@@ -835,4 +845,225 @@ export async function resolveReading(
   if (reason === "invalid_input")
     return { ok: false, error: { kind: "InvalidInput", reason } };
   return { ok: false, error: { kind: "Unavailable", reason } };
+}
+
+export interface MobileSpaceView {
+  readonly spaceId: string | null;
+  readonly searchPage: MobileSearchPage | null;
+  readonly pinnedDocumentIds: readonly string[];
+  readonly cacheBreakdown: CacheBreakdown | null;
+}
+
+export type ApplyReadingChange =
+  | ReadingChange
+  | {
+      readonly kind: "pin_offline";
+      readonly documentId: string;
+      readonly sessionUserId: string;
+      readonly getStore: () => LocalSpaceStore;
+      readonly fileBackend: MobileMediaFileBackend;
+      readonly signal?: AbortSignal | undefined;
+      readonly nowIso?: string | undefined;
+    }
+  | {
+      readonly kind: "unpin_offline";
+      readonly documentId: string;
+      readonly sessionUserId: string;
+      readonly getStore: () => LocalSpaceStore;
+      readonly fileBackend: MobileMediaFileBackend;
+      readonly nowIso?: string | undefined;
+    }
+  | {
+      readonly kind: "wipe_local";
+      readonly wipeParams: MobileLocalWipeParams;
+    }
+  | {
+      readonly kind: "sync_push";
+      readonly run: () => Promise<ActiveMobileSpaceSyncOutcome>;
+      readonly getStore: () => LocalSpaceStore;
+      readonly sessionUserId: string | null;
+    };
+
+export type ApplyReadingError =
+  | { readonly kind: "Conflict"; readonly reason: string }
+  | { readonly kind: "StorageError"; readonly reason: string }
+  | { readonly kind: "TransportError"; readonly reason: string };
+
+export async function applyReading(
+  change: ApplyReadingChange,
+): Promise<Result<MobileSpaceView, ApplyReadingError>> {
+  switch (change.kind) {
+    case "search":
+      return {
+        ok: true,
+        value: {
+          spaceId: null,
+          searchPage: change.page,
+          pinnedDocumentIds: [],
+          cacheBreakdown: null,
+        },
+      };
+    case "pin_offline": {
+      const store = change.getStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: change.sessionUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        return {
+          ok: false,
+          error: { kind: "Conflict", reason: "Active Space is not verified." },
+        };
+      }
+      const migrated = await migratePinnedDocumentMedia({
+        documentId: change.documentId,
+        sessionUserId: change.sessionUserId,
+        spaceId,
+        getStore: () => store,
+        fileBackend: change.fileBackend,
+        ...(change.signal !== undefined ? { signal: change.signal } : {}),
+        ...(change.nowIso !== undefined ? { nowIso: change.nowIso } : {}),
+      });
+      switch (migrated.kind) {
+        case "ok":
+          store.pinDocumentOffline(change.documentId, spaceId, change.nowIso);
+          notifyMobileSpaceViewChange();
+          return {
+            ok: true,
+            value: {
+              spaceId,
+              searchPage: null,
+              pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+              cacheBreakdown: store.getCacheBreakdown(spaceId),
+            },
+          };
+        case "storage_error":
+          return {
+            ok: false,
+            error: { kind: "StorageError", reason: migrated.reason },
+          };
+        case "cancelled":
+          return {
+            ok: false,
+            error: { kind: "Conflict", reason: "Pin migration was cancelled." },
+          };
+        default: {
+          const unhandled: never = migrated;
+          return unhandled;
+        }
+      }
+    }
+    case "unpin_offline": {
+      const store = change.getStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: change.sessionUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        return {
+          ok: false,
+          error: { kind: "Conflict", reason: "Active Space is not verified." },
+        };
+      }
+      store.unpinDocumentOffline(change.documentId, change.nowIso);
+      await drainPendingMediaDeletes(store, change.fileBackend);
+      notifyMobileSpaceViewChange();
+      return {
+        ok: true,
+        value: {
+          spaceId,
+          searchPage: null,
+          pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
+          cacheBreakdown: store.getCacheBreakdown(spaceId),
+        },
+      };
+    }
+    case "wipe_local": {
+      try {
+        await performMobileLocalWipe(change.wipeParams);
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "StorageError",
+            reason:
+              error instanceof Error
+                ? error.message
+                : "Failed to wipe local storage.",
+          },
+        };
+      }
+      notifyMobileSpaceViewChange();
+      return {
+        ok: true,
+        value: {
+          spaceId: null,
+          searchPage: null,
+          pinnedDocumentIds: [],
+          cacheBreakdown: null,
+        },
+      };
+    }
+    case "sync_push": {
+      try {
+        const outcome = await change.run();
+        if (!outcome.ok) {
+          switch (outcome.reason) {
+            case "pending_space_switch_confirmation":
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: "Space switch requires confirmation.",
+                },
+              };
+            case "signed_out":
+            case "cancelled":
+              return {
+                ok: false,
+                error: {
+                  kind: "Conflict",
+                  reason: `Sync ended: ${outcome.reason}.`,
+                },
+              };
+            default: {
+              const unhandled: never = outcome;
+              return unhandled;
+            }
+          }
+        }
+        const store = change.getStore();
+        const spaceId = resolveAuthorizedMobileSpaceId({
+          sessionUserId: change.sessionUserId,
+          getStore: () => store,
+        });
+        return {
+          ok: true,
+          value: {
+            spaceId,
+            searchPage: null,
+            pinnedDocumentIds:
+              spaceId === null
+                ? []
+                : store.listPinnedOfflineDocumentIds(spaceId),
+            cacheBreakdown:
+              spaceId === null ? null : store.getCacheBreakdown(spaceId),
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            kind: "TransportError",
+            reason:
+              error instanceof Error ? error.message : "Sync request failed.",
+          },
+        };
+      }
+    }
+    default: {
+      const unhandled: never = change;
+      return unhandled;
+    }
+  }
 }

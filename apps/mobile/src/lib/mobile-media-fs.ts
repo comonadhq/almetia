@@ -1,22 +1,33 @@
+import type { MediaStorageRoot } from "@almetia/sqlite-sync";
 import { Directory, File, Paths } from "expo-file-system";
 import {
   MOBILE_MEDIA_CACHE_DIR_NAME,
   type MobileMediaFileBackend,
 } from "./mobile-media";
 
+const PENDING_MEDIA_PURGE_MARKER = "almetia-media-wipe.pending";
+
 function sanitizePathSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
-function getRootMediaDirectory(): Directory {
-  return new Directory(Paths.cache, MOBILE_MEDIA_CACHE_DIR_NAME);
+function getRootMediaDirectory(root: MediaStorageRoot = "cache"): Directory {
+  const base = root === "document" ? Paths.document : Paths.cache;
+  return new Directory(base, MOBILE_MEDIA_CACHE_DIR_NAME);
 }
 
-function getSpaceMediaDirectory(spaceId: string): Directory {
+function getSpaceMediaDirectory(
+  spaceId: string,
+  root: MediaStorageRoot = "cache",
+): Directory {
   return new Directory(
-    getRootMediaDirectory(),
+    getRootMediaDirectory(root),
     sanitizePathSegment(spaceId.toLowerCase()),
   );
+}
+
+function getPendingPurgeMarkerFile(): File {
+  return new File(Paths.document, PENDING_MEDIA_PURGE_MARKER);
 }
 
 function deleteFileQuietly(file: File): void {
@@ -29,14 +40,57 @@ function deleteFileQuietly(file: File): void {
   }
 }
 
+function sweepDirectoryRecursive(
+  dir: Directory,
+  livePaths: ReadonlySet<string>,
+  swept: string[],
+): void {
+  if (!dir.exists) {
+    return;
+  }
+  for (const entry of dir.list()) {
+    if (entry instanceof Directory) {
+      sweepDirectoryRecursive(entry, livePaths, swept);
+    } else if (entry instanceof File) {
+      const uri = entry.uri;
+      if (entry.name.includes(".tmp-") || !livePaths.has(uri)) {
+        try {
+          entry.delete();
+          swept.push(uri);
+        } catch {
+          continue;
+        }
+      }
+    }
+  }
+}
+
+function purgeBothMediaRoots(): void {
+  const roots: readonly MediaStorageRoot[] = ["cache", "document"];
+  let firstError: unknown = null;
+  for (const root of roots) {
+    try {
+      const dir = getRootMediaDirectory(root);
+      if (dir.exists) {
+        dir.delete();
+      }
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError !== null) {
+    throw firstError;
+  }
+}
+
 const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
-  mediaFilePath(spaceId, contentHash, extension) {
-    const dir = getSpaceMediaDirectory(spaceId);
+  mediaFilePath(spaceId, contentHash, extension, root = "cache") {
+    const dir = getSpaceMediaDirectory(spaceId, root);
     const safeName = `${sanitizePathSegment(contentHash.toLowerCase())}.${sanitizePathSegment(extension.toLowerCase())}`;
     return new File(dir, safeName).uri;
   },
-  async ensureSpaceMediaDir(spaceId) {
-    const dir = getSpaceMediaDirectory(spaceId);
+  async ensureSpaceMediaDir(spaceId, root = "cache") {
+    const dir = getSpaceMediaDirectory(spaceId, root);
     if (!dir.exists) {
       dir.create({ idempotent: true, intermediates: true });
     }
@@ -46,6 +100,19 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       return new File(path).exists;
     } catch {
       return false;
+    }
+  },
+  async getFileSize(path) {
+    try {
+      const file = new File(path);
+      if (!file.exists) {
+        return null;
+      }
+      return typeof file.size === "number" && Number.isFinite(file.size)
+        ? file.size
+        : null;
+    } catch {
+      return null;
     }
   },
   async downloadToPath(url, targetPath) {
@@ -64,21 +131,71 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       throw error;
     }
   },
+  async copyFileVerified(sourcePath, targetPath) {
+    const source = new File(sourcePath);
+    if (!source.exists) {
+      throw new Error("Source media file is missing.");
+    }
+    const sourceSize = source.size;
+    if (typeof sourceSize !== "number" || sourceSize <= 0) {
+      throw new Error("Source media file is empty.");
+    }
+    const target = new File(targetPath);
+    if (!target.parentDirectory.exists) {
+      target.parentDirectory.create({ idempotent: true, intermediates: true });
+    }
+    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const staging = new File(
+      target.parentDirectory,
+      `${target.name}.tmp-${suffix}`,
+    );
+    const stagingPath = staging.uri;
+    try {
+      source.copy(staging);
+      const copiedSize = staging.size;
+      if (copiedSize !== sourceSize) {
+        throw new Error("Copied media size did not match source.");
+      }
+      staging.move(target, { overwrite: true });
+      return { byteSize: copiedSize };
+    } catch (error) {
+      deleteFileQuietly(new File(stagingPath));
+      throw error;
+    }
+  },
   async deleteFileIfExists(path) {
     const file = new File(path);
     if (file.exists) {
       file.delete();
     }
   },
-  async purgeAllMedia() {
-    try {
-      const root = getRootMediaDirectory();
-      if (root.exists) {
-        root.delete();
+  async sweepLeftoverMedia(livePaths) {
+    const swept: string[] = [];
+    for (const root of ["cache", "document"] as const) {
+      try {
+        sweepDirectoryRecursive(getRootMediaDirectory(root), livePaths, swept);
+      } catch {
+        continue;
       }
-    } catch {
-      return;
     }
+    return swept;
+  },
+  markPendingMediaPurge() {
+    const marker = getPendingPurgeMarkerFile();
+    marker.write(new Date().toISOString());
+  },
+  clearPendingMediaPurge() {
+    deleteFileQuietly(getPendingPurgeMarkerFile());
+  },
+  hasPendingMediaPurge() {
+    try {
+      return getPendingPurgeMarkerFile().exists;
+    } catch {
+      return false;
+    }
+  },
+  async purgeAllMedia() {
+    purgeBothMediaRoots();
   },
 };
 
@@ -88,10 +205,7 @@ export function createExpoMediaFileBackend(): MobileMediaFileBackend {
 
 export function purgeExpoMediaCacheSync(): void {
   try {
-    const root = getRootMediaDirectory();
-    if (root.exists) {
-      root.delete();
-    }
+    purgeBothMediaRoots();
   } catch {
     return;
   }

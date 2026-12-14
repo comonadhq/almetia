@@ -9,12 +9,17 @@ import {
   switchMobileSpace,
 } from "./auth/supabase";
 import { getMobileSpaceStore, getOpenMobileSpaceStore } from "./local-db";
-import { drainPendingMediaDeletes } from "./mobile-media";
+import {
+  drainPendingMediaDeletes,
+  recoverMediaStorageOnStartup,
+} from "./mobile-media";
 import { createExpoMediaFileBackend } from "./mobile-media-fs";
 import { executeActiveMobileSpaceSync } from "./mobile-space-view";
-import type {
-  ActiveMobileSpaceSyncOptions,
-  ActiveMobileSpaceSyncOutcome,
+import {
+  type ActiveMobileSpaceSyncOptions,
+  type ActiveMobileSpaceSyncOutcome,
+  type CoalescedSyncScheduler,
+  createCoalescedSyncScheduler,
 } from "./mobile-sync";
 
 export function confirmPendingSpaceSwitchChanges(
@@ -81,4 +86,17 @@ export async function syncActiveMobileSpace(
     ).catch(() => undefined);
   }
   return outcome;
+}
+
+export async function recoverMobileMediaStorage(): Promise<void> {
+  await recoverMediaStorageOnStartup({
+    getStore: getMobileSpaceStore,
+    fileBackend: createExpoMediaFileBackend(),
+  }).catch(() => undefined);
+}
+
+export function createReconnectSyncScheduler(
+  runDrain: () => Promise<void>,
+): CoalescedSyncScheduler {
+  return createCoalescedSyncScheduler(runDrain);
 }

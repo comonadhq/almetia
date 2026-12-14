@@ -33,6 +33,7 @@ import {
   performMobileLocalWipe,
   performMobileSignOut,
   performMobileSpaceSwitch,
+  recoverPendingMobileMediaPurge,
   revokeSupabaseSessionWithLocalFallback,
 } from "./sign-out";
 
@@ -1264,5 +1265,104 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       setDefaultAppGroupBackendForTests(undefined);
       store.close();
     }
+  });
+
+  test("marks recoverable wipe across both storage roots when sign-out purge fails mid-way and sweeps leftovers on restart [criterion:CACHE-5] [prop:reading-s1-local] [control:signout-both-roots-recovery]", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111155";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: "22222222-2222-4222-8222-222222222255",
+          spaceId: spaceA,
+          kind: "web",
+          title: "Pinned Before Signout",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "later",
+          brainStatus: "reference",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+    store.pinDocumentOffline("22222222-2222-4222-8222-222222222255", spaceA);
+
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-5"}');
+
+    const cacheRootFiles = new Set(["cache/a.png"]);
+    const documentRootFiles = new Set(["document/a.png", "staging/tmp-1.jpg"]);
+    let pendingMarker = false;
+    let shouldFailPurge = true;
+
+    const wipeMedia = async () => {
+      if (shouldFailPurge) {
+        cacheRootFiles.clear();
+        throw new Error("Simulated crash before Paths.document delete");
+      }
+      cacheRootFiles.clear();
+      documentRootFiles.clear();
+    };
+
+    const result = await performMobileSignOut({
+      store,
+      storage,
+      force: true,
+      markPendingMediaPurge: () => {
+        pendingMarker = true;
+      },
+      clearPendingMediaPurge: () => {
+        pendingMarker = false;
+      },
+      purgeLocalMedia: wipeMedia,
+    });
+
+    expect(result.status).toBe("signed_out");
+    expect(store.listPinnedOfflineDocumentIds()).toEqual([]);
+    expect(store.listDocuments()).toEqual([]);
+    expect(pendingMarker).toBe(true);
+    expect(documentRootFiles.size).toBe(2);
+
+    shouldFailPurge = false;
+    const recovered = await recoverPendingMobileMediaPurge({
+      hasPendingMediaPurge: () => pendingMarker,
+      purgeLocalMedia: wipeMedia,
+      clearPendingMediaPurge: () => {
+        pendingMarker = false;
+      },
+    });
+    expect(recovered).toBe(true);
+    expect(pendingMarker).toBe(false);
+    expect(cacheRootFiles.size).toBe(0);
+    expect(documentRootFiles.size).toBe(0);
+
+    const secondRecovery = await recoverPendingMobileMediaPurge({
+      hasPendingMediaPurge: () => pendingMarker,
+      purgeLocalMedia: wipeMedia,
+      clearPendingMediaPurge: () => {
+        pendingMarker = false;
+      },
+    });
+    expect(secondRecovery).toBe(false);
+
+    store.close();
   });
 });

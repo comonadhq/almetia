@@ -4,7 +4,14 @@ import {
   segmentReaderBlock,
 } from "@almetia/schemas";
 import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
-import { Image, ScrollView, StyleSheet, Text, View } from "react-native";
+import {
+  Image,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { computeAspectPlaceholderHeight } from "@/lib/mobile-media";
 import {
   getNativeReaderTextView,
@@ -31,16 +38,19 @@ export interface ReaderSurfaceProps {
   readonly onSelectionChange: (selection: NativeSelectionPayload) => void;
   readonly onHighlightAction: (selection: NativeSelectionPayload) => void;
   readonly onScrollProgress: (progress: number) => void;
+  readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
 }
 
 function FallbackMediaCard({
   item,
   containerWidth,
   palette,
+  onRetryMedia,
 }: {
   readonly item: NativeReaderMediaSlotProp;
   readonly containerWidth: number;
   readonly palette: GeistMobilePalette;
+  readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
 }) {
   const [failedUri, setFailedUri] = useState<string | null>(null);
   const height = computeAspectPlaceholderHeight(
@@ -99,6 +109,26 @@ function FallbackMediaCard({
           ? "Downloading image..."
           : "Image unavailable offline"}
       </Text>
+      {item.state !== "loading" && onRetryMedia !== undefined ? (
+        <Pressable
+          accessibilityLabel={`Retry image download for ${item.alt.trim() || "image"}`}
+          onPress={() => {
+            setFailedUri(null);
+            onRetryMedia(item.mediaId);
+          }}
+          style={[
+            styles.retryButton,
+            {
+              borderColor: palette.border,
+              backgroundColor: palette.surfaceSubtle,
+            },
+          ]}
+        >
+          <Text style={[styles.retryButtonText, { color: palette.accent }]}>
+            Tap to retry
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -119,6 +149,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     onSelectionChange,
     onHighlightAction,
     onScrollProgress,
+    onRetryMedia,
   } = props;
 
   const fallbackScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(
@@ -251,6 +282,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
           item={item}
           containerWidth={contentWidth}
           palette={palette}
+          onRetryMedia={onRetryMedia}
         />
       ))}
 
@@ -271,6 +303,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
                       item={mediaItem}
                       containerWidth={contentWidth}
                       palette={palette}
+                      onRetryMedia={onRetryMedia}
                     />
                   );
                 }
@@ -302,6 +335,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
                   item={item}
                   containerWidth={contentWidth}
                   palette={palette}
+                  onRetryMedia={onRetryMedia}
                 />
               ))}
             </View>
@@ -366,5 +400,16 @@ const styles = StyleSheet.create({
   mediaPlaceholderSub: {
     fontSize: 12,
     textAlign: "center",
+  },
+  retryButton: {
+    marginTop: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  retryButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

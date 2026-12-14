@@ -42,6 +42,10 @@ import {
   startForegroundShareDrainBootstrap,
 } from "./share-capture";
 import {
+  createCoalescedSyncScheduler,
+  invalidateMobileSync as invalidateLifecycleSync,
+} from "./sync-lifecycle";
+import {
   createInMemoryAppGroupBackend,
   PENDING_CAPTURES_DIR,
   PENDING_MEDIA_DIR,
@@ -1826,6 +1830,233 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     ]);
     expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
     expect(await appGroup.listFiles(PENDING_MEDIA_DIR)).toEqual([]);
+
+    store.close();
+  });
+
+  test("coalesces reconnect bursts into one drain, runs one follow-up for mid-drain work, and drops follow-ups on invalidation [criterion:SYNC-1] [control:reconnect-coalesce]", async () => {
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    let totalRuns = 0;
+    let releaseFirstRun: () => void = () => {};
+
+    const scheduler = createCoalescedSyncScheduler(async () => {
+      totalRuns += 1;
+      activeCount += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeCount);
+      if (totalRuns === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstRun = resolve;
+        });
+      }
+      activeCount -= 1;
+    });
+
+    const p1 = scheduler.trigger();
+    const p2 = scheduler.trigger();
+    const p3 = scheduler.trigger();
+    await Promise.resolve();
+    expect(totalRuns).toBe(1);
+
+    const midDrainTrigger = scheduler.trigger();
+    const midDrainBurst = scheduler.trigger();
+    releaseFirstRun();
+    await Promise.all([p1, p2, p3, midDrainTrigger, midDrainBurst]);
+
+    expect(maxConcurrent).toBe(1);
+    expect(totalRuns).toBe(2);
+
+    let releaseSecondCycle: () => void = () => {};
+    const cancellingScheduler = createCoalescedSyncScheduler(async () => {
+      totalRuns += 1;
+      if (totalRuns === 3) {
+        await new Promise<void>((resolve) => {
+          releaseSecondCycle = resolve;
+        });
+      }
+    });
+    const first = cancellingScheduler.trigger();
+    await Promise.resolve();
+    const queuedDuringInvalidation = cancellingScheduler.trigger();
+    const invalidatePromise = invalidateLifecycleSync();
+    releaseSecondCycle();
+    await Promise.all([first, queuedDuringInvalidation, invalidatePromise]);
+    expect(totalRuns).toBe(3);
+  });
+
+  test("resumes mid-drain disconnects before and after server ack using original keys and tuple cursor order [criterion:SYNC-2] [prop:reading-s1-replay] [control:mid-drain-disconnect]", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111199";
+    const userId = "user-sync-2";
+    const opKey = "99999999-9999-4999-8999-999999999901";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    queueOfflineCapture(store, {
+      id: opKey,
+      url: "https://example.com/sync-2-article",
+      spaceId,
+    });
+
+    const seenPushKeys: string[] = [];
+    const appliedKeys = new Set<string>();
+    const pullCursors: string[] = [];
+    let phase: "drop_before_ack" | "drop_after_ack_lost_pull" | "online" =
+      "drop_before_ack";
+
+    const fetchFn = async (
+      url: string,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: spaceId }), { status: 200 });
+      }
+      if (url.endsWith("/v1/sync/push")) {
+        const body = SyncPushInputSchema.parse(
+          JSON.parse(String(init?.body ?? "{}")),
+        );
+        for (const op of body.ops) {
+          seenPushKeys.push(op.clientOpId);
+        }
+        if (phase === "drop_before_ack") {
+          throw new TypeError("network lost before ack");
+        }
+        const results = body.ops.map((op) => {
+          const already = appliedKeys.has(op.clientOpId);
+          appliedKeys.add(op.clientOpId);
+          return {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: already,
+            entityId: DOC_ID,
+          };
+        });
+        if (phase === "drop_after_ack_lost_pull") {
+          throw new TypeError("network lost after server applied");
+        }
+        return new Response(JSON.stringify({ results }), { status: 200 });
+      }
+      if (url.includes("/v1/sync/pull")) {
+        if (phase === "drop_before_ack") {
+          throw new TypeError("network still disconnected during pull");
+        }
+        const parsedUrl = new URL(url);
+        const sinceXid = parsedUrl.searchParams.get("sinceXid") ?? "0";
+        const sinceSeq = parsedUrl.searchParams.get("sinceSeq") ?? "0";
+        pullCursors.push(`${sinceXid}:${sinceSeq}`);
+        if (sinceSeq === "0") {
+          return new Response(
+            JSON.stringify({
+              cursorXid: 1,
+              cursorSeq: 1,
+              nextCursor: { xid: 1, seq: 1 },
+              hasMore: true,
+              documents: [
+                {
+                  id: DOC_ID,
+                  spaceId,
+                  kind: "web",
+                  title: "Sync 2 Article",
+                  author: null,
+                  canonicalUrl: "https://example.com/sync-2-article",
+                  readingStatus: "inbox",
+                  brainStatus: "none",
+                  fetchStatus: "ready",
+                  readingProgress: 0,
+                  syncSeq: 1,
+                  syncXid: 1,
+                  updatedAt: "2026-12-10T00:00:00.000Z",
+                  deletedAt: null,
+                },
+              ],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+              projects: [],
+              projectItems: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (phase === "drop_after_ack_lost_pull") {
+          throw new TypeError("network lost on pull page 2");
+        }
+        return new Response(
+          JSON.stringify({
+            cursorXid: 1,
+            cursorSeq: 2,
+            nextCursor: { xid: 1, seq: 2 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [],
+            projectItems: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    await expect(
+      syncMobileSpace({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok-sync-2",
+        userId,
+        spaceId,
+        nowIso: "2026-12-10T00:00:00.000Z",
+        fetchFn,
+      }),
+    ).rejects.toThrow("network still disconnected during pull");
+    expect(store.getOutboxItem(opKey)?.client_op_id).toBe(opKey);
+    expect(store.getCursor()).toBe(0);
+
+    phase = "drop_after_ack_lost_pull";
+    await expect(
+      syncMobileSpace({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: "tok-sync-2",
+        userId,
+        spaceId,
+        nowIso: "2026-12-10T00:05:00.000Z",
+        fetchFn,
+      }),
+    ).rejects.toThrow("network lost on pull page 2");
+    expect(store.getOutboxItem(opKey)?.client_op_id).toBe(opKey);
+    expect(appliedKeys.size).toBe(1);
+    expect(store.getCursor()).toBe(1);
+
+    phase = "online";
+    const thirdAttempt = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "tok-sync-2",
+      userId,
+      spaceId,
+      nowIso: "2026-12-10T00:15:00.000Z",
+      fetchFn,
+    });
+    expect(thirdAttempt.flushedCount).toBe(1);
+    expect(seenPushKeys).toEqual([opKey, opKey, opKey]);
+    expect(appliedKeys.size).toBe(1);
+    expect(pullCursors).toEqual(["0:0", "1:1", "1:1"]);
+    expect(store.getCursor()).toBe(2);
+    expect(store.listDocuments().map((doc) => doc.id)).toEqual([DOC_ID]);
 
     store.close();
   });
