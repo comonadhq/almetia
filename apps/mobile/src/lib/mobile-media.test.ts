@@ -4005,4 +4005,270 @@ try {
     expect(out.fetchAfterRetry).toBe(0);
     expect(out.stillShowingRetry).toBe(false);
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] evaluates and downloads media for a newer Snapshot arriving during pin_offline before reporting offlineReady", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const bytes1 = new Uint8Array([1, 3, 5, 7]);
+      const hash1 = sha256BytesHex(bytes1);
+      const bytes2 = new Uint8Array([2, 4, 6, 8]);
+      const hash2 = sha256BytesHex(bytes2);
+      const bytes3 = new Uint8Array([9, 11, 13, 15]);
+      const hash3 = sha256BytesHex(bytes3);
+      const md1 = `Version 1.\n\n![Old](almetia-media:${MEDIA_1})`;
+      const md2 = `Version 2.\n\n![New](almetia-media:${MEDIA_2})`;
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Snap race unavailable",
+            author: null,
+            canonicalUrl: "https://example.com/snap-race-1",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          {
+            id: DOC_NEW,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Snap race downloadable",
+            author: null,
+            canonicalUrl: "https://example.com/snap-race-2",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      store.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000961",
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          markdownContent: md1,
+          extractedWith: "defuddle",
+          contentHash: "snap-race-v1-a",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: "2026-12-14T10:00:00.000Z",
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+      store.upsertDocumentSnapshot(
+        {
+          id: "40000000-0000-4000-8000-000000000962",
+          spaceId: SPACE_A,
+          documentId: DOC_NEW,
+          markdownContent: md1,
+          extractedWith: "defuddle",
+          contentHash: "snap-race-v1-b",
+          syncSeq: 4,
+          syncXid: 1,
+          capturedAt: "2026-12-14T10:00:00.000Z",
+          deletedAt: null,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const files = new Map<string, Uint8Array>();
+      let injectedOldV2 = false;
+      const backendA: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array(bytes1));
+          if (!injectedOldV2) {
+            injectedOldV2 = true;
+            store.upsertDocumentSnapshot(
+              {
+                id: "40000000-0000-4000-8000-000000000963",
+                spaceId: SPACE_A,
+                documentId: DOC_OLD,
+                markdownContent: md2,
+                extractedWith: "defuddle",
+                contentHash: "snap-race-v2-a",
+                syncSeq: 5,
+                syncXid: 1,
+                capturedAt: "2026-12-14T10:05:00.000Z",
+                deletedAt: null,
+              },
+              { nowIso: NOW_ISO, pinDocument: true },
+            );
+          }
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const pinUnavailable = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        fileBackend: backendA,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-1",
+        fetchFn: async (_url, init) => {
+          const body = z
+            .object({ mediaIds: z.array(z.string()) })
+            .parse(JSON.parse(String(init?.body ?? "{}")));
+          if (body.mediaIds.includes(MEDIA_2)) {
+            return new Response("Unavailable", { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  url: "https://media.example.com/1.png",
+                  mimeType: "image/png",
+                  byteSize: bytes1.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: hash1,
+                  expiresAt: NOW_ISO,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+        nowIso: NOW_ISO,
+      });
+      expect(pinUnavailable.ok).toBe(true);
+      if (pinUnavailable.ok) {
+        expect(pinUnavailable.value.pinnedDocumentIds).toContain(DOC_OLD);
+        expect(pinUnavailable.value.offlineReady).toBe(false);
+      }
+
+      let injectedNewV2 = false;
+      const backendB: MobileMediaFileBackend = {
+        ...backendA,
+        downloadToPath: async (url, targetPath) => {
+          if (url.endsWith("/2.png")) {
+            files.set(targetPath, new Uint8Array(bytes2));
+            return;
+          }
+          files.set(targetPath, new Uint8Array(bytes3));
+          if (!injectedNewV2) {
+            injectedNewV2 = true;
+            store.upsertDocumentSnapshot(
+              {
+                id: "40000000-0000-4000-8000-000000000964",
+                spaceId: SPACE_A,
+                documentId: DOC_NEW,
+                markdownContent: md2,
+                extractedWith: "defuddle",
+                contentHash: "snap-race-v2-b",
+                syncSeq: 6,
+                syncXid: 1,
+                capturedAt: "2026-12-14T10:05:00.000Z",
+                deletedAt: null,
+              },
+              { nowIso: NOW_ISO, pinDocument: true },
+            );
+          }
+        },
+      };
+
+      const pinDownloaded = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_NEW,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        fileBackend: backendB,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-1",
+        fetchFn: async (_url, init) => {
+          const body = z
+            .object({ mediaIds: z.array(z.string()) })
+            .parse(JSON.parse(String(init?.body ?? "{}")));
+          const items = [];
+          if (body.mediaIds.includes(MEDIA_1)) {
+            items.push({
+              mediaId: MEDIA_1,
+              url: "https://media.example.com/3.png",
+              mimeType: "image/png",
+              byteSize: bytes3.byteLength,
+              width: 100,
+              height: 100,
+              contentHash: hash3,
+              expiresAt: NOW_ISO,
+            });
+          }
+          if (body.mediaIds.includes(MEDIA_2)) {
+            items.push({
+              mediaId: MEDIA_2,
+              url: "https://media.example.com/2.png",
+              mimeType: "image/png",
+              byteSize: bytes2.byteLength,
+              width: 100,
+              height: 100,
+              contentHash: hash2,
+              expiresAt: NOW_ISO,
+            });
+          }
+          return new Response(JSON.stringify({ items }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+        nowIso: NOW_ISO,
+      });
+      expect(injectedNewV2).toBe(true);
+      expect(pinDownloaded.ok).toBe(true);
+      if (pinDownloaded.ok) {
+        expect(pinDownloaded.value.offlineReady).toBe(true);
+      }
+      const media2Row = store
+        .listDocumentMedia(DOC_NEW)
+        .find((row) => row.media_id === MEDIA_2);
+      expect(media2Row?.storage_root).toBe("document");
+      expect(media2Row?.local_path).toBe(
+        `file:///document/almetia-media/${SPACE_A}/${hash2}.png`,
+      );
+    } finally {
+      store.close();
+    }
+  });
 });
