@@ -121,8 +121,8 @@ as $$
         or (
           d.id is not null
           and d.deleted_at is null
-          and (
-            not exists (
+          and case
+            when exists (
               select 1
               from public.project_items pi
               join public.agent_grant_projects gp
@@ -136,8 +136,7 @@ as $$
                 and pi.space_id = d.space_id
                 and pi.document_id = d.id
                 and pi.deleted_at is null
-            )
-            or (
+            ) then (
               (
                 allowed_reading_statuses is null
                 or d.reading_status = any(allowed_reading_statuses)
@@ -147,7 +146,8 @@ as $$
                 or d.brain_status = any(allowed_brain_statuses)
               )
             )
-          )
+            else d.reading_status <> 'discarded'
+          end
         )
       )
   )

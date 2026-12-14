@@ -1461,6 +1461,26 @@ describe("searchLibrary [control:library-search-owner-pat-scopes]", () => {
     await addItem(db, spaceId, sharedProject, {
       highlightId: directlySharedHighlight,
     });
+    const discardedPrivateParent = await insertDocument(db, spaceId, {
+      title: "Secret discarded parent doc",
+      readingStatus: "discarded",
+      brainStatus: "none",
+    });
+    await addItem(db, spaceId, privateProject, {
+      documentId: discardedPrivateParent,
+    });
+    const discardedDirectlyShared = await insertHighlight(db, spaceId, {
+      documentId: discardedPrivateParent,
+      text: "Direct shared oracleprobe discarded passage",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: discardedPrivateParent,
+      highlightId: discardedDirectlyShared,
+      content: "Direct shared oracleprobe discarded passage",
+    });
+    await addItem(db, spaceId, sharedProject, {
+      highlightId: discardedDirectlyShared,
+    });
 
     const scopeSets: readonly (readonly ApiScope[])[] = [
       ["documents:read", "highlights:read", "projects:read"],
