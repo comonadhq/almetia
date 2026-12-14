@@ -62,6 +62,7 @@ import { RawSignalScoreSchema } from "./sql-score";
 const EMBEDDING_DIMENSIONS = 1536;
 const DEFAULT_QUERY_EMBED_TIMEOUT_MS = 2_500;
 const HNSW_CHUNK_ROW_LIMIT = 800;
+const MAX_HNSW_REFILL_ROUNDS = 16;
 const NOTE_PREFIX_CHARS = 48_000;
 const NOTE_WINDOW_CHARS = 24_000;
 const NOTE_WINDOW_STEP = 22_000;
@@ -1264,6 +1265,7 @@ export function vectorCountStatement(source: LibraryVectorSource): SQL {
 function exactVectorStatement(
   source: LibraryVectorSource,
   vectorText: string,
+  entityLimit = LIBRARY_BRANCH_ENTITY_CAP,
 ): SQL {
   return sql`select ${source.branch}::text as branch, ${source.kind}::text as kind, s.entity_id as id,
       min(s.dist)::float8 as score, array[${source.matched}::text] as matched,
@@ -1277,7 +1279,7 @@ function exactVectorStatement(
     where s.dist is not null
     group by s.entity_id
     order by score asc, id asc
-    limit ${LIBRARY_BRANCH_ENTITY_CAP}`;
+    limit ${entityLimit}`;
 }
 
 export function hnswVectorStatement(
@@ -1422,6 +1424,88 @@ function hybridFtsStatement(ctx: LibrarySliceContext): SQL {
   );
 }
 
+function selectBranchRows(
+  tx: AlmetiaDb,
+  statement: SQL,
+): Effect.Effect<readonly BranchRow[], RetrievalError> {
+  return selectRows(
+    tx,
+    sql`select v.branch, v.kind, v.id::text as id, v.score, v.matched, v.chunk_id::text as chunk_id
+      from (${statement}) v`,
+    BranchRowSchema,
+  );
+}
+
+function refillHnswBranch(
+  tx: AlmetiaDb,
+  source: LibraryVectorSource,
+  vectorText: string,
+  initialRows: readonly BranchRow[],
+): Effect.Effect<readonly BranchRow[], RetrievalError> {
+  return Effect.gen(function* () {
+    const collected = [...initialRows];
+    const excludedIds = new Set<string>();
+    const validIds = new Set<string>();
+    for (const row of initialRows) {
+      excludedIds.add(row.id);
+      if (row.score !== null && Number.isFinite(row.score)) {
+        validIds.add(row.id);
+      }
+    }
+    let lastBatchCount = initialRows.length;
+    for (
+      let round = 0;
+      round < MAX_HNSW_REFILL_ROUNDS &&
+      lastBatchCount >= source.hnswRowLimit &&
+      validIds.size < LIBRARY_BRANCH_ENTITY_CAP;
+      round += 1
+    ) {
+      const remainingSource: LibraryVectorSource = {
+        ...source,
+        where: sql`(${source.where}) and not (${source.entityId} = any(${uuidArray([...excludedIds])}))`,
+      };
+      const countRows = yield* selectRows(
+        tx,
+        vectorCountStatement(remainingSource),
+        CountRowSchema,
+      );
+      const remainingVisible = countRows[0]?.cnt ?? 0;
+      if (remainingVisible === 0) break;
+      if (remainingVisible <= LIBRARY_EXACT_VECTOR_MAX) {
+        const exactRows = yield* selectBranchRows(
+          tx,
+          exactVectorStatement(
+            remainingSource,
+            vectorText,
+            LIBRARY_BRANCH_ENTITY_CAP - validIds.size,
+          ),
+        );
+        collected.push(...exactRows);
+        break;
+      }
+      const nextRows = yield* selectBranchRows(
+        tx,
+        hnswVectorStatement(remainingSource, vectorText),
+      );
+      lastBatchCount = nextRows.length;
+      if (nextRows.length === 0) break;
+      let added = 0;
+      for (const row of nextRows) {
+        collected.push(row);
+        if (!excludedIds.has(row.id)) {
+          excludedIds.add(row.id);
+          added += 1;
+        }
+        if (row.score !== null && Number.isFinite(row.score)) {
+          validIds.add(row.id);
+        }
+      }
+      if (added === 0) break;
+    }
+    return collected;
+  });
+}
+
 function loadVectorCandidates(
   tx: AlmetiaDb,
   ctx: LibrarySliceContext,
@@ -1446,26 +1530,40 @@ function loadVectorCandidates(
         sql`set local hnsw.iterative_scan = 'strict_order'`,
       );
     }
-    const rows = yield* selectRows(
+    const rows = yield* selectBranchRows(
       tx,
-      sql`select v.branch, v.kind, v.id::text as id, v.score, v.matched, v.chunk_id::text as chunk_id
-        from (${unionAll(
-          active.map((plan) =>
-            plan.visible > LIBRARY_EXACT_VECTOR_MAX
-              ? hnswVectorStatement(plan.source, vectorText)
-              : exactVectorStatement(plan.source, vectorText),
-          ),
-        )}) v`,
-      BranchRowSchema,
-    );
-    return active.flatMap((plan) =>
-      capBranchCandidates(
-        rows
-          .filter((row) => row.branch === plan.source.branch)
-          .flatMap((row) => rowCandidates(row, "vector")),
-        LIBRARY_BRANCH_ENTITY_CAP,
+      unionAll(
+        active.map((plan) =>
+          plan.visible > LIBRARY_EXACT_VECTOR_MAX
+            ? hnswVectorStatement(plan.source, vectorText)
+            : exactVectorStatement(plan.source, vectorText),
+        ),
       ),
     );
+    const candidates: LibraryEntityCandidate[] = [];
+    for (const plan of active) {
+      const initialBranchRows = rows.filter(
+        (row) => row.branch === plan.source.branch,
+      );
+      const branchRows =
+        plan.visible > LIBRARY_EXACT_VECTOR_MAX &&
+        plan.source.branch !== "doc_title" &&
+        initialBranchRows.length >= plan.source.hnswRowLimit
+          ? yield* refillHnswBranch(
+              tx,
+              plan.source,
+              vectorText,
+              initialBranchRows,
+            )
+          : initialBranchRows;
+      candidates.push(
+        ...capBranchCandidates(
+          branchRows.flatMap((row) => rowCandidates(row, "vector")),
+          LIBRARY_BRANCH_ENTITY_CAP,
+        ),
+      );
+    }
+    return candidates;
   });
 }
 

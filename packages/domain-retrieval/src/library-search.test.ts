@@ -3355,6 +3355,67 @@ describe("searchLibrary entity slots", () => {
       expect(idsOf(output, "document")).toEqual([bigDoc, ...smallDocs].sort());
     }
   });
+
+  test("returns a second distinct Document in hybrid HNSW mode when one Document has 2,001 closer chunks", async () => {
+    const skewProject = await insertProject(db, spaceId, "HNSW Skew Project");
+    const skewDoc = await insertDocument(db, spaceId, {
+      title: "Skewed Heavy Document",
+    });
+    const secondDoc = await insertDocument(db, spaceId, {
+      title: "Second Distinct Document",
+    });
+    await addItem(db, spaceId, skewProject, { documentId: skewDoc });
+    await addItem(db, spaceId, skewProject, { documentId: secondDoc });
+    await insertSnapshot(db, spaceId, skewDoc, "heavy chunked archive");
+    await insertSnapshot(db, spaceId, secondDoc, "second distinct archive");
+    const zeros = `'${ZERO_TAIL_1534}'::extensions.vector`;
+    const near = `('[1]'::extensions.vector
+      || extensions.subvector(${zeros}, 1, 1 + g % 1500)
+      || ('[' || (0.01 + g * 0.000001)::text || ']')::extensions.vector
+      || extensions.subvector(${zeros}, 1, 1533 - g % 1500))`;
+    await db.client.unsafe(
+      `insert into public.chunks (space_id, document_id, chunk_index, content, embedding)
+       select $1, $2, g, 'heavy chunk ' || g, ${near}
+       from generate_series(1, 2001) g`,
+      [spaceId, skewDoc],
+    );
+    await insertChunk(db, spaceId, {
+      documentId: secondDoc,
+      chunkIndex: 0,
+      content: "second distinct archive",
+      embedding: vector({ 0: 1, 1: 0.5 }),
+    });
+    try {
+      const ai = recordingAi("ok", vector({ 0: 1 }));
+      const baseReq: LibrarySearchRequest = {
+        userId,
+        spaceId,
+        scopes: ALL_READ,
+        query: "skewvectoronlyr3",
+        mode: "hybrid",
+        types: ["document"],
+        projectIds: [skewProject],
+        limit: 10,
+      };
+      const combined = await searchOk(db, baseReq, ai);
+      expect(combined.effectiveMode).toBe("hybrid");
+      expect(hitKeys(combined.hits)).toEqual([
+        `document:${skewDoc}`,
+        `document:${secondDoc}`,
+      ]);
+      expect(combined.nextCursor).toBeNull();
+
+      const paged = await collectPages(db, { ...baseReq, limit: 1 }, ai);
+      expect(paged).toHaveLength(2);
+      expect(hitKeys(paged[0]?.hits ?? [])).toEqual([`document:${skewDoc}`]);
+      expect(paged[0]?.nextCursor).not.toBeNull();
+      expect(hitKeys(paged[1]?.hits ?? [])).toEqual([`document:${secondDoc}`]);
+      expect(paged[1]?.nextCursor).toBeNull();
+    } finally {
+      await db.client`delete from public.documents where id in (${skewDoc}::uuid, ${secondDoc}::uuid)`;
+      await db.client`delete from public.projects where id = ${skewProject}::uuid`;
+    }
+  }, 60_000);
 });
 
 describe("searchLibrary [control:library-search-hnsw-isolation] [control:library-search-hnsw-no-window]", () => {
