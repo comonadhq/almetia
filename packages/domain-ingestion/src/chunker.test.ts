@@ -128,15 +128,24 @@ describe("chunkMarkdown", () => {
     expect(chunks.at(-1)?.anchor.charEnd).toBe(paragraph.length);
   });
 
-  test("hard-cuts a whitespace-free run longer than maxChars without breaking a surrogate pair", () => {
+  test("hard-cuts a whitespace-free run longer than maxChars with overlap and without breaking a surrogate pair", () => {
     const run = `${"a".repeat(1199)}😀${"b".repeat(1500)}`;
 
     const chunks = chunkMarkdown(run);
 
     expectValidAnchors(chunks, run);
+    expect(chunks.length).toBeGreaterThan(2);
     expect(chunks.map((chunk) => chunk.content).join("")).toContain("😀");
+    for (let index = 1; index < chunks.length; index += 1) {
+      const previous = chunks[index - 1];
+      const current = chunks[index];
+      if (previous === undefined || current === undefined) continue;
+      const overlap = previous.anchor.charEnd - current.anchor.charStart;
+      expect(overlap).toBeGreaterThan(0);
+      expect(overlap).toBeLessThanOrEqual(160);
+    }
     for (const chunk of chunks) {
-      expect(chunk.content.length).toBeLessThanOrEqual(1200);
+      expect(chunk.content.length).toBeLessThanOrEqual(1200 + 160);
       expect(
         chunk.content.includes("\ud83d") && !chunk.content.includes("😀"),
       ).toBe(false);

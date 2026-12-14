@@ -38,6 +38,11 @@ function isHighSurrogate(text: string, index: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
 }
 
+function isLowSurrogate(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 function splitOversizedRange(
   text: string,
   range: TextRange,
@@ -120,7 +125,8 @@ function overlapStart(
   previous: TextRange,
   earliestStart: number,
 ): number | null {
-  let start = Math.max(previous.start, earliestStart);
+  const rawStart = Math.max(previous.start, earliestStart);
+  let start = rawStart;
   if (
     start > previous.start &&
     !isWhitespace(text, start - 1) &&
@@ -129,7 +135,12 @@ function overlapStart(
     while (start < previous.end && !isWhitespace(text, start)) start += 1;
   }
   while (start < previous.end && isWhitespace(text, start)) start += 1;
-  return start < previous.end ? start : null;
+  if (start < previous.end) return start;
+  const fallback =
+    rawStart < previous.end && isLowSurrogate(text, rawStart)
+      ? rawStart + 1
+      : rawStart;
+  return fallback < previous.end ? fallback : null;
 }
 
 export function chunkMarkdown(
