@@ -1,4 +1,5 @@
 import {
+  extensionForMediaMime,
   type ImageCaptureProvider,
   type ImageCaptureResult,
   ImageCaptureResultSchema,
@@ -17,6 +18,9 @@ import {
   type AppGroupFileBackend,
   createNativeAppGroupBackend,
 } from "../../modules/almetia-app-group/src";
+
+import { serializeMobileSync } from "./sync-lifecycle";
+import type { ShareIntentImageFile } from "./share-intent-guard";
 
 export {
   ALMETIA_APP_GROUP_ID,
@@ -392,6 +396,8 @@ export const AppGroupImageShareItemSchema = z.strictObject({
   ...BaseShareFields,
   kind: z.literal("image"),
   mediaFileName: SafePendingMediaFileNameSchema,
+  provider: z.literal("api").optional(),
+  mediaId: z.uuid().optional(),
   mimeType: MediaMimeSchema,
   byteSize: z.number().int().min(1).max(MAX_MEDIA_BYTES),
   width: z.number().int().positive().max(65_535).nullable().optional(),
@@ -560,6 +566,237 @@ export function buildActiveProjectsSnapshot(
   });
 }
 
+export interface ImageShareBackend extends AppGroupFileBackend {
+  readonly writeBinaryFile: (
+    path: string,
+    bytes: Uint8Array,
+  ) => void | Promise<void>;
+  readonly readBinaryFile?: (path: string) => Promise<Uint8Array | null>;
+}
+
+interface ShareDirectory {
+  readonly exists: boolean;
+  create(options: { intermediates: true; idempotent: true }): void;
+  delete(): void;
+  list(): readonly { readonly name: string }[];
+}
+
+interface ShareFile {
+  readonly exists: boolean;
+  readonly parentDirectory: ShareDirectory;
+  write(data: string | Uint8Array): Promise<void>;
+  move(target: ShareFile, options: { overwrite: true }): Promise<void>;
+  text(): Promise<string>;
+  base64(): Promise<string>;
+  bytes(): Promise<Uint8Array>;
+  delete(): void;
+}
+
+interface ShareFileSystem {
+  readonly Directory: new (
+    root: ShareDirectory,
+    path: string,
+  ) => ShareDirectory;
+  readonly File: new (root: ShareDirectory, path: string) => ShareFile;
+  readonly Paths: { readonly document: ShareDirectory };
+}
+
+function documentShareBackend(): ImageShareBackend {
+  const {
+    Directory,
+    File,
+    Paths,
+  }: ShareFileSystem = require("expo-file-system");
+  const root = new Directory(Paths.document, "share-staging");
+  const file = (path: string) => new File(root, path);
+  async function write(path: string, data: Uint8Array | string) {
+    const destination = file(path);
+    destination.parentDirectory.create({
+      intermediates: true,
+      idempotent: true,
+    });
+    const temp = file(path + ".tmp");
+    try {
+      await temp.write(data);
+      await temp.move(destination, { overwrite: true });
+    } catch (error) {
+      if (temp.exists) temp.delete();
+      throw error;
+    }
+  }
+  return {
+    writeBinaryFile: write,
+    async writeFileAtomic(path, data) {
+      await write(path, data);
+      return true;
+    },
+    async readFile(path) {
+      const source = file(path);
+      return source.exists ? source.text() : null;
+    },
+    async readFileBase64(path) {
+      const source = file(path);
+      return source.exists ? source.base64() : null;
+    },
+    async readBinaryFile(path) {
+      const source = file(path);
+      return source.exists ? source.bytes() : null;
+    },
+    async listFiles(path) {
+      const dir = new Directory(root, path);
+      return dir.exists ? dir.list().map((entry) => entry.name) : [];
+    },
+    async deleteFile(path) {
+      const entry = file(path);
+      if (entry.exists) entry.delete();
+      return true;
+    },
+    async moveFileAtomic(from, to) {
+      const source = file(from);
+      if (source.exists === false) return false;
+      const target = file(to);
+      target.parentDirectory.create({ intermediates: true, idempotent: true });
+      await source.move(target, { overwrite: true });
+      return true;
+    },
+    async wipeQueue() {
+      if (root.exists) root.delete();
+      return true;
+    },
+  };
+}
+
+function resolveImageShareBackend(): ImageShareBackend | undefined {
+  if (Reflect.has(globalThis, "expo") === false) return undefined;
+  return documentShareBackend();
+}
+
+const ShareImageMetadataSchema = AppGroupImageShareItemSchema.pick({
+  width: true,
+  height: true,
+  mimeType: true,
+}).extend({
+  size: AppGroupImageShareItemSchema.shape.byteSize.nullish(),
+});
+
+export async function readShareImage(
+  file: ShareIntentImageFile,
+  read: (uri: string) => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  const { width, height, size } = file;
+  const metadata = ShareImageMetadataSchema.safeParse({
+    width,
+    height,
+    size,
+    mimeType: file.mimeType.trim().toLowerCase(),
+  });
+  if (metadata.success === false) {
+    throw new Error(
+      "Invalid image format, size or dimensions. Choose an image up to 10 MiB.",
+    );
+  }
+  const path = file.path.trim();
+  if (/^(?:\/|file:\/\/|content:\/\/)/i.test(path) === false)
+    throw new Error("Select a local image and share the image again.");
+  let bytes: Uint8Array;
+  try {
+    bytes = await read(path.startsWith("/") ? "file://" + path : path);
+  } catch {
+    throw new Error("Cannot read the selected file. Share the image again.");
+  }
+  const inspected = inspectImageBytes(bytes);
+  if (inspected.ok === false)
+    throw new Error("Invalid image: " + inspected.message);
+  if (
+    metadata.data.mimeType !== inspected.mimeType ||
+    (size != null && size !== inspected.byteSize) ||
+    (width != null && width !== inspected.width) ||
+    (height != null && height !== inspected.height)
+  ) {
+    throw new Error(
+      "Image metadata does not match the file. Share the image again.",
+    );
+  }
+  return bytes;
+}
+
+async function readStagedBytes(
+  backend: AppGroupFileBackend & Pick<ImageShareBackend, "readBinaryFile">,
+  path: string,
+) {
+  if (backend.readBinaryFile) return backend.readBinaryFile(path);
+  const encoded = await backend.readFileBase64(path);
+  return encoded === null ? null : decodeBase64ToBytes(encoded);
+}
+
+export async function stageImageShare(options: {
+  readonly backend: ImageShareBackend;
+  readonly captureId: string;
+  readonly spaceId: string;
+  readonly createdAt: string;
+  readonly bytes: Uint8Array;
+  readonly projectId?: string | null;
+  readonly title?: string | null;
+  readonly caption?: string | null;
+  readonly isAuthorized?: () => boolean;
+}): Promise<
+  | { readonly status: "staged" }
+  | { readonly status: "invalid_media"; readonly reason: string }
+> {
+  const { backend, bytes, captureId, spaceId } = options;
+  const inspected = inspectImageBytes(bytes);
+  if (inspected.ok === false)
+    return { status: "invalid_media", reason: inspected.message };
+  const item = AppGroupImageShareItemSchema.parse({
+    version: 1,
+    kind: "image",
+    provider: "api",
+    captureId,
+    spaceId,
+    createdAt: options.createdAt,
+    mediaFileName: captureId + "." + extensionForMediaMime(inspected.mimeType),
+    mimeType: inspected.mimeType,
+    width: inspected.width,
+    height: inspected.height,
+    byteSize: inspected.byteSize,
+    projectId: options.projectId,
+    title: options.title?.trim().slice(0, 500),
+    caption: options.caption?.trim().slice(0, 20000),
+  });
+  const existing = await backend.readFile(
+    PENDING_CAPTURES_DIR + "/" + captureId + ".json",
+  );
+  if (existing !== null) {
+    const parsed = parseAppGroupCapture(existing);
+    if (
+      parsed.ok &&
+      parsed.item.kind === "image" &&
+      parsed.item.spaceId === spaceId &&
+      parsed.item.captureId === captureId
+    )
+      return { status: "staged" };
+    throw new Error("The pending image belongs to another capture.");
+  }
+  const path = PENDING_MEDIA_DIR + "/" + item.mediaFileName;
+  try {
+    await backend.writeBinaryFile(path, bytes);
+    const saved = await readStagedBytes(backend, path);
+    if (
+      saved === null ||
+      saved.length !== bytes.length ||
+      saved.some((byte, index) => byte !== bytes[index])
+    )
+      throw new Error("Could not verify the staged image.");
+    if (options.isAuthorized?.() === false)
+      throw new Error("The active Space changed.");
+    await writePendingCaptureAtomic(backend, item);
+    return { status: "staged" };
+  } catch (error) {
+    await backend.deleteFile(path);
+    throw error;
+  }
+}
+
 let defaultAppGroupBackendOverride: AppGroupFileBackend | null | undefined;
 
 export function setDefaultAppGroupBackendForTests(
@@ -577,7 +814,11 @@ export function resolveAppGroupBackend(
   if (defaultAppGroupBackendOverride !== undefined) {
     return defaultAppGroupBackendOverride;
   }
-  return createNativeAppGroupBackend(ALMETIA_APP_GROUP_ID);
+  return (
+    createNativeAppGroupBackend(ALMETIA_APP_GROUP_ID) ??
+    resolveImageShareBackend() ??
+    null
+  );
 }
 
 export interface SyncProjectsSnapshotOptions {
@@ -1011,6 +1252,9 @@ export async function drainAppGroupShareQueue(
 }
 
 export interface UploadImageCaptureOptions {
+  readonly mediaId?: string;
+  readonly onFinalized?: (mediaId: string) => Promise<void>;
+  readonly expectedSpaceId?: string;
   readonly apiBaseUrl: string;
   readonly authToken: string;
   readonly provider: ImageCaptureProvider;
@@ -1097,86 +1341,98 @@ export async function uploadImageCapture(
   };
 
   try {
-    const reserveResp = await fetchFn(`${base}/v1/media/uploads`, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({
-        mimeType: inspected.mimeType,
-        byteSize: inspected.byteSize,
-        origin: "share",
-      }),
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
-    if (options.signal?.aborted) {
-      return { status: "aborted" };
-    }
-    if (!reserveResp.ok) {
-      return classifyApiHttpFailure(
-        reserveResp.status,
-        await readErrorMessage(reserveResp),
+    let mediaId = options.mediaId;
+    if (mediaId === undefined) {
+      const reserveResp = await fetchFn(`${base}/v1/media/uploads`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          mimeType: inspected.mimeType,
+          byteSize: inspected.byteSize,
+          origin: "share",
+        }),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      if (options.signal?.aborted) {
+        return { status: "aborted" };
+      }
+      if (!reserveResp.ok) {
+        return classifyApiHttpFailure(
+          reserveResp.status,
+          await readErrorMessage(reserveResp),
+        );
+      }
+      const reservedParsed = MediaCreateUploadResultSchema.safeParse(
+        await reserveResp.json(),
       );
-    }
-    const reservedParsed = MediaCreateUploadResultSchema.safeParse(
-      await reserveResp.json(),
-    );
-    if (!reservedParsed.success) {
-      return {
-        status: "transient_failure",
-        reason: "Invalid media upload reservation response",
-      };
-    }
+      if (!reservedParsed.success) {
+        return {
+          status: "transient_failure",
+          reason: "Invalid media upload reservation response",
+        };
+      }
 
-    const uploadCopy = new Uint8Array(options.bytes.byteLength);
-    uploadCopy.set(options.bytes);
-    const putResp = await fetchFn(reservedParsed.data.uploadUrl, {
-      method: "PUT",
-      headers: { "Content-Type": inspected.mimeType },
-      body: uploadCopy.buffer,
-      credentials: "omit",
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
-    if (options.signal?.aborted) {
-      return { status: "aborted" };
-    }
-    if (!putResp.ok) {
-      return {
-        status: "transient_failure",
-        reason: `Storage upload failed (${putResp.status})`,
-      };
-    }
+      const uploadCopy = new Uint8Array(options.bytes.byteLength);
+      uploadCopy.set(options.bytes);
+      const putResp = await fetchFn(reservedParsed.data.uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": inspected.mimeType },
+        body: uploadCopy.buffer,
+        credentials: "omit",
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      if (options.signal?.aborted) {
+        return { status: "aborted" };
+      }
+      if (!putResp.ok) {
+        return {
+          status: "transient_failure",
+          reason: `Storage upload failed (${putResp.status})`,
+        };
+      }
 
-    const expectedSha256 = await computeOptionalSha256Hex(options.bytes);
-    if (options.signal?.aborted) {
-      return { status: "aborted" };
-    }
-    const finalizeResp = await fetchFn(`${base}/v1/media/finalize`, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({
-        mediaId: reservedParsed.data.mediaId,
-        ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
-      }),
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
-    if (options.signal?.aborted) {
-      return { status: "aborted" };
-    }
-    if (!finalizeResp.ok) {
-      return classifyApiHttpFailure(
-        finalizeResp.status,
-        await readErrorMessage(finalizeResp),
+      const expectedSha256 = await computeOptionalSha256Hex(options.bytes);
+      if (options.signal?.aborted) {
+        return { status: "aborted" };
+      }
+      const finalizeResp = await fetchFn(`${base}/v1/media/finalize`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          mediaId: reservedParsed.data.mediaId,
+          ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+        }),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      if (options.signal?.aborted) {
+        return { status: "aborted" };
+      }
+      if (!finalizeResp.ok) {
+        return classifyApiHttpFailure(
+          finalizeResp.status,
+          await readErrorMessage(finalizeResp),
+        );
+      }
+      const finalizedParsed = MediaFinalizeResultSchema.safeParse(
+        await finalizeResp.json(),
       );
-    }
-    const finalizedParsed = MediaFinalizeResultSchema.safeParse(
-      await finalizeResp.json(),
-    );
-    if (!finalizedParsed.success) {
-      return {
-        status: "transient_failure",
-        reason: "Invalid media finalize response",
-      };
-    }
+      if (!finalizedParsed.success) {
+        return {
+          status: "transient_failure",
+          reason: "Invalid media finalize response",
+        };
+      }
 
+      if (
+        options.expectedSpaceId !== undefined &&
+        finalizedParsed.data.media.spaceId !== options.expectedSpaceId
+      ) {
+        return { status: "aborted" };
+      }
+      mediaId = finalizedParsed.data.media.id;
+      await options.onFinalized?.(mediaId);
+    }
+    if (options.signal?.aborted) return { status: "aborted" };
     const trimmedTitle = options.title?.trim() ?? "";
     const trimmedCaption = options.caption?.trim() ?? "";
     const captureResp = await fetchFn(`${base}/v1/captures/image`, {
@@ -1184,7 +1440,7 @@ export async function uploadImageCapture(
       headers: authHeaders,
       body: JSON.stringify({
         provider: options.provider,
-        mediaId: finalizedParsed.data.media.id,
+        mediaId,
         ...(trimmedTitle.length > 0
           ? { title: trimmedTitle.slice(0, 500) }
           : {}),
@@ -1231,6 +1487,7 @@ export async function uploadImageCapture(
 }
 
 export interface DrainPendingImageSharesOptions {
+  readonly captureId?: string;
   readonly authorizedSpaceId: string;
   readonly apiBaseUrl: string;
   readonly authToken: string;
@@ -1281,6 +1538,75 @@ export interface ImageShareDrainResult {
   readonly items: readonly DrainImageShareItemResult[];
 }
 
+function receiptPath(spaceId: string, captureId: string) {
+  return (
+    "receipts/" +
+    z.uuid().parse(spaceId) +
+    "-" +
+    z.uuid().parse(captureId) +
+    ".json"
+  );
+}
+
+export async function submitImageShare(
+  options: UploadImageCaptureOptions & {
+    readonly spaceId: string;
+    readonly createdAt: string;
+    readonly backend?: ImageShareBackend;
+    readonly verifyAuthorizedSpace: () => string | null;
+  },
+): Promise<UploadImageCaptureOutcome | { readonly status: "queued" }> {
+  return serializeMobileSync(async () => {
+    if (options.verifyAuthorizedSpace() !== options.spaceId)
+      return { status: "aborted" };
+    const backend = options.backend ?? resolveImageShareBackend();
+    if (backend === undefined) return uploadImageCapture(options);
+    const captureId = options.idempotencyKey;
+    const path = receiptPath(options.spaceId, captureId);
+    const receipt = await backend.readFile(path);
+    if (receipt !== null)
+      return {
+        status: "uploaded",
+        result: ImageCaptureResultSchema.parse(JSON.parse(receipt)),
+      };
+    const staged = await stageImageShare({
+      ...options,
+      backend,
+      captureId,
+      isAuthorized: () => options.verifyAuthorizedSpace() === options.spaceId,
+    });
+    if (staged.status === "invalid_media") return staged;
+    const result = await drainPendingImageShares({
+      ...options,
+      backend,
+      captureId,
+      authorizedSpaceId: options.spaceId,
+    });
+    if (result.aborted) return { status: "aborted" };
+    const saved = await backend.readFile(path);
+    if (saved !== null)
+      return {
+        status: "uploaded",
+        result: ImageCaptureResultSchema.parse(JSON.parse(saved)),
+      };
+    const first = result.items[0];
+    if (first?.status === "deferred") {
+      if (result.requiresSignIn)
+        return { status: "auth_required", reason: first.reason };
+      if (result.billingRequired)
+        return { status: "billing_required", reason: first.reason };
+      return { status: "queued" };
+    }
+    return {
+      status: "permanent_failure",
+      reason:
+        first?.status === "quarantined"
+          ? first.reason
+          : "Could not save the image in this Space.",
+    };
+  });
+}
+
 export async function drainPendingImageShares(
   options: DrainPendingImageSharesOptions,
 ): Promise<ImageShareDrainResult> {
@@ -1300,7 +1626,12 @@ export async function drainPendingImageShares(
 
   const allFiles = await backend.listFiles(PENDING_CAPTURES_DIR);
   const eligibleFiles = [...allFiles]
-    .filter((fileName) => isEligibleCaptureFileName(fileName))
+    .filter(
+      (fileName) =>
+        isEligibleCaptureFileName(fileName) &&
+        (options.captureId === undefined ||
+          fileName === options.captureId + ".json"),
+    )
     .sort((left, right) => left.localeCompare(right));
 
   if (eligibleFiles.length === 0) {
@@ -1413,8 +1744,8 @@ export async function drainPendingImageShares(
     }
 
     const mediaPath = `${PENDING_MEDIA_DIR}/${item.mediaFileName}`;
-    const rawBase64 = await backend.readFileBase64(mediaPath);
-    if (rawBase64 === null) {
+    const bytes = await readStagedBytes(backend, mediaPath);
+    if (bytes === null) {
       const stillPending = await backend.readFile(pendingPath);
       if (stillPending === null) {
         items.push({ status: "already_acked", fileName });
@@ -1424,6 +1755,7 @@ export async function drainPendingImageShares(
           `${QUARANTINE_DIR}/${fileName}`,
         );
         if (moved) {
+          await backend.deleteFile(mediaPath);
           quarantinedCount += 1;
           items.push({
             status: "quarantined",
@@ -1437,36 +1769,33 @@ export async function drainPendingImageShares(
       continue;
     }
 
-    const bytes = decodeBase64ToBytes(rawBase64);
-    if (bytes === null) {
-      const moved = await backend.moveFileAtomic(
-        pendingPath,
-        `${QUARANTINE_DIR}/${fileName}`,
-      );
-      if (moved) {
-        await backend.deleteFile(mediaPath);
-        quarantinedCount += 1;
-        items.push({
-          status: "quarantined",
-          fileName,
-          reason: "corrupt_media_encoding",
-        });
-      } else {
-        items.push({ status: "already_acked", fileName });
-      }
-      continue;
+    if (isAuthorized() === false) {
+      aborted = true;
+      items.push({ status: "aborted", fileName });
+      break;
     }
 
     const uploaded = await uploadImageCapture({
       apiBaseUrl: options.apiBaseUrl,
       authToken: options.authToken,
-      provider: "ios_share",
+      provider: item.provider ?? "ios_share",
+      expectedSpaceId: item.spaceId,
+      ...(item.mediaId === undefined ? {} : { mediaId: item.mediaId }),
+      async onFinalized(mediaId) {
+        if (isAuthorized() === false)
+          throw new Error("The active Space changed.");
+        await writePendingCaptureAtomic(backend, { ...item, mediaId });
+      },
       bytes,
       idempotencyKey: item.captureId,
       ...(item.title !== undefined ? { title: item.title } : {}),
       ...(item.caption !== undefined ? { caption: item.caption } : {}),
       ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
-      ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+      async fetchFn(url, init) {
+        if (isAuthorized() === false)
+          throw new Error("The active Space changed.");
+        return (options.fetchFn ?? fetch)(url, init);
+      },
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
 
@@ -1476,6 +1805,14 @@ export async function drainPendingImageShares(
           aborted = true;
           items.push({ status: "aborted", fileName });
           break;
+        }
+        if (item.provider === "api") {
+          const saved = await backend.writeFileAtomic(
+            receiptPath(item.spaceId, item.captureId),
+            JSON.stringify(uploaded.result),
+          );
+          if (saved === false)
+            throw new Error("Could not store the image capture receipt.");
         }
         const deletedPending = await backend.deleteFile(pendingPath);
         if (!deletedPending) {
@@ -1755,6 +2092,7 @@ export function createInMemoryAppGroupBackend(): InMemoryAppGroupBackend {
         if (
           key.startsWith(`${PENDING_CAPTURES_DIR}/`) ||
           key.startsWith(`${PENDING_MEDIA_DIR}/`) ||
+          key.startsWith("receipts/") ||
           key.startsWith(`${QUARANTINE_DIR}/`)
         ) {
           files.delete(key);
@@ -1764,6 +2102,7 @@ export function createInMemoryAppGroupBackend(): InMemoryAppGroupBackend {
         if (
           key.startsWith(`${PENDING_CAPTURES_DIR}/`) ||
           key.startsWith(`${PENDING_MEDIA_DIR}/`) ||
+          key.startsWith("receipts/") ||
           key.startsWith(`${QUARANTINE_DIR}/`)
         ) {
           binaryFiles.delete(key);

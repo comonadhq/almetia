@@ -32,6 +32,8 @@ import {
   writePendingCaptureAtomic,
 } from "./share-queue";
 
+import * as queue from "./share-queue";
+
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const SPACE_B = "22222222-2222-4222-8222-222222222222";
 const PROJECT_ACTIVE_1 = "33333333-3333-4333-8333-333333333331";
@@ -982,7 +984,7 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     ).toBeNull();
   });
 
-  test("keeps staged media intact and defers cleanup when deleting the pending capture record returns false after server ack", async () => {
+  test("[criterion:CAP-2] [control:finalized-ack-restart] keeps staged media intact and defers cleanup when deleting the pending capture record returns false after server ack", async () => {
     const u32BE = (n: number): number[] => [
       (n >>> 24) & 0xff,
       (n >>> 16) & 0xff,
@@ -1049,7 +1051,9 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
       },
     };
 
+    const effects: string[] = [];
     const okFetch = async (input: string | URL | Request) => {
+      effects.push(String(input));
       const url = String(input);
       if (url.endsWith("/v1/media/uploads")) {
         return new Response(
@@ -1131,6 +1135,13 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
       backend: flakyBackend,
       fetchFn: okFetch,
     });
+    expect(effects).toEqual([
+      "https://api.almetia.test/v1/media/uploads",
+      "https://storage.almetia.test/put/flaky-1",
+      "https://api.almetia.test/v1/media/finalize",
+      "https://api.almetia.test/v1/captures/image",
+      "https://api.almetia.test/v1/captures/image",
+    ]);
     expect(retryDrain.uploadedCount).toBe(1);
     expect(retryDrain.quarantinedCount).toBe(0);
     expect(
@@ -1399,4 +1410,86 @@ print("reader-scroll-restore: 5 scenarios passed")
     ).not.toBeNull();
     store.close();
   });
+});
+
+const sharedFile = {
+  path: "content://photos/42",
+  fileName: "photo.gif",
+  mimeType: "image/gif",
+  width: 2,
+  height: 2,
+};
+const imageBytes = Uint8Array.from([
+  71, 73, 70, 56, 57, 97, 2, 0, 2, 0, 128, 0, 0, 0, 0, 0, 255, 255, 255, 44, 0,
+  0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 132, 81, 0, 59,
+]);
+const captureId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee44";
+test("[criterion:CAP-3] [control:android-byte-limit] accepts 10,485,760 bytes and rejects oversized, empty, corrupt or revoked sources", async () => {
+  const bytes = new Uint8Array(10_485_760);
+  bytes.set(imageBytes);
+  expect(
+    (await queue.readShareImage(sharedFile, async () => bytes)).byteLength,
+  ).toBe(10_485_760);
+  const oversized = new Uint8Array(10_485_761);
+  oversized.set(imageBytes);
+  for (const invalid of [
+    new Uint8Array(0),
+    oversized,
+    new Uint8Array([1, 2, 3]),
+  ]) {
+    await expect(
+      queue.readShareImage(sharedFile, async () => invalid),
+    ).rejects.toThrow(/image/i);
+  }
+  for (const invalid of [
+    { width: 0 },
+    { height: -1 },
+    { width: NaN },
+    { height: Infinity },
+    { mimeType: "image/png" },
+    { mimeType: "image/heic" },
+    { size: 10_485_761 },
+    { size: 0 },
+  ]) {
+    await expect(
+      queue.readShareImage(
+        { ...sharedFile, ...invalid },
+        async () => imageBytes,
+      ),
+    ).rejects.toThrow(/image/i);
+  }
+  await expect(
+    queue.readShareImage(sharedFile, async () => {
+      throw new Error("revoked");
+    }),
+  ).rejects.toThrow(/share the image again/i);
+});
+
+test("[criterion:CAP-2] [control:android-write-order] commits verified bytes before publishing the queue entry and rejects partial writes", async () => {
+  const backend = createInMemoryAppGroupBackend();
+  const input = {
+    backend,
+    captureId,
+    spaceId: SPACE_A,
+    bytes: imageBytes.slice(),
+    createdAt: "2026-12-14T10:00:00.000Z",
+  };
+  await expect(
+    queue.stageImageShare({
+      ...input,
+      backend: {
+        ...backend,
+        writeBinaryFile(path, bytes) {
+          backend.writeBinaryFile(path, bytes.slice(1));
+        },
+      },
+    }),
+  ).rejects.toThrow(/staged/i);
+  expect(await countPendingAppGroupCaptures(backend)).toBe(0);
+  await queue.stageImageShare(input);
+  input.bytes.fill(0);
+  expect(await countPendingAppGroupCaptures(backend)).toBe(1);
+  expect(
+    backend.binaryFiles.get(PENDING_MEDIA_DIR + "/" + captureId + ".gif"),
+  ).toEqual(imageBytes);
 });

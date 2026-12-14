@@ -1,8 +1,18 @@
 import { createClientOpId } from "@almetia/sqlite-sync";
+import * as Crypto from "expo-crypto";
+import Storage from "expo-sqlite/kv-store";
 import { File } from "expo-file-system";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useShareIntentContext } from "expo-share-intent";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useReducer,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Image,
   Pressable,
@@ -15,10 +25,27 @@ import {
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { DEFAULT_MOBILE_API_URL, getMobileSession } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { isTrustedOfflineCache } from "@/lib/mobile-space-view";
+import {
+  resolveAuthorizedMobileSpaceId,
+  subscribeMobileSpaceView,
+} from "@/lib/mobile-space-view";
+import {
+  describeReadingState,
+  type ReadingStatusState,
+} from "@/lib/reading-states";
+import { readShareImage } from "@/lib/share-queue";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 import {
   type SaveSharedContentResult,
-  type SharedContentPayload,
+  canRetryCapture,
+  canResumeShareDraft,
+  type ShareCaptureEvent,
+  retryCaptureEvent,
+  takeInboxNotice,
+  waitForCaptureDocument,
   saveSharedContent,
 } from "@/lib/share-capture";
 import { classifySharedText } from "@/lib/share-classify";
@@ -27,6 +54,7 @@ import {
   createShareIntentGuard,
   extractSharedIntentDraft,
   type ShareIntentImageFile,
+  type ShareKeyStore,
 } from "@/lib/share-intent-guard";
 import { useMobileTheme } from "@/theme/theme-context";
 
@@ -35,19 +63,35 @@ interface ProjectChoice {
   readonly name: string;
 }
 
+const storage: ShareKeyStore = {
+  get: (key) => Storage.getItemSync("share:" + key) ?? undefined,
+  set: (key, value) => Storage.setItemSync("share:" + key, value),
+};
+
+interface ShareReceipt {
+  readonly spaceId: string;
+  readonly key: string;
+  readonly eventId?: string;
+  readonly documentId?: string;
+  readonly canRead: boolean;
+  readonly resolvedToInbox: boolean;
+}
+
 interface ShareStatusBanner {
-  readonly tone: "success" | "error";
+  readonly state: ReadingStatusState;
   readonly text: string;
+  readonly receipt?: ShareReceipt;
 }
 
 interface ScopedShareStatusBanner extends ShareStatusBanner {
   readonly fingerprint: string | null;
+  readonly spaceId: string | null;
 }
 
 type SubmittedShareDraft =
   | {
       readonly kind: "image";
-      readonly imagePath: string;
+      readonly file: ShareIntentImageFile;
       readonly bytes: Uint8Array | null;
       readonly title: string;
       readonly caption: string;
@@ -67,45 +111,45 @@ function normalizeLocalFileUri(rawPath: string): string {
   return trimmed.startsWith("/") ? `file://${trimmed}` : trimmed;
 }
 
-function readTrustedActiveProjects(
-  sessionUserId: string | null,
-): readonly ProjectChoice[] {
-  if (sessionUserId === null) {
-    return [];
-  }
-  const store = getMobileSpaceStore();
-  if (!isTrustedOfflineCache(store, sessionUserId)) {
-    return [];
-  }
-  return store
-    .listProjects()
-    .filter((project) => project.status === "active")
-    .map((project) => ({ id: project.id, name: project.name.trim() }))
-    .filter((project) => project.name.length > 0);
+function authorizedSpace(userId: string | null) {
+  return resolveAuthorizedMobileSpaceId({
+    sessionUserId: userId,
+    getStore: getMobileSpaceStore,
+  });
 }
 
-function formatSaveOutcome(result: SaveSharedContentResult): ShareStatusBanner {
+function formatSaveOutcome(
+  result: SaveSharedContentResult,
+  key: string,
+  spaceId: string,
+): ShareStatusBanner {
   switch (result.mode) {
     case "uploaded":
-      return { tone: "success", text: `Saved ${result.label}` };
-    case "queued_offline":
-      return { tone: "success", text: `Queued offline: ${result.label}` };
+    case "queued_offline": {
+      const uploaded = result.mode === "uploaded";
+      const canRead = result.contentKind !== "passage";
+      const receipt: ShareReceipt = {
+        key,
+        spaceId,
+        canRead,
+        ...(uploaded && result.captureEventId
+          ? { eventId: result.captureEventId }
+          : {}),
+        ...(uploaded && canRead && result.entityId
+          ? { documentId: result.entityId }
+          : {}),
+        resolvedToInbox: uploaded && result.resolvedToInbox === true,
+      };
+      return uploaded
+        ? { state: "synced", text: "Saved " + result.label, receipt }
+        : { state: "queued", text: "Saved offline. Waiting to sync.", receipt };
+    }
     case "sign_in_required":
-      return { tone: "error", text: `Sign in to save: ${result.reason}` };
     case "billing_required":
-      return {
-        tone: "error",
-        text: `Subscription required: ${result.reason}`,
-      };
     case "space_switch_required":
-      return { tone: "error", text: result.reason };
     case "failed_retryable":
-      return {
-        tone: "error",
-        text: `Could not upload right now: ${result.reason}`,
-      };
     case "failed_terminal":
-      return { tone: "error", text: `Failed to save: ${result.reason}` };
+      return { state: "failed", text: result.reason };
     default: {
       const exhaustive: never = result;
       return exhaustive;
@@ -113,15 +157,274 @@ function formatSaveOutcome(result: SaveSharedContentResult): ShareStatusBanner {
   }
 }
 
-function classifySubmitOutcome(
-  result: SaveSharedContentResult,
-): "succeeded" | "failed_retryable" | "failed_terminal" {
-  if (result.mode === "uploaded" || result.mode === "queued_offline") {
-    return "succeeded";
+function CaptureBanner({ state, text }: ShareStatusBanner) {
+  const { scheme } = useMobileTheme();
+  const description = describeReadingState(state, { scheme, detail: text });
+  return (
+    <Text
+      accessibilityRole={description.accessibilityRole}
+      accessibilityLiveRegion={description.accessibilityLiveRegion}
+      style={[
+        styles.status,
+        {
+          color: description.textColor,
+          backgroundColor: description.backgroundColor,
+        },
+      ]}
+    >
+      {description.defaultMessage}
+    </Text>
+  );
+}
+
+function CaptureAction({
+  label,
+  onPress,
+  disabled = false,
+}: {
+  readonly label: string;
+  readonly onPress: () => void;
+  readonly disabled?: boolean;
+}) {
+  const { tokens } = useMobileTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={onPress}
+      style={[
+        styles.chip,
+        { borderColor: tokens.colors.border, borderRadius: tokens.radii.small },
+      ]}
+    >
+      <Text
+        style={[
+          styles.buttonText,
+          { color: disabled ? tokens.colors.textMuted : tokens.colors.accent },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function CaptureRetry({
+  event,
+  userId,
+}: {
+  readonly event: ShareCaptureEvent & {
+    readonly created_at: string;
+    readonly error_message: string | null;
+  };
+  readonly userId: string;
+}) {
+  const [message, setMessage] = useState<ShareStatusBanner | null>(null);
+  const busy = useRef(false);
+  const allowed = canRetryCapture(event);
+  const when = new Date(event.created_at).toLocaleString();
+  async function retry() {
+    if (busy.current || allowed === false) return;
+    busy.current = true;
+    setMessage({ state: "loading", text: "Retrying capture..." });
+    try {
+      const session = await getMobileSession();
+      if (
+        session?.user.id !== userId ||
+        authorizedSpace(userId) !== event.space_id
+      )
+        return;
+      const updated = await retryCaptureEvent(event, {
+        spaceId: event.space_id,
+        authToken: session.access_token,
+        apiBaseUrl: DEFAULT_MOBILE_API_URL,
+      });
+      if (updated === null || authorizedSpace(userId) !== event.space_id)
+        return;
+      setMessage({ state: "queued", text: "Retry submitted." });
+      await syncActiveMobileSpace({ expectedUserId: userId });
+    } catch (error) {
+      setMessage({
+        state: "failed",
+        text:
+          error instanceof Error
+            ? error.message
+            : "Could not retry this capture.",
+      });
+    } finally {
+      busy.current = false;
+    }
   }
-  return result.mode === "failed_terminal"
-    ? "failed_terminal"
-    : "failed_retryable";
+  return (
+    <View style={styles.destinationGroup}>
+      <CaptureBanner
+        {...(message ?? {
+          state: "failed",
+          text:
+            "Capture from " +
+            when +
+            ". " +
+            (allowed
+              ? (event.error_message ?? "Capture failed.")
+              : "Capture failed. No retries remain."),
+        })}
+      />
+      <CaptureAction
+        label="Retry capture"
+        disabled={
+          allowed === false ||
+          message?.state === "loading" ||
+          message?.state === "queued"
+        }
+        onPress={() => void retry()}
+      />
+    </View>
+  );
+}
+
+function ReadNow({
+  receipt,
+  userId,
+}: {
+  readonly receipt: ShareReceipt;
+  readonly userId: string;
+}) {
+  const router = useRouter();
+  const [state, setState] = useState<"idle" | "waiting" | "timeout">("idle");
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  async function open() {
+    if (pending.current !== null || authorizedSpace(userId) !== receipt.spaceId)
+      return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setState("waiting");
+    let refresh: Promise<unknown> | null = null;
+    let attempts = 0;
+    const id = await waitForCaptureDocument({
+      documentId: receipt.documentId ?? null,
+      signal: controller.signal,
+      poll() {
+        if (authorizedSpace(userId) !== receipt.spaceId) {
+          controller.abort();
+          return null;
+        }
+        const row = getMobileSpaceStore()
+          .listCaptureEvents()
+          .find(
+            (entry) =>
+              entry.space_id === receipt.spaceId &&
+              entry.idempotency_key === receipt.key &&
+              (receipt.eventId === undefined || entry.id === receipt.eventId),
+          );
+        if (row?.result_document_id) return row.result_document_id;
+        if (attempts++ % 4 === 0 && refresh === null) {
+          refresh = syncActiveMobileSpace({ expectedUserId: userId })
+            .catch(() => {
+              if (pending.current === controller) {
+                controller.abort();
+                pending.current = null;
+                setState("timeout");
+              }
+            })
+            .finally(() => {
+              refresh = null;
+            });
+        }
+        return null;
+      },
+    });
+    if (
+      controller.signal.aborted ||
+      authorizedSpace(userId) !== receipt.spaceId
+    )
+      return;
+    pending.current = null;
+    controller.abort();
+    if (id === null) {
+      setState("timeout");
+      return;
+    }
+    router.replace(`/document/${id}`);
+  }
+  if (state === "waiting")
+    return (
+      <View style={styles.destinationGroup}>
+        <CaptureBanner state="loading" text="Waiting for the Document..." />
+        <CaptureAction
+          label="Cancel wait"
+          onPress={() => {
+            pending.current?.abort();
+            pending.current = null;
+            setState("idle");
+          }}
+        />
+      </View>
+    );
+  return (
+    <View style={styles.destinationGroup}>
+      {state === "timeout" ? (
+        <CaptureBanner
+          state="queued"
+          text="Still processing. Check Inbox later."
+        />
+      ) : null}
+      <CaptureAction label="Read now" onPress={() => void open()} />
+    </View>
+  );
+}
+
+function CaptureUpdates({
+  userId,
+  spaceId,
+  receipt,
+}: {
+  readonly userId: string;
+  readonly spaceId: string;
+  readonly receipt: ShareReceipt | undefined;
+}) {
+  const [revision, refresh] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => subscribeMobileSpaceView(refresh), []);
+  const events = useMemo(() => {
+    void revision;
+    return authorizedSpace(userId) === spaceId
+      ? getMobileSpaceStore()
+          .listCaptureEvents()
+          .filter((event) => event.space_id === spaceId)
+      : [];
+  }, [revision, spaceId, userId]);
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const candidates =
+      receipt?.eventId && receipt.resolvedToInbox
+        ? [{ id: receipt.eventId, resolved_to_inbox: 1 }, ...events]
+        : events;
+    for (const event of candidates) {
+      const next = takeInboxNotice(event, storage);
+      if (next !== null) {
+        setNotice(next);
+        break;
+      }
+    }
+  }, [events, receipt]);
+  return (
+    <>
+      {notice ? <CaptureBanner state="synced" text={notice} /> : null}
+      {receipt?.canRead ? (
+        <ReadNow key={receipt.key} receipt={receipt} userId={userId} />
+      ) : null}
+      {events
+        .filter((event) => event.state === "failed")
+        .map((event) => (
+          <CaptureRetry
+            key={event.id + ":" + event.retry_count}
+            event={event}
+            userId={userId}
+          />
+        ))}
+    </>
+  );
 }
 
 function ShareDestinationPicker({
@@ -225,15 +528,28 @@ function ShareDestinationPicker({
   );
 }
 
-export default function ShareExtensionScreen() {
-  const { tokens } = useMobileTheme();
+interface HeldDraft {
+  readonly payload: SubmittedShareDraft;
+  readonly userId: string | null;
+  readonly spaceId: string | null;
+}
+
+function useShareForm() {
   const { session } = useMobileAuth();
   const router = useRouter();
+  const userId = session?.user.id ?? null;
+  const [revision, refresh] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => subscribeMobileSpaceView(refresh), []);
+  const spaceId = authorizedSpace(userId);
+  const [held, setHeld] = useState<HeldDraft | null>(null);
+  const busy = useRef(false);
   const params = useLocalSearchParams<{ url?: string }>();
   const { hasShareIntent, shareIntent, resetShareIntent } =
     useShareIntentContext();
 
-  const [guard] = useState(() => createShareIntentGuard<SubmittedShareDraft>());
+  const [guard] = useState(() =>
+    createShareIntentGuard<SubmittedShareDraft>(storage),
+  );
   const [draftFingerprint, setDraftFingerprint] = useState<string | null>(null);
   const [pendingResetFingerprint, setPendingResetFingerprint] = useState<
     string | null
@@ -262,16 +578,24 @@ export default function ShareExtensionScreen() {
     intentFingerprintRef.current = intentFingerprint;
     hasShareIntentRef.current = hasShareIntent;
   }, [hasShareIntent, intentFingerprint]);
-  const activeProjects = useMemo(
-    () => readTrustedActiveProjects(session?.user.id ?? null),
-    [session?.user.id],
-  );
+  const activeProjects = useMemo(() => {
+    void revision;
+    return spaceId === null
+      ? []
+      : getMobileSpaceStore()
+          .listProjects()
+          .filter(
+            (project) =>
+              project.status === "active" && project.name.trim().length > 0,
+          );
+  }, [spaceId, revision]);
   const textClassification = useMemo(
     () => (imageFile === null ? classifySharedText(rawText) : null),
     [imageFile, rawText],
   );
 
   useEffect(() => {
+    if (held !== null || saving) return;
     if (pendingResetFingerprint !== null) {
       setPendingResetFingerprint(null);
       if (hasShareIntent && intentFingerprint === pendingResetFingerprint) {
@@ -317,6 +641,7 @@ export default function ShareExtensionScreen() {
     }
   }, [
     guard,
+    held,
     hasShareIntent,
     intentFingerprint,
     pendingResetFingerprint,
@@ -330,6 +655,7 @@ export default function ShareExtensionScreen() {
     if (saving) {
       return;
     }
+    setHeld(null);
     const { shouldResetIntent } = guard.cancelDraft(
       intentFingerprintRef.current,
     );
@@ -350,16 +676,19 @@ export default function ShareExtensionScreen() {
     }
   }
 
-  async function handleSave() {
+  function handleSave() {
+    const projectId =
+      activeProjects.find((project) => project.id === selectedProjectId)?.id ??
+      null;
     const currentDraft: SubmittedShareDraft =
       imageFile !== null
         ? {
             kind: "image",
-            imagePath: imageFile.path,
+            file: imageFile,
             bytes: null,
             title,
             caption: noteOrCaption,
-            projectId: selectedProjectId,
+            projectId,
           }
         : {
             kind: "text",
@@ -367,83 +696,294 @@ export default function ShareExtensionScreen() {
             title,
             note: noteOrCaption,
             sourceUrl,
-            projectId: selectedProjectId,
+            projectId,
           };
-    const started = guard.beginSubmit(
-      draftFingerprint,
-      createClientOpId,
-      currentDraft,
-    );
-    if (!started.ok) {
+    if (held !== null || spaceId === null || userId === null) {
+      setHeld(held ?? { payload: currentDraft, userId, spaceId });
+      if (userId === null) router.push("/login");
+      else
+        void syncActiveMobileSpace({
+          expectedUserId: userId,
+          confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+        }).catch((error: unknown) =>
+          setStatus({
+            state: "offline",
+            text:
+              error instanceof Error
+                ? error.message
+                : "Connect to verify your Space.",
+            fingerprint: draftFingerprint,
+            spaceId,
+          }),
+        );
       return;
     }
+    void submit(currentDraft, userId, spaceId);
+  }
+
+  const resume = useEffectEvent(
+    (draft: HeldDraft, owner: string, space: string) => {
+      setHeld(null);
+      void submit(draft.payload, owner, space);
+    },
+  );
+  useEffect(() => {
+    if (
+      held !== null &&
+      userId !== null &&
+      spaceId !== null &&
+      canResumeShareDraft(held, userId, spaceId)
+    )
+      resume(held, userId, spaceId);
+  }, [held, userId, spaceId]);
+
+  async function submit(
+    currentDraft: SubmittedShareDraft,
+    owner: string,
+    space: string,
+  ) {
+    if (busy.current) return;
+    busy.current = true;
     setSaving(true);
     setStatus(null);
-
     try {
+      const digest =
+        draftFingerprint === null
+          ? null
+          : await Crypto.digestStringAsync(
+              Crypto.CryptoDigestAlgorithm.SHA256,
+              draftFingerprint,
+            );
       const currentSession = await getMobileSession();
-      const submitted = started.payload;
-      let payload: SharedContentPayload;
-      if (submitted.kind === "image") {
-        const bytes =
-          submitted.bytes ??
-          (await new File(normalizeLocalFileUri(submitted.imagePath)).bytes());
-        if (submitted.bytes === null) {
-          guard.cacheActivePayload({ ...submitted, bytes });
-        }
-        payload = {
-          kind: "image",
-          bytes,
-          title: submitted.title,
-          caption: submitted.caption,
-          projectId: submitted.projectId,
-        };
-      } else {
-        payload = {
-          kind: "text",
-          rawText: submitted.rawText,
-          title: submitted.title,
-          note: submitted.note,
-          sourceUrl: submitted.sourceUrl,
-          projectId: submitted.projectId,
-        };
+      if (
+        currentSession?.user.id !== owner ||
+        authorizedSpace(owner) !== space
+      ) {
+        setStatus({
+          state: "failed",
+          text: "Verify your Space and try again.",
+          spaceId: space,
+          fingerprint: draftFingerprint,
+        });
+        return;
       }
-
+      const started = guard.beginSubmit(
+        draftFingerprint,
+        createClientOpId,
+        currentDraft,
+        space,
+        digest,
+      );
+      if (started.ok === false) {
+        if (started.reason === "different_space")
+          setStatus({
+            state: "failed",
+            text: "Return to the original Space to retry this save.",
+            spaceId: space,
+            fingerprint: draftFingerprint,
+          });
+        return;
+      }
+      const submitted = started.payload;
+      const payload =
+        submitted.kind === "image" ? await prepareImage(submitted) : submitted;
       const result = await saveSharedContent({
         payload,
         idempotencyKey: started.idempotencyKey,
         store: getMobileSpaceStore(),
         apiBaseUrl: DEFAULT_MOBILE_API_URL,
-        authToken: currentSession?.access_token ?? "",
-        userId: currentSession?.user.id ?? null,
+        authToken: currentSession.access_token,
+        userId: owner,
+        spaceId: space,
+        verifyAuthorizedSpace: () => authorizedSpace(owner),
       });
-
+      if (
+        result.mode === "space_switch_required" &&
+        authorizedSpace(owner) === null
+      ) {
+        setHeld({ payload: submitted, userId: owner, spaceId: space });
+      }
+      const succeeded =
+        result.mode === "uploaded" || result.mode === "queued_offline";
       const finished = guard.finishSubmit(
-        classifySubmitOutcome(result),
+        succeeded
+          ? "succeeded"
+          : result.mode === "failed_terminal"
+            ? "failed_terminal"
+            : "failed_retryable",
         intentFingerprintRef.current,
       );
-      if (finished.shouldResetIntent && draftFingerprint !== null) {
+      if (finished.shouldResetIntent && draftFingerprint !== null)
         setPendingResetFingerprint(draftFingerprint);
-      }
       if (finished.appliesToCurrentIntent || guard.hasPendingRetry()) {
         setStatus({
-          ...formatSaveOutcome(result),
+          ...formatSaveOutcome(result, started.idempotencyKey, space),
           fingerprint: draftFingerprint,
+          spaceId: space,
         });
       }
     } catch (err) {
       guard.finishSubmit("failed_retryable", intentFingerprintRef.current);
       setStatus({
-        tone: "error",
+        state: "failed",
         text: err instanceof Error ? err.message : "Could not capture share",
         fingerprint: draftFingerprint,
+        spaceId: space,
       });
     } finally {
+      busy.current = false;
       setRetryLocked(guard.hasPendingRetry());
       setSaving(false);
     }
   }
 
+  async function prepareImage(
+    submitted: Extract<SubmittedShareDraft, { kind: "image" }>,
+  ) {
+    const bytes =
+      submitted.bytes ??
+      (await readShareImage(submitted.file, (uri) => new File(uri).bytes()));
+    guard.cacheActivePayload({ ...submitted, bytes });
+    return { ...submitted, bytes };
+  }
+
+  const visibleStatus =
+    status?.spaceId === spaceId &&
+    (hasShareIntent === false ||
+      intentFingerprint === status.fingerprint ||
+      retryLocked)
+      ? status
+      : null;
+  return {
+    visibleStatus,
+    held,
+    userId,
+    spaceId,
+    rawText,
+    title,
+    noteOrCaption,
+    imageFile,
+    selectedProjectId,
+    saving,
+    retryLocked,
+    activeProjects,
+    textClassification,
+    setRawText,
+    setTitle,
+    setNoteOrCaption,
+    setSelectedProjectId,
+    handleSave,
+    handleCancel,
+  };
+}
+
+type ShareForm = ReturnType<typeof useShareForm>;
+
+function saveLabel(form: ShareForm) {
+  if (form.saving) return "Saving...";
+  if (form.held) return form.userId === null ? "Sign in" : "Verify Space";
+  return form.retryLocked ? "Retry Save" : "Save to Almetia";
+}
+
+function captureFeedback(form: ShareForm): ShareStatusBanner | null {
+  if (form.saving) return { state: "loading", text: "Saving..." };
+  if (form.visibleStatus) return form.visibleStatus;
+  if (form.held)
+    return {
+      state: "offline",
+      text: "Draft held here. Saving will resume when your Space is verified.",
+    };
+  return form.textClassification?.kind === "empty"
+    ? { state: "empty", text: "Enter a link or passage to save." }
+    : null;
+}
+
+function shareHint(form: ShareForm) {
+  if (form.imageFile) return "Saves as Image Document";
+  if (form.textClassification?.kind === "passage")
+    return "Saves as Standalone Highlight (unverified)";
+  if (form.textClassification?.kind === "url") return "Saves as Web Document";
+  return "Paste a link or passage";
+}
+
+function ShareActions({ form }: { readonly form: ShareForm }) {
+  const { tokens } = useMobileTheme();
+  const { saving, userId, spaceId, handleCancel, handleSave, visibleStatus } =
+    form;
+  const banner = captureFeedback(form);
+  const label = saveLabel(form);
+  return (
+    <>
+      <View style={styles.actionsRow}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Cancel share"
+          disabled={saving}
+          onPress={handleCancel}
+          style={[
+            styles.secondaryButton,
+            {
+              borderColor: tokens.colors.border,
+              backgroundColor: tokens.colors.surface,
+              borderRadius: tokens.radii.small,
+            },
+          ]}
+        >
+          <Text style={[styles.buttonText, { color: tokens.colors.text }]}>
+            Cancel
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          disabled={saving}
+          style={[
+            styles.primaryButton,
+            {
+              backgroundColor: tokens.colors.accent,
+              borderRadius: tokens.radii.small,
+              opacity: saving ? 0.6 : 1,
+            },
+          ]}
+          onPress={handleSave}
+        >
+          <Text style={[styles.buttonText, { color: tokens.colors.onAccent }]}>
+            {label}
+          </Text>
+        </Pressable>
+      </View>
+      {banner ? <CaptureBanner {...banner} /> : null}
+      {userId !== null && spaceId !== null ? (
+        <CaptureUpdates
+          key={spaceId}
+          userId={userId}
+          spaceId={spaceId}
+          receipt={visibleStatus?.receipt}
+        />
+      ) : null}
+    </>
+  );
+}
+
+export default function ShareExtensionScreen() {
+  const form = useShareForm();
+  const { tokens } = useMobileTheme();
+  const {
+    held,
+    rawText,
+    title,
+    noteOrCaption,
+    imageFile,
+    selectedProjectId,
+    saving,
+    retryLocked,
+    activeProjects,
+    textClassification,
+    setRawText,
+    setTitle,
+    setNoteOrCaption,
+    setSelectedProjectId,
+  } = form;
   const inputStyle = [
     styles.input,
     {
@@ -453,22 +993,9 @@ export default function ShareExtensionScreen() {
       borderRadius: tokens.radii.small,
     },
   ];
-  const inputsLocked = saving || retryLocked;
-  const visibleStatus =
-    status !== null &&
-    (!hasShareIntent || intentFingerprint === status.fingerprint || retryLocked)
-      ? status
-      : null;
+  const inputsLocked = saving || retryLocked || held !== null;
   const isPassage = textClassification?.kind === "passage";
-  const modeHint =
-    imageFile !== null
-      ? "Saves as Image Document"
-      : isPassage
-        ? "Saves as Standalone Highlight (unverified)"
-        : textClassification?.kind === "url"
-          ? "Saves as Web Document"
-          : "Paste a link or passage";
-
+  const modeHint = shareHint(form);
   return (
     <ScrollView
       style={[styles.screen, { backgroundColor: tokens.colors.background }]}
@@ -560,64 +1087,7 @@ export default function ShareExtensionScreen() {
         onSelect={setSelectedProjectId}
       />
 
-      <View style={styles.actionsRow}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Cancel share"
-          disabled={saving}
-          onPress={handleCancel}
-          style={[
-            styles.secondaryButton,
-            {
-              borderColor: tokens.colors.border,
-              backgroundColor: tokens.colors.surface,
-              borderRadius: tokens.radii.small,
-            },
-          ]}
-        >
-          <Text style={[styles.buttonText, { color: tokens.colors.text }]}>
-            Cancel
-          </Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Save to Almetia"
-          disabled={saving}
-          style={[
-            styles.primaryButton,
-            {
-              backgroundColor: tokens.colors.accent,
-              borderRadius: tokens.radii.small,
-              opacity: saving ? 0.6 : 1,
-            },
-          ]}
-          onPress={() => void handleSave()}
-        >
-          <Text style={[styles.buttonText, { color: tokens.colors.onAccent }]}>
-            {saving
-              ? "Saving..."
-              : retryLocked
-                ? "Retry Save"
-                : "Save to Almetia"}
-          </Text>
-        </Pressable>
-      </View>
-
-      {visibleStatus !== null ? (
-        <Text
-          style={[
-            styles.status,
-            {
-              color:
-                visibleStatus.tone === "success"
-                  ? tokens.colors.success
-                  : tokens.colors.danger,
-            },
-          ]}
-        >
-          {visibleStatus.text}
-        </Text>
-      ) : null}
+      <ShareActions form={form} />
     </ScrollView>
   );
 }

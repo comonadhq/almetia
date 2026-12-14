@@ -634,3 +634,49 @@ describe("B14 Android share intent deduplication, save lock, and parity [control
     expect(layoutSource).toContain("resetOnBackground: false");
   });
 });
+
+test("[criterion:CAP-1] [prop:reading-s1-replay] [control:restart-project-key] replay retains one key per Space and Project across restart and explicit saves stay distinct", () => {
+  const storage = new Map<string, string>();
+  let next = 0;
+  const save = (
+    fingerprint: string | null,
+    projectId: string | null,
+    spaceId = SPACE_A,
+  ) => {
+    const guard = createShareIntentGuard(storage);
+    const result = guard.beginSubmit(
+      fingerprint,
+      () => String(++next),
+      { projectId },
+      spaceId,
+    );
+    guard.finishSubmit("succeeded");
+    return result.ok ? result.idempotencyKey : result.reason;
+  };
+  for (const text of ["https://example.org", "Read this passage"]) {
+    const fp = buildShareIntentFingerprint({ text });
+    const start = next;
+    expect([
+      save(fp, null),
+      save(fp, null),
+      save(fp, PROJECT_A),
+      save(fp, PROJECT_A),
+      save(null, null),
+      save(null, null),
+      save(fp, null, "other"),
+    ]).toEqual([1, 1, 2, 2, 3, 4, 5].map((n) => String(start + n)));
+  }
+});
+
+test("[criterion:CAP-4] [control:retry-space-lock] blocks a retry in another Space before reading the original draft", () => {
+  const guard = createShareIntentGuard();
+  const start = guard.beginSubmit("intent", () => "key", "original", SPACE_A);
+  guard.finishSubmit("failed_retryable");
+  expect(guard.beginSubmit("intent", () => "other", "new", "other")).toEqual({
+    ok: false,
+    reason: "different_space",
+  });
+  expect(guard.beginSubmit("intent", () => "other", "new", SPACE_A)).toEqual(
+    start,
+  );
+});

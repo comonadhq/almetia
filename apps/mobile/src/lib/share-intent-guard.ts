@@ -151,7 +151,7 @@ export type BeginShareSubmitResult<TPayload> =
       readonly idempotencyKey: string;
       readonly payload: TPayload;
     }
-  | { readonly ok: false; readonly reason: "in_flight" };
+  | { readonly ok: false; readonly reason: "in_flight" | "different_space" };
 
 export type ShareSubmitOutcome =
   "succeeded" | "failed_retryable" | "failed_terminal";
@@ -172,6 +172,8 @@ export interface ShareIntentGuard<TPayload = unknown> {
     fingerprint: string | null,
     mintKey: () => string,
     payload: TPayload,
+    spaceId?: string,
+    storageFingerprint?: string | null,
   ) => BeginShareSubmitResult<TPayload>;
   readonly cacheActivePayload: (payload: TPayload) => void;
   readonly finishSubmit: (
@@ -185,14 +187,20 @@ export interface ShareIntentGuard<TPayload = unknown> {
   readonly hasPendingRetry: () => boolean;
 }
 
-export function createShareIntentGuard<
-  TPayload = unknown,
->(): ShareIntentGuard<TPayload> {
+export interface ShareKeyStore {
+  readonly get: (key: string) => string | undefined;
+  readonly set: (key: string, value: string) => void;
+}
+
+export function createShareIntentGuard<TPayload = unknown>(
+  storage: ShareKeyStore = new Map(),
+): ShareIntentGuard<TPayload> {
   let lastHydratedFingerprint: string | null = null;
   let lastNavigatedFingerprint: string | null = null;
   let inFlight = false;
   let activeSubmit: {
     readonly fingerprint: string | null;
+    readonly spaceId: string | undefined;
     readonly key: string;
     readonly payload: TPayload;
   } | null = null;
@@ -222,14 +230,40 @@ export function createShareIntentGuard<
     clearNavigation() {
       lastNavigatedFingerprint = null;
     },
-    beginSubmit(fingerprint, mintKey, payload) {
+    beginSubmit(
+      fingerprint,
+      mintKey,
+      payload,
+      spaceId,
+      storageFingerprint = fingerprint,
+    ) {
       if (inFlight) {
         return { ok: false, reason: "in_flight" };
       }
-      inFlight = true;
-      if (activeSubmit === null || activeSubmit.fingerprint !== fingerprint) {
-        activeSubmit = { fingerprint, key: mintKey(), payload };
+      if (activeSubmit !== null && activeSubmit.spaceId !== spaceId) {
+        return { ok: false, reason: "different_space" };
       }
+      if (activeSubmit === null || activeSubmit.fingerprint !== fingerprint) {
+        const projectId =
+          typeof payload === "object" &&
+          payload !== null &&
+          "projectId" in payload &&
+          typeof payload.projectId === "string"
+            ? payload.projectId
+            : null;
+        const identity = JSON.stringify([
+          spaceId,
+          storageFingerprint,
+          projectId,
+        ]);
+        const existing =
+          fingerprint === null ? undefined : storage.get(identity);
+        const key = existing ?? mintKey();
+        if (fingerprint !== null && existing === undefined)
+          storage.set(identity, key);
+        activeSubmit = { fingerprint, spaceId, key, payload };
+      }
+      inFlight = true;
       return {
         ok: true,
         idempotencyKey: activeSubmit.key,
@@ -241,8 +275,7 @@ export function createShareIntentGuard<
         return;
       }
       activeSubmit = {
-        fingerprint: activeSubmit.fingerprint,
-        key: activeSubmit.key,
+        ...activeSubmit,
         payload,
       };
     },
