@@ -4,7 +4,18 @@ mock.module("expo", () => ({
   requireNativeView: () => null,
   requireOptionalNativeModule: () => null,
 }));
-import { cleanup, fireEvent, render, screen } from "./native";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  getRecordedScrollCalls,
+  render,
+  resetMobileTestHarness,
+  screen,
+  triggerMockScrollViewContentSize,
+  triggerMockScrollViewLayout,
+  triggerMockViewLayout,
+} from "./native";
 import {
   describeAllReadingStates,
   describeReadingState,
@@ -19,6 +30,7 @@ const { ReaderFindBar } = await import("../components/reader/ReaderFindBar");
 
 afterEach(() => {
   cleanup();
+  resetMobileTestHarness();
 });
 
 describe("Shared mobile reading state map and mounted RN test harness [criterion:UX-1] [control:mobile-reading-states-and-harness]", () => {
@@ -291,6 +303,98 @@ describe("Shared mobile reading state map and mounted RN test harness [criterion
       );
       fireEvent.click(retryButton);
       expect(retriedIds).toEqual(["media-missing-1", "media-missing-1"]);
+    } finally {
+      setNativeReaderTextViewForTests(undefined);
+    }
+  });
+
+  test("[criterion:SEARCH-6] scrolls the Android fallback ReaderSurface to Highlight and Find jump offsets instead of staying at top", async () => {
+    const { setNativeReaderTextViewForTests } =
+      await import("../../modules/almetia-reader-text/src");
+    const { ReaderSurface } =
+      await import("../components/reader/ReaderSurface");
+    const { DEFAULT_READER_PREFERENCES } =
+      await import("../components/reader/geist-theme");
+
+    setNativeReaderTextViewForTests(null);
+    try {
+      const blocks = [
+        {
+          id: "b1",
+          kind: "paragraph" as const,
+          text: "A".repeat(100),
+          startOffset: 0,
+          endOffset: 100,
+        },
+        {
+          id: "b2",
+          kind: "paragraph" as const,
+          text: "B".repeat(100),
+          startOffset: 102,
+          endOffset: 202,
+        },
+      ];
+      const plainText = `${"A".repeat(100)}\n\n${"B".repeat(100)}`;
+
+      const { rerender } = render(
+        <ReaderSurface
+          documentKey="doc-android-jump"
+          plainText={plainText}
+          blocks={blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={{ offset: 180, requestId: 1 }}
+          initialProgress={0}
+          preferences={DEFAULT_READER_PREFERENCES}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={() => {}}
+        />,
+      );
+
+      act(() => {
+        triggerMockScrollViewLayout({ width: 390, height: 500 });
+        triggerMockScrollViewContentSize(390, 5000);
+      });
+
+      const afterProportional = getRecordedScrollCalls();
+      expect(afterProportional.length).toBeGreaterThan(0);
+      expect(
+        afterProportional[afterProportional.length - 1]?.y ?? 0,
+      ).toBeGreaterThan(3500);
+
+      act(() => {
+        triggerMockViewLayout("reader-block-b1", { y: 16, height: 2200 });
+        triggerMockViewLayout("reader-block-b2", { y: 2400, height: 1000 });
+      });
+
+      const afterBlockLayout = getRecordedScrollCalls();
+      const exactY = afterBlockLayout[afterBlockLayout.length - 1]?.y ?? 0;
+      expect(exactY).toBeGreaterThanOrEqual(2400);
+      expect(exactY).toBeLessThanOrEqual(3400);
+
+      rerender(
+        <ReaderSurface
+          documentKey="doc-android-jump"
+          plainText={plainText}
+          blocks={blocks}
+          highlights={[]}
+          matches={[]}
+          scrollRequest={{ offset: 10, requestId: 2 }}
+          initialProgress={0}
+          preferences={DEFAULT_READER_PREFERENCES}
+          palette={GEIST_MOBILE_PALETTES.light}
+          onSelectionChange={() => {}}
+          onHighlightAction={() => {}}
+          onScrollProgress={() => {}}
+        />,
+      );
+
+      const afterFindJump = getRecordedScrollCalls();
+      const findY = afterFindJump[afterFindJump.length - 1]?.y ?? -1;
+      expect(findY).toBeGreaterThanOrEqual(16);
+      expect(findY).toBeLessThan(500);
     } finally {
       setNativeReaderTextViewForTests(undefined);
     }

@@ -35,6 +35,89 @@ let testWindowDimensions: TestWindowDimensions = {
 };
 let testReduceMotion = false;
 const recordedAlerts: RecordedAlert[] = [];
+export interface RecordedScrollToCall {
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+  readonly animated?: boolean | undefined;
+}
+const recordedScrollCalls: RecordedScrollToCall[] = [];
+let activeScrollViewLayoutHandler:
+  | ((event: {
+      readonly nativeEvent: {
+        readonly layout: {
+          readonly x: number;
+          readonly y: number;
+          readonly width: number;
+          readonly height: number;
+        };
+      };
+    }) => void)
+  | undefined;
+let activeScrollViewContentSizeHandler:
+  ((width: number, height: number) => void) | undefined;
+const viewLayoutHandlers = new Map<
+  string,
+  (event: {
+    readonly nativeEvent: {
+      readonly layout: {
+        readonly x: number;
+        readonly y: number;
+        readonly width: number;
+        readonly height: number;
+      };
+    };
+  }) => void
+>();
+
+export function getRecordedScrollCalls(): readonly RecordedScrollToCall[] {
+  return recordedScrollCalls;
+}
+
+export function triggerMockScrollViewLayout(layout: {
+  readonly x?: number;
+  readonly y?: number;
+  readonly width: number;
+  readonly height: number;
+}): void {
+  activeScrollViewLayoutHandler?.({
+    nativeEvent: {
+      layout: {
+        x: layout.x ?? 0,
+        y: layout.y ?? 0,
+        width: layout.width,
+        height: layout.height,
+      },
+    },
+  });
+}
+
+export function triggerMockScrollViewContentSize(
+  width: number,
+  height: number,
+): void {
+  activeScrollViewContentSizeHandler?.(width, height);
+}
+
+export function triggerMockViewLayout(
+  testID: string,
+  layout: {
+    readonly x?: number;
+    readonly y: number;
+    readonly width?: number;
+    readonly height: number;
+  },
+): void {
+  viewLayoutHandlers.get(testID)?.({
+    nativeEvent: {
+      layout: {
+        x: layout.x ?? 0,
+        y: layout.y,
+        width: layout.width ?? 320,
+        height: layout.height,
+      },
+    },
+  });
+}
 
 export function setTestPlatformOs(os: "ios" | "android"): void {
   testPlatformOs = os;
@@ -72,6 +155,10 @@ export function resetMobileTestHarness(): void {
   };
   testReduceMotion = false;
   recordedAlerts.length = 0;
+  recordedScrollCalls.length = 0;
+  activeScrollViewLayoutHandler = undefined;
+  activeScrollViewContentSizeHandler = undefined;
+  viewLayoutHandlers.clear();
 }
 
 const FORCE_WINDOW_GLOBALS = new Set([
@@ -254,13 +341,51 @@ function flattenStyle(style: unknown): Record<string, unknown> {
   return { ...style };
 }
 
-function MockView(props: NativeCommonProps) {
+interface MockViewProps extends NativeCommonProps {
+  readonly onLayout?: (event: {
+    readonly nativeEvent: {
+      readonly layout: {
+        readonly x: number;
+        readonly y: number;
+        readonly width: number;
+        readonly height: number;
+      };
+    };
+  }) => void;
+}
+
+function MockView(props: MockViewProps) {
+  if (props.testID !== undefined && props.onLayout !== undefined) {
+    viewLayoutHandlers.set(props.testID, props.onLayout);
+  }
   return React.createElement(
     "div",
     mapAccessibilityProps(props),
     props.children,
   );
 }
+
+interface MockScrollViewProps extends MockViewProps {
+  readonly onContentSizeChange?: (width: number, height: number) => void;
+}
+
+const MockScrollView = React.forwardRef<
+  { readonly scrollTo: (options: RecordedScrollToCall) => void },
+  MockScrollViewProps
+>(function MockScrollView(props, ref) {
+  activeScrollViewLayoutHandler = props.onLayout;
+  activeScrollViewContentSizeHandler = props.onContentSizeChange;
+  React.useImperativeHandle(ref, () => ({
+    scrollTo(options: RecordedScrollToCall) {
+      recordedScrollCalls.push(options);
+    },
+  }));
+  return React.createElement(
+    "div",
+    mapAccessibilityProps(props),
+    props.children,
+  );
+});
 
 function MockText(props: NativeCommonProps) {
   return React.createElement(
@@ -475,7 +600,7 @@ mock.module("react-native", () => ({
   View: MockView,
   SafeAreaView: MockView,
   KeyboardAvoidingView: MockView,
-  ScrollView: MockView,
+  ScrollView: MockScrollView,
   Text: MockText,
   Pressable: MockPressable,
   TouchableOpacity: MockPressable,

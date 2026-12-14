@@ -3,7 +3,14 @@ import {
   type ReaderMediaSlot,
   segmentReaderBlock,
 } from "@almetia/schemas";
-import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Image,
   Pressable,
@@ -39,6 +46,79 @@ export interface ReaderSurfaceProps {
   readonly onHighlightAction: (selection: NativeSelectionPayload) => void;
   readonly onScrollProgress: (progress: number) => void;
   readonly onRetryMedia?: ((mediaId: string) => void) | undefined;
+}
+
+export interface FallbackBlockLayout {
+  readonly y: number;
+  readonly height: number;
+}
+
+export function resolveFallbackScrollTargetY(params: {
+  readonly offset: number;
+  readonly plainTextLength: number;
+  readonly blocks: readonly ReaderBlock[];
+  readonly blockLayouts: ReadonlyMap<string, FallbackBlockLayout>;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly lineHeight: number;
+}): { readonly targetY: number; readonly exact: boolean } | null {
+  if (params.viewportHeight <= 0 || params.contentHeight <= 0) {
+    return null;
+  }
+  const maxScroll = Math.max(0, params.contentHeight - params.viewportHeight);
+  const clampedOffset = Math.max(
+    0,
+    Math.min(params.plainTextLength, params.offset),
+  );
+  if (params.blocks.length === 0) {
+    const ratio =
+      params.plainTextLength > 0 ? clampedOffset / params.plainTextLength : 0;
+    return {
+      targetY: Math.max(0, Math.min(maxScroll, ratio * maxScroll)),
+      exact: true,
+    };
+  }
+  let targetBlock = params.blocks[params.blocks.length - 1];
+  for (const block of params.blocks) {
+    if (
+      clampedOffset >= block.startOffset &&
+      clampedOffset <= block.endOffset
+    ) {
+      targetBlock = block;
+      break;
+    }
+    if (block.endOffset >= clampedOffset) {
+      targetBlock = block;
+      break;
+    }
+  }
+  const layout =
+    targetBlock !== undefined
+      ? params.blockLayouts.get(targetBlock.id)
+      : undefined;
+  if (targetBlock !== undefined && layout !== undefined) {
+    const span = targetBlock.endOffset - targetBlock.startOffset;
+    const withinBlockRatio =
+      span > 0
+        ? Math.max(
+            0,
+            Math.min(1, (clampedOffset - targetBlock.startOffset) / span),
+          )
+        : 0;
+    const rawY =
+      layout.y +
+      withinBlockRatio * Math.max(0, layout.height - params.lineHeight);
+    return {
+      targetY: Math.max(0, Math.min(maxScroll, rawY)),
+      exact: true,
+    };
+  }
+  const ratio =
+    params.plainTextLength > 0 ? clampedOffset / params.plainTextLength : 0;
+  return {
+    targetY: Math.max(0, Math.min(maxScroll, ratio * maxScroll)),
+    exact: false,
+  };
 }
 
 function FallbackMediaCard({
@@ -157,13 +237,96 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
   );
   const fallbackRestoredRef = useRef(false);
   const fallbackViewportHeightRef = useRef(0);
+  const fallbackContentHeightRef = useRef(0);
   const fallbackUserScrollingRef = useRef(false);
+  const fallbackBlockLayoutsRef = useRef(
+    new Map<string, FallbackBlockLayout>(),
+  );
+  const fallbackHandledExactRequestIdRef = useRef<number | null>(null);
+  const fallbackHandledProportionalRequestIdRef = useRef<number | null>(null);
   const [fallbackWidth, setFallbackWidth] = useState(320);
+  const lineHeight = Math.round(
+    preferences.fontSize * preferences.lineHeightMultiple,
+  );
 
   useEffect(() => {
     fallbackRestoredRef.current = false;
     fallbackUserScrollingRef.current = false;
+    fallbackContentHeightRef.current = 0;
+    fallbackBlockLayoutsRef.current.clear();
+    fallbackHandledExactRequestIdRef.current = null;
+    fallbackHandledProportionalRequestIdRef.current = null;
   }, [documentKey, plainText]);
+
+  const applyFallbackScrollPosition = useCallback(() => {
+    const viewportHeight = fallbackViewportHeightRef.current;
+    const contentHeight = fallbackContentHeightRef.current;
+    if (viewportHeight <= 0 || contentHeight <= 0) {
+      return;
+    }
+    if (scrollRequest !== null) {
+      if (
+        fallbackHandledExactRequestIdRef.current === scrollRequest.requestId
+      ) {
+        return;
+      }
+      const resolved = resolveFallbackScrollTargetY({
+        offset: scrollRequest.offset,
+        plainTextLength: plainText.length,
+        blocks,
+        blockLayouts: fallbackBlockLayoutsRef.current,
+        contentHeight,
+        viewportHeight,
+        lineHeight,
+      });
+      if (resolved === null) {
+        return;
+      }
+      if (
+        !resolved.exact &&
+        (fallbackHandledProportionalRequestIdRef.current ===
+          scrollRequest.requestId ||
+          fallbackUserScrollingRef.current)
+      ) {
+        return;
+      }
+      if (
+        resolved.exact &&
+        fallbackHandledProportionalRequestIdRef.current ===
+          scrollRequest.requestId &&
+        fallbackUserScrollingRef.current
+      ) {
+        return;
+      }
+      fallbackScrollRef.current?.scrollTo({
+        y: resolved.targetY,
+        animated: false,
+      });
+      fallbackRestoredRef.current = true;
+      if (resolved.exact) {
+        fallbackHandledExactRequestIdRef.current = scrollRequest.requestId;
+      } else {
+        fallbackHandledProportionalRequestIdRef.current =
+          scrollRequest.requestId;
+      }
+      return;
+    }
+    if (fallbackRestoredRef.current) {
+      return;
+    }
+    const maxScroll = Math.max(0, contentHeight - viewportHeight);
+    if (initialProgress > 0 && maxScroll > 0) {
+      fallbackScrollRef.current?.scrollTo({
+        y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
+        animated: false,
+      });
+    }
+    fallbackRestoredRef.current = true;
+  }, [blocks, initialProgress, lineHeight, plainText.length, scrollRequest]);
+
+  useEffect(() => {
+    applyFallbackScrollPosition();
+  }, [applyFallbackScrollPosition]);
 
   const mediaById = useMemo(() => {
     const map = new Map<string, NativeReaderMediaSlotProp>();
@@ -293,9 +456,6 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       : preferences.fontFamily === "serif"
         ? "Georgia"
         : undefined;
-  const lineHeight = Math.round(
-    preferences.fontSize * preferences.lineHeightMultiple,
-  );
   const contentWidth = Math.max(160, fallbackWidth - 40);
 
   return (
@@ -306,19 +466,11 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
       onLayout={(event) => {
         fallbackViewportHeightRef.current = event.nativeEvent.layout.height;
         setFallbackWidth(event.nativeEvent.layout.width);
+        applyFallbackScrollPosition();
       }}
       onContentSizeChange={(_width, contentHeight) => {
-        if (fallbackRestoredRef.current) return;
-        const viewportHeight = fallbackViewportHeightRef.current;
-        if (viewportHeight <= 0) return;
-        const maxScroll = Math.max(0, contentHeight - viewportHeight);
-        if (scrollRequest === null && initialProgress > 0 && maxScroll > 0) {
-          fallbackScrollRef.current?.scrollTo({
-            y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
-            animated: false,
-          });
-        }
-        fallbackRestoredRef.current = true;
+        fallbackContentHeightRef.current = contentHeight;
+        applyFallbackScrollPosition();
       }}
       onScrollBeginDrag={() => {
         fallbackUserScrollingRef.current = true;
@@ -354,7 +506,18 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
           const trailingDetached =
             detachedMediaByBlockIndex.get(blockIndex) ?? [];
           return (
-            <View key={block.id} style={styles.fallbackBlock}>
+            <View
+              key={block.id}
+              testID={`reader-block-${block.id}`}
+              style={styles.fallbackBlock}
+              onLayout={(event) => {
+                fallbackBlockLayoutsRef.current.set(block.id, {
+                  y: event.nativeEvent.layout.y,
+                  height: event.nativeEvent.layout.height,
+                });
+                applyFallbackScrollPosition();
+              }}
+            >
               {segments.map((segment, segIdx) => {
                 if (segment.kind === "media") {
                   const mediaItem = mediaById.get(segment.slot.id);
