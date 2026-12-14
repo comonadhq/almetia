@@ -15,10 +15,13 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { DocumentRow } from "@/components/DocumentRow";
+import { UndoToast, useDocumentRowActions } from "@/components/UndoToast";
 import { MobileMarkdownContent } from "@/components/markdown/MobileMarkdownContent";
 import { MobileMarkdownEditor } from "@/components/markdown/MobileMarkdownEditor";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import { createExpoMediaFileBackend } from "@/lib/mobile-media-fs";
 import {
   filterAvailableProjectDocuments,
   type MobileProjectDetailView,
@@ -100,6 +103,23 @@ export default function MobileProjectDetailScreen() {
     }
     reload(projectId);
   }, [projectId, reload, sessionUserId]);
+
+  const getSessionUserId = useCallback(() => sessionUserIdRef.current, []);
+  const rowActions = useDocumentRowActions({
+    getSessionUserId,
+    getStore: getMobileSpaceStore,
+    getFileBackend: createExpoMediaFileBackend,
+    spaceId: detail?.authorized ? detail.spaceId : null,
+    onReload: reload,
+  });
+  const pinnedIds = rowActions.readPinnedIds();
+
+  const handleOpenDocument = useCallback(
+    (documentId: string) => {
+      router.push({ pathname: "/document/[id]", params: { id: documentId } });
+    },
+    [router],
+  );
 
   const project = detail?.project ?? null;
   const availableDocuments = detail?.availableDocuments;
@@ -287,11 +307,17 @@ export default function MobileProjectDetailScreen() {
             </Link>
           </View>
 
-          {notice !== null ? (
+          {notice !== null || rowActions.actionNotice !== null ? (
             <Text style={[styles.notice, { color: tokens.colors.accent }]}>
-              {notice}
+              {rowActions.actionNotice ?? notice}
             </Text>
           ) : null}
+
+          <UndoToast
+            entry={rowActions.undoEntry}
+            onUndo={rowActions.handleUndo}
+            onDismiss={rowActions.dismissUndo}
+          />
 
           <View style={styles.rowBetween}>
             <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>
@@ -377,22 +403,15 @@ export default function MobileProjectDetailScreen() {
           ) : null}
 
           {(detail?.documents ?? []).map((doc) => (
-            <Link key={doc.id} href={`/document/${doc.id}`} asChild>
-              <Pressable
-                style={[
-                  styles.itemCard,
-                  {
-                    backgroundColor: tokens.colors.surface,
-                    borderColor: tokens.colors.border,
-                    borderRadius: tokens.radii.medium,
-                  },
-                ]}
-              >
-                <Text style={[styles.itemTitle, { color: tokens.colors.text }]}>
-                  {doc.title}
-                </Text>
-              </Pressable>
-            </Link>
+            <DocumentRow
+              key={doc.id}
+              document={doc}
+              showReadingStatus
+              isPinnedOffline={pinnedIds.has(doc.id)}
+              onOpen={handleOpenDocument}
+              onTriage={rowActions.handleTriage}
+              onTogglePinOffline={rowActions.handleTogglePinOffline}
+            />
           ))}
 
           <Text style={[styles.sectionTitle, { color: tokens.colors.text }]}>

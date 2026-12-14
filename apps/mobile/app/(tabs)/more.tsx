@@ -5,12 +5,23 @@ import { useMobileTheme } from "@/theme/theme-context";
 
 interface MoreRowDescriptor {
   readonly href:
-    "/notes" | "/highlights" | "/projects" | "/search" | "/settings" | "/login";
+    | "/share"
+    | "/notes"
+    | "/highlights"
+    | "/projects"
+    | "/search"
+    | "/settings"
+    | "/login";
   readonly title: string;
   readonly subtitle: string;
 }
 
 const MORE_ITEMS: readonly MoreRowDescriptor[] = [
+  {
+    href: "/share",
+    title: "+ Save link or passage",
+    subtitle: "Capture articles, passages, or images into your Space",
+  },
   {
     href: "/notes",
     title: "Notes",
@@ -29,7 +40,7 @@ const MORE_ITEMS: readonly MoreRowDescriptor[] = [
   {
     href: "/search",
     title: "Search",
-    subtitle: "Instant offline search across your Space",
+    subtitle: "Hybrid online and offline search across your Space",
   },
   {
     href: "/settings",

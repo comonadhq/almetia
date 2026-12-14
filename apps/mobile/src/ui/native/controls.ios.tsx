@@ -91,13 +91,26 @@ export function NativeStepper(props: NativeStepperProps) {
   );
 }
 
-export function NativeContextMenu(props: NativeContextMenuProps) {
+export function NativeContextMenu(
+  props: NativeContextMenuProps & {
+    readonly accessibilityLabel?: string;
+  },
+) {
   const { scheme } = useMobileTheme();
+  if (props.actions.length === 0) {
+    return null;
+  }
   return (
     <Host matchContents colorScheme={props.colorScheme ?? scheme}>
       <ContextMenu>
         <ContextMenu.Trigger>
-          <SwiftText>{props.label}</SwiftText>
+          <SwiftText
+            modifiers={[
+              accessibilityLabel(props.accessibilityLabel ?? props.label),
+            ]}
+          >
+            {props.label}
+          </SwiftText>
         </ContextMenu.Trigger>
         <ContextMenu.Items>
           {props.actions.map((action) => (
