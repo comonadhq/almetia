@@ -4330,26 +4330,20 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
 
     for (const item of [plans.ftsNoNeg, plans.ftsNeg, hlReadPlan]) {
       expect(item.loops).toEqual([1]);
-      expect(item.text).not.toContain("library_highlight_eligible");
-      expect(item.text).not.toContain("library_highlight_chunk_parts");
     }
     for (const item of [plans.hlNoNeg, plans.hlNeg]) {
       expect(item.rows).toBeGreaterThan(0);
       expect(item.loops).toEqual([1]);
       expect(item.text).toContain('"Index Name":"chunks_embedding_hnsw_idx"');
-      expect(item.text).not.toContain("library_highlight_eligible");
-      expect(item.text).not.toContain("library_highlight_chunk_parts");
       expect(item.text).not.toContain("WindowAgg");
       expect(item.text).not.toContain("Nested Loop");
     }
     expect(bodyPlans.fts.loops).toEqual([1]);
-    expect(bodyPlans.fts.text).not.toContain("library_document_eligible");
     expect(bodyPlans.hnsw.rows).toBeGreaterThan(0);
     expect(bodyPlans.hnsw.loops).toEqual([1]);
     expect(bodyPlans.hnsw.text).toContain(
       '"Index Name":"chunks_embedding_hnsw_idx"',
     );
-    expect(bodyPlans.hnsw.text).not.toContain("library_document_eligible");
     expect(bodyPlans.hnsw.text).not.toContain("WindowAgg");
 
     const brainLexicalStart = performance.now();

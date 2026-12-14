@@ -48,54 +48,6 @@ create index if not exists chunks_space_note_idx
   on public.chunks (space_id, note_id)
   where note_id is not null and deleted_at is null;
 
-create or replace function private.library_document_eligible(
-  target_document_id uuid,
-  allowed_reading_statuses text[],
-  allowed_brain_statuses text[]
-)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1
-    from public.documents d
-    where d.id = target_document_id
-      and d.deleted_at is null
-      and d.space_id in (select private.space_ids_for_user())
-      and exists (
-        select 1
-        from public.project_items pi
-        where pi.space_id = d.space_id
-          and pi.document_id = d.id
-          and pi.deleted_at is null
-          and pi.project_id in (select private.granted_project_ids('source:read'))
-      )
-      and exists (
-        select 1
-        from public.project_items pi
-        where pi.space_id = d.space_id
-          and pi.document_id = d.id
-          and pi.deleted_at is null
-          and pi.project_id in (
-            select private.granted_project_ids('documents:read')
-            union
-            select private.granted_project_ids('brain:read')
-          )
-      )
-      and (
-        allowed_reading_statuses is null
-        or d.reading_status = any(allowed_reading_statuses)
-      )
-      and (
-        allowed_brain_statuses is null
-        or d.brain_status = any(allowed_brain_statuses)
-      )
-  )
-$$;
-
 create or replace function private.library_eligible_document_ids(
   allowed_reading_statuses text[],
   allowed_brain_statuses text[]
@@ -150,98 +102,6 @@ as $$
       allowed_brain_statuses is null
       or d.brain_status = any(allowed_brain_statuses)
     )
-$$;
-
-create or replace function private.library_highlight_eligible(
-  target_highlight_id uuid,
-  allowed_reading_statuses text[],
-  allowed_brain_statuses text[],
-  required_origin text,
-  required_provenance text
-)
-returns boolean
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select exists (
-    select 1
-    from public.highlights h
-    left join public.documents d
-      on d.space_id = h.space_id
-     and d.id = h.document_id
-    where h.id = target_highlight_id
-      and h.deleted_at is null
-      and h.space_id in (select private.space_ids_for_user())
-      and (
-        exists (
-          select 1
-          from public.project_items pi
-          where pi.space_id = h.space_id
-            and pi.highlight_id = h.id
-            and pi.deleted_at is null
-            and pi.project_id in (
-              select private.granted_project_ids('brain:read')
-              union
-              select private.granted_project_ids('highlights:read')
-            )
-        )
-        or (
-          h.document_id is not null
-          and d.id is not null
-          and d.deleted_at is null
-          and exists (
-            select 1
-            from public.project_items pi
-            where pi.space_id = d.space_id
-              and pi.document_id = d.id
-              and pi.deleted_at is null
-              and pi.project_id in (
-                select private.granted_project_ids('brain:read')
-                union
-                select private.granted_project_ids('highlights:read')
-              )
-          )
-        )
-      )
-      and (
-        required_origin is null
-        or (required_origin = 'document' and h.document_id is not null)
-        or (required_origin = 'standalone' and h.document_id is null)
-      )
-      and (
-        required_provenance is null
-        or h.provenance = required_provenance
-      )
-      and (
-        h.document_id is null
-        or (
-          d.id is not null
-          and d.deleted_at is null
-          and (
-            not exists (
-              select 1
-              from public.project_items pi
-              where pi.space_id = d.space_id
-                and pi.document_id = d.id
-                and pi.deleted_at is null
-                and pi.project_id in (select private.granted_project_ids('documents:read'))
-            )
-            or (
-              (
-                allowed_reading_statuses is null
-                or d.reading_status = any(allowed_reading_statuses)
-              )
-              and (
-                allowed_brain_statuses is null
-                or d.brain_status = any(allowed_brain_statuses)
-              )
-            )
-          )
-        )
-      )
-  )
 $$;
 
 create or replace function private.library_eligible_highlights(
@@ -356,60 +216,6 @@ as $$
         )
       )
     )
-$$;
-
-create or replace function private.library_highlight_chunk_parts(
-  target_highlight_id uuid
-)
-returns text[]
-language sql
-stable
-security definer
-set search_path = ''
-as $$
-  select coalesce(
-    (
-      select array[h.text, coalesce(h.note, '')]
-      from public.highlights h
-      where h.id = target_highlight_id
-        and h.deleted_at is null
-        and h.space_id in (select private.space_ids_for_user())
-        and (
-          exists (
-            select 1
-            from public.project_items pi
-            where pi.space_id = h.space_id
-              and pi.highlight_id = h.id
-              and pi.deleted_at is null
-              and pi.project_id in (
-                select private.granted_project_ids('brain:read')
-                union
-                select private.granted_project_ids('highlights:read')
-              )
-          )
-          or (
-            h.document_id is not null
-            and exists (
-              select 1
-              from public.documents dp
-              join public.project_items pi
-                on pi.space_id = dp.space_id
-               and pi.document_id = dp.id
-               and pi.deleted_at is null
-              where dp.space_id = h.space_id
-                and dp.id = h.document_id
-                and dp.deleted_at is null
-                and pi.project_id in (
-                  select private.granted_project_ids('brain:read')
-                  union
-                  select private.granted_project_ids('highlights:read')
-                )
-            )
-          )
-        )
-    ),
-    array[]::text[]
-  )
 $$;
 
 create or replace function private.library_visibility_digest(requested_ops text[])
@@ -573,20 +379,11 @@ create policy chunks_agent_select on public.chunks
     )
   );
 
-revoke all on function private.library_document_eligible(uuid, text[], text[]) from public, anon, authenticated;
-grant execute on function private.library_document_eligible(uuid, text[], text[]) to almetia_agent;
-
 revoke all on function private.library_eligible_document_ids(text[], text[]) from public, anon, authenticated;
 grant execute on function private.library_eligible_document_ids(text[], text[]) to almetia_agent;
 
-revoke all on function private.library_highlight_eligible(uuid, text[], text[], text, text) from public, anon, authenticated;
-grant execute on function private.library_highlight_eligible(uuid, text[], text[], text, text) to almetia_agent;
-
 revoke all on function private.library_eligible_highlights(text[], text[], text, text) from public, anon, authenticated;
 grant execute on function private.library_eligible_highlights(text[], text[], text, text) to almetia_agent;
-
-revoke all on function private.library_highlight_chunk_parts(uuid) from public, anon, authenticated;
-grant execute on function private.library_highlight_chunk_parts(uuid) to almetia_agent;
 
 revoke all on function private.library_visibility_digest(text[]) from public, anon;
 grant execute on function private.library_visibility_digest(text[]) to authenticated, almetia_agent;

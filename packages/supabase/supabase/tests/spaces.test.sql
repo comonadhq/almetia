@@ -1,6 +1,6 @@
 begin;
 
-select plan(455);
+select plan(444);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 27 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -4440,17 +4440,27 @@ select is(
 );
 
 select ok(
-  not has_function_privilege('anon', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
-  and not has_function_privilege('public', 'private.library_document_eligible(uuid, text[], text[])', 'EXECUTE')
-  and not has_function_privilege('anon', 'private.library_eligible_document_ids(text[], text[])', 'EXECUTE')
+  not has_function_privilege('anon', 'private.library_eligible_document_ids(text[], text[])', 'EXECUTE')
   and not has_function_privilege('public', 'private.library_eligible_document_ids(text[], text[])', 'EXECUTE')
-  and not has_function_privilege('anon', 'private.library_highlight_eligible(uuid, text[], text[], text, text)', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_eligible_highlights(text[], text[], text, text)', 'EXECUTE')
   and not has_function_privilege('public', 'private.library_eligible_highlights(text[], text[], text, text)', 'EXECUTE')
-  and not has_function_privilege('anon', 'private.library_highlight_chunk_parts(uuid)', 'EXECUTE')
-  and not has_function_privilege('public', 'private.library_highlight_chunk_parts(uuid)', 'EXECUTE')
   and not has_function_privilege('anon', 'private.library_visibility_digest(text[])', 'EXECUTE'),
   'library search helper functions revoke execute from anon and public'
+);
+
+select ok(
+  not exists (
+    select 1
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'private'
+      and p.proname in (
+        'library_document_eligible',
+        'library_highlight_eligible',
+        'library_highlight_chunk_parts'
+      )
+  ),
+  'replaced per-row scalar library eligibility helpers are absent'
 );
 
 select set_config('request.jwt.claim.sub', user_a::text, true) from _lib194;
@@ -4460,21 +4470,6 @@ select is(
   (select count(*)::integer from public.chunks where space_id = (select space_a from _lib194)),
   1,
   'documents:read plus source:read without brain:read sees granted Document body chunk only'
-);
-select is(
-  private.library_document_eligible((select doc_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
-  true,
-  'library_document_eligible admits granted active Document with documents:read plus source:read'
-);
-select is(
-  private.library_document_eligible((select doc_b from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
-  false,
-  'library_document_eligible hides ungranted Project B Document'
-);
-select is(
-  private.library_document_eligible((select doc_discarded from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
-  false,
-  'library_document_eligible filters out discarded Document when excluded'
 );
 select is(
   (
@@ -4499,11 +4494,6 @@ select is(
   'documents:read without source:read sees 0 Document body chunks'
 );
 select is(
-  private.library_document_eligible((select doc_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen']),
-  false,
-  'library_document_eligible returns false without source:read'
-);
-select is(
   (
     select count(*)::integer
     from private.library_eligible_document_ids(array['inbox','later','archived'], array['none','reference','evergreen'])
@@ -4525,25 +4515,14 @@ select is(
   2,
   'highlights:read sees granted inherited and standalone Highlight chunks'
 );
-select is(
-  private.library_highlight_eligible((select hl_a from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], 'document', null),
-  true,
-  'library_highlight_eligible admits granted inherited Highlight with highlights:read'
-);
-select is(
-  private.library_highlight_eligible((select hl_discarded from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], null, null),
-  true,
-  'library_highlight_eligible ignores parent status when grant lacks documents:read'
-);
-select is(
-  private.library_highlight_eligible((select hl_private from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], null, null),
-  false,
-  'library_highlight_eligible hides ungranted Project B Highlight'
-);
 select ok(
   exists (
-    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
+    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], 'document', null) eh
     where eh.highlight_id = (select hl_a from _lib194)
+  )
+  and not exists (
+    select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], 'document', null) eh
+    where eh.highlight_id = (select hl_standalone from _lib194)
   )
   and exists (
     select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
@@ -4557,17 +4536,12 @@ select ok(
     select 1 from private.library_eligible_highlights(array['inbox','later','archived'], array['none','reference','evergreen'], null, null) eh
     where eh.highlight_id = (select hl_private from _lib194)
   ),
-  'library_eligible_highlights admits granted Highlights without parent status leak and hides ungranted Project B Highlight'
+  'library_eligible_highlights admits granted Highlights without parent status leak, filters origin, and hides ungranted Project B Highlight'
 );
 reset role;
 
 update public.agent_grants set operations = array['documents:read','highlights:read','source:read'] where id = (select grant_id from _lib194);
 set local role almetia_agent;
-select is(
-  private.library_highlight_eligible((select hl_discarded from _lib194), array['inbox','later','archived'], array['none','reference','evergreen'], null, null),
-  false,
-  'library_highlight_eligible excludes Highlight on granted discarded parent when grant has documents:read'
-);
 select is(
   (
     select count(*)::integer
@@ -4583,12 +4557,6 @@ update public.documents set reading_status = 'discarded', brain_status = 'refere
 insert into public.project_items (space_id, project_id, highlight_id)
 select space_a, proj_a, hl_private from _lib194;
 set local role almetia_agent;
-select ok(
-  private.library_highlight_eligible((select hl_private from _lib194), array['inbox'], array['evergreen'], null, null)
-  and private.library_highlight_eligible((select hl_private from _lib194), array['archived'], array['reference'], null, null)
-  and private.library_highlight_eligible((select hl_private from _lib194), array['discarded'], array['none'], null, null),
-  'library_highlight_eligible ignores ungranted parent Document reading_status, brain_status, and discarded bit for directly shared Highlights'
-);
 select ok(
   exists (
     select 1 from private.library_eligible_highlights(array['inbox'], array['evergreen'], null, null) eh
@@ -4657,12 +4625,6 @@ set text = E'Wayfinding literal\n\nNote: inside text',
 where id = (select hl_a from _lib194);
 set local role authenticated;
 select throws_ok(
-  $$select private.library_highlight_chunk_parts((select hl_a from _lib194))$$,
-  '42501',
-  null,
-  'authenticated role cannot call private.library_highlight_chunk_parts'
-);
-select throws_ok(
   $$select * from private.library_eligible_document_ids(null, null)$$,
   '42501',
   null,
@@ -4683,16 +4645,6 @@ select throws_ok(
 reset role;
 
 set local role almetia_agent;
-select is(
-  private.library_highlight_chunk_parts((select hl_a from _lib194)),
-  array[E'Wayfinding literal\n\nNote: inside text', 'Actual note tail'],
-  'library_highlight_chunk_parts returns exact text and note for a brain:read Highlight with literal Note marker'
-);
-select is(
-  private.library_highlight_chunk_parts((select hl_private from _lib194)),
-  array[]::text[],
-  'library_highlight_chunk_parts returns empty array for an ungranted Highlight'
-);
 select ok(
   exists (
     select 1
@@ -4750,7 +4702,6 @@ set local role almetia_agent;
 select ok(
   (select count(*) from public.chunks where space_id = (select space_a from _lib194)) = 0
   and (select count(*) from public.notes where space_id = (select space_a from _lib194)) = 0
-  and private.library_highlight_chunk_parts((select hl_a from _lib194)) = array[]::text[]
   and not exists (select 1 from private.library_eligible_document_ids(null, null))
   and not exists (select 1 from private.library_eligible_highlights(null, null, null, null))
   and private.library_visibility_digest(array['brain:read','source:read']) is null,
