@@ -19,6 +19,11 @@ import {
 import { and, eq, isNull } from "drizzle-orm";
 import { attachDocumentsToProjectInTx } from "./email";
 import { canonicalizeUrl, type ExtractedDocument } from "./extract";
+import {
+  type DocumentTitleIdentity,
+  type TitleEmbeddingCandidate,
+  titleEmbeddingFor,
+} from "./persist";
 
 export {
   type TelegramCapturePayload,
@@ -153,23 +158,16 @@ export async function ensureTelegramSourceInTx(
   return row.id;
 }
 
-export async function materializeTelegramUrlsInTx(
-  tx: AlmetiaDb,
-  input: {
-    readonly spaceId: string;
-    readonly payload: TelegramCaptureUrlsPayload;
-    readonly activeProjectId: string | null;
-  },
-): Promise<MaterializedTelegramUrlsResult> {
-  const sourceId = await ensureTelegramSourceInTx(tx, input.spaceId);
-  const documentIds: string[] = [];
-  const cacheUrlDocumentIds: string[] = [];
-  const retriedDocumentIds: string[] = [];
-  let documentsCreated = 0;
-  let documentsMatched = 0;
+export interface TelegramUrlDocumentPlan extends DocumentTitleIdentity {
+  readonly canonicalUrl: string;
+}
 
+export function planTelegramUrlDocuments(
+  payload: TelegramCaptureUrlsPayload,
+): readonly TelegramUrlDocumentPlan[] {
+  const plans: TelegramUrlDocumentPlan[] = [];
   const seenCanonical = new Set<string>();
-  for (const rawUrl of input.payload.urls) {
+  for (const rawUrl of payload.urls) {
     let canonical: string;
     try {
       const parsed = new URL(rawUrl);
@@ -182,6 +180,33 @@ export async function materializeTelegramUrlsInTx(
     }
     if (seenCanonical.has(canonical)) continue;
     seenCanonical.add(canonical);
+    plans.push({
+      canonicalUrl: canonical,
+      title: derivePlaceholderTitleFromUrl(canonical),
+      author: payload.attribution,
+    });
+  }
+  return plans;
+}
+
+export async function materializeTelegramUrlsInTx(
+  tx: AlmetiaDb,
+  input: {
+    readonly spaceId: string;
+    readonly payload: TelegramCaptureUrlsPayload;
+    readonly activeProjectId: string | null;
+    readonly titleEmbeddings?: readonly TitleEmbeddingCandidate[] | undefined;
+  },
+): Promise<MaterializedTelegramUrlsResult> {
+  const sourceId = await ensureTelegramSourceInTx(tx, input.spaceId);
+  const documentIds: string[] = [];
+  const cacheUrlDocumentIds: string[] = [];
+  const retriedDocumentIds: string[] = [];
+  let documentsCreated = 0;
+  let documentsMatched = 0;
+
+  for (const plan of planTelegramUrlDocuments(input.payload)) {
+    const canonical = plan.canonicalUrl;
 
     const metadata: Record<string, unknown> = {
       titleSource: TITLE_SOURCE_URL_FALLBACK,
@@ -201,8 +226,9 @@ export async function materializeTelegramUrlsInTx(
         spaceId: input.spaceId,
         sourceId,
         kind: "web",
-        title: derivePlaceholderTitleFromUrl(canonical),
-        author: input.payload.attribution,
+        title: plan.title,
+        author: plan.author,
+        titleEmbedding: titleEmbeddingFor(input.titleEmbeddings ?? [], plan),
         canonicalUrl: canonical,
         externalId: `telegram:${String(input.payload.updateId)}:${createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16)}`,
         readingStatus: "inbox",

@@ -9,6 +9,7 @@ import {
   recallCards,
 } from "@almetia/db";
 import { embedTextsWithFallback } from "@almetia/domain-ai";
+import { chunkMarkdown } from "@almetia/domain-ingestion";
 import { clearDailyQuoteForSubject } from "./daily-quote";
 import {
   collectUniqueNoteLinks,
@@ -32,6 +33,7 @@ import {
   eq,
   ilike,
   inArray,
+  isNotNull,
   isNull,
   ne,
   or,
@@ -147,13 +149,45 @@ function serializeNoteRecord(row: typeof notes.$inferSelect): NoteRecordDto {
   };
 }
 
-async function embedNoteChunk(
+const NOTE_CHUNK_EMBED_BATCH_SIZE = 64;
+const NOTE_CHUNK_INSERT_BATCH_SIZE = 200;
+
+function buildNoteChunks(
   title: string,
   bodyMarkdown: string,
-): Promise<readonly number[]> {
+): readonly {
+  readonly chunkIndex: number;
+  readonly content: string;
+  readonly anchor: Record<string, unknown>;
+}[] {
   const searchable = `${title}\n\n${bodyMarkdown}`;
-  const vectors = await embedTextsWithFallback([searchable]);
-  return vectors[0] ?? [];
+  const pieces = chunkMarkdown(searchable);
+  if (pieces.length === 0) {
+    return [{ chunkIndex: 0, content: searchable, anchor: {} }];
+  }
+  return pieces.map((piece) => ({
+    chunkIndex: piece.chunkIndex,
+    content: piece.content,
+    anchor: { ...piece.anchor },
+  }));
+}
+
+async function embedTextsInBatches(
+  texts: readonly string[],
+): Promise<readonly (readonly number[])[]> {
+  const results: (readonly number[])[] = [];
+  for (
+    let start = 0;
+    start < texts.length;
+    start += NOTE_CHUNK_EMBED_BATCH_SIZE
+  ) {
+    const batch = texts.slice(start, start + NOTE_CHUNK_EMBED_BATCH_SIZE);
+    const vectors = await embedTextsWithFallback(batch);
+    for (let idx = 0; idx < batch.length; idx += 1) {
+      results.push(vectors[idx] ?? []);
+    }
+  }
+  return results;
 }
 
 async function upsertNoteSearchChunk(
@@ -163,31 +197,83 @@ async function upsertNoteSearchChunk(
   title: string,
   bodyMarkdown: string,
 ): Promise<void> {
-  const searchable = `${title}\n\n${bodyMarkdown}`;
-  const embedding = await embedNoteChunk(title, bodyMarkdown);
-  const vectorValues = embedding.length === 1536 ? [...embedding] : null;
-  const updated = await tx
+  const pieces = buildNoteChunks(title, bodyMarkdown);
+  const embeddings = await embedTextsInBatches(
+    pieces.map((piece) => piece.content),
+  );
+  const first = pieces[0];
+  if (pieces.length === 1 && first !== undefined) {
+    const vector = embeddings[0] ?? [];
+    const vectorValues = vector.length === 1536 ? [...vector] : null;
+    await tx
+      .update(chunks)
+      .set({ deletedAt: new Date() })
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.noteId, noteId),
+          ne(chunks.chunkIndex, 0),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    const updated = await tx
+      .update(chunks)
+      .set({
+        content: first.content,
+        anchor: first.anchor,
+        embedding: vectorValues,
+      })
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.noteId, noteId),
+          eq(chunks.chunkIndex, 0),
+          isNull(chunks.deletedAt),
+        ),
+      )
+      .returning({ id: chunks.id });
+    if (updated.length === 0) {
+      await tx.insert(chunks).values({
+        spaceId,
+        noteId,
+        chunkIndex: 0,
+        content: first.content,
+        anchor: first.anchor,
+        embedding: vectorValues,
+      });
+    }
+    return;
+  }
+
+  await tx
     .update(chunks)
-    .set({
-      content: searchable,
-      embedding: vectorValues,
-    })
+    .set({ deletedAt: new Date() })
     .where(
       and(
         eq(chunks.spaceId, spaceId),
         eq(chunks.noteId, noteId),
         isNull(chunks.deletedAt),
       ),
-    )
-    .returning({ id: chunks.id });
-  if (updated.length === 0) {
-    await tx.insert(chunks).values({
+    );
+  const rowsToInsert = pieces.map((piece, idx) => {
+    const vector = embeddings[idx] ?? [];
+    return {
       spaceId,
       noteId,
-      chunkIndex: 0,
-      content: searchable,
-      embedding: vectorValues,
-    });
+      chunkIndex: piece.chunkIndex,
+      content: piece.content,
+      anchor: piece.anchor,
+      embedding: vector.length === 1536 ? [...vector] : null,
+    };
+  });
+  for (
+    let start = 0;
+    start < rowsToInsert.length;
+    start += NOTE_CHUNK_INSERT_BATCH_SIZE
+  ) {
+    await tx
+      .insert(chunks)
+      .values(rowsToInsert.slice(start, start + NOTE_CHUNK_INSERT_BATCH_SIZE));
   }
 }
 
@@ -688,34 +774,11 @@ export async function listNoteBacklinks(
   };
 }
 
-/** Lists active Evergreen Notes in a Space with outgoing link and backlink counts. */
-export async function listNotes(
+async function attachNoteLinkCounts(
   tx: AlmetiaDb,
   spaceId: string,
-  input: { readonly query?: string | undefined; readonly limit: number },
+  noteRows: readonly (typeof notes.$inferSelect)[],
 ): Promise<readonly NoteSummaryDto[]> {
-  const conditions = [eq(notes.spaceId, spaceId), isNull(notes.deletedAt)];
-  const trimmedQuery = input.query?.trim();
-  if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
-    const escaped = trimmedQuery.replace(/[%_\\]/g, "\\$&");
-    const pattern = `%${escaped}%`;
-    const matchClause = or(
-      ilike(notes.title, pattern),
-      ilike(notes.slug, pattern),
-      ilike(notes.bodyMarkdown, pattern),
-    );
-    if (matchClause !== undefined) {
-      conditions.push(matchClause);
-    }
-  }
-
-  const noteRows = await tx
-    .select()
-    .from(notes)
-    .where(and(...conditions))
-    .orderBy(desc(notes.updatedAt), desc(notes.id))
-    .limit(input.limit);
-
   if (noteRows.length === 0) {
     return [];
   }
@@ -770,6 +833,59 @@ export async function listNotes(
     outgoingLinkCount: outgoingCounts.get(row.id) ?? 0,
     backlinkCount: backlinkCounts.get(row.id) ?? 0,
   }));
+}
+
+export async function hydrateNotesByIds(
+  tx: AlmetiaDb,
+  spaceId: string,
+  noteIds: readonly string[],
+): Promise<readonly NoteSummaryDto[]> {
+  if (noteIds.length === 0) {
+    return [];
+  }
+  const rows = await tx
+    .select()
+    .from(notes)
+    .where(
+      and(
+        eq(notes.spaceId, spaceId),
+        inArray(notes.id, [...noteIds]),
+        isNull(notes.deletedAt),
+      ),
+    );
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const ordered: (typeof notes.$inferSelect)[] = [];
+  for (const id of noteIds) {
+    const row = byId.get(id);
+    if (row !== undefined) {
+      ordered.push(row);
+    }
+  }
+  return attachNoteLinkCounts(tx, spaceId, ordered);
+}
+
+/** Lists active Evergreen Notes in a Space with outgoing link and backlink counts. */
+export async function listNotes(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: { readonly query?: string | undefined; readonly limit: number },
+): Promise<readonly NoteSummaryDto[]> {
+  const conditions = [eq(notes.spaceId, spaceId), isNull(notes.deletedAt)];
+  const trimmedQuery = input.query?.trim();
+  if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
+    conditions.push(
+      sql`${notes.searchTsv} @@ websearch_to_tsquery('english', ${trimmedQuery})`,
+    );
+  }
+
+  const noteRows = await tx
+    .select()
+    .from(notes)
+    .where(and(...conditions))
+    .orderBy(desc(notes.updatedAt), desc(notes.id))
+    .limit(input.limit);
+
+  return attachNoteLinkCounts(tx, spaceId, noteRows);
 }
 
 /** Loads one Evergreen Note with resolved outgoing links and incoming backlinks. */
@@ -977,13 +1093,65 @@ export async function updateAgentNote(
     updated.title !== existing.title ||
     updated.bodyMarkdown !== existing.bodyMarkdown
   ) {
-    const embedding = await embedNoteChunk(updated.title, updated.bodyMarkdown);
-    if (embedding.length === 1536) {
-      const vectorLiteral = `[${embedding.join(",")}]`;
-      await tx.execute(
-        sql`select private.set_agent_chunk_embedding('note', ${updated.id}::uuid, ${vectorLiteral}::extensions.vector(1536))`,
-      );
+    const pieces = buildNoteChunks(updated.title, updated.bodyMarkdown);
+    const storedEmbedded =
+      updated.bodyMarkdown === existing.bodyMarkdown
+        ? await tx
+            .select({
+              chunkIndex: chunks.chunkIndex,
+              content: chunks.content,
+            })
+            .from(chunks)
+            .where(
+              and(
+                eq(chunks.spaceId, spaceId),
+                eq(chunks.noteId, updated.id),
+                isNull(chunks.deletedAt),
+                isNotNull(chunks.embedding),
+              ),
+            )
+        : [];
+    const embeddedByIndex = new Map<number, Set<string>>();
+    for (const row of storedEmbedded) {
+      const contents = embeddedByIndex.get(row.chunkIndex);
+      if (contents === undefined) {
+        embeddedByIndex.set(row.chunkIndex, new Set([row.content]));
+      } else {
+        contents.add(row.content);
+      }
     }
+    const embedIndexes: number[] = [];
+    for (let idx = 0; idx < pieces.length; idx += 1) {
+      const piece = pieces[idx];
+      if (
+        piece !== undefined &&
+        !(embeddedByIndex.get(idx)?.has(piece.content) ?? false)
+      ) {
+        embedIndexes.push(idx);
+      }
+    }
+    const freshEmbeddings = await embedTextsInBatches(
+      embedIndexes.map((idx) => pieces[idx]?.content ?? ""),
+    );
+    const embeddingsByIndex = new Map<number, readonly number[]>();
+    for (let offset = 0; offset < embedIndexes.length; offset += 1) {
+      const targetIndex = embedIndexes[offset];
+      const vector = freshEmbeddings[offset];
+      if (targetIndex !== undefined && vector !== undefined) {
+        embeddingsByIndex.set(targetIndex, vector);
+      }
+    }
+    const payload = pieces.map((piece, idx) => {
+      const vector = embeddingsByIndex.get(idx) ?? [];
+      return {
+        content: piece.content,
+        anchor: piece.anchor,
+        embedding: vector.length === 1536 ? `[${vector.join(",")}]` : null,
+      };
+    });
+    await tx.execute(
+      sql`select private.replace_agent_note_chunks(${updated.id}::uuid, ${JSON.stringify(payload)}::jsonb)`,
+    );
   }
   const detail = await getNoteById(tx, spaceId, input.id);
   if (detail.kind !== "ok") return detail;

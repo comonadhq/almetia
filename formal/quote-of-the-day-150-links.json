@@ -318,6 +318,16 @@
       "control": "b02-library-cursor-schema",
       "kind": "regression",
       "reason": "Preserves existing ListDocumentsInputSchema cursor coverage in packages/schemas/src/today.test.ts."
+    },
+    {
+      "control": "pgtap-library-search",
+      "kind": "regression",
+      "reason": "Covers #194 library search indexes and RLS assertions in packages/supabase/supabase/tests/spaces.test.sql."
+    },
+    {
+      "control": "library-search-list-subset",
+      "kind": "regression",
+      "reason": "Covers #194 library search list query delegation in apps/api/src/doors.test.ts."
     }
   ]
 }

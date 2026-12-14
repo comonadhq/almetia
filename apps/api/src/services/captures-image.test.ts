@@ -5,6 +5,7 @@ import path from "node:path";
 import { crc32 } from "node:zlib";
 import {
   bootSpaceDb,
+  chunks,
   documentMedia,
   documentMediaLinks,
   documentSnapshots,
@@ -15,7 +16,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { ImageCaptureInputSchema } from "@almetia/schemas";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import type { SpacePrincipal } from "../auth/jwks";
 import { captureImageDocument } from "./captures";
 import { finalizeMediaUpload, reserveMediaUpload } from "./media";
@@ -324,6 +325,80 @@ describe("B14 image Document capture service [control:b14-image-capture]", () =>
     if (fallbackMissing.kind === "ok") {
       expect(fallbackMissing.result.resolvedToInbox).toBe(true);
     }
+  });
+
+  test("persists a 1536-dim title_embedding and indexes caption-only text in body chunks, writing null when embedding fails [control:snapshot-chunks-replace]", async () => {
+    const tenant = await seedSpace("embed");
+    const embeddedMedia = await createReadyShareMedia(tenant.principal, 7);
+    const failedMedia = await createReadyShareMedia(tenant.principal, 8);
+    const caption = "Kanban sketch of the overlap chunker rollout";
+    const embedCalls: string[][] = [];
+
+    const embedded = await captureImageDocument(
+      spaceDb,
+      tenant.principal,
+      ImageCaptureInputSchema.parse({ mediaId: embeddedMedia, caption }),
+      {
+        embedTexts: async (texts) => {
+          embedCalls.push([...texts]);
+          return texts.map((_, index) =>
+            Array.from({ length: 1536 }, () => index + 1),
+          );
+        },
+      },
+    );
+    const failed = await captureImageDocument(
+      spaceDb,
+      tenant.principal,
+      ImageCaptureInputSchema.parse({ mediaId: failedMedia, caption }),
+      { embedTexts: async (texts) => texts.map(() => []) },
+    );
+    if (embedded.kind !== "ok" || failed.kind !== "ok") {
+      throw new Error("Expected both image captures to succeed");
+    }
+
+    expect(embedCalls.flat()).toContain(caption);
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: tenant.userId, role: "authenticated" },
+      async (tx) => {
+        const docs = await tx
+          .select({
+            id: documents.id,
+            titleEmbedding: documents.titleEmbedding,
+          })
+          .from(documents)
+          .where(eq(documents.spaceId, tenant.spaceId));
+        const embeddedDoc = docs.find(
+          (row) => row.id === embedded.result.documentId,
+        );
+        const failedDoc = docs.find(
+          (row) => row.id === failed.result.documentId,
+        );
+        expect(embeddedDoc?.titleEmbedding).toHaveLength(1536);
+        expect(failedDoc).toBeDefined();
+        expect(failedDoc?.titleEmbedding).toBeNull();
+
+        for (const documentId of [
+          embedded.result.documentId,
+          failed.result.documentId,
+        ]) {
+          const body = await tx
+            .select({ content: chunks.content, embedding: chunks.embedding })
+            .from(chunks)
+            .where(
+              and(
+                eq(chunks.documentId, documentId),
+                isNull(chunks.highlightId),
+                isNull(chunks.noteId),
+                isNull(chunks.deletedAt),
+              ),
+            );
+          expect(body).toHaveLength(1);
+          expect(body[0]?.content).toContain(caption);
+        }
+      },
+    );
   });
 
   test("splits NOT VALID add, VALIDATE CONSTRAINT, and constraint swap across separate migration transactions so validation never holds AccessExclusiveLock [criterion:B14-IMAGE-1]", () => {

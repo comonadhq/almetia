@@ -19,7 +19,14 @@ import {
   tags,
   withSpaceTransaction,
 } from "@almetia/db";
-import { chunkMarkdown } from "@almetia/domain-ingestion";
+import {
+  chunkMarkdown,
+  type EmbedTextsFn,
+  embedDocumentTitleCandidates,
+  type TitleEmbeddingCandidate,
+  titleEmbeddingFor,
+  titleEmbeddingUpdate,
+} from "@almetia/domain-ingestion";
 import { foldRecallCard, type RecallEvent } from "@almetia/domain-recall";
 import {
   type ExportBundleV1,
@@ -953,6 +960,7 @@ async function upsertDocuments(
   tx: AlmetiaDb,
   spaceId: string,
   items: readonly ExportDocument[],
+  titleCandidates: readonly TitleEmbeddingCandidate[],
 ): Promise<number> {
   if (items.length === 0) return 0;
   const referencedSources = items
@@ -974,7 +982,11 @@ async function upsertDocuments(
   }
 
   const existingRows = await tx
-    .select({ id: documents.id })
+    .select({
+      id: documents.id,
+      title: documents.title,
+      author: documents.author,
+    })
     .from(documents)
     .where(
       and(
@@ -985,7 +997,7 @@ async function upsertDocuments(
         ),
       ),
     );
-  const existingIds = new Set(existingRows.map((row) => row.id));
+  const existingById = new Map(existingRows.map((row) => [row.id, row]));
 
   for (const item of items) {
     const values = {
@@ -1006,16 +1018,21 @@ async function upsertDocuments(
       metadata: item.metadata,
       deletedAt: null,
     };
-    if (existingIds.has(item.id)) {
+    const existing = existingById.get(item.id);
+    if (existing !== undefined) {
       await tx
         .update(documents)
-        .set(values)
+        .set({
+          ...values,
+          ...titleEmbeddingUpdate(titleCandidates, existing, item),
+        })
         .where(and(eq(documents.spaceId, spaceId), eq(documents.id, item.id)));
     } else {
       await tx.insert(documents).values({
         id: item.id,
         spaceId,
         ...values,
+        titleEmbedding: titleEmbeddingFor(titleCandidates, item),
         createdAt: new Date(item.createdAt),
         updatedAt: new Date(item.updatedAt),
       });
@@ -1972,6 +1989,7 @@ async function rebuildRestoredChunks(
   tx: AlmetiaDb,
   spaceId: string,
   manifest: ExportManifestV1,
+  embedTexts: EmbedTextsFn,
 ): Promise<number> {
   const docIds = Array.from(
     new Set([
@@ -2064,19 +2082,34 @@ async function rebuildRestoredChunks(
   }
 
   for (const note of manifest.notes) {
-    pending.push({
-      documentId: null,
-      highlightId: null,
-      noteId: note.id,
-      chunkIndex: 0,
-      content: `${note.title}\n\n${note.bodyMarkdown}`,
-      anchor: {},
-    });
+    const searchable = `${note.title}\n\n${note.bodyMarkdown}`;
+    const noteChunks = chunkMarkdown(searchable);
+    if (noteChunks.length === 0) {
+      pending.push({
+        documentId: null,
+        highlightId: null,
+        noteId: note.id,
+        chunkIndex: 0,
+        content: searchable,
+        anchor: {},
+      });
+    } else {
+      for (const tc of noteChunks) {
+        pending.push({
+          documentId: null,
+          highlightId: null,
+          noteId: note.id,
+          chunkIndex: tc.chunkIndex,
+          content: tc.content,
+          anchor: { ...tc.anchor },
+        });
+      }
+    }
   }
 
   if (pending.length === 0) return 0;
 
-  const embeddings = await embedBatchTexts(pending.map((item) => item.content));
+  const embeddings = await embedTexts(pending.map((item) => item.content));
   const rowsToInsert = pending.map((item, idx) => {
     const vector = embeddings[idx] ?? [];
     return {
@@ -2106,8 +2139,14 @@ export async function restoreSpaceExport(
   spaceDb: SpaceDb,
   actor: { readonly userId: string; readonly spaceId: string },
   input: ExportRestoreInput,
+  options?: { readonly embedTexts?: EmbedTextsFn | undefined },
 ): Promise<ExportRestoreOutcome> {
   const { manifest } = input;
+  const embedTexts = options?.embedTexts ?? ((texts) => embedBatchTexts(texts));
+  const titleCandidates = await embedDocumentTitleCandidates(
+    embedTexts,
+    manifest.documents,
+  );
 
   try {
     const summary = await withSpaceTransaction(
@@ -2142,6 +2181,7 @@ export async function restoreSpaceExport(
           tx,
           actor.spaceId,
           manifest.documents,
+          titleCandidates,
         );
         const snapshotsCount = await upsertSnapshots(
           tx,
@@ -2189,6 +2229,7 @@ export async function restoreSpaceExport(
           tx,
           actor.spaceId,
           manifest,
+          embedTexts,
         );
 
         return {

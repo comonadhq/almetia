@@ -66,6 +66,11 @@ create table public.documents (
   word_count integer,
   ai_summary text,
   metadata jsonb not null default '{}',
+  title_tsv tsvector generated always as (
+    setweight(to_tsvector('english', left(coalesce(title, ''), 65536)), 'A')
+    || setweight(to_tsvector('english', left(coalesce(author, ''), 16384)), 'B')
+  ) stored,
+  title_embedding extensions.vector(1536),
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
@@ -101,6 +106,13 @@ create index documents_space_external_id_idx
 create index documents_space_last_read_idx
   on public.documents (space_id, last_read_at desc)
   where last_read_at is not null and deleted_at is null;
+create index documents_title_tsv_gin_idx on public.documents using gin (title_tsv);
+create index documents_title_embedding_hnsw_idx
+  on public.documents using hnsw (title_embedding extensions.vector_cosine_ops)
+  where title_embedding is not null and deleted_at is null;
+create index documents_space_title_embedding_idx
+  on public.documents (space_id, id)
+  where title_embedding is not null and deleted_at is null;
 
 alter table public.documents enable row level security;
 alter table public.documents force row level security;

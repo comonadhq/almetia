@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -12,11 +13,13 @@ import {
   documentMediaLinks,
   documents,
   documentSnapshots,
+  highlights,
   type SpaceDb,
   spaces,
 } from "@almetia/db";
-import { AiService, FakeAiLayer } from "@almetia/domain-ai";
+import { AiError, AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
+  chunkMarkdown,
   derivePlaceholderTitleFromUrl,
   extractMarkdownImageUrls,
   makeGuardedWebFetchLayer,
@@ -32,6 +35,7 @@ import triggerConfig, {
 } from "../../trigger.config";
 import {
   executeCacheDocumentUrl,
+  repairLegacyDocumentSnapshots,
   runCacheAndEnrichPipeline,
   STALL_TIMEOUT_MS,
   sweepStalled,
@@ -1786,5 +1790,613 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
         rmSync(tmpOut, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe("cache_url title_embedding and Snapshot chunk replacement [control:snapshot-chunks-replace]", () => {
+  let spaceDb: SpaceDb;
+  const userId = randomUUID();
+  let spaceId = "";
+  const EXTRACTED_TITLE = "Embedding Extracted Title";
+  const pageHtml = `<!doctype html><html><head><title>${EXTRACTED_TITLE}</title></head><body><article><h1>${EXTRACTED_TITLE}</h1><p>${FIXTURE_PAGES[1]?.body ?? ""}</p></article></body></html>`;
+  const staticLayer = Layer.succeed(WebFetchService, {
+    fetchHtml: async () => pageHtml,
+  });
+  const failingEmbedAiLayer = Layer.effect(
+    AiService,
+    Effect.map(AiService, (base) => ({
+      ...base,
+      embedTexts: () =>
+        Effect.fail(
+          new AiError({ operation: "embed", message: "gateway down" }),
+        ),
+    })),
+  ).pipe(Layer.provide(FakeAiLayer));
+  const staleVector = Array.from({ length: 1536 }, () => 0.25);
+
+  async function seedPendingWithStaleVector(): Promise<string> {
+    const url = `https://fixtures.almetia.test/title-embed/${randomUUID()}`;
+    const [row] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: derivePlaceholderTitleFromUrl(url),
+        canonicalUrl: url,
+        fetchStatus: "pending",
+        metadata: { titleSource: "url_fallback" },
+        titleEmbedding: staleVector,
+      })
+      .returning({ id: documents.id });
+    if (row === undefined) throw new Error("Expected seeded Document");
+    return row.id;
+  }
+
+  async function readDocument(documentId: string) {
+    const [row] = await spaceDb.db
+      .select({
+        title: documents.title,
+        titleEmbedding: documents.titleEmbedding,
+      })
+      .from(documents)
+      .where(eq(documents.id, documentId));
+    return row;
+  }
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}::uuid, ${`tasks-title-embed-${userId}@almetia.test`})
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, userId));
+    const first = rows[0];
+    if (first === undefined) throw new Error("Expected Space for test user");
+    spaceId = first.id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    await spaceDb.close();
+  });
+
+  test("writes a fresh 1536-dim title_embedding for the extracted title", async () => {
+    const documentId = await seedPendingWithStaleVector();
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId },
+      { spaceDb, webFetchLayer: staticLayer, aiLayer: FakeAiLayer },
+    );
+
+    expect(settled.status).toBe("ready");
+    const after = await readDocument(documentId);
+    expect(after?.title).toBe(EXTRACTED_TITLE);
+    expect(after?.titleEmbedding).toHaveLength(1536);
+    expect(after?.titleEmbedding).not.toEqual(staleVector);
+  });
+
+  test("clears title_embedding to null when the title changes and embedTexts fails", async () => {
+    const documentId = await seedPendingWithStaleVector();
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId },
+      { spaceDb, webFetchLayer: staticLayer, aiLayer: failingEmbedAiLayer },
+    );
+
+    expect(settled.status).toBe("ready");
+    const after = await readDocument(documentId);
+    expect(after?.title).toBe(EXTRACTED_TITLE);
+    expect(after?.titleEmbedding).toBeNull();
+  });
+
+  test("retires superseded Snapshot body chunks and keeps Highlight chunks intact", async () => {
+    const documentId = await seedPendingWithStaleVector();
+    const [legacy] = await spaceDb.db
+      .insert(chunks)
+      .values({ spaceId, documentId, chunkIndex: 0, content: "old body" })
+      .returning({ id: chunks.id });
+    const [hl] = await spaceDb.db
+      .insert(highlights)
+      .values({
+        spaceId,
+        documentId,
+        text: "kept highlight",
+        contentHash: randomUUID(),
+      })
+      .returning({ id: highlights.id });
+    if (legacy === undefined || hl === undefined) {
+      throw new Error("Expected seeded chunk and Highlight");
+    }
+    const [hlChunk] = await spaceDb.db
+      .insert(chunks)
+      .values({
+        spaceId,
+        documentId,
+        highlightId: hl.id,
+        chunkIndex: 0,
+        content: "kept highlight",
+      })
+      .returning({ id: chunks.id });
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId },
+      { spaceDb, webFetchLayer: staticLayer, aiLayer: FakeAiLayer },
+    );
+
+    expect(settled.status).toBe("ready");
+    const rows = await spaceDb.db
+      .select({
+        id: chunks.id,
+        highlightId: chunks.highlightId,
+        content: chunks.content,
+        deletedAt: chunks.deletedAt,
+      })
+      .from(chunks)
+      .where(eq(chunks.documentId, documentId));
+    expect(rows.find((row) => row.id === legacy.id)?.deletedAt).not.toBeNull();
+    expect(rows.find((row) => row.id === hlChunk?.id)).toMatchObject({
+      content: "kept highlight",
+      deletedAt: null,
+    });
+    const activeBody = rows.filter(
+      (row) => row.highlightId === null && row.deletedAt === null,
+    );
+    expect(activeBody.length).toBeGreaterThan(0);
+    expect(
+      activeBody.some((row) =>
+        row.content.includes(FIXTURE_PAGES[1]?.body.slice(0, 40) ?? "missing"),
+      ),
+    ).toBe(true);
+  });
+
+  test("repairLegacyDocumentSnapshots repairs legacy oversized web and transcript Documents idempotently", async () => {
+    const webBody = `${Array.from({ length: 2_300 }, (_, i) => `webword${i}`).join(" ")} webtailmarker`;
+    const transcriptBody = `${Array.from({ length: 700 }, (_, i) => `cueword${i}`).join(" ")} cuetailmarker`;
+    const [webDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Legacy Web Cache",
+        canonicalUrl: `https://example.com/legacy-web-${randomUUID()}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const [videoDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "Legacy Video Transcript",
+        canonicalUrl: `https://www.youtube.com/watch?v=legacy${randomUUID().slice(0, 6)}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    if (webDoc === undefined || videoDoc === undefined) {
+      throw new Error("Expected legacy web and video Documents");
+    }
+    await spaceDb.db.insert(documentSnapshots).values([
+      {
+        spaceId,
+        documentId: webDoc.id,
+        markdownContent: webBody,
+        sanitizedHtml: null,
+        extractedWith: "defuddle",
+        contentHash: randomUUID(),
+      },
+      {
+        spaceId,
+        documentId: videoDoc.id,
+        markdownContent: transcriptBody,
+        sanitizedHtml: null,
+        extractedWith: "youtube_transcript_txt",
+        contentHash: randomUUID(),
+      },
+    ]);
+    await spaceDb.db.insert(chunks).values([
+      {
+        spaceId,
+        documentId: webDoc.id,
+        chunkIndex: 0,
+        content: webBody.slice(0, 12_000),
+      },
+      {
+        spaceId,
+        documentId: videoDoc.id,
+        chunkIndex: 0,
+        content: transcriptBody,
+      },
+    ]);
+
+    const first = await repairLegacyDocumentSnapshots(spaceDb, {
+      spaceId,
+      limit: 10,
+      aiLayer: FakeAiLayer,
+    });
+    expect(first.repairedDocumentIds).toContain(webDoc.id);
+    expect(first.repairedDocumentIds).toContain(videoDoc.id);
+
+    const webChunks = await spaceDb.db
+      .select({ content: chunks.content, embedding: chunks.embedding })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, webDoc.id),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(webChunks.length).toBeGreaterThan(10);
+    expect(webChunks.every((row) => row.content.length <= 1360)).toBe(true);
+    expect(webChunks.every((row) => row.embedding !== null)).toBe(true);
+    expect(webChunks.some((row) => row.content.includes("webtailmarker"))).toBe(
+      true,
+    );
+
+    const videoChunks = await spaceDb.db
+      .select({ content: chunks.content, embedding: chunks.embedding })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, videoDoc.id),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(videoChunks.length).toBeGreaterThan(2);
+    expect(videoChunks.every((row) => row.content.length <= 1360)).toBe(true);
+    expect(videoChunks.every((row) => row.embedding !== null)).toBe(true);
+    expect(
+      videoChunks.some((row) => row.content.includes("cuetailmarker")),
+    ).toBe(true);
+
+    const second = await repairLegacyDocumentSnapshots(spaceDb, {
+      spaceId,
+      limit: 10,
+      aiLayer: FakeAiLayer,
+    });
+    expect(second.scanned).toBe(0);
+    expect(second.repairedDocumentIds).toEqual([]);
+  });
+
+  test("repairLegacyDocumentSnapshots skips CRLF repaired, NBSP-only, and lapsed-Space Documents and prioritizes structural repairs over failing embeddings", async () => {
+    const failingAiLayer = Layer.succeed(AiService, {
+      enrichDocument: () =>
+        Effect.fail(
+          new AiError({ operation: "enrich", message: "gateway down" }),
+        ),
+      embedTexts: () =>
+        Effect.fail(
+          new AiError({ operation: "embed", message: "gateway down" }),
+        ),
+      draftRecallCard: () =>
+        Effect.fail(
+          new AiError({ operation: "draft_card", message: "gateway down" }),
+        ),
+      askGhostreader: () =>
+        Effect.fail(
+          new AiError({ operation: "ghostreader", message: "gateway down" }),
+        ),
+    });
+
+    const unitVec = Array.from({ length: 1536 }, (_, i) => (i === 0 ? 1 : 0));
+    const crlfBody = `${Array.from({ length: 2_200 }, (_, i) => `p${i}`).join("\r\n\r\n\r\n\r\n")}\r\n\r\n`;
+    expect(crlfBody.replace(/\r\n/g, "\n").trim().length).toBeGreaterThan(
+      12_000,
+    );
+    const crlfChunks = chunkMarkdown(crlfBody);
+    const crlfChunkCharSum = crlfChunks.reduce(
+      (sum, piece) => sum + piece.content.length,
+      0,
+    );
+    expect(crlfChunkCharSum).toBeLessThan(crlfBody.trim().length);
+
+    const [crlfDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Already Repaired CRLF",
+        canonicalUrl: `https://example.com/crlf-ok-${randomUUID()}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const [nbspDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "NBSP Only Snapshot",
+        canonicalUrl: `https://example.com/nbsp-only-${randomUUID()}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+
+    const olderLegacyBody = `${Array.from({ length: 2_300 }, (_, i) => `oldword${i}`).join(" ")} oldertailmarker`;
+    const [olderLegacyDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Older Truncated Legacy Doc",
+        canonicalUrl: `https://example.com/older-legacy-${randomUUID()}`,
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const nullEmbedDocIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const [doc] = await spaceDb.db
+        .insert(documents)
+        .values({
+          spaceId,
+          kind: "web",
+          title: `Newer Null Embed ${i}`,
+          canonicalUrl: `https://example.com/null-embed-${i}-${randomUUID()}`,
+          fetchStatus: "ready",
+        })
+        .returning({ id: documents.id });
+      if (doc === undefined) throw new Error("Expected null embed doc");
+      nullEmbedDocIds.push(doc.id);
+    }
+
+    const lapsedUserId = randomUUID();
+    await spaceDb.client`
+      insert into auth.users (id, email, raw_app_meta_data, raw_user_meta_data, created_at, updated_at)
+      values (${lapsedUserId}::uuid, ${`lapsed-${lapsedUserId}@example.com`}, '{}'::jsonb, '{}'::jsonb, now(), now())
+    `;
+    const [lapsedSpace] = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, lapsedUserId));
+    if (
+      crlfDoc === undefined ||
+      nbspDoc === undefined ||
+      olderLegacyDoc === undefined ||
+      lapsedSpace === undefined
+    ) {
+      throw new Error("Expected seeded docs and lapsed space");
+    }
+
+    try {
+      await spaceDb.client`
+        update public.spaces
+        set plan = 'trial', trial_ends_at = now() - interval '2 days'
+        where id = ${lapsedSpace.id}::uuid
+      `;
+      const [lapsedDoc] = await spaceDb.db
+        .insert(documents)
+        .values({
+          spaceId: lapsedSpace.id,
+          kind: "web",
+          title: "Lapsed Space Legacy Doc",
+          canonicalUrl: `https://example.com/lapsed-${randomUUID()}`,
+          fetchStatus: "ready",
+        })
+        .returning({ id: documents.id });
+      if (lapsedDoc === undefined) throw new Error("Expected lapsed doc");
+      await spaceDb.db.insert(documentSnapshots).values({
+        spaceId: lapsedSpace.id,
+        documentId: lapsedDoc.id,
+        markdownContent: olderLegacyBody,
+        sanitizedHtml: null,
+        extractedWith: "defuddle",
+        contentHash: randomUUID(),
+      });
+
+      await spaceDb.db.insert(documentSnapshots).values([
+        {
+          spaceId,
+          documentId: crlfDoc.id,
+          markdownContent: crlfBody,
+          sanitizedHtml: null,
+          extractedWith: "defuddle",
+          contentHash: randomUUID(),
+        },
+        {
+          spaceId,
+          documentId: nbspDoc.id,
+          markdownContent: "\u00A0\u00A0\r\n\u2003\uFEFF",
+          sanitizedHtml: null,
+          extractedWith: "defuddle",
+          contentHash: randomUUID(),
+        },
+        {
+          spaceId,
+          documentId: olderLegacyDoc.id,
+          markdownContent: olderLegacyBody,
+          sanitizedHtml: null,
+          extractedWith: "defuddle",
+          contentHash: randomUUID(),
+        },
+        ...nullEmbedDocIds.map((id, idx) => ({
+          spaceId,
+          documentId: id,
+          markdownContent: `Already chunked body ${idx}`,
+          sanitizedHtml: null,
+          extractedWith: "defuddle",
+          contentHash: randomUUID(),
+        })),
+      ]);
+
+      await spaceDb.db.insert(chunks).values([
+        ...crlfChunks.map((piece) => ({
+          spaceId,
+          documentId: crlfDoc.id,
+          chunkIndex: piece.chunkIndex,
+          content: piece.content,
+          anchor: { ...piece.anchor },
+          embedding: unitVec,
+        })),
+        {
+          spaceId,
+          documentId: olderLegacyDoc.id,
+          chunkIndex: 0,
+          content: olderLegacyBody.slice(0, 12_000),
+          anchor: {},
+        },
+        ...nullEmbedDocIds.flatMap((id, idx) =>
+          chunkMarkdown(`Already chunked body ${idx}`).map((piece) => ({
+            spaceId,
+            documentId: id,
+            chunkIndex: piece.chunkIndex,
+            content: piece.content,
+            anchor: { ...piece.anchor },
+            embedding: null,
+          })),
+        ),
+      ]);
+
+      await Bun.sleep(10);
+      for (const id of nullEmbedDocIds) {
+        await spaceDb.client`
+          update public.documents set title = title where id = ${id}::uuid
+        `;
+      }
+
+      const run1 = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId,
+        limit: 2,
+        aiLayer: failingAiLayer,
+      });
+      expect(run1.repairedDocumentIds).toEqual([olderLegacyDoc.id]);
+
+      const repairedChunks = await spaceDb.db
+        .select({ content: chunks.content })
+        .from(chunks)
+        .where(
+          and(
+            eq(chunks.documentId, olderLegacyDoc.id),
+            isNull(chunks.highlightId),
+            isNull(chunks.noteId),
+            isNull(chunks.deletedAt),
+          ),
+        );
+      expect(repairedChunks.length).toBeGreaterThan(10);
+      expect(repairedChunks.every((row) => row.content.length <= 1360)).toBe(
+        true,
+      );
+      expect(
+        repairedChunks.some((row) => row.content.includes("oldertailmarker")),
+      ).toBe(true);
+
+      const lapsedCheck = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId: lapsedSpace.id,
+        limit: 5,
+        aiLayer: FakeAiLayer,
+      });
+      expect(lapsedCheck.scanned).toBe(0);
+      expect(lapsedCheck.repairedDocumentIds).toEqual([]);
+
+      await spaceDb.db
+        .update(chunks)
+        .set({ embedding: unitVec })
+        .where(eq(chunks.spaceId, spaceId));
+      const cleanCheck = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId,
+        limit: 10,
+        aiLayer: FakeAiLayer,
+      });
+      expect(cleanCheck.scanned).toBe(0);
+      expect(cleanCheck.repairedDocumentIds).toEqual([]);
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${lapsedUserId}::uuid`;
+      for (const id of [
+        crlfDoc.id,
+        nbspDoc.id,
+        olderLegacyDoc.id,
+        ...nullEmbedDocIds,
+      ]) {
+        await spaceDb.client`delete from public.documents where id = ${id}::uuid`;
+      }
+    }
+  });
+
+  test("repairLegacyDocumentSnapshots repairs short multi-chunk Documents that lack chunk overlap", async () => {
+    const unitVec = Array.from({ length: 1536 }, (_, idx) =>
+      idx === 0 ? 1 : 0,
+    );
+    const p1 = `${"alpha ".repeat(160)}boundarylead`;
+    const p2 = `boundarytail ${"omega ".repeat(160)}`;
+    const twoParaMd = `${p1}\n\n${p2}`;
+    expect(twoParaMd.length).toBeLessThan(12_000);
+    const zeroOverlap = chunkMarkdown(twoParaMd, 1200, 0);
+    expect(zeroOverlap.length).toBe(2);
+    expect(zeroOverlap[1]?.anchor.charStart).toBeGreaterThanOrEqual(
+      zeroOverlap[0]?.anchor.charEnd ?? 0,
+    );
+
+    const [doc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Short Zero-Overlap Legacy Doc",
+        canonicalUrl: `https://example.com/zero-overlap-${randomUUID()}`,
+        fetchStatus: "ready",
+        readingStatus: "later",
+      })
+      .returning({ id: documents.id });
+    if (doc === undefined) throw new Error("Expected doc");
+
+    try {
+      await spaceDb.db.insert(documentSnapshots).values({
+        spaceId,
+        documentId: doc.id,
+        markdownContent: twoParaMd,
+        extractedWith: "defuddle",
+        contentHash: randomUUID(),
+      });
+      for (const chunk of zeroOverlap) {
+        await spaceDb.db.insert(chunks).values({
+          spaceId,
+          documentId: doc.id,
+          chunkIndex: chunk.chunkIndex,
+          content: chunk.content,
+          anchor: chunk.anchor,
+          embedding: unitVec,
+        });
+      }
+
+      const first = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId,
+        limit: 10,
+        aiLayer: FakeAiLayer,
+      });
+      expect(first.repairedDocumentIds).toContain(doc.id);
+
+      const repaired = await spaceDb.db
+        .select({
+          chunkIndex: chunks.chunkIndex,
+          content: chunks.content,
+          anchor: chunks.anchor,
+        })
+        .from(chunks)
+        .where(
+          and(
+            eq(chunks.documentId, doc.id),
+            isNull(chunks.highlightId),
+            isNull(chunks.noteId),
+            isNull(chunks.deletedAt),
+          ),
+        );
+      repaired.sort((a, b) => a.chunkIndex - b.chunkIndex);
+      expect(repaired.length).toBe(2);
+      expect(repaired[1]?.content).toContain("boundarylead\n\nboundarytail");
+
+      const second = await repairLegacyDocumentSnapshots(spaceDb, {
+        spaceId,
+        limit: 10,
+        aiLayer: FakeAiLayer,
+      });
+      expect(second.scanned).toBe(0);
+      expect(second.repairedDocumentIds).toEqual([]);
+    } finally {
+      await spaceDb.client`delete from public.documents where id = ${doc.id}::uuid`;
+    }
   });
 });

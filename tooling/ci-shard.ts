@@ -502,11 +502,113 @@ async function runWithConcurrency<T>(
   return exitCode;
 }
 
+export interface PackageTestBatch {
+  readonly pkgDir: string;
+  readonly batchIndex: number;
+  readonly files: readonly string[];
+  readonly estimatedMs: number;
+}
+
+const SERIAL_UNIT_PACKAGES = new Set(["apps/extension"]);
+const MAX_UNIT_PACKAGE_BATCHES = 4;
+
 export function resolveShardPackageConcurrency(
   suite: "unit" | "db" | "storage",
   cpuCount?: number,
 ): number {
   return suite === "unit" ? resolveTurboTestConcurrency(cpuCount) : 1;
+}
+
+export function planSuitePackageBatches(
+  suite: "unit" | "db" | "storage",
+  grouped: ReadonlyMap<string, readonly string[]>,
+  concurrency: number,
+  timings: Readonly<Record<string, number>>,
+  sizeLookup: (filePath: string) => number,
+): readonly PackageTestBatch[] {
+  const pkgStats = [...grouped.entries()]
+    .map(([pkgDir, pkgFiles]) => {
+      const sortedFiles = [...pkgFiles].sort();
+      const estimatedMs = sortedFiles.reduce(
+        (sum, rel) =>
+          sum +
+          estimateFileDurationMs(
+            toPosixPath(`${pkgDir}/${rel}`),
+            timings,
+            sizeLookup(toPosixPath(`${pkgDir}/${rel}`)),
+          ),
+        0,
+      );
+      return { pkgDir, files: sortedFiles, estimatedMs };
+    })
+    .sort((a, b) => a.pkgDir.localeCompare(b.pkgDir));
+
+  if (suite !== "unit" || concurrency <= 1) {
+    return pkgStats.map((pkg) => ({
+      pkgDir: pkg.pkgDir,
+      batchIndex: 1,
+      files: pkg.files,
+      estimatedMs: pkg.estimatedMs,
+    }));
+  }
+
+  const totalEstimatedMs = pkgStats.reduce(
+    (sum, pkg) => sum + pkg.estimatedMs,
+    0,
+  );
+  const splitThresholdMs = totalEstimatedMs / concurrency;
+  const maxBatches = Math.min(concurrency, MAX_UNIT_PACKAGE_BATCHES);
+  const batches: PackageTestBatch[] = [];
+
+  for (const pkg of pkgStats) {
+    const canSplit =
+      !SERIAL_UNIT_PACKAGES.has(pkg.pkgDir) &&
+      pkg.files.length >= 2 &&
+      pkg.estimatedMs > splitThresholdMs &&
+      maxBatches > 1;
+    if (!canSplit) {
+      batches.push({
+        pkgDir: pkg.pkgDir,
+        batchIndex: 1,
+        files: pkg.files,
+        estimatedMs: pkg.estimatedMs,
+      });
+      continue;
+    }
+    const desiredBatches = Math.min(
+      maxBatches,
+      pkg.files.length,
+      Math.max(2, Math.ceil(pkg.estimatedMs / Math.max(1, splitThresholdMs))),
+    );
+    const repoRelFiles = pkg.files.map((rel) =>
+      toPosixPath(`${pkg.pkgDir}/${rel}`),
+    );
+    const split = assignShards(
+      repoRelFiles,
+      desiredBatches,
+      timings,
+      sizeLookup,
+    );
+    const prefix = `${pkg.pkgDir}/`;
+    for (const part of split) {
+      if (part.files.length === 0) continue;
+      batches.push({
+        pkgDir: pkg.pkgDir,
+        batchIndex: part.shardIndex,
+        files: part.files.map((file) =>
+          file.startsWith(prefix) ? file.slice(prefix.length) : file,
+        ),
+        estimatedMs: part.estimatedMs,
+      });
+    }
+  }
+
+  return batches.sort(
+    (a, b) =>
+      b.estimatedMs - a.estimatedMs ||
+      a.pkgDir.localeCompare(b.pkgDir) ||
+      a.batchIndex - b.batchIndex,
+  );
 }
 
 async function runBunSuiteShard(options: {
@@ -545,21 +647,26 @@ async function runBunSuiteShard(options: {
 
   const pkgDirs = discoverWorkspacePackageDirs(ROOT);
   const grouped = groupFilesByPackage(assignment.files, pkgDirs);
-  const entries = [...grouped.entries()].sort((a, b) =>
-    a[0].localeCompare(b[0]),
-  );
 
   const fileDurationsMs: Record<string, number> = {};
   const startedAt = performance.now();
   const concurrency = resolveShardPackageConcurrency(options.suite);
+  const batches = planSuitePackageBatches(
+    options.suite,
+    grouped,
+    concurrency,
+    timings,
+    (file) => getFileSizeBytes(ROOT, file),
+  );
 
   const exitCode = await runWithConcurrency(
-    entries,
+    batches,
     concurrency,
-    async ([pkgDir, pkgFiles]) => {
+    async (batch) => {
+      const { pkgDir, batchIndex, files: pkgFiles } = batch;
       const tempTimingFile = join(
         tmpdir(),
-        `almetia-bun-timings-${options.suite}-${String(options.shardIndex)}-${pkgDir.replaceAll("/", "_")}-${String(Date.now())}.json`,
+        `almetia-bun-timings-${options.suite}-${String(options.shardIndex)}-${pkgDir.replaceAll("/", "_")}-b${String(batchIndex)}-${String(Date.now())}.json`,
       );
       const pkgStart = performance.now();
       const proc = Bun.spawn(

@@ -29,7 +29,7 @@ Before you approve access, Almetia shows a live **Share Preview** with the exact
 
 1. Open **Settings → Connectors → Add custom connector** and enter `https://api.almetia.com/mcp`.
 2. Complete the browser OAuth flow on `/oauth/authorize`, choose the Projects to share, and approve the grant.
-3. Ask Claude to run `projects_list` and `brain_search` to confirm only the granted Projects appear.
+3. Ask Claude to run `projects_list` and `library_search` to confirm only the granted Projects appear.
 
 ### Cursor
 
@@ -57,7 +57,7 @@ Before you approve access, Almetia shows a live **Share Preview** with the exact
 ### Codex CLI
 
 1. Register Almetia as a remote MCP server in `~/.codex/config.toml` pointing to `https://api.almetia.com/mcp` with OAuth or a Project-scoped PAT bearer token.
-2. Run a read query such as `brain_search` and confirm every hit carries a canonical `citation` object with visible-only `projectIds`.
+2. Run a read query such as `library_search` and confirm every hit carries a canonical `citation` object with visible-only `projectIds`.
 
 ## MCP configuration with a Project-scoped PAT
 
@@ -82,9 +82,143 @@ For clients that do not support MCP OAuth yet:
 
 ## Canonical citations, `source:read` redaction, and agent captures
 
-- **Canonical citations**: `brain.search`, `brain.relatedHighlights`, `review.daily`, `highlights.list`, `documents.get`, and `notes.get` return a structured `citation` object on every record across tRPC, REST, and MCP (`structuredContent` plus JSON text). Citations include exact anchor, locator, and Standalone Highlight provenance fields and strip any Project ID outside the caller's grant.
-- **Graceful `source:read` redaction**: Without `source:read`, `documents.get` returns Document metadata with `snapshot: null` and `sourceTextRedacted: true`, and `brain.relatedHighlights` builds its query from the Document title and visible Highlights instead of failing. Adding `source:read` exposes the Snapshot and Document source chunks.
+- **Canonical citations**: `library.search`, `brain.relatedHighlights`, `review.daily`, `highlights.list`, `documents.get`, and `notes.get` return a structured `citation` object on every record across tRPC, REST, and MCP (`structuredContent` plus JSON text). Citations include exact anchor, locator, and Standalone Highlight provenance fields and strip any Project ID outside the caller's grant.
+- **Graceful `source:read` redaction**: Without `source:read`, `documents.get` returns Document metadata with `snapshot: null` and `sourceTextRedacted: true`, and `brain.relatedHighlights` builds its query from the Document title and visible Highlights instead of failing. `library.search` returns Document hits with `snippetMasked: true` and a title-only snippet instead of Document body text. Adding `source:read` exposes the Snapshot, Document source chunks, and unmasked body snippets.
 - **Two-step agent capture**: Grants with `capture:write` can call `documents_save_url`, `highlights_create_standalone`, and `notes_create` with a granted `projectId` (without needing `projects:write`). Each call inserts a `capture_events` row under `almetia_agent` with `fallback_to_inbox = false`, and the background worker creates the target row, attaches it to the granted Project, and indexes its search chunks. Missing or ungranted `projectId` values fail with `403`.
+
+## Library search (`GET /v1/library/search` and MCP `library_search`)
+
+`library.search` is the single search door for Documents, Highlights, and Evergreen Notes. The tRPC procedure `library.search`, the REST route `GET /v1/library/search`, and the MCP tool `library_search` share one input schema and one output schema.
+
+### Scope rules
+
+- **Admission**: The caller needs `documents:read`, `highlights:read`, or `brain:read`. A token with `source:read` alone is denied.
+- **Slices**: Each scope unlocks only its own records. `documents:read` returns Document hits, `highlights:read` returns Highlight hits, and `brain:read` returns Evergreen Note hits.
+- **Document bodies**: `source:read` plus `documents:read` or `brain:read` unlocks Document body chunks and unmasked body snippets. Without it, Document hits match on the title only and return `snippetMasked: true`.
+- **Project filter**: `projectIds` requires `projects:read`. Almetia intersects the list silently with the Projects your grant allows, so an ungranted Project ID returns no hits instead of an error.
+
+### Default filters and modes
+
+- By default, search covers non-discarded records (`readingStatuses: inbox, later, archived`) across all Brain States. Add `brainStatuses`, `types`, `highlightOrigin`, or `highlightProvenance` to narrow the results.
+- `mode: "hybrid"` (default) combines indexed PostgreSQL full-text search and `pgvector` embeddings with reciprocal rank fusion. `mode: "lexical"` skips AI embeddings and pages through every full-text match.
+- Wrap a phrase in double quotes (`"spaced repetition"`) to require an exact phrase. A blank or stopword-only query returns zero hits.
+- `limit` defaults to `20` (maximum `50`). Pass the opaque `nextCursor` back as `cursor` with the same query and filters to read the next page. `nextCursor: null` marks the last page.
+
+### REST examples
+
+Search across all authorized Projects:
+
+```bash
+curl -s "https://api.almetia.com/v1/library/search?query=spaced+repetition&limit=20" \
+  -H "Authorization: Bearer alm_pat_your_token"
+```
+
+Search within one authorized Project for an exact phrase in Documents and Highlights:
+
+```bash
+curl -s "https://api.almetia.com/v1/library/search?query=%22spaced+repetition%22&types=document,highlight&projectIds=<project-uuid>&limit=10" \
+  -H "Authorization: Bearer alm_pat_your_token"
+```
+
+Array filters accept comma-separated values or repeated keys (`types=document&types=highlight`). `GET /v1/openapi.json` publishes every input field as an OpenAPI 3.1 query `parameter` together with both examples.
+
+### MCP examples
+
+Search across all authorized Projects:
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "library_search",
+    "arguments": {
+      "query": "spaced repetition",
+      "mode": "hybrid",
+      "limit": 20
+    }
+  }
+}
+```
+
+Search within one authorized Project:
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "library_search",
+    "arguments": {
+      "query": "\"spaced repetition\"",
+      "types": ["document", "highlight"],
+      "projectIds": ["11111111-1111-4111-8111-111111111111"],
+      "limit": 10
+    }
+  }
+}
+```
+
+Both calls return `structuredContent` (plus the same JSON as text) in this shape:
+
+```json
+{
+  "query": "spaced repetition",
+  "requestedMode": "hybrid",
+  "effectiveMode": "hybrid",
+  "hits": [
+    {
+      "kind": "highlight",
+      "id": "22222222-2222-4222-8222-222222222222",
+      "title": "Augmenting Long-Term Memory",
+      "snippet": "…spaced repetition makes memory a choice…",
+      "snippetMasked": false,
+      "matchedIn": ["highlight"],
+      "sources": ["fts", "vector"],
+      "score": 0.0328,
+      "appUrl": "https://app.almetia.com/highlights?edit=22222222-2222-4222-8222-222222222222",
+      "citation": {
+        "kind": "highlight",
+        "highlightId": "22222222-2222-4222-8222-222222222222",
+        "documentId": "33333333-3333-4333-8333-333333333333",
+        "documentTitle": "Augmenting Long-Term Memory",
+        "documentAuthor": "Michael Nielsen",
+        "canonicalUrl": "https://augmentingcognition.com/ltm.html",
+        "locationStart": null,
+        "locationEnd": null,
+        "chapter": null,
+        "anchor": null,
+        "provenance": null,
+        "attributedTo": null,
+        "attributedWork": null,
+        "attributedUrl": null,
+        "attributedLocator": null,
+        "projectIds": ["11111111-1111-4111-8111-111111111111"]
+      }
+    },
+    {
+      "kind": "document",
+      "id": "33333333-3333-4333-8333-333333333333",
+      "title": "Augmenting Long-Term Memory",
+      "snippet": "Augmenting Long-Term Memory",
+      "snippetMasked": true,
+      "matchedIn": ["title"],
+      "sources": ["fts"],
+      "score": 0.0161,
+      "appUrl": "https://app.almetia.com/documents/33333333-3333-4333-8333-333333333333",
+      "citation": {
+        "kind": "document",
+        "documentId": "33333333-3333-4333-8333-333333333333",
+        "title": "Augmenting Long-Term Memory",
+        "author": "Michael Nielsen",
+        "canonicalUrl": "https://augmentingcognition.com/ltm.html",
+        "projectIds": ["11111111-1111-4111-8111-111111111111"]
+      }
+    }
+  ],
+  "nextCursor": "eyJ2ZXJzaW9uIjoxLCJmaW5nZXJwcmludCI6ImExYjJjM2Q0ZTVmNmE3YjgiLCJlZmZlY3RpdmVNb2RlIjoiaHlicmlkIiwic2NvcmUiOjAuMDE2MSwia2luZCI6ImRvY3VtZW50IiwiaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMifQ"
+}
+```
+
+`effectiveMode` is `"lexical"` when the request asks for it or when embeddings are unavailable. Agents should cite each hit through its `citation` object and link to it through `appUrl`.
 
 ## Interactive MCP recipes and observed agent reviews
 
@@ -112,16 +246,16 @@ curl -H "Authorization: Bearer alm_pat_your_token" \
 
 ## Common endpoints
 
-| Method & Path                      | Scope                                 | Agent Grant access                                               | Description                                            |
-| ---------------------------------- | ------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------ |
-| `GET /v1/projects`                 | `projects:read`                       | Granted Projects only                                            | List visible Projects and item counts                  |
-| `GET /v1/documents`                | `documents:read`                      | Granted Projects only                                            | List visible Document metadata                         |
-| `GET /v1/documents/detail`         | `documents:read`                      | Metadata + citation (`sourceTextRedacted` without `source:read`) | Read Document details, citation, and optional Snapshot |
-| `GET /v1/brain/search`             | `brain:read`                          | Granted Highlights/Notes (`source:read` for source chunks)       | Hybrid full-text and semantic search with citations    |
-| `GET /v1/brain/related-highlights` | `brain:read`                          | Granted Highlights (optional `projectId` filter)                 | Related Evergreen Highlights with citations            |
-| `GET /v1/recall/daily`             | `recall:read`                         | Granted Projects only                                            | Due FSRS recall cards                                  |
-| `POST /v1/documents/save-url`      | `documents:write` or `capture:write`  | Two-step capture into granted `projectId`                        | Save a URL into a granted Project                      |
-| `POST /v1/highlights/standalone`   | `highlights:write` or `capture:write` | Two-step capture into granted `projectId`                        | Capture a Standalone Highlight into a granted Project  |
-| `POST /v1/notes/create`            | `brain:write` or `capture:write`      | Two-step capture into granted `projectId`                        | Capture an Evergreen Note into a granted Project       |
-| `GET /v1/space/me`                 | `space:read`                          | Owner only                                                       | Active Space metadata and inbox slug                   |
-| `GET /v1/sync/pull`                | `documents:read`                      | Owner only                                                       | Delta sync stream for desktop and mobile SQLite        |
+| Method & Path                      | Scope                                                                                                                      | Agent Grant access                                                                   | Description                                                 |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| `GET /v1/projects`                 | `projects:read`                                                                                                            | Granted Projects only                                                                | List visible Projects and item counts                       |
+| `GET /v1/documents`                | `documents:read`                                                                                                           | Granted Projects only                                                                | List visible Document metadata                              |
+| `GET /v1/documents/detail`         | `documents:read`                                                                                                           | Metadata + citation (`sourceTextRedacted` without `source:read`)                     | Read Document details, citation, and optional Snapshot      |
+| `GET /v1/library/search`           | `documents:read`, `highlights:read`, or `brain:read` (`source:read` for Document bodies, `projects:read` for `projectIds`) | Granted Documents/Highlights/Notes per scope (`snippetMasked` without `source:read`) | Hybrid full-text and semantic Library search with citations |
+| `GET /v1/brain/related-highlights` | `brain:read`                                                                                                               | Granted Highlights (optional `projectId` filter)                                     | Related Evergreen Highlights with citations                 |
+| `GET /v1/recall/daily`             | `recall:read`                                                                                                              | Granted Projects only                                                                | Due FSRS recall cards                                       |
+| `POST /v1/documents/save-url`      | `documents:write` or `capture:write`                                                                                       | Two-step capture into granted `projectId`                                            | Save a URL into a granted Project                           |
+| `POST /v1/highlights/standalone`   | `highlights:write` or `capture:write`                                                                                      | Two-step capture into granted `projectId`                                            | Capture a Standalone Highlight into a granted Project       |
+| `POST /v1/notes/create`            | `brain:write` or `capture:write`                                                                                           | Two-step capture into granted `projectId`                                            | Capture an Evergreen Note into a granted Project            |
+| `GET /v1/space/me`                 | `space:read`                                                                                                               | Owner only                                                                           | Active Space metadata and inbox slug                        |
+| `GET /v1/sync/pull`                | `documents:read`                                                                                                           | Owner only                                                                           | Delta sync stream for desktop and mobile SQLite             |

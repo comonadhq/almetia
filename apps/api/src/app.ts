@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
+import type { AiService } from "@almetia/domain-ai";
 import type { JobTransport } from "@almetia/jobs";
 import {
   CORRELATION_ID_HEADER,
@@ -9,6 +10,7 @@ import {
 } from "@almetia/logger";
 import { isAllowedExtensionCorsOrigin } from "@almetia/schemas";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import type { Layer } from "effect";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import {
@@ -42,6 +44,7 @@ export interface CreateApiAppOptions {
   readonly jwks: JwksResolverOptions;
   readonly issuerBaseUrl?: string;
   readonly portalBaseUrl?: string;
+  readonly aiLayer?: Layer.Layer<AiService>;
   readonly jobTransport: JobTransport;
   readonly rateLimit?: RateLimitOptions;
   readonly router?: AppRouter;
@@ -243,6 +246,8 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     effectiveDigestDeps,
     effectiveMediaDeps,
     effectiveExtensionAuthDeps,
+    portalBaseUrl,
+    options.aiLayer,
   );
   app.route("/v1", restApp);
 
@@ -258,6 +263,8 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     effectiveTelegramDeps,
     effectiveDigestDeps,
     effectiveMediaDeps,
+    portalBaseUrl,
+    options.aiLayer,
   );
   app.route("/mcp", mcpApp);
 
@@ -288,6 +295,8 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         mediaDeps: effectiveMediaDeps,
         extensionAuthDeps: effectiveExtensionAuthDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
+        portalBaseUrl,
+        aiLayer: options.aiLayer,
         nowMs: options.billing?.nowMs,
       }),
       onError: ({ error, path }) => {

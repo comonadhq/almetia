@@ -533,4 +533,47 @@ describe("withSpaceTransaction", () => {
       await spaceDb.client`delete from auth.users where id = ${trialUserId}`;
     }
   });
+
+  test("round-trips documents.titleEmbedding and populates generated titleTsv through Drizzle", async () => {
+    const searchUserId = "a0194000-0000-4000-8000-000000000001";
+    const vector = Array.from({ length: 1536 }, (_, i) => (i === 0 ? 1 : 0));
+    await spaceDb.client`delete from auth.users where id = ${searchUserId}`;
+    try {
+      await spaceDb.client`
+        insert into auth.users (id, email)
+        values (${searchUserId}, 'db-title-vec@almetia.test')
+      `;
+      const [spaceRow] = await spaceDb.client<{ id: string }[]>`
+        select id from public.spaces where owner_id = ${searchUserId}
+      `;
+      expect(spaceRow).toBeDefined();
+      if (spaceRow === undefined) return;
+
+      const [inserted] = await withSpaceTransaction(
+        spaceDb,
+        { userId: searchUserId, role: "authenticated" },
+        async (tx) =>
+          tx
+            .insert(documents)
+            .values({
+              spaceId: spaceRow.id,
+              kind: "web",
+              title: "Sextant Calibration Manual",
+              author: "Mary Somerville",
+              titleEmbedding: vector,
+            })
+            .returning({
+              id: documents.id,
+              titleTsv: documents.titleTsv,
+              titleEmbedding: documents.titleEmbedding,
+            }),
+      );
+      expect(inserted?.titleEmbedding?.length).toBe(1536);
+      expect(inserted?.titleEmbedding?.[0]).toBe(1);
+      expect(inserted?.titleTsv).toContain("sextant");
+      expect(inserted?.titleTsv).toContain("somervil");
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${searchUserId}`;
+    }
+  });
 });

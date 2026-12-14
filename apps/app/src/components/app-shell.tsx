@@ -1,7 +1,10 @@
 "use client";
 
+import type { LibrarySearchHit } from "@almetia/schemas";
 import {
   AlmetiaMark,
+  type AsyncOptionsContext,
+  type AsyncOptionsStatus,
   Badge,
   Button,
   Command,
@@ -14,6 +17,7 @@ import {
   CommandList,
   CommandSeparator,
   CommandShortcut,
+  CommandStatus,
   colorScheme,
   Dialog,
   DialogBackdrop,
@@ -43,11 +47,13 @@ import {
   toggleSidebarRail,
   useHotkeys,
   usePreference,
+  useAsyncOptions,
   useShortcutHint,
   writeSidebarCookie,
 } from "@almetia/ui";
 import {
   BookText,
+  FileText,
   FolderKanban,
   Highlighter,
   Inbox,
@@ -82,10 +88,17 @@ import {
   useRef,
   useState,
 } from "react";
+import { createApiClient, searchLibrary } from "@/lib/api";
 import {
   signOutAccount,
   subscribeOfflineAuthSignOutCleanup,
 } from "@/lib/auth/sign-in";
+import {
+  LIBRARY_KIND_LABEL,
+  libraryHitHref,
+  libraryHitTitle,
+  SearchSnippet,
+} from "@/lib/search-snippet";
 
 export type NavBadgeKey = "inbox" | "review";
 
@@ -847,6 +860,287 @@ function DesktopSidebar({
   );
 }
 
+interface PaletteCommand {
+  readonly value: string;
+  readonly label: string;
+  readonly keywords: readonly string[];
+  readonly icon: React.ComponentType<{ readonly className?: string }>;
+  readonly shortcut?: string;
+}
+
+interface PaletteSection {
+  readonly label: "Navigation" | "Actions" | "Theme";
+  readonly commands: readonly PaletteCommand[];
+}
+
+interface PaletteLibraryResult {
+  readonly query: string;
+  readonly hit: LibrarySearchHit;
+}
+
+const PALETTE_LIBRARY_MIN_LENGTH = 2;
+const PALETTE_LIBRARY_LIMIT = 6;
+const SEARCH_ALL_VALUE = "search-all";
+
+const LIBRARY_KIND_ICON = {
+  document: FileText,
+  highlight: Highlighter,
+  note: BookText,
+} as const satisfies Record<
+  LibrarySearchHit["kind"],
+  React.ComponentType<{ readonly className?: string }>
+>;
+
+export function matchesPaletteQuery(
+  command: Pick<PaletteCommand, "label" | "keywords">,
+  query: string,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return true;
+  return [command.label, ...command.keywords].some((term) =>
+    term.toLowerCase().includes(needle),
+  );
+}
+
+function buildPaletteSections(
+  isCollapsed: boolean,
+  sidebarShortcutText: string,
+): readonly PaletteSection[] {
+  return [
+    {
+      label: "Navigation",
+      commands: ALL_NAV_ITEMS.map((item) => ({
+        value: item.id,
+        label: item.label,
+        keywords: item.keywords,
+        icon: item.icon,
+      })),
+    },
+    {
+      label: "Actions",
+      commands: [
+        {
+          value: "toggle-sidebar",
+          label: isCollapsed ? "Expand sidebar" : "Collapse sidebar",
+          keywords: ["sidebar", "rail", "collapse", "expand", "menu"],
+          icon: isCollapsed ? PanelLeftOpen : PanelLeftClose,
+          shortcut: sidebarShortcutText,
+        },
+        {
+          value: "show-shortcuts",
+          label: "Keyboard shortcuts",
+          keywords: ["hotkeys", "keyboard", "help", "keys"],
+          icon: Keyboard,
+          shortcut: "?",
+        },
+      ],
+    },
+    {
+      label: "Theme",
+      commands: [
+        {
+          value: "theme-light",
+          label: "Theme: Light",
+          keywords: ["appearance", "color", "bright"],
+          icon: Sun,
+        },
+        {
+          value: "theme-dark",
+          label: "Theme: Dark",
+          keywords: ["appearance", "color", "night"],
+          icon: Moon,
+        },
+        {
+          value: "theme-system",
+          label: "Theme: System",
+          keywords: ["appearance", "color", "auto"],
+          icon: Monitor,
+        },
+      ],
+    },
+  ];
+}
+
+function libraryCommandValue(hit: LibrarySearchHit): string {
+  return `library:${hit.kind}:${hit.id}`;
+}
+
+async function loadPaletteLibrary(
+  query: string,
+  { signal }: AsyncOptionsContext,
+): Promise<PaletteLibraryResult[]> {
+  const response = await searchLibrary(
+    createApiClient(),
+    { query, limit: PALETTE_LIBRARY_LIMIT },
+    { signal },
+  );
+  return response.hits.map((hit) => ({ query, hit }));
+}
+
+function describeLibraryStatus(
+  status: AsyncOptionsStatus,
+  searching: boolean,
+  count: number,
+): string {
+  if (!searching) return "";
+  if (status === "loading") return "Searching library…";
+  if (status === "error") {
+    return "Library search failed. Commands still work.";
+  }
+  return count === 1 ? "1 library result" : `${String(count)} library results`;
+}
+
+function CommandPaletteBody({
+  isCollapsed,
+  sidebarShortcutText,
+  onAction,
+  onClose,
+}: {
+  readonly isCollapsed: boolean;
+  readonly sidebarShortcutText: string;
+  readonly onAction: (value: string) => void;
+  readonly onClose: () => void;
+}) {
+  const router = useRouter();
+  const [query, setQuery] = useState("");
+  const library = useAsyncOptions(loadPaletteLibrary, {
+    debounce: 200,
+    minLength: PALETTE_LIBRARY_MIN_LENGTH,
+  });
+  const needle = query.trim();
+  const searching = needle.length >= PALETTE_LIBRARY_MIN_LENGTH;
+  const hits =
+    searching && library.status !== "error"
+      ? library.items
+          .filter((result) => result.query === needle)
+          .map((result) => result.hit)
+      : [];
+  const sections = buildPaletteSections(isCollapsed, sidebarShortcutText)
+    .map((section) => ({
+      ...section,
+      commands: section.commands.filter((command) =>
+        matchesPaletteQuery(command, needle),
+      ),
+    }))
+    .filter((section) => section.commands.length > 0);
+
+  function handleAction(value: string) {
+    if (value === SEARCH_ALL_VALUE) {
+      onClose();
+      router.push(`/search?q=${encodeURIComponent(needle)}`);
+      return;
+    }
+    const hit = hits.find(
+      (candidate) => libraryCommandValue(candidate) === value,
+    );
+    if (hit !== undefined) {
+      onClose();
+      router.push(libraryHitHref(hit));
+      return;
+    }
+    onAction(value);
+  }
+
+  return (
+    <Command
+      filter={false}
+      query={query}
+      onQueryChange={(next) => {
+        setQuery(next);
+        library.setQuery(next.trim());
+      }}
+      status={searching ? library.status : "idle"}
+      onAction={handleAction}
+    >
+      <CommandInput
+        aria-label="Search commands"
+        placeholder="Jump to a page or search your library..."
+      />
+      <CommandStatus>
+        {describeLibraryStatus(library.status, searching, hits.length)}
+      </CommandStatus>
+      <CommandEmpty>No matching destination.</CommandEmpty>
+      <CommandList className="max-h-[min(28rem,60dvh)]">
+        {sections.map((section, index) => (
+          <Fragment key={section.label}>
+            {index > 0 ? <CommandSeparator /> : null}
+            <CommandGroup>
+              <CommandGroupLabel>{section.label}</CommandGroupLabel>
+              {section.commands.map((command) => {
+                const Icon = command.icon;
+                return (
+                  <CommandItem
+                    key={command.value}
+                    value={command.value}
+                    label={command.label}
+                  >
+                    <CommandItemIcon>
+                      <Icon aria-hidden="true" />
+                    </CommandItemIcon>
+                    <span>{command.label}</span>
+                    {command.shortcut !== undefined ? (
+                      <CommandShortcut>{command.shortcut}</CommandShortcut>
+                    ) : null}
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          </Fragment>
+        ))}
+        {hits.length > 0 ? (
+          <>
+            {sections.length > 0 ? <CommandSeparator /> : null}
+            <CommandGroup>
+              <CommandGroupLabel>Library</CommandGroupLabel>
+              {hits.map((hit) => {
+                const Icon = LIBRARY_KIND_ICON[hit.kind];
+                const title = libraryHitTitle(hit);
+                return (
+                  <CommandItem
+                    key={libraryCommandValue(hit)}
+                    value={libraryCommandValue(hit)}
+                    label={title}
+                  >
+                    <CommandItemIcon>
+                      <Icon aria-hidden="true" />
+                    </CommandItemIcon>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate">{title}</span>
+                      <SearchSnippet
+                        snippet={hit.snippet}
+                        className="truncate text-xs text-muted-foreground"
+                      />
+                    </span>
+                    <Badge className="shrink-0 px-1.5 py-0 text-[11px]">
+                      {LIBRARY_KIND_LABEL[hit.kind]}
+                    </Badge>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          </>
+        ) : null}
+        {needle.length > 0 ? (
+          <>
+            <CommandSeparator />
+            <CommandGroup>
+              <CommandGroupLabel>Search</CommandGroupLabel>
+              <CommandItem value={SEARCH_ALL_VALUE} label={needle}>
+                <CommandItemIcon>
+                  <Search aria-hidden="true" />
+                </CommandItemIcon>
+                <span className="truncate">
+                  Search all for &ldquo;{needle}&rdquo;
+                </span>
+              </CommandItem>
+            </CommandGroup>
+          </>
+        ) : null}
+      </CommandList>
+    </Command>
+  );
+}
+
 function CommandPaletteDialog({
   open,
   isCollapsed,
@@ -871,96 +1165,15 @@ function CommandPaletteDialog({
       >
         <DialogTitle className="sr-only">Command palette</DialogTitle>
         <DialogDescription className="sr-only">
-          Search portal navigation targets, actions, and theme controls.
+          Search portal navigation targets, actions, theme controls, and your
+          library.
         </DialogDescription>
-        <Command onAction={onAction}>
-          <CommandInput
-            aria-label="Search commands"
-            placeholder="Jump to Today, Inbox, Library, Highlights, Projects, Review..."
-          />
-          <CommandEmpty>No matching destination.</CommandEmpty>
-          <CommandList>
-            <CommandGroup>
-              <CommandGroupLabel>Navigation</CommandGroupLabel>
-              {ALL_NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <CommandItem
-                    key={item.id}
-                    value={item.id}
-                    keywords={[...item.keywords]}
-                  >
-                    <CommandItemIcon>
-                      <Icon aria-hidden="true" />
-                    </CommandItemIcon>
-                    <span>{item.label}</span>
-                  </CommandItem>
-                );
-              })}
-            </CommandGroup>
-            <CommandSeparator />
-            <CommandGroup>
-              <CommandGroupLabel>Actions</CommandGroupLabel>
-              <CommandItem
-                value="toggle-sidebar"
-                keywords={["sidebar", "rail", "collapse", "expand", "menu"]}
-              >
-                <CommandItemIcon>
-                  {isCollapsed ? (
-                    <PanelLeftOpen aria-hidden="true" />
-                  ) : (
-                    <PanelLeftClose aria-hidden="true" />
-                  )}
-                </CommandItemIcon>
-                <span>
-                  {isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-                </span>
-                <CommandShortcut>{sidebarShortcutText}</CommandShortcut>
-              </CommandItem>
-              <CommandItem
-                value="show-shortcuts"
-                keywords={["hotkeys", "keyboard", "help", "keys"]}
-              >
-                <CommandItemIcon>
-                  <Keyboard aria-hidden="true" />
-                </CommandItemIcon>
-                <span>Keyboard shortcuts</span>
-                <CommandShortcut>?</CommandShortcut>
-              </CommandItem>
-            </CommandGroup>
-            <CommandSeparator />
-            <CommandGroup>
-              <CommandGroupLabel>Theme</CommandGroupLabel>
-              <CommandItem
-                value="theme-light"
-                keywords={["appearance", "color", "bright"]}
-              >
-                <CommandItemIcon>
-                  <Sun aria-hidden="true" />
-                </CommandItemIcon>
-                <span>Theme: Light</span>
-              </CommandItem>
-              <CommandItem
-                value="theme-dark"
-                keywords={["appearance", "color", "night"]}
-              >
-                <CommandItemIcon>
-                  <Moon aria-hidden="true" />
-                </CommandItemIcon>
-                <span>Theme: Dark</span>
-              </CommandItem>
-              <CommandItem
-                value="theme-system"
-                keywords={["appearance", "color", "auto"]}
-              >
-                <CommandItemIcon>
-                  <Monitor aria-hidden="true" />
-                </CommandItemIcon>
-                <span>Theme: System</span>
-              </CommandItem>
-            </CommandGroup>
-          </CommandList>
-        </Command>
+        <CommandPaletteBody
+          isCollapsed={isCollapsed}
+          sidebarShortcutText={sidebarShortcutText}
+          onAction={onAction}
+          onClose={() => onOpenChange(false)}
+        />
       </DialogContent>
     </Dialog>
   );

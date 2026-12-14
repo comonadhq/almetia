@@ -1,0 +1,669 @@
+{
+  "version": 1,
+  "change": "full-text-library-search",
+  "base": "2d99aa0a0605e01c8ede38a7b812e5be015912a8",
+  "scope": [
+    {
+      "path": "bun.lock",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "docs/adr/0015-unified-hybrid-library-search-replaces-brain-search-and-scopes-by-rls.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "docs/adr/README.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/04_sources_documents.sql",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/05_notes_highlights_recall.sql",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/06_graph_chunks.sql",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/12_agent_grants.sql",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261217000001_library_search_indexes_and_rls.sql",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/db/src/client.test.ts",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "LIB-SEARCH-DB-1"
+    },
+    {
+      "path": "packages/schemas/src/search-cursor.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/search.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/highlights.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/notes.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/index.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/schemas/src/search.test.ts",
+      "obligation": "LIB-SEARCH-SCHEMA-1"
+    },
+    {
+      "path": "packages/domain-ai/src/service.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "packages/ui/src/components/command.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "packages/ui/src/index.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "packages/ui/src/components/actions.test.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/chunker.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/chunker.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/persist.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/feeds.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/telegram.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/snapshot-chunks.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "packages/domain-retrieval/package.json",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/error.ts",
+      "obligation": "LIB-SEARCH-CURSOR-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-rank.ts",
+      "obligation": "LIB-SEARCH-CURSOR-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-pipeline.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-search.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/library-search.test.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/index.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/related.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/routing.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/search.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/search.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/retrieval.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/documents.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/app.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/services/captures-image.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/services/citations.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/services/citations.test.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/services/export.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/services/export.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/services/grants.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/services/grants.test.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/services/notes.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/api/src/services/notes.test.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/services/youtube.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/api/src/recall-brain.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.test.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/lib/search-snippet.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/agent-grant-form.tsx",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/search/page.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/test/agent-grants.test.tsx",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "apps/app/src/test/app-shell.test.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/test/portal-m2.test.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/app/src/test/portal-polish.test.tsx",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "apps/docs/content/docs/api-and-mcp.mdx",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/web/src/components/feature-sections.tsx",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "apps/web/src/components/workflow-preview.tsx",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
+      "path": "tooling/ci-shard.ts",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
+      "path": "tooling/ci-shard.test.ts",
+      "obligation": "LIB-SEARCH-PERF-1"
+    },
+    {
+      "path": "tooling/parity/doors.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "tooling/e2e/m1.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/highlights.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/portal.test.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/projects.test.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m5/export-delete.test.ts",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/grants.test.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/index.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/library-search.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/mcp-client.test.ts",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "LIB-SEARCH-UX-1"
+    },
+    {
+      "path": ".astack/proof/*",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/LibrarySearch.tla",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "formal/LibrarySearch.cfg",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
+      "path": "formal/b05-projects-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/b06-highlights-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/b14-share-image-links.json",
+      "obligation": "LIB-SEARCH-DATA-1"
+    },
+    {
+      "path": "formal/b20-mcp-client-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/library-search-contract.md",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/library-search-links.json",
+      "obligation": "LIB-SEARCH-PARITY-1"
+    },
+    {
+      "path": "formal/quote-of-the-day-150-links.json",
+      "obligation": "LIB-SEARCH-DB-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-retrieval/src/library-search.ts",
+      "symbol": "searchLibrary"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Agent Grant",
+      "Evergreen Note",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "An agent without source:read or with highlights:read plus source:read never reads Document body chunks and gets identical results to a zero-body library",
+        "modelRef": "SourceReadBlindness"
+      },
+      {
+        "name": "Every search result belongs to the caller Space, respects admission scopes, hides unfiled records from agents, and exposes only granted Project IDs",
+        "modelRef": "NoCrossSpaceOrUngrantedLeak"
+      },
+      {
+        "name": "A revoked Agent Grant fails closed on both fresh searches and cursor replays before cursor decoding",
+        "modelRef": "RevokedGrantDeniedBeforeCursor"
+      },
+      {
+        "name": "Keyset cursor pagination rejects membership-epoch changes, mode shifts, and cross-actor cursor replays",
+        "modelRef": "StaleOrModeShiftCursorRejected"
+      },
+      {
+        "name": "Atomic Snapshot chunk replacement leaves active chunk versions aligned with the latest Snapshot with zero superseded leakage",
+        "modelRef": "AtomicSnapshotVersion"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0015-unified-hybrid-library-search-replaces-brain-search-and-scopes-by-rls.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0015-unified-hybrid-library-search-replaces-brain-search-and-scopes-by-rls.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0015-unified-hybrid-library-search-replaces-brain-search-and-scopes-by-rls.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/library-search-links.json",
+      "criteria": [
+        "LIB-SEARCH-PARITY-1",
+        "LIB-SEARCH-SCOPE-1",
+        "LIB-SEARCH-CURSOR-1",
+        "LIB-SEARCH-UX-1",
+        "LIB-SEARCH-PERF-1",
+        "LIB-SEARCH-DB-1",
+        "LIB-SEARCH-SCHEMA-1",
+        "LIB-SEARCH-DATA-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "LibraryEntityCandidate",
+        "link": {
+          "path": "packages/domain-retrieval/src/library-rank.ts",
+          "symbol": "LibraryEntityCandidate"
+        }
+      },
+      {
+        "name": "RankedLibraryEntity",
+        "link": {
+          "path": "packages/domain-retrieval/src/library-rank.ts",
+          "symbol": "RankedLibraryEntity"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "rankLibraryEntities",
+        "from": "LibraryEntityCandidate",
+        "to": "RankedLibraryEntity",
+        "link": {
+          "path": "packages/domain-retrieval/src/library-rank.ts",
+          "symbol": "rankLibraryEntities"
+        },
+        "effects": []
+      },
+      {
+        "name": "pageLibraryEntities",
+        "from": "RankedLibraryEntity",
+        "to": "RankedLibraryEntity",
+        "link": {
+          "path": "packages/domain-retrieval/src/library-rank.ts",
+          "symbol": "pageLibraryEntities"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["pageLibraryEntities", "rankLibraryEntities"],
+        "op": "o"
+      }
+    ],
+    "equality": "Structural equality of ranked (kind, id, score, sources, matchedIn) entities and paginated keyset slices",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:library-search-keyset"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:library-search-keyset"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:library-search-keyset"
+      }
+    ],
+    "typedWitness": "packages/domain-retrieval/src/library-search.test.ts"
+  },
+  "abstraction": {
+    "hides": "Multi-branch PostgreSQL FTS and scoped exact-vs-HNSW vector SQL generation, competition RRF fusion, base64url cursor fingerprinting, single-transaction repeatable-read citation hydration, and overlapping full-Snapshot chunk replacement.",
+    "callersKnow": [
+      "library.search is the single search door across tRPC, REST GET /v1/library/search, MCP library_search, portal /search, Cmd+K, and delegated highlights.list and notes.list queries.",
+      "Callers must hold documents:read, highlights:read, or brain:read (source:read alone is denied), source:read gates Document body matches and snippets, and projectIds filters require projects:read without leaking ungranted Project IDs.",
+      "Pages are entity-deduplicated and limit-invariant, and stale or mode-shifted cursors fail closed with 400 while revoked credentials fail 401 or 403 before cursor decoding."
+    ],
+    "deletionTest": "Removing searchLibrary, library-pipeline.ts, library-rank.ts, and the bounded tsvector and title_embedding indexes removes unified search across tRPC, REST, MCP, /search, Cmd+K, highlights.list, and notes.list because brain.search and search.ts are deleted in the same PR.",
+    "alternatives": [
+      {
+        "name": "Keep brain.search alongside library.search or run RRF inside a PostgreSQL RPC function",
+        "rejectedBecause": "Two search doors duplicate authorization and ranking rules, while SQL window functions break HNSW early exit and split ownership from rrf.ts."
+      },
+      {
+        "name": "Store a raw tsvector column on document_snapshots.markdown_content",
+        "rejectedBecause": "PostgreSQL limits tsvector to 1 MiB and 16,383 positions while Almetia accepts 2 MiB transcripts."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-retrieval/src/library-search.ts",
+          "symbol": "searchLibrary"
+        },
+        "modelAction": "ExecuteSearch"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-retrieval/src/library-rank.ts",
+          "symbol": "pageLibraryEntities"
+        },
+        "modelAction": "PageWithCursor"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/persist.ts",
+          "symbol": "replaceDocumentSnapshotChunks"
+        },
+        "modelAction": "ReplaceSnapshot"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/grants.ts",
+          "symbol": "revokeAgentGrant"
+        },
+        "modelAction": "RevokeGrant"
+      }
+    ],
+    "omitted": [
+      "PostgreSQL GIN and HNSW query planner selection, 20,000 hidden-vector isolation, 50-sample DB p95 latency, AI SDK embedding failover, and Chromium axe-core checks are verified by pgTAP, Bun retrieval and E2E suites, and Playwright."
+    ]
+  },
+  "model": {
+    "module": "formal/LibrarySearch.tla",
+    "config": "formal/LibrarySearch.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (space_a, space_b), two Projects in space_a (proj_a granted, proj_c ungranted), seven entities (Document, body-only Document, overlapping Document, unfiled Document, cross-Space Document, Highlight, Evergreen Note), six actors (two owners and four agent scope profiles), two membership epochs, two Snapshot versions, and two search modes (hybrid, lexical)."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "SourceReadBlindness",
+      "NoCrossSpaceOrUngrantedLeak",
+      "RevokedGrantDeniedBeforeCursor",
+      "StaleOrModeShiftCursorRejected",
+      "AtomicSnapshotVersion"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/LibrarySearch.tla",
+    "action": "ExecuteSearch",
+    "original": "       LET allowSearchBody == CanReadDocBody(a)",
+    "replacement": "       LET allowSearchBody == \"source\" \\in ActorScopes(a)",
+    "defect": "Checking only source:read without requiring documents:read or brain:read permits an agent with highlights:read plus source:read to read Document body chunks, violating SourceReadBlindness.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SourceReadBlindness"
+    }
+  },
+  "limits": [
+    "The finite TLA+ model checks source:read blindness, multi-scope admission, cross-Space and ungranted Project isolation, auth-before-cursor revocation checks, membership-epoch and mode-shift cursor rejection, and atomic Snapshot version alignment over bounded domains; SQL plans, pgvector accuracy, AI gateway fallback, and portal UI behavior are verified by pgTAP, Bun tests, and Playwright."
+  ]
+}

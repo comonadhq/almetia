@@ -11,6 +11,7 @@ import {
   loadTimingsFile,
   mergeTimingsRunningAverage,
   parseShardSpec,
+  planSuitePackageBatches,
   resolveShardPackageConcurrency,
   type ShardReport,
   verifyShardReports,
@@ -58,6 +59,51 @@ describe("tooling/ci-shard", () => {
     expect(() => parseShardSpec("4/3")).toThrow();
     expect(resolveShardPackageConcurrency("db", 4)).toBe(1);
     expect(resolveShardPackageConcurrency("unit", 2)).toBe(2);
+
+    const grouped = new Map<string, readonly string[]>([
+      ["apps/app", ["a.test.tsx", "b.test.tsx", "c.test.tsx", "d.test.tsx"]],
+      ["apps/extension", ["build.test.ts", "package.test.ts"]],
+      ["packages/schemas", ["search.test.ts"]],
+    ]);
+    const pkgTimings = {
+      "apps/app/a.test.tsx": 7000,
+      "apps/app/b.test.tsx": 6000,
+      "apps/app/c.test.tsx": 5000,
+      "apps/app/d.test.tsx": 4000,
+      "apps/extension/build.test.ts": 1000,
+      "apps/extension/package.test.ts": 1000,
+      "packages/schemas/search.test.ts": 500,
+    };
+    const unitBatches = planSuitePackageBatches(
+      "unit",
+      grouped,
+      2,
+      pkgTimings,
+      () => 100,
+    );
+    const appBatches = unitBatches.filter((b) => b.pkgDir === "apps/app");
+    expect(appBatches).toHaveLength(2);
+    expect(appBatches.flatMap((b) => b.files).sort()).toEqual([
+      "a.test.tsx",
+      "b.test.tsx",
+      "c.test.tsx",
+      "d.test.tsx",
+    ]);
+    expect(
+      unitBatches.filter((b) => b.pkgDir === "apps/extension"),
+    ).toHaveLength(1);
+    expect(unitBatches[0]?.pkgDir).toBe("apps/app");
+    expect(unitBatches[1]?.pkgDir).toBe("apps/app");
+
+    const extensionOnly = new Map<string, readonly string[]>([
+      ["apps/extension", ["build.test.ts", "package.test.ts"]],
+    ]);
+    expect(
+      planSuitePackageBatches("unit", extensionOnly, 2, pkgTimings, () => 100),
+    ).toHaveLength(1);
+    expect(
+      planSuitePackageBatches("db", grouped, 2, pkgTimings, () => 100),
+    ).toHaveLength(3);
   });
 
   test("[control:ci-shard-average] merges per-file durations using running average (old + measured) / 2 and extracts Playwright JSON timings", () => {

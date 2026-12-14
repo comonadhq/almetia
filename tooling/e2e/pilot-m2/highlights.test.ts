@@ -753,7 +753,7 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
       .parse(await createdResp.json()).highlight.id;
 
     const searchResp = await app.request(
-      `/v1/brain/search?query=${uniqueTerm}&scope=evergreen`,
+      `/v1/library/search?query=${uniqueTerm}&brainStatuses=evergreen`,
       { headers: { authorization: `Bearer ${jwtA}` } },
     );
     expect(searchResp.status).toBe(200);
@@ -761,9 +761,13 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
       .object({
         hits: z.array(
           z.object({
-            highlightId: z.string().nullable(),
-            documentId: z.string().nullable(),
+            kind: z.enum(["document", "highlight", "note"]),
+            id: z.string(),
             title: z.string().nullable(),
+            citation: z.object({
+              kind: z.string(),
+              documentId: z.string().nullable().optional(),
+            }),
           }),
         ),
       })
@@ -771,8 +775,9 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
     expect(
       searchBody.hits.some(
         (hit) =>
-          hit.highlightId === hlId &&
-          hit.documentId === null &&
+          hit.kind === "highlight" &&
+          hit.id === hlId &&
+          hit.citation.documentId === null &&
           hit.title === "Wind and Current Charts",
       ),
     ).toBe(true);

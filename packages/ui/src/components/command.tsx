@@ -1,6 +1,11 @@
 "use client";
 
 import {
+  type AsyncOptionsContext,
+  type AsyncOptionsStatus,
+  useAsyncOptions,
+} from "@ui-sdk/react/async-options";
+import {
   Command as SdkCommand,
   CommandEmpty as SdkCommandEmpty,
   CommandGroup as SdkCommandGroup,
@@ -11,9 +16,13 @@ import {
   CommandList as SdkCommandList,
   CommandSeparator as SdkCommandSeparator,
   CommandShortcut as SdkCommandShortcut,
+  CommandStatus as SdkCommandStatus,
 } from "@ui-sdk/react/command";
 import type * as React from "react";
 import { partClass } from "../lib/utils";
+
+export { useAsyncOptions };
+export type { AsyncOptionsContext, AsyncOptionsStatus };
 
 export function Command({
   className,
@@ -67,7 +76,22 @@ export function CommandEmpty({
   return (
     <SdkCommandEmpty
       className={partClass(
-        "px-3 py-6 text-center text-sm text-muted-foreground",
+        "px-3 py-6 text-center text-sm text-muted-foreground empty:p-0",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function CommandStatus({
+  className,
+  ...props
+}: React.ComponentProps<typeof SdkCommandStatus>) {
+  return (
+    <SdkCommandStatus
+      className={partClass(
+        "px-3 py-1.5 text-xs text-muted-foreground empty:p-0",
         className,
       )}
       {...props}

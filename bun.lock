@@ -348,7 +348,9 @@
       "version": "0.0.0",
       "dependencies": {
         "@almetia/db": "workspace:*",
+        "@almetia/domain-ai": "workspace:*",
         "@almetia/runtime": "workspace:*",
+        "@almetia/schemas": "workspace:*",
         "drizzle-orm": "catalog:",
         "effect": "catalog:",
         "zod": "catalog:",

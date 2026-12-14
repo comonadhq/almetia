@@ -367,8 +367,8 @@ describe("Almetia M1 End-to-End Journey", () => {
         id: 1,
         method: "tools/call",
         params: {
-          name: "brain_search",
-          arguments: { query: "metis", scope: "evergreen" },
+          name: "library_search",
+          arguments: { query: "metis", brainStatuses: ["evergreen"] },
         },
       }),
     });

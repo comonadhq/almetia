@@ -37,7 +37,29 @@ export type AgentPolicy =
       readonly operation: ApiScope;
       readonly projectTarget:
         "rls" | "input_project_id" | "input_destination_project_id";
+    }
+  | {
+      readonly access: "granted";
+      readonly operation: {
+        readonly anyOf: readonly [ApiScope, ApiScope, ...ApiScope[]];
+      };
+      readonly projectTarget: "rls";
     };
+
+type GrantedAgentPolicy = Extract<AgentPolicy, { readonly access: "granted" }>;
+
+function grantHoldsOperation(
+  principal: SpacePrincipal,
+  operation: GrantedAgentPolicy["operation"],
+): boolean {
+  const candidates =
+    typeof operation === "string" ? [operation] : operation.anyOf;
+  return candidates.some(
+    (scope) =>
+      principalHasScope(principal, scope) &&
+      principal.grantOperations?.includes(scope) === true,
+  );
+}
 
 export function agentGrantAllows(
   principal: SpacePrincipal,
@@ -46,8 +68,7 @@ export function agentGrantAllows(
   if (principal.grantId === undefined) return true;
   return (
     policy.access === "granted" &&
-    principalHasScope(principal, policy.operation) &&
-    principal.grantOperations?.includes(policy.operation) === true
+    grantHoldsOperation(principal, policy.operation)
   );
 }
 
@@ -227,7 +248,9 @@ export async function previewAgentGrant(
     noteCount: includes("brain:read") ? (counts?.note_count ?? 0) : 0,
     recallCardCount: includes("recall:read") ? (counts?.recall_count ?? 0) : 0,
     snapshotsShared: includes("source:read"),
-    documentChunksShared: includes("source:read") && includes("brain:read"),
+    documentChunksShared:
+      includes("source:read") &&
+      (includes("brain:read") || includes("documents:read")),
   };
 }
 

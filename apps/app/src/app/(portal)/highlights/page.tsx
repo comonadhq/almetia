@@ -54,7 +54,15 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { useResolvedMarkdownMedia } from "@/lib/use-resolved-media";
 import {
@@ -1137,7 +1145,9 @@ function HighlightsFilterBar({
   );
 }
 
-export default function HighlightsPage() {
+function HighlightsPageContent() {
+  const searchParams = useSearchParams();
+  const searchEditParam = searchParams.get("edit");
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
   const [provenanceFilter, setProvenanceFilter] =
     useState<ProvenanceFilter>("all");
@@ -1447,12 +1457,12 @@ export default function HighlightsPage() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const editParam = params.get("edit");
-    if (
-      editParam !== null &&
-      editParam.length > 0 &&
-      consumedEditParamRef.current !== editParam
-    ) {
+    const editParam = searchEditParam ?? params.get("edit");
+    if (editParam === null || editParam.length === 0) {
+      consumedEditParamRef.current = null;
+      return;
+    }
+    if (consumedEditParamRef.current !== editParam) {
       consumedEditParamRef.current = editParam;
       params.delete("edit");
       const nextSearch = params.toString();
@@ -1463,7 +1473,7 @@ export default function HighlightsPage() {
       window.history.replaceState(null, "", nextUrl);
       void openEditById(editParam);
     }
-  }, [openEditById]);
+  }, [openEditById, searchEditParam]);
 
   function transitionFilter(nextFilter: HighlightViewFilter) {
     const normalizedFilter: HighlightViewFilter = {
@@ -1876,5 +1886,13 @@ export default function HighlightsPage() {
         onOpenChange={setAssignDialogOpen}
       />
     </div>
+  );
+}
+
+export default function HighlightsPage() {
+  return (
+    <Suspense fallback={null}>
+      <HighlightsPageContent />
+    </Suspense>
   );
 }

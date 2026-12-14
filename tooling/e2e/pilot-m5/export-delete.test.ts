@@ -591,14 +591,18 @@ describe("M5 B17 E2E: Lossless export, ID-preserving restore, Project export, an
     expect(hlConv?.convertedFromDocumentId).toBe(deletedOriginDocId);
 
     const searchResp = await app.request(
-      "/v1/brain/search?query=Feedback+loops&scope=evergreen",
+      "/v1/library/search?query=Feedback+loops&brainStatuses=evergreen",
       { headers: { authorization: `Bearer ${jwt4}` } },
     );
     expect(searchResp.status).toBe(200);
     const searchData = (await searchResp.json()) as {
-      hits: { documentId: string | null }[];
+      hits: { kind: string; id: string }[];
     };
-    expect(searchData.hits.some((hit) => hit.documentId === doc1Id)).toBe(true);
+    expect(
+      searchData.hits.some(
+        (hit) => hit.kind === "document" && hit.id === doc1Id,
+      ),
+    ).toBe(true);
 
     // Same-Space replay preserves exact row and chunk counts
     const chunkCountBefore = (

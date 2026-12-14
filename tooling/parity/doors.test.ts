@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { inspectDoorInventory } from "../../apps/api/src/api/registry";
+import { buildOpenApiDocument } from "../../apps/api/src/rest/router";
 import { appRouter } from "../../apps/api/src/trpc/router";
 
 const ALLOWED_LAPSED_MUTATIONS = new Set([
@@ -29,6 +30,15 @@ describe("parity:doors [control:parity-doors]", () => {
           "input_project_id",
           "input_destination_project_id",
         ]).toContain(door.agentPolicy.projectTarget);
+        if (typeof door.agentPolicy.operation !== "string") {
+          expect(door.agentPolicy.projectTarget).toBe("rls");
+          expect(
+            door.agentPolicy.operation.anyOf.length,
+          ).toBeGreaterThanOrEqual(2);
+          for (const scope of door.agentPolicy.operation.anyOf) {
+            expect(scope.trim().length).toBeGreaterThan(0);
+          }
+        }
       }
     }
   });
@@ -178,6 +188,105 @@ describe("parity:doors [control:parity-doors]", () => {
       method: "POST",
       path: "/captures/image",
     });
+    expect(byPath.get("library.search")?.agentPolicy).toEqual({
+      access: "granted",
+      operation: {
+        anyOf: ["documents:read", "highlights:read", "brain:read"],
+      },
+      projectTarget: "rls",
+    });
+    expect(byPath.get("library.search")?.scope).toEqual({
+      anyOf: ["documents:read", "highlights:read", "brain:read"],
+    });
+    expect(byPath.get("library.search")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("library.search")?.mcp.tool).toBe("library_search");
+    expect(byPath.get("library.search")?.mcp.readOnly).toBe(true);
+    expect(byPath.get("library.search")?.rest).toMatchObject({
+      method: "GET",
+      path: "/library/search",
+    });
+  });
+
+  test("OpenAPI 3.1 emits query parameters and examples for GET /library/search", () => {
+    const openapi = buildOpenApiDocument(appRouter);
+    const paths = Reflect.get(openapi, "paths");
+    expect(typeof paths).toBe("object");
+    const searchPath =
+      paths !== null && typeof paths === "object"
+        ? Reflect.get(paths, "/library/search")
+        : undefined;
+    const getOp =
+      searchPath !== null && typeof searchPath === "object"
+        ? Reflect.get(searchPath, "get")
+        : undefined;
+    expect(getOp).toBeDefined();
+    const params =
+      getOp !== null && typeof getOp === "object"
+        ? Reflect.get(getOp, "parameters")
+        : undefined;
+    expect(Array.isArray(params)).toBe(true);
+    const paramNames = Array.isArray(params)
+      ? params.map((p) =>
+          p !== null && typeof p === "object" ? Reflect.get(p, "name") : null,
+        )
+      : [];
+    expect(paramNames).toEqual(
+      expect.arrayContaining([
+        "query",
+        "mode",
+        "types",
+        "projectIds",
+        "readingStatuses",
+        "brainStatuses",
+        "highlightOrigin",
+        "highlightProvenance",
+        "limit",
+        "cursor",
+      ]),
+    );
+    const examples =
+      getOp !== null && typeof getOp === "object"
+        ? Reflect.get(getOp, "x-almetia-examples")
+        : undefined;
+    expect(examples).toMatchObject({
+      wholeScope: expect.objectContaining({
+        value: expect.objectContaining({ query: expect.any(String) }),
+      }),
+      oneProject: expect.objectContaining({
+        value: expect.objectContaining({
+          query: expect.any(String),
+          projectIds: expect.any(Array),
+        }),
+      }),
+    });
+    const rebuiltDoc = buildOpenApiDocument(appRouter);
+    const rebuiltPaths = Reflect.get(rebuiltDoc, "paths");
+    const rebuiltSearchPath =
+      rebuiltPaths !== null && typeof rebuiltPaths === "object"
+        ? Reflect.get(rebuiltPaths, "/library/search")
+        : undefined;
+    const rebuiltGetOp =
+      rebuiltSearchPath !== null && typeof rebuiltSearchPath === "object"
+        ? Reflect.get(rebuiltSearchPath, "get")
+        : undefined;
+    const rebuiltExamples =
+      rebuiltGetOp !== null && typeof rebuiltGetOp === "object"
+        ? Reflect.get(rebuiltGetOp, "x-almetia-examples")
+        : undefined;
+    const rebuiltWholeScope =
+      rebuiltExamples !== null && typeof rebuiltExamples === "object"
+        ? Reflect.get(rebuiltExamples, "wholeScope")
+        : undefined;
+    const rebuiltWholeScopeValue =
+      rebuiltWholeScope !== null && typeof rebuiltWholeScope === "object"
+        ? Reflect.get(rebuiltWholeScope, "value")
+        : undefined;
+    expect(
+      rebuiltWholeScopeValue !== null &&
+        typeof rebuiltWholeScopeValue === "object"
+        ? Reflect.get(rebuiltWholeScopeValue, "query")
+        : undefined,
+    ).toBeTypeOf("string");
   });
 
   test("every portalOnly procedure declares non-empty reason, owner_only policy, and valid lapsedAccess [criterion:B09-PARITY-1]", () => {

@@ -6,7 +6,7 @@ import {
 import { sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
-import { RetrievalError } from "./search";
+import { RetrievalError } from "./error";
 
 export type RawRoutingTarget =
   | { readonly kind: "document"; readonly documentId: string }

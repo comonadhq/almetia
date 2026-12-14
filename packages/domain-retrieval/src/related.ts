@@ -7,7 +7,7 @@ import { sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import { capPerDocument, mmrDiversify } from "./diversify";
-import { RetrievalError } from "./search";
+import { RetrievalError } from "./error";
 import {
   fuseHybridCandidates,
   RawSignalScoreSchema,

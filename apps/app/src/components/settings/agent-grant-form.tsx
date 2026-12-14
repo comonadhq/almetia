@@ -17,7 +17,7 @@ const OPERATIONS = {
   "projects:read": "Read Projects",
   "documents:read": "Read Document metadata",
   "highlights:read": "Read Highlights",
-  "brain:read": "Read Evergreen Notes and search",
+  "brain:read": "Read Evergreen Notes",
   "recall:read": "Read Recall Cards",
   "capture:read": "Read Capture Events",
   "projects:write": "Change Project Membership",
@@ -67,6 +67,10 @@ function SharePreviewPanel({ preview }: { readonly preview: SharePreview }) {
       <p>
         Snapshots {preview.snapshotsShared ? "shared" : "private"} · Document
         source chunks {preview.documentChunksShared ? "shared" : "private"}
+      </p>
+      <p className="text-muted-foreground">
+        Library search returns Document source text only when Read Snapshots and
+        source text is on with Read Document metadata or Read Evergreen Notes.
       </p>
     </>
   );

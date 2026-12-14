@@ -677,16 +677,19 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(restoredCard?.spaceId).toBe(spaceBId);
     expect(restoredCard?.reps).toBe(2);
 
-    // Search rebuilt chunks via brain.search
     const searchResp = await app.request(
-      "/v1/brain/search?query=legibility&scope=evergreen",
+      "/v1/library/search?query=legibility&brainStatuses=evergreen",
       { headers: { authorization: `Bearer ${jwtB}` } },
     );
     expect(searchResp.status).toBe(200);
     const searchBody = (await searchResp.json()) as {
-      hits: { documentId: string | null }[];
+      hits: { kind: string; id: string }[];
     };
-    expect(searchBody.hits.some((hit) => hit.documentId === doc1Id)).toBe(true);
+    expect(
+      searchBody.hits.some(
+        (hit) => hit.kind === "document" && hit.id === doc1Id,
+      ),
+    ).toBe(true);
 
     // 8. Same-Space idempotent replay skips review_events and produces zero duplicate chunks
     const chunksBeforeReplay = await spaceDb.db
@@ -1393,6 +1396,135 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(afterZeroRestoreCard?.reps).toBe(3);
     expect(afterZeroRestoreCard?.dueAt.getTime()).toBe(
       beforeRestoreCard.dueAt.getTime(),
+    );
+  });
+});
+
+describe("restore title_embedding and overlapping body chunks [control:snapshot-chunks-replace]", () => {
+  let spaceDb: SpaceDb;
+  const userId = randomUUID();
+  let spaceId = "";
+  const vectorFor = (seed: number) =>
+    Array.from({ length: 1536 }, (_, index) => Math.cos(seed + index));
+  const workingEmbed = async (texts: readonly string[]) =>
+    texts.map((_, index) => vectorFor(index + 1));
+  const failingEmbed = async (texts: readonly string[]) => texts.map(() => []);
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}::uuid, ${`export-title-embed-${userId}@almetia.test`})
+    `;
+    const [space] = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, userId));
+    if (space === undefined) throw new Error("Expected Space for test user");
+    spaceId = space.id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    await spaceDb.close();
+  });
+
+  test("restores title_embedding, clears it to null on a rename during AI failure, keeps it on an unchanged title, and rebuilds chunks past char 12,000", async () => {
+    const documentId = randomUUID();
+    const staleVector = vectorFor(99);
+    const body = Array.from(
+      { length: 2_600 },
+      (_, index) => `word${index.toString(36)}`,
+    ).join(" ");
+    const markdown = `${body} restoresentinel`;
+    await spaceDb.db.insert(documents).values({
+      id: documentId,
+      spaceId,
+      kind: "web",
+      title: "Original Title",
+      author: "Original Author",
+      readingStatus: "inbox",
+      brainStatus: "none",
+      fetchStatus: "ready",
+      titleEmbedding: staleVector,
+    });
+    await spaceDb.db.insert(documentSnapshots).values({
+      spaceId,
+      documentId,
+      markdownContent: markdown,
+      sanitizedHtml: null,
+      extractedWith: "test",
+      contentHash: sha256Hex(markdown),
+    });
+    const exported = await createSpaceExport(spaceDb.db, spaceId, {});
+    if (exported.kind !== "ok") throw new Error("Expected export");
+    const manifest = exported.value.manifest;
+    const renamed: ExportManifestV1 = {
+      ...manifest,
+      documents: manifest.documents.map((doc) =>
+        doc.id === documentId ? { ...doc, title: "Renamed Title" } : doc,
+      ),
+    };
+    const readDocument = async () => {
+      const [row] = await spaceDb.db
+        .select({
+          title: documents.title,
+          titleEmbedding: documents.titleEmbedding,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId));
+      return row;
+    };
+    const actor = { userId, spaceId };
+
+    const unchangedFailed = await restoreSpaceExport(
+      spaceDb,
+      actor,
+      { manifest },
+      { embedTexts: failingEmbed },
+    );
+    expect(unchangedFailed.kind).toBe("ok");
+    const kept = (await readDocument())?.titleEmbedding;
+    expect(kept).toHaveLength(1536);
+    expect(kept?.[3]).toBeCloseTo(staleVector[3] ?? Number.NaN, 5);
+
+    const renamedFailed = await restoreSpaceExport(
+      spaceDb,
+      actor,
+      { manifest: renamed },
+      { embedTexts: failingEmbed },
+    );
+    expect(renamedFailed.kind).toBe("ok");
+    expect(await readDocument()).toEqual({
+      title: "Renamed Title",
+      titleEmbedding: null,
+    });
+
+    const renamedBack = await restoreSpaceExport(
+      spaceDb,
+      actor,
+      { manifest },
+      { embedTexts: workingEmbed },
+    );
+    expect(renamedBack.kind).toBe("ok");
+    const restored = await readDocument();
+    expect(restored?.title).toBe("Original Title");
+    expect(restored?.titleEmbedding).toHaveLength(1536);
+    expect(restored?.titleEmbedding?.[3]).toBeCloseTo(
+      vectorFor(1)[3] ?? Number.NaN,
+      5,
+    );
+
+    const bodyChunks = await spaceDb.db
+      .select({ content: chunks.content, chunkIndex: chunks.chunkIndex })
+      .from(chunks)
+      .where(eq(chunks.documentId, documentId));
+    expect(bodyChunks.length).toBeGreaterThan(10);
+    expect(
+      bodyChunks.some((chunk) => chunk.content.includes("restoresentinel")),
+    ).toBe(true);
+    expect(bodyChunks.every((chunk) => chunk.content.length <= 1360)).toBe(
+      true,
     );
   });
 });

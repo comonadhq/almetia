@@ -150,6 +150,7 @@ export * from "./reader-text";
 export * from "./result";
 export * from "./review";
 export * from "./routing";
+export * from "./search";
 export * from "./subjects";
 export * from "./sync";
 export * from "./telegram";

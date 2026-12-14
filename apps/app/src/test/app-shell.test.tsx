@@ -10,7 +10,9 @@ import {
   fireEvent,
   render,
   screen,
+  readTrpcInput,
   testNavigation,
+  trpcOk,
   userEvent,
   waitFor,
   within,
@@ -29,6 +31,125 @@ mock.module("next/headers", () => ({
 const { Input, SIDEBAR_COOKIE, Textarea } = await import("@almetia/ui");
 
 const ORIGINAL_MATCH_MEDIA = window.matchMedia;
+const ORIGINAL_FETCH = globalThis.fetch;
+
+interface LibraryRequest {
+  readonly input: unknown;
+  readonly signal: AbortSignal | null;
+  readonly respond: (response: Response) => void;
+}
+
+function installLibraryFetch(): LibraryRequest[] {
+  const requests: LibraryRequest[] = [];
+  Reflect.set(
+    globalThis,
+    "fetch",
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.includes("/trpc/library.search")) {
+        throw new Error(`Unexpected request: ${url}`);
+      }
+      const signal = init?.signal ?? null;
+      return new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+        requests.push({
+          input: readTrpcInput(url, init),
+          signal,
+          respond: resolve,
+        });
+      });
+    },
+  );
+  return requests;
+}
+
+const DOCUMENT_ID = "30000000-0000-4000-8000-000000000001";
+const HIGHLIGHT_ID = "40000000-0000-4000-8000-000000000001";
+
+function libraryOutput(query: string) {
+  return {
+    query,
+    requestedMode: "hybrid",
+    effectiveMode: "hybrid",
+    nextCursor: null,
+    hits: [
+      {
+        kind: "document",
+        id: DOCUMENT_ID,
+        title: "Spaced practice",
+        snippet:
+          "The <mark>spacing</mark> effect <script>alert(1)</script> holds",
+        snippetMasked: false,
+        matchedIn: ["title", "body"],
+        sources: ["fts", "vector"],
+        score: 0.9,
+        appUrl: null,
+        citation: {
+          kind: "document",
+          documentId: DOCUMENT_ID,
+          title: "Spaced practice",
+          author: null,
+          canonicalUrl: null,
+          projectIds: [],
+        },
+      },
+      {
+        kind: "highlight",
+        id: HIGHLIGHT_ID,
+        title: null,
+        snippet: "Review with <mark>spacing</mark> intervals",
+        snippetMasked: false,
+        matchedIn: ["highlight"],
+        sources: ["fts"],
+        score: 0.8,
+        appUrl: null,
+        citation: {
+          kind: "highlight",
+          highlightId: HIGHLIGHT_ID,
+          documentId: null,
+          documentTitle: null,
+          documentAuthor: null,
+          canonicalUrl: null,
+          locationStart: null,
+          locationEnd: null,
+          chapter: null,
+          anchor: null,
+          provenance: null,
+          attributedTo: null,
+          attributedWork: null,
+          attributedUrl: null,
+          attributedLocator: null,
+          projectIds: [],
+        },
+      },
+    ],
+  };
+}
+
+function inputValue(element: HTMLElement): string {
+  if (!(element instanceof HTMLInputElement)) {
+    throw new Error("Expected an input element");
+  }
+  return element.value;
+}
+
+function paletteStatus(): HTMLElement {
+  const status = screen
+    .getByRole("dialog", { name: "Command palette" })
+    .querySelector('[data-slot="command-status"]');
+  if (!(status instanceof HTMLElement)) {
+    throw new Error("Expected the Command palette status region");
+  }
+  return status;
+}
+
+async function openPaletteFrom(trigger: HTMLElement): Promise<HTMLElement> {
+  trigger.focus();
+  fireEvent.keyDown(trigger, { key: "k", code: "KeyK", ctrlKey: true });
+  return screen.findByRole("combobox", { name: "Search commands" });
+}
 
 function clearSidebarCookie(): void {
   document.cookie = `${SIDEBAR_COOKIE}=; Path=/; Max-Age=0`;
@@ -38,6 +159,7 @@ afterEach(() => {
   cleanup();
   clearSidebarCookie();
   window.matchMedia = ORIGINAL_MATCH_MEDIA;
+  globalThis.fetch = ORIGINAL_FETCH;
   testNavigation.pathname = "/";
   testNavigation.pushed = [];
 });
@@ -224,6 +346,184 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
       ).toBeNull();
     });
     expect(document.activeElement).toBe(toggleButton);
+  });
+
+  test("Cmd+K debounces library.search, aborts stale requests, renders latest-only safe <mark> hits, and navigates to hits and /search [criterion:LIB-SEARCH-UX-1] [control:cmdk-library-search]", async () => {
+    const user = userEvent.setup();
+    const requests = installLibraryFetch();
+    const { AppShell } = await import("../components/app-shell");
+    render(
+      <AppShell userEmail="reader@example.com">
+        <div>Body</div>
+      </AppShell>,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Collapse sidebar" });
+    const paletteInput = await openPaletteFrom(trigger);
+    expect(screen.getByRole("option", { name: /Feeds/ })).toBeTruthy();
+
+    await user.type(paletteInput, "s");
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(requests).toHaveLength(0);
+
+    await user.type(paletteInput, "pa");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]?.input).toEqual({ query: "spa", limit: 6 });
+    const listbox = screen.getByRole("listbox");
+    expect(listbox.getAttribute("aria-busy")).toBe("true");
+    expect(paletteStatus().textContent).toBe("Searching library…");
+
+    await user.type(paletteInput, "cing");
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0]?.signal?.aborted).toBe(true);
+    expect(requests[1]?.signal?.aborted).toBe(false);
+    expect(requests[1]?.input).toEqual({ query: "spacing", limit: 6 });
+
+    await act(async () => {
+      requests[0]?.respond(trpcOk(libraryOutput("spa")));
+      await Promise.resolve();
+    });
+    expect(
+      screen.queryByRole("option", { name: /Spaced practice/ }),
+    ).toBeNull();
+
+    await act(async () => {
+      requests[1]?.respond(trpcOk(libraryOutput("spacing")));
+      await Promise.resolve();
+    });
+    const documentOption = await screen.findByRole("option", {
+      name: /Spaced practice/,
+    });
+    expect(paletteStatus().textContent).toBe("2 library results");
+    expect(listbox.getAttribute("aria-busy")).not.toBe("true");
+    expect(within(documentOption).getByText("Document")).toBeTruthy();
+    const marks = documentOption.querySelectorAll("mark");
+    expect(Array.from(marks, (mark) => mark.textContent)).toEqual(["spacing"]);
+    expect(document.querySelectorAll("script")).toHaveLength(0);
+    expect(documentOption.textContent).toContain("<script>alert(1)</script>");
+    const highlightOption = screen.getByRole("option", {
+      name: /Review with spacing intervals/,
+    });
+    expect(within(highlightOption).getByText("Highlight")).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /Feeds/ })).toBeNull();
+    expect(
+      screen.getByRole("option", { name: /Search all for .spacing./ }),
+    ).toBeTruthy();
+
+    await user.click(highlightOption);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("combobox", { name: "Search commands" }),
+      ).toBeNull();
+    });
+    expect(testNavigation.pushed).toEqual([
+      `/highlights?edit=${encodeURIComponent(HIGHLIGHT_ID)}`,
+    ]);
+
+    const reopened = await openPaletteFrom(trigger);
+    expect(inputValue(reopened)).toBe("");
+    await user.type(reopened, "spacing");
+    await waitFor(() => expect(requests).toHaveLength(3));
+    await act(async () => {
+      requests[2]?.respond(trpcOk(libraryOutput("spacing")));
+      await Promise.resolve();
+    });
+    await screen.findByRole("option", { name: /Spaced practice/ });
+    expect(
+      screen
+        .getByRole("option", { name: /Search all for .spacing./ })
+        .hasAttribute("data-highlighted"),
+    ).toBe(true);
+    await user.keyboard("{ArrowDown}{Enter}");
+    await waitFor(() => {
+      expect(testNavigation.pushed).toEqual([
+        `/highlights?edit=${encodeURIComponent(HIGHLIGHT_ID)}`,
+        `/documents/${DOCUMENT_ID}`,
+      ]);
+    });
+
+    const third = await openPaletteFrom(trigger);
+    await user.type(third, "spaced rep");
+    await user.click(
+      screen.getByRole("option", { name: /Search all for .spaced rep./ }),
+    );
+    expect(testNavigation.pushed.at(-1)).toBe("/search?q=spaced%20rep");
+  });
+
+  test("Cmd+K closing aborts in-flight library.search, resets the query, restores focus, and keeps static commands on search failure [control:cmdk-abort-focus]", async () => {
+    const user = userEvent.setup();
+    const requests = installLibraryFetch();
+    const { AppShell } = await import("../components/app-shell");
+    render(
+      <AppShell userEmail="reader@example.com">
+        <div>Body</div>
+      </AppShell>,
+    );
+    const trigger = screen.getByRole("button", { name: "Collapse sidebar" });
+
+    const input = await openPaletteFrom(trigger);
+    await user.type(input, "recall");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    fireEvent.keyDown(input, { key: "k", code: "KeyK", ctrlKey: true });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("combobox", { name: "Search commands" }),
+      ).toBeNull();
+    });
+    expect(requests[0]?.signal?.aborted).toBe(true);
+    expect(document.activeElement).toBe(trigger);
+
+    const emptyInput = await openPaletteFrom(trigger);
+    expect(inputValue(emptyInput)).toBe("");
+    expect(screen.getByRole("option", { name: /Feeds/ })).toBeTruthy();
+    expect(screen.getByRole("listbox").className).toContain(
+      "max-h-[min(28rem,60dvh)]",
+    );
+    await user.type(emptyInput, "recall");
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(inputValue(emptyInput)).toBe("");
+    });
+    expect(requests[1]?.signal?.aborted).toBe(true);
+    expect(screen.getByRole("option", { name: /Feeds/ })).toBeTruthy();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("combobox", { name: "Search commands" }),
+      ).toBeNull();
+    });
+    expect(document.activeElement).toBe(trigger);
+
+    const failing = await openPaletteFrom(trigger);
+    await user.type(failing, "review");
+    await waitFor(() => expect(requests).toHaveLength(3));
+    await act(async () => {
+      requests[2]?.respond(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Search unavailable",
+                code: -32603,
+                data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+              },
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(paletteStatus().textContent).toBe(
+        "Library search failed. Commands still work.",
+      );
+    });
+    expect(screen.getByRole("option", { name: /^Review$/ })).toBeTruthy();
+    expect(
+      screen.getByRole("option", { name: /Search all for .review./ }),
+    ).toBeTruthy();
   });
 
   test("closes mobile Drawer on desktop resize and restores focus to a visible desktop control", async () => {

@@ -208,22 +208,40 @@ describe("B19 Agent Grant lifecycle", () => {
       ).json(),
     ).toMatchObject({ document: { id: ids.documentA }, snapshot: null });
     const search = z
-      .object({ hits: z.array(z.object({ content: z.string() })) })
-      .parse(
-        await (await rest("/brain/search?query=Atlatl&scope=all", pat)).json(),
-      );
-    expect(search.hits.map(({ content }) => content)).toContain(
-      "Atlatl shared passage",
-    );
+      .object({
+        hits: z.array(
+          z.object({
+            kind: z.enum(["document", "highlight", "note"]),
+            id: z.string(),
+            snippet: z.string(),
+          }),
+        ),
+      })
+      .parse(await (await rest("/library/search?query=Atlatl", pat)).json());
+    expect(
+      search.hits.some(
+        (hit) =>
+          hit.kind === "highlight" &&
+          hit.id === ids.highlightA &&
+          hit.snippet
+            .replaceAll(/<\/?mark>/g, "")
+            .includes("Atlatl shared passage"),
+      ),
+    ).toBe(true);
     expect(
       search.hits.every(
-        ({ content }) => !/private|full shared source/i.test(content),
+        ({ snippet }) => !/private|full shared source/i.test(snippet),
       ),
     ).toBe(true);
     expect(
       await (
+        await rest("/library/search?query=Atlatl%20full%20shared%20source", pat)
+      ).json(),
+    ).toMatchObject({ hits: [] });
+    expect(
+      await (
         await rest(
-          `/brain/search?query=Atlatl&scope=all&projectId=${ids.projectB}`,
+          `/library/search?query=Atlatl&projectIds=${ids.projectB}`,
           pat,
         )
       ).json(),
@@ -268,13 +286,36 @@ describe("B19 Agent Grant lifecycle", () => {
     ).toMatchObject({
       snapshot: { markdownContent: "Atlatl full shared source" },
     });
+    const withSourceSearch = z
+      .object({
+        hits: z.array(
+          z.object({
+            kind: z.enum(["document", "highlight", "note"]),
+            id: z.string(),
+            snippet: z.string(),
+            matchedIn: z.array(z.string()),
+          }),
+        ),
+      })
+      .parse(
+        await (
+          await rest(
+            "/library/search?query=Atlatl%20full%20shared%20source",
+            pat,
+          )
+        ).json(),
+      );
     expect(
-      await (await rest("/brain/search?query=Atlatl&scope=all", pat)).json(),
-    ).toMatchObject({
-      hits: expect.arrayContaining([
-        expect.objectContaining({ content: "Atlatl full shared source" }),
-      ]),
-    });
+      withSourceSearch.hits.some(
+        (hit) =>
+          hit.kind === "document" &&
+          hit.id === ids.documentA &&
+          hit.matchedIn.includes("body") &&
+          hit.snippet
+            .replaceAll(/<\/?mark>/g, "")
+            .includes("Atlatl full shared source"),
+      ),
+    ).toBe(true);
   });
 
   test("keeps call audit after failure and denies a revoked grant immediately [criterion:B19-AUDIT-1] [control:b19-audit-revoke] [prop:b19-audit-revoke]", async () => {
@@ -503,6 +544,7 @@ describe("B19 Agent Grant lifecycle", () => {
     expect(tools.result.tools.map(({ name }) => name).sort()).toEqual([
       "documents_get",
       "documents_list",
+      "library_search",
     ]);
     expect((await authorize(ids.foreignProject)).status).toBe(400);
     expect((await rest("/documents", token)).status).toBe(200);
@@ -809,8 +851,8 @@ describe("B19 Agent Grant lifecycle", () => {
       const searchSchema = z.object({
         hits: z.array(
           z.object({
-            noteId: z.string().nullable(),
-            highlightId: z.string().nullable(),
+            kind: z.enum(["document", "highlight", "note"]),
+            id: z.string(),
             sources: z.array(z.string()),
           }),
         ),
@@ -824,23 +866,27 @@ describe("B19 Agent Grant lifecycle", () => {
       for (const token of [ownerJwt, embedPat]) {
         const noteSearch = searchSchema.parse(
           await (
-            await rest(`/brain/search?query=${noteQuery}&scope=all`, token)
+            await rest(`/library/search?query=${noteQuery}`, token)
           ).json(),
         );
         expect(
           noteSearch.hits.some(
-            (hit) => hit.noteId === ids.noteA && hit.sources.includes("vector"),
+            (hit) =>
+              hit.kind === "note" &&
+              hit.id === ids.noteA &&
+              hit.sources.includes("vector"),
           ),
         ).toBe(true);
         const highlightSearch = searchSchema.parse(
           await (
-            await rest(`/brain/search?query=${highlightQuery}&scope=all`, token)
+            await rest(`/library/search?query=${highlightQuery}`, token)
           ).json(),
         );
         expect(
           highlightSearch.hits.some(
             (hit) =>
-              hit.highlightId === ids.highlightA &&
+              hit.kind === "highlight" &&
+              hit.id === ids.highlightA &&
               hit.sources.includes("vector"),
           ),
         ).toBe(true);
@@ -886,16 +932,16 @@ describe("B19 Agent Grant lifecycle", () => {
       const searchSchema = z.object({
         hits: z.array(
           z.object({
-            documentId: z.string().nullable(),
-            highlightId: z.string().nullable(),
+            kind: z.enum(["document", "highlight", "note"]),
+            id: z.string(),
             title: z.string().nullable(),
-            content: z.string(),
+            snippet: z.string(),
           }),
         ),
       });
-      for (const scope of ["evergreen", "all"] as const) {
+      for (const extra of ["&brainStatuses=evergreen", ""] as const) {
         const directRes = await rest(
-          `/brain/search?query=DirectSharedHighlightToken&scope=${scope}`,
+          `/library/search?query=DirectSharedHighlightToken${extra}`,
           searchPat,
         );
         expect(directRes.status).toBe(200);
@@ -903,7 +949,8 @@ describe("B19 Agent Grant lifecycle", () => {
         expect(directParsed.hits).toEqual(
           expect.arrayContaining([
             expect.objectContaining({
-              highlightId: directHighlightId,
+              kind: "highlight",
+              id: directHighlightId,
               title: null,
             }),
           ]),
@@ -911,7 +958,7 @@ describe("B19 Agent Grant lifecycle", () => {
       }
 
       const inheritedRes = await rest(
-        "/brain/search?query=Atlatl&scope=evergreen",
+        "/library/search?query=Atlatl&brainStatuses=evergreen",
         searchPat,
       );
       expect(inheritedRes.status).toBe(200);
@@ -919,35 +966,35 @@ describe("B19 Agent Grant lifecycle", () => {
       expect(inheritedParsed.hits).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            highlightId: ids.highlightA,
+            kind: "highlight",
+            id: ids.highlightA,
             title: null,
           }),
         ]),
       );
 
       const discardedRes = await rest(
-        "/brain/search?query=DiscardedDirectHighlightToken&scope=all",
+        "/library/search?query=DiscardedDirectHighlightToken",
         searchPat,
       );
       expect(discardedRes.status).toBe(200);
       expect(
-        searchSchema
-          .parse(await discardedRes.json())
-          .hits.map((hit) => hit.highlightId),
-      ).not.toContain(discardedHighlightId);
+        searchSchema.parse(await discardedRes.json()).hits.map((hit) => hit.id),
+      ).toContain(discardedHighlightId);
 
       await db.client`update private.api_tokens set scopes = array['brain:read'] where id = ${searchTokenId}`;
       await db.client`update public.agent_grants set operations = array['brain:read'] where api_token_id = ${searchTokenId}`;
-      for (const scope of ["evergreen", "all"] as const) {
+      for (const extra of ["&brainStatuses=evergreen", ""] as const) {
         const brainOnlyRes = await rest(
-          `/brain/search?query=DirectSharedHighlightToken&scope=${scope}`,
+          `/library/search?query=DirectSharedHighlightToken${extra}`,
           searchPat,
         );
         expect(brainOnlyRes.status).toBe(200);
         expect(searchSchema.parse(await brainOnlyRes.json()).hits).toEqual(
           expect.arrayContaining([
             expect.objectContaining({
-              highlightId: directHighlightId,
+              kind: "highlight",
+              id: directHighlightId,
               title: null,
             }),
           ]),
@@ -956,36 +1003,40 @@ describe("B19 Agent Grant lifecycle", () => {
 
       await db.client`insert into public.project_items (space_id, project_id, document_id)
         values (${space}, ${ids.projectA}, ${discardedDocId})`;
+      await db.client`insert into public.document_snapshots (space_id, document_id, markdown_content, extracted_with, content_hash)
+        values (${space}, ${discardedDocId}, 'DiscardedDocSourceToken passage', 'test', 'b19-discarded-source-snap')`;
       await db.client`insert into public.chunks (space_id, document_id, highlight_id, note_id, content)
         values (${space}, ${discardedDocId}, null, null, 'DiscardedDocSourceToken passage')`;
       await db.client`update private.api_tokens set scopes = array['brain:read', 'source:read'] where id = ${searchTokenId}`;
       await db.client`update public.agent_grants set operations = array['brain:read', 'source:read'] where api_token_id = ${searchTokenId}`;
-      for (const scope of ["evergreen", "all"] as const) {
+      for (const extra of ["&brainStatuses=evergreen", ""] as const) {
         const sourceRes = await rest(
-          `/brain/search?query=Atlatl%20full%20shared%20source&scope=${scope}`,
+          `/library/search?query=Atlatl%20full%20shared%20source${extra}`,
           searchPat,
         );
         expect(sourceRes.status).toBe(200);
-        expect(searchSchema.parse(await sourceRes.json()).hits).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              documentId: ids.documentA,
-              highlightId: null,
-              title: null,
-              content: "Atlatl full shared source",
-            }),
-          ]),
-        );
+        const sourceParsed = searchSchema.parse(await sourceRes.json());
+        expect(
+          sourceParsed.hits.some(
+            (hit) =>
+              hit.kind === "document" &&
+              hit.id === ids.documentA &&
+              hit.title === null &&
+              hit.snippet
+                .replaceAll(/<\/?mark>/g, "")
+                .includes("Atlatl full shared source"),
+          ),
+        ).toBe(true);
       }
       const discardedSourceRes = await rest(
-        "/brain/search?query=DiscardedDocSourceToken&scope=all",
+        "/library/search?query=DiscardedDocSourceToken",
         searchPat,
       );
       expect(discardedSourceRes.status).toBe(200);
       expect(
         searchSchema
           .parse(await discardedSourceRes.json())
-          .hits.map((hit) => hit.documentId),
+          .hits.map((hit) => hit.id),
       ).not.toContain(discardedDocId);
     } finally {
       await db.client`delete from public.chunks where highlight_id in (${directHighlightId}, ${discardedHighlightId}) or document_id = ${discardedDocId}`;

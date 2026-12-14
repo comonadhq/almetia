@@ -141,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -158,7 +158,7 @@ jobs:
         run: |
           set -eo pipefail
           printf '%s' "$DB_FILES_B64" | base64 -d > /tmp/selected-db.json
-          bun tooling/ci-shard.ts run-db --shard ${{ matrix.shard }}/2 --files-json /tmp/selected-db.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/db-${{ matrix.shard }}.json
+          bun tooling/ci-shard.ts run-db --shard ${{ matrix.shard }}/3 --files-json /tmp/selected-db.json --timings tooling/ci/test-timings.json --report /tmp/shard-reports/db-${{ matrix.shard }}.json
       - name: pgTAP database tests
         if: ${{ !cancelled() && matrix.shard == 1 }}
         timeout-minutes: 5

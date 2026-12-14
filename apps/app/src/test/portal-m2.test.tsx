@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { encodeLibrarySearchCursor } from "@almetia/schemas";
 import {
   act,
   cleanup,
@@ -87,8 +88,131 @@ afterEach(() => {
   testNavigation.params = {};
   testNavigation.pathname = "/";
   testNavigation.pushed = [];
+  testNavigation.searchParams = new URLSearchParams();
   window.history.replaceState(null, "", "/");
 });
+
+function inputValue(element: HTMLElement): string {
+  if (!(element instanceof HTMLInputElement)) {
+    throw new Error("Expected an input element");
+  }
+  return element.value;
+}
+
+interface PendingSearch {
+  readonly input: unknown;
+  readonly signal: AbortSignal | null;
+  readonly respond: (response: Response) => void;
+}
+
+function installSearchFetch(projects: readonly unknown[]): PendingSearch[] {
+  const searches: PendingSearch[] = [];
+  installFetchMock((url, init) => {
+    if (url.includes("/trpc/projects.list")) {
+      return trpcOk({ projects });
+    }
+    if (url.includes("/trpc/library.search")) {
+      const signal = init?.signal ?? null;
+      return new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+        searches.push({
+          input: readTrpcInput(url, init),
+          signal,
+          respond: resolve,
+        });
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  return searches;
+}
+
+function documentHit(id: string, title: string, snippet: string) {
+  return {
+    kind: "document" as const,
+    id,
+    title,
+    snippet,
+    snippetMasked: false,
+    matchedIn: ["title" as const],
+    sources: ["fts" as const],
+    score: 0.5,
+    appUrl: null,
+    citation: {
+      kind: "document" as const,
+      documentId: id,
+      title,
+      author: null,
+      canonicalUrl: null,
+      projectIds: [],
+    },
+  };
+}
+
+function noteHit(id: string, snippet: string) {
+  return {
+    kind: "note" as const,
+    id,
+    title: null,
+    snippet,
+    snippetMasked: true,
+    matchedIn: ["note" as const],
+    sources: ["vector" as const],
+    score: 0.4,
+    appUrl: null,
+    citation: {
+      kind: "note" as const,
+      noteId: id,
+      title: null,
+      slug: null,
+      projectIds: [],
+    },
+  };
+}
+
+function searchOutput(
+  query: string,
+  hits: readonly unknown[],
+  options: {
+    readonly requestedMode?: "hybrid" | "lexical";
+    readonly effectiveMode?: "hybrid" | "lexical";
+    readonly nextCursor?: string | null;
+  } = {},
+) {
+  return {
+    query,
+    requestedMode: options.requestedMode ?? "hybrid",
+    effectiveMode: options.effectiveMode ?? "hybrid",
+    hits,
+    nextCursor: options.nextCursor ?? null,
+  };
+}
+
+function searchCursor(id: string): string {
+  return encodeLibrarySearchCursor({
+    version: 1,
+    fingerprint: "fp",
+    effectiveMode: "hybrid",
+    score: 0.5,
+    kind: "document",
+    id,
+  });
+}
+
+async function respondTo(search: PendingSearch | undefined, body: unknown) {
+  await act(async () => {
+    search?.respond(trpcOk(body));
+    await Promise.resolve();
+  });
+}
+
+const DEFAULT_SEARCH_INPUT = {
+  mode: "hybrid",
+  readingStatuses: ["inbox", "later", "archived"],
+  limit: 20,
+};
 
 describe("B07 portal M2 regression guards", () => {
   test("Reader classifies existing Project membership past project 25 without dropping Remove control [control:reader-project-26-membership]", async () => {
@@ -452,23 +576,11 @@ describe("B07 portal M2 regression guards", () => {
     ).toBeTruthy();
   });
 
-  test("Search drops pending results when query is cleared and Project filter changes", async () => {
+  test("Search aborts and drops a pending result when the Project filter changes [control:search-stale-filter]", async () => {
     const user = userEvent.setup();
     const projectA = makeProjectSummary(1);
     const projectB = makeProjectSummary(2);
-    let resolveSearch: ((response: Response) => void) | undefined;
-
-    installFetchMock((url) => {
-      if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [projectA, projectB] });
-      }
-      if (url.includes("/trpc/brain.search")) {
-        return new Promise<Response>((resolve) => {
-          resolveSearch = resolve;
-        });
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
+    const searches = installSearchFetch([projectA, projectB]);
 
     const { default: SearchPage } = await import("../app/(portal)/search/page");
     render(<SearchPage />);
@@ -476,43 +588,395 @@ describe("B07 portal M2 regression guards", () => {
     const queryInput = screen.getByRole("textbox", { name: "Search query" });
     await user.type(queryInput, "metis");
     await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(searches).toHaveLength(1));
+    expect(window.location.pathname + window.location.search).toBe(
+      "/search?q=metis",
+    );
+    expect(testNavigation.pushed).toEqual([]);
 
-    await waitFor(() => {
-      expect(resolveSearch).toBeDefined();
+    await user.click(screen.getByRole("combobox", { name: "Project filter" }));
+    await user.click(await screen.findByRole("option", { name: "Project 2" }));
+    await waitFor(() => expect(searches).toHaveLength(2));
+    expect(searches[0]?.signal?.aborted).toBe(true);
+    expect(searches[1]?.input).toEqual({
+      query: "metis",
+      ...DEFAULT_SEARCH_INPUT,
+      projectIds: [projectB.id],
     });
+
+    await respondTo(
+      searches[0],
+      searchOutput("metis", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000101",
+          "Stale Project 1 Hit",
+          "Should not appear under Project 2.",
+        ),
+      ]),
+    );
+    expect(screen.queryByText("Stale Project 1 Hit")).toBeNull();
+
+    await respondTo(
+      searches[1],
+      searchOutput("metis", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000102",
+          "Project 2 Hit",
+          "Fresh <mark>metis</mark> passage.",
+        ),
+      ]),
+    );
+    await screen.findByText("Project 2 Hit");
+    expect(screen.queryByText("Stale Project 1 Hit")).toBeNull();
+  });
+
+  test("Search hydrates ?q= from the URL, follows Back and Forward without stale overwrites, and submits without duplicate fetches [criterion:LIB-SEARCH-UX-1] [control:search-url-history]", async () => {
+    const user = userEvent.setup();
+    const searches = installSearchFetch([]);
+    testNavigation.searchParams = new URLSearchParams("q=spacing");
+
+    const { default: SearchPage } = await import("../app/(portal)/search/page");
+    const view = render(<SearchPage />);
+
+    const queryInput = screen.getByRole("textbox", { name: "Search query" });
+    expect(inputValue(queryInput)).toBe("spacing");
+    await waitFor(() => expect(searches).toHaveLength(1));
+    expect(searches[0]?.input).toEqual({
+      query: "spacing",
+      ...DEFAULT_SEARCH_INPUT,
+    });
+    await respondTo(
+      searches[0],
+      searchOutput("spacing", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000201",
+          "Spacing Doc",
+          "The <mark>spacing</mark> effect &lt;mark&gt;raw&lt;/mark&gt; &lt;foo&gt; &amp; &amp;lt; <script>alert(1)</script> <img src=x onerror=alert(2)>",
+        ),
+        noteHit(
+          "50000000-0000-4000-8000-000000000201",
+          "Notes on <mark>spaced</mark> recall",
+        ),
+      ]),
+    );
+
+    const results = await screen.findByRole("list", { name: "Search results" });
+    const docLink = within(results).getByRole("link", { name: "Spacing Doc" });
+    expect(docLink.getAttribute("href")).toBe(
+      "/documents/30000000-0000-4000-8000-000000000201",
+    );
+    const noteLink = within(results).getByRole("link", {
+      name: "Notes on spaced recall",
+    });
+    expect(noteLink.getAttribute("href")).toBe(
+      "/notes/50000000-0000-4000-8000-000000000201",
+    );
+    expect(
+      Array.from(results.querySelectorAll("mark"), (mark) => mark.textContent),
+    ).toEqual(["spacing", "spaced"]);
+    expect(results.querySelectorAll("script, img")).toHaveLength(0);
+    expect(results.textContent).toContain(
+      "<mark>raw</mark> <foo> & &lt; <script>alert(1)</script> <img src=x onerror=alert(2)>",
+    );
+    expect(within(results).getByText("Document")).toBeTruthy();
+    expect(within(results).getByText("Note")).toBeTruthy();
+    expect(within(results).getByText("Exact")).toBeTruthy();
+    expect(within(results).getByText("Semantic")).toBeTruthy();
+    expect(within(results).getByText("Matched in Title")).toBeTruthy();
+    expect(within(results).getByText("Source text hidden")).toBeTruthy();
+
+    testNavigation.searchParams = new URLSearchParams("q=recall");
+    view.rerender(<SearchPage />);
+    expect(inputValue(queryInput)).toBe("recall");
+    await waitFor(() => expect(searches).toHaveLength(2));
+    expect(searches[1]?.input).toEqual({
+      query: "recall",
+      ...DEFAULT_SEARCH_INPUT,
+    });
+
+    testNavigation.searchParams = new URLSearchParams("q=spacing");
+    view.rerender(<SearchPage />);
+    expect(inputValue(queryInput)).toBe("spacing");
+    await waitFor(() => expect(searches).toHaveLength(3));
+    expect(searches[1]?.signal?.aborted).toBe(true);
+
+    await respondTo(
+      searches[1],
+      searchOutput("recall", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000202",
+          "Stale Recall Doc",
+          "stale",
+        ),
+      ]),
+    );
+    await respondTo(
+      searches[2],
+      searchOutput("spacing", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000203",
+          "Fresh Spacing Doc",
+          "fresh",
+        ),
+      ]),
+    );
+    await screen.findByText("Fresh Spacing Doc");
+    expect(screen.queryByText("Stale Recall Doc")).toBeNull();
+    expect(testNavigation.pushed).toEqual([]);
 
     await user.clear(queryInput);
-
-    const projectSelect = screen.getByRole("combobox", {
-      name: "Project filter",
+    await user.type(queryInput, " metis ");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(searches).toHaveLength(4));
+    expect(searches[3]?.input).toEqual({
+      query: "metis",
+      ...DEFAULT_SEARCH_INPUT,
     });
-    await user.click(projectSelect);
-    const optionB = await screen.findByRole("option", { name: "Project 2" });
-    await user.click(optionB);
+    expect(window.location.pathname + window.location.search).toBe(
+      "/search?q=metis",
+    );
+    expect(testNavigation.pushed).toEqual([]);
+
+    testNavigation.searchParams = new URLSearchParams("q=metis");
+    view.rerender(<SearchPage />);
+    await respondTo(searches[3], searchOutput("metis", []));
+    await screen.findByText("No matching results");
+    expect(searches).toHaveLength(4);
+  });
+
+  test("Search combines type, mode, Project, reading, and Brain filters, shows the degraded-mode notice, and pages with deduplicated Load more [control:search-filters-paging]", async () => {
+    const user = userEvent.setup();
+    const projectA = makeProjectSummary(1);
+    const projectB = makeProjectSummary(2);
+    const searches = installSearchFetch([projectA, projectB]);
+    testNavigation.searchParams = new URLSearchParams("q=metis");
+
+    const { default: SearchPage } = await import("../app/(portal)/search/page");
+    render(<SearchPage />);
+    await waitFor(() => expect(searches).toHaveLength(1));
+    await respondTo(
+      searches[0],
+      searchOutput("metis", [], {
+        requestedMode: "hybrid",
+        effectiveMode: "lexical",
+      }),
+    );
+    await screen.findByText(
+      "Semantic search is unavailable right now. Showing exact matches only.",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Documents" }));
+    await user.click(screen.getByRole("button", { name: "Notes" }));
+    await user.click(screen.getByRole("radio", { name: "Exact" }));
+    await user.click(screen.getByRole("combobox", { name: "Project filter" }));
+    await user.click(await screen.findByRole("option", { name: "Project 2" }));
+    await user.click(screen.getByRole("combobox", { name: "Reading status" }));
+    await user.click(
+      await screen.findByRole("option", { name: "Include Discarded" }),
+    );
+    await user.click(screen.getByRole("combobox", { name: "Brain status" }));
+    await user.click(await screen.findByRole("option", { name: "Evergreen" }));
+
+    const filtered = searches.at(-1);
+    expect(filtered?.input).toEqual({
+      query: "metis",
+      mode: "lexical",
+      readingStatuses: ["inbox", "later", "archived", "discarded"],
+      limit: 20,
+      types: ["document", "note"],
+      projectIds: [projectB.id],
+      brainStatuses: ["evergreen"],
+    });
+    for (const earlier of searches.slice(0, -1)) {
+      if (earlier !== searches[0]) {
+        expect(earlier.signal?.aborted).toBe(true);
+      }
+    }
+
+    const firstId = "30000000-0000-4000-8000-000000000301";
+    const secondId = "30000000-0000-4000-8000-000000000302";
+    const thirdId = "30000000-0000-4000-8000-000000000303";
+    const cursorOne = searchCursor(firstId);
+    await respondTo(
+      filtered,
+      searchOutput("metis", [documentHit(firstId, "Page One Doc", "one")], {
+        requestedMode: "lexical",
+        effectiveMode: "lexical",
+        nextCursor: cursorOne,
+      }),
+    );
+    await screen.findByText("Page One Doc");
+    expect(
+      screen.queryByText(
+        "Semantic search is unavailable right now. Showing exact matches only.",
+      ),
+    ).toBeNull();
+
+    const searchCount = searches.length;
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(searches).toHaveLength(searchCount + 1));
+    const pageTwo = searches.at(-1);
+    expect(pageTwo?.input).toEqual({
+      query: "metis",
+      mode: "lexical",
+      readingStatuses: ["inbox", "later", "archived", "discarded"],
+      limit: 20,
+      types: ["document", "note"],
+      projectIds: [projectB.id],
+      brainStatuses: ["evergreen"],
+      cursor: cursorOne,
+    });
+    const cursorTwo = searchCursor(secondId);
+    await respondTo(
+      pageTwo,
+      searchOutput(
+        "metis",
+        [
+          documentHit(firstId, "Page One Doc", "one"),
+          documentHit(secondId, "Page Two Doc", "two"),
+        ],
+        {
+          requestedMode: "lexical",
+          effectiveMode: "lexical",
+          nextCursor: cursorTwo,
+        },
+      ),
+    );
+    await screen.findByText("Page Two Doc");
+    const results = screen.getByRole("list", { name: "Search results" });
+    expect(within(results).getAllByRole("listitem")).toHaveLength(2);
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(searches).toHaveLength(searchCount + 2));
+    const pageThree = searches.at(-1);
+    await act(async () => {
+      pageThree?.respond(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Search cursor is stale",
+                code: -32600,
+                data: { code: "BAD_REQUEST", httpStatus: 400 },
+              },
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+    });
+    await screen.findByText(
+      "These results changed since the last page. Run the search again to see fresh results.",
+    );
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    expect(within(results).getAllByRole("listitem")).toHaveLength(2);
+
+    await user.click(screen.getByRole("button", { name: "Run again" }));
+    await waitFor(() => expect(searches).toHaveLength(searchCount + 3));
+    const rerun = searches.at(-1);
+    expect(rerun?.input).toEqual(filtered?.input);
+    await respondTo(
+      rerun,
+      searchOutput("metis", [documentHit(thirdId, "Rerun Doc", "fresh")], {
+        requestedMode: "lexical",
+        effectiveMode: "lexical",
+        nextCursor: searchCursor(thirdId),
+      }),
+    );
+    await screen.findByText("Rerun Doc");
+    expect(screen.queryByText("Page Two Doc")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(searches).toHaveLength(searchCount + 4));
+    const staleMore = searches.at(-1);
+    await user.click(screen.getByRole("radio", { name: "Hybrid" }));
+    await waitFor(() => expect(searches).toHaveLength(searchCount + 5));
+    expect(staleMore?.signal?.aborted).toBe(true);
+    await respondTo(
+      staleMore,
+      searchOutput("metis", [
+        documentHit(secondId, "Stale Load More Doc", "stale"),
+      ]),
+    );
+    await respondTo(
+      searches.at(-1),
+      searchOutput("metis", [documentHit(firstId, "Hybrid Doc", "hybrid")]),
+    );
+    await screen.findByText("Hybrid Doc");
+    expect(screen.queryByText("Stale Load More Doc")).toBeNull();
+  });
+
+  test("Search allows Enter during an active search, hides raw error bodies, handles offline submits without router navigation, and wraps long snippet tokens", async () => {
+    const user = userEvent.setup();
+    const searches = installSearchFetch([]);
+    testNavigation.searchParams = new URLSearchParams("q=initial");
+
+    const { default: SearchPage } = await import("../app/(portal)/search/page");
+    render(<SearchPage />);
+    await waitFor(() => expect(searches).toHaveLength(1));
+
+    const queryInput = screen.getByRole("textbox", { name: "Search query" });
+    await user.clear(queryInput);
+    await user.type(queryInput, "replacement{Enter}");
+    await waitFor(() => expect(searches).toHaveLength(2));
+    expect(searches[0]?.signal?.aborted).toBe(true);
+    expect(searches[1]?.input).toEqual({
+      query: "replacement",
+      ...DEFAULT_SEARCH_INPUT,
+    });
 
     await act(async () => {
-      resolveSearch?.(
-        trpcOk({
-          query: "metis",
-          scope: "evergreen",
-          hits: [
-            {
-              chunkId: "chunk-stale-1",
-              documentId: null,
-              highlightId: null,
-              noteId: null,
-              title: "Stale Project 1 Hit",
-              content: "Should not appear under Project 2.",
-              score: 0.9,
-              sources: ["fts"],
-            },
-          ],
+      searches[1]?.respond(
+        new Response("<html><body>502 Bad Gateway raw html</body></html>", {
+          status: 502,
+          headers: { "content-type": "text/html" },
         }),
       );
       await Promise.resolve();
     });
+    await screen.findByText("Search failed");
+    expect(screen.queryByText(/502 Bad Gateway/i)).toBeNull();
 
-    expect(screen.queryByText("Stale Project 1 Hit")).toBeNull();
+    const onlineDescriptor = Object.getOwnPropertyDescriptor(
+      window.navigator,
+      "onLine",
+    );
+    Object.defineProperty(window.navigator, "onLine", {
+      configurable: true,
+      value: false,
+    });
+    try {
+      const pushedBefore = testNavigation.pushed.length;
+      await user.clear(queryInput);
+      await user.type(queryInput, "offlinecheck{Enter}");
+      await waitFor(() => expect(searches).toHaveLength(3));
+      expect(testNavigation.pushed).toHaveLength(pushedBefore);
+      expect(window.location.search).toBe("?q=offlinecheck");
+    } finally {
+      if (onlineDescriptor !== undefined) {
+        Object.defineProperty(window.navigator, "onLine", onlineDescriptor);
+      } else {
+        Object.defineProperty(window.navigator, "onLine", {
+          configurable: true,
+          value: true,
+        });
+      }
+    }
+
+    const longToken = "x".repeat(120);
+    await respondTo(
+      searches[2],
+      searchOutput("offlinecheck", [
+        documentHit(
+          "30000000-0000-4000-8000-000000000401",
+          "Wrap Doc",
+          longToken,
+        ),
+      ]),
+    );
+    const snippetEl = await screen.findByText(longToken);
+    expect(snippetEl.closest("p")?.className).toContain("break-words");
   });
 
   test("Highlights drops stale async edit lookup so it cannot replace a later open editor", async () => {
@@ -823,6 +1287,58 @@ describe("B07 portal M2 regression guards", () => {
     expect(
       screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
     ).toBeNull();
+  });
+
+  test("Highlights opens the edit dialog when ?edit=<id> arrives while already on /highlights", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000202",
+      "Same-route Cmd+K passage",
+    );
+    window.history.replaceState(null, "", "/highlights");
+    testNavigation.searchParams = new URLSearchParams();
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [hlA] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    const view = render(<HighlightsPage />);
+    await screen.findByText("Same-route Cmd+K passage");
+    expect(
+      screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+    ).toBeNull();
+
+    testNavigation.searchParams = new URLSearchParams(`edit=${hlA.id}`);
+    view.rerender(<HighlightsPage />);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    expect(
+      within(dialog).getByRole("textbox", { name: "Passage text" }),
+    ).toHaveProperty("value", "Same-route Cmd+K passage");
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+      ).toBeNull();
+    });
+
+    testNavigation.searchParams = new URLSearchParams();
+    view.rerender(<HighlightsPage />);
+    testNavigation.searchParams = new URLSearchParams(`edit=${hlA.id}`);
+    view.rerender(<HighlightsPage />);
+
+    await screen.findByRole("dialog", { name: "Edit Standalone Highlight" });
   });
 
   test("EditStandaloneDialog renders an edit recovery link on 409 target_conflict", async () => {

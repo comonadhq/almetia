@@ -15,6 +15,13 @@ import {
   type SpaceDb,
   withSpaceTransaction,
 } from "@almetia/db";
+import {
+  chunkAndEmbedSnapshot,
+  type EmbedTextsFn,
+  embedDocumentTitleCandidates,
+  replaceDocumentSnapshotChunks,
+  titleEmbeddingFor,
+} from "@almetia/domain-ingestion";
 import { dispatchJob, type JobTransport } from "@almetia/jobs";
 import { runPlainEffect } from "@almetia/runtime";
 import {
@@ -54,6 +61,7 @@ import {
 } from "drizzle-orm";
 import { z } from "zod";
 import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
+import { embedBatchTexts } from "./brain";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
@@ -2238,6 +2246,7 @@ export async function captureImageDocument(
   spaceDb: SpaceDb,
   actor: CaptureActor,
   input: ImageCaptureInput,
+  options?: { readonly embedTexts?: EmbedTextsFn | undefined },
 ): Promise<ImageCaptureOutcome> {
   const mediaId = input.mediaId.toLowerCase();
   const requestedProjectId = input.projectId ?? null;
@@ -2250,6 +2259,19 @@ export async function captureImageDocument(
   const resolvedTitle = deriveImageDocumentTitle(
     trimmedTitle,
     normalizedCaption,
+  );
+  const markdownContent = buildImageDocumentSnapshotMarkdown(
+    mediaId,
+    normalizedCaption,
+  );
+  const embedTexts = options?.embedTexts ?? ((texts) => embedBatchTexts(texts));
+  const titleIdentity = { title: resolvedTitle, author: null };
+  const titleCandidates = await embedDocumentTitleCandidates(embedTexts, [
+    titleIdentity,
+  ]);
+  const snapshotChunks = await chunkAndEmbedSnapshot(
+    embedTexts,
+    markdownContent,
   );
   const capturePayload: Record<string, unknown> = {
     kind: "image_capture",
@@ -2482,6 +2504,7 @@ export async function captureImageDocument(
             spaceId: actor.spaceId,
             kind: "image",
             title: resolvedTitle,
+            titleEmbedding: titleEmbeddingFor(titleCandidates, titleIdentity),
             canonicalUrl: null,
             readingStatus: input.readingStatus,
             brainStatus: "none",
@@ -2493,10 +2516,6 @@ export async function captureImageDocument(
           throw new Error("Failed to insert image Document");
         }
 
-        const markdownContent = buildImageDocumentSnapshotMarkdown(
-          mediaId,
-          normalizedCaption,
-        );
         const contentHash = createHash("sha256")
           .update(markdownContent)
           .digest("hex");
@@ -2514,6 +2533,13 @@ export async function captureImageDocument(
         if (createdSnap === undefined) {
           throw new Error("Failed to insert image Snapshot");
         }
+        await replaceDocumentSnapshotChunks(tx, {
+          spaceId: actor.spaceId,
+          documentId: createdDoc.id,
+          markdownContent,
+          chunks: snapshotChunks.chunks,
+          embeddings: snapshotChunks.embeddings,
+        });
 
         await tx
           .insert(documentMediaLinks)

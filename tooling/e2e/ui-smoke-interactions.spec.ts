@@ -1,5 +1,9 @@
 import { expect } from "@playwright/test";
-import { signInPortal, smokeTest } from "./ui-smoke-helpers";
+import {
+  runSeriousAxeCheck,
+  signInPortal,
+  smokeTest,
+} from "./ui-smoke-helpers";
 
 smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
   smokeTest(
@@ -328,13 +332,66 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       ).toHaveAttribute("href", "/projects");
 
       await page.goto("/brain", { waitUntil: "networkidle" });
+      await expect(page).toHaveURL(/\/search/);
       await page.getByLabel("Search query").fill("Commonplace");
       await page.getByRole("button", { name: "Search" }).click();
+      const searchResults = page.getByRole("list", { name: "Search results" });
+      await expect(searchResults).toBeVisible();
       await expect(
-        page.getByText(
-          "A commonplace book turns fleeting passages into durable synthesis.",
+        searchResults.getByText(
+          /commonplace book turns fleeting passages into durable synthesis\./i,
         ),
       ).toBeVisible();
+      await expect(searchResults.locator("mark").first()).toBeVisible();
+      await expect(page).toHaveURL(/\/search\?q=Commonplace/);
+      await expect(page).toHaveTitle("Search · Almetia");
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+
+      await page.getByRole("button", { name: "Notes", exact: true }).click();
+      await expect(
+        searchResults.getByRole("link", { name: "Commonplace Synthesis" }),
+      ).toBeVisible();
+      await expect(
+        searchResults.getByText("Letters from a Stoic"),
+      ).toBeHidden();
+
+      const sidebarToggle = page.getByRole("button", {
+        name: "Collapse sidebar",
+      });
+      await sidebarToggle.focus();
+      await page.keyboard.press("ControlOrMeta+k");
+      const searchPalette = page.getByRole("dialog", {
+        name: "Command palette",
+      });
+      await expect(searchPalette).toBeVisible();
+      const paletteInput = searchPalette.getByRole("combobox", {
+        name: "Search commands",
+      });
+      await paletteInput.fill("Commonplace");
+      await expect(
+        searchPalette.locator('[data-slot="command-status"]'),
+      ).toContainText(/library result/);
+      await expect(
+        searchPalette.getByRole("option", {
+          name: /Search all for .*Commonplace/,
+        }),
+      ).toBeVisible();
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
+      await page.keyboard.press("Escape");
+      await expect(paletteInput).toHaveValue("");
+      await expect(
+        searchPalette.getByRole("option", { name: /Feeds/ }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(searchPalette).toBeHidden();
+      expect(
+        await page.evaluate(
+          () =>
+            document.activeElement?.getAttribute("aria-label") ??
+            document.activeElement?.textContent?.trim() ??
+            "",
+        ),
+      ).toContain("Collapse sidebar");
 
       await page.goto("/import", { waitUntil: "networkidle" });
       await page.getByRole("tab", { name: "Newsletter" }).click();

@@ -1,5 +1,6 @@
 import {
   type AlmetiaDb,
+  chunks,
   documents,
   highlights,
   notes,
@@ -7,6 +8,7 @@ import {
   projects,
 } from "@almetia/db";
 import {
+  type ApiScope,
   buildDocumentCitation,
   buildHighlightCitation,
   buildNoteCitation,
@@ -16,7 +18,7 @@ import {
   HighlightProvenanceSchema,
   type NoteCitation,
 } from "@almetia/schemas";
-import { and, eq, inArray, isNull, or, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, type SQL } from "drizzle-orm";
 
 export interface CitationLookupRequest {
   readonly documentIds?: readonly string[];
@@ -44,10 +46,15 @@ function addToMapSet(
   }
 }
 
+export interface CitationScopeOptions {
+  readonly allowedScopes?: ReadonlySet<ApiScope> | undefined;
+}
+
 export async function resolveVisibleCitations(
   tx: AlmetiaDb,
   spaceId: string,
   request: CitationLookupRequest,
+  options?: CitationScopeOptions,
 ): Promise<ResolvedCitations> {
   const requestedDocIds = Array.from(new Set(request.documentIds ?? []));
   const requestedHighlightIds = Array.from(new Set(request.highlightIds ?? []));
@@ -66,65 +73,110 @@ export async function resolveVisibleCitations(
     };
   }
 
-  const [visibleProjectRows, highlightRows, noteRows] = await Promise.all([
-    tx
-      .select({ id: projects.id })
-      .from(projects)
-      .where(and(eq(projects.spaceId, spaceId), isNull(projects.deletedAt))),
-    requestedHighlightIds.length > 0
-      ? tx
-          .select({
-            id: highlights.id,
-            documentId: highlights.documentId,
-            locationStart: highlights.locationStart,
-            locationEnd: highlights.locationEnd,
-            chapter: highlights.chapter,
-            anchor: highlights.anchor,
-            provenance: highlights.provenance,
-            attributedTo: highlights.attributedTo,
-            attributedWork: highlights.attributedWork,
-            attributedUrl: highlights.attributedUrl,
-            attributedLocator: highlights.attributedLocator,
-          })
-          .from(highlights)
-          .where(
-            and(
-              eq(highlights.spaceId, spaceId),
-              inArray(highlights.id, requestedHighlightIds),
-              isNull(highlights.deletedAt),
-            ),
-          )
-      : Promise.resolve([]),
-    requestedNoteIds.length > 0
-      ? tx
-          .select({
-            id: notes.id,
-            title: notes.title,
-            slug: notes.slug,
-          })
-          .from(notes)
-          .where(
-            and(
-              eq(notes.spaceId, spaceId),
-              inArray(notes.id, requestedNoteIds),
-              isNull(notes.deletedAt),
-            ),
-          )
-      : Promise.resolve([]),
-  ]);
+  const allowedScopes = options?.allowedScopes;
+  const canReadProjects =
+    allowedScopes === undefined || allowedScopes.has("projects:read");
+  const canReadDocuments =
+    allowedScopes === undefined || allowedScopes.has("documents:read");
+  const canReadHighlights =
+    allowedScopes === undefined || allowedScopes.has("highlights:read");
+  const canReadNotes =
+    allowedScopes === undefined || allowedScopes.has("brain:read");
+
+  const [visibleProjectRows, highlightRows, chunkParentRows, noteRows] =
+    await Promise.all([
+      canReadProjects
+        ? tx
+            .select({ id: projects.id })
+            .from(projects)
+            .where(
+              and(eq(projects.spaceId, spaceId), isNull(projects.deletedAt)),
+            )
+        : Promise.resolve([]),
+      canReadHighlights && requestedHighlightIds.length > 0
+        ? tx
+            .select({
+              id: highlights.id,
+              documentId: highlights.documentId,
+              locationStart: highlights.locationStart,
+              locationEnd: highlights.locationEnd,
+              chapter: highlights.chapter,
+              anchor: highlights.anchor,
+              provenance: highlights.provenance,
+              attributedTo: highlights.attributedTo,
+              attributedWork: highlights.attributedWork,
+              attributedUrl: highlights.attributedUrl,
+              attributedLocator: highlights.attributedLocator,
+            })
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                inArray(highlights.id, requestedHighlightIds),
+                isNull(highlights.deletedAt),
+              ),
+            )
+        : Promise.resolve([]),
+      !canReadHighlights &&
+      canReadNotes &&
+      canReadProjects &&
+      requestedHighlightIds.length > 0
+        ? tx
+            .selectDistinct({
+              highlightId: chunks.highlightId,
+              documentId: chunks.documentId,
+            })
+            .from(chunks)
+            .where(
+              and(
+                eq(chunks.spaceId, spaceId),
+                inArray(chunks.highlightId, requestedHighlightIds),
+                isNotNull(chunks.documentId),
+                isNull(chunks.deletedAt),
+              ),
+            )
+        : Promise.resolve([]),
+      canReadNotes && requestedNoteIds.length > 0
+        ? tx
+            .select({
+              id: notes.id,
+              title: notes.title,
+              slug: notes.slug,
+            })
+            .from(notes)
+            .where(
+              and(
+                eq(notes.spaceId, spaceId),
+                inArray(notes.id, requestedNoteIds),
+                isNull(notes.deletedAt),
+              ),
+            )
+        : Promise.resolve([]),
+    ]);
 
   const visibleProjectIds = new Set(visibleProjectRows.map((row) => row.id));
-  const allDocIds = new Set(requestedDocIds);
+  const parentDocIdByHighlight = new Map<string, string>();
+  const documentRowIds = new Set(requestedDocIds);
+  const membershipDocIds = new Set(requestedDocIds);
   for (const row of highlightRows) {
     if (row.documentId !== null) {
-      allDocIds.add(row.documentId);
+      parentDocIdByHighlight.set(row.id, row.documentId);
+      documentRowIds.add(row.documentId);
+      membershipDocIds.add(row.documentId);
     }
   }
-  const uniqueDocIds = Array.from(allDocIds);
+  for (const row of chunkParentRows) {
+    if (row.highlightId !== null && row.documentId !== null) {
+      parentDocIdByHighlight.set(row.highlightId, row.documentId);
+      membershipDocIds.add(row.documentId);
+    }
+  }
+  const uniqueDocRowIds = Array.from(documentRowIds);
+  const uniqueMembershipDocIds = Array.from(membershipDocIds);
   const membershipTargetFilters: SQL[] = [];
-  if (uniqueDocIds.length > 0) {
+  if (uniqueMembershipDocIds.length > 0) {
     membershipTargetFilters.push(
-      inArray(projectItems.documentId, uniqueDocIds),
+      inArray(projectItems.documentId, uniqueMembershipDocIds),
     );
   }
   if (requestedHighlightIds.length > 0) {
@@ -145,7 +197,7 @@ export async function resolveVisibleCitations(
         : undefined;
 
   const [documentRows, membershipRows] = await Promise.all([
-    uniqueDocIds.length > 0
+    canReadDocuments && uniqueDocRowIds.length > 0
       ? tx
           .select({
             id: documents.id,
@@ -157,7 +209,7 @@ export async function resolveVisibleCitations(
           .where(
             and(
               eq(documents.spaceId, spaceId),
-              inArray(documents.id, uniqueDocIds),
+              inArray(documents.id, uniqueDocRowIds),
               isNull(documents.deletedAt),
             ),
           )
@@ -223,6 +275,7 @@ export async function resolveVisibleCitations(
   const highlightCitations = new Map<string, HighlightCitation>();
   for (const highlightId of requestedHighlightIds) {
     const row = highlightById.get(highlightId);
+    const parentDocId = parentDocIdByHighlight.get(highlightId) ?? null;
     const parentDoc =
       row !== undefined && row.documentId !== null
         ? docById.get(row.documentId)
@@ -230,8 +283,8 @@ export async function resolveVisibleCitations(
     const candidateProjects = new Set<string>(
       projectIdsByHighlightId.get(highlightId) ?? [],
     );
-    if (row !== undefined && row.documentId !== null) {
-      for (const pid of projectIdsByDocId.get(row.documentId) ?? []) {
+    if (parentDocId !== null) {
+      for (const pid of projectIdsByDocId.get(parentDocId) ?? []) {
         candidateProjects.add(pid);
       }
     }

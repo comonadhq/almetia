@@ -64,6 +64,15 @@ create index chunks_tsv_gin_idx on public.chunks using gin (tsv);
 create index chunks_embedding_hnsw_idx
   on public.chunks using hnsw (embedding extensions.vector_cosine_ops)
   where embedding is not null and deleted_at is null;
+create index chunks_space_embedding_idx
+  on public.chunks (space_id, id)
+  where embedding is not null and deleted_at is null;
+create index chunks_space_highlight_idx
+  on public.chunks (space_id, highlight_id)
+  where highlight_id is not null and deleted_at is null;
+create index chunks_space_note_idx
+  on public.chunks (space_id, note_id)
+  where note_id is not null and deleted_at is null;
 
 alter table public.chunks enable row level security;
 alter table public.chunks force row level security;

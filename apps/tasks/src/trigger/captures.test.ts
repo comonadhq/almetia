@@ -22,6 +22,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { AiError, AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
   FetchFailed,
   IngestionError,
@@ -30,7 +31,7 @@ import {
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
-import { Layer } from "effect";
+import { Effect, Layer } from "effect";
 import {
   executeCaptureReplay,
   executePurgeCompletedCapturePayloads,
@@ -5232,5 +5233,282 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         ),
       );
     expect(leakedProjectItems).toHaveLength(0);
+  });
+});
+
+describe("capture replay title_embedding and Snapshot chunk replacement [control:snapshot-chunks-replace]", () => {
+  let spaceDb: SpaceDb;
+  const userId = randomUUID();
+  let spaceId = "";
+  const neverFetchLayer = Layer.succeed(WebFetchService, {
+    fetchHtml: async () => {
+      throw new Error("replay must not fetch remote HTML");
+    },
+  });
+  const failingEmbedAiLayer = Layer.effect(
+    AiService,
+    Effect.map(AiService, (base) => ({
+      ...base,
+      embedTexts: () =>
+        Effect.fail(
+          new AiError({ operation: "embed", message: "gateway down" }),
+        ),
+    })),
+  ).pipe(Layer.provide(FakeAiLayer));
+  const staleVector = Array.from({ length: 1536 }, () => 0.5);
+  const ARTICLE_TITLE = "Replayed Page Title";
+  const ARTICLE_BODY =
+    "Captured page body text with plenty of distinct words for chunk indexing during replay.";
+  const pageHtml = `<!doctype html><html><head><title>${ARTICLE_TITLE}</title></head><body><article><h1>${ARTICLE_TITLE}</h1><p>${ARTICLE_BODY}</p></article></body></html>`;
+
+  async function seedPageReplay(url: string) {
+    const claimToken = randomUUID();
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId, role: "authenticated" },
+      async (tx) => {
+        const [upload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "web_clip",
+            filename: "page.html",
+            contentType: "text/html",
+            byteSize: Buffer.byteLength(pageHtml, "utf8"),
+            sha256: createHash("sha256").update(pageHtml, "utf8").digest("hex"),
+            contentText: pageHtml,
+          })
+          .returning({ id: captureUploads.id });
+        if (upload === undefined) throw new Error("Expected capture upload");
+        const payload = {
+          kind: "web_clip",
+          mode: "page_as_seen",
+          url,
+          readingStatus: "inbox",
+          fallbackToInbox: true,
+          uploadedMedia: [],
+          remoteMediaUrls: [],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+          values (${spaceId}::uuid, 'web_clip', ${`title-embed-${randomUUID()}`}, ${randomUUID()}, ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+    return { eventId, claimToken };
+  }
+
+  async function readDocument(documentId: string) {
+    const [row] = await spaceDb.db
+      .select({
+        title: documents.title,
+        titleEmbedding: documents.titleEmbedding,
+      })
+      .from(documents)
+      .where(eq(documents.id, documentId));
+    return row;
+  }
+
+  function completedDocumentId(
+    result: Awaited<ReturnType<typeof executeCaptureReplay>>,
+  ): string {
+    if (result.outcome !== "completed" || !result.resultDocumentId) {
+      throw new Error(`Expected completed replay, got ${result.outcome}`);
+    }
+    return result.resultDocumentId;
+  }
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}::uuid, ${`tasks-cap-embed-${userId}@almetia.test`})
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, userId))
+      .limit(1);
+    if (rows[0] === undefined) throw new Error("Expected Space for test user");
+    spaceId = rows[0].id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    await spaceDb.close();
+  });
+
+  test("page_as_seen replay writes a 1536-dim title_embedding and body chunks on a new Document", async () => {
+    const url = `https://embed.example.test/new-${randomUUID()}`;
+    const seeded = await seedPageReplay(url);
+
+    const result = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.eventId,
+        claimToken: seeded.claimToken,
+      },
+      { spaceDb, webFetchLayer: neverFetchLayer, aiLayer: FakeAiLayer },
+    );
+
+    const documentId = completedDocumentId(result);
+    const doc = await readDocument(documentId);
+    expect(doc?.title).toBe(ARTICLE_TITLE);
+    expect(doc?.titleEmbedding).toHaveLength(1536);
+    const body = await spaceDb.db
+      .select({ content: chunks.content, embedding: chunks.embedding })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, documentId),
+          isNull(chunks.highlightId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(body.some((row) => row.content.includes(ARTICLE_BODY))).toBe(true);
+    expect(body.every((row) => row.embedding?.length === 1536)).toBe(true);
+  });
+
+  test("page_as_seen replay clears a stale title_embedding to null on rename during AI failure and retires old body chunks without touching Highlight chunks", async () => {
+    const url = `https://embed.example.test/existing-${randomUUID()}`;
+    const [doc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: url,
+        canonicalUrl: url,
+        fetchStatus: "failed",
+        metadata: { titleSource: "url_fallback" },
+        titleEmbedding: staleVector,
+      })
+      .returning({ id: documents.id });
+    if (doc === undefined) throw new Error("Expected seeded Document");
+    const [legacy] = await spaceDb.db
+      .insert(chunks)
+      .values({ spaceId, documentId: doc.id, chunkIndex: 0, content: "stale" })
+      .returning({ id: chunks.id });
+    const [hl] = await spaceDb.db
+      .insert(highlights)
+      .values({
+        spaceId,
+        documentId: doc.id,
+        text: "keep me",
+        contentHash: randomUUID(),
+      })
+      .returning({ id: highlights.id });
+    if (legacy === undefined || hl === undefined) {
+      throw new Error("Expected seeded chunk and Highlight");
+    }
+    const [hlChunk] = await spaceDb.db
+      .insert(chunks)
+      .values({
+        spaceId,
+        documentId: doc.id,
+        highlightId: hl.id,
+        chunkIndex: 0,
+        content: "keep me",
+      })
+      .returning({ id: chunks.id });
+    const seeded = await seedPageReplay(url);
+
+    const result = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.eventId,
+        claimToken: seeded.claimToken,
+      },
+      {
+        spaceDb,
+        webFetchLayer: neverFetchLayer,
+        aiLayer: failingEmbedAiLayer,
+      },
+    );
+
+    expect(completedDocumentId(result)).toBe(doc.id);
+    const after = await readDocument(doc.id);
+    expect(after?.title).toBe(ARTICLE_TITLE);
+    expect(after?.titleEmbedding).toBeNull();
+    const rows = await spaceDb.db
+      .select({
+        id: chunks.id,
+        highlightId: chunks.highlightId,
+        content: chunks.content,
+        deletedAt: chunks.deletedAt,
+      })
+      .from(chunks)
+      .where(eq(chunks.documentId, doc.id));
+    expect(rows.find((row) => row.id === legacy.id)?.deletedAt).not.toBeNull();
+    expect(rows.find((row) => row.id === hlChunk?.id)).toMatchObject({
+      content: "keep me",
+      deletedAt: null,
+    });
+    const activeBody = rows.filter(
+      (row) => row.highlightId === null && row.deletedAt === null,
+    );
+    expect(activeBody.some((row) => row.content.includes(ARTICLE_BODY))).toBe(
+      true,
+    );
+  });
+
+  test("image replay writes title_embedding and indexes the caption-only Snapshot in body chunks", async () => {
+    const mediaId = randomUUID();
+    await spaceDb.client`
+      insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+      values (${mediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${mediaId}`}, ${createHash("sha256").update(mediaId).digest("hex")}, 'image/png', 120, 10, 10, 'clip', 'ready')
+    `;
+    const caption = "whiteboard sketch of the retrieval pipeline";
+    const claimToken = randomUUID();
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          kind: "image_capture",
+          mediaId,
+          title: null,
+          caption,
+          readingStatus: "inbox",
+          requestedProjectId: null,
+          fallbackToInbox: true,
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'api', ${`image-embed-${randomUUID()}`}, ${randomUUID()}, ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const result = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      { spaceDb, webFetchLayer: neverFetchLayer, aiLayer: FakeAiLayer },
+    );
+
+    const documentId = completedDocumentId(result);
+    const doc = await readDocument(documentId);
+    expect(doc?.titleEmbedding).toHaveLength(1536);
+    const body = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.documentId, documentId),
+          isNull(chunks.highlightId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(body.some((row) => row.content.includes(caption))).toBe(true);
   });
 });

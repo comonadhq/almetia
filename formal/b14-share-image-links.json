@@ -61,6 +61,11 @@
       "control": "b29-app-group-atomic-io",
       "kind": "regression",
       "reason": "Preserves existing Share Extension and App Group atomic I/O source checks in apps/mobile/src/lib/share-queue.test.ts."
+    },
+    {
+      "control": "snapshot-chunks-replace",
+      "kind": "regression",
+      "reason": "Covers #194 Snapshot chunk replacement and title_embedding writes in apps/api/src/services/captures-image.test.ts."
     }
   ]
 }

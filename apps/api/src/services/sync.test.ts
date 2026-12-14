@@ -1210,3 +1210,100 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
     });
   });
 });
+
+describe("sync.push capture.create title_embedding", () => {
+  let spaceDb: SpaceDb;
+  const userId = randomUUID();
+  let spaceId = "";
+  let principal: SpacePrincipal;
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}::uuid, ${`sync-title-embed-${userId}@almetia.test`})
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, userId))
+      .limit(1);
+    if (rows[0] === undefined) throw new Error("Expected Space for test user");
+    spaceId = rows[0].id;
+    principal = {
+      kind: "jwt",
+      userId,
+      spaceId,
+      scopes: [...API_SCOPES],
+      plan: "beta",
+      trialEndsAt: null,
+    };
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    await spaceDb.close();
+  });
+
+  test("writes a 1536-dim title_embedding on a created Document and null when the embed call fails", async () => {
+    const embeddedUrl = `https://sync-embed.example.test/${randomUUID()}`;
+    const failedUrl = `https://sync-embed.example.test/${randomUUID()}`;
+    const embeddedTexts: string[] = [];
+
+    const embedded = await pushSpaceOps(
+      spaceDb,
+      principal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `cap-embed-${randomUUID()}`,
+            kind: "capture.create",
+            url: embeddedUrl,
+            title: "Synced Essay",
+          },
+        ],
+      }),
+      {
+        embedTexts: async (texts) => {
+          embeddedTexts.push(...texts);
+          return texts.map(() => Array.from({ length: 1536 }, () => 0.125));
+        },
+      },
+    );
+    const failed = await pushSpaceOps(
+      spaceDb,
+      principal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `cap-fail-${randomUUID()}`,
+            kind: "capture.create",
+            url: failedUrl,
+            title: "Unembedded Essay",
+          },
+        ],
+      }),
+      { embedTexts: async (texts) => texts.map(() => []) },
+    );
+
+    expect(embedded.results[0]?.status).toBe("applied");
+    expect(failed.results[0]?.status).toBe("applied");
+    expect(embeddedTexts).toEqual(["Synced Essay"]);
+    const rows = await spaceDb.db
+      .select({
+        canonicalUrl: documents.canonicalUrl,
+        titleEmbedding: documents.titleEmbedding,
+      })
+      .from(documents)
+      .where(eq(documents.spaceId, spaceId));
+    const embeddedRow = rows.find((row) => row.canonicalUrl === embeddedUrl);
+    const failedRow = rows.find((row) => row.canonicalUrl === failedUrl);
+    expect(embeddedRow?.titleEmbedding).toEqual(
+      Array.from({ length: 1536 }, () => 0.125),
+    );
+    expect(failedRow).toBeDefined();
+    expect(failedRow?.titleEmbedding).toBeNull();
+  });
+});

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -25,7 +25,7 @@ import {
   SyncPushInputSchema,
   type TypedNoteReference,
 } from "@almetia/schemas";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { API_SCOPES } from "@almetia/schemas";
 import { type SpacePrincipal } from "../auth/jwks";
 import {
@@ -36,6 +36,7 @@ import {
   listNotes,
   type NoteOutcome,
   reconcileNoteLinks,
+  updateAgentNote,
   updateNoteById,
 } from "./notes";
 import { pullSpaceDelta, pushSpaceOps } from "./sync";
@@ -593,5 +594,461 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
           link.deletedAt === null,
       ),
     ).toBe(true);
+  });
+
+  test("saves and chunks a 200,000-char unique hyphenated CJK Note without tsvector overflow", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const cjkBody = Array.from({ length: 33_000 }, (_, idx) => {
+      const a = String.fromCharCode(0x4e00 + Math.floor(idx / 190));
+      const b = String.fromCharCode(0x4e00 + (idx % 190));
+      const c = String.fromCharCode(0x6e00 + Math.floor(idx / 190));
+      const d = String.fromCharCode(0x6e00 + (idx % 190));
+      return `${a}${b}-${c}${d}`;
+    }).join(" ");
+    expect(cjkBody.length).toBeGreaterThan(195_000);
+    expect(cjkBody.length).toBeLessThanOrEqual(200_000);
+
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createNote(tx, spaceA, {
+          title: `CJK 200k ${uniq}`,
+          slug: `cjk-200k-${uniq}`,
+          bodyMarkdown: cjkBody,
+        }),
+    );
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") return;
+    const activeChunks = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, created.value.note.id),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(activeChunks.length).toBeGreaterThan(100);
+    expect(activeChunks.every((row) => row.content.length <= 1360)).toBe(true);
+  });
+
+  test("preserves full chunk coverage and embeddings when an agent updates a 200,000-char Note title or body", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const bodyBase =
+      "Agent searchable commonplace paragraph with distinct prose. ".repeat(
+        3_300,
+      );
+    const initialBody = `${bodyBase}agenttailmarker${uniq}`;
+    expect(initialBody.length).toBeGreaterThan(190_000);
+    expect(initialBody.length).toBeLessThanOrEqual(200_000);
+
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createNote(tx, spaceA, {
+          title: `Agent Long Note ${uniq}`,
+          slug: `agent-long-${uniq}`,
+          bodyMarkdown: initialBody,
+        }),
+    );
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") return;
+    const noteId = created.value.note.id;
+
+    const projectId = randomUUID();
+    const tokenId = randomUUID();
+    const grantId = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(projects).values({
+          id: projectId,
+          spaceId: spaceA,
+          name: `Agent Note Project ${uniq}`,
+        });
+        await tx.insert(projectItems).values({
+          spaceId: spaceA,
+          projectId,
+          noteId,
+        });
+      },
+    );
+    await spaceDb.client`
+      insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${tokenId}, ${spaceA}, ${`agent-note-${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, ${["brain:read", "brain:write"]})
+    `;
+    await spaceDb.client`
+      insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+      values (${grantId}, ${spaceA}, ${tokenId}, ${`agent-note-${uniq}`}, ${["brain:read", "brain:write"]}, now() + interval '1 day')
+    `;
+    await spaceDb.client`
+      insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (${spaceA}, ${grantId}, ${projectId})
+    `;
+
+    const titleUpdated = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: noteId,
+          title: `Agent Renamed Title ${uniq}`,
+        }),
+    );
+    expect(titleUpdated.kind).toBe("ok");
+
+    const chunksAfterTitle = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            chunkIndex: chunks.chunkIndex,
+            content: chunks.content,
+            embedding: chunks.embedding,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(chunksAfterTitle.length).toBeGreaterThan(100);
+    expect(chunksAfterTitle.every((row) => row.content.length <= 1360)).toBe(
+      true,
+    );
+    const tailAfterTitle = chunksAfterTitle.find((row) =>
+      row.content.includes(`agenttailmarker${uniq}`),
+    );
+    expect(tailAfterTitle).toBeDefined();
+    expect(tailAfterTitle?.embedding).not.toBeNull();
+
+    const editedBody = `${bodyBase}agenteditedtail${uniq}`;
+    const bodyUpdated = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: noteId,
+          bodyMarkdown: editedBody,
+        }),
+    );
+    expect(bodyUpdated.kind).toBe("ok");
+
+    const chunksAfterBody = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            chunkIndex: chunks.chunkIndex,
+            content: chunks.content,
+            embedding: chunks.embedding,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(chunksAfterBody.length).toBeGreaterThan(100);
+    expect(chunksAfterBody.every((row) => row.content.length <= 1360)).toBe(
+      true,
+    );
+    const tailAfterBody = chunksAfterBody.find((row) =>
+      row.content.includes(`agenteditedtail${uniq}`),
+    );
+    expect(tailAfterBody).toBeDefined();
+    expect(tailAfterBody?.embedding).not.toBeNull();
+  });
+
+  test("allows agent updates on heading-heavy Notes that produce more than 500 chunks", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const headingBody = Array.from(
+      { length: 505 },
+      (_, idx) => `# Section ${idx}\n\nShort body ${idx} ${uniq}`,
+    ).join("\n\n");
+    expect(headingBody.length).toBeLessThan(200_000);
+
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createNote(tx, spaceA, {
+          title: `Heading Heavy ${uniq}`,
+          slug: `heading-heavy-${uniq}`,
+          bodyMarkdown: headingBody,
+        }),
+    );
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") return;
+    const noteId = created.value.note.id;
+
+    const projectId = randomUUID();
+    const tokenId = randomUUID();
+    const grantId = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(projects).values({
+          id: projectId,
+          spaceId: spaceA,
+          name: `Heading Project ${uniq}`,
+        });
+        await tx.insert(projectItems).values({
+          spaceId: spaceA,
+          projectId,
+          noteId,
+        });
+      },
+    );
+    await spaceDb.client`
+      insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${tokenId}, ${spaceA}, ${`heading-note-${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, ${["brain:read", "brain:write"]})
+    `;
+    await spaceDb.client`
+      insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+      values (${grantId}, ${spaceA}, ${tokenId}, ${`heading-note-${uniq}`}, ${["brain:read", "brain:write"]}, now() + interval '1 day')
+    `;
+    await spaceDb.client`
+      insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (${spaceA}, ${grantId}, ${projectId})
+    `;
+
+    const tailBefore = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            id: chunks.id,
+            content: chunks.content,
+            anchor: chunks.anchor,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    const tailRowBefore = tailBefore.find((row) =>
+      row.content.includes(`Short body 504 ${uniq}`),
+    );
+    expect(tailRowBefore).toBeDefined();
+
+    const renamed = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: noteId,
+          title: `Heading Heavy Renamed ${uniq}`,
+        }),
+    );
+    expect(renamed.kind).toBe("ok");
+
+    const active = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            id: chunks.id,
+            content: chunks.content,
+            anchor: chunks.anchor,
+            hasEmbedding: sql<boolean>`${chunks.embedding} is not null`,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, noteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(active.length).toBeGreaterThan(500);
+    const tail = active.find((row) =>
+      row.content.includes(`Short body 504 ${uniq}`),
+    );
+    expect(tail).toBeDefined();
+    expect(tail?.id).toBe(tailRowBefore?.id);
+    expect(tail?.hasEmbedding).toBe(true);
+    expect(tail?.anchor).not.toEqual(tailRowBefore?.anchor);
+  });
+
+  test("embeds every missing, unembedded, or drifted tail chunk during a title-only agent rename", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const legacyBody = `${"alpha ".repeat(300)}${"beta ".repeat(300)}tail${uniq}`;
+    const legacyTitle = `Old mainhead ${uniq}`;
+    const unitVec = Array.from({ length: 1536 }, (_, idx) =>
+      idx === 0 ? 1 : 0,
+    );
+
+    const projectId = randomUUID();
+    const tokenId = randomUUID();
+    const grantId = randomUUID();
+    const legacyNoteId = randomUUID();
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(projects).values({
+          id: projectId,
+          spaceId: spaceA,
+          name: `Legacy Rename Project ${uniq}`,
+        });
+        await tx.insert(notes).values({
+          id: legacyNoteId,
+          spaceId: spaceA,
+          title: legacyTitle,
+          slug: `legacy-main-${uniq}`,
+          bodyMarkdown: legacyBody,
+        });
+        await tx.insert(chunks).values({
+          spaceId: spaceA,
+          noteId: legacyNoteId,
+          chunkIndex: 0,
+          content: `${legacyTitle}\n\n${legacyBody}`,
+          anchor: {},
+          embedding: unitVec,
+        });
+        await tx.insert(projectItems).values({
+          spaceId: spaceA,
+          projectId,
+          noteId: legacyNoteId,
+        });
+      },
+    );
+
+    await spaceDb.client`
+      insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${tokenId}, ${spaceA}, ${`legacy-note-${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, ${["brain:read", "brain:write"]})
+    `;
+    await spaceDb.client`
+      insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+      values (${grantId}, ${spaceA}, ${tokenId}, ${`legacy-note-${uniq}`}, ${["brain:read", "brain:write"]}, now() + interval '1 day')
+    `;
+    await spaceDb.client`
+      insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (${spaceA}, ${grantId}, ${projectId})
+    `;
+
+    const renamedLegacy = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: legacyNoteId,
+          title: `New mainhead ${uniq}`,
+        }),
+    );
+    expect(renamedLegacy.kind).toBe("ok");
+
+    const afterLegacy = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            chunkIndex: chunks.chunkIndex,
+            hasEmbedding: sql<boolean>`${chunks.embedding} is not null`,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, legacyNoteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(afterLegacy.length).toBeGreaterThanOrEqual(4);
+    expect(afterLegacy.every((row) => row.hasEmbedding)).toBe(true);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(chunks)
+          .set({ embedding: null })
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, legacyNoteId),
+              eq(chunks.chunkIndex, 2),
+              isNull(chunks.deletedAt),
+            ),
+          );
+        await tx
+          .update(chunks)
+          .set({ content: `drifted tail ${uniq}` })
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, legacyNoteId),
+              eq(chunks.chunkIndex, 3),
+              isNull(chunks.deletedAt),
+            ),
+          );
+      },
+    );
+
+    const repairedRename = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        updateAgentNote(tx, spaceA, {
+          id: legacyNoteId,
+          title: `Repaired mainhead ${uniq}`,
+        }),
+    );
+    expect(repairedRename.kind).toBe("ok");
+
+    const afterRepair = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            chunkIndex: chunks.chunkIndex,
+            content: chunks.content,
+            hasEmbedding: sql<boolean>`${chunks.embedding} is not null`,
+          })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceA),
+              eq(chunks.noteId, legacyNoteId),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(afterRepair.length).toBeGreaterThanOrEqual(4);
+    expect(afterRepair.every((row) => row.hasEmbedding)).toBe(true);
+    expect(
+      afterRepair.some((row) => row.content.includes(`drifted tail ${uniq}`)),
+    ).toBe(false);
   });
 });

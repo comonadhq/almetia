@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { decodeTimestampIdCursor, encodeTimestampIdCursor } from "./cursor";
 import type { Result } from "./result";
+import { decodeLibrarySearchCursor } from "./search-cursor";
 
 export const HighlightProvenanceSchema = z.enum([
   "unverified",
@@ -133,10 +134,13 @@ export function decodeHighlightListCursor(
 export const HighlightListCursorSchema = z
   .string()
   .min(1)
-  .max(512)
-  .refine((raw) => decodeHighlightListCursor(raw) !== null, {
-    message: "Invalid Highlight list cursor",
-  });
+  .max(1024)
+  .refine(
+    (raw) =>
+      decodeHighlightListCursor(raw) !== null ||
+      decodeLibrarySearchCursor(raw) !== null,
+    { message: "Invalid Highlight list cursor" },
+  );
 
 export const ListHighlightsInputSchema = z.strictObject({
   highlightId: z.uuid().optional(),
@@ -144,7 +148,14 @@ export const ListHighlightsInputSchema = z.strictObject({
   projectId: z.uuid().optional(),
   origin: z.enum(["document", "standalone"]).optional(),
   provenance: HighlightProvenanceSchema.optional(),
-  query: z.string().trim().max(200).optional(),
+  query: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((value) => !value.includes("\0"), {
+      message: "Query must not contain NUL bytes",
+    })
+    .optional(),
   cursor: HighlightListCursorSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
