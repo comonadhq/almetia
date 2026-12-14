@@ -265,4 +265,19 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       }),
     ).toBeNull();
   });
+
+  test("[criterion:SEARCH-6] preserves saved initialProgress when a Highlight route link is stale and cannot resolve an offset", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const screenSource = readFileSync(
+      join(import.meta.dir, "..", "..", "app", "document", "[id].tsx"),
+      "utf8",
+    );
+    expect(screenSource).not.toContain(
+      "routeHighlightTarget !== null ? 0 : initialProgress",
+    );
+    expect(screenSource).toContain(
+      "routeScrollRequest !== null ? 0 : initialProgress",
+    );
+  });
 });

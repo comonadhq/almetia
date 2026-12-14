@@ -601,7 +601,7 @@ export default function MobileDocumentReaderScreen() {
       ? scrollRequest.request
       : routeScrollRequest;
   const effectiveInitialProgress =
-    routeHighlightTarget !== null ? 0 : initialProgress;
+    routeScrollRequest !== null ? 0 : initialProgress;
 
   const jumpToOffset = useCallback(
     (offset: number) => {
