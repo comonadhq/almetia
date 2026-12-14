@@ -37,6 +37,8 @@ import {
 } from "./share-queue";
 import {
   createCoalescedSyncScheduler,
+  getMobileSyncEpoch,
+  isMobileSyncInvalidated,
   notifyMobileOutboxEnqueued,
   subscribeMobileOutboxEnqueued,
 } from "./sync-lifecycle";
@@ -446,17 +448,34 @@ export async function saveSharedContent(
       reason: "Sign in to Almetia before saving.",
     };
   }
-  const spaceId = options.spaceId ?? options.store.getActiveSpaceId();
-  function verifyAuthorizedSpace() {
+  const startEpoch = getMobileSyncEpoch();
+  let spaceId: string | null = null;
+  try {
+    spaceId = options.spaceId ?? options.store.getActiveSpaceId();
+  } catch {
+    spaceId = null;
+  }
+  function verifyAuthorizedSpace(): string | null {
     if (
       options.signal?.aborted ||
-      isTrustedOfflineCache(options.store, userId) === false ||
-      options.store.getActiveSpaceId() !== spaceId ||
-      (options.verifyAuthorizedSpace &&
-        options.verifyAuthorizedSpace() !== spaceId)
-    )
+      isMobileSyncInvalidated(startEpoch) ||
+      spaceId === null
+    ) {
       return null;
-    return spaceId;
+    }
+    try {
+      if (
+        isTrustedOfflineCache(options.store, userId) === false ||
+        options.store.getActiveSpaceId() !== spaceId ||
+        (options.verifyAuthorizedSpace &&
+          options.verifyAuthorizedSpace() !== spaceId)
+      ) {
+        return null;
+      }
+      return spaceId;
+    } catch {
+      return null;
+    }
   }
   if (spaceId === null || verifyAuthorizedSpace() === null) {
     return {

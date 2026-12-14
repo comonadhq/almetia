@@ -503,3 +503,60 @@ test("[criterion:CACHE-5] [criterion:CAP-1] late share responses after local wip
     expect(v).not.toContain(secretNote);
   }
 });
+
+test("[criterion:CAP-4] returns space_switch_required instead of throwing when SQLite closes before a late share push completes", async () => {
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(spaceId, "owner-closed-db");
+  const gate: { release: (() => void) | null; entered: (() => void) | null } = {
+    release: null,
+    entered: null,
+  };
+  const entered = new Promise<void>((resolve) => {
+    gate.entered = resolve;
+  });
+
+  const savePromise = capture.saveSharedContent({
+    payload: {
+      kind: "text",
+      rawText: "Late push after closed DB",
+      title: "Closed DB title",
+      note: "Closed DB note",
+      sourceUrl: null,
+      projectId: null,
+    },
+    idempotencyKey: "op-closed-db-1",
+    store,
+    apiBaseUrl: "https://api.example",
+    authToken: "token",
+    userId: "owner-closed-db",
+    spaceId,
+    verifyAuthorizedSpace: () => store.getActiveSpaceId(),
+    fetchFn: async () => {
+      gate.entered?.();
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              clientOpId: "op-closed-db-1",
+              kind: "highlight.standalone.create",
+              status: "applied",
+              entityId: "77777777-7777-4777-8777-777777777777",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+
+  await entered;
+  store.close();
+  gate.release?.();
+
+  const result = await savePromise;
+  expect(result.mode).toBe("space_switch_required");
+});
