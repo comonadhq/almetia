@@ -29,6 +29,8 @@ export {
   createCollapsibleController,
 } from "./components/collapsible";
 export {
+  type AsyncOptionsContext,
+  type AsyncOptionsStatus,
   Command,
   CommandEmpty,
   CommandGroup,
@@ -39,6 +41,8 @@ export {
   CommandList,
   CommandSeparator,
   CommandShortcut,
+  CommandStatus,
+  useAsyncOptions,
 } from "./components/command";
 export {
   Dialog,

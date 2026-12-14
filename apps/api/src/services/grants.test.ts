@@ -1,9 +1,17 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
-import { API_SCOPES, type ProjectId } from "@almetia/schemas";
+import {
+  AgentGrantIdSchema,
+  API_SCOPES,
+  type ApiScope,
+  type ProjectId,
+} from "@almetia/schemas";
 import { type SpacePrincipal, sha256Hex } from "../auth/jwks";
 import {
+  type AgentPolicy,
+  agentGrantAllows,
   createAgentGrant,
+  enforceGrantBoundary,
   previewAgentGrant,
   revokeAgentGrant,
 } from "./grants";
@@ -100,3 +108,79 @@ test("previews the selected Project and revokes its PAT grant idempotently", asy
   expect(revoked.status).toBe("revoked");
   expect(await revokeAgentGrant(db, owner, grant.id)).toEqual(revoked);
 });
+
+const librarySearchPolicy: AgentPolicy = {
+  access: "granted",
+  operation: { anyOf: ["documents:read", "highlights:read", "brain:read"] },
+  projectTarget: "rls",
+};
+
+function agentPrincipal(
+  operations: readonly ApiScope[],
+  scopes: readonly ApiScope[] = API_SCOPES,
+): SpacePrincipal {
+  return {
+    ...owner,
+    kind: "pat",
+    grantId: AgentGrantIdSchema.parse("0d6f2b8e-4c1a-4f3e-9b7d-2a5c8e1f4b6d"),
+    grantOperations: operations,
+    scopes,
+  };
+}
+
+test.each([
+  ["a granted brain:read", ["brain:read", "source:read"], API_SCOPES, true],
+  ["a granted highlights:read", ["highlights:read"], API_SCOPES, true],
+  ["source:read alone", ["source:read"], API_SCOPES, false],
+  ["unrelated operations", ["projects:read", "recall:read"], API_SCOPES, false],
+  [
+    "a granted scope the token lacks",
+    ["documents:read"],
+    ["highlights:read"],
+    false,
+  ],
+] as const)(
+  "an anyOf Agent Policy admits an Agent Grant with %s: %p",
+  async (_name, operations, scopes, allowed) => {
+    const principal = agentPrincipal(operations, scopes);
+    expect(agentGrantAllows(principal, librarySearchPolicy)).toBe(allowed);
+    const outcome = await enforceGrantBoundary(
+      db,
+      principal,
+      librarySearchPolicy,
+      () => Promise.reject(new Error("rls policies never read input")),
+    ).then(
+      () => "admitted",
+      (error: unknown) => Reflect.get(Object(error), "code"),
+    );
+    expect(outcome).toBe(allowed ? "admitted" : "FORBIDDEN");
+  },
+);
+
+test("a single-operation Agent Policy keeps its exact scope check", () => {
+  const policy: AgentPolicy = {
+    access: "granted",
+    operation: "documents:read",
+    projectTarget: "rls",
+  };
+  expect(agentGrantAllows(agentPrincipal(["documents:read"]), policy)).toBe(
+    true,
+  );
+  expect(agentGrantAllows(agentPrincipal(["brain:read"]), policy)).toBe(false);
+});
+
+test.each([
+  [["documents:read", "source:read"], true],
+  [["brain:read", "source:read"], true],
+  [["highlights:read", "source:read"], false],
+  [["documents:read", "brain:read"], false],
+] as const)(
+  "Share Preview shares Document chunks for %p: %p",
+  async (operations, shared) => {
+    const preview = await previewAgentGrant(db, owner, {
+      projectIds: [projectId],
+      operations: [...operations],
+    });
+    expect(preview.documentChunksShared).toBe(shared);
+  },
+);

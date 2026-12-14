@@ -8,6 +8,8 @@ import {
   CommandInput,
   CommandItem,
   CommandList,
+  CommandStatus,
+  useAsyncOptions,
 } from "./command";
 import {
   Dialog,
@@ -91,6 +93,72 @@ describe("Menu, Command, Tooltip, and Toast keyboard interaction", () => {
     await waitFor(() => {
       expect(ran).toBe("settings");
     });
+  });
+
+  test("Command shows only the latest async results and aborts stale searches", async () => {
+    const user = userEvent.setup();
+    const calls: {
+      query: string;
+      signal: AbortSignal;
+      resolve: (items: string[]) => void;
+    }[] = [];
+    function AsyncPaletteFixture() {
+      const results = useAsyncOptions<string>(
+        (query, { signal }) =>
+          new Promise((resolve) => {
+            calls.push({ query, signal, resolve });
+          }),
+        { debounce: 0, minLength: 1 },
+      );
+      return (
+        <Command
+          filter={false}
+          status={results.status}
+          onQueryChange={(query) => results.setQuery(query)}
+        >
+          <CommandInput aria-label="Search library" />
+          <CommandStatus>
+            {(state) =>
+              state.loading ? "Searching…" : `${state.count} results`
+            }
+          </CommandStatus>
+          <CommandList>
+            {results.items.map((item) => (
+              <CommandItem key={item} value={item}>
+                {item}
+              </CommandItem>
+            ))}
+          </CommandList>
+        </Command>
+      );
+    }
+
+    render(<AsyncPaletteFixture />);
+    const input = screen.getByRole("combobox", { name: "Search library" });
+    const status = () =>
+      document.querySelector('[data-slot="command-status"]')?.textContent;
+
+    await user.type(input, "s");
+    await waitFor(() => {
+      expect(calls.map((call) => call.query)).toEqual(["s"]);
+    });
+    expect(status()).toBe("Searching…");
+    expect(screen.getByRole("listbox").getAttribute("aria-busy")).toBe("true");
+
+    await user.type(input, "p");
+    await waitFor(() => {
+      expect(calls.map((call) => call.query)).toEqual(["s", "sp"]);
+    });
+    expect(calls.map((call) => call.signal.aborted)).toEqual([true, false]);
+
+    calls[0]?.resolve(["Stale result"]);
+    calls[1]?.resolve(["Spaced repetition"]);
+    await waitFor(() => {
+      expect(status()).toBe("1 results");
+    });
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["Spaced repetition"]);
   });
 
   test("Tooltip opens on keyboard focus and closes on Escape", async () => {
