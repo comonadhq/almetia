@@ -3999,7 +3999,10 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
   let db: SpaceDb;
   let userId = "";
   let spaceId = "";
+  let grantedProjectId = "";
+  let inheritedHighlightId = "";
   let brainGrantId = "";
+  let brainProjectGrantId = "";
   let highlightGrantId = "";
   let bodyGrantId = "";
 
@@ -4007,6 +4010,7 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
     ({ userId, spaceId } = await createOwner(db));
     const granted = await insertProject(db, spaceId, "BulkGranted");
+    grantedProjectId = granted;
     const docId = await insertDocument(db, spaceId, {
       title: "Quasar Bulk Reference",
       titleEmbedding: vector({ 5: 1, 6: 0.2 }),
@@ -4017,6 +4021,16 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
       documentId: docId,
       content: "quasar bulk body text",
       embedding: vector({ 5: 1 }),
+    });
+    inheritedHighlightId = await insertHighlight(db, spaceId, {
+      documentId: docId,
+      text: "Inherited quasarbeacon passage from bulk document",
+    });
+    await insertChunk(db, spaceId, {
+      documentId: docId,
+      highlightId: inheritedHighlightId,
+      content: "Inherited quasarbeacon passage from bulk document",
+      embedding: vector({ 5: 1, 8: 0.0005 }),
     });
     const zeros = `'${ZERO_TAIL_1534}'::extensions.vector`;
     const vecExpr = `('[0,0,0,0,0,1]'::extensions.vector
@@ -4050,6 +4064,12 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     );
     await db.client`analyze public.highlights, public.project_items, public.chunks`;
     brainGrantId = await createGrant(db, spaceId, ["brain:read"], [granted]);
+    brainProjectGrantId = await createGrant(
+      db,
+      spaceId,
+      ["brain:read", "projects:read"],
+      [granted],
+    );
     highlightGrantId = await createGrant(
       db,
       spaceId,
@@ -4384,5 +4404,86 @@ describe("searchLibrary agent set-returning eligibility plans", () => {
     expect(hlLexical.hits).toHaveLength(50);
     expect(hlLexical.nextCursor).not.toBeNull();
     expect(hlLexicalMs).toBeLessThan(2000);
+
+    const projectScopes = new Set<ApiScope>(["brain:read", "projects:read"]);
+    const projectCtx: LibrarySliceContext = {
+      spaceId,
+      isAgent: true,
+      scopes: projectScopes,
+      plan: planLibrarySlices({
+        scopes: projectScopes,
+        types: ["highlight"],
+        brainStatuses: null,
+        highlightOnly: false,
+      }),
+      readingStatuses: ["inbox", "later", "archived"],
+      brainStatuses: null,
+      highlightOrigin: null,
+      highlightProvenance: null,
+      projectIds: [grantedProjectId],
+      query: "quasar",
+      phrases: [],
+      phraseClauses: extractQueryPhraseClauses("quasar"),
+    };
+    const projectFts = ftsBranches(projectCtx)[0];
+    const projectVec = libraryVectorSources(projectCtx).find(
+      (source) => source.branch === "highlight",
+    );
+    if (projectFts === undefined || projectVec === undefined) {
+      throw new Error("Missing project-filtered Highlight branch");
+    }
+    const projectPlans = await withSpaceTransaction(
+      db,
+      agentClaims(userId, brainProjectGrantId),
+      async (tx) => {
+        const ftsRows = await tx.execute(
+          sql`explain (analyze, format json) ${projectFts}`,
+        );
+        await tx.execute(sql`set local hnsw.ef_search = 200`);
+        await tx.execute(sql`set local hnsw.iterative_scan = 'strict_order'`);
+        await tx.execute(sql`set local enable_seqscan = off`);
+        await tx.execute(sql`set local enable_bitmapscan = off`);
+        await tx.execute(sql`set local enable_sort = off`);
+        const hnswRows = await tx.execute(
+          sql`explain (analyze, format json) ${hnswVectorStatement(projectVec, vecLit)}`,
+        );
+        return {
+          ftsText: JSON.stringify(Array.from(ftsRows)),
+          ftsLoops: collectFunctionLoops(
+            ftsRows,
+            "library_eligible_highlights",
+          ),
+          hnswText: JSON.stringify(Array.from(hnswRows)),
+          hnswRows: rootActualRows(hnswRows),
+          hnswLoops: collectFunctionLoops(
+            hnswRows,
+            "library_eligible_highlights",
+          ),
+        };
+      },
+    );
+    expect(projectPlans.ftsLoops).toEqual([1]);
+    expect(projectPlans.ftsText).not.toContain('"Join Type":"Semi"');
+    expect(projectPlans.ftsText).not.toContain('"Node Type":"Materialize"');
+    expect(projectPlans.hnswRows).toBeGreaterThan(0);
+    expect(projectPlans.hnswLoops).toEqual([1]);
+    expect(projectPlans.hnswText).toContain(
+      '"Index Name":"chunks_embedding_hnsw_idx"',
+    );
+    expect(projectPlans.hnswText).not.toContain('"Join Type":"Semi"');
+    expect(projectPlans.hnswText).not.toContain("Nested Loop");
+
+    const projectSearch = await searchOk(db, {
+      userId,
+      spaceId,
+      claims: agentClaims(userId, brainProjectGrantId),
+      scopes: ["brain:read", "projects:read"],
+      query: "quasarbeacon",
+      mode: "lexical",
+      types: ["highlight"],
+      projectIds: [grantedProjectId],
+      limit: 20,
+    });
+    expect(idsOf(projectSearch, "highlight")).toEqual([inheritedHighlightId]);
   }, 60_000);
 });

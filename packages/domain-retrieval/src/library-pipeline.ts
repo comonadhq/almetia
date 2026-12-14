@@ -559,15 +559,39 @@ function documentStatus(ctx: LibrarySliceContext): SQL {
   return sql`d.deleted_at is null and d.reading_status = any(${textArray(ctx.readingStatuses)}) and ${brain}`;
 }
 
-function inRequestedProjects(ctx: LibrarySliceContext, target: SQL): SQL {
+function inRequestedProjectsColumn(
+  ctx: LibrarySliceContext,
+  column: "document_id" | "highlight_id" | "note_id",
+  valueExpr: SQL,
+): SQL {
   if (ctx.projectIds === null) return sql`true`;
-  return sql`exists (
-    select 1 from public.project_items pi
-    where pi.space_id = ${ctx.spaceId}::uuid
-      and pi.deleted_at is null
-      and pi.project_id = any(${uuidArray(ctx.projectIds)})
-      and (${target})
+  const piCol =
+    column === "document_id"
+      ? sql`pi.document_id`
+      : column === "highlight_id"
+        ? sql`pi.highlight_id`
+        : sql`pi.note_id`;
+  return sql`coalesce(
+    ${valueExpr} in (
+      select ${piCol}
+      from public.project_items pi
+      where pi.space_id = ${ctx.spaceId}::uuid
+        and pi.deleted_at is null
+        and pi.project_id = any(${uuidArray(ctx.projectIds)})
+        and ${piCol} is not null
+    ),
+    false
   )`;
+}
+
+function inRequestedProjectsHighlight(
+  ctx: LibrarySliceContext,
+  highlightIdExpr: SQL,
+  documentIdExpr: SQL,
+): SQL {
+  if (ctx.projectIds === null) return sql`true`;
+  return sql`(${inRequestedProjectsColumn(ctx, "highlight_id", highlightIdExpr)}
+    or (${documentIdExpr} is not null and ${inRequestedProjectsColumn(ctx, "document_id", documentIdExpr)}))`;
 }
 
 function highlightRowEligibility(
@@ -625,13 +649,13 @@ function documentBodyWhere(ctx: LibrarySliceContext): SQL {
       select 1 from public.document_snapshots ds
       where ds.space_id = c.space_id and ds.document_id = c.document_id and ds.deleted_at is null
     )
-    and ${inRequestedProjects(ctx, sql`pi.document_id = c.document_id`)}`;
+    and ${inRequestedProjectsColumn(ctx, "document_id", sql`c.document_id`)}`;
 }
 
 function documentTitleWhere(ctx: LibrarySliceContext): SQL {
   return sql`d.space_id = ${ctx.spaceId}::uuid
     and ${documentStatus(ctx)}
-    and ${inRequestedProjects(ctx, sql`pi.document_id = d.id`)}`;
+    and ${inRequestedProjectsColumn(ctx, "document_id", sql`d.id`)}`;
 }
 
 function highlightRowWhere(ctx: LibrarySliceContext): SQL {
@@ -648,7 +672,7 @@ function highlightRowWhere(ctx: LibrarySliceContext): SQL {
     ${highlightFilter}
     ${documentFilter}
     and ${highlightRowEligibility(ctx, sql`h.id`)}
-    and ${inRequestedProjects(ctx, sql`pi.highlight_id = h.id or (h.document_id is not null and pi.document_id = h.document_id)`)}`;
+    and ${inRequestedProjectsHighlight(ctx, sql`h.id`, sql`h.document_id`)}`;
 }
 
 function highlightChunkFrom(
@@ -697,15 +721,14 @@ function highlightChunkWhere(
     ${highlightFilter}
     ${documentFilter}
     and ${eligibility}
-    and ${inRequestedProjects(ctx, sql`pi.highlight_id = c.highlight_id or (${parentDocument} is not null and pi.document_id = ${parentDocument})`)}`;
+    and ${inRequestedProjectsHighlight(ctx, sql`c.highlight_id`, parentDocument)}`;
 }
 
 function noteWhere(ctx: LibrarySliceContext, alias: "n" | "c"): SQL {
-  const projectTarget =
-    alias === "n" ? sql`pi.note_id = n.id` : sql`pi.note_id = c.note_id`;
+  const noteIdExpr = alias === "n" ? sql`n.id` : sql`c.note_id`;
   return sql`n.space_id = ${ctx.spaceId}::uuid
     and n.deleted_at is null
-    and ${inRequestedProjects(ctx, projectTarget)}`;
+    and ${inRequestedProjectsColumn(ctx, "note_id", noteIdExpr)}`;
 }
 
 export function ftsBranches(ctx: LibrarySliceContext): readonly SQL[] {
