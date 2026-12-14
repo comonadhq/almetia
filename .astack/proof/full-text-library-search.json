@@ -208,6 +208,10 @@
       "obligation": "LIB-SEARCH-SCOPE-1"
     },
     {
+      "path": "apps/api/src/services/citations.test.ts",
+      "obligation": "LIB-SEARCH-SCOPE-1"
+    },
+    {
       "path": "apps/api/src/services/export.ts",
       "obligation": "LIB-SEARCH-DATA-1"
     },
