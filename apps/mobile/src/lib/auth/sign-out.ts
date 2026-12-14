@@ -86,7 +86,16 @@ export async function performMobileLocalWipe(
 ): Promise<void> {
   await withMobileSyncSuspended(async () => {
     try {
-      await params.markPendingMediaPurge?.();
+      let markerWritten = false;
+      let markerError: unknown = null;
+      if (params.markPendingMediaPurge !== undefined) {
+        try {
+          await params.markPendingMediaPurge();
+          markerWritten = true;
+        } catch (error) {
+          markerError = error;
+        }
+      }
       const store = resolveWipeStore(params);
       if (store !== null) {
         wipe(store);
@@ -100,16 +109,16 @@ export async function performMobileLocalWipe(
           mediaPurgeError = error;
         }
       }
-      if (mediaPurgeError === null) {
+      if (mediaPurgeError === null && markerWritten) {
         await params.clearPendingMediaPurge?.();
       }
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
-      if (
-        mediaPurgeError !== null &&
-        params.markPendingMediaPurge === undefined
-      ) {
+      if (mediaPurgeError !== null && !markerWritten) {
         throw mediaPurgeError;
+      }
+      if (markerError !== null && params.purgeLocalMedia === undefined) {
+        throw markerError;
       }
     } finally {
       try {
@@ -439,7 +448,16 @@ export async function performMobileSpaceSwitch(
   }
 
   try {
-    await params.markPendingMediaPurge?.();
+    let markerWritten = false;
+    let markerError: unknown = null;
+    if (params.markPendingMediaPurge !== undefined) {
+      try {
+        await params.markPendingMediaPurge();
+        markerWritten = true;
+      } catch (error) {
+        markerError = error;
+      }
+    }
     wipe(params.store);
     await params.deleteLocalDatabaseFile?.();
     let mediaPurgeError: unknown = null;
@@ -450,17 +468,17 @@ export async function performMobileSpaceSwitch(
         mediaPurgeError = error;
       }
     }
-    if (mediaPurgeError === null) {
+    if (mediaPurgeError === null && markerWritten) {
       await params.clearPendingMediaPurge?.();
     }
     if (params.clearSessionKeys !== false) {
       await params.storage?.clearAll();
     }
-    if (
-      mediaPurgeError !== null &&
-      params.markPendingMediaPurge === undefined
-    ) {
+    if (mediaPurgeError !== null && !markerWritten) {
       throw mediaPurgeError;
+    }
+    if (markerError !== null && params.purgeLocalMedia === undefined) {
+      throw markerError;
     }
   } finally {
     try {

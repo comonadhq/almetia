@@ -1578,4 +1578,53 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     ).toBe(3);
     store.close();
   });
+
+  test("[criterion:CACHE-5] completes SQLite, media, and auth cleanup even when markPendingMediaPurge throws", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceA, "owner-1");
+
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-8"}');
+
+    let mediaPurged = false;
+    const okSignOut = await performMobileSignOut({
+      store,
+      storage,
+      force: true,
+      markPendingMediaPurge: async () => {
+        throw new Error("ENOSPC writing purge marker");
+      },
+      purgeLocalMedia: async () => {
+        mediaPurged = true;
+      },
+      wipeAppGroup: async () => true,
+    });
+    expect(okSignOut.status).toBe("signed_out");
+    expect(mediaPurged).toBe(true);
+    expect(store.getVerifiedUserId()).toBeNull();
+    expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
+
+    store.setActiveSpaceOwner(spaceA, "owner-2");
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-9"}');
+    await expect(
+      performMobileSignOut({
+        store,
+        storage,
+        force: true,
+        markPendingMediaPurge: async () => {
+          throw new Error("ENOSPC writing purge marker");
+        },
+        purgeLocalMedia: async () => {
+          throw new Error("ENOSPC deleting media");
+        },
+        wipeAppGroup: async () => true,
+      }),
+    ).rejects.toThrow("ENOSPC deleting media");
+    expect(store.getVerifiedUserId()).toBeNull();
+    expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
+    store.close();
+  });
 });
