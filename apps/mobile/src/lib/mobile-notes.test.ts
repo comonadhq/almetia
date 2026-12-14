@@ -1450,4 +1450,115 @@ describe("mobile offline Evergreen Notes", () => {
     expect(screenSource).toContain("hydrateMissingMobileNoteDetail");
     store.close();
   });
+
+  test("[criterion:SRCH-1] clears Note hydration loading state when Note arrives before sync resolves so later deletion shows Retry sync", () => {
+    const script = `
+import { mock } from "bun:test";
+import React from "react";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const USER_ID = "user-note-probe";
+const NOTE_ID = "99999999-9999-4999-8999-999999999999";
+
+const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+store.initSchema();
+store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+
+let finishSync = null;
+const router = { replace: () => {} };
+const authVal = { session: { user: { id: USER_ID } }, userEmail: null };
+const themeVal = {
+  tokens: {
+    colors: {
+      background: "#fff", surface: "#fff", surfaceRaised: "#eee",
+      border: "#ccc", text: "#000", textMuted: "#666", textFaint: "#999",
+      accent: "#00f", onAccent: "#fff",
+    },
+    radii: { small: 4, medium: 8 },
+  },
+};
+
+mock.module("expo-router", () => ({
+  Link: ({ children }) => children,
+  Stack: { Screen: () => null },
+  useFocusEffect: () => {},
+  useLocalSearchParams: () => ({ id: NOTE_ID }),
+  useRouter: () => router,
+}));
+mock.module("@/lib/auth/auth-context", () => ({ useMobileAuth: () => authVal }));
+mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => store }));
+mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
+mock.module("@/components/markdown/MobileMarkdownContent", () => ({ MobileMarkdownContent: () => null }));
+mock.module("@/components/markdown/MobileMarkdownEditor", () => ({ MobileMarkdownEditor: () => null }));
+
+const { notifyMobileSpaceViewChange } = await import("./src/lib/mobile-space-view");
+
+mock.module("@/lib/sync-active-space", () => ({
+  confirmPendingSpaceSwitchChanges: async () => true,
+  syncActiveMobileSpace: async () => {
+    store.applyDelta({
+      cursorXid: 1, cursorSeq: 1, hasMore: false,
+      documents: [], snapshots: [], highlights: [], recallCards: [],
+      notes: [{
+        id: NOTE_ID, spaceId: SPACE_ID, title: "Synced Note", slug: "synced-note",
+        bodyMarkdown: "Body", syncSeq: 1, syncXid: 1,
+        updatedAt: "2026-12-14T12:00:00.000Z", deletedAt: null,
+      }],
+      projects: [], projectItems: [], captureEvents: [],
+      learningEnrolments: [], reviewEvents: [],
+    });
+    notifyMobileSpaceViewChange();
+    await new Promise((r) => { finishSync = r; });
+  },
+}));
+
+const { act, render, screen } = await import("./src/test/native");
+const { default: MobileNoteDetailScreen } = await import("./app/notes/[id]");
+
+render(React.createElement(MobileNoteDetailScreen));
+await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+finishSync?.();
+await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+store.applyDelta({
+  cursorXid: 1, cursorSeq: 2, hasMore: false,
+  documents: [], snapshots: [], highlights: [], recallCards: [],
+  notes: [{
+    id: NOTE_ID, spaceId: SPACE_ID, title: "Synced Note", slug: "synced-note",
+    bodyMarkdown: "Body", syncSeq: 2, syncXid: 1,
+    updatedAt: "2026-12-14T12:05:00.000Z", deletedAt: "2026-12-14T12:05:00.000Z",
+  }],
+  projects: [], projectItems: [], captureEvents: [],
+  learningEnrolments: [], reviewEvents: [],
+});
+await act(async () => { notifyMobileSpaceViewChange(); await Promise.resolve(); });
+
+const result = {
+  hasLoading: screen.queryByText("Loading Note...") !== null,
+  hasNotFound: screen.queryByText("Note not found in the local Space cache.") !== null,
+  hasRetry: screen.queryByText("Retry sync") !== null,
+};
+console.log(JSON.stringify(result));
+`;
+    const proc = Bun.spawnSync({
+      cmd: [process.execPath, "-e", script],
+      cwd: join(import.meta.dir, "../.."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(0);
+    const out = z
+      .object({
+        hasLoading: z.boolean(),
+        hasNotFound: z.boolean(),
+        hasRetry: z.boolean(),
+      })
+      .parse(JSON.parse(proc.stdout.toString().trim()));
+    expect(out).toEqual({
+      hasLoading: false,
+      hasNotFound: true,
+      hasRetry: true,
+    });
+  });
 });

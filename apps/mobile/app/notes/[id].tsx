@@ -203,10 +203,12 @@ export default function MobileNoteDetailScreen() {
       routeId.startsWith("draft:") ||
       sessionUserId === null
     ) {
+      setHydratingMissingNote(false);
       return undefined;
     }
     const hydrateKey = `${sessionUserId}:${routeId}:${hydrateAttempt}`;
     if (attemptedHydrateKeyRef.current === hydrateKey) {
+      setHydratingMissingNote(false);
       return undefined;
     }
     attemptedHydrateKeyRef.current = hydrateKey;
