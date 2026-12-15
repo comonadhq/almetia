@@ -814,14 +814,21 @@ function renderMediaSlotHtml(params: {
     return `<span class="reader-inline-media reader-inline-media-missing" data-reader-media-slot="true" data-reader-atomic-length="${atomicLen}" data-reader-atomic-text="${safeAtomicText}" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}"><button type="button" class="reader-retry-btn" data-retry-media-id="${safeMediaId}">${label}</button></span>`;
   }
 
+  const suppressCaptionAttr =
+    params.includeCaption === false ? ' data-suppress-caption="true"' : "";
+
   if (safeDataUri !== null) {
     const caption =
       params.includeCaption !== false && params.mediaItem.alt.trim().length > 0
         ? `<figcaption class="reader-media-caption">${safeAlt}</figcaption>`
         : "";
-    return `<figure class="reader-media-figure" data-reader-media-slot="true" data-reader-non-text="true" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}"><img src="${safeDataUri}" alt="${safeAlt}" />${caption}</figure>`;
+    return `<figure class="reader-media-figure" data-reader-media-slot="true" data-reader-non-text="true"${suppressCaptionAttr} data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}"><img src="${safeDataUri}" alt="${safeAlt}" />${caption}</figure>`;
   }
 
+  const titleHtml =
+    params.includeCaption === false
+      ? ""
+      : `<div class="reader-media-title">${safeAlt}</div>`;
   const subtitle =
     params.mediaItem.state === "loading"
       ? "Downloading image…"
@@ -830,7 +837,7 @@ function renderMediaSlotHtml(params: {
     params.mediaItem.state === "loading"
       ? ""
       : `<button type="button" class="reader-retry-btn" data-retry-media-id="${safeMediaId}">Tap to retry</button>`;
-  return `<figure class="reader-media-figure reader-media-placeholder" data-reader-media-slot="true" data-reader-non-text="true" data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}"><div class="reader-media-title">${safeAlt}</div><div class="reader-media-sub">${subtitle}</div>${retryControl}</figure>`;
+  return `<figure class="reader-media-figure reader-media-placeholder" data-reader-media-slot="true" data-reader-non-text="true"${suppressCaptionAttr} data-slot-id="${safeSlotId}" data-media-id="${safeMediaId}" data-placeholder-height="${params.placeholderHeight}">${titleHtml}<div class="reader-media-sub">${subtitle}</div>${retryControl}</figure>`;
 }
 
 export interface BuildReaderProseHtmlInput {
@@ -1598,9 +1605,12 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     }
     slot.classList.add("reader-media-placeholder");
     while (slot.firstChild) slot.removeChild(slot.firstChild);
-    var titleEl = document.createElement("div");
-    titleEl.className = "reader-media-title";
-    titleEl.textContent = alt;
+    if (slot.getAttribute("data-suppress-caption") !== "true") {
+      var titleEl = document.createElement("div");
+      titleEl.className = "reader-media-title";
+      titleEl.textContent = alt;
+      slot.appendChild(titleEl);
+    }
     var subEl = document.createElement("div");
     subEl.className = "reader-media-sub";
     subEl.textContent = "Image unavailable offline";
@@ -1609,7 +1619,6 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     btn.className = "reader-retry-btn";
     btn.setAttribute("data-retry-media-id", mediaId);
     btn.textContent = "Tap to retry";
-    slot.appendChild(titleEl);
     slot.appendChild(subEl);
     slot.appendChild(btn);
   }

@@ -1755,6 +1755,51 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(blockEl?.getAttribute("data-reader-block-start")).toBe("0");
     expect(blockEl?.getAttribute("data-reader-block-end")).toBe("5");
     dom.window.close();
+
+    const missingBuilt = buildReaderWebViewHtml({
+      documentKey: "doc-single-caption-missing",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: slot.id,
+          mediaId: MEDIA_BLOCK_UUID,
+          anchorOffset: slot.anchorOffset,
+          alt: slot.alt,
+          placement: slot.placement,
+          localPath: null,
+          width: 400,
+          height: 300,
+          state: "missing",
+        },
+      ],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+    const missingDom = new JSDOM(missingBuilt.html);
+    const missingProseText =
+      missingDom.window.document.getElementById("reader-prose")?.textContent ??
+      "";
+    expect(missingProseText.match(/Photo/g)?.length).toBe(1);
+    missingDom.window.close();
+
+    const { dom: brokenDom } = createJsdomForWebView(built.html);
+    const cachedImg = brokenDom.window.document.querySelector(
+      `[data-media-id="${MEDIA_BLOCK_UUID}"] img`,
+    );
+    cachedImg?.dispatchEvent(new brokenDom.window.Event("error"));
+    const brokenProseText =
+      brokenDom.window.document.getElementById("reader-prose")?.textContent ??
+      "";
+    expect(brokenProseText.match(/Photo/g)?.length).toBe(1);
+    brokenDom.window.close();
   });
 
   test("RN fallback ReaderSurface encodes and restores UTF-16 passage progress symmetrically without bookmark drift", () => {
