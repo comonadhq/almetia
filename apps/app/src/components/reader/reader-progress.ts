@@ -22,7 +22,7 @@ import {
   isResumeDiverged,
   reduceDualProgress,
   type ScrollDirection,
-} from "./reader-dual-progress";
+} from "@almetia/schemas";
 
 export const DEFAULT_PROGRESS_DEBOUNCE_MS = 400;
 

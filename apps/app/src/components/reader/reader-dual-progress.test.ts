@@ -10,7 +10,7 @@ import {
   isResumeDiverged,
   reduceDualProgress,
   toProgressPercent,
-} from "./reader-dual-progress";
+} from "@almetia/schemas";
 
 describe("Dual reading progress reducer [criterion:PROG-FAIL-1] [criterion:PROG-FAIL-2] [criterion:PROG-RACE-1] [criterion:PROG-JUMP-1] [criterion:PROG-SHORT-1] [control:reader-dual-progress-state]", () => {
   test("advances savedProgress on forward scroll and preserves savedProgress with zero writes on passive upward scroll", () => {
