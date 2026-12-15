@@ -2280,6 +2280,123 @@ export async function migratePinnedDocumentMedia(
         if (!isStillValid()) {
           return { kind: "cancelled" };
         }
+        if (!revertedToSource) {
+          const liveNow = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (item) =>
+                item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+            );
+          if (
+            liveNow !== undefined &&
+            liveNow.evicted_at === null &&
+            liveNow.local_path !== null &&
+            liveNow.local_path !== sourcePath
+          ) {
+            const liveNowVerified = await isVerifiedLocalMediaFile({
+              fileBackend: options.fileBackend,
+              localPath: liveNow.local_path,
+              mimeType: liveNow.mime_type,
+              byteSize: liveNow.byte_size,
+            });
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            if (liveNowVerified && liveNow.storage_root === "document") {
+              const afterLiveCheck = options
+                .getStore()
+                .listDocumentMedia(options.documentId)
+                .find(
+                  (item) =>
+                    item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+                );
+              if (
+                afterLiveCheck !== undefined &&
+                afterLiveCheck.evicted_at === null &&
+                afterLiveCheck.local_path === liveNow.local_path &&
+                afterLiveCheck.storage_root === "document"
+              ) {
+                targetPathCommitted = liveNow.local_path === targetPath;
+                migratedCount += 1;
+                continue;
+              }
+            }
+            const sourceStillValidNow = sourceStillValid
+              ? await isVerifiedLocalMediaFile({
+                  fileBackend: options.fileBackend,
+                  localPath: sourcePath,
+                  mimeType: row.mime_type,
+                  byteSize: expectedSize,
+                })
+              : false;
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            if (sourceStillValidNow) {
+              revertedToSource = options.getStore().updateDocumentMediaPath({
+                documentId: options.documentId,
+                mediaId: row.media_id,
+                localPath: sourcePath,
+                storageRoot: "cache",
+                byteSize: expectedSize,
+                expectedLocalPath: liveNow.local_path,
+                expectedRevision: liveNow.revision,
+                allowDowngrade: true,
+                nowIso,
+              });
+            }
+            if (!revertedToSource) {
+              options.getStore().markDocumentMediaMissingOnDisk(
+                options.documentId,
+                [
+                  {
+                    mediaId: row.media_id,
+                    expectedLocalPath: liveNow.local_path,
+                    expectedRevision: liveNow.revision,
+                  },
+                ],
+                nowIso,
+              );
+              if (
+                liveNow.local_path !== targetPath &&
+                liveNow.local_path !== sourcePath
+              ) {
+                try {
+                  await cleanupUnreferencedMediaCopyInSpace({
+                    getStore: options.getStore,
+                    fileBackend: options.fileBackend,
+                    spaceId: options.spaceId,
+                    sessionUserId: options.sessionUserId,
+                    path: liveNow.local_path,
+                  });
+                } catch {}
+                if (!isStillValid()) {
+                  return { kind: "cancelled" };
+                }
+              }
+              if (await isAlreadyDurableOnDisk(row.media_id)) {
+                if (!isStillValid()) {
+                  return { kind: "cancelled" };
+                }
+                const finalRepaired = options
+                  .getStore()
+                  .listDocumentMedia(options.documentId)
+                  .find(
+                    (item) =>
+                      item.media_id.toLowerCase() ===
+                      row.media_id.toLowerCase(),
+                  );
+                targetPathCommitted = finalRepaired?.local_path === targetPath;
+                migratedCount += 1;
+                continue;
+              }
+              if (!isStillValid()) {
+                return { kind: "cancelled" };
+              }
+            }
+          }
+        }
         failedMediaIds.push(row.media_id);
         failureReason =
           "Migrated media file failed verification before commit.";
