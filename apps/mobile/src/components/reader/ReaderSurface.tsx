@@ -106,6 +106,7 @@ function resolveConsistentFallbackLayouts(params: {
       Math.abs(params.observedContentHeight - params.epochStartContentHeight) >
         0.5;
     if (
+      !params.allowSettledUnchangedRuns ||
       params.requireEpochSignal ||
       params.expectsRelayout ||
       contentHeightChanged
