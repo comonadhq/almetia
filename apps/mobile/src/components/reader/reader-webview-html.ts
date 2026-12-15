@@ -1155,6 +1155,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var hadSelectionAtPointerDown = false;
   var lastHandledRequestId = -1;
   var lastAnchoredOffset = 0;
+  var lastMediaAnchor = null;
+  var lastVisualProgress = 0;
   var hasAppliedInitialRestore = false;
   var lastProseHtmlSignature = typeof cfg.proseHtmlSignature === "string" ? cfg.proseHtmlSignature : "";
   var lastRawProseHtml = null;
@@ -1604,11 +1606,19 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     scrollToReadingProgress(fallbackProgress);
   }
 
-  function applyReflowWithAnchor(mutateFn) {
-    var prevProgress = computeViewportReadingProgress().progress;
-    var anchor = captureTopVisibleOffset();
-    var mediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
+  function applyReflowWithAnchor(mutateFn, options) {
+    var useCachedAnchor = !!(options && options.useCachedAnchor === true);
+    var prevProgress = useCachedAnchor ? lastVisualProgress : computeViewportReadingProgress().progress;
+    var anchor = useCachedAnchor ? lastAnchoredOffset : captureTopVisibleOffset();
+    var mediaAnchor =
+      cfg.plainTextLength === 0
+        ? useCachedAnchor
+          ? lastMediaAnchor
+          : captureTopVisibleMediaAnchor()
+        : null;
     lastAnchoredOffset = anchor;
+    lastMediaAnchor = mediaAnchor;
+    lastVisualProgress = prevProgress;
     reflowLock += 1;
     try {
       mutateFn();
@@ -2032,7 +2042,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
           lastAnchoredOffset = Math.max(0, Math.floor(request.offset));
           scrollToUtf16Offset(lastAnchoredOffset);
         }
+        lastMediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
         var settled = computeViewportReadingProgress();
+        lastVisualProgress = settled.progress;
         lastReportedProgress = settled.progress;
         if (typeof request.requestId === "number" && request.requestId >= 1) {
           post({
@@ -2111,7 +2123,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   }, false);
 
   window.addEventListener("resize", function() {
-    applyReflowWithAnchor(function() {});
+    applyReflowWithAnchor(function() {}, { useCachedAnchor: true });
   });
 
   window.addEventListener("scroll", function() {
@@ -2129,7 +2141,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     var direction = curY < lastScrollY ? "backward" : "forward";
     lastScrollY = curY;
     lastAnchoredOffset = captureTopVisibleOffset();
+    lastMediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
     var measured = computeViewportReadingProgress();
+    lastVisualProgress = measured.progress;
     if (Math.abs(measured.progress - lastReportedProgress) >= 0.002 || measured.progress === 0 || measured.progress === 1) {
       lastReportedProgress = measured.progress;
       post({
@@ -2151,13 +2165,22 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
       reflowLock += 1;
       try {
         scrollToReadingProgress(cfg.initialProgress, cfg.initialProgressUnit);
+        lastMediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
         initialSettled = computeViewportReadingProgress();
+        lastVisualProgress = initialSettled.progress;
         lastReportedProgress = initialSettled.progress;
       } finally {
         releaseReflowSoon();
       }
     } else if (!hasAppliedInitialRestore && cfg.legacySavedProgress > 0) {
       initialSettled = computeUtf16ProgressAtScrollFraction(cfg.legacySavedProgress);
+      lastAnchoredOffset = captureTopVisibleOffset();
+      lastMediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
+      lastVisualProgress = computeViewportReadingProgress().progress;
+    } else if (!hasAppliedInitialRestore) {
+      lastAnchoredOffset = captureTopVisibleOffset();
+      lastMediaAnchor = cfg.plainTextLength === 0 ? captureTopVisibleMediaAnchor() : null;
+      lastVisualProgress = computeViewportReadingProgress().progress;
     }
     watchMediaImages();
     initialized = true;

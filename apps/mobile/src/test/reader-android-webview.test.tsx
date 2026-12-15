@@ -2947,4 +2947,112 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     ).not.toBeNull();
     dom.window.close();
   });
+
+  test("[criterion:READ-7] restores the pre-resize cached passage anchor on WebView resize instead of recapturing post-resize layout", () => {
+    const longParagraph =
+      "Passage anchoring must hold the exact pre-resize sentence during rotation or split-screen width changes. ".repeat(
+        24,
+      );
+    const projection = projectMarkdownToReaderText(longParagraph);
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-resize-anchor",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: [],
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    let currentScrollY = 0;
+    let wrappedHeight = 2000;
+    const messages: Record<string, unknown>[] = [];
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      beforeParse(window) {
+        Object.defineProperty(window, "innerHeight", {
+          value: 667,
+          configurable: true,
+        });
+        Object.defineProperty(window, "scrollY", {
+          get: () => currentScrollY,
+          configurable: true,
+        });
+        Object.defineProperty(window.HTMLElement.prototype, "scrollHeight", {
+          get: () => wrappedHeight + 200,
+          configurable: true,
+        });
+        Object.defineProperty(window, "scrollTo", {
+          value: (arg1: unknown, arg2?: unknown) => {
+            if (typeof arg1 === "object" && arg1 !== null && "top" in arg1) {
+              const top = Reflect.get(arg1, "top");
+              if (typeof top === "number") {
+                currentScrollY = Math.max(0, top);
+              }
+            } else if (typeof arg2 === "number") {
+              currentScrollY = Math.max(0, arg2);
+            }
+          },
+          configurable: true,
+        });
+        Object.defineProperty(window, "ReactNativeWebView", {
+          value: {
+            postMessage: (raw: string) => {
+              const parsed = JSON.parse(raw);
+              if (typeof parsed === "object" && parsed !== null) {
+                messages.push(parsed);
+              }
+            },
+          },
+          configurable: true,
+        });
+      },
+    });
+
+    const blockEl = dom.window.document.querySelector("[data-reader-block-id]");
+    expect(blockEl).not.toBeNull();
+    if (blockEl === null) return;
+    Object.defineProperty(blockEl, "getBoundingClientRect", {
+      value: () => ({
+        top: 16 - currentScrollY,
+        bottom: 16 + wrappedHeight - currentScrollY,
+        left: 0,
+        right: 340,
+        width: 340,
+        height: wrappedHeight,
+        x: 0,
+        y: 16 - currentScrollY,
+        toJSON: () => ({}),
+      }),
+      configurable: true,
+    });
+
+    currentScrollY = 800;
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    const preResizeOffset = Math.floor(
+      ((12 - (16 - 800)) / 2000) * projection.plainText.length,
+    );
+    expect(preResizeOffset).toBeGreaterThan(500);
+
+    wrappedHeight = 1000;
+    messages.length = 0;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+
+    const reflowMsg = messages.find((m) => m.type === "reflow_done");
+    expect(reflowMsg).toBeDefined();
+    expect(reflowMsg?.anchorOffset).toBe(preResizeOffset);
+    const expectedPostResizeY = Math.round(
+      16 + (preResizeOffset / projection.plainText.length) * (1000 - 24) - 12,
+    );
+    expect(Math.abs(currentScrollY - expectedPostResizeY)).toBeLessThanOrEqual(
+      12,
+    );
+    dom.window.close();
+  });
 });
