@@ -15917,4 +15917,273 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] offline pin succeeds when another connection commits a valid durable repair before EIO on the old restored read", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r26-f3-eio-repair-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const oldBytes = new Uint8Array([137, 80, 78, 71, 71, 73, 75, 77]);
+      const altBytes = new Uint8Array([137, 80, 78, 71, 81, 83, 85, 87]);
+      const oldHash = sha256BytesHex(oldBytes);
+      const altHash = sha256BytesHex(altBytes);
+      const oldDurablePath = `file:///document/${SPACE_A}/${oldHash}.png`;
+      const altDurablePath = `file:///document/${SPACE_A}/${altHash}.png`;
+      const DOC_EIO = "11111111-1111-4111-8111-111111119903";
+      const MEDIA_EIO = "22222222-2222-4222-8222-222222229903";
+      const nowIso = "2026-12-15T08:10:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_EIO,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc EIO Repair",
+            author: null,
+            canonicalUrl: "https://example.com/r26-f3",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339903",
+            documentId: DOC_EIO,
+            spaceId: SPACE_A,
+            markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_EIO})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r26-f3",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_EIO,
+          mediaId: MEDIA_EIO,
+          spaceId: SPACE_A,
+          localPath: oldDurablePath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: oldBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T08:10:01.000Z" },
+      );
+      storeA.markDocumentMediaMissingOnDisk(
+        DOC_EIO,
+        [MEDIA_EIO],
+        "2026-12-15T08:10:02.000Z",
+      );
+
+      const files = new Map<string, Uint8Array>([
+        [oldDurablePath, new Uint8Array(oldBytes)],
+      ]);
+      let oldReads = 0;
+      let injectedRepairAndEio = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          if (path === oldDurablePath) {
+            oldReads += 1;
+            if (oldReads === 2 && !injectedRepairAndEio) {
+              injectedRepairAndEio = true;
+              files.set(altDurablePath, new Uint8Array(altBytes));
+              storeB.upsertDocumentMediaCache(
+                {
+                  documentId: DOC_EIO,
+                  mediaId: MEDIA_EIO,
+                  spaceId: SPACE_A,
+                  localPath: altDurablePath,
+                  storageRoot: "document",
+                  mimeType: "image/png",
+                  byteSize: altBytes.byteLength,
+                  width: 10,
+                  height: 10,
+                },
+                { nowIso: "2026-12-15T08:10:03.000Z", pinDocument: true },
+              );
+              throw new Error("EIO: old restored path unreadable");
+            }
+          }
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const pinRes = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_EIO,
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(injectedRepairAndEio).toBe(true);
+      expect(pinRes.ok).toBe(true);
+      if (pinRes.ok) {
+        expect(pinRes.value.offlineReady).toBe(true);
+      }
+      expect(storeA.isDocumentPinnedOffline(DOC_EIO)).toBe(true);
+      const finalRow = storeA.listDocumentMedia(DOC_EIO)[0];
+      expect(finalRow?.local_path).toBe(altDurablePath);
+      expect(finalRow?.storage_root).toBe("document");
+      expect(files.get(altDurablePath)).toEqual(altBytes);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-3] pin_offline returns Conflict instead of ok when another connection tombstones the Document before pin commit", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r26-f4-tombstone-pin-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const DOC_DEL = "11111111-1111-4111-8111-111111119904";
+      const nowIso = "2026-12-15T08:20:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_DEL,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Tombstoned Before Pin",
+            author: null,
+            canonicalUrl: "https://example.com/r26-f4",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339904",
+            documentId: DOC_DEL,
+            spaceId: SPACE_A,
+            markdownContent: "Text only body",
+            extractedWith: "defuddle",
+            contentHash: "snap-r26-f4",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      let tombstonedBeforePinCommit = false;
+      const storeAProxy: LocalSpaceStore = {
+        ...storeA,
+        pinDocumentOfflineIfMediaDurable(documentId, spaceId, pinNowIso) {
+          if (!tombstonedBeforePinCommit) {
+            tombstonedBeforePinCommit = true;
+            storeB.applyDelta({
+              cursorXid: 1,
+              cursorSeq: 3,
+              hasMore: false,
+              documents: [
+                {
+                  id: DOC_DEL,
+                  spaceId: SPACE_A,
+                  kind: "web",
+                  title: "Doc Tombstoned Before Pin",
+                  author: null,
+                  canonicalUrl: "https://example.com/r26-f4",
+                  readingStatus: "later",
+                  brainStatus: "none",
+                  fetchStatus: "ready",
+                  readingProgress: 0,
+                  syncSeq: 3,
+                  updatedAt: "2026-12-15T08:20:01.000Z",
+                  deletedAt: "2026-12-15T08:20:01.000Z",
+                },
+              ],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+              projects: [],
+              projectItems: [],
+            });
+          }
+          return storeA.pinDocumentOfflineIfMediaDurable(
+            documentId,
+            spaceId,
+            pinNowIso,
+          );
+        },
+      };
+
+      const { backend } = createMemoryMediaFs();
+      const pinRes = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_DEL,
+        sessionUserId: USER_ID,
+        getStore: () => storeAProxy,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(tombstonedBeforePinCommit).toBe(true);
+      expect(pinRes.ok).toBe(false);
+      if (!pinRes.ok) {
+        expect(pinRes.error.kind).toBe("Conflict");
+      }
+      expect(storeA.listPinnedOfflineDocumentIds(SPACE_A)).toEqual([]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

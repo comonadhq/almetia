@@ -4772,6 +4772,16 @@ export function createLocalSpaceStore(
     },
     pinDocumentOfflineIfMediaDurable(documentId, spaceId, nowIso) {
       return driver.transaction(() => {
+        const [liveDocument] = driver.all(
+          `select 1 as found
+           from documents
+           where id = ? and space_id = ? and deleted_at is null
+           limit 1`,
+          [documentId, spaceId],
+        );
+        if (liveDocument === undefined) {
+          return false;
+        }
         const [unmigrated] = driver.all(
           `select 1 as found
            from document_media_cache
@@ -4791,7 +4801,7 @@ export function createLocalSpaceStore(
            on conflict(document_id) do nothing`,
           [nowIso ?? new Date().toISOString(), documentId, spaceId],
         );
-        return true;
+        return isDocumentPinnedOffline(documentId);
       });
     },
     unpinDocumentOffline(documentId, nowIso) {

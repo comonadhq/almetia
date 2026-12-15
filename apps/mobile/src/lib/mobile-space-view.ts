@@ -1213,6 +1213,15 @@ export async function applyReading(
             committedPin = true;
             break;
           }
+          if (store.getDocumentById(change.documentId) === null) {
+            return {
+              ok: false,
+              error: {
+                kind: "Conflict",
+                reason: "Document is no longer available in this Space.",
+              },
+            };
+          }
         }
         if (!committedPin) {
           return {

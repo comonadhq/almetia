@@ -3419,13 +3419,6 @@ export async function migratePinnedDocumentMedia(
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
-          if (postRestoreStatus === "read_error") {
-            failedMediaIds.push(evictedRow.media_id);
-            failureReason =
-              "Failed to verify restored durable media file on disk.";
-            recoveredEvicted = true;
-            break;
-          }
           const postRow = options
             .getStore()
             .listDocumentMedia(options.documentId)
@@ -3434,6 +3427,28 @@ export async function migratePinnedDocumentMedia(
                 entry.media_id.toLowerCase() ===
                 evictedRow.media_id.toLowerCase(),
             );
+          if (postRestoreStatus === "read_error") {
+            if (
+              postRow !== undefined &&
+              postRow.evicted_at === null &&
+              postRow.local_path !== null &&
+              (postRow.local_path !== source.localPath ||
+                postRow.revision !== restoredRevision)
+            ) {
+              if (postRow.storage_root !== "document") {
+                candidates.push(postRow);
+              } else {
+                durableRows.push(postRow);
+              }
+              recoveredEvicted = true;
+              break;
+            }
+            failedMediaIds.push(evictedRow.media_id);
+            failureReason =
+              "Failed to verify restored durable media file on disk.";
+            recoveredEvicted = true;
+            break;
+          }
           if (postRestoreStatus === "verified") {
             if (
               postRow !== undefined &&
@@ -3556,21 +3571,36 @@ export async function migratePinnedDocumentMedia(
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
+          const afterConcurrentCheck = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (entry) =>
+                entry.media_id.toLowerCase() ===
+                evictedRow.media_id.toLowerCase(),
+            );
           if (concurrentStatus === "read_error") {
+            if (
+              afterConcurrentCheck !== undefined &&
+              afterConcurrentCheck.evicted_at === null &&
+              afterConcurrentCheck.local_path !== null &&
+              (afterConcurrentCheck.local_path !== postRow.local_path ||
+                afterConcurrentCheck.revision !== postRow.revision)
+            ) {
+              if (afterConcurrentCheck.storage_root !== "document") {
+                candidates.push(afterConcurrentCheck);
+              } else {
+                durableRows.push(afterConcurrentCheck);
+              }
+              recoveredEvicted = true;
+              break;
+            }
             failedMediaIds.push(evictedRow.media_id);
             failureReason = "Failed to verify durable media file on disk.";
             recoveredEvicted = true;
             break;
           }
           if (concurrentStatus === "verified") {
-            const afterConcurrentCheck = options
-              .getStore()
-              .listDocumentMedia(options.documentId)
-              .find(
-                (entry) =>
-                  entry.media_id.toLowerCase() ===
-                  evictedRow.media_id.toLowerCase(),
-              );
             if (
               afterConcurrentCheck !== undefined &&
               afterConcurrentCheck.evicted_at === null &&
@@ -3637,6 +3667,7 @@ export async function migratePinnedDocumentMedia(
     }
   }
 
+  const durableReadRecheckCount = new Map<string, number>();
   for (const durableRow of durableRows) {
     if (!isStillValid()) {
       return { kind: "cancelled" };
@@ -3651,11 +3682,6 @@ export async function migratePinnedDocumentMedia(
     if (!isStillValid()) {
       return { kind: "cancelled" };
     }
-    if (durableStatus === "read_error") {
-      failedMediaIds.push(durableRow.media_id);
-      failureReason = "Failed to verify durable media file on disk.";
-      continue;
-    }
     const durableVerified = durableStatus === "verified";
     const liveAfter = options
       .getStore()
@@ -3664,6 +3690,30 @@ export async function migratePinnedDocumentMedia(
         (entry) =>
           entry.media_id.toLowerCase() === durableRow.media_id.toLowerCase(),
       );
+    if (durableStatus === "read_error") {
+      if (
+        liveAfter !== undefined &&
+        liveAfter.evicted_at === null &&
+        liveAfter.local_path !== null &&
+        (liveAfter.local_path !== durableRow.local_path ||
+          liveAfter.revision !== durableRow.revision)
+      ) {
+        if (liveAfter.storage_root !== "document") {
+          candidates.push(liveAfter);
+          continue;
+        }
+        const mediaKey = durableRow.media_id.toLowerCase();
+        const count = durableReadRecheckCount.get(mediaKey) ?? 0;
+        if (count < 2) {
+          durableReadRecheckCount.set(mediaKey, count + 1);
+          durableRows.push(liveAfter);
+          continue;
+        }
+      }
+      failedMediaIds.push(durableRow.media_id);
+      failureReason = "Failed to verify durable media file on disk.";
+      continue;
+    }
     if (durableVerified) {
       if (
         liveAfter !== undefined &&
@@ -4109,6 +4159,16 @@ export async function migratePinnedDocumentMedia(
         return { kind: "cancelled" };
       }
       if (liveNowStatus === "read_error") {
+        const afterErrorRow = readRow();
+        if (
+          afterErrorRow !== undefined &&
+          afterErrorRow.evicted_at === null &&
+          afterErrorRow.local_path !== null &&
+          (afterErrorRow.local_path !== liveNow.local_path ||
+            afterErrorRow.revision !== liveNow.revision)
+        ) {
+          continue;
+        }
         return { kind: "failed" };
       }
       if (liveNowStatus === "verified") {
@@ -4435,6 +4495,40 @@ export async function migratePinnedDocumentMedia(
         return { kind: "cancelled" };
       }
       if (targetStatusAfterSwitch === "read_error") {
+        const afterErrorRow = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find(
+            (item) =>
+              item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+          );
+        if (
+          afterErrorRow !== undefined &&
+          afterErrorRow.evicted_at === null &&
+          afterErrorRow.local_path !== null &&
+          (afterErrorRow.local_path !== targetPath ||
+            (switchedRow !== undefined &&
+              afterErrorRow.revision !== switchedRow.revision))
+        ) {
+          if (await isAlreadyDurableOnDisk(row.media_id)) {
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            const verifiedRow = options
+              .getStore()
+              .listDocumentMedia(options.documentId)
+              .find(
+                (item) =>
+                  item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+              );
+            targetPathCommitted = verifiedRow?.local_path === targetPath;
+            migratedCount += 1;
+            continue;
+          }
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+        }
         targetPathCommitted = true;
         failedMediaIds.push(row.media_id);
         failureReason = "Failed to verify migrated media file on disk.";
