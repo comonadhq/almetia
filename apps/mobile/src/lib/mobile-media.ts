@@ -465,43 +465,96 @@ export async function drainPendingMediaDeletes(
       entry.byte_size !== null &&
       entry.byte_size > 0
     ) {
-      const liveCopies = store.listLiveMediaInSpace(
-        entry.space_id,
-        entry.media_id,
-      );
-      let hasMissingLiveReplacement = false;
-      for (const liveRow of liveCopies) {
-        if (liveRow.local_path === null || liveRow.local_path === path) {
-          continue;
+      let skipDelete = false;
+      let verifiedStableSnapshot = false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const liveCopies = store.listLiveMediaInSpace(
+          entry.space_id,
+          entry.media_id,
+        );
+        const verifiedByDoc = new Map<
+          string,
+          { readonly localPath: string; readonly revision: number }
+        >();
+        let hasMissingLiveReplacement = false;
+        for (const liveRow of liveCopies) {
+          if (liveRow.local_path === null || liveRow.local_path === path) {
+            continue;
+          }
+          const liveVerified = await isVerifiedLocalMediaFile({
+            fileBackend,
+            localPath: liveRow.local_path,
+            mimeType: liveRow.mime_type,
+            byteSize: liveRow.byte_size,
+          });
+          if (isStillValid !== undefined && !isStillValid()) {
+            return removed;
+          }
+          if (!liveVerified) {
+            hasMissingLiveReplacement = true;
+            break;
+          }
+          verifiedByDoc.set(liveRow.document_id, {
+            localPath: liveRow.local_path,
+            revision: liveRow.revision,
+          });
         }
-        const liveVerified = await isVerifiedLocalMediaFile({
-          fileBackend,
-          localPath: liveRow.local_path,
-          mimeType: liveRow.mime_type,
-          byteSize: liveRow.byte_size,
+        if (hasMissingLiveReplacement) {
+          const pendingVerified = await isVerifiedLocalMediaFile({
+            fileBackend,
+            localPath: path,
+            mimeType: entry.mime_type,
+            byteSize: entry.byte_size,
+          });
+          if (isStillValid !== undefined && !isStillValid()) {
+            return removed;
+          }
+          if (pendingVerified) {
+            skipDelete = true;
+            break;
+          }
+          verifiedStableSnapshot = true;
+          break;
+        }
+        if (store.hasLiveMediaPathReference(path)) {
+          skippedLive.push(path);
+          skipDelete = true;
+          break;
+        }
+        if (isActiveMediaWritePath(path)) {
+          skipDelete = true;
+          break;
+        }
+        const currentCopies = store.listLiveMediaInSpace(
+          entry.space_id,
+          entry.media_id,
+        );
+        const allCurrentVerified = currentCopies.every((row) => {
+          if (row.local_path === null || row.local_path === path) {
+            return false;
+          }
+          const verified = verifiedByDoc.get(row.document_id);
+          return (
+            verified !== undefined &&
+            verified.localPath === row.local_path &&
+            verified.revision === row.revision
+          );
         });
-        if (isStillValid !== undefined && !isStillValid()) {
-          return removed;
-        }
-        if (!liveVerified) {
-          hasMissingLiveReplacement = true;
+        if (allCurrentVerified) {
+          verifiedStableSnapshot = true;
           break;
         }
       }
-      if (hasMissingLiveReplacement) {
-        const pendingVerified = await isVerifiedLocalMediaFile({
-          fileBackend,
-          localPath: path,
-          mimeType: entry.mime_type,
-          byteSize: entry.byte_size,
-        });
-        if (isStillValid !== undefined && !isStillValid()) {
-          return removed;
-        }
-        if (pendingVerified) {
-          continue;
-        }
+      if (skipDelete || !verifiedStableSnapshot) {
+        continue;
       }
+    }
+    if (store.hasLiveMediaPathReference(path)) {
+      skippedLive.push(path);
+      continue;
+    }
+    if (isActiveMediaWritePath(path)) {
+      continue;
     }
     try {
       await fileBackend.deleteFileIfExists(path);
