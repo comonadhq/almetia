@@ -185,6 +185,7 @@ export function detectSafeWebViewImageMime(
     return null;
   }
   if (
+    bytes.byteLength >= 33 &&
     bytes[0] === 0x89 &&
     bytes[1] === 0x50 &&
     bytes[2] === 0x4e &&
@@ -192,7 +193,11 @@ export function detectSafeWebViewImageMime(
     bytes[4] === 0x0d &&
     bytes[5] === 0x0a &&
     bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
+    bytes[7] === 0x0a &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
   ) {
     return "image/png";
   }
@@ -1333,6 +1338,66 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     return 'Georgia, "Noto Serif", serif';
   }
 
+  function renderBrokenMediaFallback(imgEl) {
+    if (!imgEl || !imgEl.closest) return;
+    var slot = imgEl.closest("[data-reader-media-slot]");
+    if (!slot) return;
+    var mediaId = slot.getAttribute("data-media-id") || "";
+    if (!mediaId) return;
+    var alt = (imgEl.getAttribute("alt") || "").trim() || "Image";
+    if (slot.classList && slot.classList.contains("reader-inline-media")) {
+      slot.classList.add("reader-inline-media-missing");
+      while (slot.firstChild) slot.removeChild(slot.firstChild);
+      var inlineBtn = document.createElement("button");
+      inlineBtn.setAttribute("type", "button");
+      inlineBtn.className = "reader-retry-btn";
+      inlineBtn.setAttribute("data-retry-media-id", mediaId);
+      inlineBtn.textContent = alt + " · Tap to retry";
+      slot.appendChild(inlineBtn);
+      return;
+    }
+    slot.classList.add("reader-media-placeholder");
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+    var titleEl = document.createElement("div");
+    titleEl.className = "reader-media-title";
+    titleEl.textContent = alt;
+    var subEl = document.createElement("div");
+    subEl.className = "reader-media-sub";
+    subEl.textContent = "Image unavailable offline";
+    var btn = document.createElement("button");
+    btn.setAttribute("type", "button");
+    btn.className = "reader-retry-btn";
+    btn.setAttribute("data-retry-media-id", mediaId);
+    btn.textContent = "Tap to retry";
+    slot.appendChild(titleEl);
+    slot.appendChild(subEl);
+    slot.appendChild(btn);
+  }
+
+  function watchMediaImages() {
+    if (!prose) return;
+    var imgs = prose.querySelectorAll("[data-reader-media-slot] img");
+    for (var i = 0; i < imgs.length; i += 1) {
+      var img = imgs[i];
+      if (typeof img.decode === "function") {
+        (function(targetImg) {
+          targetImg.decode().catch(function() {
+            if (targetImg.isConnected && targetImg.naturalWidth === 0) {
+              renderBrokenMediaFallback(targetImg);
+            }
+          });
+        })(img);
+      }
+    }
+  }
+
+  document.addEventListener("error", function(event) {
+    var target = event.target;
+    if (target && target.tagName === "IMG") {
+      renderBrokenMediaFallback(target);
+    }
+  }, true);
+
   function emitCurrentSelection() {
     var resolved = resolveCurrentSelection();
     if (resolved) {
@@ -1402,6 +1467,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
             lastRawProseHtml = payload.proseHtml;
             lastProseHtmlSignature = incomingSig;
             proseHtmlChanged = true;
+            watchMediaImages();
           }
         }
       });
@@ -1548,6 +1614,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         releaseReflowSoon();
       }
     }
+    watchMediaImages();
     initialized = true;
     post({ type: "ready" });
   }

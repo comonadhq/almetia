@@ -1521,4 +1521,96 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     });
     dom.window.close();
   });
+
+  test("[criterion:READ-4] rejects truncated 12-byte PNG headers and swaps undecodable cached images to a retry control", () => {
+    const truncatedPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    expect(encodeBoundedMediaDataUri(truncatedPng)).toBeNull();
+
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const markdown = `Intro.\n\n![Damaged Chart](almetia-media:${MEDIA_BLOCK_UUID})\n\nOutro.`;
+    const projection = projectMarkdownToReaderText(markdown);
+    const slot = projection.media[0];
+    expect(slot).toBeDefined();
+    if (slot === undefined) return;
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-damaged-img",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [
+        {
+          id: slot.id,
+          mediaId: MEDIA_BLOCK_UUID,
+          anchorOffset: slot.anchorOffset,
+          alt: slot.alt,
+          placement: slot.placement,
+          localPath: "file:///cache/damaged.png",
+          width: 400,
+          height: 200,
+          state: "cached",
+        },
+      ],
+      mediaDataUris: new Map([[MEDIA_BLOCK_UUID, validUri]]),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 340,
+      maxContentWidth: 680,
+    });
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      url: "about:blank",
+    });
+    const posted: string[] = [];
+    Object.defineProperty(dom.window, "ReactNativeWebView", {
+      value: {
+        postMessage(payload: string) {
+          posted.push(payload);
+        },
+      },
+      configurable: true,
+    });
+
+    const imgEl = dom.window.document.querySelector(
+      "[data-reader-media-slot] img",
+    );
+    expect(imgEl).not.toBeNull();
+    imgEl?.dispatchEvent(new dom.window.Event("error"));
+
+    const retryBtn = dom.window.document.querySelector(
+      `[data-retry-media-id="${MEDIA_BLOCK_UUID}"]`,
+    );
+    expect(retryBtn).not.toBeNull();
+
+    posted.length = 0;
+    retryBtn?.dispatchEvent(
+      new dom.window.MouseEvent("click", { bubbles: true }),
+    );
+    const decoded = posted
+      .map((raw) =>
+        parseReaderWebViewMessage(raw, {
+          expectedDocumentKey: "doc-damaged-img",
+          expectedNonce: built.nonce,
+          plainText: projection.plainText,
+        }),
+      )
+      .filter((msg) => msg !== null);
+    expect(decoded).toContainEqual({
+      type: "retry_media",
+      nonce: built.nonce,
+      documentKey: "doc-damaged-img",
+      mediaId: MEDIA_BLOCK_UUID,
+    });
+    expect(decoded.some((msg) => msg.type === "background_tap")).toBe(false);
+    dom.window.close();
+  });
 });
