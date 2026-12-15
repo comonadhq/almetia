@@ -840,9 +840,15 @@ export default function MobileDocumentReaderScreen() {
         return;
       }
       if (
+        activeDocumentIdRef.current !== documentId ||
+        activeSnapshotIdRef.current !== view.snapshot.id
+      ) {
+        return;
+      }
+      if (
         expectedSource !== undefined &&
-        (expectedSource.documentId !== documentId ||
-          expectedSource.snapshotId !== view.snapshot.id)
+        (expectedSource.documentId !== activeDocumentIdRef.current ||
+          expectedSource.snapshotId !== activeSnapshotIdRef.current)
       ) {
         return;
       }
@@ -885,6 +891,8 @@ export default function MobileDocumentReaderScreen() {
 
   const activeScrollRequestIdRef = useRef<number | null>(null);
   const activeSurfaceKeyRef = useRef<string>("");
+  const activeDocumentIdRef = useRef<string>("");
+  const activeSnapshotIdRef = useRef<string>("");
 
   const handleScrollProgress = useCallback(
     (nextProgress: number, meta?: ReaderScrollProgressMeta) => {
@@ -1013,8 +1021,15 @@ export default function MobileDocumentReaderScreen() {
 
   useLayoutEffect(() => {
     activeSurfaceKeyRef.current = readerDocumentKey;
+    activeDocumentIdRef.current = activeDocumentId;
+    activeSnapshotIdRef.current = activeSnapshotId;
     activeScrollRequestIdRef.current = activeScrollRequestId;
-  }, [activeScrollRequestId, readerDocumentKey]);
+  }, [
+    activeDocumentId,
+    activeScrollRequestId,
+    activeSnapshotId,
+    readerDocumentKey,
+  ]);
 
   const handleScrollJumpSettled = useCallback(
     (settled: NativeScrollJumpSettledPayload) => {
@@ -1452,6 +1467,7 @@ export default function MobileDocumentReaderScreen() {
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {
+            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
             if (
               activeDocumentId.length > 0 &&
               activeSnapshotId.length > 0 &&
@@ -1468,6 +1484,7 @@ export default function MobileDocumentReaderScreen() {
             }
           }}
           onHighlightAction={(actionSelection) => {
+            if (activeSurfaceKeyRef.current !== readerDocumentKey) return;
             handleSaveSelection(actionSelection, selectedColor, "", {
               documentId: activeDocumentId,
               snapshotId: activeSnapshotId,
