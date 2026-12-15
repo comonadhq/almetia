@@ -1202,97 +1202,103 @@ export async function applyReading(
           finalSnapshot !== null
             ? projectMarkdownToReaderText(finalSnapshot.markdown_content).media
             : [];
-        let offlineReady = finalSnapshot !== null;
+        const uniqueSlotMediaIds: string[] = [];
+        const seenSlotMediaIds = new Set<string>();
+        for (const slot of finalMediaSlots) {
+          const id = slot.mediaId.toLowerCase();
+          if (seenSlotMediaIds.has(id)) continue;
+          seenSlotMediaIds.add(id);
+          uniqueSlotMediaIds.push(id);
+        }
+        let offlineReady = false;
         const verifiedMediaRows = new Map<
           string,
           { readonly localPath: string; readonly revision: number }
         >();
-        if (offlineReady && finalMediaSlots.length > 0) {
-          const mediaById = new Map(
+        for (
+          let verifyPass = 0;
+          finalSnapshot !== null && verifyPass < 6;
+          verifyPass += 1
+        ) {
+          const liveSnapshot = store.getLatestSnapshot(change.documentId);
+          if (
+            !isSameSnapshot(liveSnapshot, finalSnapshot) ||
+            !store.isDocumentPinnedOffline(change.documentId)
+          ) {
+            offlineReady = false;
+            break;
+          }
+          if (uniqueSlotMediaIds.length === 0) {
+            offlineReady = true;
+            break;
+          }
+          const liveMediaById = new Map(
             store
               .listDocumentMedia(change.documentId)
               .map((row) => [row.media_id.toLowerCase(), row] as const),
           );
-          const checkedIds = new Set<string>();
-          for (const slot of finalMediaSlots) {
-            const id = slot.mediaId.toLowerCase();
-            if (checkedIds.has(id)) continue;
-            checkedIds.add(id);
-            const row = mediaById.get(id);
+          const toVerify: {
+            readonly id: string;
+            readonly localPath: string;
+            readonly mimeType: string;
+            readonly byteSize: number;
+            readonly revision: number;
+          }[] = [];
+          let missingOrInvalidRow = false;
+          for (const id of uniqueSlotMediaIds) {
+            const liveRow = liveMediaById.get(id);
             if (
-              row === undefined ||
-              row.evicted_at !== null ||
-              row.local_path === null ||
-              row.storage_root !== "document" ||
-              !(await isVerifiedLocalMediaFile({
-                fileBackend: change.fileBackend,
-                localPath: row.local_path,
-                mimeType: row.mime_type,
-                byteSize: row.byte_size,
-              }))
+              liveRow === undefined ||
+              liveRow.evicted_at !== null ||
+              liveRow.local_path === null ||
+              liveRow.storage_root !== "document"
             ) {
-              offlineReady = false;
+              missingOrInvalidRow = true;
               break;
             }
-            verifiedMediaRows.set(id, {
-              localPath: row.local_path,
-              revision: row.revision,
+            const prior = verifiedMediaRows.get(id);
+            if (
+              prior === undefined ||
+              prior.localPath !== liveRow.local_path ||
+              prior.revision !== liveRow.revision
+            ) {
+              toVerify.push({
+                id,
+                localPath: liveRow.local_path,
+                mimeType: liveRow.mime_type,
+                byteSize: liveRow.byte_size,
+                revision: liveRow.revision,
+              });
+            }
+          }
+          if (missingOrInvalidRow) {
+            offlineReady = false;
+            break;
+          }
+          if (toVerify.length === 0) {
+            offlineReady = true;
+            break;
+          }
+          let allFilesValid = true;
+          for (const entry of toVerify) {
+            const ok = await isVerifiedLocalMediaFile({
+              fileBackend: change.fileBackend,
+              localPath: entry.localPath,
+              mimeType: entry.mimeType,
+              byteSize: entry.byteSize,
+            });
+            if (!ok) {
+              allFilesValid = false;
+              break;
+            }
+            verifiedMediaRows.set(entry.id, {
+              localPath: entry.localPath,
+              revision: entry.revision,
             });
           }
-        }
-        if (offlineReady) {
-          const postVerifySnapshot = store.getLatestSnapshot(change.documentId);
-          if (
-            !isSameSnapshot(postVerifySnapshot, finalSnapshot) ||
-            !store.isDocumentPinnedOffline(change.documentId)
-          ) {
+          if (!allFilesValid) {
             offlineReady = false;
-          } else if (verifiedMediaRows.size > 0) {
-            const postVerifyMediaById = new Map(
-              store
-                .listDocumentMedia(change.documentId)
-                .map((row) => [row.media_id.toLowerCase(), row] as const),
-            );
-            for (const [id, expected] of verifiedMediaRows) {
-              const liveRow = postVerifyMediaById.get(id);
-              if (
-                liveRow === undefined ||
-                liveRow.evicted_at !== null ||
-                liveRow.local_path === null ||
-                liveRow.storage_root !== "document"
-              ) {
-                offlineReady = false;
-                break;
-              }
-              if (
-                liveRow.local_path !== expected.localPath ||
-                liveRow.revision !== expected.revision
-              ) {
-                if (
-                  !(await isVerifiedLocalMediaFile({
-                    fileBackend: change.fileBackend,
-                    localPath: liveRow.local_path,
-                    mimeType: liveRow.mime_type,
-                    byteSize: liveRow.byte_size,
-                  }))
-                ) {
-                  offlineReady = false;
-                  break;
-                }
-                const afterReplacementRow = store
-                  .listDocumentMedia(change.documentId)
-                  .find((row) => row.media_id.toLowerCase() === id);
-                if (
-                  afterReplacementRow === undefined ||
-                  afterReplacementRow.evicted_at !== null ||
-                  afterReplacementRow.local_path !== liveRow.local_path ||
-                  afterReplacementRow.storage_root !== "document"
-                ) {
-                  offlineReady = false;
-                  break;
-                }
-              }
-            }
+            break;
           }
         }
         notifyMobileSpaceViewChange();
