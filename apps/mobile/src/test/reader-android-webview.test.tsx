@@ -1422,4 +1422,103 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     );
     tablet.dom.window.close();
   });
+
+  test("[criterion:READ-6] [criterion:READ-7] preserves DOM selection on typography reflow and emits cleared selection state when prose HTML changes", () => {
+    const markdown = "Alpha beta gamma delta epsilon.";
+    const projection = projectMarkdownToReaderText(markdown);
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-reflow-sel",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 335,
+      maxContentWidth: 680,
+    });
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      url: "about:blank",
+    });
+    const posted: string[] = [];
+    Object.defineProperty(dom.window, "ReactNativeWebView", {
+      value: {
+        postMessage(payload: string) {
+          posted.push(payload);
+        },
+      },
+      configurable: true,
+    });
+
+    Object.defineProperty(dom.window, "scrollTo", {
+      value() {},
+      configurable: true,
+    });
+    const blockEl = dom.window.document.querySelector("[data-reader-block-id]");
+    const textNode = blockEl?.firstChild ?? null;
+    expect(textNode).not.toBeNull();
+    if (textNode !== null) {
+      const range = dom.window.document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 5);
+      const sel = dom.window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+    expect(dom.window.getSelection()?.toString()).toBe("Alpha");
+
+    const sameProseHtml =
+      dom.window.document.getElementById("reader-prose")?.innerHTML ?? "";
+    const rawReaderApi: unknown = Reflect.get(dom.window, "__almetiaReader");
+    const readerApi = toRecord(rawReaderApi);
+    const applyUpdateFn = readerApi?.applyUpdate;
+    expect(typeof applyUpdateFn).toBe("function");
+
+    posted.length = 0;
+    if (typeof applyUpdateFn === "function") {
+      applyUpdateFn({
+        fontSize: 22,
+        proseHtml: sameProseHtml,
+      });
+    }
+    expect(
+      dom.window.document.querySelector("[data-reader-block-id]")?.firstChild,
+    ).toBe(textNode);
+    expect(dom.window.getSelection()?.toString()).toBe("Alpha");
+
+    posted.length = 0;
+    if (typeof applyUpdateFn === "function") {
+      applyUpdateFn({
+        fontSize: 22,
+        proseHtml: sameProseHtml.replace(
+          "Alpha",
+          '<mark class="reader-highlight reader-hl-amber" data-highlight-id="hl-1" data-highlight-start="0" data-highlight-end="5">Alpha</mark>',
+        ),
+      });
+    }
+    const decodedAfterHtmlSwap = posted
+      .map((raw) =>
+        parseReaderWebViewMessage(raw, {
+          expectedDocumentKey: "doc-reflow-sel",
+          expectedNonce: built.nonce,
+          plainText: projection.plainText,
+        }),
+      )
+      .filter((msg) => msg !== null);
+    expect(decodedAfterHtmlSwap).toContainEqual({
+      type: "selection",
+      nonce: built.nonce,
+      documentKey: "doc-reflow-sel",
+      startOffset: 0,
+      endOffset: 0,
+      exact: "",
+    });
+    dom.window.close();
+  });
 });

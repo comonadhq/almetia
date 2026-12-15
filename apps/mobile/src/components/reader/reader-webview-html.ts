@@ -868,6 +868,19 @@ export interface BuildReaderWebViewHtmlInput extends BuildReaderProseHtmlInput {
   readonly maxContentWidth?: number | undefined;
 }
 
+function hashProseSignature(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${input.length.toString(36)}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
 export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   readonly html: string;
   readonly nonce: string;
@@ -889,6 +902,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     documentKey: input.documentKey,
     initialProgress: Math.max(0, Math.min(1, input.initialProgress)),
     plainTextLength: input.plainText.length,
+    proseHtmlSignature: hashProseSignature(proseHtml),
   });
 
   const css = [
@@ -918,6 +932,8 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   var lastHandledRequestId = -1;
   var lastAnchoredOffset = 0;
   var hasAppliedInitialRestore = false;
+  var lastProseHtmlSignature = typeof cfg.proseHtmlSignature === "string" ? cfg.proseHtmlSignature : "";
+  var lastRawProseHtml = null;
 
   function post(payload) {
     if (!window.ReactNativeWebView || typeof window.ReactNativeWebView.postMessage !== "function") {
@@ -1317,9 +1333,25 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     return 'Georgia, "Noto Serif", serif';
   }
 
+  function emitCurrentSelection() {
+    var resolved = resolveCurrentSelection();
+    if (resolved) {
+      post({
+        type: "selection",
+        startOffset: resolved.startOffset,
+        endOffset: resolved.endOffset,
+        exact: resolved.exact
+      });
+    } else {
+      post({ type: "selection", startOffset: 0, endOffset: 0, exact: "" });
+    }
+  }
+
   window.__almetiaReader = {
     applyUpdate: function(payload) {
       if (!payload || typeof payload !== "object") return;
+      var hadSelectionBefore = hasNonCollapsedSelection();
+      var proseHtmlChanged = false;
       applyReflowWithAnchor(function() {
         var root = document.documentElement;
         if (typeof payload.fontSize === "number") {
@@ -1357,14 +1389,25 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         }
         if (typeof payload.slotDimensionCss === "string") {
           var mediaCssEl = document.getElementById("reader-media-css");
-          if (mediaCssEl) {
+          if (mediaCssEl && mediaCssEl.textContent !== payload.slotDimensionCss) {
             mediaCssEl.textContent = payload.slotDimensionCss;
           }
         }
         if (typeof payload.proseHtml === "string" && prose) {
-          prose.innerHTML = payload.proseHtml;
+          var incomingSig = typeof payload.proseHtmlSignature === "string" ? payload.proseHtmlSignature : "";
+          var sameBySig = incomingSig.length > 0 && incomingSig === lastProseHtmlSignature;
+          var sameByHtml = payload.proseHtml === lastRawProseHtml || payload.proseHtml === prose.innerHTML;
+          if (!sameBySig && !sameByHtml) {
+            prose.innerHTML = payload.proseHtml;
+            lastRawProseHtml = payload.proseHtml;
+            lastProseHtmlSignature = incomingSig;
+            proseHtmlChanged = true;
+          }
         }
       });
+      if (hadSelectionBefore || proseHtmlChanged) {
+        emitCurrentSelection();
+      }
     },
     jumpTo: function(request) {
       if (!request || typeof request !== "object") return;
@@ -1409,17 +1452,7 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
 
   document.addEventListener("selectionchange", function() {
     if (reflowLock > 0) return;
-    var resolved = resolveCurrentSelection();
-    if (resolved) {
-      post({
-        type: "selection",
-        startOffset: resolved.startOffset,
-        endOffset: resolved.endOffset,
-        exact: resolved.exact
-      });
-    } else {
-      post({ type: "selection", startOffset: 0, endOffset: 0, exact: "" });
-    }
+    emitCurrentSelection();
   });
 
   document.addEventListener("click", function(event) {
@@ -1638,13 +1671,21 @@ export interface ReaderWebViewUpdatePayload {
   readonly borderColor: string;
   readonly accentColor: string;
   readonly proseHtml?: string | undefined;
+  readonly proseHtmlSignature?: string | undefined;
   readonly slotDimensionCss?: string | undefined;
 }
 
 export function buildReaderWebViewUpdateScript(
   payload: ReaderWebViewUpdatePayload,
 ): string {
-  return `(function(){if(window.__almetiaReader&&typeof window.__almetiaReader.applyUpdate==="function"){window.__almetiaReader.applyUpdate(${escapeScriptJson(payload)});}})();true;`;
+  const enrichedPayload =
+    payload.proseHtml !== undefined && payload.proseHtmlSignature === undefined
+      ? {
+          ...payload,
+          proseHtmlSignature: hashProseSignature(payload.proseHtml),
+        }
+      : payload;
+  return `(function(){if(window.__almetiaReader&&typeof window.__almetiaReader.applyUpdate==="function"){window.__almetiaReader.applyUpdate(${escapeScriptJson(enrichedPayload)});}})();true;`;
 }
 
 export function buildReaderWebViewJumpScript(
