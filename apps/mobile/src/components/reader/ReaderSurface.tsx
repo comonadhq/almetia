@@ -223,6 +223,7 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
     onRetryMedia,
     onHighlightTap,
     onBackgroundTap,
+    onScrollJumpSettled,
   } = props;
 
   const fallbackScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(
@@ -266,12 +267,23 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       if (scrollRequest.progress !== undefined) {
         const maxScroll = Math.max(0, contentHeight - viewportHeight);
         const clamped = Math.max(0, Math.min(1, scrollRequest.progress));
+        const targetY = maxScroll * clamped;
         fallbackScrollRef.current?.scrollTo({
-          y: maxScroll * clamped,
+          y: targetY,
           animated: false,
         });
         fallbackRestoredRef.current = true;
         fallbackHandledExactRequestIdRef.current = scrollRequest.requestId;
+        const scrollable = maxScroll > 1;
+        onScrollJumpSettled?.({
+          requestId: scrollRequest.requestId,
+          progress: scrollable
+            ? Math.round(
+                Math.max(0, Math.min(1, targetY / maxScroll)) * 10000,
+              ) / 10000
+            : 0,
+          scrollable,
+        });
         return;
       }
       const resolved = resolveFallbackScrollTargetY({
@@ -313,6 +325,17 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
         fallbackHandledProportionalRequestIdRef.current =
           scrollRequest.requestId;
       }
+      const maxScroll = Math.max(0, contentHeight - viewportHeight);
+      const scrollable = maxScroll > 1;
+      onScrollJumpSettled?.({
+        requestId: scrollRequest.requestId,
+        progress: scrollable
+          ? Math.round(
+              Math.max(0, Math.min(1, resolved.targetY / maxScroll)) * 10000,
+            ) / 10000
+          : 0,
+        scrollable,
+      });
       return;
     }
     if (fallbackRestoredRef.current) {
@@ -326,7 +349,14 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
       });
     }
     fallbackRestoredRef.current = true;
-  }, [blocks, initialProgress, lineHeight, plainText.length, scrollRequest]);
+  }, [
+    blocks,
+    initialProgress,
+    lineHeight,
+    onScrollJumpSettled,
+    plainText.length,
+    scrollRequest,
+  ]);
 
   useEffect(() => {
     applyFallbackScrollPosition();
@@ -465,6 +495,11 @@ function IosOrFallbackReaderSurface(props: ReaderSurfaceProps) {
           onBackgroundTap={
             onBackgroundTap !== undefined
               ? (event) => onBackgroundTap(event.nativeEvent)
+              : undefined
+          }
+          onScrollJumpSettled={
+            onScrollJumpSettled !== undefined
+              ? (event) => onScrollJumpSettled(event.nativeEvent)
               : undefined
           }
         />

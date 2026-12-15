@@ -42,7 +42,8 @@ public final class AlmetiaReaderTextModule: Module {
         "onScrollProgress",
         "onRetryMedia",
         "onHighlightTap",
-        "onBackgroundTap"
+        "onBackgroundTap",
+        "onScrollJumpSettled"
       )
 
       Prop("documentKey") { (view: AlmetiaReaderTextView, value: String?) in

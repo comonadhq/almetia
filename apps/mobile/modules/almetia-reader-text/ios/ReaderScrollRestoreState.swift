@@ -7,12 +7,35 @@ public enum ReaderTapAction: Equatable {
   case backgroundTap
 }
 
+public struct PendingScrollRequest: Equatable {
+  public let requestId: Int
+  public let offset: Int?
+  public let progress: Double?
+
+  public init(requestId: Int, offset: Int?, progress: Double?) {
+    self.requestId = requestId
+    self.offset = offset
+    self.progress = progress
+  }
+}
+
+public struct SettledScrollProgress: Equatable {
+  public let progress: Double
+  public let scrollable: Bool
+
+  public init(progress: Double, scrollable: Bool) {
+    self.progress = progress
+    self.scrollable = scrollable
+  }
+}
+
 public struct ReaderScrollRestoreState: Equatable {
   public private(set) var documentKey: String? = nil
   public private(set) var initialProgress: Double = 0.0
   public private(set) var pendingInitialProgressRestore: Bool = true
   public private(set) var hasUserScrolled: Bool = false
   public private(set) var lastScrollRequestId: Int = -1
+  public private(set) var pendingScrollRequest: PendingScrollRequest? = nil
   public private(set) var lastReportedProgress: Double = -1.0
   public private(set) var isReflowInProgress: Bool = false
   public private(set) var reflowAnchorPlainOffset: Int? = nil
@@ -91,9 +114,61 @@ public struct ReaderScrollRestoreState: Equatable {
     return targetY
   }
 
+  public mutating func enqueueScrollRequest(
+    requestId: Int,
+    offset: Int?,
+    progress: Double?
+  ) -> Bool {
+    if requestId == lastScrollRequestId { return false }
+    pendingScrollRequest = PendingScrollRequest(
+      requestId: requestId,
+      offset: offset,
+      progress: progress
+    )
+    return true
+  }
+
+  public mutating func clearPendingScrollRequest() {
+    pendingScrollRequest = nil
+  }
+
+  public mutating func consumePendingScrollRequest(
+    boundsHeight: Double,
+    attributedLength: Int
+  ) -> PendingScrollRequest? {
+    guard
+      let request = pendingScrollRequest,
+      boundsHeight > 1.0,
+      attributedLength > 0
+    else {
+      return nil
+    }
+    pendingScrollRequest = nil
+    lastScrollRequestId = request.requestId
+    pendingInitialProgressRestore = false
+    hasUserScrolled = true
+    return request
+  }
+
+  public mutating func recordProgrammaticJumpSettled(
+    contentOffsetY: Double,
+    contentHeight: Double,
+    boundsHeight: Double
+  ) -> SettledScrollProgress {
+    let scrollableHeight = max(0.0, contentHeight - boundsHeight)
+    let scrollable = scrollableHeight > 1.0
+    let rawProgress: Double = scrollable
+      ? max(0.0, min(1.0, contentOffsetY / scrollableHeight))
+      : 0.0
+    let rounded = (rawProgress * 10000.0).rounded() / 10000.0
+    lastReportedProgress = rounded
+    return SettledScrollProgress(progress: rounded, scrollable: scrollable)
+  }
+
   public mutating func markScrollRequestHandled(requestId: Int, hasContent: Bool) -> Bool {
     if requestId == lastScrollRequestId { return false }
     lastScrollRequestId = requestId
+    pendingScrollRequest = nil
     guard hasContent else { return false }
     pendingInitialProgressRestore = false
     hasUserScrolled = true

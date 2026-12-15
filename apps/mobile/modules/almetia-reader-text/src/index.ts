@@ -67,6 +67,12 @@ export interface NativeScrollJumpRequest {
   readonly progress?: number | undefined;
 }
 
+export interface NativeScrollJumpSettledPayload {
+  readonly requestId: number;
+  readonly progress: number;
+  readonly scrollable: boolean;
+}
+
 export interface AlmetiaReaderTextViewProps {
   readonly documentKey?: string | undefined;
   readonly plainText: string;
@@ -102,6 +108,11 @@ export interface AlmetiaReaderTextViewProps {
     | undefined;
   readonly onBackgroundTap?:
     | ((event: { readonly nativeEvent: NativeBackgroundTapPayload }) => void)
+    | undefined;
+  readonly onScrollJumpSettled?:
+    | ((event: {
+        readonly nativeEvent: NativeScrollJumpSettledPayload;
+      }) => void)
     | undefined;
 }
 

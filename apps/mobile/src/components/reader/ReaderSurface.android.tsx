@@ -88,6 +88,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
     onRetryMedia,
     onHighlightTap,
     onBackgroundTap,
+    onScrollJumpSettled,
     readMediaAsDataUri,
   } = props;
 
@@ -289,6 +290,13 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
           return;
         case "reflow_done":
           return;
+        case "jump_settled":
+          onScrollJumpSettled?.({
+            requestId: parsed.requestId,
+            progress: parsed.progress,
+            scrollable: parsed.scrollable,
+          });
+          return;
         default: {
           const exhaustive: never = parsed;
           return exhaustive;
@@ -301,6 +309,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
       onHighlightAction,
       onHighlightTap,
       onRetryMedia,
+      onScrollJumpSettled,
       onScrollProgress,
       onSelectionChange,
       plainText,

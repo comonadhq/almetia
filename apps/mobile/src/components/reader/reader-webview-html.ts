@@ -12,6 +12,7 @@ import type {
   NativeReaderMatchSpanProp,
   NativeReaderMediaSlotProp,
   NativeScrollJumpRequest,
+  NativeScrollJumpSettledPayload,
   NativeSelectionPayload,
 } from "../../../modules/almetia-reader-text/src";
 import {
@@ -57,6 +58,8 @@ export interface ReaderSurfaceProps {
     ((payload: NativeHighlightTapPayload) => void) | undefined;
   readonly onBackgroundTap?:
     ((payload: NativeBackgroundTapPayload) => void) | undefined;
+  readonly onScrollJumpSettled?:
+    ((payload: NativeScrollJumpSettledPayload) => void) | undefined;
   readonly readMediaAsDataUri?:
     ((localPath: string) => Promise<string | null>) | undefined;
 }
@@ -128,6 +131,14 @@ export const ReaderWebViewBridgeMessageSchema = z.discriminatedUnion("type", [
     nonce: z.string().min(1),
     documentKey: z.string(),
     anchorOffset: z.number().int().min(0),
+  }),
+  z.object({
+    type: z.literal("jump_settled"),
+    nonce: z.string().min(1),
+    documentKey: z.string(),
+    requestId: z.number().int().min(1),
+    progress: z.number().finite().min(0).max(1),
+    scrollable: z.boolean(),
   }),
 ]);
 
@@ -1108,7 +1119,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
     var span = Math.max(1, chosen.end - chosen.start);
     var ratio = Math.max(0, Math.min(1, (targetOffset - chosen.start) / span));
     var docTop = (window.scrollY || 0) + rect.top + ratio * Math.max(0, rect.height - 24);
-    window.scrollTo({ top: Math.max(0, docTop - 12), behavior: "auto" });
+    var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    var targetTop = Math.max(0, Math.min(maxScroll, docTop - 12));
+    window.scrollTo({ top: targetTop, behavior: "auto" });
     lastScrollY = window.scrollY || 0;
   }
 
@@ -1207,6 +1220,21 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
         } else if (typeof request.offset === "number" && isFinite(request.offset)) {
           lastAnchoredOffset = Math.max(0, Math.floor(request.offset));
           scrollToUtf16Offset(lastAnchoredOffset);
+        }
+        var settledMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        var settledScrollable = settledMaxScroll > 1;
+        var settledRaw = settledScrollable
+          ? Math.max(0, Math.min(1, (window.scrollY || 0) / settledMaxScroll))
+          : 0;
+        var settledProgress = Math.round(settledRaw * 10000) / 10000;
+        lastReportedProgress = settledProgress;
+        if (typeof request.requestId === "number" && request.requestId >= 1) {
+          post({
+            type: "jump_settled",
+            requestId: Math.floor(request.requestId),
+            progress: settledProgress,
+            scrollable: settledScrollable
+          });
         }
       } finally {
         releaseReflowSoon();
@@ -1320,6 +1348,9 @@ export function buildReaderWebViewHtml(input: BuildReaderWebViewHtmlInput): {
   }, { passive: true });
 
   function finishBoot() {
+    if (initialized) {
+      return;
+    }
     if (!hasAppliedInitialRestore && cfg.initialProgress > 0) {
       hasAppliedInitialRestore = true;
       reflowLock += 1;

@@ -1466,6 +1466,25 @@ assertEq(
   "plain tap toggles background chrome"
 )
 
+var deferredJump = ReaderScrollRestoreState()
+_ = deferredJump.setDocumentKey("doc-deferred-jump")
+_ = deferredJump.setInitialProgress(0.2)
+assertEq(deferredJump.enqueueScrollRequest(requestId: 7, offset: 320, progress: nil), true, "enqueues pending jump before layout")
+assertEq(deferredJump.consumePendingScrollRequest(boundsHeight: 0, attributedLength: 500), nil, "waits for non-zero boundsHeight")
+assertEq(deferredJump.consumePendingScrollRequest(boundsHeight: 600, attributedLength: 0), nil, "waits for non-empty content")
+assertEq(
+  deferredJump.consumePendingScrollRequest(boundsHeight: 600, attributedLength: 500),
+  PendingScrollRequest(requestId: 7, offset: 320, progress: nil),
+  "consumes pending jump once layout and content are ready"
+)
+assertEq(deferredJump.consumePendingScrollRequest(boundsHeight: 600, attributedLength: 500), nil, "consumes pending jump only once")
+let settledJump = deferredJump.recordProgrammaticJumpSettled(
+  contentOffsetY: 770,
+  contentHeight: 1600,
+  boundsHeight: 600
+)
+assertEq(settledJump, SettledScrollProgress(progress: 0.77, scrollable: true), "reports settled rendered scroll fraction")
+
 print("reader-s2-swift: passed")
 `,
         "utf8",

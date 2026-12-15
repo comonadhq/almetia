@@ -869,4 +869,214 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       );
     });
   });
+
+  test("reports rendered scroll fraction via jump_settled after programmatic jumps without triggering passive scroll_progress", async () => {
+    setTestPlatformOs("android");
+    const markdown = [
+      "# Intro",
+      "",
+      "Short intro paragraph before a tall hero graphic.",
+      "",
+      "## Deep Section",
+      "",
+      "Target prose positioned lower visually than its character fraction.",
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    const headingStart = projection.plainText.indexOf("Deep Section");
+
+    const built = buildReaderWebViewHtml({
+      documentKey: "doc-jump-settled",
+      plainText: projection.plainText,
+      blocks: projection.blocks,
+      mediaSlots: projection.media,
+      media: [],
+      mediaDataUris: new Map(),
+      highlights: [],
+      matches: [],
+      initialProgress: 0.1,
+      preferences: DEFAULT_READER_PREFERENCES,
+      palette: GEIST_MOBILE_PALETTES.light,
+      containerWidth: 360,
+      maxContentWidth: 680,
+    });
+
+    const parsedValid = parseReaderWebViewMessage(
+      JSON.stringify({
+        type: "jump_settled",
+        nonce: built.nonce,
+        documentKey: "doc-jump-settled",
+        requestId: 3,
+        progress: 0.77,
+        scrollable: true,
+      }),
+      {
+        expectedDocumentKey: "doc-jump-settled",
+        expectedNonce: built.nonce,
+        plainText: projection.plainText,
+      },
+    );
+    expect(parsedValid).toEqual({
+      type: "jump_settled",
+      nonce: built.nonce,
+      documentKey: "doc-jump-settled",
+      requestId: 3,
+      progress: 0.77,
+      scrollable: true,
+    });
+
+    const parsedInvalid = parseReaderWebViewMessage(
+      JSON.stringify({
+        type: "jump_settled",
+        nonce: built.nonce,
+        documentKey: "doc-jump-settled",
+        requestId: 0,
+        progress: 1.5,
+        scrollable: true,
+      }),
+      {
+        expectedDocumentKey: "doc-jump-settled",
+        expectedNonce: built.nonce,
+        plainText: projection.plainText,
+      },
+    );
+    expect(parsedInvalid).toBeNull();
+
+    const dom = new JSDOM(built.html, {
+      runScripts: "dangerously",
+      url: "about:blank",
+    });
+    const posted: string[] = [];
+    Object.defineProperty(dom.window, "ReactNativeWebView", {
+      value: {
+        postMessage(payload: string) {
+          posted.push(payload);
+        },
+      },
+      configurable: true,
+    });
+    let currentScrollY = 0;
+    Object.defineProperty(dom.window, "scrollY", {
+      get: () => currentScrollY,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "innerHeight", {
+      value: 600,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window.document.documentElement, "scrollHeight", {
+      value: 1600,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "scrollTo", {
+      value(options?: ScrollToOptions | number, y?: number) {
+        if (typeof options === "object" && options !== null) {
+          currentScrollY = Math.max(0, Math.min(1000, options.top ?? 0));
+        } else if (typeof y === "number") {
+          currentScrollY = Math.max(0, Math.min(1000, y));
+        }
+      },
+      configurable: true,
+    });
+
+    const deepBlock = Array.from(
+      dom.window.document.querySelectorAll("[data-reader-block-id]"),
+    ).find((el) => {
+      const start = Number.parseInt(
+        el.getAttribute("data-reader-block-start") ?? "-1",
+        10,
+      );
+      return start === headingStart;
+    });
+    expect(deepBlock).toBeDefined();
+    if (deepBlock !== undefined) {
+      Object.defineProperty(deepBlock, "getBoundingClientRect", {
+        value: () => ({
+          top: 782 - currentScrollY,
+          bottom: 830 - currentScrollY,
+          left: 0,
+          right: 360,
+          width: 360,
+          height: 48,
+          x: 0,
+          y: 782 - currentScrollY,
+          toJSON: () => ({}),
+        }),
+        configurable: true,
+      });
+    }
+
+    const rawReaderApi: unknown = Reflect.get(dom.window, "__almetiaReader");
+    const readerApi = toRecord(rawReaderApi);
+    const jumpToFn = readerApi?.jumpTo;
+    expect(typeof jumpToFn).toBe("function");
+    posted.length = 0;
+    if (typeof jumpToFn === "function") {
+      jumpToFn({ offset: headingStart, requestId: 4 });
+    }
+
+    const decoded = posted
+      .map((raw) =>
+        parseReaderWebViewMessage(raw, {
+          expectedDocumentKey: "doc-jump-settled",
+          expectedNonce: built.nonce,
+          plainText: projection.plainText,
+        }),
+      )
+      .filter((msg) => msg !== null);
+    expect(decoded.some((msg) => msg.type === "scroll_progress")).toBe(false);
+    expect(decoded).toContainEqual({
+      type: "jump_settled",
+      nonce: built.nonce,
+      documentKey: "doc-jump-settled",
+      requestId: 4,
+      progress: 0.77,
+      scrollable: true,
+    });
+    dom.window.close();
+
+    const settledPayloads: {
+      readonly requestId: number;
+      readonly progress: number;
+      readonly scrollable: boolean;
+    }[] = [];
+    render(
+      <ReaderSurface
+        documentKey="doc-jump-settled"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        mediaSlots={projection.media}
+        media={[]}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={{ offset: headingStart, requestId: 4 }}
+        initialProgress={0.1}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        onScrollJumpSettled={(payload) => settledPayloads.push(payload)}
+        readMediaAsDataUri={async () => null}
+      />,
+    );
+    const wv = getActiveMockWebView();
+    const src = toRecord(wv?.props.source);
+    const html = typeof src?.html === "string" ? src.html : "";
+    const nonce = html.match(/script-src 'nonce-([^']+)'/)?.[1] ?? "";
+    act(() => {
+      wv?.sendMessage(
+        JSON.stringify({
+          type: "jump_settled",
+          nonce,
+          documentKey: "doc-jump-settled",
+          requestId: 4,
+          progress: 0.77,
+          scrollable: true,
+        }),
+      );
+    });
+    expect(settledPayloads).toEqual([
+      { requestId: 4, progress: 0.77, scrollable: true },
+    ]);
+  });
 });

@@ -91,6 +91,7 @@ import { useMobileTheme } from "@/theme/theme-context";
 import type {
   NativeHighlightTapPayload,
   NativeReaderHighlightSpanProp,
+  NativeScrollJumpSettledPayload,
   NativeSelectionPayload,
 } from "../../modules/almetia-reader-text/src";
 
@@ -210,6 +211,7 @@ export default function MobileDocumentReaderScreen() {
   const highlightHydrateTokenRef = useRef(0);
   const pendingHighlightHydrateKeyRef = useRef<string | null>(null);
   const completedHighlightHydrateKeyRef = useRef<string | null>(null);
+  const userScrolledAfterRequestIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -832,9 +834,12 @@ export default function MobileDocumentReaderScreen() {
 
   const hasOpenDrawer = showPrefs || showFind || showToc || showHighlights;
 
+  const activeScrollRequestIdRef = useRef<number | null>(null);
+
   const handleScrollProgress = useCallback(
     (nextProgress: number, meta?: ReaderScrollProgressMeta) => {
       if (documentId === null || !view.authorized) return;
+      userScrolledAfterRequestIdRef.current = activeScrollRequestIdRef.current;
       const clamped = Math.max(0, Math.min(1, nextProgress));
       if (meta?.scrollable !== undefined) {
         progressControllerRef.current?.setScrollable(meta.scrollable);
@@ -951,8 +956,39 @@ export default function MobileDocumentReaderScreen() {
   const activeScrollRequest = getActiveReaderScrollRequest(
     reconciledScrollState,
   );
+  const activeScrollRequestId = activeScrollRequest?.requestId ?? null;
+  const activeScrollRequestHasProgress =
+    activeScrollRequest?.progress !== undefined;
   const effectiveInitialProgress =
     routeScrollRequest !== null ? 0 : initialProgress;
+
+  useEffect(() => {
+    activeScrollRequestIdRef.current = activeScrollRequestId;
+  }, [activeScrollRequestId]);
+
+  const handleScrollJumpSettled = useCallback(
+    (settled: NativeScrollJumpSettledPayload) => {
+      if (
+        documentId === null ||
+        !view.authorized ||
+        activeScrollRequestId === null ||
+        activeScrollRequestId !== settled.requestId ||
+        userScrolledAfterRequestIdRef.current === settled.requestId
+      ) {
+        return;
+      }
+      progressControllerRef.current?.setScrollable(settled.scrollable);
+      if (!activeScrollRequestHasProgress) {
+        progressControllerRef.current?.handleProgrammaticJump(settled.progress);
+      }
+    },
+    [
+      activeScrollRequestHasProgress,
+      activeScrollRequestId,
+      documentId,
+      view.authorized,
+    ],
+  );
 
   useEffect(() => {
     if (
@@ -1372,6 +1408,7 @@ export default function MobileDocumentReaderScreen() {
             handleSaveSelection(actionSelection, selectedColor, "");
           }}
           onScrollProgress={handleScrollProgress}
+          onScrollJumpSettled={handleScrollJumpSettled}
           onRetryMedia={handleRetryMedia}
           onHighlightTap={handleHighlightTap}
           onBackgroundTap={handleBackgroundTap}
