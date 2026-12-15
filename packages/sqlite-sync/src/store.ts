@@ -1274,12 +1274,18 @@ export function createLocalSpaceStore(
     return null;
   }
 
-  function assertNoExternalMediaSweepMetaInTx(ignoreSweepId?: string): void {
+  function assertNoExternalMediaSweepMetaInTx(options?: {
+    readonly ignoreSweepId?: string | undefined;
+    readonly nativeLockHeldByCaller?: boolean | undefined;
+  }): void {
     const meta = readActiveMediaSweepMetaInTx();
     if (meta === null) {
       return;
     }
-    if (ignoreSweepId !== undefined && meta.sweepId === ignoreSweepId) {
+    if (
+      options?.ignoreSweepId !== undefined &&
+      meta.sweepId === options.ignoreSweepId
+    ) {
       return;
     }
     if (
@@ -1292,7 +1298,9 @@ export function createLocalSpaceStore(
       return;
     }
     if (meta.hasNativeSweepLock && rawDriver.mediaSweepLock !== undefined) {
-      rawDriver.mediaSweepLock.assertNotHeld();
+      if (options?.nativeLockHeldByCaller !== true) {
+        rawDriver.mediaSweepLock.assertNotHeld();
+      }
       rawDriver.run("delete from sync_meta where key = ?", [
         ACTIVE_MEDIA_SWEEP_META_KEY,
       ]);
@@ -3292,7 +3300,9 @@ export function createLocalSpaceStore(
           nativeLockHeld = true;
           rawDriver.exec("BEGIN IMMEDIATE");
           mainTxOpen = true;
-          assertNoExternalMediaSweepMetaInTx();
+          assertNoExternalMediaSweepMetaInTx({
+            nativeLockHeldByCaller: rawDriver.mediaSweepLock !== undefined,
+          });
         } catch (error) {
           if (mainTxOpen) {
             try {
@@ -3453,7 +3463,9 @@ export function createLocalSpaceStore(
       try {
         const snapshotOutcome = await runShortMainDbTransactionWithRetry(() => {
           try {
-            assertNoExternalMediaSweepMetaInTx();
+            assertNoExternalMediaSweepMetaInTx({
+              nativeLockHeldByCaller: rawDriver.mediaSweepLock !== undefined,
+            });
           } catch (error) {
             if (isTransientBusyError(error)) {
               return { kind: "held_by_other" as const };

@@ -377,7 +377,15 @@ export async function performMobileSpaceSwitch(
       },
     );
     if (params.signal !== undefined) {
-      return await raceMobileSyncWithAbort(locked, params.signal);
+      void locked.catch(() => undefined);
+      try {
+        return await raceMobileSyncWithAbort(locked, params.signal);
+      } catch (error) {
+        if (params.signal.aborted) {
+          throw new MobileSyncAbortedError();
+        }
+        throw error;
+      }
     }
     return await locked;
   };

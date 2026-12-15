@@ -7029,4 +7029,51 @@ console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
       store.close();
     }
   });
+
+  test("[criterion:CACHE-4] clears stale native active_media_sweep_lock metadata when caller already holds the native sweep lock", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-stale-native-sweep-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const driver = await openAutoSqlite(dbPath);
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      const stalePayload = JSON.stringify({
+        sweepId: "crashed-sweep-1",
+        ownerInstanceId: "crashed-process-instance",
+        ownerPid: process.pid,
+        hasNativeSweepLock: true,
+        updatedAt: new Date().toISOString(),
+      });
+      driver.run(
+        "insert or replace into sync_meta (key, value) values ('active_media_sweep_lock', ?)",
+        [stalePayload],
+      );
+
+      const abortController = new AbortController();
+      const timer = setTimeout(() => {
+        abortController.abort();
+      }, 150);
+      try {
+        const writeResult = await store.withMediaWriteLock(
+          () => "recovered-write",
+          { waitForLock: true, signal: abortController.signal },
+        );
+        expect(writeResult).toBe("recovered-write");
+      } finally {
+        clearTimeout(timer);
+      }
+
+      driver.run(
+        "insert or replace into sync_meta (key, value) values ('active_media_sweep_lock', ?)",
+        [stalePayload],
+      );
+      const sweepResult = await store.withMediaSweepLock(
+        () => "recovered-sweep",
+      );
+      expect(sweepResult).toBe("recovered-sweep");
+    } finally {
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
