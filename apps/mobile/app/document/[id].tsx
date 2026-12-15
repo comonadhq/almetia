@@ -912,6 +912,7 @@ export default function MobileDocumentReaderScreen() {
   const activeSurfaceKeyRef = useRef<string>("");
   const activeDocumentIdRef = useRef<string>("");
   const activeSnapshotIdRef = useRef<string>("");
+  const userScrolledOnSurfaceRef = useRef<boolean>(false);
 
   const handleScrollProgress = useCallback(
     (nextProgress: number, meta?: ReaderScrollProgressMeta) => {
@@ -921,6 +922,7 @@ export default function MobileDocumentReaderScreen() {
         return;
       }
       userScrolledAfterRequestIdRef.current = activeScrollRequestIdRef.current;
+      userScrolledOnSurfaceRef.current = true;
       const clamped = Math.max(0, Math.min(1, nextProgress));
       if (meta?.scrollable !== undefined) {
         progressControllerRef.current?.setScrollable(meta.scrollable);
@@ -1093,6 +1095,10 @@ export default function MobileDocumentReaderScreen() {
     surfaceSessionKey,
   ]);
 
+  useLayoutEffect(() => {
+    userScrolledOnSurfaceRef.current = false;
+  }, [activeSurfaceToken, surfaceSessionKey]);
+
   useLayoutEffect(
     () => () => {
       activeSurfaceTokenRef.current = 0;
@@ -1100,6 +1106,7 @@ export default function MobileDocumentReaderScreen() {
       activeDocumentIdRef.current = "";
       activeSnapshotIdRef.current = "";
       activeScrollRequestIdRef.current = null;
+      userScrolledOnSurfaceRef.current = false;
     },
     [],
   );
@@ -1163,7 +1170,7 @@ export default function MobileDocumentReaderScreen() {
         progressControllerRef.current?.rebaseBaseline(
           settled.progress,
           settled.scrollable,
-          hasRouteScrollRequest,
+          hasRouteScrollRequest || userScrolledOnSurfaceRef.current,
         );
       } else {
         progressControllerRef.current?.setScrollable(settled.scrollable);

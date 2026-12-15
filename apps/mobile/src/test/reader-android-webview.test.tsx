@@ -17,8 +17,10 @@ import {
   resetMobileTestHarness,
   screen,
   setTestPlatformOs,
+  triggerMockScrollViewBeginDrag,
   triggerMockScrollViewContentSize,
   triggerMockScrollViewLayout,
+  triggerMockScrollViewScroll,
   triggerMockViewLayout,
   waitFor,
 } from "./native";
@@ -3054,5 +3056,104 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
       12,
     );
     dom.window.close();
+  });
+
+  test("[criterion:READ-2] preserves legacy baseline conversion in React Native fallback after a user drag interrupts initial restore", () => {
+    setTestPlatformOs("ios");
+    const shortParagraphs = Array.from(
+      { length: 150 },
+      (_, idx) => `Short note ${String(idx + 1)}.`,
+    );
+    const longParagraphs = Array.from(
+      { length: 28 },
+      (_, idx) =>
+        `Long analysis section ${String(idx + 1)} ` +
+        "explaining cross-device passage anchoring across heterogeneous paragraph lengths and layouts. ".repeat(
+          10,
+        ),
+    );
+    const projection = projectMarkdownToReaderText(
+      [...shortParagraphs, ...longParagraphs].join("\n\n"),
+    );
+    const block150 = projection.blocks[150];
+    const block160 = projection.blocks[160];
+    if (block150 === undefined || block160 === undefined) {
+      throw new Error("Expected blocks 150 and 160");
+    }
+    const viewportHeight = 667;
+    const contentHeight = 19_487;
+    const maxScroll = contentHeight - viewportHeight;
+    const block150Y = 6_390;
+    const legacyProgress =
+      Math.round((block150Y / maxScroll) * 10_000) / 10_000;
+    const expectedUtf16 =
+      Math.round(
+        (block150.startOffset / projection.plainText.length) * 10_000,
+      ) / 10_000;
+    const settledEvents: {
+      readonly progress: number;
+      readonly scrollable: boolean;
+    }[] = [];
+    const scrollProgressEvents: number[] = [];
+
+    render(
+      <ReaderSurface
+        documentKey="doc-fallback-drag-interrupt:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={legacyProgress}
+        initialProgressUnit="scroll"
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={(progress) => {
+          scrollProgressEvents.push(progress);
+        }}
+        onInitialProgressSettled={(payload) => {
+          settledEvents.push(payload);
+        }}
+      />,
+    );
+
+    act(() => {
+      triggerMockScrollViewLayout({ width: 375, height: viewportHeight });
+      triggerMockScrollViewContentSize(375, contentHeight);
+    });
+    const scrollCallsBeforeDrag = getRecordedScrollCalls().length;
+    expect(settledEvents).toEqual([]);
+
+    act(() => {
+      triggerMockScrollViewBeginDrag();
+      triggerMockViewLayout(`reader-block-${block160.id}`, {
+        y: 11_067,
+        height: 467.75,
+      });
+      triggerMockScrollViewScroll({
+        y: 11_067,
+        contentHeight,
+        viewportHeight,
+      });
+    });
+    expect(scrollProgressEvents.length).toBeGreaterThanOrEqual(1);
+    expect(settledEvents).toEqual([]);
+
+    act(() => {
+      triggerMockViewLayout(`reader-block-${block150.id}`, {
+        y: block150Y,
+        height: 467.75,
+      });
+    });
+
+    expect(getRecordedScrollCalls().length).toBe(scrollCallsBeforeDrag);
+    expect(settledEvents).toEqual([
+      {
+        progress: expectedUtf16,
+        scrollable: true,
+      },
+    ]);
   });
 });

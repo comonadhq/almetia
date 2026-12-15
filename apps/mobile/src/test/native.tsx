@@ -55,6 +55,22 @@ let activeScrollViewLayoutHandler:
   | undefined;
 let activeScrollViewContentSizeHandler:
   ((width: number, height: number) => void) | undefined;
+let activeScrollViewBeginDragHandler: (() => void) | undefined;
+let activeScrollViewScrollHandler:
+  | ((event: {
+      readonly nativeEvent: {
+        readonly contentOffset: { readonly x: number; readonly y: number };
+        readonly contentSize: {
+          readonly width: number;
+          readonly height: number;
+        };
+        readonly layoutMeasurement: {
+          readonly width: number;
+          readonly height: number;
+        };
+      };
+    }) => void)
+  | undefined;
 export interface RecordedWebViewInstance {
   readonly props: Record<string, unknown>;
   readonly injectedScripts: string[];
@@ -103,6 +119,28 @@ export function triggerMockScrollViewContentSize(
   height: number,
 ): void {
   activeScrollViewContentSizeHandler?.(width, height);
+}
+
+export function triggerMockScrollViewBeginDrag(): void {
+  activeScrollViewBeginDragHandler?.();
+}
+
+export function triggerMockScrollViewScroll(event: {
+  readonly y: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly width?: number;
+}): void {
+  activeScrollViewScrollHandler?.({
+    nativeEvent: {
+      contentOffset: { x: 0, y: event.y },
+      contentSize: { width: event.width ?? 375, height: event.contentHeight },
+      layoutMeasurement: {
+        width: event.width ?? 375,
+        height: event.viewportHeight,
+      },
+    },
+  });
 }
 
 export function triggerMockViewLayout(
@@ -169,6 +207,8 @@ export function resetMobileTestHarness(): void {
   recordedScrollCalls.length = 0;
   activeScrollViewLayoutHandler = undefined;
   activeScrollViewContentSizeHandler = undefined;
+  activeScrollViewBeginDragHandler = undefined;
+  activeScrollViewScrollHandler = undefined;
   activeWebViewInstance = null;
   viewLayoutHandlers.clear();
 }
@@ -401,6 +441,17 @@ function MockView(props: MockViewProps) {
 
 interface MockScrollViewProps extends MockViewProps {
   readonly onContentSizeChange?: (width: number, height: number) => void;
+  readonly onScrollBeginDrag?: () => void;
+  readonly onScroll?: (event: {
+    readonly nativeEvent: {
+      readonly contentOffset: { readonly x: number; readonly y: number };
+      readonly contentSize: { readonly width: number; readonly height: number };
+      readonly layoutMeasurement: {
+        readonly width: number;
+        readonly height: number;
+      };
+    };
+  }) => void;
 }
 
 const MockScrollView = React.forwardRef<
@@ -412,6 +463,12 @@ const MockScrollView = React.forwardRef<
   }
   if (props.onContentSizeChange !== undefined) {
     activeScrollViewContentSizeHandler = props.onContentSizeChange;
+  }
+  if (props.onScrollBeginDrag !== undefined) {
+    activeScrollViewBeginDragHandler = props.onScrollBeginDrag;
+  }
+  if (props.onScroll !== undefined) {
+    activeScrollViewScrollHandler = props.onScroll;
   }
   React.useImperativeHandle(ref, () => ({
     scrollTo(options: RecordedScrollToCall) {
