@@ -784,6 +784,12 @@ export interface LocalSpaceStore {
   readonly getCacheBreakdown: (spaceId?: string) => CacheBreakdown;
   readonly updateDocumentMediaPath: (
     input: UpdateDocumentMediaPathInput,
+    options?: {
+      readonly onQueuedPendingDelete?: (entry: {
+        readonly localPath: string;
+        readonly entrySeq: number;
+      }) => void;
+    },
   ) => boolean;
   readonly listAllLiveMediaPaths: () => readonly string[];
   readonly getSnapshotCacheStats: () => SnapshotCacheStats;
@@ -2365,8 +2371,8 @@ export function createLocalSpaceStore(
     localPath: string,
     queuedAt: string,
     provenance?: PendingMediaDeleteProvenance,
-  ): boolean {
-    if (hasLiveMediaPathReference(localPath)) return false;
+  ): number | null {
+    if (hasLiveMediaPathReference(localPath)) return null;
     const entrySeq = nextPendingMediaDeleteSeqInTx();
     driver.run(
       `insert into pending_media_deletes (
@@ -2399,7 +2405,7 @@ export function createLocalSpaceStore(
         provenance?.height ?? null,
       ],
     );
-    return true;
+    return entrySeq;
   }
 
   function listPendingMediaDeletes(): readonly string[] {
@@ -2541,7 +2547,7 @@ export function createLocalSpaceStore(
       if (row.local_path === null || seenEvictedPaths.has(row.local_path)) {
         continue;
       }
-      if (queueUnreferencedMediaInTx(row.local_path, nowIso)) {
+      if (queueUnreferencedMediaInTx(row.local_path, nowIso) !== null) {
         seenEvictedPaths.add(row.local_path);
         evictedMediaPaths.push(row.local_path);
       }
@@ -2724,7 +2730,8 @@ export function createLocalSpaceStore(
           if (mediaRow.local_path === null) continue;
           if (
             seenEvictedPaths.has(mediaRow.local_path) === false &&
-            queueUnreferencedMediaInTx(mediaRow.local_path, options.nowIso)
+            queueUnreferencedMediaInTx(mediaRow.local_path, options.nowIso) !==
+              null
           ) {
             seenEvictedPaths.add(mediaRow.local_path);
             evictedMediaPaths.push(mediaRow.local_path);
@@ -2861,13 +2868,14 @@ export function createLocalSpaceStore(
     localPath: string,
     nowIso: string,
     provenance?: PendingMediaDeleteProvenance,
-  ): void {
+  ): number | null {
     driver.run("delete from pending_media_deletes where local_path = ?", [
       localPath,
     ]);
     if (previousPath !== null && previousPath !== localPath) {
-      queueUnreferencedMediaInTx(previousPath, nowIso, provenance);
+      return queueUnreferencedMediaInTx(previousPath, nowIso, provenance);
     }
+    return null;
   }
 
   function bumpSiblingMediaPathRevisionsInTx(
@@ -2887,10 +2895,20 @@ export function createLocalSpaceStore(
 
   function updateDocumentMediaPath(
     input: UpdateDocumentMediaPathInput,
+    options?: {
+      readonly onQueuedPendingDelete?: (entry: {
+        readonly localPath: string;
+        readonly entrySeq: number;
+      }) => void;
+    },
   ): boolean {
     const media = UpdateDocumentMediaPathInputSchema.parse(input);
     const nowIso = media.nowIso ?? new Date().toISOString();
-    return driver.transaction(() => {
+    let queuedPendingDelete: {
+      readonly localPath: string;
+      readonly entrySeq: number;
+    } | null = null;
+    const updated = driver.transaction(() => {
       const existing = readMediaStorageState(media.documentId, media.mediaId);
       const previous =
         existing !== null &&
@@ -2938,23 +2956,35 @@ export function createLocalSpaceStore(
         media.documentId,
         media.mediaId,
       );
-      reconcileMediaPathsInTx(previous, media.localPath, nowIso, {
-        spaceId: existing.space_id,
-        documentId: media.documentId,
-        mediaId: media.mediaId,
-        storageRoot:
-          existing.storage_root === "document" ? "document" : "cache",
-        mimeType: existing.mime_type,
-        byteSize: existing.byte_size,
-        width: existing.width,
-        height: existing.height,
-      });
+      const queuedSeq = reconcileMediaPathsInTx(
+        previous,
+        media.localPath,
+        nowIso,
+        {
+          spaceId: existing.space_id,
+          documentId: media.documentId,
+          mediaId: media.mediaId,
+          storageRoot:
+            existing.storage_root === "document" ? "document" : "cache",
+          mimeType: existing.mime_type,
+          byteSize: existing.byte_size,
+          width: existing.width,
+          height: existing.height,
+        },
+      );
+      if (queuedSeq !== null) {
+        queuedPendingDelete = { localPath: previous, entrySeq: queuedSeq };
+      }
       evictSnapshotsToCapInTx({
         nowIso,
         extraProtectedDocumentIds: [media.documentId],
       });
       return true;
     });
+    if (updated && queuedPendingDelete !== null) {
+      options?.onQueuedPendingDelete?.(queuedPendingDelete);
+    }
+    return updated;
   }
 
   function upsertDocumentMediaCache(

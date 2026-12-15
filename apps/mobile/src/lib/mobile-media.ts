@@ -3353,21 +3353,29 @@ export async function migratePinnedDocumentMedia(
           switchedRow.evicted_at === null
         ) {
           if (sourceStillValid) {
-            revertedToSource = options.getStore().updateDocumentMediaPath({
-              documentId: options.documentId,
-              mediaId: row.media_id,
-              localPath: sourcePath,
-              storageRoot: "cache",
-              byteSize: expectedSize,
-              expectedLocalPath: targetPath,
-              expectedRevision: switchedRow.revision,
-              allowDowngrade: true,
-              nowIso,
-            });
+            let revertedTargetSeq: number | null = null;
+            revertedToSource = options.getStore().updateDocumentMediaPath(
+              {
+                documentId: options.documentId,
+                mediaId: row.media_id,
+                localPath: sourcePath,
+                storageRoot: "cache",
+                byteSize: expectedSize,
+                expectedLocalPath: targetPath,
+                expectedRevision: switchedRow.revision,
+                allowDowngrade: true,
+                nowIso,
+              },
+              {
+                onQueuedPendingDelete: (queued) => {
+                  if (queued.localPath === targetPath) {
+                    revertedTargetSeq = queued.entrySeq;
+                  }
+                },
+              },
+            );
             if (revertedToSource && targetStatusAfterSwitch === "corrupt") {
-              allowedCleanupPendingEntrySeq = options
-                .getStore()
-                .getPendingMediaDeleteEntrySeq(targetPath);
+              allowedCleanupPendingEntrySeq = revertedTargetSeq;
             }
           } else {
             options.getStore().markDocumentMediaMissingOnDisk(

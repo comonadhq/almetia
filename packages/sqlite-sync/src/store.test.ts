@@ -5801,20 +5801,33 @@ describe("Keep offline", () => {
       { nowIso: "2026-04-12T00:00:03.000Z" },
     );
     expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBeNull();
+    const reportedPendingSeqs: number[] = [];
     expect(
-      store.updateDocumentMediaPath({
-        documentId: "b",
-        mediaId: media.mediaId,
-        localPath: "/document/map-b",
-        storageRoot: "document",
-        nowIso: "2026-04-12T00:00:04.000Z",
-      }),
+      store.updateDocumentMediaPath(
+        {
+          documentId: "b",
+          mediaId: media.mediaId,
+          localPath: "/document/map-b",
+          storageRoot: "document",
+          nowIso: "2026-04-12T00:00:04.000Z",
+        },
+        {
+          onQueuedPendingDelete: (entry) => {
+            if (entry.localPath === "/cache/map") {
+              reportedPendingSeqs.push(entry.entrySeq);
+            }
+          },
+        },
+      ),
     ).toBe(true);
     const reQueued = store.listPendingMediaDeletesForMedia(
       spaceId,
       media.mediaId,
     );
     expect(reQueued[0]?.entry_seq ?? 0).toBeGreaterThan(firstSeq);
+    expect(reportedPendingSeqs).toEqual(
+      reQueued[0] !== undefined ? [reQueued[0].entry_seq] : [],
+    );
     expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBe(
       reQueued[0]?.entry_seq ?? null,
     );
