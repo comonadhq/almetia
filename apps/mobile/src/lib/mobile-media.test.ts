@@ -18633,4 +18633,140 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] [criterion:CACHE-5] Expo startup recovery waits past a crashed null-PID sweep lock and removes unused media on the first restart", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r35-f1-expo-restart-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const unusedPath = join(tmpDir, "unused-orphan.png");
+    const raw1 = new Database(dbPath);
+    raw1.exec("pragma journal_mode = WAL; pragma busy_timeout = 0;");
+    const raw2 = new Database(dbPath);
+    raw2.exec("pragma journal_mode = WAL; pragma busy_timeout = 0;");
+
+    const makeExpoNoBuiltin = (raw: Database) => {
+      const originalGetBuiltinModule = Reflect.get(process, "getBuiltinModule");
+      Reflect.set(process, "getBuiltinModule", undefined);
+      try {
+        return wrapExpoSqlite({
+          execSync(sqlText: string) {
+            raw.exec(sqlText);
+          },
+          runSync(sqlText: string, ...params: readonly SqliteParam[]) {
+            return raw.query(sqlText).run(...params);
+          },
+          getAllSync(sqlText: string, ...params: readonly SqliteParam[]) {
+            return raw
+              .query(sqlText)
+              .all(...params)
+              .filter(
+                (row): row is Record<string, unknown> =>
+                  typeof row === "object" && row !== null,
+              );
+          },
+          withTransactionSync(fn: () => void) {
+            raw.exec("BEGIN IMMEDIATE");
+            try {
+              fn();
+              raw.exec("COMMIT");
+            } catch (error) {
+              try {
+                raw.exec("ROLLBACK");
+              } catch {}
+              throw error;
+            }
+          },
+          closeSync() {
+            raw.close();
+          },
+        });
+      } finally {
+        Reflect.set(process, "getBuiltinModule", originalGetBuiltinModule);
+      }
+    };
+
+    const driver1 = makeExpoNoBuiltin(raw1);
+    const driver2 = makeExpoNoBuiltin(raw2);
+    expect(driver1.mediaSweepLock).toBeUndefined();
+    expect(driver2.mediaSweepLock).toBeUndefined();
+
+    const store1 = createLocalSpaceStore(driver1);
+    const store2 = createLocalSpaceStore(driver2);
+    try {
+      store1.initSchema();
+      store1.setActiveSpaceOwner(SPACE_A, USER_ID);
+      writeFileSync(unusedPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 9]));
+
+      const crashedNearExpiryIso = new Date(Date.now() - 29_750).toISOString();
+      raw1.run(
+        "insert or replace into sync_meta (key, value) values ('active_media_sweep_lock', ?)",
+        [
+          JSON.stringify({
+            sweepId: "crashed-expo-sweep-1",
+            ownerInstanceId: "crashed-expo-instance",
+            ownerPid: null,
+            hasNativeSweepLock: false,
+            updatedAt: crashedNearExpiryIso,
+          }),
+        ],
+      );
+
+      const backend: MobileMediaFileBackend = {
+        ensureSpaceMediaDir: async () => {},
+        mediaFilePath: (_s, mediaId, ext) => join(tmpDir, `${mediaId}.${ext}`),
+        fileExists: async (filePath) => existsSync(filePath),
+        readFileBytes: async (filePath) =>
+          existsSync(filePath) ? new Uint8Array(readFileSync(filePath)) : null,
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (filePath) => {
+          if (existsSync(filePath)) unlinkSync(filePath);
+        },
+        purgeAllMedia: async () => {
+          if (existsSync(unusedPath)) unlinkSync(unusedPath);
+        },
+        sweepLeftoverMedia: async (livePaths) => {
+          if (existsSync(unusedPath) && !livePaths.has(unusedPath)) {
+            unlinkSync(unusedPath);
+            return [unusedPath];
+          }
+          return [];
+        },
+      };
+
+      const recovered = await recoverMediaStorageOnStartup({
+        getStore: () => store2,
+        fileBackend: backend,
+      });
+      expect(recovered.sweptPaths).toEqual([unusedPath]);
+      expect(existsSync(unusedPath)).toBe(false);
+
+      raw1.run(
+        "insert or replace into sync_meta (key, value) values ('active_media_sweep_lock', ?)",
+        [
+          JSON.stringify({
+            sweepId: "crashed-expo-sweep-2",
+            ownerInstanceId: "crashed-expo-instance-2",
+            ownerPid: null,
+            hasNativeSweepLock: false,
+            updatedAt: new Date().toISOString(),
+          }),
+        ],
+      );
+      let settledEarly = false;
+      const waitingRecovery = recoverMediaStorageOnStartup({
+        getStore: () => store2,
+        fileBackend: backend,
+      }).finally(() => {
+        settledEarly = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(settledEarly).toBe(false);
+      store2.close();
+      const closedResult = await waitingRecovery;
+      expect(closedResult.sweptPaths).toEqual([]);
+    } finally {
+      store2.close();
+      store1.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

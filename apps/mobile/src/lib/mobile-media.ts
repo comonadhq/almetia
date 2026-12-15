@@ -23,6 +23,7 @@ import {
   MobileSyncAbortedError,
   raceMobileSyncWithAbort,
   runWithMobileSyncAbort,
+  subscribeMobileSyncInvalidation,
 } from "./sync-lifecycle";
 
 export const MOBILE_MEDIA_CACHE_DIR_NAME = "almetia-media";
@@ -989,6 +990,8 @@ export async function drainPendingMediaDeletes(
   fileBackend: MobileMediaFileBackend,
   drainOptions?: {
     readonly isStillValid?: () => boolean;
+    readonly waitForLock?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<readonly string[]> {
   const isStillValid = drainOptions?.isStillValid;
@@ -1220,99 +1223,109 @@ export async function drainPendingMediaDeletes(
     }
     let lockOutcome: "deleted" | "skipped" | "cancelled" | "live" = "skipped";
     try {
-      lockOutcome = await store.withMediaWriteLock(async (tx) => {
-        if (isStillValid !== undefined && !isStillValid()) {
-          return "cancelled" as const;
-        }
-        if (
-          isActiveMediaWritePath(path) ||
-          (await tx.hasActiveMediaWriteLease(
-            path,
-            getActiveMediaWriteLeaseCheckOptions(),
-          ))
-        ) {
-          return "skipped" as const;
-        }
-        const finalGuardState = tx.getMediaPathDeleteGuardState(path);
-        switch (finalGuardState.kind) {
-          case "live":
-            return "live" as const;
-          case "untracked":
+      lockOutcome = await store.withMediaWriteLock(
+        async (tx) => {
+          if (isStillValid !== undefined && !isStillValid()) {
+            return "cancelled" as const;
+          }
+          if (
+            isActiveMediaWritePath(path) ||
+            (await tx.hasActiveMediaWriteLease(
+              path,
+              getActiveMediaWriteLeaseCheckOptions(),
+            ))
+          ) {
             return "skipped" as const;
-          case "pending":
-            if (finalGuardState.entrySeq !== entry.entry_seq) {
+          }
+          const finalGuardState = tx.getMediaPathDeleteGuardState(path);
+          switch (finalGuardState.kind) {
+            case "live":
+              return "live" as const;
+            case "untracked":
               return "skipped" as const;
+            case "pending":
+              if (finalGuardState.entrySeq !== entry.entry_seq) {
+                return "skipped" as const;
+              }
+              break;
+            default: {
+              const exhaustive: never = finalGuardState;
+              throw new Error(
+                `Unhandled delete guard state: ${String(exhaustive)}`,
+              );
             }
-            break;
-          default: {
-            const exhaustive: never = finalGuardState;
-            throw new Error(
-              `Unhandled delete guard state: ${String(exhaustive)}`,
+          }
+          if (
+            hasProvenance &&
+            !allowDeleteViaCorruptPending &&
+            entry.space_id !== null &&
+            entry.media_id !== null
+          ) {
+            const lockedSnapshotRows = tx.listMediaRowsWithLiveSnapshotInSpace(
+              entry.space_id,
+              entry.media_id,
             );
-          }
-        }
-        if (
-          hasProvenance &&
-          !allowDeleteViaCorruptPending &&
-          entry.space_id !== null &&
-          entry.media_id !== null
-        ) {
-          const lockedSnapshotRows = tx.listMediaRowsWithLiveSnapshotInSpace(
-            entry.space_id,
-            entry.media_id,
-          );
-          const lockedLiveCopies = tx.listLiveMediaInSpace(
-            entry.space_id,
-            entry.media_id,
-          );
-          const lockedRowsByDoc = new Map<string, LocalDocumentMediaRow>();
-          for (const row of lockedSnapshotRows) {
-            lockedRowsByDoc.set(row.document_id, row);
-          }
-          for (const row of lockedLiveCopies) {
-            lockedRowsByDoc.set(row.document_id, row);
-          }
-          let lockedNeedsRecovery = false;
-          let lockedHasVerifiedLiveCopy = false;
-          for (const row of lockedRowsByDoc.values()) {
-            if (row.evicted_at !== null || row.local_path === null) {
-              lockedNeedsRecovery = true;
-              continue;
+            const lockedLiveCopies = tx.listLiveMediaInSpace(
+              entry.space_id,
+              entry.media_id,
+            );
+            const lockedRowsByDoc = new Map<string, LocalDocumentMediaRow>();
+            for (const row of lockedSnapshotRows) {
+              lockedRowsByDoc.set(row.document_id, row);
             }
-            if (row.local_path === path) {
-              return "skipped" as const;
+            for (const row of lockedLiveCopies) {
+              lockedRowsByDoc.set(row.document_id, row);
             }
-            const verified = verifiedByDocForLock?.get(row.document_id);
-            if (
-              verified !== undefined &&
-              verified.localPath === row.local_path &&
-              verified.revision === row.revision
-            ) {
-              lockedHasVerifiedLiveCopy = true;
-            } else {
+            let lockedNeedsRecovery = false;
+            let lockedHasVerifiedLiveCopy = false;
+            for (const row of lockedRowsByDoc.values()) {
+              if (row.evicted_at !== null || row.local_path === null) {
+                lockedNeedsRecovery = true;
+                continue;
+              }
+              if (row.local_path === path) {
+                return "skipped" as const;
+              }
+              const verified = verifiedByDocForLock?.get(row.document_id);
+              if (
+                verified !== undefined &&
+                verified.localPath === row.local_path &&
+                verified.revision === row.revision
+              ) {
+                lockedHasVerifiedLiveCopy = true;
+              } else {
+                return "skipped" as const;
+              }
+            }
+            if (lockedNeedsRecovery && !lockedHasVerifiedLiveCopy) {
               return "skipped" as const;
             }
           }
-          if (lockedNeedsRecovery && !lockedHasVerifiedLiveCopy) {
+          try {
+            await fileBackend.deleteFileIfExists(path);
+          } catch {
             return "skipped" as const;
           }
-        }
-        try {
-          await fileBackend.deleteFileIfExists(path);
-        } catch {
-          return "skipped" as const;
-        }
-        if (isStillValid !== undefined && !isStillValid()) {
-          return "cancelled" as const;
-        }
-        tx.acknowledgeMediaDeletes([
-          {
-            localPath: path,
-            expectedEntrySeq: entry.entry_seq,
-          },
-        ]);
-        return "deleted" as const;
-      });
+          if (isStillValid !== undefined && !isStillValid()) {
+            return "cancelled" as const;
+          }
+          tx.acknowledgeMediaDeletes([
+            {
+              localPath: path,
+              expectedEntrySeq: entry.entry_seq,
+            },
+          ]);
+          return "deleted" as const;
+        },
+        drainOptions?.waitForLock === true
+          ? {
+              waitForLock: true,
+              ...(drainOptions.signal !== undefined
+                ? { signal: drainOptions.signal }
+                : {}),
+            }
+          : undefined,
+      );
     } catch {
       continue;
     }
@@ -1341,7 +1354,26 @@ export async function drainPendingMediaDeletes(
     return removed;
   }
   if (acknowledged.length > 0) {
-    store.acknowledgeMediaDeletes(acknowledged);
+    if (drainOptions?.waitForLock === true) {
+      try {
+        await store.withMediaWriteLock(
+          (tx) => {
+            if (isStillValid !== undefined && !isStillValid()) {
+              return;
+            }
+            tx.acknowledgeMediaDeletes(acknowledged);
+          },
+          {
+            waitForLock: true,
+            ...(drainOptions.signal !== undefined
+              ? { signal: drainOptions.signal }
+              : {}),
+          },
+        );
+      } catch {}
+    } else {
+      store.acknowledgeMediaDeletes(acknowledged);
+    }
   }
   return removed;
 }
@@ -5187,123 +5219,156 @@ export async function recoverMediaStorageOnStartup(options: {
   }
   let recoveredPendingPurge = false;
   const sweptPaths: string[] = [];
-  if (pendingPurge) {
-    try {
-      await store.withMediaSweepLock(
-        async (snapshot) => {
-          if (isMobileSyncInvalidated(startEpoch)) {
-            return;
-          }
-          const currentSpacePendingPaths =
-            snapshot.activeSpaceId === null
-              ? []
-              : snapshot.pendingMediaDeleteEntries
-                  .filter(
-                    (entry) =>
-                      entry.space_id === snapshot.activeSpaceId ||
-                      (entry.space_id === null &&
-                        snapshot.allLiveMediaPaths.length > 0),
-                  )
-                  .map((entry) => entry.local_path);
-          const livePaths = new Set([
-            ...snapshot.allLiveMediaPaths,
-            ...currentSpacePendingPaths,
-            ...snapshot.activeMediaWriteLeasePaths,
-            ...listActiveMediaWritePaths(),
-          ]);
-          if (livePaths.size === 0) {
-            await options.fileBackend.purgeAllMedia();
-          } else if (options.fileBackend.purgeUnreferencedMedia !== undefined) {
-            sweptPaths.push(
-              ...(await options.fileBackend.purgeUnreferencedMedia(livePaths)),
-            );
-          } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
-            sweptPaths.push(
-              ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
-            );
-          } else {
-            throw new Error(
-              "Cannot safely recover pending media purge while live media paths exist.",
-            );
-          }
-          if (isMobileSyncInvalidated(startEpoch)) {
-            return;
-          }
-          await options.fileBackend.clearPendingMediaPurge?.();
-          recoveredPendingPurge = true;
-        },
-        { leaseCheckOptions: getActiveMediaWriteLeaseCheckOptions() },
-      );
-    } catch (error) {
-      if (isMobileSyncInvalidated(startEpoch) && store.isClosed?.() === true) {
-        return {
-          recoveredPendingPurge,
-          deletedPaths: [],
-          sweptPaths,
-        };
+  const waitAbortController = new AbortController();
+  const unsubscribeInvalidation = subscribeMobileSyncInvalidation(() => {
+    waitAbortController.abort();
+  });
+  if (isMobileSyncInvalidated(startEpoch)) {
+    waitAbortController.abort();
+  }
+  try {
+    if (pendingPurge) {
+      try {
+        await store.withMediaSweepLock(
+          async (snapshot) => {
+            if (isMobileSyncInvalidated(startEpoch)) {
+              return;
+            }
+            const currentSpacePendingPaths =
+              snapshot.activeSpaceId === null
+                ? []
+                : snapshot.pendingMediaDeleteEntries
+                    .filter(
+                      (entry) =>
+                        entry.space_id === snapshot.activeSpaceId ||
+                        (entry.space_id === null &&
+                          snapshot.allLiveMediaPaths.length > 0),
+                    )
+                    .map((entry) => entry.local_path);
+            const livePaths = new Set([
+              ...snapshot.allLiveMediaPaths,
+              ...currentSpacePendingPaths,
+              ...snapshot.activeMediaWriteLeasePaths,
+              ...listActiveMediaWritePaths(),
+            ]);
+            if (livePaths.size === 0) {
+              await options.fileBackend.purgeAllMedia();
+            } else if (
+              options.fileBackend.purgeUnreferencedMedia !== undefined
+            ) {
+              sweptPaths.push(
+                ...(await options.fileBackend.purgeUnreferencedMedia(
+                  livePaths,
+                )),
+              );
+            } else if (options.fileBackend.sweepLeftoverMedia !== undefined) {
+              sweptPaths.push(
+                ...(await options.fileBackend.sweepLeftoverMedia(livePaths)),
+              );
+            } else {
+              throw new Error(
+                "Cannot safely recover pending media purge while live media paths exist.",
+              );
+            }
+            if (isMobileSyncInvalidated(startEpoch)) {
+              return;
+            }
+            await options.fileBackend.clearPendingMediaPurge?.();
+            recoveredPendingPurge = true;
+          },
+          {
+            leaseCheckOptions: getActiveMediaWriteLeaseCheckOptions(),
+            waitForLock: true,
+            signal: waitAbortController.signal,
+          },
+        );
+      } catch (error) {
+        if (
+          isMobileSyncInvalidated(startEpoch) ||
+          store.isClosed?.() === true ||
+          waitAbortController.signal.aborted
+        ) {
+          return {
+            recoveredPendingPurge,
+            deletedPaths: [],
+            sweptPaths,
+          };
+        }
+        throw error;
       }
-      throw error;
     }
-  }
-  if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
-    return {
-      recoveredPendingPurge,
-      deletedPaths: [],
-      sweptPaths,
-    };
-  }
-  const deletedPaths = await drainPendingMediaDeletes(
-    store,
-    options.fileBackend,
-    {
-      isStillValid: () =>
-        !isMobileSyncInvalidated(startEpoch) && store.isClosed?.() !== true,
-    },
-  );
-  if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
+    if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
+      return {
+        recoveredPendingPurge,
+        deletedPaths: [],
+        sweptPaths,
+      };
+    }
+    const deletedPaths = await drainPendingMediaDeletes(
+      store,
+      options.fileBackend,
+      {
+        isStillValid: () =>
+          !isMobileSyncInvalidated(startEpoch) && store.isClosed?.() !== true,
+        waitForLock: true,
+        signal: waitAbortController.signal,
+      },
+    );
+    if (isMobileSyncInvalidated(startEpoch) || store.isClosed?.() === true) {
+      return {
+        recoveredPendingPurge,
+        deletedPaths,
+        sweptPaths,
+      };
+    }
+    if (
+      !recoveredPendingPurge &&
+      options.fileBackend.sweepLeftoverMedia !== undefined
+    ) {
+      const sweepLeftoverMedia = options.fileBackend.sweepLeftoverMedia;
+      try {
+        await store.withMediaSweepLock(
+          async (snapshot) => {
+            if (isMobileSyncInvalidated(startEpoch)) {
+              return;
+            }
+            const livePaths = new Set([
+              ...snapshot.allLiveMediaPaths,
+              ...snapshot.pendingMediaDeletes,
+              ...snapshot.activeMediaWriteLeasePaths,
+              ...listActiveMediaWritePaths(),
+            ]);
+            sweptPaths.push(...(await sweepLeftoverMedia(livePaths)));
+          },
+          {
+            leaseCheckOptions: getActiveMediaWriteLeaseCheckOptions(),
+            waitForLock: true,
+            signal: waitAbortController.signal,
+          },
+        );
+      } catch (error) {
+        if (
+          isMobileSyncInvalidated(startEpoch) ||
+          store.isClosed?.() === true ||
+          waitAbortController.signal.aborted
+        ) {
+          return {
+            recoveredPendingPurge,
+            deletedPaths,
+            sweptPaths,
+          };
+        }
+        throw error;
+      }
+    }
     return {
       recoveredPendingPurge,
       deletedPaths,
       sweptPaths,
     };
+  } finally {
+    unsubscribeInvalidation();
   }
-  if (
-    !recoveredPendingPurge &&
-    options.fileBackend.sweepLeftoverMedia !== undefined
-  ) {
-    const sweepLeftoverMedia = options.fileBackend.sweepLeftoverMedia;
-    try {
-      await store.withMediaSweepLock(
-        async (snapshot) => {
-          if (isMobileSyncInvalidated(startEpoch)) {
-            return;
-          }
-          const livePaths = new Set([
-            ...snapshot.allLiveMediaPaths,
-            ...snapshot.pendingMediaDeletes,
-            ...snapshot.activeMediaWriteLeasePaths,
-            ...listActiveMediaWritePaths(),
-          ]);
-          sweptPaths.push(...(await sweepLeftoverMedia(livePaths)));
-        },
-        { leaseCheckOptions: getActiveMediaWriteLeaseCheckOptions() },
-      );
-    } catch (error) {
-      if (isMobileSyncInvalidated(startEpoch) && store.isClosed?.() === true) {
-        return {
-          recoveredPendingPurge,
-          deletedPaths,
-          sweptPaths,
-        };
-      }
-      throw error;
-    }
-  }
-  return {
-    recoveredPendingPurge,
-    deletedPaths,
-    sweptPaths,
-  };
 }
 
 export function buildNativeReaderMediaProps(
