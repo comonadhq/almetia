@@ -5790,6 +5790,7 @@ describe("Keep offline", () => {
     expect(byMedia[0]?.byte_size).toBe(media.byteSize);
     const firstSeq = byMedia[0]?.entry_seq ?? 0;
     expect(firstSeq).toBeGreaterThan(0);
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBe(firstSeq);
     store.upsertDocumentMediaCache(
       {
         ...media,
@@ -5799,6 +5800,7 @@ describe("Keep offline", () => {
       },
       { nowIso: "2026-04-12T00:00:03.000Z" },
     );
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBeNull();
     expect(
       store.updateDocumentMediaPath({
         documentId: "b",
@@ -5813,6 +5815,9 @@ describe("Keep offline", () => {
       media.mediaId,
     );
     expect(reQueued[0]?.entry_seq ?? 0).toBeGreaterThan(firstSeq);
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBe(
+      reQueued[0]?.entry_seq ?? null,
+    );
     store.acknowledgeMediaDeletes([
       { localPath: "/cache/map", expectedEntrySeq: firstSeq },
     ]);
@@ -5821,6 +5826,7 @@ describe("Keep offline", () => {
       { localPath: "/cache/map", expectedEntrySeq: reQueued[0]?.entry_seq },
     ]);
     expect(store.listPendingMediaDeletes()).not.toContain("/cache/map");
+    expect(store.getPendingMediaDeleteEntrySeq("/cache/map")).toBeNull();
     expect(
       store.listPendingMediaDeletesForMedia("other-space", media.mediaId),
     ).toEqual([]);

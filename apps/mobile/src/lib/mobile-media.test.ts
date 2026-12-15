@@ -11514,4 +11514,204 @@ try {
     expect(store.listDocumentMedia(DOC_EIO)[0]?.local_path).toBe(durablePath);
     store.close();
   });
+
+  test("[criterion:CACHE-4] older drain never deletes a repaired pending file whose entry_seq advanced while reading corrupt bytes", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r19-stale-drain-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+
+      const validBytes = new Uint8Array([137, 80, 78, 71, 71, 72, 73, 74]);
+      const corruptBytes = new Uint8Array([137, 80, 78, 71, 99, 98, 97, 96]);
+      const validHash = sha256BytesHex(validBytes);
+      const cachePath = `file:///cache/${SPACE_A}/${validHash}.png`;
+      const durableA = `file:///document/${SPACE_A}/${validHash}.png`;
+      const durableB = `file:///document/${SPACE_A}/${validHash}-b.png`;
+      const files = new Map<string, Uint8Array>([
+        [cachePath, new Uint8Array(corruptBytes)],
+      ]);
+
+      const DOC_A = "11111111-1111-4111-8111-111111119201";
+      const DOC_B = "11111111-1111-4111-8111-111111119202";
+      const MEDIA_SHARED = "22222222-2222-4222-8222-222222229201";
+      const nowIso = "2026-12-15T01:10:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 4,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_A,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc A stale drain",
+            author: null,
+            canonicalUrl: "https://example.com/r19-a",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+          {
+            id: DOC_B,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc B repaired cache",
+            author: null,
+            canonicalUrl: "https://example.com/r19-b",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339201",
+            documentId: DOC_A,
+            spaceId: SPACE_A,
+            markdownContent: `Doc A\n\n![Img](almetia-media:${MEDIA_SHARED})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r19-a",
+            capturedAt: nowIso,
+            syncSeq: 3,
+            deletedAt: null,
+          },
+          {
+            id: "33333333-3333-4333-8333-333333339202",
+            documentId: DOC_B,
+            spaceId: SPACE_A,
+            markdownContent: `Doc B\n\n![Img](almetia-media:${MEDIA_SHARED})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r19-b",
+            capturedAt: nowIso,
+            syncSeq: 4,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_A,
+          mediaId: MEDIA_SHARED,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T01:10:01.000Z" },
+      );
+      storeA.updateDocumentMediaPath({
+        documentId: DOC_A,
+        mediaId: MEDIA_SHARED,
+        localPath: durableA,
+        storageRoot: "document",
+        byteSize: validBytes.byteLength,
+        nowIso: "2026-12-15T01:10:02.000Z",
+      });
+
+      const initialSeq =
+        storeA.listPendingMediaDeleteEntries()[0]?.entry_seq ?? 0;
+      expect(initialSeq).toBeGreaterThan(0);
+
+      let interceptedCacheRead = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (!interceptedCacheRead && path === cachePath) {
+            interceptedCacheRead = true;
+            files.set(cachePath, new Uint8Array(validBytes));
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_B,
+                mediaId: MEDIA_SHARED,
+                spaceId: SPACE_A,
+                localPath: cachePath,
+                storageRoot: "cache",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                width: 10,
+                height: 10,
+              },
+              { nowIso: "2026-12-15T01:10:03.000Z" },
+            );
+            files.set(durableB, new Uint8Array(validBytes));
+            storeB.updateDocumentMediaPath({
+              documentId: DOC_B,
+              mediaId: MEDIA_SHARED,
+              localPath: durableB,
+              storageRoot: "document",
+              byteSize: validBytes.byteLength,
+              nowIso: "2026-12-15T01:10:04.000Z",
+            });
+            files.delete(durableB);
+          }
+          return snapshot;
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        sweepLeftoverMedia: async (livePaths) => {
+          const swept: string[] = [];
+          for (const path of Array.from(files.keys())) {
+            if (!livePaths.has(path)) {
+              files.delete(path);
+              swept.push(path);
+            }
+          }
+          return swept;
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const recovered = await recoverMediaStorageOnStartup({
+        getStore: () => storeA,
+        fileBackend: backend,
+      });
+
+      expect(interceptedCacheRead).toBe(true);
+      expect(recovered.deletedPaths).not.toContain(cachePath);
+      expect(recovered.sweptPaths).not.toContain(cachePath);
+      expect(files.has(cachePath)).toBe(true);
+      expect(files.get(cachePath)).toEqual(validBytes);
+      const survivingEntry = storeA
+        .listPendingMediaDeleteEntries()
+        .find((entry) => entry.local_path === cachePath);
+      expect(survivingEntry).toBeDefined();
+      expect(survivingEntry?.entry_seq ?? 0).toBeGreaterThan(initialSeq);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

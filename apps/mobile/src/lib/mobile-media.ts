@@ -501,6 +501,9 @@ export async function drainPendingMediaDeletes(
     if (isStillValid !== undefined && !isStillValid()) {
       return removed;
     }
+    if (store.getPendingMediaDeleteEntrySeq(path) !== entry.entry_seq) {
+      continue;
+    }
     if (store.hasLiveMediaPathReference(path)) {
       acknowledged.push({
         localPath: path,
@@ -671,6 +674,9 @@ export async function drainPendingMediaDeletes(
       continue;
     }
     if (isActiveMediaWritePath(path)) {
+      continue;
+    }
+    if (store.getPendingMediaDeleteEntrySeq(path) !== entry.entry_seq) {
       continue;
     }
     try {

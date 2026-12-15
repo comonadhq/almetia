@@ -834,6 +834,7 @@ export interface LocalSpaceStore {
   ) => void;
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
+  readonly getPendingMediaDeleteEntrySeq: (localPath: string) => number | null;
   readonly listPendingMediaDeletesForMedia: (
     spaceId: string,
     mediaId: string,
@@ -2422,6 +2423,23 @@ export function createLocalSpaceStore(
          order by p.queued_at asc, p.local_path asc`,
       )
       .map((row) => LocalPendingMediaDeleteRowSchema.parse(row));
+  }
+
+  const PendingMediaDeleteEntrySeqRowSchema = z.object({
+    entry_seq: z.number().int().nonnegative(),
+  });
+
+  function getPendingMediaDeleteEntrySeq(localPath: string): number | null {
+    const [row] = driver.all(
+      `select entry_seq
+       from pending_media_deletes
+       where local_path = ?
+       limit 1`,
+      [localPath],
+    );
+    return row === undefined
+      ? null
+      : PendingMediaDeleteEntrySeqRowSchema.parse(row).entry_seq;
   }
 
   function listPendingMediaDeletesForMedia(
@@ -4263,6 +4281,7 @@ export function createLocalSpaceStore(
     },
     listPendingMediaDeletes,
     listPendingMediaDeleteEntries,
+    getPendingMediaDeleteEntrySeq,
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     listHighlights(documentId) {
