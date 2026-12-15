@@ -1,6 +1,7 @@
 import type { MediaStorageRoot } from "@almetia/sqlite-sync";
 import { Directory, File, Paths } from "expo-file-system";
 import {
+  acquireActiveMediaWritePath,
   MOBILE_MEDIA_CACHE_DIR_NAME,
   type MobileMediaFileBackend,
 } from "./mobile-media";
@@ -61,12 +62,13 @@ function sweepDirectoryRecursive(
       sweepDirectoryRecursive(entry, livePaths, swept);
     } else if (entry instanceof File) {
       const uri = entry.uri;
-      if (entry.name.includes(".tmp-") || !livePaths.has(uri)) {
-        try {
-          entry.delete();
-          swept.push(uri);
-        } catch {}
+      if (livePaths.has(uri)) {
+        continue;
       }
+      try {
+        entry.delete();
+        swept.push(uri);
+      } catch {}
     }
   }
 }
@@ -96,7 +98,7 @@ function purgeUnreferencedDirectoryRecursive(
       firstError ??= child.firstError;
     } else if (entry instanceof File) {
       const uri = entry.uri;
-      if (livePaths.has(uri) && !entry.name.includes(".tmp-")) {
+      if (livePaths.has(uri)) {
         hasLiveFiles = true;
         continue;
       }
@@ -190,6 +192,8 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       `${target.name}.tmp-${suffix}`,
     );
     const stagingPath = staging.uri;
+    const releaseStaging = acquireActiveMediaWritePath(stagingPath);
+    const releaseTarget = acquireActiveMediaWritePath(target.uri);
     try {
       await File.downloadFileAsync(url, staging, { idempotent: true });
       if (options?.verifyBytes !== undefined) {
@@ -202,6 +206,9 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     } catch (error) {
       deleteFileQuietly(new File(stagingPath));
       throw error;
+    } finally {
+      releaseTarget();
+      releaseStaging();
     }
   },
   atomicCopyStaging: true,
@@ -237,6 +244,8 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       `${target.name}.tmp-${suffix}`,
     );
     const stagingPath = staging.uri;
+    const releaseStaging = acquireActiveMediaWritePath(stagingPath);
+    const releaseTarget = acquireActiveMediaWritePath(target.uri);
     try {
       await source.copy(staging);
       const copiedBytes = await staging.bytes();
@@ -256,6 +265,9 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     } catch (error) {
       deleteFileQuietly(new File(stagingPath));
       throw error;
+    } finally {
+      releaseTarget();
+      releaseStaging();
     }
   },
   async deleteFileIfExists(path) {

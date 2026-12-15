@@ -7,6 +7,7 @@ import {
   performMobileSpaceSwitch,
 } from "./auth/sign-out";
 import {
+  ensureDocumentMediaCached,
   migratePinnedDocumentMedia,
   recoverMediaStorageOnStartup,
 } from "./mobile-media";
@@ -845,6 +846,224 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect([...files.keys()].filter((key) => key.includes(".tmp-"))).toEqual(
       [],
     );
+    store.close();
+  });
+
+  test("[criterion:CACHE-4] protects in-flight downloaded media from startup recovery before SQLite commit and detects external deletion", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-startup-sweep-race";
+    const docId = "22222222-2222-4222-8222-222222222231";
+    const docIdExternal = "22222222-2222-4222-8222-222222222232";
+    const mediaId = "33333333-3333-4333-8333-333333333341";
+    const mediaIdExternal = "33333333-3333-4333-8333-333333333342";
+    const nowIso = "2026-12-14T12:00:00.000Z";
+    const validBytes = new Uint8Array([5, 6, 7, 8]);
+    const validHash = sha256BytesHex(validBytes);
+    const externalBytes = new Uint8Array([9, 10, 11, 12]);
+    const externalHash = sha256BytesHex(externalBytes);
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Startup Sweep Race Doc",
+          author: null,
+          canonicalUrl: "https://example.com/startup-sweep-1",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: docIdExternal,
+          spaceId,
+          kind: "web",
+          title: "External Sweep Race Doc",
+          author: null,
+          canonicalUrl: "https://example.com/startup-sweep-2",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444461",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-startup-1",
+          capturedAt: nowIso,
+          syncSeq: 3,
+          deletedAt: null,
+        },
+        {
+          id: "44444444-4444-4444-8444-444444444462",
+          documentId: docIdExternal,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaIdExternal})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-startup-2",
+          capturedAt: nowIso,
+          syncSeq: 4,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    const targetPath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "cache",
+    );
+    let sweptPathsDuringDownload: readonly string[] = [];
+    const raceBackend = {
+      ...backend,
+      downloadToPath: async (
+        url: string,
+        path: string,
+        options?: { readonly verifyBytes?: (bytes: Uint8Array) => boolean },
+      ) => {
+        nextDownloadBytes = validBytes;
+        await backend.downloadToPath(url, path, options);
+        const recovered = await recoverMediaStorageOnStartup({
+          getStore: () => store,
+          fileBackend: backend,
+        });
+        sweptPathsDuringDownload = recovered.sweptPaths;
+      },
+    };
+
+    const result = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-1",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docId,
+      mediaSlots: [
+        {
+          id: "slot-1",
+          mediaId,
+          alt: "Pic",
+          anchorOffset: 0,
+          blockId: null,
+          afterBlockIndex: 0,
+          placement: "block",
+        },
+      ],
+      getStore: () => store,
+      fileBackend: raceBackend,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId,
+                url: "https://media.example.com/startup.png",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                width: 100,
+                height: 100,
+                contentHash: validHash,
+                expiresAt: nowIso,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      nowIso,
+    });
+
+    expect(sweptPathsDuringDownload).not.toContain(targetPath);
+    expect(await backend.fileExists(targetPath)).toBe(true);
+    expect(result.kind).toBe("ok");
+    if (result.kind === "ok") {
+      expect(result.cachedCount).toBe(1);
+      expect(result.failedCount).toBe(0);
+    }
+
+    const externalPath = backend.mediaFilePath(
+      spaceId,
+      externalHash,
+      "png",
+      "cache",
+    );
+    const storeWithExternalDelete: typeof store = {
+      ...store,
+      upsertDocumentMediaCache(rawMedia, opts) {
+        files.delete(externalPath);
+        return store.upsertDocumentMediaCache(rawMedia, opts);
+      },
+    };
+    nextDownloadBytes = externalBytes;
+    const externalResult = await ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-1",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docIdExternal,
+      mediaSlots: [
+        {
+          id: "slot-2",
+          mediaId: mediaIdExternal,
+          alt: "Pic",
+          anchorOffset: 0,
+          blockId: null,
+          afterBlockIndex: 0,
+          placement: "block",
+        },
+      ],
+      getStore: () => storeWithExternalDelete,
+      fileBackend: backend,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId: mediaIdExternal,
+                url: "https://media.example.com/external.png",
+                mimeType: "image/png",
+                byteSize: externalBytes.byteLength,
+                width: 100,
+                height: 100,
+                contentHash: externalHash,
+                expiresAt: nowIso,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      nowIso,
+    });
+    expect(externalResult.kind).toBe("ok");
+    if (externalResult.kind === "ok") {
+      expect(externalResult.cachedCount).toBe(0);
+      expect(externalResult.failedCount).toBe(1);
+    }
+    expect(store.listDocumentMedia(docIdExternal)[0]?.local_path).toBeNull();
     store.close();
   });
 });
