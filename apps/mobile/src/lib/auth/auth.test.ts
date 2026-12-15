@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { createClient, type Session } from "@supabase/supabase-js";
 import {
@@ -1626,5 +1629,207 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     expect(store.getVerifiedUserId()).toBeNull();
     expect(await storage.getItem("sb-almetia-auth-token")).toBeNull();
     store.close();
+  });
+
+  test("[criterion:CACHE-5] deleteMobileSpaceDatabase prevents getMobileSpaceStore from opening a second handle before deleteDatabaseSync and completes local wipe", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r33-f4-local-db-"));
+    try {
+      const localDbPath = join(import.meta.dir, "..", "local-db.ts");
+      const signOutPath = join(import.meta.dir, "sign-out.ts");
+      const scriptPath = join(tmpDir, "probe-local-db.ts");
+      writeFileSync(
+        scriptPath,
+        `import { Database } from "bun:sqlite";
+import { existsSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+
+const tmpDir = ${JSON.stringify(tmpDir)};
+let openHandles = 0;
+let openCallCount = 0;
+const kv = new Map<string, string>();
+
+Bun.plugin({
+  name: "expo-sqlite-open-handle-rule",
+  setup(build) {
+    build.module("expo-sqlite", () => ({
+      loader: "object",
+      exports: {
+        openDatabaseSync(name: string) {
+          openCallCount += 1;
+          openHandles += 1;
+          let closed = false;
+          const raw = new Database(join(tmpDir, name));
+          return {
+            execSync(sql: string) {
+              raw.exec(sql);
+            },
+            runSync(sql: string, ...params: unknown[]) {
+              return raw.query(sql).run(...(params as never[]));
+            },
+            getAllSync(sql: string, ...params: unknown[]) {
+              return raw.query(sql).all(...(params as never[]));
+            },
+            withTransactionSync(fn: () => void) {
+              raw.transaction(fn).immediate();
+            },
+            closeSync() {
+              if (closed) return;
+              closed = true;
+              openHandles -= 1;
+              raw.close();
+            },
+          };
+        },
+        deleteDatabaseSync(name: string) {
+          if (openHandles > 0) {
+            throw new Error(\`Cannot delete database \${name} with \${openHandles} open handle(s)\`);
+          }
+          const filePath = join(tmpDir, name);
+          for (const candidate of [filePath, \`\${filePath}-wal\`, \`\${filePath}-shm\`]) {
+            if (existsSync(candidate)) {
+              unlinkSync(candidate);
+            }
+          }
+        },
+      },
+    }));
+    build.module("expo-sqlite/kv-store", () => ({
+      loader: "object",
+      exports: {
+        default: {
+          getAllKeysSync: () => [...kv.keys()],
+          getItemSync: (key: string) => kv.get(key) ?? null,
+          setItemSync: (key: string, value: string) => {
+            kv.set(key, value);
+          },
+          removeItemSync: (key: string) => {
+            kv.delete(key);
+          },
+        },
+      },
+    }));
+  },
+});
+
+const localDb = await import(${JSON.stringify(localDbPath)});
+const signOut = await import(${JSON.stringify(signOutPath)});
+
+const spaceA = "11111111-1111-4111-8111-111111111111";
+const store1 = localDb.getMobileSpaceStore();
+store1.setActiveSpaceOwner(spaceA, "user-r33-f4");
+const dbFile = join(tmpDir, localDb.MOBILE_SQLITE_DB_NAME);
+
+let releaseLock: () => void = () => {};
+const lockEntered = new Promise<void>((resolve) => {
+  void store1.withMediaWriteLock(async () => {
+    resolve();
+    await new Promise<void>((done) => {
+      releaseLock = done;
+    });
+  });
+});
+await lockEntered;
+
+const deleteA = localDb.deleteMobileSpaceDatabase();
+const deleteB = localDb.deleteMobileSpaceDatabase();
+const duringDeleteStore = localDb.getMobileSpaceStore();
+if (duringDeleteStore !== store1) {
+  throw new Error("getMobileSpaceStore opened a replacement handle during delete");
+}
+if (openCallCount !== 1) {
+  throw new Error(\`Expected openCallCount=1 during delete, got \${openCallCount}\`);
+}
+
+releaseLock();
+await Promise.all([deleteA, deleteB]);
+if (openHandles !== 0) {
+  throw new Error(\`Expected 0 open handles after delete, got \${openHandles}\`);
+}
+if (existsSync(dbFile)) {
+  throw new Error("Expected DB file deleted after first delete");
+}
+
+const store2 = localDb.getMobileSpaceStore();
+if (openCallCount !== 2 || openHandles !== 1) {
+  throw new Error(\`Expected fresh second handle, got calls=\${openCallCount} handles=\${openHandles}\`);
+}
+store2.setActiveSpaceOwner(spaceA, "user-r33-f4-2");
+
+let releaseWipeLock: () => void = () => {};
+const wipeLockEntered = new Promise<void>((resolve) => {
+  void store2.withMediaWriteLock(async () => {
+    resolve();
+    await new Promise<void>((done) => {
+      releaseWipeLock = done;
+    });
+  });
+});
+await wipeLockEntered;
+
+let mediaPurged = false;
+let credentialsCleared = false;
+let reopenDuringDeleteCount = 0;
+const wipePromise = signOut.performMobileLocalWipe({
+  getStore: localDb.getOpenMobileSpaceStore,
+  storage: {
+    getItem: async () => "token",
+    setItem: async () => {},
+    removeItem: async () => {},
+    clearAll: async () => {
+      credentialsCleared = true;
+    },
+  },
+  deleteLocalDatabaseFile: async () => {
+    const p = localDb.deleteMobileSpaceDatabase();
+    const reopened = localDb.getMobileSpaceStore();
+    if (reopened === store2) {
+      reopenDuringDeleteCount += 1;
+    }
+    await p;
+  },
+  purgeLocalMedia: async () => {
+    mediaPurged = true;
+  },
+  wipeAppGroup: async () => true,
+});
+
+await new Promise((r) => setTimeout(r, 15));
+releaseWipeLock();
+await wipePromise;
+
+if (!mediaPurged || !credentialsCleared || openHandles !== 0 || existsSync(dbFile) || reopenDuringDeleteCount !== 1) {
+  throw new Error(
+    JSON.stringify({
+      mediaPurged,
+      credentialsCleared,
+      openHandles,
+      dbExists: existsSync(dbFile),
+      reopenDuringDeleteCount,
+      openCallCount,
+    }),
+  );
+}
+console.log("LOCAL_DB_DELETE_OK");
+`,
+      );
+      const proc = Bun.spawnSync(["bun", scriptPath], {
+        cwd: join(import.meta.dir, "..", "..", ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = new TextDecoder().decode(proc.stdout);
+      const stderr = new TextDecoder().decode(proc.stderr);
+      expect({
+        exitCode: proc.exitCode,
+        stdout: stdout.trim(),
+        stderr,
+      }).toEqual({
+        exitCode: 0,
+        stdout: "LOCAL_DB_DELETE_OK",
+        stderr: "",
+      });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
