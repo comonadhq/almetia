@@ -17067,4 +17067,246 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-3] pin_offline returns offlineReady true when five or more durable images each swap once during post-pin verification, and false when one replacement is invalid", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r29-f2-postpin-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const nowIso = "2026-12-15T10:00:00.000Z";
+
+      const runMultiImageSwapCase = async (params: {
+        readonly docId: string;
+        readonly snapId: string;
+        readonly count: number;
+        readonly corruptLastReplacement: boolean;
+        readonly sequentialSwaps?: boolean;
+      }) => {
+        const mediaEntries = Array.from({ length: params.count }, (_, idx) => {
+          const id = `22222222-2222-4222-8222-22222222${String(9100 + params.count * 10 + idx + (params.sequentialSwaps ? 500 : 0)).padStart(4, "0")}`;
+          const oldBytes = new Uint8Array([137, 80, 78, 71, 1, idx + 1, 5, 7]);
+          const altBytes = new Uint8Array([137, 80, 78, 71, 2, idx + 1, 6, 8]);
+          const altDiskBytes =
+            params.corruptLastReplacement && idx === params.count - 1
+              ? new Uint8Array([0, 0, 0, 0, 9, idx + 1, 5, 7])
+              : altBytes;
+          const oldPath = `file:///document/${SPACE_A}/${sha256BytesHex(oldBytes)}.png`;
+          const altPath = `file:///document/${SPACE_A}/${sha256BytesHex(altBytes)}.png`;
+          return { id, oldBytes, altBytes, altDiskBytes, oldPath, altPath };
+        });
+
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 10 + params.count + (params.sequentialSwaps ? 100 : 0),
+          hasMore: false,
+          documents: [
+            {
+              id: params.docId,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: `Doc Multi Swap ${String(params.count)}`,
+              author: null,
+              canonicalUrl: `https://example.com/r29-f2-${params.docId}`,
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 10 + params.count + (params.sequentialSwaps ? 100 : 0),
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: params.snapId,
+              documentId: params.docId,
+              spaceId: SPACE_A,
+              markdownContent: mediaEntries
+                .map((m, idx) => `![Img ${String(idx)}](almetia-media:${m.id})`)
+                .join("\n\n"),
+              extractedWith: "defuddle",
+              contentHash: `snap-${params.snapId}`,
+              capturedAt: nowIso,
+              syncSeq: 10 + params.count + (params.sequentialSwaps ? 100 : 0),
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+
+        const files = new Map<string, Uint8Array>();
+        const entryByOldPath = new Map<
+          string,
+          {
+            readonly index: number;
+            readonly entry: (typeof mediaEntries)[number];
+          }
+        >();
+        for (let idx = 0; idx < mediaEntries.length; idx += 1) {
+          const entry = mediaEntries[idx];
+          if (entry === undefined) continue;
+          storeA.upsertDocumentMediaCache(
+            {
+              documentId: params.docId,
+              mediaId: entry.id,
+              spaceId: SPACE_A,
+              localPath: entry.oldPath,
+              storageRoot: "document",
+              mimeType: "image/png",
+              byteSize: entry.oldBytes.byteLength,
+              width: 10,
+              height: 10,
+            },
+            { nowIso: "2026-12-15T10:00:01.000Z" },
+          );
+          files.set(entry.oldPath, entry.oldBytes);
+          files.set(entry.altPath, entry.altDiskBytes);
+          entryByOldPath.set(entry.oldPath, { index: idx, entry });
+        }
+
+        const swappedIds = new Set<string>();
+        const entryByAltPath = new Map<
+          string,
+          {
+            readonly index: number;
+            readonly entry: (typeof mediaEntries)[number];
+          }
+        >();
+        for (let idx = 0; idx < mediaEntries.length; idx += 1) {
+          const entry = mediaEntries[idx];
+          if (entry !== undefined) {
+            entryByAltPath.set(entry.altPath, { index: idx, entry });
+          }
+        }
+        const commitSwap = (target: (typeof mediaEntries)[number]) => {
+          swappedIds.add(target.id);
+          storeB.upsertDocumentMediaCache(
+            {
+              documentId: params.docId,
+              mediaId: target.id,
+              spaceId: SPACE_A,
+              localPath: target.altPath,
+              storageRoot: "document",
+              mimeType: "image/png",
+              byteSize: target.altBytes.byteLength,
+              width: 10,
+              height: 10,
+            },
+            { nowIso: "2026-12-15T10:00:02.000Z" },
+          );
+          files.delete(target.oldPath);
+        };
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${extension}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const match = entryByOldPath.get(path);
+            if (
+              match !== undefined &&
+              !swappedIds.has(match.entry.id) &&
+              storeA.isDocumentPinnedOffline(params.docId)
+            ) {
+              if (params.sequentialSwaps !== true || match.index === 0) {
+                commitSwap(match.entry);
+                return null;
+              }
+            }
+            const altMatch = entryByAltPath.get(path);
+            if (
+              params.sequentialSwaps === true &&
+              altMatch !== undefined &&
+              storeA.isDocumentPinnedOffline(params.docId)
+            ) {
+              const nextEntry = mediaEntries[altMatch.index + 1];
+              if (nextEntry !== undefined && !swappedIds.has(nextEntry.id)) {
+                commitSwap(nextEntry);
+              }
+            }
+            return files.get(path) ?? null;
+          },
+          downloadToPath: async () => {},
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const res = await applyReading({
+          kind: "pin_offline",
+          documentId: params.docId,
+          sessionUserId: USER_ID,
+          getStore: () => storeA,
+          fileBackend: backend,
+          nowIso: "2026-12-15T10:00:03.000Z",
+        });
+
+        return { res, swappedCount: swappedIds.size };
+      };
+
+      const fiveValid = await runMultiImageSwapCase({
+        docId: "11111111-1111-4111-8111-111111119941",
+        snapId: "33333333-3333-4333-8333-333333339941",
+        count: 5,
+        corruptLastReplacement: false,
+      });
+      expect(fiveValid.swappedCount).toBe(5);
+      expect(fiveValid.res.ok).toBe(true);
+      if (fiveValid.res.ok) {
+        expect(fiveValid.res.value.offlineReady).toBe(true);
+      }
+
+      const fiveSequential = await runMultiImageSwapCase({
+        docId: "11111111-1111-4111-8111-111111119944",
+        snapId: "33333333-3333-4333-8333-333333339944",
+        count: 5,
+        corruptLastReplacement: false,
+        sequentialSwaps: true,
+      });
+      expect(fiveSequential.swappedCount).toBe(5);
+      expect(fiveSequential.res.ok).toBe(true);
+      if (fiveSequential.res.ok) {
+        expect(fiveSequential.res.value.offlineReady).toBe(true);
+      }
+
+      const sevenValid = await runMultiImageSwapCase({
+        docId: "11111111-1111-4111-8111-111111119942",
+        snapId: "33333333-3333-4333-8333-333333339942",
+        count: 7,
+        corruptLastReplacement: false,
+      });
+      expect(sevenValid.swappedCount).toBe(7);
+      expect(sevenValid.res.ok).toBe(true);
+      if (sevenValid.res.ok) {
+        expect(sevenValid.res.value.offlineReady).toBe(true);
+      }
+
+      const fiveOneCorrupt = await runMultiImageSwapCase({
+        docId: "11111111-1111-4111-8111-111111119943",
+        snapId: "33333333-3333-4333-8333-333333339943",
+        count: 5,
+        corruptLastReplacement: true,
+      });
+      expect(fiveOneCorrupt.swappedCount).toBe(5);
+      expect(fiveOneCorrupt.res.ok).toBe(true);
+      if (fiveOneCorrupt.res.ok) {
+        expect(fiveOneCorrupt.res.value.offlineReady).toBe(false);
+      }
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

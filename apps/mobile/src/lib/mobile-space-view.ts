@@ -1196,14 +1196,19 @@ export async function applyReading(
           seenSlotMediaIds.add(id);
           uniqueSlotMediaIds.push(id);
         }
-        let offlineReady = false;
         const verifiedMediaRows = new Map<
           string,
-          { readonly localPath: string; readonly revision: number }
+          {
+            readonly localPath: string;
+            readonly revision: number;
+            readonly mimeType: string;
+            readonly byteSize: number;
+          }
         >();
+        const maxVerifyPasses = Math.max(6, uniqueSlotMediaIds.length + 2);
         for (
           let verifyPass = 0;
-          finalSnapshot !== null && verifyPass < 6;
+          finalSnapshot !== null && verifyPass < maxVerifyPasses;
           verifyPass += 1
         ) {
           const liveSnapshot = store.getLatestSnapshot(change.documentId);
@@ -1211,11 +1216,9 @@ export async function applyReading(
             !isSameSnapshot(liveSnapshot, finalSnapshot) ||
             !store.isDocumentPinnedOffline(change.documentId)
           ) {
-            offlineReady = false;
             break;
           }
           if (uniqueSlotMediaIds.length === 0) {
-            offlineReady = true;
             break;
           }
           const liveMediaById = new Map(
@@ -1239,6 +1242,7 @@ export async function applyReading(
               liveRow.local_path === null ||
               liveRow.storage_root !== "document"
             ) {
+              verifiedMediaRows.delete(id);
               missingOrInvalidRow = true;
               break;
             }
@@ -1246,7 +1250,9 @@ export async function applyReading(
             if (
               prior === undefined ||
               prior.localPath !== liveRow.local_path ||
-              prior.revision !== liveRow.revision
+              prior.revision !== liveRow.revision ||
+              prior.mimeType !== liveRow.mime_type ||
+              prior.byteSize !== liveRow.byte_size
             ) {
               toVerify.push({
                 id,
@@ -1257,12 +1263,7 @@ export async function applyReading(
               });
             }
           }
-          if (missingOrInvalidRow) {
-            offlineReady = false;
-            break;
-          }
-          if (toVerify.length === 0) {
-            offlineReady = true;
+          if (missingOrInvalidRow || toVerify.length === 0) {
             break;
           }
           let allFilesValid = true;
@@ -1275,6 +1276,7 @@ export async function applyReading(
               byteSize: entry.byteSize,
             });
             if (!ok) {
+              verifiedMediaRows.delete(entry.id);
               const currentRow = store
                 .listDocumentMedia(change.documentId)
                 .find((row) => row.media_id.toLowerCase() === entry.id);
@@ -1284,10 +1286,12 @@ export async function applyReading(
                 currentRow.local_path !== null &&
                 currentRow.storage_root === "document" &&
                 (currentRow.local_path !== entry.localPath ||
-                  currentRow.revision !== entry.revision)
+                  currentRow.revision !== entry.revision ||
+                  currentRow.mime_type !== entry.mimeType ||
+                  currentRow.byte_size !== entry.byteSize)
               ) {
                 recheckNextPass = true;
-                break;
+                continue;
               }
               allFilesValid = false;
               break;
@@ -1295,14 +1299,15 @@ export async function applyReading(
             verifiedMediaRows.set(entry.id, {
               localPath: entry.localPath,
               revision: entry.revision,
+              mimeType: entry.mimeType,
+              byteSize: entry.byteSize,
             });
+          }
+          if (!allFilesValid) {
+            break;
           }
           if (recheckNextPass) {
             continue;
-          }
-          if (!allFilesValid) {
-            offlineReady = false;
-            break;
           }
         }
         notifyMobileSpaceViewChange();
@@ -1311,7 +1316,6 @@ export async function applyReading(
           const cacheBreakdown = store.getCacheBreakdown(spaceId);
           let snapshotOfflineReady = false;
           if (
-            offlineReady &&
             finalSnapshot !== null &&
             store.getActiveSpaceId() === spaceId &&
             pinnedDocumentIds.includes(change.documentId) &&
@@ -1336,6 +1340,8 @@ export async function applyReading(
                     liveRow.evicted_at === null &&
                     liveRow.local_path === verified.localPath &&
                     liveRow.revision === verified.revision &&
+                    liveRow.mime_type === verified.mimeType &&
+                    liveRow.byte_size === verified.byteSize &&
                     liveRow.storage_root === "document"
                   );
                 });
