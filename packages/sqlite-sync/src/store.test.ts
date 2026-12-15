@@ -6029,6 +6029,80 @@ describe("Keep offline", () => {
       expect(storeA.getPendingMediaDeleteEntrySeq("/document/lock-1.png")).toBe(
         docSeq,
       );
+
+      const evictedRev = storeA.listDocumentMedia("doc-lock-1")[0]?.revision;
+      expect(evictedRev).toBeDefined();
+      let appliedWrongRev = false;
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/document/stale.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        },
+        {
+          nowIso: "2026-12-15T05:00:06.000Z",
+          expectedRevision: (evictedRev ?? 0) + 99,
+          onlyIfEvicted: true,
+          onApplied: () => {
+            appliedWrongRev = true;
+          },
+        },
+      );
+      expect(appliedWrongRev).toBe(false);
+      expect(storeA.listDocumentMedia("doc-lock-1")[0]?.local_path).toBeNull();
+
+      let appliedRightRev = false;
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/document/repaired.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        },
+        {
+          nowIso: "2026-12-15T05:00:07.000Z",
+          expectedRevision: evictedRev,
+          onlyIfEvicted: true,
+          onApplied: () => {
+            appliedRightRev = true;
+          },
+        },
+      );
+      expect(appliedRightRev).toBe(true);
+      expect(storeA.listDocumentMedia("doc-lock-1")[0]?.local_path).toBe(
+        "/document/repaired.png",
+      );
+
+      let overwroteLive = false;
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: "doc-lock-1",
+          mediaId: "media-lock-1",
+          spaceId,
+          localPath: "/document/clobber.png",
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: 8,
+        },
+        {
+          nowIso: "2026-12-15T05:00:08.000Z",
+          onlyIfEvicted: true,
+          onApplied: () => {
+            overwroteLive = true;
+          },
+        },
+      );
+      expect(overwroteLive).toBe(false);
+      expect(storeA.listDocumentMedia("doc-lock-1")[0]?.local_path).toBe(
+        "/document/repaired.png",
+      );
     } finally {
       storeB.close();
       storeA.close();

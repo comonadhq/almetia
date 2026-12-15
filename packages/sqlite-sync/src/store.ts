@@ -846,6 +846,9 @@ export interface LocalSpaceStore {
     options?: {
       readonly nowIso?: string | undefined;
       readonly pinDocument?: boolean | undefined;
+      readonly expectedRevision?: number | undefined;
+      readonly onlyIfEvicted?: boolean | undefined;
+      readonly onApplied?: () => void;
     },
   ) => SnapshotEvictionReport;
   readonly listDocumentMedia: (
@@ -3188,11 +3191,15 @@ export function createLocalSpaceStore(
     options?: {
       readonly nowIso?: string | undefined;
       readonly pinDocument?: boolean | undefined;
+      readonly expectedRevision?: number | undefined;
+      readonly onlyIfEvicted?: boolean | undefined;
+      readonly onApplied?: () => void;
     },
   ): SnapshotEvictionReport {
     const media = UpsertDocumentMediaCacheInputSchema.parse(rawMedia);
     const accessedAt = options?.nowIso ?? new Date().toISOString();
-    return driver.transaction(() => {
+    let applied = false;
+    const report = driver.transaction(() => {
       const existing = readMediaStorageState(media.documentId, media.mediaId);
       const previousPath =
         existing !== null &&
@@ -3200,6 +3207,31 @@ export function createLocalSpaceStore(
         existing.local_path !== null
           ? existing.local_path
           : null;
+      if (
+        options?.onlyIfEvicted === true &&
+        existing !== null &&
+        previousPath !== null
+      ) {
+        return {
+          evictedDocumentIds: [],
+          evictedMediaPaths: listPendingMediaDeletes(),
+          freedBytes: 0,
+          remainingBytes: readTotalSnapshotBytes(),
+          autoCachePaused: isSnapshotAutoCachePaused(),
+        };
+      }
+      if (
+        options?.expectedRevision !== undefined &&
+        (existing === null || existing.revision !== options.expectedRevision)
+      ) {
+        return {
+          evictedDocumentIds: [],
+          evictedMediaPaths: listPendingMediaDeletes(),
+          freedBytes: 0,
+          remainingBytes: readTotalSnapshotBytes(),
+          autoCachePaused: isSnapshotAutoCachePaused(),
+        };
+      }
       const incomingRoot = media.storageRoot ?? "cache";
       if (incomingRoot !== "document") {
         const existingIsLiveDurable =
@@ -3257,6 +3289,7 @@ export function createLocalSpaceStore(
           media.storageRoot ?? null,
         ],
       );
+      applied = true;
       bumpSiblingMediaPathRevisionsInTx(
         media.localPath,
         media.documentId,
@@ -3287,6 +3320,10 @@ export function createLocalSpaceStore(
         nowIso: accessedAt,
       });
     });
+    if (applied) {
+      options?.onApplied?.();
+    }
+    return report;
   }
 
   function listDocumentMedia(
