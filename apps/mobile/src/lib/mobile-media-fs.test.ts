@@ -24,6 +24,7 @@ let corruptNextCopy = false;
 let nextDownloadBytes: Uint8Array | null = null;
 let onDownloadStart: ((destinationUri: string) => void) | null = null;
 let failReadOncePaths = new Set<string>();
+let falseExistsOncePaths = new Set<string>();
 
 function normalizeUri(parts: readonly (string | { readonly uri: string })[]) {
   const segments = parts.map((part) =>
@@ -111,6 +112,9 @@ class MockFile {
     return new MockDirectory(parentUri(this.uri));
   }
   get exists(): boolean {
+    if (falseExistsOncePaths.delete(this.uri)) {
+      return false;
+    }
     return files.has(this.uri);
   }
   get size(): number {
@@ -207,6 +211,7 @@ describe("@almetia/mobile Expo media file backend", () => {
     nextDownloadBytes = null;
     onDownloadStart = null;
     failReadOncePaths = new Set<string>();
+    falseExistsOncePaths = new Set<string>();
   });
 
   test("[criterion:CACHE-4] awaits async Expo File.copy, File.move, and marker File.write cleanly", async () => {
@@ -1160,6 +1165,109 @@ describe("@almetia/mobile Expo media file backend", () => {
     files.delete(durablePath);
 
     failReadOncePaths.add(cachePath);
+    const recovered = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+
+    expect(recovered.deletedPaths).not.toContain(cachePath);
+    expect(recovered.sweptPaths).not.toContain(cachePath);
+    expect(await backend.fileExists(cachePath)).toBe(true);
+    expect([...((await backend.readFileBytes?.(cachePath)) ?? [])]).toEqual([
+      ...validBytes,
+    ]);
+    expect(store.listPendingMediaDeletes()).toContain(cachePath);
+    store.close();
+  });
+
+  test("[criterion:CACHE-4] preserves a valid pending recovery copy when Expo File.exists transiently returns false during startup recovery", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111182";
+    const docId = "22222222-2222-4222-8222-222222222282";
+    const mediaId = "33333333-3333-4333-8333-333333333382";
+    const nowIso = "2026-12-15T02:00:00.000Z";
+    const validBytes = new Uint8Array([137, 80, 78, 71, 51, 52, 53, 54]);
+    const validHash = sha256BytesHex(validBytes);
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const durablePath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, "user-false-exists");
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "False exists recovery doc",
+          author: null,
+          canonicalUrl: "https://example.com/false-exists",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444482",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-false-exists-1",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    files.set(cachePath, new Uint8Array(validBytes));
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docId,
+        mediaId,
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+        width: 100,
+        height: 100,
+      },
+      { nowIso },
+    );
+    store.updateDocumentMediaPath({
+      documentId: docId,
+      mediaId,
+      localPath: durablePath,
+      storageRoot: "document",
+      byteSize: validBytes.byteLength,
+      nowIso,
+    });
+    files.delete(durablePath);
+
+    falseExistsOncePaths.add(cachePath);
     const recovered = await recoverMediaStorageOnStartup({
       getStore: () => store,
       fileBackend: backend,

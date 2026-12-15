@@ -586,9 +586,9 @@ export async function drainPendingMediaDeletes(
           switch (pendingStatus) {
             case "verified":
             case "read_error":
+            case "missing":
               skipDelete = true;
               break;
-            case "missing":
             case "corrupt":
               verifiedStableSnapshot = true;
               break;
@@ -1313,7 +1313,10 @@ export async function ensureDocumentMediaCached(
                     nowIso,
                   );
                   notifyMobileSpaceViewChange();
-                  if (restoredPath !== documentPath) {
+                  if (
+                    restoredStatus === "corrupt" &&
+                    restoredPath !== documentPath
+                  ) {
                     try {
                       await cleanupUnreferencedMediaCopyInSpace({
                         getStore: options.getStore,
@@ -1450,7 +1453,10 @@ export async function ensureDocumentMediaCached(
                   nowIso,
                 );
                 notifyMobileSpaceViewChange();
-                if (restoredPath !== candidate.local_path) {
+                if (
+                  restoredStatus === "corrupt" &&
+                  restoredPath !== candidate.local_path
+                ) {
                   try {
                     await cleanupUnreferencedMediaCopyInSpace({
                       getStore: options.getStore,
@@ -1649,22 +1655,27 @@ export async function ensureDocumentMediaCached(
           afterClear.local_path === null;
         if (clearedCheckedRow) {
           notifyMobileSpaceViewChange();
-          try {
-            await cleanupUnreferencedMediaCopyInSpace({
-              getStore: options.getStore,
-              fileBackend: options.fileBackend,
-              spaceId: options.spaceId,
-              sessionUserId: options.sessionUserId,
-              path: checkedPath,
-            });
-          } catch {}
-          if (!checkValid()) {
-            return "cancelled";
+          if (verificationStatus === "corrupt") {
+            try {
+              await cleanupUnreferencedMediaCopyInSpace({
+                getStore: options.getStore,
+                fileBackend: options.fileBackend,
+                spaceId: options.spaceId,
+                sessionUserId: options.sessionUserId,
+                path: checkedPath,
+              });
+            } catch {}
+            if (!checkValid()) {
+              return "cancelled";
+            }
           }
           missingLiveIds.add(mediaId);
           return "ok";
         }
-        if (afterClear.local_path !== checkedPath) {
+        if (
+          verificationStatus === "corrupt" &&
+          afterClear.local_path !== checkedPath
+        ) {
           try {
             await cleanupUnreferencedMediaCopyInSpace({
               getStore: options.getStore,
@@ -2266,6 +2277,7 @@ export async function ensureDocumentMediaCached(
                   );
                   notifyMobileSpaceViewChange();
                   if (
+                    storedStatus === "corrupt" &&
                     storedPath !== downloadPath &&
                     storedPath !== durableCopy.path
                   ) {
@@ -2879,17 +2891,19 @@ export async function migratePinnedDocumentMedia(
         nowIso,
       );
       notifyMobileSpaceViewChange();
-      try {
-        await cleanupUnreferencedMediaCopyInSpace({
-          getStore: options.getStore,
-          fileBackend: options.fileBackend,
-          spaceId: options.spaceId,
-          sessionUserId: options.sessionUserId,
-          path: finalBroken.local_path,
-        });
-      } catch {}
-      if (!isStillValid()) {
-        return { kind: "cancelled" };
+      if (finalBrokenStatus === "corrupt") {
+        try {
+          await cleanupUnreferencedMediaCopyInSpace({
+            getStore: options.getStore,
+            fileBackend: options.fileBackend,
+            spaceId: options.spaceId,
+            sessionUserId: options.sessionUserId,
+            path: finalBroken.local_path,
+          });
+        } catch {}
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
       }
     }
     failedMediaIds.push(brokenRow.media_id);
@@ -3063,6 +3077,7 @@ export async function migratePinnedDocumentMedia(
         );
       }
       if (
+        liveNowStatus === "corrupt" &&
         liveNow.local_path !== params.targetPath &&
         liveNow.local_path !== params.sourcePath
       ) {
