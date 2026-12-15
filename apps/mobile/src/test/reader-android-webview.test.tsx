@@ -31,7 +31,11 @@ const {
   resolveWebViewTapAction,
   shouldAllowReaderWebViewNavigation,
 } = await import("../components/reader/reader-webview-html");
-const { ReaderSurface } = await import("../components/reader/ReaderSurface");
+const {
+  ReaderSurface,
+  resolveFallbackProgressFromScrollY,
+  resolveFallbackScrollTargetY,
+} = await import("../components/reader/ReaderSurface");
 
 const MEDIA_BLOCK_UUID = "11111111-1111-4111-8111-111111111111";
 const MEDIA_INLINE_UUID = "22222222-2222-4222-8222-222222222222";
@@ -1748,5 +1752,80 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(blockEl?.getAttribute("data-reader-block-start")).toBe("0");
     expect(blockEl?.getAttribute("data-reader-block-end")).toBe("5");
     dom.window.close();
+  });
+
+  test("RN fallback ReaderSurface encodes and restores UTF-16 passage progress symmetrically without bookmark drift", () => {
+    const shortParagraph = "A short field note.";
+    const longParagraph =
+      "Reading at a different screen width changes how many lines a paragraph occupies. "
+        .repeat(8)
+        .trim();
+    const markdown = [
+      ...Array.from({ length: 150 }, () => shortParagraph),
+      ...Array.from({ length: 28 }, () => longParagraph),
+    ].join("\n\n");
+    const projection = projectMarkdownToReaderText(markdown);
+
+    const blockLayouts = new Map<
+      string,
+      { readonly y: number; readonly height: number }
+    >();
+    let y = 0;
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const height = i < 150 ? 42.6 : 467.75;
+      blockLayouts.set(block.id, { y, height });
+      y += height;
+    }
+    const contentHeight = Math.round(y);
+    const viewportHeight = 667;
+    const lineHeight = 28;
+    const block150 = projection.blocks[150];
+    const block150Layout =
+      block150 !== undefined ? blockLayouts.get(block150.id) : undefined;
+    expect(block150).toBeDefined();
+    expect(block150Layout).toBeDefined();
+    if (block150 === undefined || block150Layout === undefined) return;
+
+    const reported = resolveFallbackProgressFromScrollY({
+      scrollY: block150Layout.y,
+      plainTextLength: projection.plainText.length,
+      blocks: projection.blocks,
+      blockLayouts,
+      contentHeight,
+      viewportHeight,
+      lineHeight,
+    });
+    expect(reported.scrollable).toBe(true);
+    expect(reported.progress).toBeCloseTo(
+      block150.startOffset / projection.plainText.length,
+      3,
+    );
+
+    const restored = resolveFallbackScrollTargetY({
+      offset: Math.round(reported.progress * projection.plainText.length),
+      plainTextLength: projection.plainText.length,
+      blocks: projection.blocks,
+      blockLayouts,
+      contentHeight,
+      viewportHeight,
+      lineHeight,
+    });
+    expect(restored?.exact).toBe(true);
+    expect(Math.abs((restored?.targetY ?? 0) - block150Layout.y)).toBeLessThan(
+      2,
+    );
+
+    const shortResult = resolveFallbackProgressFromScrollY({
+      scrollY: 3,
+      plainTextLength: 5,
+      blocks: projection.blocks.slice(0, 1),
+      blockLayouts,
+      contentHeight: 140,
+      viewportHeight: 667,
+      lineHeight,
+    });
+    expect(shortResult).toEqual({ progress: 0, scrollable: false });
   });
 });
