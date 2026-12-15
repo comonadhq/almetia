@@ -3232,38 +3232,59 @@ export async function migratePinnedDocumentMedia(
   let failureReason = "Failed to copy pinned media.";
 
   const isAlreadyDurableOnDisk = async (mediaId: string): Promise<boolean> => {
-    const liveRow = options
-      .getStore()
-      .listDocumentMedia(options.documentId)
-      .find((entry) => entry.media_id.toLowerCase() === mediaId.toLowerCase());
-    if (
-      liveRow === undefined ||
-      liveRow.evicted_at !== null ||
-      liveRow.local_path === null ||
-      liveRow.storage_root !== "document"
-    ) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const liveRow = options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (entry) => entry.media_id.toLowerCase() === mediaId.toLowerCase(),
+        );
+      if (
+        liveRow === undefined ||
+        liveRow.evicted_at !== null ||
+        liveRow.local_path === null ||
+        liveRow.storage_root !== "document"
+      ) {
+        return false;
+      }
+      const status = await verifyLocalMediaFileStatus({
+        fileBackend: options.fileBackend,
+        localPath: liveRow.local_path,
+        mimeType: liveRow.mime_type,
+        byteSize: liveRow.byte_size,
+      });
+      if (!isStillValid()) {
+        return false;
+      }
+      const afterRow = options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (entry) => entry.media_id.toLowerCase() === mediaId.toLowerCase(),
+        );
+      if (
+        status === "verified" &&
+        afterRow !== undefined &&
+        afterRow.evicted_at === null &&
+        afterRow.local_path === liveRow.local_path &&
+        afterRow.revision === liveRow.revision &&
+        afterRow.storage_root === "document"
+      ) {
+        return true;
+      }
+      if (
+        afterRow !== undefined &&
+        afterRow.evicted_at === null &&
+        afterRow.local_path !== null &&
+        afterRow.storage_root === "document" &&
+        (afterRow.local_path !== liveRow.local_path ||
+          afterRow.revision !== liveRow.revision)
+      ) {
+        continue;
+      }
       return false;
     }
-    const verified = await isVerifiedLocalMediaFile({
-      fileBackend: options.fileBackend,
-      localPath: liveRow.local_path,
-      mimeType: liveRow.mime_type,
-      byteSize: liveRow.byte_size,
-    });
-    if (!verified || !isStillValid()) {
-      return false;
-    }
-    const afterRow = options
-      .getStore()
-      .listDocumentMedia(options.documentId)
-      .find((entry) => entry.media_id.toLowerCase() === mediaId.toLowerCase());
-    return (
-      afterRow !== undefined &&
-      afterRow.evicted_at === null &&
-      afterRow.local_path === liveRow.local_path &&
-      afterRow.revision === liveRow.revision &&
-      afterRow.storage_root === "document"
-    );
+    return false;
   };
 
   for (const evictedRow of evictedRows) {
@@ -3994,15 +4015,80 @@ export async function migratePinnedDocumentMedia(
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
+          const latestAfterVerify = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (entry) =>
+                entry.media_id.toLowerCase() ===
+                brokenRow.media_id.toLowerCase(),
+            );
+          if (
+            latestAfterVerify !== undefined &&
+            latestAfterVerify.evicted_at === null &&
+            latestAfterVerify.local_path !== null &&
+            latestAfterVerify.storage_root !== "document"
+          ) {
+            candidates.push(latestAfterVerify);
+            continue;
+          }
           failedMediaIds.push(brokenRow.media_id);
           failureReason =
             "Durable media reference changed during verification.";
           continue;
         }
-        case "read_error":
+        case "read_error": {
+          const afterErrorRow = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (entry) =>
+                entry.media_id.toLowerCase() ===
+                brokenRow.media_id.toLowerCase(),
+            );
+          if (
+            afterErrorRow !== undefined &&
+            afterErrorRow.evicted_at === null &&
+            afterErrorRow.local_path !== null &&
+            (afterErrorRow.local_path !== finalBroken.local_path ||
+              afterErrorRow.revision !== finalBroken.revision)
+          ) {
+            if (afterErrorRow.storage_root === "document") {
+              if (await isAlreadyDurableOnDisk(brokenRow.media_id)) {
+                if (!isStillValid()) {
+                  return { kind: "cancelled" };
+                }
+                continue;
+              }
+              if (!isStillValid()) {
+                return { kind: "cancelled" };
+              }
+              const postCheckRow = options
+                .getStore()
+                .listDocumentMedia(options.documentId)
+                .find(
+                  (entry) =>
+                    entry.media_id.toLowerCase() ===
+                    brokenRow.media_id.toLowerCase(),
+                );
+              if (
+                postCheckRow !== undefined &&
+                postCheckRow.evicted_at === null &&
+                postCheckRow.local_path !== null &&
+                postCheckRow.storage_root !== "document"
+              ) {
+                candidates.push(postCheckRow);
+                continue;
+              }
+            } else {
+              candidates.push(afterErrorRow);
+              continue;
+            }
+          }
           failedMediaIds.push(brokenRow.media_id);
           failureReason = "Failed to verify durable media file on disk.";
           continue;
+        }
         case "missing":
         case "corrupt":
           break;
@@ -4058,6 +4144,31 @@ export async function migratePinnedDocumentMedia(
           }
         }
       }
+    }
+    if (await isAlreadyDurableOnDisk(brokenRow.media_id)) {
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      continue;
+    }
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
+    const postMarkBrokenRow = options
+      .getStore()
+      .listDocumentMedia(options.documentId)
+      .find(
+        (entry) =>
+          entry.media_id.toLowerCase() === brokenRow.media_id.toLowerCase(),
+      );
+    if (
+      postMarkBrokenRow !== undefined &&
+      postMarkBrokenRow.evicted_at === null &&
+      postMarkBrokenRow.local_path !== null &&
+      postMarkBrokenRow.storage_root !== "document"
+    ) {
+      candidates.push(postMarkBrokenRow);
+      continue;
     }
     failedMediaIds.push(brokenRow.media_id);
     failureReason = "Durable media file is missing on disk.";
