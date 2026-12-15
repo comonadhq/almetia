@@ -14486,4 +14486,132 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] evicted recovery preserves the restored durable row when post-restore verification hits a transient I/O error", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r24-f6-eio-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([137, 80, 78, 71, 31, 33, 35, 37]);
+      const validHash = sha256BytesHex(validBytes);
+      const durablePath = `file:///document/${SPACE_A}/${validHash}.png`;
+      const DOC_EV6 = "11111111-1111-4111-8111-111111119708";
+      const MEDIA_EV6 = "22222222-2222-4222-8222-222222229706";
+      const nowIso = "2026-12-15T06:50:00.000Z";
+
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_EV6,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Ev6",
+            author: null,
+            canonicalUrl: "https://example.com/r24-f6",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339708",
+            documentId: DOC_EV6,
+            spaceId: SPACE_A,
+            markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_EV6})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r24-f6",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      store.upsertDocumentMediaCache(
+        {
+          documentId: DOC_EV6,
+          mediaId: MEDIA_EV6,
+          spaceId: SPACE_A,
+          localPath: durablePath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T06:50:01.000Z" },
+      );
+      store.markDocumentMediaMissingOnDisk(
+        DOC_EV6,
+        [MEDIA_EV6],
+        "2026-12-15T06:50:02.000Z",
+      );
+
+      const files = new Map<string, Uint8Array>([
+        [durablePath, new Uint8Array(validBytes)],
+      ]);
+      let readCount = 0;
+      let injectedPostRestoreIoError = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          if (path === durablePath) {
+            readCount += 1;
+            if (readCount === 2 && !injectedPostRestoreIoError) {
+              injectedPostRestoreIoError = true;
+              throw new Error("EIO: transient post-restore read error");
+            }
+          }
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await migratePinnedDocumentMedia({
+        documentId: DOC_EV6,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => store,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(injectedPostRestoreIoError).toBe(true);
+      expect(result.kind).toBe("storage_error");
+      const finalRow = store.listDocumentMedia(DOC_EV6)[0];
+      expect(finalRow?.local_path).toBe(durablePath);
+      expect(finalRow?.storage_root).toBe("document");
+      expect(finalRow?.evicted_at).toBeNull();
+      expect(files.has(durablePath)).toBe(true);
+      expect(files.get(durablePath)).toEqual(validBytes);
+    } finally {
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

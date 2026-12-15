@@ -3112,46 +3112,24 @@ export async function migratePinnedDocumentMedia(
             },
           },
         );
-        if (await isAlreadyDurableOnDisk(evictedRow.media_id)) {
+        if (restoredRevision !== null) {
+          const postRestoreStatus = await verifyLocalMediaFileStatus({
+            fileBackend: options.fileBackend,
+            localPath: source.localPath,
+            mimeType: source.mimeType,
+            byteSize: source.byteSize,
+          });
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
-          recoveredEvicted = true;
-          if (restoredRevision !== null) {
-            migratedCount += 1;
+          if (postRestoreStatus === "read_error") {
+            failedMediaIds.push(evictedRow.media_id);
+            failureReason =
+              "Failed to verify restored durable media file on disk.";
+            recoveredEvicted = true;
+            break;
           }
-          break;
-        }
-        if (!isStillValid()) {
-          return { kind: "cancelled" };
-        }
-        const postRow = options
-          .getStore()
-          .listDocumentMedia(options.documentId)
-          .find(
-            (entry) =>
-              entry.media_id.toLowerCase() ===
-              evictedRow.media_id.toLowerCase(),
-          );
-        if (
-          restoredRevision !== null &&
-          postRow !== undefined &&
-          postRow.evicted_at === null &&
-          postRow.local_path === source.localPath &&
-          postRow.revision === restoredRevision
-        ) {
-          options.getStore().markDocumentMediaMissingOnDisk(
-            options.documentId,
-            [
-              {
-                mediaId: evictedRow.media_id,
-                expectedLocalPath: source.localPath,
-                expectedRevision: restoredRevision,
-              },
-            ],
-            nowIso,
-          );
-          const clearedRow = options
+          const postRow = options
             .getStore()
             .listDocumentMedia(options.documentId)
             .find(
@@ -3159,10 +3137,77 @@ export async function migratePinnedDocumentMedia(
                 entry.media_id.toLowerCase() ===
                 evictedRow.media_id.toLowerCase(),
             );
+          if (postRestoreStatus === "verified") {
+            if (
+              postRow !== undefined &&
+              postRow.evicted_at === null &&
+              postRow.local_path === source.localPath &&
+              postRow.revision === restoredRevision &&
+              postRow.storage_root === "document"
+            ) {
+              recoveredEvicted = true;
+              migratedCount += 1;
+              break;
+            }
+          }
           if (
-            clearedRow !== undefined &&
-            clearedRow.evicted_at === null &&
-            clearedRow.local_path !== null
+            postRestoreStatus !== "verified" &&
+            postRow !== undefined &&
+            postRow.evicted_at === null &&
+            postRow.local_path === source.localPath &&
+            postRow.revision === restoredRevision
+          ) {
+            options.getStore().markDocumentMediaMissingOnDisk(
+              options.documentId,
+              [
+                {
+                  mediaId: evictedRow.media_id,
+                  expectedLocalPath: source.localPath,
+                  expectedRevision: restoredRevision,
+                },
+              ],
+              nowIso,
+            );
+            const clearedRow = options
+              .getStore()
+              .listDocumentMedia(options.documentId)
+              .find(
+                (entry) =>
+                  entry.media_id.toLowerCase() ===
+                  evictedRow.media_id.toLowerCase(),
+              );
+            if (
+              clearedRow !== undefined &&
+              clearedRow.evicted_at === null &&
+              clearedRow.local_path !== null
+            ) {
+              if (await isAlreadyDurableOnDisk(evictedRow.media_id)) {
+                if (!isStillValid()) {
+                  return { kind: "cancelled" };
+                }
+                recoveredEvicted = true;
+                break;
+              }
+              if (!isStillValid()) {
+                return { kind: "cancelled" };
+              }
+              if (clearedRow.storage_root !== "document") {
+                candidates.push(clearedRow);
+              } else {
+                durableRows.push(clearedRow);
+              }
+              recoveredEvicted = true;
+              break;
+            }
+            if (clearedRow !== undefined) {
+              currentEvictedRevision = clearedRow.revision;
+            }
+            continue;
+          }
+          if (
+            postRow !== undefined &&
+            postRow.evicted_at === null &&
+            postRow.local_path !== null
           ) {
             if (await isAlreadyDurableOnDisk(evictedRow.media_id)) {
               if (!isStillValid()) {
@@ -3174,40 +3219,77 @@ export async function migratePinnedDocumentMedia(
             if (!isStillValid()) {
               return { kind: "cancelled" };
             }
-            if (clearedRow.storage_root !== "document") {
-              candidates.push(clearedRow);
+            if (postRow.storage_root !== "document") {
+              candidates.push(postRow);
             } else {
-              durableRows.push(clearedRow);
+              durableRows.push(postRow);
             }
             recoveredEvicted = true;
             break;
           }
-          if (clearedRow !== undefined) {
-            currentEvictedRevision = clearedRow.revision;
+          if (postRow !== undefined) {
+            currentEvictedRevision = postRow.revision;
           }
-        } else if (
+          continue;
+        }
+        const postRow = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find(
+            (entry) =>
+              entry.media_id.toLowerCase() ===
+              evictedRow.media_id.toLowerCase(),
+          );
+        if (
           postRow !== undefined &&
           postRow.evicted_at === null &&
           postRow.local_path !== null
         ) {
-          if (await isAlreadyDurableOnDisk(evictedRow.media_id)) {
-            if (!isStillValid()) {
-              return { kind: "cancelled" };
-            }
+          if (postRow.storage_root !== "document") {
+            candidates.push(postRow);
             recoveredEvicted = true;
             break;
           }
+          const concurrentStatus = await verifyLocalMediaFileStatus({
+            fileBackend: options.fileBackend,
+            localPath: postRow.local_path,
+            mimeType: postRow.mime_type,
+            byteSize: postRow.byte_size,
+          });
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
-          if (postRow.storage_root !== "document") {
-            candidates.push(postRow);
-          } else {
-            durableRows.push(postRow);
+          if (concurrentStatus === "read_error") {
+            failedMediaIds.push(evictedRow.media_id);
+            failureReason = "Failed to verify durable media file on disk.";
+            recoveredEvicted = true;
+            break;
           }
+          if (concurrentStatus === "verified") {
+            const afterConcurrentCheck = options
+              .getStore()
+              .listDocumentMedia(options.documentId)
+              .find(
+                (entry) =>
+                  entry.media_id.toLowerCase() ===
+                  evictedRow.media_id.toLowerCase(),
+              );
+            if (
+              afterConcurrentCheck !== undefined &&
+              afterConcurrentCheck.evicted_at === null &&
+              afterConcurrentCheck.local_path === postRow.local_path &&
+              afterConcurrentCheck.revision === postRow.revision &&
+              afterConcurrentCheck.storage_root === "document"
+            ) {
+              recoveredEvicted = true;
+              break;
+            }
+          }
+          durableRows.push(postRow);
           recoveredEvicted = true;
           break;
-        } else if (postRow !== undefined) {
+        }
+        if (postRow !== undefined) {
           currentEvictedRevision = postRow.revision;
         }
       } finally {
