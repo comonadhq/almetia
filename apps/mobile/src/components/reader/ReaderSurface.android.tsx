@@ -22,6 +22,7 @@ import {
   MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
   parseReaderWebViewMessage,
   type ReaderSurfaceProps,
+  type ReadWebViewMediaOptions,
   shouldAllowReaderWebViewNavigation,
 } from "./reader-webview-html";
 
@@ -47,22 +48,36 @@ function hashTextKey(input: string): string {
 
 async function defaultReadExpoMediaAsDataUri(
   localPath: string,
+  options?: ReadWebViewMediaOptions,
 ): Promise<string | null> {
+  if (options?.signal?.aborted === true) {
+    return null;
+  }
+  const effectiveMaxBytes = Math.min(
+    MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
+    options?.maxBytes ?? MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
+  );
+  if (effectiveMaxBytes <= 0) {
+    return null;
+  }
   try {
     const { File } = await import("expo-file-system");
+    if (options?.signal?.aborted === true) {
+      return null;
+    }
     const file = new File(localPath);
     if (!file.exists) {
       return null;
     }
     const size = file.size;
-    if (
-      typeof size === "number" &&
-      (size <= 0 || size > MAX_WEBVIEW_MEDIA_DATA_URI_BYTES)
-    ) {
+    if (typeof size === "number" && (size <= 0 || size > effectiveMaxBytes)) {
       return null;
     }
     const bytes = await file.bytes();
-    return encodeBoundedMediaDataUri(bytes, MAX_WEBVIEW_MEDIA_DATA_URI_BYTES);
+    if (options?.signal?.aborted === true) {
+      return null;
+    }
+    return encodeBoundedMediaDataUri(bytes, effectiveMaxBytes);
   } catch {
     return null;
   }
@@ -138,7 +153,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
   );
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const readerFn = readMediaAsDataUri ?? defaultReadExpoMediaAsDataUri;
     const hasCached = media.some(
       (item) =>
@@ -150,13 +165,15 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
       setMediaDataUris((prev) => (prev.size === 0 ? prev : new Map()));
       return undefined;
     }
-    void loadBoundedWebViewMediaDataUris(media, readerFn).then((nextMap) => {
-      if (!cancelled) {
+    void loadBoundedWebViewMediaDataUris(media, readerFn, {
+      signal: controller.signal,
+    }).then((nextMap) => {
+      if (!controller.signal.aborted) {
         setMediaDataUris(nextMap);
       }
     });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [media, mediaCacheKey, readMediaAsDataUri]);
 

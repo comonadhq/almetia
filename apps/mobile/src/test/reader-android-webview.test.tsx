@@ -1613,4 +1613,86 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(decoded.some((msg) => msg.type === "background_tap")).toBe(false);
     dom.window.close();
   });
+
+  test("[criterion:READ-4] enforces media memory budget incrementally with bounded concurrency and stops scheduling reads on cleanup", async () => {
+    setTestPlatformOs("android");
+    const validUri = encodeBoundedMediaDataUri(VALID_PNG_BYTES);
+    expect(validUri).not.toBeNull();
+    if (validUri === null) return;
+
+    const twentySlots = Array.from({ length: 20 }, (_, i) => ({
+      id: `slot-${String(i)}`,
+      mediaId: `media-${String(i)}`,
+      anchorOffset: i * 10,
+      alt: `Image ${String(i)}`,
+      placement: "block" as const,
+      localPath: `file:///cache/img-${String(i)}.png`,
+      width: 200,
+      height: 120,
+      state: "cached" as const,
+    }));
+
+    let tinyBudgetStarts = 0;
+    const tinyResult = await loadBoundedWebViewMediaDataUris(
+      twentySlots,
+      async () => {
+        tinyBudgetStarts += 1;
+        return validUri;
+      },
+      16,
+    );
+    expect(tinyResult.size).toBe(0);
+    expect(tinyBudgetStarts).toBe(0);
+
+    const pendingResolvers: ((val: string | null) => void)[] = [];
+    const oneImagePromise = loadBoundedWebViewMediaDataUris(
+      twentySlots,
+      () =>
+        new Promise<string | null>((resolve) => {
+          pendingResolvers.push(resolve);
+        }),
+      70,
+    );
+    await Promise.resolve();
+    expect(pendingResolvers.length).toBeLessThanOrEqual(2);
+    expect(pendingResolvers.length).toBe(1);
+    pendingResolvers[0]?.(validUri);
+    const oneImageMap = await oneImagePromise;
+    expect(oneImageMap.size).toBe(1);
+    expect(pendingResolvers.length).toBe(1);
+
+    const switchResolvers: ((val: string | null) => void)[] = [];
+    const projection = projectMarkdownToReaderText("Doc body with media.");
+    const { unmount } = render(
+      <ReaderSurface
+        documentKey="doc-media-switch:snap-1"
+        plainText={projection.plainText}
+        blocks={projection.blocks}
+        mediaSlots={projection.media}
+        media={twentySlots}
+        highlights={[]}
+        matches={[]}
+        scrollRequest={null}
+        initialProgress={0}
+        preferences={DEFAULT_READER_PREFERENCES}
+        palette={GEIST_MOBILE_PALETTES.light}
+        onSelectionChange={() => {}}
+        onHighlightAction={() => {}}
+        onScrollProgress={() => {}}
+        readMediaAsDataUri={() =>
+          new Promise<string | null>((resolve) => {
+            switchResolvers.push(resolve);
+          })
+        }
+      />,
+    );
+    await waitFor(() => {
+      expect(switchResolvers.length).toBe(1);
+    });
+    unmount();
+    switchResolvers[0]?.(validUri);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(switchResolvers.length).toBe(1);
+  });
 });

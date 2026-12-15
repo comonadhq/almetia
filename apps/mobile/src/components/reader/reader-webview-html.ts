@@ -24,6 +24,19 @@ import {
 export const MAX_WEBVIEW_MEDIA_DATA_URI_BYTES = 2 * 1024 * 1024;
 export const MAX_WEBVIEW_TOTAL_MEDIA_DATA_URI_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_READER_MAX_CONTENT_WIDTH = 680;
+export const DEFAULT_WEBVIEW_MEDIA_LOAD_CONCURRENCY = 1;
+const MIN_SAFE_WEBVIEW_DATA_URI_CHARS = 38;
+
+export interface ReadWebViewMediaOptions {
+  readonly maxBytes?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface LoadBoundedWebViewMediaOptions {
+  readonly maxTotalBytes?: number | undefined;
+  readonly concurrency?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
 
 const SAFE_NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const SAFE_DATA_IMAGE_URI_RE =
@@ -61,7 +74,11 @@ export interface ReaderSurfaceProps {
   readonly onScrollJumpSettled?:
     ((payload: NativeScrollJumpSettledPayload) => void) | undefined;
   readonly readMediaAsDataUri?:
-    ((localPath: string) => Promise<string | null>) | undefined;
+    | ((
+        localPath: string,
+        options?: ReadWebViewMediaOptions,
+      ) => Promise<string | null>)
+    | undefined;
 }
 
 export type ReaderWebViewTapAction =
@@ -1763,9 +1780,43 @@ export function buildReaderWebViewJumpScript(
 
 export async function loadBoundedWebViewMediaDataUris(
   media: readonly NativeReaderMediaSlotProp[],
-  readMediaAsDataUri: (localPath: string) => Promise<string | null>,
-  maxTotalBytes: number = MAX_WEBVIEW_TOTAL_MEDIA_DATA_URI_BYTES,
+  readMediaAsDataUri: (
+    localPath: string,
+    options?: ReadWebViewMediaOptions,
+  ) => Promise<string | null>,
+  maxTotalBytesOrOptions:
+    | number
+    | LoadBoundedWebViewMediaOptions = MAX_WEBVIEW_TOTAL_MEDIA_DATA_URI_BYTES,
 ): Promise<ReadonlyMap<string, string>> {
+  const maxTotalBytes =
+    typeof maxTotalBytesOrOptions === "number"
+      ? maxTotalBytesOrOptions
+      : (maxTotalBytesOrOptions.maxTotalBytes ??
+        MAX_WEBVIEW_TOTAL_MEDIA_DATA_URI_BYTES);
+  const concurrency =
+    typeof maxTotalBytesOrOptions === "number"
+      ? DEFAULT_WEBVIEW_MEDIA_LOAD_CONCURRENCY
+      : Math.max(
+          1,
+          Math.floor(
+            maxTotalBytesOrOptions.concurrency ??
+              DEFAULT_WEBVIEW_MEDIA_LOAD_CONCURRENCY,
+          ),
+        );
+  const signal =
+    typeof maxTotalBytesOrOptions === "number"
+      ? undefined
+      : maxTotalBytesOrOptions.signal;
+
+  const result = new Map<string, string>();
+  const maxTotalChars = Math.max(0, Math.ceil((maxTotalBytes * 4) / 3));
+  if (
+    maxTotalChars < MIN_SAFE_WEBVIEW_DATA_URI_CHARS ||
+    signal?.aborted === true
+  ) {
+    return result;
+  }
+
   const uniqueCached: {
     readonly mediaId: string;
     readonly localPath: string;
@@ -1783,25 +1834,64 @@ export async function loadBoundedWebViewMediaDataUris(
     seen.add(item.mediaId);
     uniqueCached.push({ mediaId: item.mediaId, localPath: item.localPath });
   }
-  const loaded = await Promise.all(
-    uniqueCached.map(async (entry) => ({
-      mediaId: entry.mediaId,
-      dataUri: await readMediaAsDataUri(entry.localPath),
-    })),
-  );
-  const result = new Map<string, string>();
-  let totalEncodedChars = 0;
-  const maxTotalChars = Math.ceil((maxTotalBytes * 4) / 3);
-  for (const entry of loaded) {
-    if (entry.dataUri === null || !isSafeWebViewDataImageUri(entry.dataUri)) {
-      continue;
-    }
-    if (totalEncodedChars + entry.dataUri.length > maxTotalChars) {
-      continue;
-    }
-    totalEncodedChars += entry.dataUri.length;
-    result.set(entry.mediaId, entry.dataUri);
+  if (uniqueCached.length === 0) {
+    return result;
   }
+
+  let nextIndex = 0;
+  let totalEncodedChars = 0;
+  let budgetExhausted = false;
+
+  const runWorker = async (): Promise<void> => {
+    while (!budgetExhausted && signal?.aborted !== true) {
+      const remainingChars = maxTotalChars - totalEncodedChars;
+      if (remainingChars < MIN_SAFE_WEBVIEW_DATA_URI_CHARS) {
+        budgetExhausted = true;
+        return;
+      }
+      const currentIndex = nextIndex;
+      if (currentIndex >= uniqueCached.length) {
+        return;
+      }
+      nextIndex += 1;
+      const entry = uniqueCached[currentIndex];
+      if (entry === undefined) {
+        return;
+      }
+      const remainingRawBytes = Math.min(
+        MAX_WEBVIEW_MEDIA_DATA_URI_BYTES,
+        Math.max(1, Math.floor((remainingChars * 3) / 4)),
+      );
+      let dataUri: string | null;
+      try {
+        dataUri = await readMediaAsDataUri(entry.localPath, {
+          maxBytes: remainingRawBytes,
+          signal,
+        });
+      } catch {
+        continue;
+      }
+      if (signal?.aborted === true || budgetExhausted) {
+        return;
+      }
+      if (dataUri === null || !isSafeWebViewDataImageUri(dataUri)) {
+        continue;
+      }
+      if (totalEncodedChars + dataUri.length > maxTotalChars) {
+        budgetExhausted = true;
+        return;
+      }
+      totalEncodedChars += dataUri.length;
+      result.set(entry.mediaId, dataUri);
+      if (maxTotalChars - totalEncodedChars < MIN_SAFE_WEBVIEW_DATA_URI_CHARS) {
+        budgetExhausted = true;
+        return;
+      }
+    }
+  };
+
+  const workerCount = Math.min(concurrency, uniqueCached.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   return result;
 }
 
