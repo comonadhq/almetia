@@ -379,6 +379,9 @@ function mapLayoutMetadata(style: unknown): Record<string, string> {
   if (typeof flat.flexShrink === "number") {
     metadata["data-flex-shrink"] = String(flat.flexShrink);
   }
+  if (typeof flat.flexWrap === "string") {
+    metadata["data-flex-wrap"] = flat.flexWrap;
+  }
   return metadata;
 }
 

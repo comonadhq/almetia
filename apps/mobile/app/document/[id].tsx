@@ -1157,6 +1157,7 @@ export default function MobileDocumentReaderScreen() {
 
       {isChromeVisible ? (
         <View
+          testID="reader-toolbar"
           style={[
             styles.toolbar,
             {
@@ -1165,7 +1166,7 @@ export default function MobileDocumentReaderScreen() {
             },
           ]}
         >
-          <View style={styles.toolbarGroup}>
+          <View style={styles.toolbarStatusGroup}>
             <View
               style={[
                 styles.downloadPill,
@@ -1189,7 +1190,10 @@ export default function MobileDocumentReaderScreen() {
             </Text>
           </View>
 
-          <View style={styles.toolbarGroup}>
+          <View
+            testID="reader-toolbar-actions"
+            style={styles.toolbarActionsGroup}
+          >
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Table of contents"
@@ -1596,17 +1600,27 @@ const styles = StyleSheet.create({
   },
   toolbar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderBottomWidth: 1,
-    gap: 8,
+    rowGap: 8,
+    columnGap: 8,
   },
-  toolbarGroup: {
+  toolbarStatusGroup: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    flexShrink: 0,
+  },
+  toolbarActionsGroup: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
   },
   downloadPill: {
     paddingHorizontal: 8,

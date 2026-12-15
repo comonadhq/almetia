@@ -1183,6 +1183,27 @@ await waitFor(() => {
 if (screen.queryByLabelText("Table of contents") === null) {
   throw new Error("Forward scroll hid toolbar instead of keeping scroll and chrome separate");
 }
+const toolbarEl = screen.queryByTestId("reader-toolbar");
+const toolbarActionsEl = screen.queryByTestId("reader-toolbar-actions");
+if (
+  toolbarEl?.getAttribute("data-flex-wrap") !== "wrap" ||
+  toolbarActionsEl?.getAttribute("data-flex-wrap") !== "wrap" ||
+  toolbarActionsEl?.getAttribute("data-flex-shrink") !== "1"
+) {
+  throw new Error("Expanded Reader toolbar does not wrap actions for 390pt portrait phones");
+}
+for (const label of [
+  "Table of contents",
+  "Find in Document",
+  "Reader typography preferences",
+  "Document Highlights",
+  "Open original source",
+  "Archive Document",
+]) {
+  if (screen.queryByLabelText(label) === null) {
+    throw new Error("Missing toolbar action: " + label);
+  }
+}
 
 act(() => {
   wv.sendMessage(
