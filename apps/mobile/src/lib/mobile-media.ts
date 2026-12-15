@@ -1887,29 +1887,34 @@ export async function migratePinnedDocumentMedia(
       });
       if (!switched) {
         if (await isAlreadyDurableOnDisk(row.media_id)) {
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
           continue;
+        }
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
         }
         failedMediaIds.push(row.media_id);
         failureReason = "Media cache reference no longer exists.";
         continue;
       }
+      const switchedRow = options
+        .getStore()
+        .listDocumentMedia(options.documentId)
+        .find(
+          (item) => item.media_id.toLowerCase() === row.media_id.toLowerCase(),
+        );
       const targetExistsAfterSwitch =
         await options.fileBackend.fileExists(targetPath);
       if (!isStillValid()) {
         return { kind: "cancelled" };
       }
       if (!targetExistsAfterSwitch) {
-        const afterSwitchRow = options
-          .getStore()
-          .listDocumentMedia(options.documentId)
-          .find(
-            (item) =>
-              item.media_id.toLowerCase() === row.media_id.toLowerCase(),
-          );
         if (
-          afterSwitchRow !== undefined &&
-          afterSwitchRow.local_path === targetPath &&
-          afterSwitchRow.evicted_at === null
+          switchedRow !== undefined &&
+          switchedRow.local_path === targetPath &&
+          switchedRow.evicted_at === null
         ) {
           options.getStore().markDocumentMediaMissingOnDisk(
             options.documentId,
@@ -1917,11 +1922,22 @@ export async function migratePinnedDocumentMedia(
               {
                 mediaId: row.media_id,
                 expectedLocalPath: targetPath,
-                expectedRevision: afterSwitchRow.revision,
+                expectedRevision: switchedRow.revision,
               },
             ],
             nowIso,
           );
+        }
+        if (await isAlreadyDurableOnDisk(row.media_id)) {
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          targetPathCommitted = true;
+          migratedCount += 1;
+          continue;
+        }
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
         }
         failedMediaIds.push(row.media_id);
         failureReason = "Migrated media file disappeared before commit.";
