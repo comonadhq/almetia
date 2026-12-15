@@ -3163,6 +3163,14 @@ export async function migratePinnedDocumentMedia(
             return { kind: "cancelled" };
           }
         }
+        if (sourceBytes === null) {
+          if (await isAlreadyDurableOnDisk(row.media_id)) {
+            continue;
+          }
+          failedMediaIds.push(row.media_id);
+          failureReason = "Source media file could not be read.";
+          continue;
+        }
         if (!matchesExpectedMediaBytes(sourceBytes, expectedSize, stem)) {
           options.getStore().markDocumentMediaMissingOnDisk(
             options.documentId,

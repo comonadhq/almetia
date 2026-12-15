@@ -25,6 +25,8 @@ let nextDownloadBytes: Uint8Array | null = null;
 let onDownloadStart: ((destinationUri: string) => void) | null = null;
 let failReadOncePaths = new Set<string>();
 let falseExistsOncePaths = new Set<string>();
+let falseExistsRemainingByPath = new Map<string, number>();
+let falseExistsSkipCountByPath = new Map<string, number>();
 
 function normalizeUri(parts: readonly (string | { readonly uri: string })[]) {
   const segments = parts.map((part) =>
@@ -114,6 +116,16 @@ class MockFile {
   get exists(): boolean {
     if (falseExistsOncePaths.delete(this.uri)) {
       return false;
+    }
+    const remaining = falseExistsRemainingByPath.get(this.uri) ?? 0;
+    if (remaining > 0) {
+      const skip = falseExistsSkipCountByPath.get(this.uri) ?? 0;
+      if (skip > 0) {
+        falseExistsSkipCountByPath.set(this.uri, skip - 1);
+      } else {
+        falseExistsRemainingByPath.set(this.uri, remaining - 1);
+        return false;
+      }
     }
     return files.has(this.uri);
   }
@@ -212,6 +224,8 @@ describe("@almetia/mobile Expo media file backend", () => {
     onDownloadStart = null;
     failReadOncePaths = new Set<string>();
     falseExistsOncePaths = new Set<string>();
+    falseExistsRemainingByPath = new Map<string, number>();
+    falseExistsSkipCountByPath = new Map<string, number>();
   });
 
   test("[criterion:CACHE-4] awaits async Expo File.copy, File.move, and marker File.write cleanly", async () => {
@@ -1280,6 +1294,126 @@ describe("@almetia/mobile Expo media file backend", () => {
       ...validBytes,
     ]);
     expect(store.listPendingMediaDeletes()).toContain(cachePath);
+    store.close();
+  });
+
+  test("[criterion:CACHE-4] preserves the live cache source row when pin migration hits two null reads after size check so retry succeeds", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111183";
+    const userId = "user-null-source-reads";
+    const docId = "22222222-2222-4222-8222-222222222283";
+    const mediaId = "33333333-3333-4333-8333-333333333383";
+    const nowIso = "2026-12-15T02:05:00.000Z";
+    const validBytes = new Uint8Array([137, 80, 78, 71, 61, 62, 63, 64]);
+    const validHash = sha256BytesHex(validBytes);
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const durablePath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Null source read retry doc",
+          author: null,
+          canonicalUrl: "https://example.com/null-source-read",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444483",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-null-source-1",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    files.set(cachePath, new Uint8Array(validBytes));
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docId,
+        mediaId,
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+        width: 100,
+        height: 100,
+      },
+      { nowIso },
+    );
+
+    falseExistsSkipCountByPath.set(cachePath, 1);
+    falseExistsRemainingByPath.set(cachePath, 2);
+
+    const firstPin = await migratePinnedDocumentMedia({
+      documentId: docId,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(firstPin.kind).toBe("storage_error");
+    expect(store.listDocumentMedia(docId)[0]?.local_path).toBe(cachePath);
+    expect(store.listDocumentMedia(docId)[0]?.evicted_at).toBeNull();
+
+    const recoveredBeforeRetry = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+    expect(recoveredBeforeRetry.sweptPaths).not.toContain(cachePath);
+    expect(await backend.fileExists(cachePath)).toBe(true);
+
+    const retryPin = await migratePinnedDocumentMedia({
+      documentId: docId,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(retryPin.kind).toBe("ok");
+    if (retryPin.kind === "ok") {
+      expect(retryPin.migratedCount).toBe(1);
+    }
+    expect(store.listDocumentMedia(docId)[0]?.local_path).toBe(durablePath);
+    expect(store.listDocumentMedia(docId)[0]?.storage_root).toBe("document");
+    expect([...((await backend.readFileBytes?.(durablePath)) ?? [])]).toEqual([
+      ...validBytes,
+    ]);
     store.close();
   });
 });
