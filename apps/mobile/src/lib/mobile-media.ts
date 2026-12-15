@@ -962,6 +962,8 @@ export async function ensureDocumentMediaCached(
                 readonly hasOtherOwners: () => boolean;
                 readonly release: () => void;
               } | null = null;
+              let downloadCompleted = false;
+              let downloadPathStoredForDocument = false;
               let mediaCached = false;
               try {
                 lease = await downloadMediaPathShared({
@@ -973,19 +975,8 @@ export async function ensureDocumentMediaCached(
                   isLiveReferenced: () =>
                     options.getStore().hasLiveMediaPathReference(downloadPath),
                 });
+                downloadCompleted = true;
                 if (!(await checkValid())) {
-                  if (lease !== null && !lease.hasOtherOwners()) {
-                    const liveStore = options.getStore();
-                    const stillReferencedInSpace =
-                      liveStore.getActiveSpaceId() === options.spaceId &&
-                      liveStore.getVerifiedUserId() === options.sessionUserId &&
-                      liveStore.hasLiveMediaPathReference(downloadPath);
-                    if (!stillReferencedInSpace) {
-                      await options.fileBackend.deleteFileIfExists(
-                        downloadPath,
-                      );
-                    }
-                  }
                   return { kind: "cancelled" };
                 }
                 let finalRoot: MediaStorageRoot = downloadRoot;
@@ -999,18 +990,6 @@ export async function ensureDocumentMediaCached(
                 ) {
                   const copyFileVerified = options.fileBackend.copyFileVerified;
                   if (copyFileVerified === undefined) {
-                    if (
-                      lease !== null &&
-                      !lease.hasOtherOwners() &&
-                      !options
-                        .getStore()
-                        .hasLiveMediaPathReference(downloadPath)
-                    ) {
-                      await deleteMediaPathQuietly(
-                        options.fileBackend,
-                        downloadPath,
-                      );
-                    }
                     throw new Error(
                       "Durable media copy backend is unavailable.",
                     );
@@ -1083,18 +1062,6 @@ export async function ensureDocumentMediaCached(
                         documentPath,
                       );
                     }
-                    if (
-                      lease !== null &&
-                      !lease.hasOtherOwners() &&
-                      !options
-                        .getStore()
-                        .hasLiveMediaPathReference(downloadPath)
-                    ) {
-                      await deleteMediaPathQuietly(
-                        options.fileBackend,
-                        downloadPath,
-                      );
-                    }
                     return { kind: "cancelled" };
                   }
                   finalRoot = "document";
@@ -1143,23 +1110,34 @@ export async function ensureDocumentMediaCached(
                   notifyMobileSpaceViewChange();
                   mediaCached = false;
                 }
-                const downloadPathStoredForDocument =
+                downloadPathStoredForDocument =
                   mediaCached && storedRow?.local_path === downloadPath;
-                const hasOtherDownloadOwners =
-                  lease !== null
-                    ? lease.hasOtherOwners()
-                    : hasInFlightDownload(options.fileBackend, downloadPath);
-                if (
-                  !downloadPathStoredForDocument &&
-                  !hasOtherDownloadOwners &&
-                  !options.getStore().hasLiveMediaPathReference(downloadPath)
-                ) {
-                  await deleteMediaPathQuietly(
-                    options.fileBackend,
-                    downloadPath,
-                  );
-                }
               } finally {
+                if (downloadCompleted && !downloadPathStoredForDocument) {
+                  try {
+                    const hasOtherDownloadOwners =
+                      lease !== null
+                        ? lease.hasOtherOwners()
+                        : hasInFlightDownload(
+                            options.fileBackend,
+                            downloadPath,
+                          );
+                    if (!hasOtherDownloadOwners) {
+                      const liveStore = options.getStore();
+                      const stillReferencedInSpace =
+                        liveStore.getActiveSpaceId() === options.spaceId &&
+                        liveStore.getVerifiedUserId() ===
+                          options.sessionUserId &&
+                        liveStore.hasLiveMediaPathReference(downloadPath);
+                      if (!stillReferencedInSpace) {
+                        await deleteMediaPathQuietly(
+                          options.fileBackend,
+                          downloadPath,
+                        );
+                      }
+                    }
+                  } catch {}
+                }
                 releaseDocumentPath?.();
                 releaseDownloadPath();
                 lease?.release();
