@@ -740,4 +740,74 @@ describe("Typography visible-block anchoring [criterion:TYPO-ANCHOR-1]", () => {
     });
     expect(restoredUtf16ScrollY).toBe(legacyScrollYAtBlock150);
   });
+
+  test("measures the visible block beneath the sticky dock even when prose top stays positive below viewport top", () => {
+    const paragraphs = Array.from(
+      { length: 40 },
+      (_, idx) =>
+        `Paragraph ${String(idx + 1)} beneath the sticky dock header.`,
+    );
+    const projection = projectMarkdownToReaderText(paragraphs.join("\n\n"));
+
+    const contentTop = 428;
+    const anchorTopY = 140;
+    const viewportHeight = 800;
+    const blockHeight = 44;
+    const scrollY = 420;
+    const contentHeight = projection.blocks.length * blockHeight;
+
+    const prose = document.createElement("div");
+    for (let i = 0; i < projection.blocks.length; i += 1) {
+      const block = projection.blocks[i];
+      if (block === undefined) continue;
+      const el = document.createElement("p");
+      el.setAttribute("data-reader-block-id", block.id);
+      const docTop = contentTop + i * blockHeight;
+      el.getBoundingClientRect = () => makeRect(docTop - scrollY, blockHeight);
+      prose.appendChild(el);
+    }
+
+    const block3 = projection.blocks[3];
+    if (block3 === undefined) throw new Error("Expected block 3");
+    const expectedProgress =
+      Math.round((block3.startOffset / projection.plainText.length) * 10_000) /
+      10_000;
+    expect(expectedProgress).toBeGreaterThan(0);
+
+    const measured = computePassageScrollProgress({
+      contentEl: prose,
+      projection,
+      scrollTop: scrollY - contentTop,
+      scrollY,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(measured).toBe(expectedProgress);
+
+    const restored = computePassageTargetScrollY({
+      contentEl: prose,
+      projection,
+      progress: expectedProgress,
+      progressUnit: "utf16",
+      scrollY,
+      contentTop,
+      contentHeight,
+      viewportHeight,
+      anchorTopY,
+    });
+    expect(restored).toBe(scrollY);
+
+    expect(
+      computePassageScrollProgress({
+        contentEl: prose,
+        projection,
+        scrollTop: -contentTop,
+        scrollY: 0,
+        contentHeight,
+        viewportHeight,
+        anchorTopY,
+      }),
+    ).toBe(0);
+  });
 });

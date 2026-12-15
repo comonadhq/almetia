@@ -702,6 +702,7 @@ export function computePassageScrollProgress(input: {
   readonly contentEl: HTMLElement | null;
   readonly projection: ReaderProjection | null;
   readonly scrollTop: number;
+  readonly scrollY?: number;
   readonly contentHeight: number;
   readonly viewportHeight: number;
   readonly anchorTopY: number;
@@ -713,9 +714,6 @@ export function computePassageScrollProgress(input: {
     scrollable <= 1
   ) {
     return null;
-  }
-  if (input.scrollTop <= 1) {
-    return 0;
   }
   if (input.scrollTop >= scrollable - 2) {
     return 1;
@@ -729,11 +727,21 @@ export function computePassageScrollProgress(input: {
     input.projection === null ||
     input.projection.plainText.length === 0
   ) {
+    if (input.scrollTop <= 1) {
+      return 0;
+    }
     return computeScrollProgress(
       input.scrollTop,
       input.contentHeight,
       input.viewportHeight,
     );
+  }
+  if (
+    input.scrollY !== undefined &&
+    Number.isFinite(input.scrollY) &&
+    input.scrollY <= 1
+  ) {
+    return 0;
   }
   const topOffset = captureTopVisiblePassageOffset(rendered, input.anchorTopY);
   const ratio = Math.min(

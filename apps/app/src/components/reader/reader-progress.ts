@@ -183,6 +183,7 @@ export function syncReadingProgress({
       contentEl: contentRef?.current ?? null,
       projection: projectionRef?.current ?? null,
       scrollTop: geom.scrollTop,
+      scrollY: window.scrollY,
       contentHeight: geom.contentHeight,
       viewportHeight: geom.viewportHeight,
       anchorTopY: resolveAnchorTopY(),
