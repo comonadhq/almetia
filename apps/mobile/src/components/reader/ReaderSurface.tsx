@@ -188,13 +188,43 @@ function isFallbackScrollYMeasured(params: {
   if (safeY <= 1 || safeY >= maxScroll - 2) {
     return true;
   }
+  const firstBlock = params.blocks[0];
+  const firstLayout =
+    firstBlock !== undefined
+      ? params.blockLayouts.get(firstBlock.id)
+      : undefined;
+  if (firstLayout !== undefined && firstLayout.y > safeY + 1) {
+    return true;
+  }
+  const lastBlock = params.blocks[params.blocks.length - 1];
+  const lastLayout =
+    lastBlock !== undefined ? params.blockLayouts.get(lastBlock.id) : undefined;
+  if (
+    lastLayout !== undefined &&
+    lastLayout.y + lastLayout.height <= safeY + 1
+  ) {
+    return true;
+  }
+  let allMeasured = true;
+  let prevMeasured = false;
+  let prevBottom = -Infinity;
   for (const block of params.blocks) {
     const layout = params.blockLayouts.get(block.id);
-    if (layout !== undefined && layout.y + layout.height > safeY + 1) {
+    if (layout === undefined) {
+      allMeasured = false;
+      prevMeasured = false;
+      continue;
+    }
+    if (layout.y <= safeY + 1 && layout.y + layout.height > safeY + 1) {
       return true;
     }
+    if (prevMeasured && prevBottom <= safeY + 1 && layout.y > safeY + 1) {
+      return true;
+    }
+    prevMeasured = true;
+    prevBottom = layout.y + layout.height;
   }
-  return params.blockLayouts.size >= params.blocks.length;
+  return allMeasured;
 }
 
 function FallbackMediaCard({
