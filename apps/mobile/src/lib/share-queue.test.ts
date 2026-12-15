@@ -1634,6 +1634,87 @@ struct ProbeMain {
       fputs("FAIL: settled progress \\(progress) expected \\(expected)\\n", stderr)
       exit(1)
     }
+
+    let paragraphs = (0..<160).map { "Paragraph \\($0) short body text for UIKit reflow stability check." }
+    let mediaText = paragraphs.joined(separator: "\\n\\n")
+    let nsMediaText = mediaText as NSString
+    var starts: [Int] = []
+    for i in 0..<paragraphs.count {
+      let r = nsMediaText.range(of: "Paragraph \\(i) ")
+      starts.append(r.location)
+    }
+    let pngPath = NSTemporaryDirectory() + "almetia-uikit-media-reflow-96x128.png"
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 96, height: 128))
+    let pngData = renderer.image { ctx in
+      UIColor.systemBlue.setFill()
+      ctx.fill(CGRect(x: 0, y: 0, width: 96, height: 128))
+    }.pngData()!
+    try! pngData.write(to: URL(fileURLWithPath: pngPath))
+    defer { try? FileManager.default.removeItem(atPath: pngPath) }
+
+    let mediaView = AlmetiaReaderTextView(appContext: nil)
+    mediaView.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    let missingMedia: [[String: Any]] = (0..<8).map { i in
+      [
+        "id": "slot-\\(i)",
+        "mediaId": "00000000-0000-4000-8000-00000000000\\(i)",
+        "anchorOffset": starts[i],
+        "alt": "Image \\(i)",
+        "placement": "block",
+        "width": 96.0,
+        "height": 128.0,
+        "state": "missing",
+      ]
+    }
+    mediaView.setDocumentKey("doc-uikit-media-reflow:snap-1")
+    mediaView.setPlainText(mediaText)
+    mediaView.setMedia(missingMedia)
+    mediaView.layoutSubviews()
+    mediaView.setScrollRequest(["offset": starts[60], "requestId": 1])
+    mediaView.layoutSubviews()
+    let mapper = ReaderAttachmentOffsetMapper(
+      plainTextLength: nsMediaText.length,
+      attachmentPlainOffsets: (0..<8).map { starts[$0] }
+    )
+    guard let tv = mediaView.subviews.first as? UITextView else {
+      fputs("FAIL: missing UITextView subview\\n", stderr)
+      exit(1)
+    }
+    func paraAtTop() -> Int {
+      let vy = max(0.0, tv.contentOffset.y - tv.textContainerInset.top)
+      let nIdx = tv.layoutManager.characterIndex(
+        for: CGPoint(x: 0.0, y: vy),
+        in: tv.textContainer,
+        fractionOfDistanceBetweenInsertionPoints: nil
+      )
+      let pOff = mapper.nativeOffsetToPlain(min(nIdx, tv.attributedText.length))
+      var found = 0
+      for i in 0..<starts.count {
+        if starts[i] <= pOff { found = i } else { break }
+      }
+      return found
+    }
+    let beforePara = paraAtTop()
+    let cachedMedia: [[String: Any]] = (0..<8).map { i in
+      [
+        "id": "slot-\\(i)",
+        "mediaId": "00000000-0000-4000-8000-00000000000\\(i)",
+        "anchorOffset": starts[i],
+        "alt": "Image \\(i)",
+        "placement": "block",
+        "localPath": "file://\\(pngPath)",
+        "width": 96.0,
+        "height": 128.0,
+        "state": "cached",
+      ]
+    }
+    mediaView.setMedia(cachedMedia)
+    mediaView.layoutSubviews()
+    let afterPara = paraAtTop()
+    if abs(afterPara - beforePara) > 1 || !mediaView.onScrollProgress.events.isEmpty {
+      fputs("FAIL: media reflow drift before=\\(beforePara) after=\\(afterPara) events=\\(mediaView.onScrollProgress.events.count)\\n", stderr)
+      exit(1)
+    }
     print("uikit-deep-jump: passed")
   }
 }

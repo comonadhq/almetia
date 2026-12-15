@@ -369,12 +369,25 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return ReaderBlockStyle(kind: kind, level: level, startOffset: start, endOffset: end)
     }
     if next == blocks { return }
+    let anchor = captureTopVisiblePlainOffset()
+    let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     blocks = next
     scrollRestore.onLayoutAffectingPropChanged()
+    scrollRestore.beginReflow(anchorPlainOffset: anchor)
     renderAttributedText(resetScroll: false)
-    applyPendingScrollRequestIfReady()
-    applyPendingInitialProgressIfReady()
-    applyPendingLegacySavedProgressRebaseIfReady()
+    if let restoredAnchor = scrollRestore.finishReflow() {
+      isRenderingText = true
+      if let ratio = fallbackFraction {
+        restoreVisualScrollFraction(ratio)
+      } else {
+        scrollToPlainOffsetTop(restoredAnchor)
+      }
+      isRenderingText = false
+    } else {
+      applyPendingScrollRequestIfReady()
+      applyPendingInitialProgressIfReady()
+      applyPendingLegacySavedProgressRebaseIfReady()
+    }
   }
 
   func setHighlights(_ rawHighlights: [[String: Any]]) {
@@ -435,12 +448,34 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     let previousMediaIds = media.map(\.mediaId)
     let nextMediaIds = next.map(\.mediaId)
     let switchedEmptyTextDocument = plainText.isEmpty && previousMediaIds != nextMediaIds
+    if switchedEmptyTextDocument {
+      media = next
+      scrollRestore.onMediaChanged(switchedEmptyTextDocument: true)
+      renderAttributedText(resetScroll: true)
+      applyPendingScrollRequestIfReady()
+      applyPendingInitialProgressIfReady()
+      applyPendingLegacySavedProgressRebaseIfReady()
+      return
+    }
+    let anchor = captureTopVisiblePlainOffset()
+    let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     media = next
-    scrollRestore.onMediaChanged(switchedEmptyTextDocument: switchedEmptyTextDocument)
-    renderAttributedText(resetScroll: switchedEmptyTextDocument)
-    applyPendingScrollRequestIfReady()
-    applyPendingInitialProgressIfReady()
-    applyPendingLegacySavedProgressRebaseIfReady()
+    scrollRestore.onMediaChanged(switchedEmptyTextDocument: false)
+    scrollRestore.beginReflow(anchorPlainOffset: anchor)
+    renderAttributedText(resetScroll: false)
+    if let restoredAnchor = scrollRestore.finishReflow() {
+      isRenderingText = true
+      if let ratio = fallbackFraction {
+        restoreVisualScrollFraction(ratio)
+      } else {
+        scrollToPlainOffsetTop(restoredAnchor)
+      }
+      isRenderingText = false
+    } else {
+      applyPendingScrollRequestIfReady()
+      applyPendingInitialProgressIfReady()
+      applyPendingLegacySavedProgressRebaseIfReady()
+    }
   }
 
   func setScrollRequest(_ raw: [String: Any]?) {
@@ -655,6 +690,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     } else {
       applyPendingScrollRequestIfReady()
       applyPendingInitialProgressIfReady()
+      applyPendingLegacySavedProgressRebaseIfReady()
     }
   }
 
