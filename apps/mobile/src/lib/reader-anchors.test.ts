@@ -988,4 +988,50 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       expect(controller.getState().persistedProgress).toBe(0.7);
     }
   });
+
+  test("[criterion:READ-2] reopening Document A invalidates older detached writes so a newer explicit save is never reversed", () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const commits: {
+        readonly documentId: string;
+        readonly progress: number;
+        readonly resolve: () => void;
+        readonly reject: () => void;
+      }[] = [];
+      const controller = createDocumentBoundProgressController({
+        delayMs: 400,
+        onCommit: (commit) => {
+          commits.push({
+            documentId: commit.documentId,
+            progress: commit.progress,
+            resolve: commit.resolve,
+            reject: commit.reject,
+          });
+        },
+      });
+
+      controller.openDocument("doc-a", 0, true);
+      controller.handleUserScroll(0.6, "forward");
+      controller.flushPending();
+      controller.handleUserScroll(0.9, "forward");
+      controller.flushPending();
+
+      controller.openDocument("doc-b", 0.1, true);
+      controller.openDocument("doc-a", 0.6, true);
+      controller.setSavedHere(0.2);
+      expect(commits).toHaveLength(2);
+      expect(commits[1]?.documentId).toBe("doc-a");
+      expect(commits[1]?.progress).toBe(0.2);
+      commits[1]?.resolve();
+
+      if (outcome === "resolve") {
+        commits[0]?.resolve();
+      } else {
+        commits[0]?.reject();
+      }
+
+      expect(commits).toHaveLength(2);
+      expect(controller.getState().persistedProgress).toBe(0.2);
+      expect(controller.getState().savedProgress).toBe(0.2);
+    }
+  });
 });

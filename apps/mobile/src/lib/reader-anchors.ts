@@ -1036,6 +1036,7 @@ export function createDocumentBoundProgressController(options: {
   let lastExplicitError = false;
   let reflowLockDepth = 0;
   let cancelTimer: (() => void) | null = null;
+  const latestGenByDoc = new Map<string, number>();
   const detachedPendingByGen = new Map<
     number,
     {
@@ -1068,7 +1069,8 @@ export function createDocumentBoundProgressController(options: {
     detachedPendingByGen.delete(targetGen);
     if (
       drained.documentId !== targetDocId ||
-      drained.progress === settledProgress
+      drained.progress === settledProgress ||
+      latestGenByDoc.get(targetDocId) !== targetGen
     ) {
       return;
     }
@@ -1221,6 +1223,14 @@ export function createDocumentBoundProgressController(options: {
       clearTimer();
       generation += 1;
       activeDocumentId = documentId;
+      if (documentId !== null) {
+        latestGenByDoc.set(documentId, generation);
+        for (const [genKey, entry] of detachedPendingByGen) {
+          if (entry.documentId === documentId) {
+            detachedPendingByGen.delete(genKey);
+          }
+        }
+      }
       lastExplicitError = false;
       state = createInitialDualProgressState(initialProgress, scrollable);
       notify();
