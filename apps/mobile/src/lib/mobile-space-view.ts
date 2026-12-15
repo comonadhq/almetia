@@ -1288,10 +1288,48 @@ export async function applyReading(
           }
         }
         notifyMobileSpaceViewChange();
-        const summary = store.readSnapshot(() => ({
-          pinnedDocumentIds: store.listPinnedOfflineDocumentIds(spaceId),
-          cacheBreakdown: store.getCacheBreakdown(spaceId),
-        }));
+        const summary = store.readSnapshot(() => {
+          const pinnedDocumentIds = store.listPinnedOfflineDocumentIds(spaceId);
+          const cacheBreakdown = store.getCacheBreakdown(spaceId);
+          let snapshotOfflineReady = false;
+          if (
+            offlineReady &&
+            finalSnapshot !== null &&
+            store.getActiveSpaceId() === spaceId &&
+            pinnedDocumentIds.includes(change.documentId) &&
+            store.getDocumentById(change.documentId) !== null
+          ) {
+            const liveSnapshot = store.getLatestSnapshot(change.documentId);
+            if (isSameSnapshot(liveSnapshot, finalSnapshot)) {
+              if (uniqueSlotMediaIds.length === 0) {
+                snapshotOfflineReady = true;
+              } else {
+                const liveMediaById = new Map(
+                  store
+                    .listDocumentMedia(change.documentId)
+                    .map((row) => [row.media_id.toLowerCase(), row] as const),
+                );
+                snapshotOfflineReady = uniqueSlotMediaIds.every((id) => {
+                  const liveRow = liveMediaById.get(id);
+                  const verified = verifiedMediaRows.get(id);
+                  return (
+                    liveRow !== undefined &&
+                    verified !== undefined &&
+                    liveRow.evicted_at === null &&
+                    liveRow.local_path === verified.localPath &&
+                    liveRow.revision === verified.revision &&
+                    liveRow.storage_root === "document"
+                  );
+                });
+              }
+            }
+          }
+          return {
+            pinnedDocumentIds,
+            cacheBreakdown,
+            offlineReady: snapshotOfflineReady,
+          };
+        });
         return {
           ok: true,
           value: {
@@ -1299,7 +1337,7 @@ export async function applyReading(
             searchPage: null,
             pinnedDocumentIds: summary.pinnedDocumentIds,
             cacheBreakdown: summary.cacheBreakdown,
-            offlineReady,
+            offlineReady: summary.offlineReady,
           },
         };
       } finally {

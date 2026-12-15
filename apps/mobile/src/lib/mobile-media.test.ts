@@ -48,6 +48,7 @@ import {
 import {
   applyReading,
   resetMobileSpaceVerificationState,
+  subscribeMobileSpaceView,
 } from "./mobile-space-view";
 import { syncMobileSpace } from "./mobile-sync";
 import { mapNativeSelection } from "./reader-anchors";
@@ -16760,6 +16761,117 @@ try {
         storeA.close();
         rmSync(tmpDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("[criterion:CACHE-3] pin_offline derives offlineReady inside the same SQLite snapshot as the returned cache summary", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r27-f5-offline-ready-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const DOC_SNAP = "11111111-1111-4111-8111-111111119929";
+    const SNAP_ID = "33333333-3333-4333-8333-333333339929";
+    const nowIso = "2026-12-15T09:20:00.000Z";
+    let unpinnedOnNotify = false;
+    const unsubscribe = subscribeMobileSpaceView(() => {
+      if (unpinnedOnNotify || !storeB.isDocumentPinnedOffline(DOC_SNAP)) {
+        return;
+      }
+      unpinnedOnNotify = true;
+      storeB.unpinDocumentOffline(DOC_SNAP, "2026-12-15T09:20:01.000Z");
+      storeB.applyDelta({
+        cursorXid: 2,
+        cursorSeq: 3,
+        hasMore: false,
+        documents: [],
+        snapshots: [
+          {
+            id: SNAP_ID,
+            documentId: DOC_SNAP,
+            spaceId: SPACE_A,
+            markdownContent: "Text-only snapshot",
+            extractedWith: "defuddle",
+            contentHash: "snap-r27-f5",
+            capturedAt: nowIso,
+            syncSeq: 3,
+            deletedAt: "2026-12-15T09:20:01.000Z",
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+    });
+
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_SNAP,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Snapshot Tombstoned On Notify",
+            author: null,
+            canonicalUrl: "https://example.com/r27-f5",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: SNAP_ID,
+            documentId: DOC_SNAP,
+            spaceId: SPACE_A,
+            markdownContent: "Text-only snapshot",
+            extractedWith: "defuddle",
+            contentHash: "snap-r27-f5",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      const { backend } = createMemoryMediaFs();
+      const res = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_SNAP,
+        sessionUserId: USER_ID,
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(unpinnedOnNotify).toBe(true);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.value.pinnedDocumentIds).toEqual([]);
+        expect(res.value.cacheBreakdown?.totalBytes).toBe(0);
+        expect(res.value.offlineReady).toBe(false);
+      }
+      expect(storeA.getLatestSnapshot(DOC_SNAP)).toBeNull();
+    } finally {
+      unsubscribe();
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
