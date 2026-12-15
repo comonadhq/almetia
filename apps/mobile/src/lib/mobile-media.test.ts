@@ -15155,4 +15155,248 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-4] [criterion:CACHE-5] startup recovery in another process preserves an active migration copy across normal sweep and pending purge", async () => {
+    for (const mode of ["normal_sweep", "pending_purge"] as const) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r25-f3-${mode}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        const validBytes = new Uint8Array([137, 80, 78, 71, 81, 82, 83, 84]);
+        const validHash = sha256BytesHex(validBytes);
+        const cacheDir = join(tmpDir, "cache", SPACE_A);
+        const docDir = join(tmpDir, "document", SPACE_A);
+        mkdirSync(cacheDir, { recursive: true });
+        mkdirSync(docDir, { recursive: true });
+        const cachePath = join(cacheDir, `${validHash}.png`);
+        const durablePath = join(docDir, `${validHash}.png`);
+        const orphanPath = join(docDir, "stale-leftover.png");
+        writeFileSync(cachePath, validBytes);
+        writeFileSync(orphanPath, new Uint8Array([9, 9, 9, 9]));
+
+        const DOC_LEASE = "11111111-1111-4111-8111-111111119805";
+        const MEDIA_LEASE = "22222222-2222-4222-8222-222222229803";
+        const nowIso = "2026-12-15T07:20:00.000Z";
+
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 2,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_LEASE,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc Lease",
+              author: null,
+              canonicalUrl: "https://example.com/r25-f3",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "33333333-3333-4333-8333-333333339805",
+              documentId: DOC_LEASE,
+              spaceId: SPACE_A,
+              markdownContent: `Doc\n\n![Img](almetia-media:${MEDIA_LEASE})`,
+              extractedWith: "defuddle",
+              contentHash: "snap-r25-f3",
+              capturedAt: nowIso,
+              syncSeq: 2,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+
+        storeA.upsertDocumentMediaCache(
+          {
+            documentId: DOC_LEASE,
+            mediaId: MEDIA_LEASE,
+            spaceId: SPACE_A,
+            localPath: cachePath,
+            storageRoot: "cache",
+            mimeType: "image/png",
+            byteSize: validBytes.byteLength,
+            width: 10,
+            height: 10,
+          },
+          { nowIso: "2026-12-15T07:20:01.000Z" },
+        );
+
+        let signalCopyPaused = (): void => {};
+        const copyPaused = new Promise<void>((resolve) => {
+          signalCopyPaused = resolve;
+        });
+        let resumeCopy = (): void => {};
+        const copyGate = new Promise<void>((resolve) => {
+          resumeCopy = resolve;
+        });
+
+        const backendA: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            join(
+              tmpDir,
+              root === "document" ? "document" : "cache",
+              spaceId,
+              `${contentHash}.${extension}`,
+            ),
+          ensureSpaceMediaDir: async (spaceId, root = "cache") => {
+            mkdirSync(
+              join(tmpDir, root === "document" ? "document" : "cache", spaceId),
+              { recursive: true },
+            );
+          },
+          fileExists: async (path) => existsSync(path),
+          getFileSize: async (path) =>
+            existsSync(path) ? statSync(path).size : null,
+          readFileBytes: async (path) =>
+            existsSync(path) ? new Uint8Array(readFileSync(path)) : null,
+          downloadToPath: async () => {},
+          atomicCopyStaging: true,
+          copyFileVerified: async (src, dest) => {
+            const bytes = new Uint8Array(readFileSync(src));
+            mkdirSync(dirname(dest), { recursive: true });
+            writeFileSync(dest, bytes);
+            signalCopyPaused();
+            await copyGate;
+            return { byteSize: bytes.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            if (existsSync(path)) unlinkSync(path);
+          },
+          purgeAllMedia: async () => {},
+        };
+
+        const migrationA = migratePinnedDocumentMedia({
+          documentId: DOC_LEASE,
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          getStore: () => storeA,
+          fileBackend: backendA,
+          nowIso,
+        });
+
+        await copyPaused;
+
+        const sqliteSyncModulePath = join(
+          import.meta.dir,
+          "..",
+          "..",
+          "..",
+          "..",
+          "packages",
+          "sqlite-sync",
+          "src",
+          "index.ts",
+        );
+        const mobileMediaModulePath = join(import.meta.dir, "mobile-media.ts");
+        const childScript = join(tmpDir, "startup-recover.ts");
+        writeFileSync(
+          childScript,
+          `import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { createLocalSpaceStore, openAutoSqlite } from ${JSON.stringify(sqliteSyncModulePath)};
+import { recoverMediaStorageOnStartup } from ${JSON.stringify(mobileMediaModulePath)};
+
+const tmpDir = ${JSON.stringify(tmpDir)};
+const dbPath = ${JSON.stringify(dbPath)};
+const pendingPurge = ${JSON.stringify(mode === "pending_purge")};
+const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+
+function listFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+try {
+  let marker = pendingPurge;
+  const sweep = async (livePaths: ReadonlySet<string>): Promise<readonly string[]> => {
+    const swept: string[] = [];
+    for (const root of ["cache", "document"]) {
+      for (const file of listFiles(join(tmpDir, root))) {
+        if (!livePaths.has(file)) {
+          unlinkSync(file);
+          swept.push(file);
+        }
+      }
+    }
+    return swept;
+  };
+  const backend = {
+    mediaFilePath: (spaceId: string, contentHash: string, extension: string, root = "cache") =>
+      join(tmpDir, root === "document" ? "document" : "cache", spaceId, \`\${contentHash}.\${extension}\`),
+    ensureSpaceMediaDir: async () => {},
+    fileExists: async (path: string) => existsSync(path),
+    getFileSize: async (path: string) => (existsSync(path) ? statSync(path).size : null),
+    readFileBytes: async (path: string) => (existsSync(path) ? new Uint8Array(readFileSync(path)) : null),
+    downloadToPath: async () => {},
+    deleteFileIfExists: async (path: string) => {
+      if (existsSync(path)) unlinkSync(path);
+    },
+    purgeAllMedia: async () => {},
+    hasPendingMediaPurge: async () => marker,
+    clearPendingMediaPurge: async () => {
+      marker = false;
+    },
+    purgeUnreferencedMedia: sweep,
+    sweepLeftoverMedia: sweep,
+  };
+  await recoverMediaStorageOnStartup({
+    getStore: () => store,
+    fileBackend: backend,
+  });
+} finally {
+  store.close();
+}
+`,
+        );
+
+        const childProc = Bun.spawnSync(["bun", childScript], {
+          cwd: join(import.meta.dir, "..", ".."),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        if (childProc.exitCode !== 0) {
+          throw new Error(
+            `Startup recovery process failed: ${new TextDecoder().decode(childProc.stderr)}`,
+          );
+        }
+
+        expect(existsSync(orphanPath)).toBe(false);
+        expect(existsSync(durablePath)).toBe(true);
+
+        resumeCopy();
+        const resultA = await migrationA;
+        expect(resultA.kind).toBe("ok");
+        expect(existsSync(durablePath)).toBe(true);
+        expect(new Uint8Array(readFileSync(durablePath))).toEqual(validBytes);
+        expect(existsSync(cachePath)).toBe(false);
+        const finalRow = storeA.listDocumentMedia(DOC_LEASE)[0];
+        expect(finalRow?.local_path).toBe(durablePath);
+        expect(finalRow?.storage_root).toBe("document");
+      } finally {
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

@@ -192,10 +192,13 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       target.parentDirectory,
       `${target.name}.tmp-${suffix}`,
     );
+    const acquireWrite =
+      options?.acquireWritePath ?? acquireActiveMediaWritePath;
     const stagingPath = staging.uri;
-    const releaseStaging = acquireActiveMediaWritePath(stagingPath);
-    const releaseTarget = acquireActiveMediaWritePath(target.uri);
+    const releaseStaging = acquireWrite(stagingPath);
+    let releaseTarget: (() => void) | null = null;
     try {
+      releaseTarget = acquireWrite(target.uri);
       await File.downloadFileAsync(url, staging, { idempotent: true });
       if (options?.verifyBytes !== undefined) {
         const stagedBytes = await staging.bytes();
@@ -208,7 +211,7 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       deleteFileQuietly(new File(stagingPath));
       throw error;
     } finally {
-      releaseTarget();
+      releaseTarget?.();
       releaseStaging();
     }
   },
@@ -244,10 +247,13 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       target.parentDirectory,
       `${target.name}.tmp-${suffix}`,
     );
+    const acquireWrite =
+      options?.acquireWritePath ?? acquireActiveMediaWritePath;
     const stagingPath = staging.uri;
-    const releaseStaging = acquireActiveMediaWritePath(stagingPath);
-    const releaseTarget = acquireActiveMediaWritePath(target.uri);
+    const releaseStaging = acquireWrite(stagingPath);
+    let releaseTarget: (() => void) | null = null;
     try {
+      releaseTarget = acquireWrite(target.uri);
       await source.copy(staging);
       const copiedBytes = await staging.bytes();
       if (copiedBytes.byteLength !== sourceBytes.byteLength) {
@@ -267,7 +273,7 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
       deleteFileQuietly(new File(stagingPath));
       throw error;
     } finally {
-      releaseTarget();
+      releaseTarget?.();
       releaseStaging();
     }
   },

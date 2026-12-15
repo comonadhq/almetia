@@ -755,6 +755,23 @@ export type MediaDeleteAcknowledgement =
       readonly onlyIfLive?: boolean | undefined;
     };
 
+export interface AcquireMediaWriteLeaseInput {
+  readonly leaseId: string;
+  readonly localPath: string;
+  readonly ownerPid?: number | null | undefined;
+  readonly ownerInstanceId?: string | undefined;
+  readonly nowIso?: string | undefined;
+}
+
+export interface ActiveMediaWriteLeaseCheckOptions {
+  readonly currentOwnerInstanceId?: string | undefined;
+  readonly liveLocalLeaseIds?: ReadonlySet<string> | undefined;
+  readonly excludeLeaseIds?: ReadonlySet<string> | undefined;
+  readonly isPidAlive?: ((pid: number) => boolean) | undefined;
+  readonly nowIso?: string | undefined;
+  readonly unknownPidTtlMs?: number | undefined;
+}
+
 export interface LocalMediaWriteLockTx {
   readonly getActiveSpaceId: () => string | null;
   readonly getVerifiedUserId: () => string | null;
@@ -762,6 +779,13 @@ export interface LocalMediaWriteLockTx {
     localPath: string,
   ) => MediaPathDeleteGuardState;
   readonly getMediaPathCommitSeq: (localPath: string) => number;
+  readonly hasActiveMediaWriteLease: (
+    localPath: string,
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => boolean;
+  readonly listActiveMediaWriteLeasePaths: (
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => readonly string[];
   readonly listAllLiveMediaPaths: () => readonly string[];
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
@@ -821,6 +845,7 @@ export interface LocalSpaceStore {
   readonly updateDocumentMediaPath: (
     input: UpdateDocumentMediaPathInput,
     options?: {
+      readonly releaseLeaseId?: string | null | undefined;
       readonly onQueuedPendingDelete?: (entry: {
         readonly localPath: string;
         readonly entrySeq: number;
@@ -850,6 +875,7 @@ export interface LocalSpaceStore {
       readonly expectedRevision?: number | undefined;
       readonly onlyIfEvicted?: boolean | undefined;
       readonly allowReplaceLiveRevision?: number | undefined;
+      readonly releaseLeaseId?: string | null | undefined;
       readonly onApplied?: (appliedRevision: number) => void;
     },
   ) => SnapshotEvictionReport;
@@ -888,6 +914,15 @@ export interface LocalSpaceStore {
     localPath: string,
   ) => MediaPathDeleteGuardState;
   readonly getMediaPathCommitSeq: (localPath: string) => number;
+  readonly acquireMediaWriteLease: (input: AcquireMediaWriteLeaseInput) => void;
+  readonly releaseMediaWriteLease: (leaseId: string) => void;
+  readonly hasActiveMediaWriteLease: (
+    localPath: string,
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => boolean;
+  readonly listActiveMediaWriteLeasePaths: (
+    options?: ActiveMediaWriteLeaseCheckOptions,
+  ) => readonly string[];
   readonly listPendingMediaDeletesForMedia: (
     spaceId: string,
     mediaId: string,
@@ -2520,6 +2555,172 @@ export function createLocalSpaceStore(
     commit_seq: z.number().int().nonnegative(),
   });
 
+  const MediaWriteLeaseRowSchema = z.object({
+    lease_id: z.string().min(1),
+    local_path: z.string().min(1),
+    owner_pid: z.number().int().nullable(),
+    owner_instance_id: z.string(),
+    acquired_at: z.string(),
+  });
+
+  const DEFAULT_UNKNOWN_PID_LEASE_TTL_MS = 5 * 60 * 1000;
+
+  function defaultIsPidAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return false;
+    }
+    if (typeof process === "undefined" || typeof process.kill !== "function") {
+      return false;
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (
+        typeof error === "object" &&
+        error !== null &&
+        Reflect.get(error, "code") === "EPERM"
+      );
+    }
+  }
+
+  function isMediaWriteLeaseRowAlive(
+    row: z.infer<typeof MediaWriteLeaseRowSchema>,
+    checkOptions?: ActiveMediaWriteLeaseCheckOptions,
+  ): boolean {
+    if (
+      checkOptions?.currentOwnerInstanceId !== undefined &&
+      row.owner_instance_id === checkOptions.currentOwnerInstanceId
+    ) {
+      if (checkOptions.liveLocalLeaseIds !== undefined) {
+        return checkOptions.liveLocalLeaseIds.has(row.lease_id);
+      }
+      return true;
+    }
+    if (row.owner_pid !== null) {
+      if (
+        checkOptions?.isPidAlive !== undefined ||
+        (typeof process !== "undefined" && typeof process.kill === "function")
+      ) {
+        const checkPid = checkOptions?.isPidAlive ?? defaultIsPidAlive;
+        return checkPid(row.owner_pid);
+      }
+    }
+    const nowMs = Date.parse(checkOptions?.nowIso ?? new Date().toISOString());
+    const acquiredMs = Date.parse(row.acquired_at);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(acquiredMs)) {
+      return false;
+    }
+    const ttlMs =
+      checkOptions?.unknownPidTtlMs ?? DEFAULT_UNKNOWN_PID_LEASE_TTL_MS;
+    return nowMs - acquiredMs <= ttlMs;
+  }
+
+  function acquireMediaWriteLease(input: AcquireMediaWriteLeaseInput): void {
+    const acquiredAt = input.nowIso ?? new Date().toISOString();
+    const ownerPid =
+      input.ownerPid !== undefined
+        ? input.ownerPid
+        : typeof process !== "undefined" && typeof process.pid === "number"
+          ? process.pid
+          : null;
+    const ownerInstanceId = input.ownerInstanceId ?? "";
+    driver.transaction(() => {
+      driver.run(
+        `insert into media_write_leases (
+           lease_id, local_path, owner_pid, owner_instance_id, acquired_at
+         ) values (?, ?, ?, ?, ?)
+         on conflict(lease_id) do update set
+           local_path = excluded.local_path,
+           owner_pid = excluded.owner_pid,
+           owner_instance_id = excluded.owner_instance_id,
+           acquired_at = excluded.acquired_at`,
+        [input.leaseId, input.localPath, ownerPid, ownerInstanceId, acquiredAt],
+      );
+    });
+  }
+
+  function releaseMediaWriteLease(leaseId: string): void {
+    driver.transaction(() => {
+      driver.run("delete from media_write_leases where lease_id = ?", [
+        leaseId,
+      ]);
+    });
+  }
+
+  function evaluateActiveMediaWriteLeases(
+    rows: readonly z.infer<typeof MediaWriteLeaseRowSchema>[],
+    checkOptions: ActiveMediaWriteLeaseCheckOptions | undefined,
+    pruneStaleInTx: boolean,
+  ): readonly string[] {
+    const staleIds: string[] = [];
+    const activePaths = new Set<string>();
+    for (const row of rows) {
+      if (checkOptions?.excludeLeaseIds?.has(row.lease_id) === true) {
+        continue;
+      }
+      if (isMediaWriteLeaseRowAlive(row, checkOptions)) {
+        activePaths.add(row.local_path);
+      } else {
+        staleIds.push(row.lease_id);
+      }
+    }
+    if (pruneStaleInTx && staleIds.length > 0) {
+      internalTxAccessDepth += 1;
+      try {
+        for (const leaseId of staleIds) {
+          driver.run("delete from media_write_leases where lease_id = ?", [
+            leaseId,
+          ]);
+        }
+      } finally {
+        internalTxAccessDepth -= 1;
+      }
+    }
+    return [...activePaths];
+  }
+
+  function readMediaWriteLeaseRows(
+    localPath?: string,
+  ): readonly z.infer<typeof MediaWriteLeaseRowSchema>[] {
+    const rawRows =
+      localPath !== undefined
+        ? driver.all(
+            `select lease_id, local_path, owner_pid, owner_instance_id, acquired_at
+             from media_write_leases
+             where local_path = ?`,
+            [localPath],
+          )
+        : driver.all(
+            `select lease_id, local_path, owner_pid, owner_instance_id, acquired_at
+             from media_write_leases`,
+          );
+    return rawRows.map((row) => MediaWriteLeaseRowSchema.parse(row));
+  }
+
+  function hasActiveMediaWriteLease(
+    localPath: string,
+    checkOptions?: ActiveMediaWriteLeaseCheckOptions,
+  ): boolean {
+    return (
+      evaluateActiveMediaWriteLeases(
+        readMediaWriteLeaseRows(localPath),
+        checkOptions,
+        false,
+      ).length > 0
+    );
+  }
+
+  function listActiveMediaWriteLeasePaths(
+    checkOptions?: ActiveMediaWriteLeaseCheckOptions,
+  ): readonly string[] {
+    return evaluateActiveMediaWriteLeases(
+      readMediaWriteLeaseRows(),
+      checkOptions,
+      false,
+    );
+  }
+
   function getMediaPathCommitSeq(localPath: string): number {
     const [row] = driver.all(
       `select commit_seq
@@ -2713,6 +2914,22 @@ export function createLocalSpaceStore(
           getVerifiedUserId,
           getMediaPathDeleteGuardState,
           getMediaPathCommitSeq,
+          hasActiveMediaWriteLease(localPath, checkOptions) {
+            return (
+              evaluateActiveMediaWriteLeases(
+                readMediaWriteLeaseRows(localPath),
+                checkOptions,
+                true,
+              ).length > 0
+            );
+          },
+          listActiveMediaWriteLeasePaths(checkOptions) {
+            return evaluateActiveMediaWriteLeases(
+              readMediaWriteLeaseRows(),
+              checkOptions,
+              true,
+            );
+          },
           listAllLiveMediaPaths,
           listPendingMediaDeletes,
           listPendingMediaDeleteEntries,
@@ -3132,6 +3349,7 @@ export function createLocalSpaceStore(
   function updateDocumentMediaPath(
     input: UpdateDocumentMediaPathInput,
     options?: {
+      readonly releaseLeaseId?: string | null | undefined;
       readonly onQueuedPendingDelete?: (entry: {
         readonly localPath: string;
         readonly entrySeq: number;
@@ -3193,6 +3411,14 @@ export function createLocalSpaceStore(
         media.mediaId,
       );
       bumpMediaPathCommitSeqInTx(media.localPath);
+      if (
+        options?.releaseLeaseId !== undefined &&
+        options.releaseLeaseId !== null
+      ) {
+        driver.run("delete from media_write_leases where lease_id = ?", [
+          options.releaseLeaseId,
+        ]);
+      }
       const queuedSeq = reconcileMediaPathsInTx(
         previous,
         media.localPath,
@@ -3232,6 +3458,7 @@ export function createLocalSpaceStore(
       readonly expectedRevision?: number | undefined;
       readonly onlyIfEvicted?: boolean | undefined;
       readonly allowReplaceLiveRevision?: number | undefined;
+      readonly releaseLeaseId?: string | null | undefined;
       readonly onApplied?: (appliedRevision: number) => void;
     },
   ): SnapshotEvictionReport {
@@ -3337,6 +3564,14 @@ export function createLocalSpaceStore(
         media.mediaId,
       );
       bumpMediaPathCommitSeqInTx(media.localPath);
+      if (
+        options?.releaseLeaseId !== undefined &&
+        options.releaseLeaseId !== null
+      ) {
+        driver.run("delete from media_write_leases where lease_id = ?", [
+          options.releaseLeaseId,
+        ]);
+      }
       reconcileMediaPathsInTx(
         previousPath,
         media.localPath,
@@ -4616,6 +4851,10 @@ export function createLocalSpaceStore(
     getPendingMediaDeleteEntrySeq,
     getMediaPathDeleteGuardState,
     getMediaPathCommitSeq,
+    acquireMediaWriteLease,
+    releaseMediaWriteLease,
+    hasActiveMediaWriteLease,
+    listActiveMediaWriteLeasePaths,
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     withMediaWriteLock,
@@ -5848,6 +6087,7 @@ export function createLocalSpaceStore(
         driver.run("delete from document_media_cache");
         driver.run("delete from pending_media_deletes");
         driver.run("delete from media_path_commits");
+        driver.run("delete from media_write_leases");
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");

@@ -29,6 +29,7 @@ export const MOBILE_MEDIA_CACHE_DIR_NAME = "almetia-media";
 
 interface InFlightMediaDownload {
   readonly promise: Promise<boolean>;
+  readonly ownerLeaseIds: Set<string>;
   owners: number;
 }
 
@@ -53,21 +54,76 @@ const pendingCleanupActiveMediaPaths = new Map<
   CleanupUnreferencedMediaMode
 >();
 const pendingPinDocuments = new Map<string, number>();
+const liveLocalMediaWriteLeaseIds = new Set<string>();
+const MEDIA_WRITE_LEASE_OWNER_INSTANCE_ID = `${
+  typeof process !== "undefined" && typeof process.pid === "number"
+    ? process.pid
+    : "rn"
+}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+let nextMediaWriteLeaseSeq = 0;
+
+function createMediaWriteLeaseId(): string {
+  nextMediaWriteLeaseSeq += 1;
+  return `${MEDIA_WRITE_LEASE_OWNER_INSTANCE_ID}:${nextMediaWriteLeaseSeq}`;
+}
+
+function getActiveMediaWriteLeaseCheckOptions(
+  excludeLeaseIds?: ReadonlySet<string>,
+) {
+  return {
+    currentOwnerInstanceId: MEDIA_WRITE_LEASE_OWNER_INSTANCE_ID,
+    liveLocalLeaseIds: liveLocalMediaWriteLeaseIds,
+    ...(excludeLeaseIds !== undefined ? { excludeLeaseIds } : {}),
+  };
+}
 
 interface ActiveMediaWriteHandle {
+  readonly leaseId: string | null;
+  readonly markSqlLeaseReleased: () => void;
   readonly release: (options?: {
     readonly cleanupMode?: CleanupUnreferencedMediaMode | null;
     readonly pathWasCommitted?: boolean;
   }) => CleanupUnreferencedMediaMode | null;
 }
 
-function acquireActiveMediaWriteHandle(path: string): ActiveMediaWriteHandle {
+function acquireActiveMediaWriteHandle(
+  path: string,
+  store?: LocalSpaceStore,
+): ActiveMediaWriteHandle {
+  let leaseId: string | null = null;
+  if (store !== undefined) {
+    const candidateLeaseId = createMediaWriteLeaseId();
+    store.acquireMediaWriteLease({
+      leaseId: candidateLeaseId,
+      localPath: path,
+      ownerInstanceId: MEDIA_WRITE_LEASE_OWNER_INSTANCE_ID,
+    });
+    leaseId = candidateLeaseId;
+    liveLocalMediaWriteLeaseIds.add(candidateLeaseId);
+  }
   activeMediaWritePaths.set(path, (activeMediaWritePaths.get(path) ?? 0) + 1);
+  let sqlLeaseReleased = leaseId === null;
   let released = false;
   return {
+    leaseId,
+    markSqlLeaseReleased() {
+      if (leaseId !== null) {
+        liveLocalMediaWriteLeaseIds.delete(leaseId);
+      }
+      sqlLeaseReleased = true;
+    },
     release(releaseOptions) {
       if (released) return null;
       released = true;
+      if (leaseId !== null) {
+        liveLocalMediaWriteLeaseIds.delete(leaseId);
+        if (!sqlLeaseReleased && store !== undefined) {
+          sqlLeaseReleased = true;
+          try {
+            store.releaseMediaWriteLease(leaseId);
+          } catch {}
+        }
+      }
       const requestedMode = releaseOptions?.cleanupMode ?? null;
       const existingMode = pendingCleanupActiveMediaPaths.get(path);
       if (releaseOptions?.pathWasCommitted === true) {
@@ -120,8 +176,11 @@ function acquireActiveMediaWriteHandle(path: string): ActiveMediaWriteHandle {
   };
 }
 
-export function acquireActiveMediaWritePath(path: string): () => void {
-  const handle = acquireActiveMediaWriteHandle(path);
+export function acquireActiveMediaWritePath(
+  path: string,
+  store?: LocalSpaceStore,
+): () => void {
+  const handle = acquireActiveMediaWriteHandle(path, store);
   return () => {
     handle.release();
   };
@@ -163,6 +222,10 @@ async function cleanupUnreferencedMediaCopyInSpace(params: {
     await cleanupStore.withMediaWriteLock(async (tx) => {
       if (
         isActiveMediaWritePath(params.path) ||
+        tx.hasActiveMediaWriteLease(
+          params.path,
+          getActiveMediaWriteLeaseCheckOptions(),
+        ) ||
         tx.getActiveSpaceId() !== params.spaceId ||
         tx.getVerifiedUserId() !== params.sessionUserId
       ) {
@@ -413,6 +476,7 @@ async function downloadMediaPathShared(params: {
   readonly expectedContentHash: string;
   readonly expectedByteSize: number;
   readonly getStore: () => LocalSpaceStore;
+  readonly ownerLeaseId?: string | null;
 }): Promise<{
   readonly hasOtherOwners: () => boolean;
   readonly release: () => void;
@@ -431,6 +495,11 @@ async function downloadMediaPathShared(params: {
   const map = getInFlightDownloadMap(backend);
   let entry = map.get(targetPath);
   if (entry === undefined) {
+    const ownerLeaseIds = new Set<string>(
+      params.ownerLeaseId !== undefined && params.ownerLeaseId !== null
+        ? [params.ownerLeaseId]
+        : [],
+    );
     const promise = (async (): Promise<boolean> => {
       if (
         await isVerifiedExistingMediaFile({
@@ -453,7 +522,11 @@ async function downloadMediaPathShared(params: {
           params.expectedContentHash,
         );
       try {
-        await backend.downloadToPath(url, targetPath, { verifyBytes });
+        await backend.downloadToPath(url, targetPath, {
+          verifyBytes,
+          acquireWritePath: (path) =>
+            acquireActiveMediaWritePath(path, params.getStore()),
+        });
         if (
           backend.atomicDownloadStaging !== true &&
           backend.readFileBytes !== undefined
@@ -480,6 +553,10 @@ async function downloadMediaPathShared(params: {
             try {
               await params.getStore().withMediaWriteLock(async (tx) => {
                 if (
+                  tx.hasActiveMediaWriteLease(
+                    targetPath,
+                    getActiveMediaWriteLeaseCheckOptions(ownerLeaseIds),
+                  ) ||
                   tx.getMediaPathDeleteGuardState(targetPath).kind !==
                     "untracked" ||
                   tx.getMediaPathCommitSeq(targetPath) !== baselineCommitSeq
@@ -494,9 +571,12 @@ async function downloadMediaPathShared(params: {
         throw error;
       }
     })();
-    entry = { promise, owners: 1 };
+    entry = { promise, ownerLeaseIds, owners: 1 };
     map.set(targetPath, entry);
   } else {
+    if (params.ownerLeaseId !== undefined && params.ownerLeaseId !== null) {
+      entry.ownerLeaseIds.add(params.ownerLeaseId);
+    }
     entry.owners += 1;
   }
   const activeEntry = entry;
@@ -504,6 +584,9 @@ async function downloadMediaPathShared(params: {
   const release = () => {
     if (released) return;
     released = true;
+    if (params.ownerLeaseId !== undefined && params.ownerLeaseId !== null) {
+      activeEntry.ownerLeaseIds.delete(params.ownerLeaseId);
+    }
     activeEntry.owners -= 1;
     if (activeEntry.owners <= 0 && map.get(targetPath) === activeEntry) {
       map.delete(targetPath);
@@ -555,7 +638,10 @@ export interface MobileMediaFileBackend {
   readonly downloadToPath: (
     url: string,
     targetPath: string,
-    options?: { readonly verifyBytes?: (bytes: Uint8Array) => boolean },
+    options?: {
+      readonly verifyBytes?: (bytes: Uint8Array) => boolean;
+      readonly acquireWritePath?: (path: string) => () => void;
+    },
   ) => Promise<void>;
   readonly atomicDownloadStaging?: boolean;
   readonly atomicCopyStaging?: boolean;
@@ -566,7 +652,10 @@ export interface MobileMediaFileBackend {
   readonly copyFileVerified?: (
     sourcePath: string,
     targetPath: string,
-    options?: { readonly verifyBytes?: (bytes: Uint8Array) => boolean },
+    options?: {
+      readonly verifyBytes?: (bytes: Uint8Array) => boolean;
+      readonly acquireWritePath?: (path: string) => () => void;
+    },
   ) => Promise<{ readonly byteSize: number }>;
   readonly sweepLeftoverMedia?: (
     livePaths: ReadonlySet<string>,
@@ -654,7 +743,13 @@ export async function drainPendingMediaDeletes(
         throw new Error(`Unhandled delete guard state: ${String(exhaustive)}`);
       }
     }
-    if (isActiveMediaWritePath(path)) {
+    if (
+      isActiveMediaWritePath(path) ||
+      store.hasActiveMediaWriteLease(
+        path,
+        getActiveMediaWriteLeaseCheckOptions(),
+      )
+    ) {
       continue;
     }
     const hasProvenance =
@@ -764,7 +859,13 @@ export async function drainPendingMediaDeletes(
           skipDelete = true;
           break;
         }
-        if (isActiveMediaWritePath(path)) {
+        if (
+          isActiveMediaWritePath(path) ||
+          store.hasActiveMediaWriteLease(
+            path,
+            getActiveMediaWriteLeaseCheckOptions(),
+          )
+        ) {
           skipDelete = true;
           break;
         }
@@ -820,7 +921,13 @@ export async function drainPendingMediaDeletes(
         continue;
       }
     }
-    if (isActiveMediaWritePath(path)) {
+    if (
+      isActiveMediaWritePath(path) ||
+      store.hasActiveMediaWriteLease(
+        path,
+        getActiveMediaWriteLeaseCheckOptions(),
+      )
+    ) {
       continue;
     }
     let lockOutcome: "deleted" | "skipped" | "cancelled" | "live" = "skipped";
@@ -829,7 +936,13 @@ export async function drainPendingMediaDeletes(
         if (isStillValid !== undefined && !isStillValid()) {
           return "cancelled" as const;
         }
-        if (isActiveMediaWritePath(path)) {
+        if (
+          isActiveMediaWritePath(path) ||
+          tx.hasActiveMediaWriteLease(
+            path,
+            getActiveMediaWriteLeaseCheckOptions(),
+          )
+        ) {
           return "skipped" as const;
         }
         const finalGuardState = tx.getMediaPathDeleteGuardState(path);
@@ -1482,13 +1595,16 @@ export async function ensureDocumentMediaCached(
           const documentPathBaselineCommitSeq = options
             .getStore()
             .getMediaPathCommitSeq(documentPath);
-          const documentPathHandle =
-            acquireActiveMediaWriteHandle(documentPath);
+          let documentPathHandle: ActiveMediaWriteHandle | null = null;
           let copyCompleted = false;
           let durablePathStored = false;
           let documentPathEverCommitted = false;
           let allowedDocumentCleanupSeq: number | null = null;
           try {
+            documentPathHandle = acquireActiveMediaWriteHandle(
+              documentPath,
+              options.getStore(),
+            );
             await options.fileBackend.ensureSpaceMediaDir(
               options.spaceId,
               "document",
@@ -1503,6 +1619,8 @@ export async function ensureDocumentMediaCached(
               documentPath,
               {
                 verifyBytes: verifyCopiedBytes,
+                acquireWritePath: (path) =>
+                  acquireActiveMediaWritePath(path, options.getStore()),
               },
             );
             copyCompleted = true;
@@ -1553,8 +1671,10 @@ export async function ensureDocumentMediaCached(
                 ...(unreadableRev !== undefined
                   ? { allowReplaceLiveRevision: unreadableRev }
                   : {}),
+                releaseLeaseId: documentPathHandle.leaseId,
                 onApplied: () => {
                   documentPathEverCommitted = true;
+                  documentPathHandle?.markSqlLeaseReleased();
                 },
               },
             );
@@ -1681,10 +1801,11 @@ export async function ensureDocumentMediaCached(
                       kind: "uncommitted_write",
                       expectedCommitSeq: documentPathBaselineCommitSeq,
                     };
-            const cleanupMode = documentPathHandle.release({
-              cleanupMode: requestedCleanupMode,
-              pathWasCommitted: documentPathEverCommitted,
-            });
+            const cleanupMode =
+              documentPathHandle?.release({
+                cleanupMode: requestedCleanupMode,
+                pathWasCommitted: documentPathEverCommitted,
+              }) ?? null;
             if (cleanupMode !== null) {
               try {
                 await cleanupUnreferencedMediaCopyInSpace({
@@ -1700,11 +1821,13 @@ export async function ensureDocumentMediaCached(
           }
           continue;
         }
-        const adoptPathHandle = acquireActiveMediaWriteHandle(
-          candidate.local_path,
-        );
+        let adoptPathHandle: ActiveMediaWriteHandle | null = null;
         let adoptedPathCommitted = false;
         try {
+          adoptPathHandle = acquireActiveMediaWriteHandle(
+            candidate.local_path,
+            options.getStore(),
+          );
           const stillVerifiedBeforeCommit = await isVerifiedLocalMediaFile({
             fileBackend: options.fileBackend,
             localPath: candidate.local_path,
@@ -1747,8 +1870,10 @@ export async function ensureDocumentMediaCached(
               ...(unreadableRev !== undefined
                 ? { allowReplaceLiveRevision: unreadableRev }
                 : {}),
+              releaseLeaseId: adoptPathHandle.leaseId,
               onApplied: () => {
                 adoptedPathCommitted = true;
+                adoptPathHandle?.markSqlLeaseReleased();
               },
             },
           );
@@ -1853,9 +1978,10 @@ export async function ensureDocumentMediaCached(
             return "cancelled";
           }
         } finally {
-          const deferredCleanupMode = adoptPathHandle.release({
-            pathWasCommitted: adoptedPathCommitted,
-          });
+          const deferredCleanupMode =
+            adoptPathHandle?.release({
+              pathWasCommitted: adoptedPathCommitted,
+            }) ?? null;
           if (deferredCleanupMode !== null) {
             try {
               await cleanupUnreferencedMediaCopyInSpace({
@@ -2448,8 +2574,10 @@ export async function ensureDocumentMediaCached(
               const downloadPathBaselineCommitSeq = options
                 .getStore()
                 .getMediaPathCommitSeq(downloadPath);
-              const downloadPathHandle =
-                acquireActiveMediaWriteHandle(downloadPath);
+              const downloadPathHandle = acquireActiveMediaWriteHandle(
+                downloadPath,
+                options.getStore(),
+              );
               const durableCopy: {
                 path: string | null;
                 completed: boolean;
@@ -2481,6 +2609,7 @@ export async function ensureDocumentMediaCached(
                   expectedContentHash: item.contentHash,
                   expectedByteSize: item.byteSize,
                   getStore: options.getStore,
+                  ownerLeaseId: downloadPathHandle.leaseId,
                 });
                 downloadCompleted = true;
                 if (!(await checkValid())) {
@@ -2510,8 +2639,11 @@ export async function ensureDocumentMediaCached(
                     .getStore()
                     .getMediaPathCommitSeq(documentPath);
                   durableCopy.handle?.release();
-                  durableCopy.handle =
-                    acquireActiveMediaWriteHandle(documentPath);
+                  durableCopy.handle = null;
+                  durableCopy.handle = acquireActiveMediaWriteHandle(
+                    documentPath,
+                    options.getStore(),
+                  );
                   const expectedSize =
                     options.fileBackend.getFileSize !== undefined
                       ? await options.fileBackend.getFileSize(downloadPath)
@@ -2527,6 +2659,8 @@ export async function ensureDocumentMediaCached(
                     documentPath,
                     {
                       verifyBytes: verifyCopiedBytes,
+                      acquireWritePath: (path) =>
+                        acquireActiveMediaWritePath(path, options.getStore()),
                     },
                   );
                   durableCopy.completed = true;
@@ -2594,15 +2728,24 @@ export async function ensureDocumentMediaCached(
                       ...(unreadableRev !== undefined
                         ? { allowReplaceLiveRevision: unreadableRev }
                         : {}),
+                      releaseLeaseId:
+                        durableCopy.path !== null &&
+                        finalPath === durableCopy.path
+                          ? (durableCopy.handle?.leaseId ?? null)
+                          : finalPath === downloadPath
+                            ? downloadPathHandle.leaseId
+                            : null,
                       onApplied: () => {
                         if (finalPath === downloadPath) {
                           downloadPathEverCommitted = true;
+                          downloadPathHandle.markSqlLeaseReleased();
                         }
                         if (
                           durableCopy.path !== null &&
                           finalPath === durableCopy.path
                         ) {
                           durablePathEverCommitted = true;
+                          durableCopy.handle?.markSqlLeaseReleased();
                         }
                       },
                     },
@@ -3120,9 +3263,21 @@ export async function migratePinnedDocumentMedia(
       if (!isStillValid()) {
         return { kind: "cancelled" };
       }
-      const sourceHandle = acquireActiveMediaWriteHandle(source.localPath);
+      let sourceHandle: ActiveMediaWriteHandle | null = null;
       let sourcePathCommitted = false;
       try {
+        try {
+          sourceHandle = acquireActiveMediaWriteHandle(
+            source.localPath,
+            options.getStore(),
+          );
+        } catch {
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          attemptedRestore = true;
+          continue;
+        }
         let sourceExists = false;
         try {
           sourceExists = await options.fileBackend.fileExists(source.localPath);
@@ -3171,9 +3326,11 @@ export async function migratePinnedDocumentMedia(
             pinDocument: true,
             expectedRevision: currentEvictedRevision,
             onlyIfEvicted: true,
+            releaseLeaseId: sourceHandle.leaseId,
             onApplied: (revision) => {
               restoredRevision = revision;
               sourcePathCommitted = true;
+              sourceHandle?.markSqlLeaseReleased();
             },
           },
         );
@@ -3358,9 +3515,10 @@ export async function migratePinnedDocumentMedia(
           currentEvictedRevision = postRow.revision;
         }
       } finally {
-        const deferredSourceCleanupMode = sourceHandle.release({
-          pathWasCommitted: sourcePathCommitted,
-        });
+        const deferredSourceCleanupMode =
+          sourceHandle?.release({
+            pathWasCommitted: sourcePathCommitted,
+          }) ?? null;
         if (deferredSourceCleanupMode !== null) {
           try {
             await cleanupUnreferencedMediaCopyInSpace({
@@ -3999,12 +4157,16 @@ export async function migratePinnedDocumentMedia(
     const targetPathBaselineCommitSeq = options
       .getStore()
       .getMediaPathCommitSeq(targetPath);
-    const targetPathHandle = acquireActiveMediaWriteHandle(targetPath);
+    let targetPathHandle: ActiveMediaWriteHandle | null = null;
     let copyCompleted = false;
     let targetPathCommitted = false;
     let targetPathEverSwitched = false;
     let allowedCleanupPendingEntrySeq: number | null = null;
     try {
+      targetPathHandle = acquireActiveMediaWriteHandle(
+        targetPath,
+        options.getStore(),
+      );
       const sourceSize =
         options.fileBackend.getFileSize !== undefined
           ? await options.fileBackend.getFileSize(sourcePath)
@@ -4089,13 +4251,13 @@ export async function migratePinnedDocumentMedia(
         ? (bytes: Uint8Array): boolean =>
             matchesExpectedMediaBytes(bytes, expectedSize, stem)
         : undefined;
-      const copied = await copyFileVerified(
-        sourcePath,
-        targetPath,
-        verifyCopiedBytes !== undefined
+      const copied = await copyFileVerified(sourcePath, targetPath, {
+        ...(verifyCopiedBytes !== undefined
           ? { verifyBytes: verifyCopiedBytes }
-          : undefined,
-      );
+          : {}),
+        acquireWritePath: (path) =>
+          acquireActiveMediaWritePath(path, options.getStore()),
+      });
       copyCompleted = true;
       const copiedHashValid =
         verifyCopiedBytes === undefined ||
@@ -4126,16 +4288,24 @@ export async function migratePinnedDocumentMedia(
         return { kind: "cancelled" };
       }
 
-      const switched = options.getStore().updateDocumentMediaPath({
-        documentId: options.documentId,
-        mediaId: row.media_id,
-        localPath: targetPath,
-        storageRoot: "document",
-        byteSize: verifiedSize,
-        expectedLocalPath: sourcePath,
-        expectedStorageRoot: "cache",
-        nowIso,
-      });
+      const switched = options.getStore().updateDocumentMediaPath(
+        {
+          documentId: options.documentId,
+          mediaId: row.media_id,
+          localPath: targetPath,
+          storageRoot: "document",
+          byteSize: verifiedSize,
+          expectedLocalPath: sourcePath,
+          expectedStorageRoot: "cache",
+          nowIso,
+        },
+        {
+          releaseLeaseId: targetPathHandle.leaseId,
+        },
+      );
+      if (switched) {
+        targetPathHandle.markSqlLeaseReleased();
+      }
       if (!switched) {
         if (await isAlreadyDurableOnDisk(row.media_id)) {
           if (!isStillValid()) {
@@ -4397,10 +4567,11 @@ export async function migratePinnedDocumentMedia(
                 kind: "uncommitted_write",
                 expectedCommitSeq: targetPathBaselineCommitSeq,
               };
-      const targetCleanupMode = targetPathHandle.release({
-        cleanupMode: requestedTargetMode,
-        pathWasCommitted: targetPathEverSwitched,
-      });
+      const targetCleanupMode =
+        targetPathHandle?.release({
+          cleanupMode: requestedTargetMode,
+          pathWasCommitted: targetPathEverSwitched,
+        }) ?? null;
       if (targetCleanupMode !== null) {
         try {
           await cleanupUnreferencedMediaCopyInSpace({
@@ -4478,6 +4649,9 @@ export async function recoverMediaStorageOnStartup(options: {
       const livePaths = new Set([
         ...allLiveMediaPaths,
         ...currentSpacePendingPaths,
+        ...tx.listActiveMediaWriteLeasePaths(
+          getActiveMediaWriteLeaseCheckOptions(),
+        ),
         ...listActiveMediaWritePaths(),
       ]);
       if (livePaths.size === 0) {
@@ -4512,6 +4686,9 @@ export async function recoverMediaStorageOnStartup(options: {
       const livePaths = new Set([
         ...tx.listAllLiveMediaPaths(),
         ...tx.listPendingMediaDeletes(),
+        ...tx.listActiveMediaWriteLeasePaths(
+          getActiveMediaWriteLeaseCheckOptions(),
+        ),
         ...listActiveMediaWritePaths(),
       ]);
       sweptPaths.push(...(await sweepLeftoverMedia(livePaths)));

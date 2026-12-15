@@ -98,6 +98,14 @@ export const localMediaPathCommits = sqliteTable("media_path_commits", {
   commitSeq: integer("commit_seq").notNull().default(0),
 });
 
+export const localMediaWriteLeases = sqliteTable("media_write_leases", {
+  leaseId: text("lease_id").primaryKey(),
+  localPath: text("local_path").notNull(),
+  ownerPid: integer("owner_pid"),
+  ownerInstanceId: text("owner_instance_id").notNull().default(""),
+  acquiredAt: text("acquired_at").notNull(),
+});
+
 export const LocalPendingMediaDeleteRowSchema = z.object({
   local_path: z.string().min(1),
   queued_at: z.string(),
@@ -653,6 +661,17 @@ create table if not exists media_path_commits (
   local_path text primary key,
   commit_seq integer not null default 0
 );
+
+create table if not exists media_write_leases (
+  lease_id text primary key,
+  local_path text not null,
+  owner_pid integer,
+  owner_instance_id text not null default '',
+  acquired_at text not null
+);
+
+create index if not exists idx_media_write_leases_path
+  on media_write_leases (local_path);
 
 create table if not exists highlights (
   id text primary key,

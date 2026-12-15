@@ -6212,4 +6212,100 @@ describe("Keep offline", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("media_write_leases protects live cross-process leases, prunes dead or orphaned leases under lock, and clears on wipe", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-sqlite-write-leases-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.acquireMediaWriteLease({
+        leaseId: "live-foreign",
+        localPath: "/document/live-foreign.png",
+        ownerPid: process.pid,
+        ownerInstanceId: "other-instance",
+        nowIso: "2026-12-15T07:20:00.000Z",
+      });
+      storeA.acquireMediaWriteLease({
+        leaseId: "dead-foreign",
+        localPath: "/document/dead-foreign.png",
+        ownerPid: 99999999,
+        ownerInstanceId: "dead-instance",
+        nowIso: "2026-12-15T07:20:00.000Z",
+      });
+      storeA.acquireMediaWriteLease({
+        leaseId: "orphan-local",
+        localPath: "/document/orphan-local.png",
+        ownerPid: process.pid,
+        ownerInstanceId: "self-instance",
+        nowIso: "2026-12-15T07:20:00.000Z",
+      });
+      storeA.acquireMediaWriteLease({
+        leaseId: "expired-null-pid",
+        localPath: "/document/expired-null.png",
+        ownerPid: null,
+        ownerInstanceId: "rn-instance",
+        nowIso: "2026-12-15T07:00:00.000Z",
+      });
+
+      const checkOpts = {
+        currentOwnerInstanceId: "self-instance",
+        liveLocalLeaseIds: new Set<string>(),
+        isPidAlive: (pid: number) => pid === process.pid,
+        nowIso: "2026-12-15T07:20:00.000Z",
+      };
+
+      expect(
+        storeB.hasActiveMediaWriteLease(
+          "/document/live-foreign.png",
+          checkOpts,
+        ),
+      ).toBe(true);
+      expect(
+        storeB.hasActiveMediaWriteLease("/document/live-foreign.png", {
+          ...checkOpts,
+          excludeLeaseIds: new Set(["live-foreign"]),
+        }),
+      ).toBe(false);
+      expect(
+        storeB.hasActiveMediaWriteLease(
+          "/document/dead-foreign.png",
+          checkOpts,
+        ),
+      ).toBe(false);
+
+      const livePathsUnderLock = await storeB.withMediaWriteLock((tx) =>
+        tx.listActiveMediaWriteLeasePaths(checkOpts),
+      );
+      expect(livePathsUnderLock).toEqual(["/document/live-foreign.png"]);
+      expect(
+        storeB.listActiveMediaWriteLeasePaths({
+          isPidAlive: () => true,
+          nowIso: "2026-12-15T07:01:00.000Z",
+        }),
+      ).toEqual(["/document/live-foreign.png"]);
+
+      storeA.releaseMediaWriteLease("live-foreign");
+      expect(
+        storeB.hasActiveMediaWriteLease(
+          "/document/live-foreign.png",
+          checkOpts,
+        ),
+      ).toBe(false);
+
+      storeA.acquireMediaWriteLease({
+        leaseId: "to-wipe",
+        localPath: "/document/to-wipe.png",
+        ownerPid: process.pid,
+        ownerInstanceId: "other-instance",
+      });
+      storeA.wipe();
+      expect(storeB.listActiveMediaWriteLeasePaths(checkOpts)).toEqual([]);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
