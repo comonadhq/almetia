@@ -671,19 +671,26 @@ export async function ensureDocumentMediaCached(
       liveStore,
       options.documentId,
     );
-    const candidates: LocalDocumentMediaRow[] = [];
+    const rawCandidates: LocalDocumentMediaRow[] = [];
     const prior = clearedRowsByMediaId.get(mediaId);
     if (prior !== undefined) {
-      candidates.push(prior);
+      rawCandidates.push(prior);
     }
-    const sibling = liveStore.findLiveMediaInSpace(options.spaceId, mediaId);
-    if (
-      sibling !== null &&
-      (prior === undefined ||
-        sibling.local_path !== prior.local_path ||
-        sibling.storage_root !== prior.storage_root)
-    ) {
-      candidates.push(sibling);
+    rawCandidates.push(
+      ...liveStore.listLiveMediaInSpace(options.spaceId, mediaId),
+    );
+    const seenCandidateKeys = new Set<string>();
+    const candidates: LocalDocumentMediaRow[] = [];
+    const orderedRawCandidates = [
+      ...rawCandidates.filter((row) => row.storage_root === "document"),
+      ...rawCandidates.filter((row) => row.storage_root !== "document"),
+    ];
+    for (const row of orderedRawCandidates) {
+      if (row.local_path === null) continue;
+      const key = `${row.storage_root}\0${row.local_path}\0${row.byte_size}\0${row.mime_type}`;
+      if (seenCandidateKeys.has(key)) continue;
+      seenCandidateKeys.add(key);
+      candidates.push(row);
     }
     for (const candidate of candidates) {
       if (candidate.local_path === null) continue;

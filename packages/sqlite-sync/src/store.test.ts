@@ -5634,4 +5634,38 @@ describe("Keep offline", () => {
     );
     store.close();
   });
+
+  test("lists all live media rows in a space ordered durable-first without cross-space leakage [criterion:CACHE-3] [criterion:CACHE-4]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.applyDelta(page);
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "a",
+        localPath: "/cache/map",
+        storageRoot: "cache",
+      },
+      { nowIso: "2026-04-12T00:00:02.000Z" },
+    );
+    store.upsertDocumentMediaCache(
+      {
+        ...media,
+        documentId: "b",
+        localPath: "/document/map",
+        storageRoot: "document",
+      },
+      { nowIso: "2026-04-12T00:00:01.000Z" },
+    );
+    const listed = store.listLiveMediaInSpace(spaceId, media.mediaId);
+    expect(listed.map((row) => [row.document_id, row.storage_root])).toEqual([
+      ["b", "document"],
+      ["a", "cache"],
+    ]);
+    expect(store.listLiveMediaInSpace("other-space", media.mediaId)).toEqual(
+      [],
+    );
+    store.close();
+  });
 });
