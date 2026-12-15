@@ -47,15 +47,19 @@ import {
   recoverMediaStorageOnStartup,
   resolveVerifiedCachedMediaUri,
 } from "./mobile-media";
+import { queueMobileDocumentTriage } from "./mobile-parity";
 import {
   applyReading,
+  markMobileSpaceVerified,
   resetMobileSpaceVerificationState,
   subscribeMobileSpaceView,
 } from "./mobile-space-view";
 import { syncMobileSpace } from "./mobile-sync";
 import { mapNativeSelection } from "./reader-anchors";
+import { saveShare, saveSharedContent } from "./share-capture";
 import { sha256BytesHex } from "./share-intent-guard";
 import {
+  getMobileSyncEpoch,
   invalidateMobileSyncForAuth,
   MobileSyncAbortedError,
 } from "./sync-lifecycle";
@@ -17957,6 +17961,223 @@ try {
       expect(existsSync(mediaPath)).toBe(true);
       expect(clearedShareKeys).toBe(false);
       expect(wipedAppGroup).toBe(false);
+    } finally {
+      observer.close();
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-5] startup media sweep allows offline Capture and Browse triage writes while blocking concurrent media writes across connections", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r33-f2-sweep-outbox-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const mediaPath = join(tmpDir, "cached-a.png");
+    const store = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const observer = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store.initSchema();
+      const nowIso = "2026-12-15T12:20:00.000Z";
+      const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 3, 5, 7]);
+      writeFileSync(mediaPath, imageBytes);
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      markMobileSpaceVerified({
+        userId: USER_ID,
+        spaceId: SPACE_A,
+        syncEpoch: getMobileSyncEpoch(),
+        store,
+      });
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            title: "Browse Archive Target",
+            author: null,
+            canonicalUrl: "https://example.com/r33-f2-doc",
+            kind: "article",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "55555555-5555-4555-8555-555555555602",
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r33-f2",
+            extractedWith: "defuddle",
+            capturedAt: nowIso,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+      store.upsertDocumentMediaCache({
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        spaceId: SPACE_A,
+        localPath: mediaPath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: imageBytes.byteLength,
+      });
+
+      const sweepGate: {
+        entered?: () => void;
+        release?: () => void;
+        fail?: boolean;
+      } = { fail: false };
+      const sweepEntered = new Promise<void>((resolve) => {
+        sweepGate.entered = resolve;
+      });
+      const sweepPending = new Promise<void>((resolve) => {
+        sweepGate.release = resolve;
+      });
+      const backend: MobileMediaFileBackend = {
+        ensureSpaceMediaDir: async () => {},
+        mediaFilePath: (spaceId, contentHash, extension) =>
+          join(tmpDir, `${spaceId}-${contentHash}.${extension}`),
+        fileExists: async (path) => existsSync(path),
+        readFileBytes: async (path) =>
+          existsSync(path) ? new Uint8Array(readFileSync(path)) : null,
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          if (existsSync(path)) unlinkSync(path);
+        },
+        purgeAllMedia: async () => {},
+        sweepLeftoverMedia: async (livePaths) => {
+          expect(livePaths.has(mediaPath)).toBe(true);
+          sweepGate.entered?.();
+          await sweepPending;
+          if (sweepGate.fail) {
+            throw new Error("Simulated EIO during sweep");
+          }
+          return [];
+        },
+      };
+
+      const recovery = recoverMediaStorageOnStartup({
+        getStore: () => store,
+        fileBackend: backend,
+      });
+      await sweepEntered;
+
+      const offlineFetch = async (): Promise<Response> => {
+        throw new TypeError("Offline");
+      };
+      const shareResult = await saveShare({
+        rawText: "https://example.com/offline-save-during-sweep",
+        store,
+        apiBaseUrl: "https://api.example.test",
+        authToken: "token-r33",
+        userId: USER_ID,
+        spaceId: SPACE_A,
+        nowIso,
+        fetchFn: offlineFetch,
+      });
+      expect(shareResult.mode).toBe("queued_offline");
+
+      const contentResult = await saveSharedContent({
+        payload: {
+          kind: "text",
+          rawText: "https://example.com/offline-capture-during-sweep",
+        },
+        store,
+        apiBaseUrl: "https://api.example.test",
+        authToken: "token-r33",
+        userId: USER_ID,
+        spaceId: SPACE_A,
+        nowIso,
+        fetchFn: offlineFetch,
+      });
+      expect(contentResult.mode).toBe("queued_offline");
+
+      const triageResult = queueMobileDocumentTriage({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        documentId: DOC_OLD,
+        readingStatus: "archived",
+        nowIso,
+      });
+      expect(triageResult.kind).toBe("ok");
+
+      const observedKinds = observer
+        .listOutbox({ spaceId: SPACE_A })
+        .map((item) => item.kind)
+        .sort();
+      expect(observedKinds).toEqual([
+        "capture.create",
+        "document.triage",
+        "save_url",
+      ]);
+
+      expect(() =>
+        store.acquireMediaWriteLease({
+          leaseId: "same-store-blocked-lease",
+          localPath: join(tmpDir, "blocked-a.png"),
+        }),
+      ).toThrow(/SQLITE_BUSY/);
+      expect(() =>
+        store.upsertDocumentMediaCache({
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: join(tmpDir, "blocked-a2.png"),
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: 8,
+        }),
+      ).toThrow(/SQLITE_BUSY/);
+      expect(() =>
+        observer.acquireMediaWriteLease({
+          leaseId: "other-conn-blocked-lease",
+          localPath: join(tmpDir, "blocked-b.png"),
+        }),
+      ).toThrow(/SQLITE_BUSY|database is locked/i);
+      expect(() =>
+        observer.upsertDocumentMediaCache({
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: join(tmpDir, "blocked-b2.png"),
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: 8,
+        }),
+      ).toThrow(/SQLITE_BUSY|database is locked/i);
+
+      sweepGate.fail = true;
+      sweepGate.release?.();
+      await expect(recovery).rejects.toThrow("Simulated EIO during sweep");
+
+      expect(
+        observer
+          .listOutbox({ spaceId: SPACE_A })
+          .map((item) => item.kind)
+          .sort(),
+      ).toEqual(["capture.create", "document.triage", "save_url"]);
+
+      observer.acquireMediaWriteLease({
+        leaseId: "after-sweep-lease",
+        localPath: join(tmpDir, "after-sweep.png"),
+      });
+      observer.releaseMediaWriteLease("after-sweep-lease");
     } finally {
       observer.close();
       store.close();

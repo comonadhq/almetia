@@ -1,5 +1,10 @@
+import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { createRuntimeLeaseLiveness, type SqliteDriver } from "./expo-driver";
+import {
+  createRuntimeLeaseLiveness,
+  createSqliteMediaSweepLock,
+  type SqliteDriver,
+} from "./expo-driver";
 
 export * from "./expo-driver";
 
@@ -7,10 +12,29 @@ export async function openBunSqlite(filename: string): Promise<SqliteDriver> {
   const { Database } = await import("bun:sqlite");
   const db = new Database(filename);
   db.exec("pragma journal_mode = WAL;");
+  const resolvedPath = filename === ":memory:" ? null : resolve(filename);
   const leaseLiveness =
-    filename === ":memory:"
+    resolvedPath === null
       ? undefined
-      : createRuntimeLeaseLiveness(dirname(resolve(filename)));
+      : createRuntimeLeaseLiveness(dirname(resolvedPath));
+  const mediaSweepLock =
+    resolvedPath === null
+      ? undefined
+      : createSqliteMediaSweepLock({
+          lockPath: `${resolvedPath}.medialock`,
+          fileExistsSync: existsSync,
+          openLockDb(lockPath) {
+            const lockDb = new Database(lockPath);
+            return {
+              exec(sqlText) {
+                lockDb.exec(sqlText);
+              },
+              close() {
+                lockDb.close();
+              },
+            };
+          },
+        });
   return {
     exec(sqlText) {
       db.exec(sqlText);
@@ -29,9 +53,11 @@ export async function openBunSqlite(filename: string): Promise<SqliteDriver> {
       return db.transaction(fn).immediate();
     },
     close() {
+      mediaSweepLock?.close();
       db.close();
     },
     ...(leaseLiveness !== undefined ? { leaseLiveness } : {}),
+    ...(mediaSweepLock !== undefined ? { mediaSweepLock } : {}),
   };
 }
 
@@ -39,10 +65,29 @@ export async function openNodeSqlite(filename: string): Promise<SqliteDriver> {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(filename);
   db.exec("pragma journal_mode = WAL;");
+  const resolvedPath = filename === ":memory:" ? null : resolve(filename);
   const leaseLiveness =
-    filename === ":memory:"
+    resolvedPath === null
       ? undefined
-      : createRuntimeLeaseLiveness(dirname(resolve(filename)));
+      : createRuntimeLeaseLiveness(dirname(resolvedPath));
+  const mediaSweepLock =
+    resolvedPath === null
+      ? undefined
+      : createSqliteMediaSweepLock({
+          lockPath: `${resolvedPath}.medialock`,
+          fileExistsSync: existsSync,
+          openLockDb(lockPath) {
+            const lockDb = new DatabaseSync(lockPath);
+            return {
+              exec(sqlText) {
+                lockDb.exec(sqlText);
+              },
+              close() {
+                lockDb.close();
+              },
+            };
+          },
+        });
   return {
     exec(sqlText) {
       db.exec(sqlText);
@@ -65,9 +110,11 @@ export async function openNodeSqlite(filename: string): Promise<SqliteDriver> {
       }
     },
     close() {
+      mediaSweepLock?.close();
       db.close();
     },
     ...(leaseLiveness !== undefined ? { leaseLiveness } : {}),
+    ...(mediaSweepLock !== undefined ? { mediaSweepLock } : {}),
   };
 }
 

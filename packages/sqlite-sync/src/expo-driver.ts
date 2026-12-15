@@ -7,6 +7,13 @@ export interface SqliteLeaseLiveness {
   readonly cleanupDeadSocket: (socketPath: string) => Promise<void> | void;
 }
 
+export interface SqliteMediaSweepLock {
+  readonly acquireExclusive: () => void;
+  readonly releaseExclusive: () => void;
+  readonly assertNotHeld: () => void;
+  readonly close: () => void;
+}
+
 export interface SqliteDriver {
   readonly exec: (sqlText: string) => void;
   readonly run: (sqlText: string, params?: readonly SqliteParam[]) => void;
@@ -17,6 +24,7 @@ export interface SqliteDriver {
   readonly transaction: <T>(fn: () => T) => T;
   readonly close: () => void;
   readonly leaseLiveness?: SqliteLeaseLiveness | undefined;
+  readonly mediaSweepLock?: SqliteMediaSweepLock | undefined;
 }
 
 export interface ExpoSqliteLike {
@@ -166,7 +174,7 @@ function resolveCandidateSocketDirs(
   return unique;
 }
 
-function resolveExpoMainDatabaseDir(db: ExpoSqliteLike): string | null {
+function resolveExpoMainDatabaseFile(db: ExpoSqliteLike): string | null {
   try {
     const rows = db.getAllSync("pragma database_list");
     for (const row of rows) {
@@ -177,10 +185,163 @@ function resolveExpoMainDatabaseDir(db: ExpoSqliteLike): string | null {
       if (row.file === ":memory:") {
         return null;
       }
-      return directoryOfFilePath(row.file);
+      return normalizeDirPath(row.file);
     }
   } catch {}
   return null;
+}
+
+interface LockSqliteHandle {
+  readonly exec: (sqlText: string) => void;
+  readonly close: () => void;
+}
+
+export function createSqliteMediaSweepLock(params: {
+  readonly lockPath: string;
+  readonly openLockDb: (lockPath: string) => LockSqliteHandle;
+  readonly fileExistsSync: (path: string) => boolean;
+}): SqliteMediaSweepLock {
+  let lockDb: LockSqliteHandle | null = null;
+  let initialized = false;
+  let held = false;
+
+  const ensureOpen = (createIfMissing: boolean): LockSqliteHandle | null => {
+    if (lockDb !== null) {
+      return lockDb;
+    }
+    if (!createIfMissing && !params.fileExistsSync(params.lockPath)) {
+      return null;
+    }
+    const opened = params.openLockDb(params.lockPath);
+    opened.exec("pragma busy_timeout = 0;");
+    lockDb = opened;
+    return opened;
+  };
+
+  return {
+    acquireExclusive() {
+      const db = ensureOpen(true);
+      if (db === null) {
+        throw new Error("SQLITE_BUSY: failed to open media sweep lock");
+      }
+      if (!initialized) {
+        db.exec(
+          "pragma journal_mode = DELETE; create table if not exists lock_state (id integer primary key);",
+        );
+        initialized = true;
+      }
+      db.exec("BEGIN IMMEDIATE");
+      held = true;
+    },
+    releaseExclusive() {
+      if (!held || lockDb === null) {
+        return;
+      }
+      held = false;
+      try {
+        lockDb.exec("ROLLBACK");
+      } catch {}
+    },
+    assertNotHeld() {
+      if (held) {
+        throw new Error(
+          "SQLITE_BUSY: database is locked by an active media sweep lock",
+        );
+      }
+      const db = ensureOpen(false);
+      if (db === null) {
+        return;
+      }
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+    },
+    close() {
+      if (held && lockDb !== null) {
+        try {
+          lockDb.exec("ROLLBACK");
+        } catch {}
+      }
+      held = false;
+      if (lockDb !== null) {
+        const closing = lockDb;
+        lockDb = null;
+        initialized = false;
+        try {
+          closing.close();
+        } catch {}
+      }
+    },
+  };
+}
+
+function createRuntimeMediaSweepLock(
+  dbFilePath: string | null,
+): SqliteMediaSweepLock | undefined {
+  if (dbFilePath === null || dbFilePath.length === 0) {
+    return undefined;
+  }
+  const fsModule = getNodeBuiltinModule("fs");
+  if (fsModule === null || typeof fsModule.existsSync !== "function") {
+    return undefined;
+  }
+  const existsSyncFn = fsModule.existsSync;
+  const fileExistsSync = (path: string): boolean => {
+    try {
+      return Reflect.apply(existsSyncFn, fsModule, [path]) === true;
+    } catch {
+      return false;
+    }
+  };
+
+  const bunSqliteMod = getNodeBuiltinModule(["bun", "sqlite"].join(":"));
+  const bunDbCtor =
+    bunSqliteMod !== null && typeof bunSqliteMod.Database === "function"
+      ? bunSqliteMod.Database
+      : null;
+  if (bunDbCtor !== null) {
+    return createSqliteMediaSweepLock({
+      lockPath: `${dbFilePath}.medialock`,
+      fileExistsSync,
+      openLockDb(lockPath) {
+        const raw: unknown = Reflect.construct(bunDbCtor, [lockPath]);
+        return {
+          exec(sqlText) {
+            callObjectMethod(raw, "exec", [sqlText]);
+          },
+          close() {
+            callObjectMethod(raw, "close", []);
+          },
+        };
+      },
+    });
+  }
+
+  const nodeSqliteMod = getNodeBuiltinModule(["node", "sqlite"].join(":"));
+  const nodeDbCtor =
+    nodeSqliteMod !== null && typeof nodeSqliteMod.DatabaseSync === "function"
+      ? nodeSqliteMod.DatabaseSync
+      : null;
+  if (nodeDbCtor !== null) {
+    return createSqliteMediaSweepLock({
+      lockPath: `${dbFilePath}.medialock`,
+      fileExistsSync,
+      openLockDb(lockPath) {
+        const raw: unknown = Reflect.construct(nodeDbCtor, [lockPath]);
+        return {
+          exec(sqlText) {
+            callObjectMethod(raw, "exec", [sqlText]);
+          },
+          close() {
+            callObjectMethod(raw, "close", []);
+          },
+        };
+      },
+    });
+  }
+
+  return undefined;
 }
 
 function probeBunUnixSocketOnce(
@@ -631,9 +792,11 @@ export function createRuntimeLeaseLiveness(
 
 export function wrapExpoSqlite(db: ExpoSqliteLike): SqliteDriver {
   db.execSync("pragma journal_mode = WAL;");
-  const dbDir = resolveExpoMainDatabaseDir(db);
+  const dbFilePath = resolveExpoMainDatabaseFile(db);
+  const dbDir = dbFilePath !== null ? directoryOfFilePath(dbFilePath) : null;
   const leaseLiveness =
     dbDir !== null ? createRuntimeLeaseLiveness(dbDir) : undefined;
+  const mediaSweepLock = createRuntimeMediaSweepLock(dbFilePath);
   return {
     exec(sqlText) {
       db.execSync(sqlText);
@@ -658,8 +821,10 @@ export function wrapExpoSqlite(db: ExpoSqliteLike): SqliteDriver {
       }
     },
     close() {
+      mediaSweepLock?.close();
       db.closeSync?.();
     },
     ...(leaseLiveness !== undefined ? { leaseLiveness } : {}),
+    ...(mediaSweepLock !== undefined ? { mediaSweepLock } : {}),
   };
 }

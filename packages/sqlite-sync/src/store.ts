@@ -774,6 +774,14 @@ export interface ActiveMediaWriteLeaseCheckOptions {
   readonly unknownPidTtlMs?: number | undefined;
 }
 
+export interface LocalMediaSweepSnapshot {
+  readonly activeSpaceId: string | null;
+  readonly allLiveMediaPaths: readonly string[];
+  readonly pendingMediaDeletes: readonly string[];
+  readonly pendingMediaDeleteEntries: readonly LocalPendingMediaDeleteRow[];
+  readonly activeMediaWriteLeasePaths: readonly string[];
+}
+
 export interface LocalMediaWriteLockTx {
   readonly getActiveSpaceId: () => string | null;
   readonly getVerifiedUserId: () => string | null;
@@ -943,6 +951,13 @@ export interface LocalSpaceStore {
   ) => void;
   readonly withMediaWriteLock: <T>(
     fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+  ) => Promise<T>;
+  readonly withMediaSweepLock: <T>(
+    fn: (snapshot: LocalMediaSweepSnapshot) => Promise<T> | T,
+    options?: {
+      readonly leaseCheckOptions?:
+        ActiveMediaWriteLeaseCheckOptions | undefined;
+    },
   ) => Promise<T>;
   readonly readSnapshot: <T>(fn: () => T) => T;
   readonly listHighlights: (
@@ -1148,6 +1163,7 @@ export function createLocalSpaceStore(
   options?: LocalSpaceStoreOptions,
 ): LocalSpaceStore {
   let exclusiveAsyncWriteActive = false;
+  let mediaSweepLockActive = false;
   let internalTxAccessDepth = 0;
   let syncWriteTxDepth = 0;
   let readSnapshotDepth = 0;
@@ -1160,6 +1176,49 @@ export function createLocalSpaceStore(
         "SQLITE_BUSY: database is locked by an active media write lock",
       );
     }
+  }
+
+  function assertNotMediaSweepLocked(): void {
+    if (internalTxAccessDepth > 0) {
+      return;
+    }
+    if (mediaSweepLockActive) {
+      throw new Error(
+        "SQLITE_BUSY: database is locked by an active media sweep lock",
+      );
+    }
+    rawDriver.mediaSweepLock?.assertNotHeld();
+  }
+
+  function isTransientBusyError(error: unknown): boolean {
+    if (!(error instanceof Error)) {
+      return false;
+    }
+    return /SQLITE_BUSY|database is locked/i.test(error.message);
+  }
+
+  async function runShortMainDbTransactionWithRetry<T>(
+    fn: () => T,
+  ): Promise<T> {
+    const maxAttempts = 25;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        internalTxAccessDepth += 1;
+        try {
+          return driver.transaction(fn);
+        } finally {
+          internalTxAccessDepth -= 1;
+        }
+      } catch (error) {
+        if (attempt + 1 >= maxAttempts || !isTransientBusyError(error)) {
+          throw error;
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, 2);
+        });
+      }
+    }
+    throw new Error("SQLITE_BUSY: database remained busy");
   }
 
   const driver: SqliteDriver = {
@@ -2720,6 +2779,7 @@ export function createLocalSpaceStore(
         : null;
     try {
       driver.transaction(() => {
+        assertNotMediaSweepLocked();
         driver.run(
           `insert into media_write_leases (
              lease_id, local_path, owner_pid, owner_instance_id, acquired_at, liveness_socket
@@ -2776,7 +2836,7 @@ export function createLocalSpaceStore(
   async function evaluateActiveMediaWriteLeases(
     rows: readonly z.infer<typeof MediaWriteLeaseRowSchema>[],
     checkOptions: ActiveMediaWriteLeaseCheckOptions | undefined,
-    pruneStaleInTx: boolean,
+    pruneStaleMode: "none" | "in_open_tx" | "standalone_tx",
   ): Promise<readonly string[]> {
     const staleRows: z.infer<typeof MediaWriteLeaseRowSchema>[] = [];
     const activePaths = new Set<string>();
@@ -2790,16 +2850,26 @@ export function createLocalSpaceStore(
         staleRows.push(row);
       }
     }
-    if (pruneStaleInTx && staleRows.length > 0) {
-      internalTxAccessDepth += 1;
-      try {
-        for (const stale of staleRows) {
-          driver.run("delete from media_write_leases where lease_id = ?", [
-            stale.lease_id,
-          ]);
+    if (pruneStaleMode !== "none" && staleRows.length > 0) {
+      if (pruneStaleMode === "in_open_tx") {
+        internalTxAccessDepth += 1;
+        try {
+          for (const stale of staleRows) {
+            driver.run("delete from media_write_leases where lease_id = ?", [
+              stale.lease_id,
+            ]);
+          }
+        } finally {
+          internalTxAccessDepth -= 1;
         }
-      } finally {
-        internalTxAccessDepth -= 1;
+      } else {
+        await runShortMainDbTransactionWithRetry(() => {
+          for (const stale of staleRows) {
+            driver.run("delete from media_write_leases where lease_id = ?", [
+              stale.lease_id,
+            ]);
+          }
+        });
       }
       for (const stale of staleRows) {
         if (stale.liveness_socket !== null) {
@@ -2839,7 +2909,7 @@ export function createLocalSpaceStore(
         await evaluateActiveMediaWriteLeases(
           readMediaWriteLeaseRows(localPath),
           checkOptions,
-          false,
+          "none",
         )
       ).length > 0
     );
@@ -2851,7 +2921,7 @@ export function createLocalSpaceStore(
     return await evaluateActiveMediaWriteLeases(
       readMediaWriteLeaseRows(),
       checkOptions,
-      false,
+      "none",
     );
   }
 
@@ -2971,6 +3041,7 @@ export function createLocalSpaceStore(
   ): void {
     if (paths.length === 0) return;
     driver.transaction(() => {
+      assertNotMediaSweepLocked();
       acknowledgeMediaDeletesInTx(paths);
     });
   }
@@ -3043,92 +3114,149 @@ export function createLocalSpaceStore(
       if (storeClosed) {
         throw new Error("SQLITE_MISUSE: local space store is closed");
       }
-      rawDriver.exec("BEGIN IMMEDIATE");
-      exclusiveAsyncWriteActive = true;
-      let wipedInTx = false;
-      let closeAfterCommitRequested = false;
-      const runInternalWrite = <R>(write: () => R): R => {
-        internalTxAccessDepth += 1;
-        try {
-          return write();
-        } finally {
-          internalTxAccessDepth -= 1;
-        }
-      };
+      rawDriver.mediaSweepLock?.acquireExclusive();
       try {
-        const tx: LocalMediaWriteLockTx = {
-          getActiveSpaceId,
-          getVerifiedUserId,
-          getMediaPathDeleteGuardState,
-          getMediaPathCommitSeq,
-          async hasActiveMediaWriteLease(localPath, checkOptions) {
-            return (
-              (
-                await evaluateActiveMediaWriteLeases(
-                  readMediaWriteLeaseRows(localPath),
-                  checkOptions,
-                  true,
-                )
-              ).length > 0
-            );
-          },
-          async listActiveMediaWriteLeasePaths(checkOptions) {
-            return await evaluateActiveMediaWriteLeases(
-              readMediaWriteLeaseRows(),
-              checkOptions,
-              true,
-            );
-          },
-          listAllLiveMediaPaths,
-          listPendingMediaDeletes,
-          listPendingMediaDeleteEntries,
-          listLiveMediaInSpace,
-          listMediaRowsWithLiveSnapshotInSpace,
-          acknowledgeMediaDeletes(paths) {
-            if (paths.length === 0) return;
-            runInternalWrite(() => {
-              acknowledgeMediaDeletesInTx(paths);
-            });
-          },
-          resolveCachedSpace() {
-            return runInternalWrite(() => resolveCachedSpace());
-          },
-          setActiveSpaceId(spaceId) {
-            runInternalWrite(() => {
-              setActiveSpaceId(spaceId);
-            });
-          },
-          clearVerifiedUserId() {
-            runInternalWrite(() => {
-              clearVerifiedUserId();
-            });
-          },
-          wipe() {
-            runInternalWrite(() => {
-              wipeTablesInTx();
-            });
-            wipedInTx = true;
-          },
-          closeAfterCommit() {
-            closeAfterCommitRequested = true;
-          },
+        rawDriver.exec("BEGIN IMMEDIATE");
+        exclusiveAsyncWriteActive = true;
+        let wipedInTx = false;
+        let closeAfterCommitRequested = false;
+        const runInternalWrite = <R>(write: () => R): R => {
+          internalTxAccessDepth += 1;
+          try {
+            return write();
+          } finally {
+            internalTxAccessDepth -= 1;
+          }
         };
-        const result = await fn(tx);
-        rawDriver.exec("COMMIT");
-        if (wipedInTx) {
-          finalizeWipeMemoryState();
-        }
-        if (closeAfterCommitRequested) {
-          closeStoreNow();
-        }
-        return result;
-      } catch (error) {
         try {
-          rawDriver.exec("ROLLBACK");
-        } catch {}
-        throw error;
+          const tx: LocalMediaWriteLockTx = {
+            getActiveSpaceId,
+            getVerifiedUserId,
+            getMediaPathDeleteGuardState,
+            getMediaPathCommitSeq,
+            async hasActiveMediaWriteLease(localPath, checkOptions) {
+              return (
+                (
+                  await evaluateActiveMediaWriteLeases(
+                    readMediaWriteLeaseRows(localPath),
+                    checkOptions,
+                    "in_open_tx",
+                  )
+                ).length > 0
+              );
+            },
+            async listActiveMediaWriteLeasePaths(checkOptions) {
+              return await evaluateActiveMediaWriteLeases(
+                readMediaWriteLeaseRows(),
+                checkOptions,
+                "in_open_tx",
+              );
+            },
+            listAllLiveMediaPaths,
+            listPendingMediaDeletes,
+            listPendingMediaDeleteEntries,
+            listLiveMediaInSpace,
+            listMediaRowsWithLiveSnapshotInSpace,
+            acknowledgeMediaDeletes(paths) {
+              if (paths.length === 0) return;
+              runInternalWrite(() => {
+                acknowledgeMediaDeletesInTx(paths);
+              });
+            },
+            resolveCachedSpace() {
+              return runInternalWrite(() => resolveCachedSpace());
+            },
+            setActiveSpaceId(spaceId) {
+              runInternalWrite(() => {
+                setActiveSpaceId(spaceId);
+              });
+            },
+            clearVerifiedUserId() {
+              runInternalWrite(() => {
+                clearVerifiedUserId();
+              });
+            },
+            wipe() {
+              runInternalWrite(() => {
+                wipeTablesInTx();
+              });
+              wipedInTx = true;
+            },
+            closeAfterCommit() {
+              closeAfterCommitRequested = true;
+            },
+          };
+          const result = await fn(tx);
+          rawDriver.exec("COMMIT");
+          if (wipedInTx) {
+            finalizeWipeMemoryState();
+          }
+          if (closeAfterCommitRequested) {
+            closeStoreNow();
+          }
+          return result;
+        } catch (error) {
+          try {
+            rawDriver.exec("ROLLBACK");
+          } catch {}
+          throw error;
+        } finally {
+          exclusiveAsyncWriteActive = false;
+        }
       } finally {
-        exclusiveAsyncWriteActive = false;
+        try {
+          rawDriver.mediaSweepLock?.releaseExclusive();
+        } catch {}
+      }
+    } finally {
+      releaseQueue();
+    }
+  }
+
+  async function withMediaSweepLock<T>(
+    fn: (snapshot: LocalMediaSweepSnapshot) => Promise<T> | T,
+    options?: {
+      readonly leaseCheckOptions?:
+        ActiveMediaWriteLeaseCheckOptions | undefined;
+    },
+  ): Promise<T> {
+    let releaseQueue = (): void => {};
+    const previous = mediaWriteLockTail;
+    mediaWriteLockTail = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    await previous;
+    try {
+      if (storeClosed) {
+        throw new Error("SQLITE_MISUSE: local space store is closed");
+      }
+      rawDriver.mediaSweepLock?.acquireExclusive();
+      mediaSweepLockActive = true;
+      try {
+        const rawSnapshot = await runShortMainDbTransactionWithRetry(() => ({
+          activeSpaceId: getActiveSpaceId(),
+          allLiveMediaPaths: listAllLiveMediaPaths(),
+          pendingMediaDeletes: listPendingMediaDeletes(),
+          pendingMediaDeleteEntries: listPendingMediaDeleteEntries(),
+          leaseRows: readMediaWriteLeaseRows(),
+        }));
+        const activeMediaWriteLeasePaths = await evaluateActiveMediaWriteLeases(
+          rawSnapshot.leaseRows,
+          options?.leaseCheckOptions,
+          "standalone_tx",
+        );
+        return await fn({
+          activeSpaceId: rawSnapshot.activeSpaceId,
+          allLiveMediaPaths: rawSnapshot.allLiveMediaPaths,
+          pendingMediaDeletes: rawSnapshot.pendingMediaDeletes,
+          pendingMediaDeleteEntries: rawSnapshot.pendingMediaDeleteEntries,
+          activeMediaWriteLeasePaths,
+        });
+      } finally {
+        mediaSweepLockActive = false;
+        try {
+          rawDriver.mediaSweepLock?.releaseExclusive();
+        } catch {}
       }
     } finally {
       releaseQueue();
@@ -3446,7 +3574,10 @@ export function createLocalSpaceStore(
     readonly pinnedDocumentId?: string | null | undefined;
     readonly nowIso?: string | undefined;
   }): SnapshotEvictionReport {
-    return driver.transaction(() => evictSnapshotsToCapInTx(options));
+    return driver.transaction(() => {
+      assertNotMediaSweepLocked();
+      return evictSnapshotsToCapInTx(options);
+    });
   }
 
   function touchDocumentSnapshot(documentId: string, nowIso?: string): void {
@@ -3537,6 +3668,7 @@ export function createLocalSpaceStore(
       readonly entrySeq: number;
     } | null = null;
     const updated = driver.transaction(() => {
+      assertNotMediaSweepLocked();
       const existing = readMediaStorageState(media.documentId, media.mediaId);
       const previous =
         existing !== null &&
@@ -3648,6 +3780,7 @@ export function createLocalSpaceStore(
     const accessedAt = options?.nowIso ?? new Date().toISOString();
     let appliedRevision: number | null = null;
     const report = driver.transaction(() => {
+      assertNotMediaSweepLocked();
       const existing = readMediaStorageState(media.documentId, media.mediaId);
       const previousPath =
         existing !== null &&
@@ -3819,6 +3952,7 @@ export function createLocalSpaceStore(
       snap.deletedAt === null ? computeUtf8ByteLength(snap.markdownContent) : 0;
 
     return driver.transaction(() => {
+      assertNotMediaSweepLocked();
       driver.run(
         `insert into document_snapshots (
           id, space_id, document_id, markdown_content, extracted_with,
@@ -3924,6 +4058,7 @@ export function createLocalSpaceStore(
   function applyDelta(rawPayload: SyncDeltaPayload): SyncCursorState {
     const payload = SyncDeltaPayloadSchema.parse(rawPayload);
     return driver.transaction(() => {
+      assertNotMediaSweepLocked();
       let observedSpaceId: string | null = null;
 
       let deletedDocumentInDelta = false;
@@ -4818,15 +4953,19 @@ export function createLocalSpaceStore(
       }
     },
     pinDocumentOffline(documentId, spaceId, nowIso) {
-      driver.run(
-        `insert into pinned_offline_documents(document_id,space_id,pinned_at)
+      driver.transaction(() => {
+        assertNotMediaSweepLocked();
+        driver.run(
+          `insert into pinned_offline_documents(document_id,space_id,pinned_at)
         select id,space_id,? from documents where id=? and space_id=? and deleted_at is null
         on conflict(document_id) do nothing`,
-        [nowIso ?? new Date().toISOString(), documentId, spaceId],
-      );
+          [nowIso ?? new Date().toISOString(), documentId, spaceId],
+        );
+      });
     },
     pinDocumentOfflineIfMediaDurable(documentId, spaceId, nowIso) {
       return driver.transaction(() => {
+        assertNotMediaSweepLocked();
         driver.run(
           `insert into pinned_offline_documents(document_id, space_id, pinned_at)
            select d.id, d.space_id, ?
@@ -4869,6 +5008,7 @@ export function createLocalSpaceStore(
     },
     unpinDocumentOffline(documentId, nowIso) {
       return driver.transaction(() => {
+        assertNotMediaSweepLocked();
         driver.run("delete from pinned_offline_documents where document_id=?", [
           documentId,
         ]);
@@ -4955,6 +5095,7 @@ export function createLocalSpaceStore(
         readonly entrySeq: number;
       }[] = [];
       driver.transaction(() => {
+        assertNotMediaSweepLocked();
         for (const entry of entries) {
           const matchingRows = (
             entry.expectedLocalPath !== undefined
@@ -5069,6 +5210,7 @@ export function createLocalSpaceStore(
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     withMediaWriteLock,
+    withMediaSweepLock,
     readSnapshot,
     listHighlights(documentId) {
       const rows =
@@ -6302,7 +6444,10 @@ export function createLocalSpaceStore(
       return CountRowSchema.parse(first).count;
     },
     wipe() {
-      driver.transaction(wipeTablesInTx);
+      driver.transaction(() => {
+        assertNotMediaSweepLocked();
+        wipeTablesInTx();
+      });
       finalizeWipeMemoryState();
     },
     getStats,
