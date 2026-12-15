@@ -10947,4 +10947,192 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-5] startup pending purge protects current Space pending paths without stale async reads before purge", async () => {
+    const bytesA = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 1, 2]);
+    const bytesB = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 3, 4, 3, 4]);
+    const bytesAlt = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5, 6, 5, 6]);
+    const hashA = createHash("sha256").update(bytesA).digest("hex");
+    const hashB = createHash("sha256").update(bytesB).digest("hex");
+    const hashAlt = createHash("sha256").update(bytesAlt).digest("hex");
+    const staleSpaceAPath = `file:///document/${SPACE_A}/${hashA}.png`;
+    const cachePathB = `file:///cache/${SPACE_B}/${hashB}.png`;
+    const durablePathB = `file:///document/${SPACE_B}/${hashB}.png`;
+    const missingDurablePathB = `file:///document/${SPACE_B}/${hashAlt}.png`;
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r18-f1-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const files = new Map<string, Uint8Array>([
+        [staleSpaceAPath, new Uint8Array(bytesA)],
+      ]);
+      let pendingPurge = false;
+      let failPurgeAll = true;
+      let switchedDuringRead = false;
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (!switchedDuringRead && path === durablePathB) {
+            switchedDuringRead = true;
+            storeB.updateDocumentMediaPath({
+              documentId: DOC_OLD,
+              mediaId: MEDIA_1,
+              localPath: missingDurablePathB,
+              storageRoot: "document",
+              byteSize: bytesAlt.byteLength,
+              nowIso: NOW_ISO,
+            });
+          }
+          return snapshot;
+        },
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        markPendingMediaPurge: async () => {
+          pendingPurge = true;
+        },
+        hasPendingMediaPurge: async () => pendingPurge,
+        clearPendingMediaPurge: async () => {
+          pendingPurge = false;
+        },
+        purgeUnreferencedMedia: async (livePaths) => {
+          const removed: string[] = [];
+          for (const path of Array.from(files.keys())) {
+            if (!livePaths.has(path)) {
+              files.delete(path);
+              removed.push(path);
+            }
+          }
+          return removed;
+        },
+        purgeAllMedia: async () => {
+          if (failPurgeAll) {
+            throw new Error("EIO");
+          }
+          files.clear();
+        },
+      };
+
+      await performMobileSpaceSwitch({
+        store: storeA,
+        storage: createChunkedSecureStorage({
+          async getItemAsync() {
+            return null;
+          },
+          async setItemAsync() {},
+          async deleteItemAsync() {},
+        }),
+        nextSpaceId: SPACE_B,
+        purgeLocalMedia: async () => {
+          await backend.markPendingMediaPurge?.();
+          await backend.purgeAllMedia();
+        },
+        wipeAppGroup: () => true,
+        clearProjectsSnapshot: () => true,
+        force: true,
+      }).catch(() => undefined);
+
+      expect(pendingPurge).toBe(true);
+      storeA.setActiveSpaceOwner(SPACE_B, USER_ID);
+      storeA.applyDelta({
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_B,
+            title: "Space B Doc",
+            author: null,
+            canonicalUrl: "https://example.com/r18-f1",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "55555555-5555-4555-8555-555555555571",
+            spaceId: SPACE_B,
+            documentId: DOC_OLD,
+            markdownContent: `![B](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r18-f1",
+            extractedWith: "defuddle",
+            capturedAt: NOW_ISO,
+            syncSeq: 1,
+            syncXid: 1,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      files.set(cachePathB, new Uint8Array(bytesB));
+      files.set(durablePathB, new Uint8Array(bytesB));
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_B,
+          localPath: cachePathB,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: bytesB.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: NOW_ISO },
+      );
+      storeA.updateDocumentMediaPath({
+        documentId: DOC_OLD,
+        mediaId: MEDIA_1,
+        localPath: durablePathB,
+        storageRoot: "document",
+        byteSize: bytesB.byteLength,
+        nowIso: NOW_ISO,
+      });
+      failPurgeAll = false;
+
+      const recovered = await recoverMediaStorageOnStartup({
+        getStore: () => storeA,
+        fileBackend: backend,
+      });
+
+      expect(switchedDuringRead).toBe(true);
+      expect(recovered.recoveredPendingPurge).toBe(true);
+      expect(pendingPurge).toBe(false);
+      expect(files.has(staleSpaceAPath)).toBe(false);
+      expect(files.has(cachePathB) || files.has(durablePathB)).toBe(true);
+      expect(files.has(cachePathB)).toBe(true);
+      expect(files.has(durablePathB)).toBe(true);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
