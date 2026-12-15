@@ -1056,6 +1056,7 @@ export async function ensureDocumentMediaCached(
   const isLiveMediaPathInStore = (
     mediaId: string,
     expectedPath: string,
+    expectedRevision: number,
   ): boolean => {
     const liveRow = options
       .getStore()
@@ -1064,7 +1065,8 @@ export async function ensureDocumentMediaCached(
     return (
       liveRow !== undefined &&
       liveRow.evicted_at === null &&
-      liveRow.local_path === expectedPath
+      liveRow.local_path === expectedPath &&
+      liveRow.revision === expectedRevision
     );
   };
 
@@ -1131,7 +1133,10 @@ export async function ensureDocumentMediaCached(
             liveAfterVerify.evicted_at === null &&
             liveAfterVerify.local_path !== null
           ) {
-            if (liveAfterVerify.local_path !== row.local_path) {
+            if (
+              liveAfterVerify.local_path !== row.local_path ||
+              liveAfterVerify.revision !== row.revision
+            ) {
               const switchedOk = await isVerifiedLocalMediaFile({
                 fileBackend: options.fileBackend,
                 localPath: liveAfterVerify.local_path,
@@ -1143,7 +1148,11 @@ export async function ensureDocumentMediaCached(
               }
               if (
                 !switchedOk ||
-                !isLiveMediaPathInStore(mediaId, liveAfterVerify.local_path)
+                !isLiveMediaPathInStore(
+                  mediaId,
+                  liveAfterVerify.local_path,
+                  liveAfterVerify.revision,
+                )
               ) {
                 missingIds.push(mediaId);
               }
@@ -1212,7 +1221,11 @@ export async function ensureDocumentMediaCached(
         }
         if (
           repairedStatus === "verified" &&
-          isLiveMediaPathInStore(entry.mediaId, current.local_path)
+          isLiveMediaPathInStore(
+            entry.mediaId,
+            current.local_path,
+            current.revision,
+          )
         ) {
           continue;
         }
@@ -1253,7 +1266,11 @@ export async function ensureDocumentMediaCached(
             }
             if (
               !recheckedOk ||
-              !isLiveMediaPathInStore(entry.mediaId, afterRecheck.local_path)
+              !isLiveMediaPathInStore(
+                entry.mediaId,
+                afterRecheck.local_path,
+                afterRecheck.revision,
+              )
             ) {
               clearedAny = true;
               clearedRowsByMediaId.set(entry.mediaId, afterRecheck);
@@ -1573,7 +1590,13 @@ export async function ensureDocumentMediaCached(
                 sawVanishedCandidate = true;
                 continue;
               }
-              if (!isLiveMediaPathInStore(mediaId, restoredPath)) {
+              if (
+                !isLiveMediaPathInStore(
+                  mediaId,
+                  restoredPath,
+                  restored.revision,
+                )
+              ) {
                 resetCandidateRetry();
                 sawVanishedCandidate = true;
                 continue;
@@ -1738,7 +1761,9 @@ export async function ensureDocumentMediaCached(
               sawVanishedCandidate = true;
               continue;
             }
-            if (!isLiveMediaPathInStore(mediaId, restoredPath)) {
+            if (
+              !isLiveMediaPathInStore(mediaId, restoredPath, restored.revision)
+            ) {
               resetCandidateRetry();
               sawVanishedCandidate = true;
               continue;
@@ -1879,12 +1904,13 @@ export async function ensureDocumentMediaCached(
             liveRow !== undefined &&
             liveRow.evicted_at === null &&
             liveRow.local_path === checkedPath &&
+            liveRow.revision === checkedRevision &&
             liveRow.mime_type === currentRow.mime_type &&
             liveRow.byte_size === currentRow.byte_size
           ) {
             verifiedById.set(mediaId, {
               localPath: checkedPath,
-              revision: liveRow.revision,
+              revision: checkedRevision,
               mimeType: liveRow.mime_type,
               byteSize: liveRow.byte_size,
             });
@@ -2560,7 +2586,13 @@ export async function ensureDocumentMediaCached(
                     return { kind: "cancelled" };
                   }
                   if (storedStatus === "verified") {
-                    if (isLiveMediaPathInStore(normalizedMediaId, storedPath)) {
+                    if (
+                      isLiveMediaPathInStore(
+                        normalizedMediaId,
+                        storedPath,
+                        storedRow.revision,
+                      )
+                    ) {
                       break;
                     }
                     mediaCached = false;
@@ -2901,6 +2933,7 @@ export async function migratePinnedDocumentMedia(
       afterRow !== undefined &&
       afterRow.evicted_at === null &&
       afterRow.local_path === liveRow.local_path &&
+      afterRow.revision === liveRow.revision &&
       afterRow.storage_root === "document"
     );
   };
@@ -3077,6 +3110,7 @@ export async function migratePinnedDocumentMedia(
         liveAfter !== undefined &&
         liveAfter.evicted_at === null &&
         liveAfter.local_path === durableRow.local_path &&
+        liveAfter.revision === durableRow.revision &&
         liveAfter.storage_root === "document"
       ) {
         continue;
@@ -3949,7 +3983,11 @@ export async function migratePinnedDocumentMedia(
         failureReason = "Media cache reference no longer exists.";
         continue;
       }
-      if (afterSwitchRow.local_path === targetPath) {
+      if (
+        switchedRow !== undefined &&
+        afterSwitchRow.local_path === targetPath &&
+        afterSwitchRow.revision === switchedRow.revision
+      ) {
         targetPathCommitted = true;
         migratedCount += 1;
         continue;

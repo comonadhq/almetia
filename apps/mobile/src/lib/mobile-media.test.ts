@@ -13144,4 +13144,217 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] Reader recount and durable verification never stamp verified bytes onto a newer SQLite revision", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r23-f4-rev-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+
+      const validBytes = new Uint8Array([137, 80, 78, 71, 81, 82, 83, 84]);
+      const corruptBytes = new Uint8Array([137, 80, 78, 71, 11, 12, 13, 14]);
+      const validHash = sha256BytesHex(validBytes);
+      const cachePath = `file:///cache/${SPACE_A}/${validHash}.png`;
+      const DOC_REV = "11111111-1111-4111-8111-111111119606";
+      const MEDIA_REV = "22222222-2222-4222-8222-222222229604";
+      const nowIso = "2026-12-15T05:30:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_REV,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Rev",
+            author: null,
+            canonicalUrl: "https://example.com/r23-f4",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339606",
+            documentId: DOC_REV,
+            spaceId: SPACE_A,
+            markdownContent: `Doc Rev\n\n![Img](almetia-media:${MEDIA_REV})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r23-f4",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_REV,
+          mediaId: MEDIA_REV,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T05:30:01.000Z" },
+      );
+
+      const files = new Map<string, Uint8Array>([
+        [cachePath, new Uint8Array(validBytes)],
+      ]);
+      let readCount = 0;
+      let mutatedDuringRecount = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (path === cachePath) {
+            readCount += 1;
+            if (readCount === 3 && !mutatedDuringRecount) {
+              mutatedDuringRecount = true;
+              files.set(cachePath, new Uint8Array(corruptBytes));
+              storeB.upsertDocumentMediaCache(
+                {
+                  documentId: DOC_REV,
+                  mediaId: MEDIA_REV,
+                  spaceId: SPACE_A,
+                  localPath: cachePath,
+                  storageRoot: "cache",
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 10,
+                  height: 10,
+                },
+                { nowIso: "2026-12-15T05:30:02.000Z" },
+              );
+            }
+          }
+          return snapshot;
+        },
+        downloadToPath: async () => {
+          throw new Error("Offline");
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_REV,
+        mediaSlots: [
+          {
+            id: "slot-1",
+            mediaId: MEDIA_REV,
+            anchorOffset: 0,
+            alt: "Img",
+            placement: "block",
+            blockId: "b-0",
+            afterBlockIndex: 0,
+          },
+        ],
+        getStore: () => storeA,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(mutatedDuringRecount).toBe(true);
+      if (result.kind === "ok") {
+        expect(result.cachedCount).toBe(0);
+      } else {
+        expect(result.kind).toBe("auth_required");
+      }
+      expect(storeA.listDocumentMedia(DOC_REV)[0]?.local_path).toBeNull();
+
+      const durablePath = `file:///document/${SPACE_A}/${validHash}.png`;
+      files.set(durablePath, new Uint8Array(validBytes));
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_REV,
+          mediaId: MEDIA_REV,
+          spaceId: SPACE_A,
+          localPath: durablePath,
+          storageRoot: "document",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T05:30:03.000Z" },
+      );
+      let mutatedDurableDuringRead = false;
+      const durableBackend: MobileMediaFileBackend = {
+        ...backend,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          const snapshot =
+            existing === undefined ? null : new Uint8Array(existing);
+          if (path === durablePath && !mutatedDurableDuringRead) {
+            mutatedDurableDuringRead = true;
+            files.set(durablePath, new Uint8Array(corruptBytes));
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_REV,
+                mediaId: MEDIA_REV,
+                spaceId: SPACE_A,
+                localPath: durablePath,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                width: 10,
+                height: 10,
+              },
+              { nowIso: "2026-12-15T05:30:04.000Z" },
+            );
+          }
+          return snapshot;
+        },
+      };
+      const durableResult = await migratePinnedDocumentMedia({
+        documentId: DOC_REV,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => storeA,
+        fileBackend: durableBackend,
+        nowIso,
+      });
+      expect(mutatedDurableDuringRead).toBe(true);
+      expect(durableResult.kind).toBe("storage_error");
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
