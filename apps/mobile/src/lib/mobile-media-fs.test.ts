@@ -23,6 +23,7 @@ let failDeletePrefixes: string[] = [];
 let corruptNextCopy = false;
 let nextDownloadBytes: Uint8Array | null = null;
 let onDownloadStart: ((destinationUri: string) => void) | null = null;
+let failReadOncePaths = new Set<string>();
 
 function normalizeUri(parts: readonly (string | { readonly uri: string })[]) {
   const segments = parts.map((part) =>
@@ -117,6 +118,9 @@ class MockFile {
   }
   async bytes(): Promise<Uint8Array<ArrayBuffer>> {
     await Promise.resolve();
+    if (failReadOncePaths.delete(this.uri)) {
+      throw new Error(`EIO: transient read error for ${this.uri}`);
+    }
     const existing = files.get(this.uri);
     if (existing === undefined) {
       throw new Error(`File missing: ${this.uri}`);
@@ -202,6 +206,7 @@ describe("@almetia/mobile Expo media file backend", () => {
     corruptNextCopy = false;
     nextDownloadBytes = null;
     onDownloadStart = null;
+    failReadOncePaths = new Set<string>();
   });
 
   test("[criterion:CACHE-4] awaits async Expo File.copy, File.move, and marker File.write cleanly", async () => {
@@ -1064,6 +1069,109 @@ describe("@almetia/mobile Expo media file backend", () => {
       expect(externalResult.failedCount).toBe(1);
     }
     expect(store.listDocumentMedia(docIdExternal)[0]?.local_path).toBeNull();
+    store.close();
+  });
+
+  test("[criterion:CACHE-4] preserves a valid pending recovery copy when Expo File.bytes throws a transient EIO error during startup recovery", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111181";
+    const docId = "22222222-2222-4222-8222-222222222281";
+    const mediaId = "33333333-3333-4333-8333-333333333381";
+    const nowIso = "2026-12-15T01:00:00.000Z";
+    const validBytes = new Uint8Array([137, 80, 78, 71, 41, 42, 43, 44]);
+    const validHash = sha256BytesHex(validBytes);
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const durablePath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, "user-eio-recovery");
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Transient EIO recovery doc",
+          author: null,
+          canonicalUrl: "https://example.com/eio-recovery",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444481",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-eio-1",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    files.set(cachePath, new Uint8Array(validBytes));
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docId,
+        mediaId,
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+        width: 100,
+        height: 100,
+      },
+      { nowIso },
+    );
+    store.updateDocumentMediaPath({
+      documentId: docId,
+      mediaId,
+      localPath: durablePath,
+      storageRoot: "document",
+      byteSize: validBytes.byteLength,
+      nowIso,
+    });
+    files.delete(durablePath);
+
+    failReadOncePaths.add(cachePath);
+    const recovered = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+
+    expect(recovered.deletedPaths).not.toContain(cachePath);
+    expect(recovered.sweptPaths).not.toContain(cachePath);
+    expect(await backend.fileExists(cachePath)).toBe(true);
+    expect([...((await backend.readFileBytes?.(cachePath)) ?? [])]).toEqual([
+      ...validBytes,
+    ]);
+    expect(store.listPendingMediaDeletes()).toContain(cachePath);
     store.close();
   });
 });

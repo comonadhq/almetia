@@ -153,11 +153,7 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     }
   },
   async fileExists(path) {
-    try {
-      return new File(path).exists;
-    } catch {
-      return false;
-    }
+    return new File(path).exists;
   },
   async getFileSize(path) {
     try {
@@ -173,14 +169,19 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     }
   },
   async readFileBytes(path) {
-    try {
-      const file = new File(path);
-      if (!file.exists) {
-        return null;
-      }
-      return await file.bytes();
-    } catch {
+    const file = new File(path);
+    if (!file.exists) {
       return null;
+    }
+    try {
+      return await file.bytes();
+    } catch (error) {
+      try {
+        if (!new File(path).exists) {
+          return null;
+        }
+      } catch {}
+      throw error;
     }
   },
   atomicDownloadStaging: true,

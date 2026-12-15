@@ -11363,4 +11363,155 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-4] preserves a pending recovery copy and live media files when verification hits a transient read error", async () => {
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_A, USER_ID);
+
+    const bytes = new Uint8Array([137, 80, 78, 71, 61, 62, 63, 64]);
+    const hash = sha256BytesHex(bytes);
+    const cachePath = `file:///cache/${SPACE_A}/${hash}.png`;
+    const durablePath = `file:///document/${SPACE_A}/${hash}.png`;
+    const files = new Map<string, Uint8Array>([
+      [cachePath, new Uint8Array(bytes)],
+    ]);
+    const DOC_EIO = "11111111-1111-4111-8111-111111119191";
+    const MEDIA_EIO = "22222222-2222-4222-8222-222222229191";
+    const SNAP_EIO = "33333333-3333-4333-8333-333333339191";
+    const nowIso = "2026-12-15T01:05:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_EIO,
+          spaceId: SPACE_A,
+          kind: "web",
+          title: "Read error recovery doc",
+          author: null,
+          canonicalUrl: "https://example.com/r19-eio",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: SNAP_EIO,
+          documentId: DOC_EIO,
+          spaceId: SPACE_A,
+          markdownContent: `Body\n\n![Pic](almetia-media:${MEDIA_EIO})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-r19-eio",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+    store.upsertDocumentMediaCache(
+      {
+        documentId: DOC_EIO,
+        mediaId: MEDIA_EIO,
+        spaceId: SPACE_A,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: bytes.byteLength,
+        width: 10,
+        height: 10,
+      },
+      { nowIso },
+    );
+    store.updateDocumentMediaPath({
+      documentId: DOC_EIO,
+      mediaId: MEDIA_EIO,
+      localPath: durablePath,
+      storageRoot: "document",
+      byteSize: bytes.byteLength,
+      nowIso,
+    });
+
+    let readMode: "throw" | "null" | "ok" = "throw";
+    const backend: MobileMediaFileBackend = {
+      mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+        `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+      ensureSpaceMediaDir: async () => {},
+      fileExists: async (path) => files.has(path),
+      getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+      readFileBytes: async (path) => {
+        if (path === cachePath && readMode === "throw") {
+          throw new Error("EIO: transient I/O error");
+        }
+        if (path === cachePath && readMode === "null") {
+          return null;
+        }
+        const existing = files.get(path);
+        return existing === undefined ? null : new Uint8Array(existing);
+      },
+      downloadToPath: async () => {},
+      deleteFileIfExists: async (path) => {
+        files.delete(path);
+      },
+      purgeAllMedia: async () => {
+        files.clear();
+      },
+    };
+
+    const removedOnThrow = await drainPendingMediaDeletes(store, backend);
+    expect(removedOnThrow).toEqual([]);
+    expect(files.has(cachePath)).toBe(true);
+    expect(store.listPendingMediaDeletes()).toContain(cachePath);
+
+    readMode = "null";
+    const removedOnNullWhileExisting = await drainPendingMediaDeletes(
+      store,
+      backend,
+    );
+    expect(removedOnNullWhileExisting).toEqual([]);
+    expect(files.has(cachePath)).toBe(true);
+    expect(store.listPendingMediaDeletes()).toContain(cachePath);
+
+    readMode = "ok";
+    const removedWhenHealthy = await drainPendingMediaDeletes(store, backend);
+    expect(removedWhenHealthy).toEqual([]);
+    expect(files.get(cachePath)).toEqual(bytes);
+    expect(store.listPendingMediaDeletes()).toContain(cachePath);
+
+    files.set(durablePath, new Uint8Array(bytes));
+    const persistentReadErrorBackend: MobileMediaFileBackend = {
+      ...backend,
+      readFileBytes: async (path) => {
+        if (path === durablePath) {
+          throw new Error("EIO: persistent durable read error");
+        }
+        const existing = files.get(path);
+        return existing === undefined ? null : new Uint8Array(existing);
+      },
+    };
+    const pinResult = await migratePinnedDocumentMedia({
+      spaceId: SPACE_A,
+      sessionUserId: USER_ID,
+      documentId: DOC_EIO,
+      getStore: () => store,
+      fileBackend: persistentReadErrorBackend,
+      nowIso,
+    });
+    expect(pinResult.kind).toBe("storage_error");
+    expect(files.get(durablePath)).toEqual(bytes);
+    expect(store.listDocumentMedia(DOC_EIO)[0]?.local_path).toBe(durablePath);
+    store.close();
+  });
 });

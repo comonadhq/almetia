@@ -202,27 +202,58 @@ function matchesExpectedMediaBytes(
   return sha256BytesHex(bytes) === expectedContentHash.toLowerCase();
 }
 
+type LocalMediaFileVerificationStatus =
+  "verified" | "missing" | "corrupt" | "read_error";
+
+async function verifyLocalMediaFileStatus(params: {
+  readonly fileBackend: MobileMediaFileBackend;
+  readonly localPath: string;
+  readonly mimeType: string;
+  readonly byteSize: number;
+}): Promise<LocalMediaFileVerificationStatus> {
+  let exists: boolean;
+  try {
+    exists = await params.fileBackend.fileExists(params.localPath);
+  } catch {
+    return "read_error";
+  }
+  if (!exists) {
+    return "missing";
+  }
+  if (params.fileBackend.readFileBytes === undefined) {
+    return "verified";
+  }
+  const { stem } = parseCachedMediaFileName(params.localPath, params.mimeType);
+  if (!SHA256_HEX_RE.test(stem)) {
+    return "verified";
+  }
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await params.fileBackend.readFileBytes(params.localPath);
+  } catch {
+    return "read_error";
+  }
+  if (bytes === null) {
+    try {
+      return (await params.fileBackend.fileExists(params.localPath))
+        ? "read_error"
+        : "missing";
+    } catch {
+      return "read_error";
+    }
+  }
+  return matchesExpectedMediaBytes(bytes, params.byteSize, stem)
+    ? "verified"
+    : "corrupt";
+}
+
 export async function isVerifiedLocalMediaFile(params: {
   readonly fileBackend: MobileMediaFileBackend;
   readonly localPath: string;
   readonly mimeType: string;
   readonly byteSize: number;
 }): Promise<boolean> {
-  if (!(await params.fileBackend.fileExists(params.localPath))) {
-    return false;
-  }
-  if (params.fileBackend.readFileBytes === undefined) {
-    return true;
-  }
-  const { stem } = parseCachedMediaFileName(params.localPath, params.mimeType);
-  if (!SHA256_HEX_RE.test(stem)) {
-    return true;
-  }
-  return matchesExpectedMediaBytes(
-    await params.fileBackend.readFileBytes(params.localPath),
-    params.byteSize,
-    stem,
-  );
+  return (await verifyLocalMediaFileStatus(params)) === "verified";
 }
 
 async function isVerifiedExistingMediaFile(params: {
@@ -231,19 +262,33 @@ async function isVerifiedExistingMediaFile(params: {
   readonly expectedContentHash: string;
   readonly expectedByteSize: number;
   readonly hasLiveSqlRef: boolean;
+  readonly preserveOnReadError?: boolean;
 }): Promise<boolean> {
-  if (!(await params.backend.fileExists(params.targetPath))) {
-    return false;
+  try {
+    if (!(await params.backend.fileExists(params.targetPath))) {
+      return false;
+    }
+    if (params.backend.readFileBytes !== undefined) {
+      const bytes = await params.backend.readFileBytes(params.targetPath);
+      if (bytes === null) {
+        if (
+          params.preserveOnReadError === true &&
+          (await params.backend.fileExists(params.targetPath))
+        ) {
+          return true;
+        }
+        return false;
+      }
+      return matchesExpectedMediaBytes(
+        bytes,
+        params.expectedByteSize,
+        params.expectedContentHash,
+      );
+    }
+    return params.hasLiveSqlRef;
+  } catch {
+    return params.preserveOnReadError === true;
   }
-  if (params.backend.readFileBytes !== undefined) {
-    const bytes = await params.backend.readFileBytes(params.targetPath);
-    return matchesExpectedMediaBytes(
-      bytes,
-      params.expectedByteSize,
-      params.expectedContentHash,
-    );
-  }
-  return params.hasLiveSqlRef;
 }
 
 async function downloadMediaPathShared(params: {
@@ -308,6 +353,7 @@ async function downloadMediaPathShared(params: {
               expectedContentHash: params.expectedContentHash,
               expectedByteSize: params.expectedByteSize,
               hasLiveSqlRef: false,
+              preserveOnReadError: true,
             }));
           if (!hasVerifiedBytes && !isLiveReferencedSafely()) {
             await deleteMediaPathQuietly(backend, targetPath);
@@ -525,7 +571,7 @@ export async function drainPendingMediaDeletes(
           });
         }
         if (hasMissingLiveReplacement && !hasVerifiedLiveCopy) {
-          const pendingVerified = await isVerifiedLocalMediaFile({
+          const pendingStatus = await verifyLocalMediaFileStatus({
             fileBackend,
             localPath: path,
             mimeType: entry.mime_type,
@@ -534,11 +580,22 @@ export async function drainPendingMediaDeletes(
           if (isStillValid !== undefined && !isStillValid()) {
             return removed;
           }
-          if (pendingVerified) {
-            skipDelete = true;
-            break;
+          switch (pendingStatus) {
+            case "verified":
+            case "read_error":
+              skipDelete = true;
+              break;
+            case "missing":
+            case "corrupt":
+              verifiedStableSnapshot = true;
+              break;
+            default: {
+              const exhaustive: never = pendingStatus;
+              throw new Error(
+                `Unhandled local media verification status: ${String(exhaustive)}`,
+              );
+            }
           }
-          verifiedStableSnapshot = true;
           break;
         }
         if (store.hasLiveMediaPathReference(path)) {
@@ -796,7 +853,7 @@ export async function ensureDocumentMediaCached(
       row.local_path !== null &&
       row.evicted_at === null
     ) {
-      let existingOk = await isVerifiedLocalMediaFile({
+      let existingStatus = await verifyLocalMediaFileStatus({
         fileBackend: options.fileBackend,
         localPath: row.local_path,
         mimeType: row.mime_type,
@@ -805,7 +862,7 @@ export async function ensureDocumentMediaCached(
       if (!isContextStillValidSync()) {
         return { kind: "cancelled" };
       }
-      if (!existingOk) {
+      if (existingStatus !== "verified") {
         const activeDownload = inFlightDownloadsByBackend
           .get(options.fileBackend)
           ?.get(row.local_path);
@@ -817,7 +874,7 @@ export async function ensureDocumentMediaCached(
           if (!completed || !isContextStillValidSync()) {
             return { kind: "cancelled" };
           }
-          existingOk = await isVerifiedLocalMediaFile({
+          existingStatus = await verifyLocalMediaFileStatus({
             fileBackend: options.fileBackend,
             localPath: row.local_path,
             mimeType: row.mime_type,
@@ -830,7 +887,7 @@ export async function ensureDocumentMediaCached(
           if (!isContextStillValidSync()) {
             return { kind: "cancelled" };
           }
-          existingOk = await isVerifiedLocalMediaFile({
+          existingStatus = await verifyLocalMediaFileStatus({
             fileBackend: options.fileBackend,
             localPath: row.local_path,
             mimeType: row.mime_type,
@@ -841,43 +898,57 @@ export async function ensureDocumentMediaCached(
           }
         }
       }
-      if (existingOk) {
-        const liveAfterVerify = options
-          .getStore()
-          .listDocumentMedia(options.documentId)
-          .find((entry) => entry.media_id.toLowerCase() === mediaId);
-        if (
-          liveAfterVerify !== undefined &&
-          liveAfterVerify.evicted_at === null &&
-          liveAfterVerify.local_path !== null
-        ) {
-          if (liveAfterVerify.local_path !== row.local_path) {
-            const switchedOk = await isVerifiedLocalMediaFile({
-              fileBackend: options.fileBackend,
-              localPath: liveAfterVerify.local_path,
-              mimeType: liveAfterVerify.mime_type,
-              byteSize: liveAfterVerify.byte_size,
-            });
-            if (!isContextStillValidSync()) {
-              return { kind: "cancelled" };
+      switch (existingStatus) {
+        case "verified": {
+          const liveAfterVerify = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find((entry) => entry.media_id.toLowerCase() === mediaId);
+          if (
+            liveAfterVerify !== undefined &&
+            liveAfterVerify.evicted_at === null &&
+            liveAfterVerify.local_path !== null
+          ) {
+            if (liveAfterVerify.local_path !== row.local_path) {
+              const switchedOk = await isVerifiedLocalMediaFile({
+                fileBackend: options.fileBackend,
+                localPath: liveAfterVerify.local_path,
+                mimeType: liveAfterVerify.mime_type,
+                byteSize: liveAfterVerify.byte_size,
+              });
+              if (!isContextStillValidSync()) {
+                return { kind: "cancelled" };
+              }
+              if (
+                !switchedOk ||
+                !isLiveMediaPathInStore(mediaId, liveAfterVerify.local_path)
+              ) {
+                missingIds.push(mediaId);
+              }
             }
-            if (
-              !switchedOk ||
-              !isLiveMediaPathInStore(mediaId, liveAfterVerify.local_path)
-            ) {
-              missingIds.push(mediaId);
-            }
+          } else {
+            missingIds.push(mediaId);
           }
-        } else {
-          missingIds.push(mediaId);
+          break;
         }
-      } else {
-        staleOnDiskEntries.push({
-          mediaId,
-          expectedLocalPath: row.local_path,
-          expectedRevision: row.revision,
-          row,
-        });
+        case "read_error":
+          missingIds.push(mediaId);
+          break;
+        case "missing":
+        case "corrupt":
+          staleOnDiskEntries.push({
+            mediaId,
+            expectedLocalPath: row.local_path,
+            expectedRevision: row.revision,
+            row,
+          });
+          break;
+        default: {
+          const exhaustive: never = existingStatus;
+          throw new Error(
+            `Unhandled local media verification status: ${String(exhaustive)}`,
+          );
+        }
       }
     } else {
       missingIds.push(mediaId);
@@ -908,7 +979,7 @@ export async function ensureDocumentMediaCached(
         (current.local_path !== entry.expectedLocalPath ||
           current.revision !== entry.expectedRevision)
       ) {
-        const repairedOk = await isVerifiedLocalMediaFile({
+        const repairedStatus = await verifyLocalMediaFileStatus({
           fileBackend: options.fileBackend,
           localPath: current.local_path,
           mimeType: current.mime_type,
@@ -918,12 +989,12 @@ export async function ensureDocumentMediaCached(
           return { kind: "cancelled" };
         }
         if (
-          repairedOk &&
+          repairedStatus === "verified" &&
           isLiveMediaPathInStore(entry.mediaId, current.local_path)
         ) {
           continue;
         }
-        if (repairedOk) {
+        if (repairedStatus === "verified" || repairedStatus === "read_error") {
           clearedAny = true;
           clearedRowsByMediaId.set(entry.mediaId, current);
           missingIds.push(entry.mediaId);
@@ -1204,7 +1275,7 @@ export async function ensureDocumentMediaCached(
               restored.local_path !== null
             ) {
               const restoredPath = restored.local_path;
-              const restoredVerified = await isVerifiedLocalMediaFile({
+              const restoredStatus = await verifyLocalMediaFileStatus({
                 fileBackend: options.fileBackend,
                 localPath: restoredPath,
                 mimeType: restored.mime_type,
@@ -1213,7 +1284,12 @@ export async function ensureDocumentMediaCached(
               if (!isContextStillValidSync()) {
                 return "cancelled";
               }
-              if (!restoredVerified) {
+              if (restoredStatus === "read_error") {
+                durablePathStored = restored.local_path === documentPath;
+                sawVanishedCandidate = true;
+                continue;
+              }
+              if (restoredStatus !== "verified") {
                 const recheckStore = options.getStore();
                 if (
                   recheckStore.getActiveSpaceId() === options.spaceId &&
@@ -1337,7 +1413,7 @@ export async function ensureDocumentMediaCached(
             restored.local_path !== null
           ) {
             const restoredPath = restored.local_path;
-            const restoredVerified = await isVerifiedLocalMediaFile({
+            const restoredStatus = await verifyLocalMediaFileStatus({
               fileBackend: options.fileBackend,
               localPath: restoredPath,
               mimeType: restored.mime_type,
@@ -1346,7 +1422,11 @@ export async function ensureDocumentMediaCached(
             if (!isContextStillValidSync()) {
               return "cancelled";
             }
-            if (!restoredVerified) {
+            if (restoredStatus === "read_error") {
+              sawVanishedCandidate = true;
+              continue;
+            }
+            if (restoredStatus !== "verified") {
               const recheckStore = options.getStore();
               if (
                 recheckStore.getActiveSpaceId() === options.spaceId &&
@@ -1495,7 +1575,7 @@ export async function ensureDocumentMediaCached(
         }
         const checkedPath = currentRow.local_path;
         const checkedRevision = currentRow.revision;
-        const verified = await isVerifiedLocalMediaFile({
+        const verificationStatus = await verifyLocalMediaFileStatus({
           fileBackend: options.fileBackend,
           localPath: checkedPath,
           mimeType: currentRow.mime_type,
@@ -1508,7 +1588,7 @@ export async function ensureDocumentMediaCached(
           .getStore()
           .listDocumentMedia(options.documentId)
           .find((entry) => entry.media_id.toLowerCase() === mediaId);
-        if (verified) {
+        if (verificationStatus === "verified") {
           if (
             liveRow !== undefined &&
             liveRow.evicted_at === null &&
@@ -1535,7 +1615,10 @@ export async function ensureDocumentMediaCached(
           missingLiveIds.add(mediaId);
           return "ok";
         }
-        if (isActiveMediaWritePath(checkedPath)) {
+        if (
+          verificationStatus === "read_error" ||
+          isActiveMediaWritePath(checkedPath)
+        ) {
           missingLiveIds.add(mediaId);
           return "ok";
         }
@@ -2134,7 +2217,7 @@ export async function ensureDocumentMediaCached(
                     break;
                   }
                   const storedPath = storedRow.local_path;
-                  const storedVerified = await isVerifiedLocalMediaFile({
+                  const storedStatus = await verifyLocalMediaFileStatus({
                     fileBackend: options.fileBackend,
                     localPath: storedPath,
                     mimeType: storedRow.mime_type,
@@ -2153,12 +2236,16 @@ export async function ensureDocumentMediaCached(
                   ) {
                     return { kind: "cancelled" };
                   }
-                  if (storedVerified) {
+                  if (storedStatus === "verified") {
                     if (isLiveMediaPathInStore(normalizedMediaId, storedPath)) {
                       break;
                     }
                     mediaCached = false;
                     continue;
+                  }
+                  if (storedStatus === "read_error") {
+                    mediaCached = false;
+                    break;
                   }
                   recheckStore.markDocumentMediaMissingOnDisk(
                     options.documentId,
@@ -2445,7 +2532,7 @@ export async function migratePinnedDocumentMedia(
       return { kind: "cancelled" };
     }
     if (durableRow.local_path === null) continue;
-    const durableVerified = await isVerifiedLocalMediaFile({
+    const durableStatus = await verifyLocalMediaFileStatus({
       fileBackend: options.fileBackend,
       localPath: durableRow.local_path,
       mimeType: durableRow.mime_type,
@@ -2454,6 +2541,12 @@ export async function migratePinnedDocumentMedia(
     if (!isStillValid()) {
       return { kind: "cancelled" };
     }
+    if (durableStatus === "read_error") {
+      failedMediaIds.push(durableRow.media_id);
+      failureReason = "Failed to verify durable media file on disk.";
+      continue;
+    }
+    const durableVerified = durableStatus === "verified";
     const liveAfter = options
       .getStore()
       .listDocumentMedia(options.documentId)
@@ -2720,6 +2813,45 @@ export async function migratePinnedDocumentMedia(
       finalBroken.evicted_at === null &&
       finalBroken.local_path !== null
     ) {
+      const finalBrokenStatus = await verifyLocalMediaFileStatus({
+        fileBackend: options.fileBackend,
+        localPath: finalBroken.local_path,
+        mimeType: finalBroken.mime_type,
+        byteSize: finalBroken.byte_size,
+      });
+      if (!isStillValid()) {
+        return { kind: "cancelled" };
+      }
+      switch (finalBrokenStatus) {
+        case "verified": {
+          if (await isAlreadyDurableOnDisk(finalBroken.media_id)) {
+            if (!isStillValid()) {
+              return { kind: "cancelled" };
+            }
+            continue;
+          }
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          failedMediaIds.push(brokenRow.media_id);
+          failureReason =
+            "Durable media reference changed during verification.";
+          continue;
+        }
+        case "read_error":
+          failedMediaIds.push(brokenRow.media_id);
+          failureReason = "Failed to verify durable media file on disk.";
+          continue;
+        case "missing":
+        case "corrupt":
+          break;
+        default: {
+          const exhaustive: never = finalBrokenStatus;
+          throw new Error(
+            `Unhandled local media verification status: ${String(exhaustive)}`,
+          );
+        }
+      }
       if (await isAlreadyDurableOnDisk(finalBroken.media_id)) {
         if (!isStillValid()) {
           return { kind: "cancelled" };
@@ -2844,7 +2976,7 @@ export async function migratePinnedDocumentMedia(
       ) {
         return { kind: "failed" };
       }
-      const liveNowVerified = await isVerifiedLocalMediaFile({
+      const liveNowStatus = await verifyLocalMediaFileStatus({
         fileBackend: options.fileBackend,
         localPath: liveNow.local_path,
         mimeType: liveNow.mime_type,
@@ -2853,7 +2985,10 @@ export async function migratePinnedDocumentMedia(
       if (!isStillValid()) {
         return { kind: "cancelled" };
       }
-      if (liveNowVerified) {
+      if (liveNowStatus === "read_error") {
+        return { kind: "failed" };
+      }
+      if (liveNowStatus === "verified") {
         if (liveNow.storage_root === "document") {
           const afterLiveCheck = readRow();
           if (
@@ -3120,7 +3255,7 @@ export async function migratePinnedDocumentMedia(
         .find(
           (item) => item.media_id.toLowerCase() === row.media_id.toLowerCase(),
         );
-      const targetVerifiedAfterSwitch = await isVerifiedLocalMediaFile({
+      const targetStatusAfterSwitch = await verifyLocalMediaFileStatus({
         fileBackend: options.fileBackend,
         localPath: targetPath,
         mimeType: row.mime_type,
@@ -3129,7 +3264,13 @@ export async function migratePinnedDocumentMedia(
       if (!isStillValid()) {
         return { kind: "cancelled" };
       }
-      if (!targetVerifiedAfterSwitch) {
+      if (targetStatusAfterSwitch === "read_error") {
+        targetPathCommitted = true;
+        failedMediaIds.push(row.media_id);
+        failureReason = "Failed to verify migrated media file on disk.";
+        continue;
+      }
+      if (targetStatusAfterSwitch !== "verified") {
         const sourceStillValid = await isVerifiedLocalMediaFile({
           fileBackend: options.fileBackend,
           localPath: sourcePath,
