@@ -43,6 +43,7 @@ export function deleteMobileSpaceDatabase(): Promise<void> {
   if (activeDatabaseDelete !== null) {
     return activeDatabaseDelete;
   }
+  let finished = false;
   let pending: Promise<void> | null = null;
   pending = (async (): Promise<void> => {
     try {
@@ -73,12 +74,15 @@ export function deleteMobileSpaceDatabase(): Promise<void> {
       }
       notifyMobileLocalDataCleared();
     } finally {
+      finished = true;
       if (activeDatabaseDelete === pending) {
         activeDatabaseDelete = null;
       }
     }
   })();
-  activeDatabaseDelete = pending;
+  if (!finished) {
+    activeDatabaseDelete = pending;
+  }
   return pending;
 }
 

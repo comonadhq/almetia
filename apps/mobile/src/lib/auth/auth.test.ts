@@ -1715,6 +1715,8 @@ const localDb = await import(${JSON.stringify(localDbPath)});
 const signOut = await import(${JSON.stringify(signOutPath)});
 
 const spaceA = "11111111-1111-4111-8111-111111111111";
+await localDb.deleteMobileSpaceDatabase();
+
 const store1 = localDb.getMobileSpaceStore();
 store1.setActiveSpaceOwner(spaceA, "user-r33-f4");
 const dbFile = join(tmpDir, localDb.MOBILE_SQLITE_DB_NAME);
