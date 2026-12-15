@@ -6523,6 +6523,7 @@ try {
 
       store.markDocumentMediaMissingOnDisk(docC, [MEDIA_1], NOW_ISO);
       store.markDocumentMediaMissingOnDisk(DOC_NEW, [MEDIA_1], NOW_ISO);
+      store.acknowledgeMediaDeletes([cachePath, docPath]);
       store.unpinDocumentOffline(DOC_OLD, NOW_ISO);
       files.clear();
       pinOnDownload = true;

@@ -1587,4 +1587,139 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect(store.listDocumentMedia(docId)[0]?.storage_root).toBe("document");
     store.close();
   });
+
+  test("[criterion:CACHE-4] preserves and restores an existing durable image when pin verification hits four false existence checks", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111185";
+    const userId = "user-pin-durable-false-exists";
+    const docId = "22222222-2222-4222-8222-222222222285";
+    const mediaId = "33333333-3333-4333-8333-333333333385";
+    const nowIso = "2026-12-15T02:30:00.000Z";
+    const validBytes = new Uint8Array([137, 80, 78, 71, 81, 82, 83, 84]);
+    const validHash = sha256BytesHex(validBytes);
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    const durablePath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Durable false exists pin doc",
+          author: null,
+          canonicalUrl: "https://example.com/durable-false-exists",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444485",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-durable-false-exists",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    await backend.ensureSpaceMediaDir(spaceId, "cache");
+    await backend.ensureSpaceMediaDir(spaceId, "document");
+    files.set(cachePath, new Uint8Array(validBytes));
+    store.upsertDocumentMediaCache(
+      {
+        documentId: docId,
+        mediaId,
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: validBytes.byteLength,
+        width: 100,
+        height: 100,
+      },
+      { nowIso },
+    );
+    const initialPin = await migratePinnedDocumentMedia({
+      documentId: docId,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(initialPin.kind).toBe("ok");
+    store.pinDocumentOffline(docId, spaceId, nowIso);
+    expect(await backend.fileExists(cachePath)).toBe(false);
+    expect(await backend.fileExists(durablePath)).toBe(true);
+
+    falseExistsSkipCountByPath.set(durablePath, 0);
+    falseExistsRemainingByPath.set(durablePath, 4);
+    const failedPin = await migratePinnedDocumentMedia({
+      documentId: docId,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(failedPin.kind).toBe("storage_error");
+
+    falseExistsRemainingByPath.clear();
+    expect(await backend.fileExists(durablePath)).toBe(true);
+    expect([...((await backend.readFileBytes?.(durablePath)) ?? [])]).toEqual([
+      ...validBytes,
+    ]);
+
+    const startup = await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: backend,
+    });
+    expect(startup.deletedPaths).not.toContain(durablePath);
+    expect(startup.sweptPaths).not.toContain(durablePath);
+    expect(await backend.fileExists(durablePath)).toBe(true);
+    expect([...((await backend.readFileBytes?.(durablePath)) ?? [])]).toEqual([
+      ...validBytes,
+    ]);
+
+    const retryPin = await migratePinnedDocumentMedia({
+      documentId: docId,
+      sessionUserId: userId,
+      spaceId,
+      getStore: () => store,
+      fileBackend: backend,
+      nowIso,
+    });
+    expect(retryPin.kind).toBe("ok");
+    expect(store.listDocumentMedia(docId)[0]?.local_path).toBe(durablePath);
+    expect(store.listDocumentMedia(docId)[0]?.storage_root).toBe("document");
+    expect(store.listDocumentMedia(docId)[0]?.evicted_at).toBeNull();
+    store.close();
+  });
 });
