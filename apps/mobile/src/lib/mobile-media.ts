@@ -671,115 +671,230 @@ export async function ensureDocumentMediaCached(
     ) {
       return false;
     }
-    const rawCandidates: LocalDocumentMediaRow[] = [];
-    const prior = clearedRowsByMediaId.get(mediaId);
-    if (prior !== undefined) {
-      rawCandidates.push(prior);
-    }
-    rawCandidates.push(
-      ...liveStore.listLiveMediaInSpace(options.spaceId, mediaId),
-    );
-    const seenCandidateKeys = new Set<string>();
-    const candidates: LocalDocumentMediaRow[] = [];
-    const orderedRawCandidates = [
-      ...rawCandidates.filter((row) => row.storage_root === "document"),
-      ...rawCandidates.filter((row) => row.storage_root !== "document"),
-    ];
-    for (const row of orderedRawCandidates) {
-      if (row.local_path === null) continue;
-      const key = `${row.storage_root}\0${row.local_path}\0${row.byte_size}\0${row.mime_type}`;
-      if (seenCandidateKeys.has(key)) continue;
-      seenCandidateKeys.add(key);
-      candidates.push(row);
-    }
-    for (const candidate of candidates) {
-      if (candidate.local_path === null) continue;
-      const { stem, extension } = parseCachedMediaFileName(
-        candidate.local_path,
-        candidate.mime_type,
-      );
-      if (!SHA256_HEX_RE.test(stem)) continue;
-      const verifiedOnDisk = await isVerifiedLocalMediaFile({
-        fileBackend: options.fileBackend,
-        localPath: candidate.local_path,
-        mimeType: candidate.mime_type,
-        byteSize: candidate.byte_size,
-      });
-      if (!verifiedOnDisk) continue;
-      if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+    const triedCandidateKeys = new Set<string>();
+    for (let pass = 0; pass < 2; pass += 1) {
+      const passStore = options.getStore();
+      if (
+        passStore.getActiveSpaceId() !== options.spaceId ||
+        passStore.getVerifiedUserId() !== options.sessionUserId
+      ) {
         return false;
       }
-      if (options.getCurrentSessionUserId !== undefined) {
-        const currentUser = await options.getCurrentSessionUserId();
-        if (currentUser !== options.sessionUserId) {
+      const rawCandidates: LocalDocumentMediaRow[] = [];
+      if (pass === 0) {
+        const prior = clearedRowsByMediaId.get(mediaId);
+        if (prior !== undefined) {
+          rawCandidates.push(prior);
+        }
+      }
+      rawCandidates.push(
+        ...passStore.listLiveMediaInSpace(options.spaceId, mediaId),
+      );
+      const candidates: LocalDocumentMediaRow[] = [];
+      const orderedRawCandidates = [
+        ...rawCandidates.filter((row) => row.storage_root === "document"),
+        ...rawCandidates.filter((row) => row.storage_root !== "document"),
+      ];
+      for (const row of orderedRawCandidates) {
+        if (row.local_path === null) continue;
+        const key = `${row.storage_root}\0${row.local_path}\0${row.byte_size}\0${row.mime_type}`;
+        if (triedCandidateKeys.has(key)) continue;
+        triedCandidateKeys.add(key);
+        candidates.push(row);
+      }
+      let sawVanishedCandidate = false;
+      for (const candidate of candidates) {
+        if (candidate.local_path === null) continue;
+        const candidateKey = `${candidate.storage_root}\0${candidate.local_path}\0${candidate.byte_size}\0${candidate.mime_type}`;
+        const { stem, extension } = parseCachedMediaFileName(
+          candidate.local_path,
+          candidate.mime_type,
+        );
+        if (!SHA256_HEX_RE.test(stem)) continue;
+        const verifiedOnDisk = await isVerifiedLocalMediaFile({
+          fileBackend: options.fileBackend,
+          localPath: candidate.local_path,
+          mimeType: candidate.mime_type,
+          byteSize: candidate.byte_size,
+        });
+        if (!verifiedOnDisk) continue;
+        if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
           return false;
         }
-      }
-      const postStore = options.getStore();
-      if (
-        postStore.getActiveSpaceId() !== options.spaceId ||
-        postStore.getVerifiedUserId() !== options.sessionUserId
-      ) {
-        return false;
-      }
-      if (
-        isDocumentPinRequestedOrPinned(postStore, options.documentId) &&
-        candidate.storage_root !== "document"
-      ) {
-        const copyFileVerified = options.fileBackend.copyFileVerified;
-        if (copyFileVerified === undefined) {
-          continue;
+        if (options.getCurrentSessionUserId !== undefined) {
+          const currentUser = await options.getCurrentSessionUserId();
+          if (currentUser !== options.sessionUserId) {
+            return false;
+          }
         }
-        const documentPath = options.fileBackend.mediaFilePath(
-          options.spaceId,
-          stem,
-          extension,
-          "document",
-        );
-        const releaseDocumentPath = acquireActiveMediaWritePath(documentPath);
-        try {
-          await options.fileBackend.ensureSpaceMediaDir(
+        const postStore = options.getStore();
+        if (
+          postStore.getActiveSpaceId() !== options.spaceId ||
+          postStore.getVerifiedUserId() !== options.sessionUserId
+        ) {
+          return false;
+        }
+        if (
+          isDocumentPinRequestedOrPinned(postStore, options.documentId) &&
+          candidate.storage_root !== "document"
+        ) {
+          const copyFileVerified = options.fileBackend.copyFileVerified;
+          if (copyFileVerified === undefined) {
+            continue;
+          }
+          const documentPath = options.fileBackend.mediaFilePath(
             options.spaceId,
+            stem,
+            extension,
             "document",
           );
-          const cleanupUnreferencedDurableCopy = async (): Promise<void> => {
-            if (hasOtherActiveMediaWritePath(documentPath)) {
-              return;
-            }
-            const cleanupStore = options.getStore();
+          const releaseDocumentPath = acquireActiveMediaWritePath(documentPath);
+          try {
+            await options.fileBackend.ensureSpaceMediaDir(
+              options.spaceId,
+              "document",
+            );
+            const cleanupUnreferencedDurableCopy = async (): Promise<void> => {
+              if (hasOtherActiveMediaWritePath(documentPath)) {
+                return;
+              }
+              const cleanupStore = options.getStore();
+              if (
+                cleanupStore.getActiveSpaceId() !== options.spaceId ||
+                cleanupStore.getVerifiedUserId() !== options.sessionUserId ||
+                cleanupStore.hasLiveMediaPathReference(documentPath)
+              ) {
+                return;
+              }
+              await deleteMediaPathQuietly(options.fileBackend, documentPath);
+            };
+            const verifyCopiedBytes = (bytes: Uint8Array): boolean =>
+              matchesExpectedMediaBytes(bytes, candidate.byte_size, stem);
+            const copied = await copyFileVerified(
+              candidate.local_path,
+              documentPath,
+              { verifyBytes: verifyCopiedBytes },
+            );
+            const copiedHashValid =
+              options.fileBackend.atomicCopyStaging === true ||
+              options.fileBackend.readFileBytes === undefined
+                ? true
+                : verifyCopiedBytes(
+                    (await options.fileBackend.readFileBytes(documentPath)) ??
+                      new Uint8Array(),
+                  );
             if (
-              cleanupStore.getActiveSpaceId() !== options.spaceId ||
-              cleanupStore.getVerifiedUserId() !== options.sessionUserId ||
-              cleanupStore.hasLiveMediaPathReference(documentPath)
+              copied.byteSize <= 0 ||
+              (candidate.byte_size > 0 &&
+                copied.byteSize !== candidate.byte_size) ||
+              !copiedHashValid
             ) {
-              return;
+              if (options.fileBackend.atomicCopyStaging !== true) {
+                await cleanupUnreferencedDurableCopy();
+              }
+              sawVanishedCandidate = true;
+              continue;
             }
-            await deleteMediaPathQuietly(options.fileBackend, documentPath);
-          };
-          const verifyCopiedBytes = (bytes: Uint8Array): boolean =>
-            matchesExpectedMediaBytes(bytes, candidate.byte_size, stem);
-          const copied = await copyFileVerified(
-            candidate.local_path,
-            documentPath,
-            { verifyBytes: verifyCopiedBytes },
-          );
-          const copiedHashValid =
-            options.fileBackend.atomicCopyStaging === true ||
-            options.fileBackend.readFileBytes === undefined
-              ? true
-              : verifyCopiedBytes(
-                  (await options.fileBackend.readFileBytes(documentPath)) ??
-                    new Uint8Array(),
-                );
-          if (
-            copied.byteSize <= 0 ||
-            (candidate.byte_size > 0 &&
-              copied.byteSize !== candidate.byte_size) ||
-            !copiedHashValid
-          ) {
-            if (options.fileBackend.atomicCopyStaging !== true) {
+            const commitStore = options.getStore();
+            if (
+              options.signal?.aborted ||
+              isMobileSyncInvalidated(startEpoch) ||
+              commitStore.getActiveSpaceId() !== options.spaceId ||
+              commitStore.getVerifiedUserId() !== options.sessionUserId
+            ) {
               await cleanupUnreferencedDurableCopy();
+              return false;
             }
+            commitStore.upsertDocumentMediaCache(
+              {
+                documentId: options.documentId,
+                mediaId,
+                spaceId: options.spaceId,
+                localPath: documentPath,
+                storageRoot: "document",
+                mimeType: candidate.mime_type,
+                byteSize:
+                  candidate.byte_size > 0
+                    ? candidate.byte_size
+                    : copied.byteSize,
+                width: candidate.width,
+                height: candidate.height,
+              },
+              { nowIso, pinDocument: true },
+            );
+            const restored = commitStore
+              .listDocumentMedia(options.documentId)
+              .find((row) => row.media_id.toLowerCase() === mediaId);
+            if (
+              restored !== undefined &&
+              restored.evicted_at === null &&
+              restored.local_path !== null
+            ) {
+              if (
+                restored.local_path === documentPath &&
+                !(await isVerifiedLocalMediaFile({
+                  fileBackend: options.fileBackend,
+                  localPath: documentPath,
+                  mimeType: restored.mime_type,
+                  byteSize: restored.byte_size,
+                }))
+              ) {
+                const recheckStore = options.getStore();
+                if (
+                  recheckStore.getActiveSpaceId() === options.spaceId &&
+                  recheckStore.getVerifiedUserId() === options.sessionUserId
+                ) {
+                  recheckStore.markDocumentMediaMissingOnDisk(
+                    options.documentId,
+                    [
+                      {
+                        mediaId,
+                        expectedLocalPath: documentPath,
+                        expectedRevision: restored.revision,
+                      },
+                    ],
+                    nowIso,
+                  );
+                  notifyMobileSpaceViewChange();
+                }
+                sawVanishedCandidate = true;
+                continue;
+              }
+              clearedRowsByMediaId.delete(mediaId);
+              notifyMobileSpaceViewChange();
+              return true;
+            }
+          } catch {
+            sawVanishedCandidate = true;
+            try {
+              const cleanupStore = options.getStore();
+              if (
+                options.fileBackend.atomicCopyStaging !== true &&
+                !hasOtherActiveMediaWritePath(documentPath) &&
+                cleanupStore.getActiveSpaceId() === options.spaceId &&
+                cleanupStore.getVerifiedUserId() === options.sessionUserId &&
+                !cleanupStore.hasLiveMediaPathReference(documentPath)
+              ) {
+                await deleteMediaPathQuietly(options.fileBackend, documentPath);
+              }
+            } catch {}
+          } finally {
+            releaseDocumentPath();
+          }
+          continue;
+        }
+        const releaseAdoptPath = acquireActiveMediaWritePath(
+          candidate.local_path,
+        );
+        try {
+          const stillVerifiedBeforeCommit = await isVerifiedLocalMediaFile({
+            fileBackend: options.fileBackend,
+            localPath: candidate.local_path,
+            mimeType: candidate.mime_type,
+            byteSize: candidate.byte_size,
+          });
+          if (!stillVerifiedBeforeCommit) {
+            sawVanishedCandidate = true;
             continue;
           }
           const commitStore = options.getStore();
@@ -789,19 +904,25 @@ export async function ensureDocumentMediaCached(
             commitStore.getActiveSpaceId() !== options.spaceId ||
             commitStore.getVerifiedUserId() !== options.sessionUserId
           ) {
-            await cleanupUnreferencedDurableCopy();
             return false;
+          }
+          if (
+            isDocumentPinRequestedOrPinned(commitStore, options.documentId) &&
+            candidate.storage_root !== "document"
+          ) {
+            triedCandidateKeys.delete(candidateKey);
+            sawVanishedCandidate = true;
+            continue;
           }
           commitStore.upsertDocumentMediaCache(
             {
               documentId: options.documentId,
               mediaId,
               spaceId: options.spaceId,
-              localPath: documentPath,
-              storageRoot: "document",
+              localPath: candidate.local_path,
+              storageRoot: candidate.storage_root,
               mimeType: candidate.mime_type,
-              byteSize:
-                candidate.byte_size > 0 ? candidate.byte_size : copied.byteSize,
+              byteSize: candidate.byte_size,
               width: candidate.width,
               height: candidate.height,
             },
@@ -816,70 +937,45 @@ export async function ensureDocumentMediaCached(
             restored.local_path !== null
           ) {
             if (
-              restored.local_path === documentPath &&
-              !(await options.fileBackend.fileExists(documentPath))
+              restored.local_path === candidate.local_path &&
+              !(await isVerifiedLocalMediaFile({
+                fileBackend: options.fileBackend,
+                localPath: candidate.local_path,
+                mimeType: restored.mime_type,
+                byteSize: restored.byte_size,
+              }))
             ) {
-              commitStore.markDocumentMediaMissingOnDisk(
-                options.documentId,
-                [
-                  {
-                    mediaId,
-                    expectedLocalPath: documentPath,
-                    expectedRevision: restored.revision,
-                  },
-                ],
-                nowIso,
-              );
-              notifyMobileSpaceViewChange();
+              const recheckStore = options.getStore();
+              if (
+                recheckStore.getActiveSpaceId() === options.spaceId &&
+                recheckStore.getVerifiedUserId() === options.sessionUserId
+              ) {
+                recheckStore.markDocumentMediaMissingOnDisk(
+                  options.documentId,
+                  [
+                    {
+                      mediaId,
+                      expectedLocalPath: candidate.local_path,
+                      expectedRevision: restored.revision,
+                    },
+                  ],
+                  nowIso,
+                );
+                notifyMobileSpaceViewChange();
+              }
+              sawVanishedCandidate = true;
               continue;
             }
             clearedRowsByMediaId.delete(mediaId);
             notifyMobileSpaceViewChange();
             return true;
           }
-        } catch {
-          try {
-            const cleanupStore = options.getStore();
-            if (
-              options.fileBackend.atomicCopyStaging !== true &&
-              !hasOtherActiveMediaWritePath(documentPath) &&
-              cleanupStore.getActiveSpaceId() === options.spaceId &&
-              cleanupStore.getVerifiedUserId() === options.sessionUserId &&
-              !cleanupStore.hasLiveMediaPathReference(documentPath)
-            ) {
-              await deleteMediaPathQuietly(options.fileBackend, documentPath);
-            }
-          } catch {}
         } finally {
-          releaseDocumentPath();
+          releaseAdoptPath();
         }
-        continue;
       }
-      postStore.upsertDocumentMediaCache(
-        {
-          documentId: options.documentId,
-          mediaId,
-          spaceId: options.spaceId,
-          localPath: candidate.local_path,
-          storageRoot: candidate.storage_root,
-          mimeType: candidate.mime_type,
-          byteSize: candidate.byte_size,
-          width: candidate.width,
-          height: candidate.height,
-        },
-        { nowIso, pinDocument: true },
-      );
-      const restored = postStore
-        .listDocumentMedia(options.documentId)
-        .find((row) => row.media_id.toLowerCase() === mediaId);
-      if (
-        restored !== undefined &&
-        restored.evicted_at === null &&
-        restored.local_path !== null
-      ) {
-        clearedRowsByMediaId.delete(mediaId);
-        notifyMobileSpaceViewChange();
-        return true;
+      if (!sawVanishedCandidate) {
+        break;
       }
     }
     return false;
