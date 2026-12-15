@@ -552,7 +552,9 @@ export async function ensureDocumentMediaCached(
     const deletedPaths = await drainPendingMediaDeletes(
       options.getStore(),
       options.fileBackend,
-      { isStillValid: isEmptyDrainValid },
+      {
+        isStillValid: isEmptyDrainValid,
+      },
     );
     if (!isEmptyDrainValid()) {
       return { kind: "cancelled" };
@@ -863,7 +865,9 @@ export async function ensureDocumentMediaCached(
             const copied = await copyFileVerified(
               candidate.local_path,
               documentPath,
-              { verifyBytes: verifyCopiedBytes },
+              {
+                verifyBytes: verifyCopiedBytes,
+              },
             );
             copyCompleted = true;
             if (!isContextStillValidSync()) {
@@ -1126,7 +1130,9 @@ export async function ensureDocumentMediaCached(
     const deletedPaths = await drainPendingMediaDeletes(
       options.getStore(),
       options.fileBackend,
-      { isStillValid: isContextStillValidSync },
+      {
+        isStillValid: isContextStillValidSync,
+      },
     );
     if (!isContextStillValidSync()) {
       return { kind: "cancelled" };
@@ -1399,7 +1405,9 @@ export async function ensureDocumentMediaCached(
                   const copied = await copyFileVerified(
                     downloadPath,
                     documentPath,
-                    { verifyBytes: verifyCopiedBytes },
+                    {
+                      verifyBytes: verifyCopiedBytes,
+                    },
                   );
                   durableCopy.completed = true;
                   const copiedHashValid =
@@ -1767,7 +1775,9 @@ export async function migratePinnedDocumentMedia(
     const deletedPaths = await drainPendingMediaDeletes(
       store,
       options.fileBackend,
-      { isStillValid },
+      {
+        isStillValid,
+      },
     );
     if (!isStillValid()) {
       return { kind: "cancelled" };
@@ -1965,6 +1975,8 @@ export async function migratePinnedDocumentMedia(
         localPath: targetPath,
         storageRoot: "document",
         byteSize: verifiedSize,
+        expectedLocalPath: sourcePath,
+        expectedStorageRoot: "cache",
         nowIso,
       });
       if (!switched) {
@@ -2057,7 +2069,9 @@ export async function migratePinnedDocumentMedia(
   const deletedPaths = await drainPendingMediaDeletes(
     options.getStore(),
     options.fileBackend,
-    { isStillValid },
+    {
+      isStillValid,
+    },
   );
   if (!isStillValid()) {
     return { kind: "cancelled" };

@@ -107,6 +107,10 @@ export const UpdateDocumentMediaPathInputSchema =
   }).extend({
     storageRoot: MediaStorageRootSchema,
     byteSize: UpsertDocumentMediaCacheInputSchema.shape.byteSize.optional(),
+    expectedLocalPath: z.string().min(1).optional(),
+    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedStorageRoot: MediaStorageRootSchema.optional(),
+    allowDowngrade: z.boolean().optional(),
     nowIso: z.string().optional(),
   });
 export type UpdateDocumentMediaPathInput = z.infer<

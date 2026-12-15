@@ -2632,6 +2632,7 @@ export function createLocalSpaceStore(
     storage_root: z.string(),
     local_path: z.string().nullable(),
     evicted_at: z.string().nullable(),
+    revision: z.number().int().nonnegative().default(0),
   });
 
   function readMediaStorageState(
@@ -2639,7 +2640,7 @@ export function createLocalSpaceStore(
     mediaId: string,
   ): z.infer<typeof MediaStorageStateRowSchema> | null {
     const [row] = driver.all(
-      `select storage_root, local_path, evicted_at
+      `select storage_root, local_path, evicted_at, revision
        from document_media_cache
        where document_id = ? and media_id = ?`,
       [documentId, mediaId],
@@ -2690,6 +2691,21 @@ export function createLocalSpaceStore(
           : null;
       if (previous === null || existing === null) return false;
       if (
+        (media.expectedLocalPath !== undefined &&
+          existing.local_path !== media.expectedLocalPath) ||
+        (media.expectedRevision !== undefined &&
+          existing.revision !== media.expectedRevision) ||
+        (media.expectedStorageRoot !== undefined &&
+          existing.storage_root !== media.expectedStorageRoot)
+      ) {
+        return false;
+      }
+      const allowsRevert =
+        media.allowDowngrade === true &&
+        media.expectedLocalPath !== undefined &&
+        media.expectedRevision !== undefined;
+      if (
+        !allowsRevert &&
         media.storageRoot !== "document" &&
         (existing.storage_root === "document" ||
           isDocumentPinnedOffline(media.documentId))
