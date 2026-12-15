@@ -20,6 +20,10 @@ import {
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
+  type MobileMediaFileBackend,
+  recoverMediaStorageOnStartup,
+} from "./mobile-media";
+import {
   createMobileSearchController,
   type MobileSearchPage,
   type MobileSearchRequest,
@@ -3265,6 +3269,142 @@ test("[criterion:SEARCH-5] excludes queued Standalone Highlights and stale onlin
       expect(dualAfterSyncDelete.value.hits.map((hit) => hit.id)).toEqual([
         hlA,
       ]);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+test("[criterion:SEARCH-1] [criterion:SEARCH-5] online and offline Search find queued Highlights during startup media sweep and active media write lock", async () => {
+  const hlId = "30000000-0000-4000-8000-000000000081";
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  try {
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, session.user.id);
+    store.enqueueSyncOp(
+      {
+        clientOpId: hlId,
+        kind: "highlight.standalone.create",
+        text: "Iridescent passage queued offline",
+      },
+      { spaceId, createdAtIso: "2026-12-15T12:30:00.000Z" },
+    );
+
+    let remoteRequests = 0;
+    const controller = createMobileSearchController({
+      getStore: () => store,
+      apiBaseUrl: "https://api.example.test",
+      fetchFn: async () => {
+        remoteRequests += 1;
+        return response([], null, "Iridescent");
+      },
+    });
+
+    const sweepGate: { entered?: () => void; release?: () => void } = {};
+    const sweepEntered = new Promise<void>((resolve) => {
+      sweepGate.entered = resolve;
+    });
+    const sweepPending = new Promise<void>((resolve) => {
+      sweepGate.release = resolve;
+    });
+    const sweepBackend: MobileMediaFileBackend = {
+      ensureSpaceMediaDir: async () => {},
+      mediaFilePath: () => "/cache/noop.png",
+      fileExists: async () => false,
+      readFileBytes: async () => null,
+      downloadToPath: async () => {},
+      deleteFileIfExists: async () => {},
+      purgeAllMedia: async () => {},
+      sweepLeftoverMedia: async () => {
+        sweepGate.entered?.();
+        await sweepPending;
+        return [];
+      },
+    };
+    const recovery = recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: sweepBackend,
+    });
+    await sweepEntered;
+
+    const onlineDuringSweep = await controller.search({
+      session,
+      offline: false,
+      query: "Iridescent",
+    });
+    expect(onlineDuringSweep.ok).toBe(true);
+    if (onlineDuringSweep.ok) {
+      expect(onlineDuringSweep.value.hits.map((hit) => hit.id)).toEqual([hlId]);
+    }
+    expect(remoteRequests).toBe(1);
+
+    const offlineDuringSweep = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+    });
+    expect(offlineDuringSweep.ok).toBe(true);
+    if (offlineDuringSweep.ok) {
+      expect(offlineDuringSweep.value.hits.map((hit) => hit.id)).toEqual([
+        hlId,
+      ]);
+    }
+
+    sweepGate.release?.();
+    await recovery;
+
+    const writeLockGate: { entered?: () => void; release?: () => void } = {};
+    const writeLockEntered = new Promise<void>((resolve) => {
+      writeLockGate.entered = resolve;
+    });
+    const writeLockPending = new Promise<void>((resolve) => {
+      writeLockGate.release = resolve;
+    });
+    const heldWriteLock = store.withMediaWriteLock(async () => {
+      writeLockGate.entered?.();
+      await writeLockPending;
+      throw new Error("Simulated write-lock rollback");
+    });
+    await writeLockEntered;
+
+    const onlineDuringWriteLock = await controller.search({
+      session,
+      offline: false,
+      query: "Iridescent",
+    });
+    expect(onlineDuringWriteLock.ok).toBe(true);
+    if (onlineDuringWriteLock.ok) {
+      expect(onlineDuringWriteLock.value.hits.map((hit) => hit.id)).toEqual([
+        hlId,
+      ]);
+    }
+    expect(remoteRequests).toBe(2);
+
+    const offlineDuringWriteLock = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+    });
+    expect(offlineDuringWriteLock.ok).toBe(true);
+    if (offlineDuringWriteLock.ok) {
+      expect(offlineDuringWriteLock.value.hits.map((hit) => hit.id)).toEqual([
+        hlId,
+      ]);
+    }
+
+    writeLockGate.release?.();
+    await expect(heldWriteLock).rejects.toThrow(
+      "Simulated write-lock rollback",
+    );
+
+    const afterRollback = await controller.search({
+      session,
+      offline: true,
+      query: "Iridescent",
+    });
+    expect(afterRollback.ok).toBe(true);
+    if (afterRollback.ok) {
+      expect(afterRollback.value.hits.map((hit) => hit.id)).toEqual([hlId]);
     }
   } finally {
     store.close();

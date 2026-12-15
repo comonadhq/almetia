@@ -4873,7 +4873,7 @@ export function createLocalSpaceStore(
       return searchLocalLibrary(driver, params);
     },
     matchLocalSearchTexts(query, candidates) {
-      return matchLocalSearchTexts(driver, query, candidates);
+      return matchLocalSearchTexts(rawDriver, query, candidates);
     },
     rebuildSearchIndex() {
       driver.transaction(rebuildSearchIndexInTx);
