@@ -791,8 +791,54 @@ export async function stageImageShare(options: {
       parsed.item.kind === "image" &&
       parsed.item.spaceId === spaceId &&
       parsed.item.captureId === captureId
-    )
-      return { status: "staged" };
+    ) {
+      const existingMediaPath =
+        PENDING_MEDIA_DIR + "/" + parsed.item.mediaFileName;
+      const existingBytes = await readStagedBytes(backend, existingMediaPath);
+      const matchesSubmittedBytes =
+        existingBytes !== null &&
+        existingBytes.length === bytes.length &&
+        !existingBytes.some((byte, index) => byte !== bytes[index]);
+      if (matchesSubmittedBytes) {
+        return { status: "staged" };
+      }
+      const matchesManifestMedia =
+        parsed.item.mediaFileName === item.mediaFileName &&
+        parsed.item.mimeType === item.mimeType &&
+        parsed.item.byteSize === item.byteSize &&
+        parsed.item.width === item.width &&
+        parsed.item.height === item.height;
+      if (matchesManifestMedia) {
+        if (options.isAuthorized?.() === false) {
+          throw new MobileSyncAbortedError();
+        }
+        try {
+          await backend.writeBinaryFile(existingMediaPath, bytes);
+          const repaired = await readStagedBytes(backend, existingMediaPath);
+          if (
+            repaired === null ||
+            repaired.length !== bytes.length ||
+            repaired.some((byte, index) => byte !== bytes[index])
+          ) {
+            throw new Error("Could not verify the staged image.");
+          }
+          if (options.isAuthorized?.() === false) {
+            throw new MobileSyncAbortedError();
+          }
+          return { status: "staged" };
+        } catch (error) {
+          await backend.deleteFile(existingMediaPath);
+          throw error;
+        }
+      }
+      if (
+        existingBytes !== null &&
+        existingBytes.length === parsed.item.byteSize &&
+        inspectImageBytes(existingBytes).ok
+      ) {
+        return { status: "staged" };
+      }
+    }
     throw new Error("The pending image belongs to another capture.");
   }
   if (options.isAuthorized?.() === false) {

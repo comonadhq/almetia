@@ -1750,3 +1750,70 @@ test("[criterion:CACHE-5] [criterion:CAP-2] sign-out cancels stalled serialized 
     }
   }
 });
+
+test("[criterion:CAP-2] [criterion:CAP-3] stageImageShare repairs missing or corrupt staged media bytes when resubmitted with the same capture ID", async () => {
+  for (const mode of [
+    "missing",
+    "corrupt_short",
+    "corrupt_same_len",
+  ] as const) {
+    const backend = createInMemoryAppGroupBackend();
+    const staged = await queue.stageImageShare({
+      backend,
+      captureId,
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      createdAt: "2026-12-14T10:00:00.000Z",
+    });
+    expect(staged).toEqual({ status: "staged" });
+
+    const manifestPath = `${PENDING_CAPTURES_DIR}/${captureId}.json`;
+    const mediaPath = `${PENDING_MEDIA_DIR}/${captureId}.gif`;
+    const manifestRaw = await backend.readFile(manifestPath);
+    expect(manifestRaw).not.toBeNull();
+    const parsedManifest = parseAppGroupCapture(manifestRaw ?? "");
+    expect(parsedManifest.ok).toBe(true);
+    const finalizedMediaId = "99999999-9999-4999-8999-999999999977";
+    if (parsedManifest.ok && parsedManifest.item.kind === "image") {
+      await writePendingCaptureAtomic(backend, {
+        ...parsedManifest.item,
+        mediaId: finalizedMediaId,
+      });
+    }
+
+    if (mode === "missing") {
+      await backend.deleteFile(mediaPath);
+    } else if (mode === "corrupt_short") {
+      backend.writeBinaryFile(mediaPath, new Uint8Array([0, 1, 2]));
+    } else {
+      const mutated = new Uint8Array(imageBytes);
+      mutated[mutated.length - 1] = (mutated[mutated.length - 1] ?? 0) ^ 0xff;
+      backend.writeBinaryFile(mediaPath, mutated);
+    }
+
+    const outcome = await queue.submitImageShare({
+      apiBaseUrl: "https://api.example.test",
+      authToken: "token",
+      provider: "api",
+      spaceId: SPACE_A,
+      bytes: imageBytes,
+      idempotencyKey: captureId,
+      createdAt: "2026-12-14T10:00:00.000Z",
+      backend,
+      verifyAuthorizedSpace: () => SPACE_A,
+      fetchFn: async () => {
+        throw new TypeError("Offline");
+      },
+    });
+
+    expect(outcome).toEqual({ status: "queued" });
+    expect(backend.binaryFiles.get(mediaPath)).toEqual(imageBytes);
+    const afterManifest = parseAppGroupCapture(
+      (await backend.readFile(manifestPath)) ?? "",
+    );
+    expect(afterManifest.ok).toBe(true);
+    if (afterManifest.ok && afterManifest.item.kind === "image") {
+      expect(afterManifest.item.mediaId).toBe(finalizedMediaId);
+    }
+  }
+});
