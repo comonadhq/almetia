@@ -2537,6 +2537,8 @@ export async function migratePinnedDocumentMedia(
       });
     }
     let recoveredBrokenRow = false;
+    let verifiedBrokenPath = brokenRow.local_path;
+    let verifiedBrokenRevision = brokenRow.revision;
     for (const source of recoverySources) {
       const sourceOk = await isVerifiedLocalMediaFile({
         fileBackend: options.fileBackend,
@@ -2550,7 +2552,7 @@ export async function migratePinnedDocumentMedia(
       if (!sourceOk) {
         continue;
       }
-      const currentBroken = options
+      let targetBrokenRow = options
         .getStore()
         .listDocumentMedia(options.documentId)
         .find(
@@ -2558,31 +2560,74 @@ export async function migratePinnedDocumentMedia(
             entry.media_id.toLowerCase() === brokenRow.media_id.toLowerCase(),
         );
       if (
-        currentBroken === undefined ||
-        currentBroken.evicted_at !== null ||
-        currentBroken.local_path === null
+        targetBrokenRow === undefined ||
+        targetBrokenRow.evicted_at !== null ||
+        targetBrokenRow.local_path === null
       ) {
         break;
       }
-      if (currentBroken.storage_root !== "document") {
-        candidates.push(currentBroken);
+      if (targetBrokenRow.storage_root !== "document") {
+        candidates.push(targetBrokenRow);
         recoveredBrokenRow = true;
         break;
       }
+      if (
+        targetBrokenRow.local_path !== verifiedBrokenPath ||
+        targetBrokenRow.revision !== verifiedBrokenRevision
+      ) {
+        if (await isAlreadyDurableOnDisk(targetBrokenRow.media_id)) {
+          if (!isStillValid()) {
+            return { kind: "cancelled" };
+          }
+          recoveredBrokenRow = true;
+          break;
+        }
+        if (!isStillValid()) {
+          return { kind: "cancelled" };
+        }
+        const rechecked = options
+          .getStore()
+          .listDocumentMedia(options.documentId)
+          .find(
+            (entry) =>
+              entry.media_id.toLowerCase() === brokenRow.media_id.toLowerCase(),
+          );
+        if (
+          rechecked === undefined ||
+          rechecked.evicted_at !== null ||
+          rechecked.local_path === null
+        ) {
+          break;
+        }
+        if (rechecked.storage_root !== "document") {
+          candidates.push(rechecked);
+          recoveredBrokenRow = true;
+          break;
+        }
+        if (
+          rechecked.local_path !== targetBrokenRow.local_path ||
+          rechecked.revision !== targetBrokenRow.revision
+        ) {
+          continue;
+        }
+        verifiedBrokenPath = rechecked.local_path;
+        verifiedBrokenRevision = rechecked.revision;
+        targetBrokenRow = rechecked;
+      }
       const switched = options.getStore().updateDocumentMediaPath({
         documentId: options.documentId,
-        mediaId: currentBroken.media_id,
+        mediaId: targetBrokenRow.media_id,
         localPath: source.localPath,
         storageRoot: source.storageRoot,
         byteSize: source.byteSize,
-        expectedLocalPath: currentBroken.local_path,
-        expectedRevision: currentBroken.revision,
+        expectedLocalPath: verifiedBrokenPath,
+        expectedRevision: verifiedBrokenRevision,
         allowDowngrade: source.storageRoot !== "document",
         nowIso,
       });
       if (switched) {
         if (source.storageRoot === "document") {
-          if (await isAlreadyDurableOnDisk(currentBroken.media_id)) {
+          if (await isAlreadyDurableOnDisk(targetBrokenRow.media_id)) {
             if (!isStillValid()) {
               return { kind: "cancelled" };
             }
@@ -2593,6 +2638,22 @@ export async function migratePinnedDocumentMedia(
           if (!isStillValid()) {
             return { kind: "cancelled" };
           }
+          const postSwitchBroken = options
+            .getStore()
+            .listDocumentMedia(options.documentId)
+            .find(
+              (entry) =>
+                entry.media_id.toLowerCase() ===
+                brokenRow.media_id.toLowerCase(),
+            );
+          if (
+            postSwitchBroken !== undefined &&
+            postSwitchBroken.evicted_at === null &&
+            postSwitchBroken.local_path === source.localPath
+          ) {
+            verifiedBrokenPath = postSwitchBroken.local_path;
+            verifiedBrokenRevision = postSwitchBroken.revision;
+          }
           continue;
         }
         const restoredCacheRow = options
@@ -2601,7 +2662,7 @@ export async function migratePinnedDocumentMedia(
           .find(
             (entry) =>
               entry.media_id.toLowerCase() ===
-              currentBroken.media_id.toLowerCase(),
+              targetBrokenRow.media_id.toLowerCase(),
           );
         if (
           restoredCacheRow !== undefined &&
@@ -2614,7 +2675,7 @@ export async function migratePinnedDocumentMedia(
           break;
         }
       }
-      if (await isAlreadyDurableOnDisk(currentBroken.media_id)) {
+      if (await isAlreadyDurableOnDisk(targetBrokenRow.media_id)) {
         if (!isStillValid()) {
           return { kind: "cancelled" };
         }
