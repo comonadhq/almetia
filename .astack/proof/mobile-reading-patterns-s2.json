@@ -12,6 +12,14 @@
       "obligation": "READ-1"
     },
     {
+      "path": "packages/schemas/src/cursor.ts",
+      "obligation": "READ-1"
+    },
+    {
+      "path": "packages/schemas/src/search-cursor.ts",
+      "obligation": "READ-1"
+    },
+    {
       "path": "packages/schemas/src/reader-dual-progress.ts",
       "obligation": "READ-1"
     },

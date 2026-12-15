@@ -46,11 +46,15 @@ function hashTextKey(input: string): string {
   return `${input.length.toString(36)}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
 }
 
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 async function defaultReadExpoMediaAsDataUri(
   localPath: string,
   options?: ReadWebViewMediaOptions,
 ): Promise<string | null> {
-  if (options?.signal?.aborted === true) {
+  if (isSignalAborted(options?.signal)) {
     return null;
   }
   const effectiveMaxBytes = Math.min(
@@ -62,7 +66,7 @@ async function defaultReadExpoMediaAsDataUri(
   }
   try {
     const { File } = await import("expo-file-system");
-    if (options?.signal?.aborted === true) {
+    if (isSignalAborted(options?.signal)) {
       return null;
     }
     const file = new File(localPath);
@@ -74,7 +78,7 @@ async function defaultReadExpoMediaAsDataUri(
       return null;
     }
     const bytes = await file.bytes();
-    if (options?.signal?.aborted === true) {
+    if (isSignalAborted(options?.signal)) {
       return null;
     }
     return encodeBoundedMediaDataUri(bytes, effectiveMaxBytes);

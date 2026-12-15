@@ -414,6 +414,7 @@ export function parseReaderWebViewMessage(
     case "retry_media":
     case "background_tap":
     case "reflow_done":
+    case "jump_settled":
     case "ready":
       return message;
     default: {
@@ -1780,6 +1781,10 @@ export function buildReaderWebViewJumpScript(
   return `(function(){if(window.__almetiaReader&&typeof window.__almetiaReader.jumpTo==="function"){window.__almetiaReader.jumpTo(${escapeScriptJson(request)});}})();true;`;
 }
 
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 export async function loadBoundedWebViewMediaDataUris(
   media: readonly NativeReaderMediaSlotProp[],
   readMediaAsDataUri: (
@@ -1814,7 +1819,7 @@ export async function loadBoundedWebViewMediaDataUris(
   const maxTotalChars = Math.max(0, Math.ceil((maxTotalBytes * 4) / 3));
   if (
     maxTotalChars < MIN_SAFE_WEBVIEW_DATA_URI_CHARS ||
-    signal?.aborted === true
+    isSignalAborted(signal)
   ) {
     return result;
   }
@@ -1845,7 +1850,7 @@ export async function loadBoundedWebViewMediaDataUris(
   let budgetExhausted = false;
 
   const runWorker = async (): Promise<void> => {
-    while (!budgetExhausted && signal?.aborted !== true) {
+    while (!budgetExhausted && !isSignalAborted(signal)) {
       const remainingChars = maxTotalChars - totalEncodedChars;
       if (remainingChars < MIN_SAFE_WEBVIEW_DATA_URI_CHARS) {
         budgetExhausted = true;
@@ -1873,7 +1878,7 @@ export async function loadBoundedWebViewMediaDataUris(
       } catch {
         continue;
       }
-      if (signal?.aborted === true || budgetExhausted) {
+      if (isSignalAborted(signal) || budgetExhausted) {
         return;
       }
       if (dataUri === null || !isSafeWebViewDataImageUri(dataUri)) {
