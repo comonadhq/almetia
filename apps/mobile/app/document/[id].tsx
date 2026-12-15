@@ -143,6 +143,9 @@ export default function MobileDocumentReaderScreen() {
   const [initialProgress, setInitialProgress] = useState(0);
   const [isFocused, setIsFocused] = useState(false);
   const [fallbackAnchorTick, setFallbackAnchorTick] = useState(0);
+  const [seenRouteHighlightKey, setSeenRouteHighlightKey] = useState<
+    string | null
+  >(null);
 
   const lastQueuedProgressRef = useRef<number>(-1);
   const initializedProgressDocRef = useRef<string | null>(null);
@@ -454,6 +457,20 @@ export default function MobileDocumentReaderScreen() {
   const hasRouteHighlightInView =
     targetRouteHighlightId !== null &&
     view.highlights.some((hl) => hl.id === targetRouteHighlightId);
+  const routeHighlightKey =
+    sessionUserId !== null &&
+    view.spaceId !== null &&
+    documentId !== null &&
+    targetRouteHighlightId !== null
+      ? `${sessionUserId}:${view.spaceId}:${documentId}:${targetRouteHighlightId}`
+      : null;
+  const isRouteHighlightDeleted =
+    routeHighlightKey !== null &&
+    !hasRouteHighlightInView &&
+    seenRouteHighlightKey === routeHighlightKey;
+  const effectiveRouteHighlightTarget = isRouteHighlightDeleted
+    ? null
+    : routeHighlightTarget;
 
   useEffect(() => {
     highlightHydrateTokenRef.current += 1;
@@ -463,17 +480,45 @@ export default function MobileDocumentReaderScreen() {
 
   useEffect(() => {
     if (
+      !view.authorized ||
+      view.spaceId === null ||
+      documentId === null ||
+      targetRouteHighlightId === null ||
+      routeHighlightKey === null ||
+      !hasRouteHighlightInView
+    ) {
+      return;
+    }
+    clearReaderHighlightAnchor({
+      spaceId: view.spaceId,
+      documentId,
+      highlightId: targetRouteHighlightId,
+    });
+    setSeenRouteHighlightKey(routeHighlightKey);
+  }, [
+    documentId,
+    hasRouteHighlightInView,
+    routeHighlightKey,
+    targetRouteHighlightId,
+    view.authorized,
+    view.spaceId,
+  ]);
+
+  useEffect(() => {
+    if (
       !isFocused ||
       !view.authorized ||
       view.spaceId === null ||
       documentId === null ||
       sessionUserId === null ||
       targetRouteHighlightId === null ||
-      hasRouteHighlightInView
+      routeHighlightKey === null ||
+      hasRouteHighlightInView ||
+      isRouteHighlightDeleted
     ) {
       return;
     }
-    const hydrateKey = `${sessionUserId}:${view.spaceId}:${documentId}:${targetRouteHighlightId}`;
+    const hydrateKey = routeHighlightKey;
     if (
       pendingHighlightHydrateKeyRef.current === hydrateKey ||
       completedHighlightHydrateKeyRef.current === hydrateKey
@@ -511,6 +556,7 @@ export default function MobileDocumentReaderScreen() {
             documentId,
             highlightId: targetRouteHighlightId,
           });
+          setSeenRouteHighlightKey(hydrateKey);
           setFallbackAnchorTick((prev) => prev + 1);
         }
         reloadView();
@@ -525,7 +571,9 @@ export default function MobileDocumentReaderScreen() {
     documentId,
     hasRouteHighlightInView,
     isFocused,
+    isRouteHighlightDeleted,
     reloadView,
+    routeHighlightKey,
     sessionUserId,
     targetRouteHighlightId,
     view.authorized,
@@ -537,7 +585,8 @@ export default function MobileDocumentReaderScreen() {
     if (
       !view.authorized ||
       targetRouteHighlightId === null ||
-      hasRouteHighlightInView
+      hasRouteHighlightInView ||
+      isRouteHighlightDeleted
     ) {
       return null;
     }
@@ -550,6 +599,7 @@ export default function MobileDocumentReaderScreen() {
     documentId,
     fallbackAnchorTick,
     hasRouteHighlightInView,
+    isRouteHighlightDeleted,
     targetRouteHighlightId,
     view.authorized,
     view.spaceId,
@@ -608,11 +658,12 @@ export default function MobileDocumentReaderScreen() {
     if (
       targetRouteHighlightId !== null &&
       !hasRouteHighlightInView &&
+      !isRouteHighlightDeleted &&
       projection !== null &&
       fallbackRouteAnchor !== null
     ) {
       const fallbackSpan = resolveFallbackRouteHighlightAnchor({
-        target: routeHighlightTarget,
+        target: effectiveRouteHighlightTarget,
         plainText: projection.plainText,
         activeSnapshotId: view.snapshot?.id ?? null,
         resolutionIndex,
@@ -630,10 +681,11 @@ export default function MobileDocumentReaderScreen() {
 
     return { items, spans, resolutionIndex };
   }, [
+    effectiveRouteHighlightTarget,
     fallbackRouteAnchor,
     hasRouteHighlightInView,
+    isRouteHighlightDeleted,
     projection,
-    routeHighlightTarget,
     targetRouteHighlightId,
     view.highlights,
     view.snapshot,
@@ -728,7 +780,7 @@ export default function MobileDocumentReaderScreen() {
   const routeJumpOffset = useMemo(
     () =>
       resolveInitialReaderJumpOffset({
-        target: routeHighlightTarget,
+        target: effectiveRouteHighlightTarget,
         plainTextLength: projection?.plainText.length ?? 0,
         activeSnapshotId: view.snapshot?.id ?? null,
         resolvedHighlights: resolvedHighlights.items,
@@ -737,11 +789,11 @@ export default function MobileDocumentReaderScreen() {
         fallbackAnchor: fallbackRouteAnchor,
       }),
     [
+      effectiveRouteHighlightTarget,
       fallbackRouteAnchor,
       projection?.plainText,
       resolvedHighlights.items,
       resolvedHighlights.resolutionIndex,
-      routeHighlightTarget,
       view.snapshot?.id,
     ],
   );

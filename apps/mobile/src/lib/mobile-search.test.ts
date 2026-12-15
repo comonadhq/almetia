@@ -1934,17 +1934,60 @@ await act(async () => {
 
 const afterSync = capturedSurfaceProps[capturedSurfaceProps.length - 1] ?? null;
 const afterSyncHlButton = screen.queryByText("HL (1)") !== null;
+
+store.applyDelta({
+  cursorXid: 1,
+  cursorSeq: 3,
+  hasMore: false,
+  documents: [],
+  snapshots: [],
+  highlights: [{
+    id: HL_ID,
+    spaceId: SPACE_ID,
+    documentId: DOC_ID,
+    text: exact,
+    note: "Synced note",
+    color: "mint",
+    locationStart: "offset:" + v1Start,
+    contentHash: "hash-hl-9",
+    anchor: oldAnchor,
+    syncSeq: 3,
+    syncXid: 1,
+    updatedAt: "2026-12-14T12:07:00.000Z",
+    deletedAt: "2026-12-14T12:07:00.000Z",
+  }],
+  recallCards: [],
+  notes: [],
+  projects: [],
+  projectItems: [],
+  captureEvents: [],
+  learningEnrolments: [],
+  reviewEvents: [],
+});
+await act(async () => {
+  notifyMobileSpaceViewChange();
+  await Promise.resolve();
+  await Promise.resolve();
+});
+
+const afterDelete = capturedSurfaceProps[capturedSurfaceProps.length - 1] ?? null;
+const afterDeleteHlButton = screen.queryByText("HL (0)") !== null;
+const afterDeleteSyncCalls = syncCalls;
 firstRender.unmount();
 
+const { rememberReaderHighlightAnchor, readReaderHighlightAnchor } = await import("./src/lib/reader-anchors");
+rememberReaderHighlightAnchor({
+  spaceId: SPACE_ID,
+  documentId: DOC_ID,
+  highlightId: HL_ID,
+  anchor: oldAnchor,
+});
 await invalidateMobileSync();
-const afterInvalidationAnchor =
-  typeof (await import("./src/lib/reader-anchors")).readReaderHighlightAnchor === "function"
-    ? (await import("./src/lib/reader-anchors")).readReaderHighlightAnchor({
-        spaceId: SPACE_ID,
-        documentId: DOC_ID,
-        highlightId: HL_ID,
-      })
-    : "missing_helper";
+const afterInvalidationAnchor = readReaderHighlightAnchor({
+  spaceId: SPACE_ID,
+  documentId: DOC_ID,
+  highlightId: HL_ID,
+});
 
 console.log(JSON.stringify({
   v1Start,
@@ -1953,6 +1996,9 @@ console.log(JSON.stringify({
   beforeSyncCalls,
   afterSync,
   afterSyncHlButton,
+  afterDelete,
+  afterDeleteHlButton,
+  afterDeleteSyncCalls,
   afterInvalidationAnchor,
 }));
 store.close();
@@ -1984,6 +2030,9 @@ store.close();
       beforeSyncCalls: z.number(),
       afterSync: surfaceSnapshotSchema.nullable(),
       afterSyncHlButton: z.boolean(),
+      afterDelete: surfaceSnapshotSchema.nullable(),
+      afterDeleteHlButton: z.boolean(),
+      afterDeleteSyncCalls: z.number(),
       afterInvalidationAnchor: z.unknown(),
     })
     .parse(JSON.parse(proc.stdout.trim()));
@@ -2009,5 +2058,9 @@ store.close();
     },
   ]);
   expect(parsed.afterSyncHlButton).toBe(true);
+  expect(parsed.afterDeleteHlButton).toBe(true);
+  expect(parsed.afterDelete?.highlights).toEqual([]);
+  expect(parsed.afterDelete?.scrollRequest).toBeNull();
+  expect(parsed.afterDeleteSyncCalls).toBe(1);
   expect(parsed.afterInvalidationAnchor).toBeNull();
 });
