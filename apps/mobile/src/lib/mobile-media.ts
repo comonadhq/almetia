@@ -29,8 +29,10 @@ export const MOBILE_MEDIA_CACHE_DIR_NAME = "almetia-media";
 
 interface InFlightMediaDownload {
   readonly promise: Promise<boolean>;
+  readonly controller: AbortController;
   readonly ownerLeaseIds: Set<string>;
   owners: number;
+  settled: boolean;
 }
 
 type CleanupUnreferencedMediaMode =
@@ -658,10 +660,14 @@ async function downloadMediaPathShared(params: {
   readonly expectedByteSize: number;
   readonly getStore: () => LocalSpaceStore;
   readonly ownerLeaseId?: string | null;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<{
   readonly hasOtherOwners: () => boolean;
   readonly release: () => void;
 } | null> {
+  if (params.signal?.aborted) {
+    throw new MobileSyncAbortedError();
+  }
   const { backend, url, targetPath } = params;
   const isLiveReferencedSafely = (): boolean => {
     try {
@@ -676,12 +682,79 @@ async function downloadMediaPathShared(params: {
   const map = getInFlightDownloadMap(backend);
   let entry = map.get(targetPath);
   if (entry === undefined) {
+    const controller = new AbortController();
     const ownerLeaseIds = new Set<string>(
       params.ownerLeaseId !== undefined && params.ownerLeaseId !== null
         ? [params.ownerLeaseId]
         : [],
     );
+    const startSpaceId = (() => {
+      try {
+        return params.getStore().getActiveSpaceId();
+      } catch {
+        return null;
+      }
+    })();
+    let createdEntry: InFlightMediaDownload | null = null;
+    const cleanupNonAtomicTarget = async (
+      baselineCommitSeq: number,
+      allowDeleteVerifiedOnAbort: boolean,
+    ): Promise<void> => {
+      if (backend.atomicDownloadStaging === true) {
+        return;
+      }
+      if (!allowDeleteVerifiedOnAbort) {
+        const hasVerifiedBytes =
+          backend.readFileBytes !== undefined &&
+          (await isVerifiedExistingMediaFile({
+            backend,
+            targetPath,
+            expectedContentHash: params.expectedContentHash,
+            expectedByteSize: params.expectedByteSize,
+            hasLiveSqlRef: false,
+            preserveOnReadError: true,
+          }));
+        if (hasVerifiedBytes) {
+          return;
+        }
+      }
+      try {
+        const store = params.getStore();
+        if (store.isClosed?.() === true) {
+          return;
+        }
+        await store.withMediaWriteLock(async (tx) => {
+          const activeSpaceId = tx.getActiveSpaceId();
+          if (
+            allowDeleteVerifiedOnAbort &&
+            startSpaceId !== null &&
+            activeSpaceId !== null &&
+            activeSpaceId !== startSpaceId
+          ) {
+            return;
+          }
+          const liveEntry = map.get(targetPath);
+          if (
+            (liveEntry !== undefined &&
+              liveEntry !== createdEntry &&
+              liveEntry.owners > 0) ||
+            (await tx.hasActiveMediaWriteLease(
+              targetPath,
+              getActiveMediaWriteLeaseCheckOptions(ownerLeaseIds),
+            )) ||
+            tx.getMediaPathDeleteGuardState(targetPath).kind !== "untracked" ||
+            tx.getMediaPathCommitSeq(targetPath) !== baselineCommitSeq
+          ) {
+            return;
+          }
+          await deleteMediaPathQuietly(backend, targetPath);
+        });
+      } catch {}
+    };
     const promise = (async (): Promise<boolean> => {
+      if (controller.signal.aborted) {
+        throw new MobileSyncAbortedError();
+      }
       if (
         await isVerifiedExistingMediaFile({
           backend,
@@ -693,6 +766,9 @@ async function downloadMediaPathShared(params: {
       ) {
         return false;
       }
+      if (controller.signal.aborted) {
+        throw new MobileSyncAbortedError();
+      }
       const baselineCommitSeq = params
         .getStore()
         .getMediaPathCommitSeq(targetPath);
@@ -702,57 +778,71 @@ async function downloadMediaPathShared(params: {
           params.expectedByteSize,
           params.expectedContentHash,
         );
+      let rawDownloadPromise: Promise<void> | null = null;
+      let rawDownloadSettled = false;
       try {
-        await backend.downloadToPath(url, targetPath, {
-          verifyBytes,
-          acquireWritePath: (path) =>
-            acquireActiveMediaWritePath(path, params.getStore()),
-        });
+        rawDownloadPromise = backend
+          .downloadToPath(url, targetPath, {
+            verifyBytes,
+            acquireWritePath: (path) =>
+              acquireActiveMediaWritePath(path, params.getStore()),
+            signal: controller.signal,
+          })
+          .finally(() => {
+            rawDownloadSettled = true;
+          });
+        await raceMobileSyncWithAbort(rawDownloadPromise, controller.signal);
+        if (controller.signal.aborted) {
+          throw new MobileSyncAbortedError();
+        }
         if (
           backend.atomicDownloadStaging !== true &&
           backend.readFileBytes !== undefined
         ) {
-          const downloadedBytes = await backend.readFileBytes(targetPath);
+          const downloadedBytes = await raceMobileSyncWithAbort(
+            backend.readFileBytes(targetPath),
+            controller.signal,
+          );
+          if (controller.signal.aborted) {
+            throw new MobileSyncAbortedError();
+          }
           if (downloadedBytes === null || !verifyBytes(downloadedBytes)) {
             throw new Error("Downloaded media content hash did not match.");
           }
         }
         return true;
       } catch (error) {
-        if (backend.atomicDownloadStaging !== true) {
-          const hasVerifiedBytes =
-            backend.readFileBytes !== undefined &&
-            (await isVerifiedExistingMediaFile({
-              backend,
-              targetPath,
-              expectedContentHash: params.expectedContentHash,
-              expectedByteSize: params.expectedByteSize,
-              hasLiveSqlRef: false,
-              preserveOnReadError: true,
-            }));
-          if (!hasVerifiedBytes) {
-            try {
-              await params.getStore().withMediaWriteLock(async (tx) => {
-                if (
-                  (await tx.hasActiveMediaWriteLease(
-                    targetPath,
-                    getActiveMediaWriteLeaseCheckOptions(ownerLeaseIds),
-                  )) ||
-                  tx.getMediaPathDeleteGuardState(targetPath).kind !==
-                    "untracked" ||
-                  tx.getMediaPathCommitSeq(targetPath) !== baselineCommitSeq
-                ) {
-                  return;
-                }
-                await deleteMediaPathQuietly(backend, targetPath);
-              });
-            } catch {}
-          }
+        const aborted =
+          controller.signal.aborted || error instanceof MobileSyncAbortedError;
+        await cleanupNonAtomicTarget(baselineCommitSeq, aborted);
+        if (
+          aborted &&
+          backend.atomicDownloadStaging !== true &&
+          rawDownloadPromise !== null &&
+          !rawDownloadSettled
+        ) {
+          void rawDownloadPromise.then(
+            () => cleanupNonAtomicTarget(baselineCommitSeq, true),
+            () => cleanupNonAtomicTarget(baselineCommitSeq, true),
+          );
         }
         throw error;
       }
     })();
-    entry = { promise, ownerLeaseIds, owners: 1 };
+    const createdEntryValue: InFlightMediaDownload = {
+      promise,
+      controller,
+      ownerLeaseIds,
+      owners: 1,
+      settled: false,
+    };
+    createdEntry = createdEntryValue;
+    void promise
+      .finally(() => {
+        createdEntryValue.settled = true;
+      })
+      .catch(() => undefined);
+    entry = createdEntryValue;
     map.set(targetPath, entry);
   } else {
     if (params.ownerLeaseId !== undefined && params.ownerLeaseId !== null) {
@@ -765,16 +855,30 @@ async function downloadMediaPathShared(params: {
   const release = () => {
     if (released) return;
     released = true;
-    if (params.ownerLeaseId !== undefined && params.ownerLeaseId !== null) {
-      activeEntry.ownerLeaseIds.delete(params.ownerLeaseId);
-    }
     activeEntry.owners -= 1;
-    if (activeEntry.owners <= 0 && map.get(targetPath) === activeEntry) {
+    if (activeEntry.owners > 0) {
+      if (params.ownerLeaseId !== undefined && params.ownerLeaseId !== null) {
+        activeEntry.ownerLeaseIds.delete(params.ownerLeaseId);
+      }
+      return;
+    }
+    if (map.get(targetPath) === activeEntry) {
       map.delete(targetPath);
+    }
+    if (!activeEntry.settled && !activeEntry.controller.signal.aborted) {
+      activeEntry.controller.abort();
+    } else if (
+      params.ownerLeaseId !== undefined &&
+      params.ownerLeaseId !== null
+    ) {
+      activeEntry.ownerLeaseIds.delete(params.ownerLeaseId);
     }
   };
   try {
-    const downloaded = await activeEntry.promise;
+    const downloaded =
+      params.signal !== undefined
+        ? await raceMobileSyncWithAbort(activeEntry.promise, params.signal)
+        : await activeEntry.promise;
     if (!downloaded) {
       release();
       return null;
@@ -822,6 +926,7 @@ export interface MobileMediaFileBackend {
     options?: {
       readonly verifyBytes?: (bytes: Uint8Array) => boolean;
       readonly acquireWritePath?: (path: string) => () => void;
+      readonly signal?: AbortSignal | undefined;
     },
   ) => Promise<void>;
   readonly atomicDownloadStaging?: boolean;
@@ -2601,7 +2706,15 @@ export async function ensureDocumentMediaCached(
             return false;
           }
           if (options.getCurrentSessionUserId !== undefined) {
-            const currentUser = await options.getCurrentSessionUserId();
+            let currentUser: string | null;
+            try {
+              currentUser = await raceMobileSyncWithAbort(
+                Promise.resolve(options.getCurrentSessionUserId()),
+                merged.signal,
+              );
+            } catch {
+              return false;
+            }
             if (currentUser !== options.sessionUserId) {
               return false;
             }
@@ -2792,6 +2905,7 @@ export async function ensureDocumentMediaCached(
                   expectedByteSize: item.byteSize,
                   getStore: options.getStore,
                   ownerLeaseId: downloadPathHandle.leaseId,
+                  signal: merged.signal,
                 });
                 downloadCompleted = true;
                 if (!(await checkValid())) {
@@ -3183,6 +3297,12 @@ export async function ensureDocumentMediaCached(
                 }
               }
             } catch {
+              if (
+                merged.signal.aborted ||
+                isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+              ) {
+                return { kind: "cancelled" };
+              }
               const outcome = await tryRestoreWithinRun(
                 item.mediaId.toLowerCase(),
               );

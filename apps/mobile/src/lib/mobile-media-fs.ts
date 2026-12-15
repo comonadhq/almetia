@@ -6,6 +6,10 @@ import {
   type MobileMediaFileBackend,
 } from "./mobile-media";
 import { sha256BytesHex } from "./share-intent-guard";
+import {
+  MobileSyncAbortedError,
+  raceMobileSyncWithAbort,
+} from "./sync-lifecycle";
 
 const PENDING_MEDIA_PURGE_MARKER = "almetia-media-wipe.pending";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -186,6 +190,10 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
   },
   atomicDownloadStaging: true,
   async downloadToPath(url, targetPath, options) {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new MobileSyncAbortedError();
+    }
     const target = new File(targetPath);
     const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     const staging = new File(
@@ -199,12 +207,52 @@ const EXPO_MEDIA_FILE_BACKEND: MobileMediaFileBackend = {
     let releaseTarget: (() => void) | null = null;
     try {
       releaseTarget = acquireWrite(target.uri);
-      await File.downloadFileAsync(url, staging, { idempotent: true });
+      let downloadSettled = false;
+      const downloadPromise = File.downloadFileAsync(url, staging, {
+        idempotent: true,
+        ...(signal !== undefined ? { signal } : {}),
+      }).finally(() => {
+        downloadSettled = true;
+      });
+      if (signal !== undefined) {
+        try {
+          await raceMobileSyncWithAbort(downloadPromise, signal);
+        } catch (error) {
+          if (
+            !downloadSettled &&
+            (signal.aborted || error instanceof MobileSyncAbortedError)
+          ) {
+            void downloadPromise.then(
+              () => {
+                deleteFileQuietly(new File(stagingPath));
+              },
+              () => {
+                deleteFileQuietly(new File(stagingPath));
+              },
+            );
+          }
+          throw error;
+        }
+      } else {
+        await downloadPromise;
+      }
+      if (signal?.aborted) {
+        throw new MobileSyncAbortedError();
+      }
       if (options?.verifyBytes !== undefined) {
-        const stagedBytes = await staging.bytes();
+        const stagedBytes =
+          signal !== undefined
+            ? await raceMobileSyncWithAbort(staging.bytes(), signal)
+            : await staging.bytes();
+        if (signal?.aborted) {
+          throw new MobileSyncAbortedError();
+        }
         if (!options.verifyBytes(stagedBytes)) {
           throw new Error("Downloaded media content hash did not match.");
         }
+      }
+      if (signal?.aborted) {
+        throw new MobileSyncAbortedError();
       }
       await staging.move(target, { overwrite: true });
     } catch (error) {

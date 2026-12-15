@@ -86,7 +86,7 @@ export async function syncActiveMobileSpace(
         userId,
         signal,
       }) => {
-        if (userId === undefined || userId.length === 0) {
+        if (signal?.aborted || userId === undefined || userId.length === 0) {
           return;
         }
         const mediaSlots = projectMarkdownToReaderText(markdownContent).media;
@@ -94,7 +94,7 @@ export async function syncActiveMobileSpace(
           return;
         }
         const fileBackend = createExpoMediaFileBackend();
-        await ensureDocumentMediaCached({
+        const cached = await ensureDocumentMediaCached({
           apiBaseUrl: DEFAULT_MOBILE_API_URL,
           authToken,
           sessionUserId: userId,
@@ -107,6 +107,9 @@ export async function syncActiveMobileSpace(
           getCurrentSessionUserId: async () =>
             (await getMobileSession())?.user.id ?? null,
         });
+        if (signal?.aborted || cached.kind === "cancelled") {
+          return;
+        }
         await migratePinnedDocumentMedia({
           documentId,
           sessionUserId: userId,
@@ -119,6 +122,9 @@ export async function syncActiveMobileSpace(
     },
     options,
   );
+  if (!outcome.ok && outcome.reason === "cancelled") {
+    return outcome;
+  }
   const openStore = getOpenMobileSpaceStore();
   if (openStore !== null) {
     await drainPendingMediaDeletes(

@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import {
+  createLocalSpaceStore,
+  openAutoSqlite,
+  type SyncFetch,
+} from "@almetia/sqlite-sync";
 import {
   performMobileSignOut,
   performMobileSpaceSwitch,
@@ -15,6 +20,7 @@ import {
   applyReading,
   resetMobileSpaceVerificationState,
 } from "./mobile-space-view";
+import { syncMobileSpace } from "./mobile-sync";
 import { sha256BytesHex } from "./share-intent-guard";
 
 const files = new Map<string, Uint8Array>();
@@ -23,6 +29,16 @@ let failDeletePrefixes: string[] = [];
 let corruptNextCopy = false;
 let nextDownloadBytes: Uint8Array | null = null;
 let onDownloadStart: ((destinationUri: string) => void) | null = null;
+let customDownloadHandler:
+  | ((
+      url: string,
+      destination: MockFile,
+      options?: {
+        readonly idempotent?: boolean;
+        readonly signal?: AbortSignal;
+      },
+    ) => Promise<MockFile>)
+  | null = null;
 let failReadOncePaths = new Set<string>();
 let falseExistsOncePaths = new Set<string>();
 let falseExistsRemainingByPath = new Map<string, number>();
@@ -188,9 +204,16 @@ class MockFile {
     files.delete(this.uri);
   }
   static async downloadFileAsync(
-    _url: string,
+    url: string,
     destination: MockFile,
+    options?: {
+      readonly idempotent?: boolean;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<MockFile> {
+    if (customDownloadHandler !== null) {
+      return await customDownloadHandler(url, destination, options);
+    }
     await Promise.resolve();
     onDownloadStart?.(destination.uri);
     const bytes = nextDownloadBytes ?? new Uint8Array([1, 2, 3, 4]);
@@ -222,6 +245,7 @@ describe("@almetia/mobile Expo media file backend", () => {
     corruptNextCopy = false;
     nextDownloadBytes = null;
     onDownloadStart = null;
+    customDownloadHandler = null;
     failReadOncePaths = new Set<string>();
     falseExistsOncePaths = new Set<string>();
     falseExistsRemainingByPath = new Map<string, number>();
@@ -1720,6 +1744,402 @@ describe("@almetia/mobile Expo media file backend", () => {
     expect(store.listDocumentMedia(docId)[0]?.local_path).toBe(durablePath);
     expect(store.listDocumentMedia(docId)[0]?.storage_root).toBe("document");
     expect(store.listDocumentMedia(docId)[0]?.evicted_at).toBeNull();
+    store.close();
+  });
+
+  test("[criterion:CACHE-4] [criterion:CACHE-5] sign-out interrupts a stalled pinned-media backfill download, cleans late staging files, and preserves shared downloads while another owner remains active", async () => {
+    const backend = createExpoMediaFileBackend();
+    const spaceId = "11111111-1111-4111-8111-111111111191";
+    const userId = "user-stalled-backfill-signout";
+    const docId = "22222222-2222-4222-8222-222222222291";
+    const mediaId = "33333333-3333-4333-8333-333333333391";
+    const nowIso = "2026-12-15T11:00:00.000Z";
+    const validBytes = new Uint8Array([137, 80, 78, 71, 91, 92, 93, 94]);
+    const validHash = sha256BytesHex(validBytes);
+    const durablePath = backend.mediaFilePath(
+      spaceId,
+      validHash,
+      "png",
+      "document",
+    );
+
+    const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Pinned doc with stalled backfill",
+          author: null,
+          canonicalUrl: "https://example.com/stalled-backfill",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444491",
+          documentId: docId,
+          spaceId,
+          markdownContent: `Body\n\n![Pic](almetia-media:${mediaId})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-stalled-backfill",
+          capturedAt: nowIso,
+          syncSeq: 2,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+    store.pinDocumentOffline(docId, spaceId, nowIso);
+
+    let markDownloadEntered: (() => void) | null = null;
+    const downloadEntered = new Promise<void>((resolve) => {
+      markDownloadEntered = resolve;
+    });
+    const stalledDownloadGate: { resolve: (() => void) | null } = {
+      resolve: null,
+    };
+    let capturedSignal: AbortSignal | undefined;
+    let capturedStagingUri: string | null = null;
+    let migrateCalledAfterCancel = false;
+
+    customDownloadHandler = async (_url, destination, options) => {
+      capturedSignal = options?.signal;
+      capturedStagingUri = destination.uri;
+      files.set(destination.uri, new Uint8Array([1, 2]));
+      markDownloadEntered?.();
+      await new Promise<void>((resolve) => {
+        stalledDownloadGate.resolve = resolve;
+      });
+      files.set(destination.uri, new Uint8Array(validBytes));
+      return destination;
+    };
+
+    const syncFetch: SyncFetch = async (url) => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: spaceId }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/sync/pull")) {
+        return new Response(
+          JSON.stringify({
+            cursorXid: 1,
+            cursorSeq: 2,
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [],
+            projectItems: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/media/resolve")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                mediaId,
+                url: "https://media.example.com/stalled.png",
+                expiresAt: "2026-12-15T16:00:00.000Z",
+                mimeType: "image/png",
+                byteSize: validBytes.byteLength,
+                contentHash: validHash,
+                width: 100,
+                height: 100,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const syncPromise = syncMobileSpace({
+      store,
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-1",
+      userId,
+      fetchFn: syncFetch,
+      nowIso,
+      hydratePinnedDocumentMedia: async ({
+        documentId,
+        spaceId: targetSpaceId,
+        markdownContent,
+        authToken,
+        userId: activeUserId,
+        signal,
+      }) => {
+        if (activeUserId === undefined || activeUserId.length === 0) return;
+        const slots = projectMarkdownToReaderText(markdownContent).media;
+        const cached = await ensureDocumentMediaCached({
+          apiBaseUrl: "https://api.example.com",
+          authToken,
+          sessionUserId: activeUserId,
+          spaceId: targetSpaceId,
+          documentId,
+          mediaSlots: slots,
+          getStore: () => store,
+          fileBackend: backend,
+          fetchFn: syncFetch,
+          signal,
+        });
+        if (signal?.aborted || cached.kind === "cancelled") {
+          return;
+        }
+        migrateCalledAfterCancel = true;
+        await migratePinnedDocumentMedia({
+          documentId,
+          sessionUserId: activeUserId,
+          spaceId: targetSpaceId,
+          getStore: () => store,
+          fileBackend: backend,
+          signal,
+        });
+      },
+    });
+
+    await downloadEntered;
+
+    const signOutPromise = performMobileSignOut({
+      store,
+      storage: {
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+        clearAll: async () => {},
+      },
+      purgeLocalMedia: () => backend.purgeAllMedia(),
+      markPendingMediaPurge: () => backend.markPendingMediaPurge?.(),
+      clearPendingMediaPurge: () => backend.clearPendingMediaPurge?.(),
+      wipeAppGroup: async () => true,
+      force: true,
+    });
+
+    const signOutOutcome = await Promise.race([
+      signOutPromise.then((value) => ({ completed: true, value })),
+      new Promise<{ readonly completed: false }>((resolve) => {
+        setTimeout(() => resolve({ completed: false }), 500);
+      }),
+    ]);
+
+    expect(signOutOutcome.completed).toBe(true);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(migrateCalledAfterCancel).toBe(false);
+
+    const syncResult = await syncPromise;
+    expect(syncResult.cancelled).toBe(true);
+
+    stalledDownloadGate.resolve?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(await backend.fileExists(durablePath)).toBe(false);
+    if (capturedStagingUri !== null) {
+      expect(files.has(capturedStagingUri)).toBe(false);
+    }
+
+    const store2 = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+    store2.initSchema();
+    store2.setActiveSpaceOwner(spaceId, userId);
+    const docA = "22222222-2222-4222-8222-222222222292";
+    const docB = "22222222-2222-4222-8222-222222222293";
+    const mediaA = "33333333-3333-4333-8333-333333333392";
+    const mediaB = "33333333-3333-4333-8333-333333333393";
+    store2.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 4,
+      hasMore: false,
+      documents: [
+        {
+          id: docA,
+          spaceId,
+          kind: "web",
+          title: "Doc A shared media",
+          author: null,
+          canonicalUrl: "https://example.com/shared-a",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: docB,
+          spaceId,
+          kind: "web",
+          title: "Doc B shared media",
+          author: null,
+          canonicalUrl: "https://example.com/shared-b",
+          readingStatus: "later",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "44444444-4444-4444-8444-444444444492",
+          documentId: docA,
+          spaceId,
+          markdownContent: `![A](almetia-media:${mediaA})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-shared-a",
+          capturedAt: nowIso,
+          syncSeq: 3,
+          deletedAt: null,
+        },
+        {
+          id: "44444444-4444-4444-8444-444444444493",
+          documentId: docB,
+          spaceId,
+          markdownContent: `![B](almetia-media:${mediaB})`,
+          extractedWith: "defuddle",
+          contentHash: "snap-shared-b",
+          capturedAt: nowIso,
+          syncSeq: 4,
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    let markSharedDownloadEntered: (() => void) | null = null;
+    const sharedDownloadEntered = new Promise<void>((resolve) => {
+      markSharedDownloadEntered = resolve;
+    });
+    const sharedDownloadGate: { release: (() => void) | null } = {
+      release: null,
+    };
+    let sharedSignal: AbortSignal | undefined;
+    let sharedDownloadCount = 0;
+
+    customDownloadHandler = async (_url, destination, options) => {
+      sharedDownloadCount += 1;
+      sharedSignal = options?.signal;
+      markSharedDownloadEntered?.();
+      await new Promise<void>((resolve) => {
+        sharedDownloadGate.release = resolve;
+      });
+      files.set(destination.uri, new Uint8Array(validBytes));
+      return destination;
+    };
+
+    let markSharedBJoined: (() => void) | null = null;
+    const sharedBJoined = new Promise<void>((resolve) => {
+      markSharedBJoined = resolve;
+    });
+    let resolveCount = 0;
+    const sharedFetch: SyncFetch = async (_url, init) => {
+      resolveCount += 1;
+      const body =
+        typeof init?.body === "string"
+          ? JSON.parse(init.body)
+          : { mediaIds: [] };
+      const requestedId: string = body.mediaIds[0];
+      if (resolveCount === 2) {
+        queueMicrotask(() => {
+          setTimeout(() => markSharedBJoined?.(), 20);
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              mediaId: requestedId,
+              url: "https://media.example.com/shared.png",
+              expiresAt: "2026-12-15T16:00:00.000Z",
+              mimeType: "image/png",
+              byteSize: validBytes.byteLength,
+              contentHash: validHash,
+              width: 100,
+              height: 100,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const controllerA = new AbortController();
+    const runA = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-1",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docA,
+      mediaSlots: projectMarkdownToReaderText(`![A](almetia-media:${mediaA})`)
+        .media,
+      getStore: () => store2,
+      fileBackend: backend,
+      fetchFn: sharedFetch,
+      signal: controllerA.signal,
+    });
+    await sharedDownloadEntered;
+
+    const runB = ensureDocumentMediaCached({
+      apiBaseUrl: "https://api.example.com",
+      authToken: "token-1",
+      sessionUserId: userId,
+      spaceId,
+      documentId: docB,
+      mediaSlots: projectMarkdownToReaderText(`![B](almetia-media:${mediaB})`)
+        .media,
+      getStore: () => store2,
+      fileBackend: backend,
+      fetchFn: sharedFetch,
+    });
+    await sharedBJoined;
+
+    controllerA.abort();
+    const resA = await runA;
+    expect(resA.kind).toBe("cancelled");
+    expect(sharedSignal?.aborted).toBe(false);
+
+    sharedDownloadGate.release?.();
+    const resB = await runB;
+    expect(resB.kind).toBe("ok");
+    if (resB.kind === "ok") {
+      expect(resB.cachedCount).toBe(1);
+    }
+    expect(sharedDownloadCount).toBe(1);
+    const cachePath = backend.mediaFilePath(spaceId, validHash, "png", "cache");
+    expect(await backend.fileExists(cachePath)).toBe(true);
+
+    store2.close();
     store.close();
   });
 });
