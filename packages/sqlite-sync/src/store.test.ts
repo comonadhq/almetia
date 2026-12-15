@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { openAutoSqlite } from "./driver";
-import type { SqliteDriver } from "./expo-driver";
+import {
+  createBunRuntimeLeaseLiveness,
+  type SqliteDriver,
+} from "./expo-driver";
 import type { SyncDeltaPayload } from "./schema";
 import { createLocalSpaceStore, markFailed, recordReview, wipe } from "./store";
 import {
@@ -6420,6 +6423,66 @@ describe("Keep offline", () => {
     } finally {
       storeB.close();
       storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Unix socket lease liveness treats ambiguous probe errors as alive, survives SIGKILL cleanup, and falls back from read-only TMPDIR", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r27-liveness-"));
+    const restrictedSocket = join("/tmp", `almetia-r27-perm-${Date.now()}.s`);
+    const childSocket = join("/tmp", `almetia-r27-kill-${Date.now()}.s`);
+    const liveness = createBunRuntimeLeaseLiveness(tmpDir);
+    expect(liveness).toBeDefined();
+    if (liveness === undefined) {
+      rmSync(tmpDir, { recursive: true, force: true });
+      return;
+    }
+
+    const resettingServer = Bun.listen({
+      unix: restrictedSocket,
+      socket: {
+        open(socket) {
+          socket.terminate();
+        },
+        data() {},
+      },
+    });
+    const child = Bun.spawn(
+      [
+        "bun",
+        "-e",
+        `const s = Bun.listen({ unix: ${JSON.stringify(childSocket)}, socket: { open() {}, data() {} } }); console.log("READY"); setInterval(() => {}, 10000);`,
+      ],
+      { stdout: "pipe" },
+    );
+    try {
+      await child.stdout.getReader().read();
+      for (let i = 0; i < 30; i += 1) {
+        expect(await liveness.isAlive(restrictedSocket)).toBe(true);
+      }
+      chmodSync(restrictedSocket, 0o000);
+      expect(await liveness.isAlive(restrictedSocket)).toBe(true);
+
+      expect(await liveness.isAlive(childSocket)).toBe(true);
+      child.kill(9);
+      await child.exited;
+      expect(existsSync(childSocket)).toBe(true);
+      expect(await liveness.isAlive(childSocket)).toBe(false);
+      await liveness.cleanupDeadSocket(childSocket);
+      expect(existsSync(childSocket)).toBe(false);
+      expect(await liveness.isAlive(childSocket)).toBe(false);
+    } finally {
+      try {
+        chmodSync(restrictedSocket, 0o600);
+      } catch {}
+      try {
+        resettingServer.stop(true);
+      } catch {}
+      try {
+        child.kill(9);
+      } catch {}
+      await liveness.cleanupDeadSocket(restrictedSocket);
+      await liveness.cleanupDeadSocket(childSocket);
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

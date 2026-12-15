@@ -1,99 +1,21 @@
-import { createHash } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { SqliteDriver, SqliteLeaseLiveness } from "./expo-driver";
+import { dirname } from "node:path";
+import {
+  createBunRuntimeLeaseLiveness,
+  type SqliteDriver,
+  type SqliteLeaseLiveness,
+} from "./expo-driver";
 
 export * from "./expo-driver";
 
-const activeBunLeaseSockets = new Map<
-  string,
-  { readonly stop: (closeActiveConnections?: boolean) => void }
->();
-let exitCleanupRegistered = false;
-
-function registerLeaseSocketExitCleanup(): void {
-  if (exitCleanupRegistered) {
-    return;
-  }
-  exitCleanupRegistered = true;
-  process.once("exit", () => {
-    for (const [socketPath, server] of activeBunLeaseSockets.entries()) {
-      try {
-        server.stop(true);
-      } catch {}
-      try {
-        if (existsSync(socketPath)) {
-          unlinkSync(socketPath);
-        }
-      } catch {}
-    }
-    activeBunLeaseSockets.clear();
-  });
-}
-
-function getLeaseSocketDir(): string {
-  const candidate = join(tmpdir(), "aml-000000000000000000000000.sock");
-  return candidate.length <= 96 ? tmpdir() : "/tmp";
-}
-
-function createBunLeaseLiveness(): SqliteLeaseLiveness {
+function createNodeLeaseProbe(): SqliteLeaseLiveness {
   return {
-    acquire(leaseId) {
-      if (typeof Bun === "undefined" || typeof Bun.listen !== "function") {
-        return null;
-      }
-      const digest = createHash("sha256")
-        .update(`${process.pid}:${leaseId}:${Math.random()}`)
-        .digest("hex")
-        .slice(0, 24);
-      const socketPath = join(getLeaseSocketDir(), `aml-${digest}.sock`);
-      try {
-        if (existsSync(socketPath)) {
-          unlinkSync(socketPath);
-        }
-        const server = Bun.listen({
-          unix: socketPath,
-          socket: {
-            open(socket) {
-              socket.end();
-            },
-            data() {},
-          },
-        });
-        server.unref();
-        activeBunLeaseSockets.set(socketPath, server);
-        registerLeaseSocketExitCleanup();
-        return socketPath;
-      } catch {
-        try {
-          if (existsSync(socketPath)) {
-            unlinkSync(socketPath);
-          }
-        } catch {}
-        return null;
-      }
+    acquire() {
+      return null;
     },
-    release(socketPath) {
-      const server = activeBunLeaseSockets.get(socketPath);
-      if (server === undefined) {
-        return;
-      }
-      activeBunLeaseSockets.delete(socketPath);
-      try {
-        server.stop(true);
-      } catch {}
-      try {
-        if (existsSync(socketPath)) {
-          unlinkSync(socketPath);
-        }
-      } catch {}
-    },
+    release() {},
     isAlive(socketPath) {
-      if (activeBunLeaseSockets.has(socketPath)) {
-        return Promise.resolve(true);
-      }
       if (!existsSync(socketPath)) {
         return Promise.resolve(false);
       }
@@ -102,27 +24,37 @@ function createBunLeaseLiveness(): SqliteLeaseLiveness {
         const finish = (alive: boolean) => {
           if (settled) return;
           settled = true;
+          clearTimeout(timeoutId);
           resolve(alive);
         };
+        const timeoutId = setTimeout(() => {
+          finish(true);
+        }, 2_000);
+        timeoutId.unref();
         try {
           const client = createConnection(socketPath);
           client.once("connect", () => {
             client.destroy();
             finish(true);
           });
-          client.once("error", () => {
+          client.once("error", (error) => {
             client.destroy();
-            finish(false);
+            const code =
+              typeof error === "object" && error !== null
+                ? Reflect.get(error, "code")
+                : undefined;
+            finish(code !== "ENOENT" && code !== "ECONNREFUSED");
           });
-        } catch {
-          finish(false);
+        } catch (error) {
+          const code =
+            typeof error === "object" && error !== null
+              ? Reflect.get(error, "code")
+              : undefined;
+          finish(code !== "ENOENT" && code !== "ECONNREFUSED");
         }
       });
     },
     cleanupDeadSocket(socketPath) {
-      if (activeBunLeaseSockets.has(socketPath)) {
-        return;
-      }
       try {
         if (existsSync(socketPath)) {
           unlinkSync(socketPath);
@@ -137,7 +69,9 @@ export async function openBunSqlite(filename: string): Promise<SqliteDriver> {
   const db = new Database(filename);
   db.exec("pragma journal_mode = WAL;");
   const leaseLiveness =
-    filename === ":memory:" ? undefined : createBunLeaseLiveness();
+    filename === ":memory:"
+      ? undefined
+      : createBunRuntimeLeaseLiveness(dirname(filename));
   return {
     exec(sqlText) {
       db.exec(sqlText);
@@ -166,6 +100,8 @@ export async function openNodeSqlite(filename: string): Promise<SqliteDriver> {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(filename);
   db.exec("pragma journal_mode = WAL;");
+  const leaseLiveness =
+    filename === ":memory:" ? undefined : createNodeLeaseProbe();
   return {
     exec(sqlText) {
       db.exec(sqlText);
@@ -190,6 +126,7 @@ export async function openNodeSqlite(filename: string): Promise<SqliteDriver> {
     close() {
       db.close();
     },
+    ...(leaseLiveness !== undefined ? { leaseLiveness } : {}),
   };
 }
 

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,8 +20,11 @@ import {
 } from "@almetia/schemas";
 import {
   createLocalSpaceStore,
+  type ExpoSqliteLike,
   type LocalSpaceStore,
   openAutoSqlite,
+  type SqliteParam,
+  wrapExpoSqlite,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
@@ -3837,6 +3841,7 @@ describe("B13 offline Reader images, eviction drain, zero-drift offsets, and ten
     const script = `
 import { mock } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16184,6 +16189,205 @@ try {
       storeB.close();
       storeA.close();
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-4] rapid alternating startup recovery, read-only TMPDIR, and cross-process wrapExpoSqlite leases survive aged null-PID sweeps", async () => {
+    const sqliteSyncModulePath = join(
+      import.meta.dir,
+      "..",
+      "..",
+      "..",
+      "..",
+      "packages",
+      "sqlite-sync",
+      "src",
+      "index.ts",
+    );
+    const mobileMediaModulePath = join(import.meta.dir, "mobile-media.ts");
+
+    for (const driverMode of ["expo", "bun_ro_tmpdir"] as const) {
+      const tmpDir = mkdtempSync(
+        join(tmpdir(), `almetia-r27-f1-f2-${driverMode}-`),
+      );
+      const dbPath = join(tmpDir, "space.sqlite");
+      const roTmpDir = join(tmpDir, "ro-tmp");
+      mkdirSync(roTmpDir, { recursive: true });
+      const prevTmpDir = process.env.TMPDIR;
+      if (driverMode === "bun_ro_tmpdir") {
+        chmodSync(roTmpDir, 0o555);
+        process.env.TMPDIR = roTmpDir;
+      }
+
+      const rawOwnerDb = driverMode === "expo" ? new Database(dbPath) : null;
+      const expoAdapter: ExpoSqliteLike | null =
+        rawOwnerDb === null
+          ? null
+          : {
+              execSync(sqlText: string) {
+                rawOwnerDb.exec(sqlText);
+              },
+              runSync(sqlText: string, ...params: readonly SqliteParam[]) {
+                return rawOwnerDb.query(sqlText).run(...params);
+              },
+              getAllSync(sqlText: string, ...params: readonly SqliteParam[]) {
+                return rawOwnerDb
+                  .query(sqlText)
+                  .all(...params)
+                  .filter(
+                    (row): row is Record<string, unknown> =>
+                      typeof row === "object" && row !== null,
+                  );
+              },
+              withTransactionSync(fn: () => void) {
+                rawOwnerDb.exec("BEGIN");
+                try {
+                  fn();
+                  rawOwnerDb.exec("COMMIT");
+                } catch (error) {
+                  try {
+                    rawOwnerDb.exec("ROLLBACK");
+                  } catch {}
+                  throw error;
+                }
+              },
+              closeSync() {
+                rawOwnerDb.close();
+              },
+            };
+
+      const storeA = createLocalSpaceStore(
+        expoAdapter !== null
+          ? wrapExpoSqlite(expoAdapter)
+          : await openAutoSqlite(dbPath),
+      );
+      const rawDb = new Database(dbPath);
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        const docDir = join(tmpDir, "document", SPACE_A);
+        mkdirSync(docDir, { recursive: true });
+        const livePath = join(docDir, "r27-live-staging.png.tmp-1");
+        writeFileSync(livePath, new Uint8Array([137, 80, 78, 71, 4, 5, 6, 7]));
+
+        const releaseLive = acquireActiveMediaWritePath(livePath, storeA);
+        const agedIso = new Date(Date.now() - 301_000).toISOString();
+        rawDb
+          .query(
+            "update media_write_leases set owner_pid = null, acquired_at = ? where local_path = ?",
+          )
+          .run(agedIso, livePath);
+
+        const childScript = join(tmpDir, "startup-recover-r27.ts");
+        writeFileSync(
+          childScript,
+          `import { Database } from "bun:sqlite";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { createLocalSpaceStore, openAutoSqlite, type SqliteParam, wrapExpoSqlite } from ${JSON.stringify(sqliteSyncModulePath)};
+import { recoverMediaStorageOnStartup } from ${JSON.stringify(mobileMediaModulePath)};
+
+const tmpDir = ${JSON.stringify(tmpDir)};
+const dbPath = ${JSON.stringify(dbPath)};
+const useExpo = ${JSON.stringify(driverMode === "expo")};
+
+const raw = useExpo ? new Database(dbPath) : null;
+const store = createLocalSpaceStore(
+  raw !== null
+    ? wrapExpoSqlite({
+        execSync(sqlText: string) { raw.exec(sqlText); },
+        runSync(sqlText: string, ...params: readonly SqliteParam[]) { return raw.query(sqlText).run(...params); },
+        getAllSync(sqlText: string, ...params: readonly SqliteParam[]) {
+          return raw.query(sqlText).all(...params).filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null);
+        },
+        withTransactionSync(fn: () => void) {
+          raw.exec("BEGIN");
+          try { fn(); raw.exec("COMMIT"); } catch (e) { try { raw.exec("ROLLBACK"); } catch {} throw e; }
+        },
+        closeSync() { raw.close(); },
+      })
+    : await openAutoSqlite(dbPath),
+);
+
+function listFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+try {
+  for (let i = 0; i < 40; i += 1) {
+    let marker = i % 2 === 1;
+    const sweep = async (livePaths: ReadonlySet<string>): Promise<readonly string[]> => {
+      const swept: string[] = [];
+      for (const root of ["cache", "document"]) {
+        for (const file of listFiles(join(tmpDir, root))) {
+          if (!livePaths.has(file)) {
+            unlinkSync(file);
+            swept.push(file);
+          }
+        }
+      }
+      return swept;
+    };
+    await recoverMediaStorageOnStartup({
+      getStore: () => store,
+      fileBackend: {
+        mediaFilePath: (spaceId: string, contentHash: string, extension: string, root = "cache") =>
+          join(tmpDir, root === "document" ? "document" : "cache", spaceId, \`\${contentHash}.\${extension}\`),
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path: string) => existsSync(path),
+        getFileSize: async (path: string) => (existsSync(path) ? statSync(path).size : null),
+        readFileBytes: async (path: string) => (existsSync(path) ? new Uint8Array(readFileSync(path)) : null),
+        downloadToPath: async () => {},
+        deleteFileIfExists: async (path: string) => { if (existsSync(path)) unlinkSync(path); },
+        purgeAllMedia: async () => {},
+        hasPendingMediaPurge: async () => marker,
+        clearPendingMediaPurge: async () => { marker = false; },
+        purgeUnreferencedMedia: sweep,
+        sweepLeftoverMedia: sweep,
+      },
+    });
+  }
+} finally {
+  store.close();
+}
+`,
+        );
+
+        const childProc = Bun.spawnSync(["bun", childScript], {
+          cwd: join(import.meta.dir, "..", ".."),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        if (childProc.exitCode !== 0) {
+          throw new Error(
+            `Child recovery failed (${driverMode}): ${new TextDecoder().decode(childProc.stderr)}`,
+          );
+        }
+
+        expect(existsSync(livePath)).toBe(true);
+        releaseLive();
+      } finally {
+        if (driverMode === "bun_ro_tmpdir") {
+          if (prevTmpDir === undefined) {
+            delete process.env.TMPDIR;
+          } else {
+            process.env.TMPDIR = prevTmpDir;
+          }
+          try {
+            chmodSync(roTmpDir, 0o755);
+          } catch {}
+        }
+        rawDb.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
   });
 });

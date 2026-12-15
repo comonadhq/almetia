@@ -2787,7 +2787,9 @@ export function createLocalSpaceStore(
             stale.lease_id,
           ]);
           if (stale.liveness_socket !== null) {
-            rawDriver.leaseLiveness?.cleanupDeadSocket(stale.liveness_socket);
+            await rawDriver.leaseLiveness?.cleanupDeadSocket(
+              stale.liveness_socket,
+            );
           }
         }
       } finally {
