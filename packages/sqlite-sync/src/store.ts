@@ -30,6 +30,7 @@ import {
   UpsertDocumentMediaCacheInputSchema,
 } from "./schema";
 import {
+  buildSafeLocalSearchSnippet,
   type LocalLibrarySearchHit,
   type LocalLibrarySearchParams,
   matchLocalSearchTexts,
@@ -360,6 +361,15 @@ const TableInfoRowSchema = z.object({
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const IdRowSchema = z.object({ id: z.string() });
+const HighlightRevisionStateRowSchema = z.object({
+  space_id: z.string(),
+  sync_xid: z.number(),
+  sync_seq: z.number(),
+  deleted_at: z.string().nullable(),
+});
+const HighlightUpdatedAtRowSchema = LocalHighlightRowSchema.extend({
+  updated_at: z.string(),
+});
 const ACTIVE_MEDIA_SWEEP_META_KEY = "active_media_sweep_lock";
 const MEDIA_SWEEP_LOCK_HEARTBEAT_MS = 5_000;
 const MEDIA_SWEEP_LOCK_TTL_MS = 30_000;
@@ -1353,6 +1363,10 @@ export function createLocalSpaceStore(
     if (!(error instanceof Error)) {
       return false;
     }
+    const code = Reflect.get(error, "code");
+    if (typeof code === "string" && /SQLITE_BUSY/i.test(code)) {
+      return true;
+    }
     return /SQLITE_BUSY|database is locked/i.test(error.message);
   }
 
@@ -1433,6 +1447,7 @@ export function createLocalSpaceStore(
     ) {
       return fn();
     }
+    flushPendingStandaloneHighlights();
     rawDriver.exec("BEGIN");
     readSnapshotDepth += 1;
     try {
@@ -1450,6 +1465,11 @@ export function createLocalSpaceStore(
   }
 
   const inFlightOutboxCounts = new Map<string, number>();
+  const pendingStandaloneHighlights = new Map<
+    string,
+    UpsertStandaloneHighlightParams
+  >();
+  let pendingStandaloneFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let storeClosed = false;
   const closeListeners = new Set<() => void>();
   const snapshotCacheCapBytes = Math.max(
@@ -1457,6 +1477,177 @@ export function createLocalSpaceStore(
     options?.snapshotCacheCapBytes ?? DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
   );
   let pinnedDocumentId: string | null = null;
+
+  function clearPendingStandaloneFlushTimer(): void {
+    if (pendingStandaloneFlushTimer !== null) {
+      clearTimeout(pendingStandaloneFlushTimer);
+      pendingStandaloneFlushTimer = null;
+    }
+  }
+
+  function prunePendingStandaloneHighlightsForSpace(spaceId: string): void {
+    for (const [id, entry] of pendingStandaloneHighlights) {
+      if (entry.spaceId !== spaceId) {
+        pendingStandaloneHighlights.delete(id);
+      }
+    }
+    if (pendingStandaloneHighlights.size === 0) {
+      clearPendingStandaloneFlushTimer();
+    }
+  }
+
+  function upsertStandaloneHighlightInTx(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    const activeSpaceId = getActiveSpaceId();
+    if (params.requireActiveSpaceMatch === true) {
+      if (activeSpaceId !== params.spaceId) {
+        return false;
+      }
+    } else if (activeSpaceId !== null && activeSpaceId !== params.spaceId) {
+      return false;
+    }
+    driver.run(
+      `insert into highlights (
+         id, space_id, document_id, text, note, color,
+         location_start, provenance, attributed_to, attributed_work,
+         attributed_url, attributed_locator, converted_from_document_id,
+         anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, null, ?, ?, ?, ?, null)
+       on conflict(id) do update set
+         document_id = excluded.document_id,
+         text = excluded.text,
+         note = excluded.note,
+         color = excluded.color,
+         location_start = excluded.location_start,
+         provenance = excluded.provenance,
+         attributed_to = excluded.attributed_to,
+         attributed_work = excluded.attributed_work,
+         attributed_url = excluded.attributed_url,
+         attributed_locator = excluded.attributed_locator,
+         converted_from_document_id = excluded.converted_from_document_id,
+         anchor_json = excluded.anchor_json,
+         content_hash = excluded.content_hash,
+         sync_seq = excluded.sync_seq,
+         sync_xid = excluded.sync_xid,
+         updated_at = excluded.updated_at,
+         deleted_at = excluded.deleted_at
+       where highlights.space_id = excluded.space_id
+         and (
+           excluded.sync_xid > highlights.sync_xid
+           or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)
+         )
+         and (
+           highlights.deleted_at is null
+           or excluded.sync_xid > highlights.sync_xid
+           or excluded.sync_seq > highlights.sync_seq
+         )`,
+      [
+        params.id,
+        params.spaceId,
+        params.text,
+        params.note,
+        params.color,
+        params.provenance,
+        params.attributedTo,
+        params.attributedWork,
+        params.attributedUrl,
+        params.attributedLocator,
+        params.convertedFromDocumentId,
+        params.contentHash,
+        params.syncSeq,
+        params.syncXid,
+        params.updatedAt,
+      ],
+    );
+    refreshSearchIndexInTx(driver, { highlightIds: [params.id] });
+    return true;
+  }
+
+  function isPendingStandaloneHighlightEligible(
+    params: UpsertStandaloneHighlightParams,
+  ): boolean {
+    const activeSpaceId = getActiveSpaceId();
+    if (params.requireActiveSpaceMatch === true) {
+      if (activeSpaceId !== params.spaceId) {
+        return false;
+      }
+    } else if (activeSpaceId !== null && activeSpaceId !== params.spaceId) {
+      return false;
+    }
+    const existingRows = rawDriver.all(
+      "select space_id, sync_xid, sync_seq, deleted_at from highlights where id = ? limit 1",
+      [params.id],
+    );
+    const existing = existingRows[0];
+    if (existing !== undefined) {
+      const parsed = HighlightRevisionStateRowSchema.parse(existing);
+      if (parsed.space_id !== params.spaceId) {
+        return false;
+      }
+      if (parsed.sync_xid > params.syncXid) {
+        return false;
+      }
+      if (
+        parsed.sync_xid === params.syncXid &&
+        (parsed.sync_seq > params.syncSeq ||
+          (parsed.sync_seq === params.syncSeq && parsed.deleted_at !== null))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function schedulePendingStandaloneFlush(): void {
+    if (
+      storeClosed ||
+      pendingStandaloneHighlights.size === 0 ||
+      pendingStandaloneFlushTimer !== null
+    ) {
+      return;
+    }
+    pendingStandaloneFlushTimer = setTimeout(() => {
+      pendingStandaloneFlushTimer = null;
+      flushPendingStandaloneHighlights();
+    }, 10);
+    unrefSweepTimerIfSupported(pendingStandaloneFlushTimer);
+  }
+
+  function flushPendingStandaloneHighlights(): void {
+    if (
+      storeClosed ||
+      pendingStandaloneHighlights.size === 0 ||
+      readSnapshotDepth > 0 ||
+      syncWriteTxDepth > 0 ||
+      exclusiveAsyncWriteActive
+    ) {
+      return;
+    }
+    const batch = [...pendingStandaloneHighlights.entries()];
+    try {
+      driver.transaction(() => {
+        for (const [, entry] of batch) {
+          upsertStandaloneHighlightInTx(entry);
+        }
+      });
+    } catch (error) {
+      if (isTransientBusyError(error)) {
+        schedulePendingStandaloneFlush();
+      }
+      return;
+    }
+    for (const [id, entry] of batch) {
+      if (pendingStandaloneHighlights.get(id) === entry) {
+        pendingStandaloneHighlights.delete(id);
+      }
+    }
+    if (pendingStandaloneHighlights.size === 0) {
+      clearPendingStandaloneFlushTimer();
+    } else {
+      schedulePendingStandaloneFlush();
+    }
+  }
 
   function isOutboxInFlight(id: string): boolean {
     return (inFlightOutboxCounts.get(id) ?? 0) > 0;
@@ -1908,6 +2099,7 @@ export function createLocalSpaceStore(
     writeMeta("active_space_id", spaceId);
     if (previousActiveSpaceId !== spaceId) {
       clearVerifiedUserId();
+      prunePendingStandaloneHighlightsForSpace(spaceId);
     }
     assignUnassignedOutboxSpace(spaceId);
     if (previousActiveSpaceId === spaceId && spaceId.length > 0) {
@@ -4484,7 +4676,8 @@ export function createLocalSpaceStore(
 
   function applyDelta(rawPayload: SyncDeltaPayload): SyncCursorState {
     const payload = SyncDeltaPayloadSchema.parse(rawPayload);
-    return driver.transaction(() => {
+    const pendingSnapshot = [...pendingStandaloneHighlights.entries()];
+    const result = driver.transaction(() => {
       assertNotMediaSweepLocked();
       let observedSpaceId: string | null = null;
 
@@ -5130,8 +5323,21 @@ export function createLocalSpaceStore(
       writeMeta("cursor_xid", String(nextCursor.xid));
       writeMeta("cursor_seq", String(nextCursor.seq));
 
+      for (const [, entry] of pendingSnapshot) {
+        upsertStandaloneHighlightInTx(entry);
+      }
+
       return getStats();
     });
+    for (const [id, entry] of pendingSnapshot) {
+      if (pendingStandaloneHighlights.get(id) === entry) {
+        pendingStandaloneHighlights.delete(id);
+      }
+    }
+    if (pendingStandaloneHighlights.size === 0) {
+      clearPendingStandaloneFlushTimer();
+    }
+    return result;
   }
 
   function readAcknowledgedReviewCardIds(): ReadonlySet<string> {
@@ -5297,7 +5503,99 @@ export function createLocalSpaceStore(
     getTableRowCounts,
     applyDelta,
     searchLocalLibrary(params) {
-      return searchLocalLibrary(driver, params);
+      flushPendingStandaloneHighlights();
+      if (pendingStandaloneHighlights.size === 0) {
+        return searchLocalLibrary(driver, params);
+      }
+      const requestedLimit = params.limit ?? 20;
+      const requestedOffset = params.offset ?? 0;
+      const baseHits = searchLocalLibrary(driver, {
+        ...params,
+        limit: requestedOffset + requestedLimit,
+        offset: 0,
+      });
+      const typesAllowHighlight =
+        params.types === undefined || params.types.includes("highlight");
+      const brainAllowEvergreen =
+        params.brainStatuses === undefined ||
+        params.brainStatuses.includes("evergreen");
+      if (!typesAllowHighlight || !brainAllowEvergreen) {
+        return baseHits.slice(
+          requestedOffset,
+          requestedOffset + requestedLimit,
+        );
+      }
+      const existingIds = new Set(baseHits.map((hit) => hit.id));
+      const candidates: UpsertStandaloneHighlightParams[] = [];
+      const candidateTexts: string[] = [];
+      for (const [id, entry] of pendingStandaloneHighlights) {
+        if (!isPendingStandaloneHighlightEligible(entry)) {
+          pendingStandaloneHighlights.delete(id);
+          continue;
+        }
+        if (entry.spaceId !== params.spaceId || existingIds.has(entry.id)) {
+          continue;
+        }
+        if (params.projectIds !== undefined) {
+          const [projectMatch] = rawDriver.all(
+            `select 1 as found
+             from project_items i
+             join projects p on p.id = i.project_id and p.space_id = i.space_id and p.deleted_at is null
+             where i.space_id = ?
+               and i.deleted_at is null
+               and i.highlight_id = ?
+               and i.project_id in (select value from json_each(?))
+             limit 1`,
+            [params.spaceId, entry.id, JSON.stringify(params.projectIds)],
+          );
+          if (projectMatch === undefined) {
+            continue;
+          }
+        }
+        candidates.push(entry);
+        candidateTexts.push(
+          [
+            entry.attributedTo ?? "",
+            entry.attributedWork ?? "",
+            entry.attributedUrl ?? "",
+            entry.attributedLocator ?? "",
+            entry.text,
+            entry.note ?? "",
+          ].join(" "),
+        );
+      }
+      if (pendingStandaloneHighlights.size === 0) {
+        clearPendingStandaloneFlushTimer();
+      }
+      if (candidates.length === 0) {
+        return baseHits.slice(
+          requestedOffset,
+          requestedOffset + requestedLimit,
+        );
+      }
+      const matchedIndexes = matchLocalSearchTexts(
+        rawDriver,
+        params.query,
+        candidateTexts,
+      );
+      const pendingHits: LocalLibrarySearchHit[] = [];
+      for (const index of matchedIndexes) {
+        const entry = candidates[index];
+        if (entry === undefined) continue;
+        const combinedText = candidateTexts[index] ?? entry.text;
+        pendingHits.push({
+          kind: "highlight",
+          id: entry.id,
+          documentId: null,
+          title: entry.attributedWork,
+          snippet: buildSafeLocalSearchSnippet(combinedText, params.query),
+          score: 0.001,
+        });
+      }
+      return [...baseHits, ...pendingHits].slice(
+        requestedOffset,
+        requestedOffset + requestedLimit,
+      );
     },
     matchLocalSearchTexts(query, candidates) {
       return matchLocalSearchTexts(rawDriver, query, candidates);
@@ -5643,27 +5941,78 @@ export function createLocalSpaceStore(
     withMediaSweepLock,
     readSnapshot,
     listHighlights(documentId) {
-      const rows =
-        documentId !== undefined
-          ? driver.all(
-              `select
-                 id, document_id, text, note, color, provenance,
-                 attributed_to, attributed_work, attributed_url,
-                 attributed_locator, converted_from_document_id,
-                 anchor_json, sync_seq
-               from highlights where deleted_at is null and document_id = ?
-               order by updated_at desc`,
-              [documentId],
-            )
-          : driver.all(
-              `select
-                 id, document_id, text, note, color, provenance,
-                 attributed_to, attributed_work, attributed_url,
-                 attributed_locator, converted_from_document_id,
-                 anchor_json, sync_seq
-               from highlights where deleted_at is null order by updated_at desc`,
-            );
-      return rows.map((row) => LocalHighlightRowSchema.parse(row));
+      flushPendingStandaloneHighlights();
+      if (documentId !== undefined || pendingStandaloneHighlights.size === 0) {
+        const rows =
+          documentId !== undefined
+            ? driver.all(
+                `select
+                   id, document_id, text, note, color, provenance,
+                   attributed_to, attributed_work, attributed_url,
+                   attributed_locator, converted_from_document_id,
+                   anchor_json, sync_seq
+                 from highlights where deleted_at is null and document_id = ?
+                 order by updated_at desc`,
+                [documentId],
+              )
+            : driver.all(
+                `select
+                   id, document_id, text, note, color, provenance,
+                   attributed_to, attributed_work, attributed_url,
+                   attributed_locator, converted_from_document_id,
+                   anchor_json, sync_seq
+                 from highlights where deleted_at is null order by updated_at desc`,
+              );
+        return rows.map((row) => LocalHighlightRowSchema.parse(row));
+      }
+      const persisted = driver
+        .all(
+          `select
+             id, document_id, text, note, color, provenance,
+             attributed_to, attributed_work, attributed_url,
+             attributed_locator, converted_from_document_id,
+             anchor_json, sync_seq, updated_at
+           from highlights where deleted_at is null order by updated_at desc`,
+        )
+        .map((row) => HighlightUpdatedAtRowSchema.parse(row));
+      const mergedById = new Map<
+        string,
+        z.infer<typeof HighlightUpdatedAtRowSchema>
+      >();
+      for (const row of persisted) {
+        mergedById.set(row.id, row);
+      }
+      for (const [id, entry] of pendingStandaloneHighlights) {
+        if (!isPendingStandaloneHighlightEligible(entry)) {
+          pendingStandaloneHighlights.delete(id);
+          continue;
+        }
+        if (mergedById.has(entry.id)) {
+          continue;
+        }
+        mergedById.set(entry.id, {
+          id: entry.id,
+          document_id: null,
+          text: entry.text,
+          note: entry.note,
+          color: entry.color,
+          provenance: entry.provenance,
+          attributed_to: entry.attributedTo,
+          attributed_work: entry.attributedWork,
+          attributed_url: entry.attributedUrl,
+          attributed_locator: entry.attributedLocator,
+          converted_from_document_id: entry.convertedFromDocumentId,
+          anchor_json: null,
+          sync_seq: entry.syncSeq,
+          updated_at: entry.updatedAt,
+        });
+      }
+      if (pendingStandaloneHighlights.size === 0) {
+        clearPendingStandaloneFlushTimer();
+      }
+      return [...mergedById.values()]
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at))
+        .map((row) => LocalHighlightRowSchema.parse(row));
     },
     getHighlightDocumentPresence(highlightId, documentId, spaceId) {
       const resolvedSpaceId = spaceId ?? getActiveSpaceId();
@@ -6671,74 +7020,35 @@ export function createLocalSpaceStore(
       });
     },
     upsertStandaloneHighlight(params) {
-      if (params.id.trim().length === 0) {
+      if (params.id.trim().length === 0 || storeClosed) {
         return false;
       }
-      return driver.transaction(() => {
-        const activeSpaceId = getActiveSpaceId();
-        if (params.requireActiveSpaceMatch === true) {
-          if (activeSpaceId !== params.spaceId) {
+      try {
+        const applied = driver.transaction(() =>
+          upsertStandaloneHighlightInTx(params),
+        );
+        pendingStandaloneHighlights.delete(params.id);
+        if (pendingStandaloneHighlights.size === 0) {
+          clearPendingStandaloneFlushTimer();
+        }
+        return applied;
+      } catch (error) {
+        if (isTransientBusyError(error)) {
+          let eligible = false;
+          try {
+            eligible = isPendingStandaloneHighlightEligible(params);
+          } catch {
+            eligible = false;
+          }
+          if (!eligible) {
             return false;
           }
-        } else if (activeSpaceId !== null && activeSpaceId !== params.spaceId) {
-          return false;
+          pendingStandaloneHighlights.set(params.id, params);
+          schedulePendingStandaloneFlush();
+          return true;
         }
-        driver.run(
-          `insert into highlights (
-             id, space_id, document_id, text, note, color,
-             location_start, provenance, attributed_to, attributed_work,
-             attributed_url, attributed_locator, converted_from_document_id,
-             anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-           ) values (?, ?, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, null, ?, ?, ?, ?, null)
-           on conflict(id) do update set
-             document_id = excluded.document_id,
-             text = excluded.text,
-             note = excluded.note,
-             color = excluded.color,
-             location_start = excluded.location_start,
-             provenance = excluded.provenance,
-             attributed_to = excluded.attributed_to,
-             attributed_work = excluded.attributed_work,
-             attributed_url = excluded.attributed_url,
-             attributed_locator = excluded.attributed_locator,
-             converted_from_document_id = excluded.converted_from_document_id,
-             anchor_json = excluded.anchor_json,
-             content_hash = excluded.content_hash,
-             sync_seq = excluded.sync_seq,
-             sync_xid = excluded.sync_xid,
-             updated_at = excluded.updated_at,
-             deleted_at = excluded.deleted_at
-           where highlights.space_id = excluded.space_id
-             and (
-               excluded.sync_xid > highlights.sync_xid
-               or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)
-             )
-             and (
-               highlights.deleted_at is null
-               or excluded.sync_xid > highlights.sync_xid
-               or excluded.sync_seq > highlights.sync_seq
-             )`,
-          [
-            params.id,
-            params.spaceId,
-            params.text,
-            params.note,
-            params.color,
-            params.provenance,
-            params.attributedTo,
-            params.attributedWork,
-            params.attributedUrl,
-            params.attributedLocator,
-            params.convertedFromDocumentId,
-            params.contentHash,
-            params.syncSeq,
-            params.syncXid,
-            params.updatedAt,
-          ],
-        );
-        refreshSearchIndexInTx(driver, { highlightIds: [params.id] });
-        return true;
-      });
+        throw error;
+      }
     },
     acknowledgeCreatedProjectOutboxItem(params) {
       driver.transaction(() => {
@@ -6998,6 +7308,8 @@ export function createLocalSpaceStore(
 
   function finalizeWipeMemoryState(): void {
     inFlightOutboxCounts.clear();
+    pendingStandaloneHighlights.clear();
+    clearPendingStandaloneFlushTimer();
     for (const leaseId of localLeaseSockets.keys()) {
       releaseLocalLeaseSocket(leaseId);
     }
@@ -7008,6 +7320,11 @@ export function createLocalSpaceStore(
     if (storeClosed) {
       return;
     }
+    try {
+      flushPendingStandaloneHighlights();
+    } catch {}
+    pendingStandaloneHighlights.clear();
+    clearPendingStandaloneFlushTimer();
     storeClosed = true;
     const listeners = [...closeListeners];
     closeListeners.clear();

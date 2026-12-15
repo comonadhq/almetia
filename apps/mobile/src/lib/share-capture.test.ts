@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import {
   queueMobileStandaloneHighlightUpdate,
@@ -916,5 +920,250 @@ test("[criterion:CAP-5] hydrates applied online passage saves into local Highlig
   } finally {
     unsubscribe();
     store.close();
+  }
+});
+
+test("[criterion:CAP-5] persists applied online passage saves across SQLite write contention without deadlocking or leaking across wipes", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r35-f2-passage-busy-"));
+  const dbPath = join(tmpDir, "space.sqlite");
+  const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  const rawWriter = new Database(dbPath);
+  rawWriter.exec("pragma journal_mode = WAL; pragma busy_timeout = 0;");
+  const writerStore = createLocalSpaceStore(await openAutoSqlite(dbPath));
+  try {
+    store1.initSchema();
+    store1.setActiveSpaceOwner(spaceId, "owner-contended-passage");
+    markMobileSpaceVerified({
+      userId: "owner-contended-passage",
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store: store1,
+    });
+    store1.applyDelta({
+      cursorXid: 4,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+    });
+
+    const contendedId = "88888888-8888-4888-8888-888888888891";
+    const tombstonedId = "88888888-8888-4888-8888-888888888892";
+    const wipedId = "88888888-8888-4888-8888-888888888893";
+
+    rawWriter.exec("BEGIN IMMEDIATE");
+    const saved = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Astrolabe calibration ledger for northern crossings.",
+        title: "Crossing Notes",
+        note: "Verify declination",
+        sourceUrl: "https://example.org/astrolabe",
+        projectId: null,
+      },
+      idempotencyKey: "op-contended-passage-1",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-contended-passage",
+      spaceId,
+      nowIso: "2026-12-15T10:15:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-contended-passage-1",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: contendedId,
+                deduplicated: false,
+                serverRecord: {
+                  id: contendedId,
+                  documentId: null,
+                  text: "Astrolabe calibration ledger for northern crossings.",
+                  note: "Verify declination",
+                  color: "amber",
+                  locationStart: null,
+                  provenance: "unverified",
+                  attributedTo: null,
+                  attributedWork: "Crossing Notes",
+                  attributedUrl: "https://example.org/astrolabe",
+                  attributedLocator: null,
+                  convertedFromDocumentId: null,
+                  anchor: null,
+                  createdAt: "2026-12-15T10:15:00.000Z",
+                },
+              },
+            ],
+            serverTime: "2026-12-15T10:15:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    expect(saved.mode).toBe("uploaded");
+
+    const viewWhileLocked = readVerifiedMobileHighlightsView({
+      sessionUserId: "owner-contended-passage",
+      getStore: () => store1,
+      filter: "standalone",
+    });
+    expect(viewWhileLocked.items.map((item) => item.id)).toContain(contendedId);
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Astrolabe",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toContain(contendedId);
+
+    rawWriter.exec("ROLLBACK");
+
+    const viewAfterRelease = readVerifiedMobileHighlightsView({
+      sessionUserId: "owner-contended-passage",
+      getStore: () => store1,
+      filter: "standalone",
+    });
+    expect(viewAfterRelease.items.map((item) => item.id)).toContain(
+      contendedId,
+    );
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Astrolabe",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toContain(contendedId);
+    expect(writerStore.listHighlights().map((row) => row.id)).toContain(
+      contendedId,
+    );
+    expect(
+      writerStore
+        .searchLocalLibrary({
+          spaceId,
+          query: "Astrolabe",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).toContain(contendedId);
+    expect(store1.getSyncCursor()).toEqual({ xid: 4, seq: 2 });
+
+    rawWriter.exec("BEGIN IMMEDIATE");
+    const tombstonedSave = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Chronometer entry that server deleted concurrently.",
+      },
+      idempotencyKey: "op-contended-tombstone",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-contended-passage",
+      spaceId,
+      nowIso: "2026-12-15T10:16:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-contended-tombstone",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: tombstonedId,
+              },
+            ],
+            serverTime: "2026-12-15T10:16:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(tombstonedSave.mode).toBe("uploaded");
+    rawWriter.run(
+      `insert into highlights (
+         id, space_id, document_id, text, note, color,
+         location_start, provenance, attributed_to, attributed_work,
+         attributed_url, attributed_locator, converted_from_document_id,
+         anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, null, 'Chronometer entry', null, null, null, 'unverified', null, null, null, null, null, null, 'hash-tombstone', 5, 10, '2026-12-15T10:16:01.000Z', '2026-12-15T10:16:01.000Z')`,
+      [tombstonedId, spaceId],
+    );
+    rawWriter.exec("COMMIT");
+    expect(
+      store1.listHighlights().find((row) => row.id === tombstonedId),
+    ).toBeUndefined();
+    expect(
+      store1
+        .searchLocalLibrary({
+          spaceId,
+          query: "Chronometer",
+          types: ["highlight"],
+          limit: 10,
+        })
+        .map((hit) => hit.id),
+    ).not.toContain(tombstonedId);
+
+    rawWriter.exec("BEGIN IMMEDIATE");
+    const wipedSave = await capture.saveSharedContent({
+      payload: {
+        kind: "text",
+        rawText: "Sextant log buffered right before another connection wipes.",
+      },
+      idempotencyKey: "op-contended-wipe",
+      store: store1,
+      apiBaseUrl: "https://api.example",
+      authToken: "token",
+      userId: "owner-contended-passage",
+      spaceId,
+      nowIso: "2026-12-15T10:17:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-contended-wipe",
+                kind: "highlight.standalone.create",
+                status: "applied",
+                replayed: false,
+                entityId: wipedId,
+              },
+            ],
+            serverTime: "2026-12-15T10:17:00.000Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    expect(wipedSave.mode).toBe("uploaded");
+    rawWriter.exec(
+      "delete from highlights; delete from library_search_fts; delete from sync_meta;",
+    );
+    rawWriter.exec("COMMIT");
+
+    expect(store1.listHighlights()).toEqual([]);
+    expect(writerStore.listHighlights()).toEqual([]);
+  } finally {
+    try {
+      rawWriter.exec("ROLLBACK");
+    } catch {}
+    rawWriter.close();
+    writerStore.close();
+    store1.close();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

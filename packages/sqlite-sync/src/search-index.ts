@@ -151,6 +151,21 @@ function safeSnippet(text: string, matches: ReadonlySet<string>): string {
     .join("");
 }
 
+export function buildSafeLocalSearchSnippet(
+  text: string,
+  query: string,
+): string {
+  const built = buildLocalFtsMatchQuery(query);
+  const matches = new Set(built?.terms.map(normalizeToken) ?? []);
+  for (const match of text.matchAll(tokenPattern)) {
+    if (matches.has(normalizeToken(match[0]))) {
+      const start = Math.max(0, match.index - 80);
+      return safeSnippet(text.slice(start, start + 240), matches);
+    }
+  }
+  return safeSnippet(text.slice(0, 240), matches);
+}
+
 function buildLocalFtsMatchQuery(query: string): {
   readonly terms: readonly string[];
   readonly match: string;
