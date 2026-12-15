@@ -104,10 +104,13 @@ export async function performMobileLocalWipe(
       };
       const store = resolveWipeStore(params);
       if (store !== null) {
-        await store.withMediaWriteLock(async (tx) => {
-          await writeMarker();
-          tx.wipe();
-        });
+        await store.withMediaWriteLock(
+          async (tx) => {
+            await writeMarker();
+            tx.wipe();
+          },
+          { waitForLock: true },
+        );
       } else {
         await writeMarker();
       }
@@ -361,12 +364,18 @@ export async function performMobileSpaceSwitch(
     if (params.signal?.aborted) {
       throw new MobileSyncAbortedError();
     }
-    const locked = params.store.withMediaWriteLock(async (tx) => {
-      if (params.signal?.aborted) {
-        throw new MobileSyncAbortedError();
-      }
-      return await operation(tx);
-    });
+    const locked = params.store.withMediaWriteLock(
+      async (tx) => {
+        if (params.signal?.aborted) {
+          throw new MobileSyncAbortedError();
+        }
+        return await operation(tx);
+      },
+      {
+        waitForLock: true,
+        ...(params.signal !== undefined ? { signal: params.signal } : {}),
+      },
+    );
     if (params.signal !== undefined) {
       return await raceMobileSyncWithAbort(locked, params.signal);
     }
@@ -569,9 +578,12 @@ export async function performMobileSpaceSwitch(
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;
-  await nextStore.withMediaWriteLock((tx) => {
-    tx.setActiveSpaceId(params.nextSpaceId);
-  });
+  await nextStore.withMediaWriteLock(
+    (tx) => {
+      tx.setActiveSpaceId(params.nextSpaceId);
+    },
+    { waitForLock: true },
+  );
 
   return {
     status: "switched",

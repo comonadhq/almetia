@@ -50,10 +50,13 @@ export function deleteMobileSpaceDatabase(): Promise<void> {
       const storeToClose = singletonStore;
       if (storeToClose !== null && storeToClose.isClosed?.() !== true) {
         try {
-          await storeToClose.withMediaWriteLock((tx) => {
-            tx.wipe();
-            tx.closeAfterCommit();
-          });
+          await storeToClose.withMediaWriteLock(
+            (tx) => {
+              tx.wipe();
+              tx.closeAfterCommit();
+            },
+            { waitForLock: true },
+          );
         } catch (error) {
           if (storeToClose.isClosed?.() !== true) {
             throw error;

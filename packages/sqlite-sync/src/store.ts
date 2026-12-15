@@ -826,6 +826,11 @@ export interface LocalMediaSweepSnapshot {
   readonly activeMediaWriteLeasePaths: readonly string[];
 }
 
+export interface MediaWriteLockOptions {
+  readonly waitForLock?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 export interface LocalMediaWriteLockTx {
   readonly getActiveSpaceId: () => string | null;
   readonly getVerifiedUserId: () => string | null;
@@ -995,6 +1000,7 @@ export interface LocalSpaceStore {
   ) => void;
   readonly withMediaWriteLock: <T>(
     fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+    options?: MediaWriteLockOptions,
   ) => Promise<T>;
   readonly withMediaSweepLock: <T>(
     fn: (snapshot: LocalMediaSweepSnapshot) => Promise<T> | T,
@@ -3218,8 +3224,30 @@ export function createLocalSpaceStore(
       .map((row) => PendingMediaDeleteRowSchema.parse(row).local_path);
   }
 
+  async function waitBeforeLockRetry(
+    ms: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      throw new Error("Aborted while waiting for media write lock");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(new Error("Aborted while waiting for media write lock"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      unrefSweepTimerIfSupported(timer);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   async function withMediaWriteLock<T>(
     fn: (tx: LocalMediaWriteLockTx) => Promise<T> | T,
+    options?: MediaWriteLockOptions,
   ): Promise<T> {
     let releaseQueue = (): void => {};
     const previous = mediaWriteLockTail;
@@ -3228,103 +3256,130 @@ export function createLocalSpaceStore(
     });
     await previous;
     try {
-      if (storeClosed) {
-        throw new Error("SQLITE_MISUSE: local space store is closed");
-      }
-      rawDriver.mediaSweepLock?.acquireExclusive();
-      try {
-        rawDriver.exec("BEGIN IMMEDIATE");
-        exclusiveAsyncWriteActive = true;
-        let wipedInTx = false;
-        let closeAfterCommitRequested = false;
-        const runInternalWrite = <R>(write: () => R): R => {
-          internalTxAccessDepth += 1;
-          try {
-            return write();
-          } finally {
-            internalTxAccessDepth -= 1;
-          }
-        };
-        try {
-          assertNoExternalMediaSweepMetaInTx();
-          const tx: LocalMediaWriteLockTx = {
-            getActiveSpaceId,
-            getVerifiedUserId,
-            getMediaPathDeleteGuardState,
-            getMediaPathCommitSeq,
-            async hasActiveMediaWriteLease(localPath, checkOptions) {
-              return (
-                (
-                  await evaluateActiveMediaWriteLeases(
-                    readMediaWriteLeaseRows(localPath),
-                    checkOptions,
-                    "in_open_tx",
-                  )
-                ).length > 0
-              );
-            },
-            async listActiveMediaWriteLeasePaths(checkOptions) {
-              return await evaluateActiveMediaWriteLeases(
-                readMediaWriteLeaseRows(),
-                checkOptions,
-                "in_open_tx",
-              );
-            },
-            listAllLiveMediaPaths,
-            listPendingMediaDeletes,
-            listPendingMediaDeleteEntries,
-            listLiveMediaInSpace,
-            listMediaRowsWithLiveSnapshotInSpace,
-            acknowledgeMediaDeletes(paths) {
-              if (paths.length === 0) return;
-              runInternalWrite(() => {
-                acknowledgeMediaDeletesInTx(paths);
-              });
-            },
-            resolveCachedSpace() {
-              return runInternalWrite(() => resolveCachedSpace());
-            },
-            setActiveSpaceId(spaceId) {
-              runInternalWrite(() => {
-                setActiveSpaceId(spaceId);
-              });
-            },
-            clearVerifiedUserId() {
-              runInternalWrite(() => {
-                clearVerifiedUserId();
-              });
-            },
-            wipe() {
-              runInternalWrite(() => {
-                wipeTablesInTx();
-              });
-              wipedInTx = true;
-            },
-            closeAfterCommit() {
-              closeAfterCommitRequested = true;
-            },
-          };
-          const result = await fn(tx);
-          rawDriver.exec("COMMIT");
-          if (wipedInTx) {
-            finalizeWipeMemoryState();
-          }
-          if (closeAfterCommitRequested) {
-            closeStoreNow();
-          }
-          return result;
-        } catch (error) {
-          try {
-            rawDriver.exec("ROLLBACK");
-          } catch {}
-          throw error;
-        } finally {
-          exclusiveAsyncWriteActive = false;
+      while (true) {
+        if (options?.signal?.aborted) {
+          throw new Error("Aborted while waiting for media write lock");
         }
-      } finally {
+        if (storeClosed) {
+          throw new Error("SQLITE_MISUSE: local space store is closed");
+        }
+        let nativeLockHeld = false;
+        let mainTxOpen = false;
         try {
-          rawDriver.mediaSweepLock?.releaseExclusive();
-        } catch {}
+          rawDriver.mediaSweepLock?.acquireExclusive();
+          nativeLockHeld = true;
+          rawDriver.exec("BEGIN IMMEDIATE");
+          mainTxOpen = true;
+          assertNoExternalMediaSweepMetaInTx();
+        } catch (error) {
+          if (mainTxOpen) {
+            try {
+              rawDriver.exec("ROLLBACK");
+            } catch {}
+          }
+          if (nativeLockHeld) {
+            try {
+              rawDriver.mediaSweepLock?.releaseExclusive();
+            } catch {}
+          }
+          if (options?.waitForLock === true && isTransientBusyError(error)) {
+            await waitBeforeLockRetry(10, options.signal);
+            continue;
+          }
+          throw error;
+        }
+        try {
+          exclusiveAsyncWriteActive = true;
+          let wipedInTx = false;
+          let closeAfterCommitRequested = false;
+          const runInternalWrite = <R>(write: () => R): R => {
+            internalTxAccessDepth += 1;
+            try {
+              return write();
+            } finally {
+              internalTxAccessDepth -= 1;
+            }
+          };
+          try {
+            const tx: LocalMediaWriteLockTx = {
+              getActiveSpaceId,
+              getVerifiedUserId,
+              getMediaPathDeleteGuardState,
+              getMediaPathCommitSeq,
+              async hasActiveMediaWriteLease(localPath, checkOptions) {
+                return (
+                  (
+                    await evaluateActiveMediaWriteLeases(
+                      readMediaWriteLeaseRows(localPath),
+                      checkOptions,
+                      "in_open_tx",
+                    )
+                  ).length > 0
+                );
+              },
+              async listActiveMediaWriteLeasePaths(checkOptions) {
+                return await evaluateActiveMediaWriteLeases(
+                  readMediaWriteLeaseRows(),
+                  checkOptions,
+                  "in_open_tx",
+                );
+              },
+              listAllLiveMediaPaths,
+              listPendingMediaDeletes,
+              listPendingMediaDeleteEntries,
+              listLiveMediaInSpace,
+              listMediaRowsWithLiveSnapshotInSpace,
+              acknowledgeMediaDeletes(paths) {
+                if (paths.length === 0) return;
+                runInternalWrite(() => {
+                  acknowledgeMediaDeletesInTx(paths);
+                });
+              },
+              resolveCachedSpace() {
+                return runInternalWrite(() => resolveCachedSpace());
+              },
+              setActiveSpaceId(spaceId) {
+                runInternalWrite(() => {
+                  setActiveSpaceId(spaceId);
+                });
+              },
+              clearVerifiedUserId() {
+                runInternalWrite(() => {
+                  clearVerifiedUserId();
+                });
+              },
+              wipe() {
+                runInternalWrite(() => {
+                  wipeTablesInTx();
+                });
+                wipedInTx = true;
+              },
+              closeAfterCommit() {
+                closeAfterCommitRequested = true;
+              },
+            };
+            const result = await fn(tx);
+            rawDriver.exec("COMMIT");
+            if (wipedInTx) {
+              finalizeWipeMemoryState();
+            }
+            if (closeAfterCommitRequested) {
+              closeStoreNow();
+            }
+            return result;
+          } catch (error) {
+            try {
+              rawDriver.exec("ROLLBACK");
+            } catch {}
+            throw error;
+          } finally {
+            exclusiveAsyncWriteActive = false;
+          }
+        } finally {
+          try {
+            rawDriver.mediaSweepLock?.releaseExclusive();
+          } catch {}
+        }
       }
     } finally {
       releaseQueue();

@@ -18412,4 +18412,225 @@ try {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("[criterion:CACHE-5] sign-out and Space switch on a second Bun connection wait cleanly for another connection's startup sweep and support abort", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r34-f2-cross-conn-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const mediaPath = join(tmpDir, "space-a.png");
+    const store1 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const store2 = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      store1.initSchema();
+      const nowIso = "2026-12-15T12:45:00.000Z";
+      const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 2, 4, 6, 8]);
+
+      const seedSpace = (spaceId: string): void => {
+        writeFileSync(mediaPath, imageBytes);
+        store1.setActiveSpaceOwner(spaceId, USER_ID);
+        store1.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 1,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_OLD,
+              spaceId,
+              title: "Cross-conn Doc",
+              author: null,
+              canonicalUrl: `https://example.com/r34-f2-${spaceId}`,
+              kind: "article",
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              syncXid: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "55555555-5555-4555-8555-555555555620",
+              spaceId,
+              documentId: DOC_OLD,
+              markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+              contentHash: `snap-r34-f2-${spaceId}`,
+              extractedWith: "defuddle",
+              capturedAt: nowIso,
+              syncSeq: 1,
+              syncXid: 1,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+        store1.upsertDocumentMediaCache({
+          documentId: DOC_OLD,
+          mediaId: MEDIA_1,
+          spaceId,
+          localPath: mediaPath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: imageBytes.byteLength,
+        });
+      };
+
+      const makeSweep = (): {
+        readonly entered: Promise<void>;
+        readonly release: () => void;
+        readonly backend: MobileMediaFileBackend;
+      } => {
+        const gate: { entered?: () => void; release?: () => void } = {};
+        const entered = new Promise<void>((resolve) => {
+          gate.entered = resolve;
+        });
+        const pending = new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        return {
+          entered,
+          release: () => {
+            gate.release?.();
+          },
+          backend: {
+            ensureSpaceMediaDir: async () => {},
+            mediaFilePath: () => mediaPath,
+            fileExists: async (path) => existsSync(path),
+            readFileBytes: async (path) =>
+              existsSync(path) ? new Uint8Array(readFileSync(path)) : null,
+            downloadToPath: async () => {},
+            deleteFileIfExists: async (path) => {
+              if (existsSync(path)) unlinkSync(path);
+            },
+            purgeAllMedia: async () => {
+              if (existsSync(mediaPath)) unlinkSync(mediaPath);
+            },
+            sweepLeftoverMedia: async () => {
+              gate.entered?.();
+              await pending;
+              return [];
+            },
+          },
+        };
+      };
+
+      const emptyStorage = {
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+        clearAll: async () => {},
+      };
+
+      seedSpace(SPACE_A);
+      const sweep1 = makeSweep();
+      const recovery1 = recoverMediaStorageOnStartup({
+        getStore: () => store1,
+        fileBackend: sweep1.backend,
+      });
+      await sweep1.entered;
+
+      const signOutPromise = performMobileSignOut({
+        store: store2,
+        storage: emptyStorage,
+        purgeLocalMedia: () => sweep1.backend.purgeAllMedia(),
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+      let settledBeforeRelease = false;
+      void signOutPromise.then(
+        () => {
+          settledBeforeRelease = true;
+        },
+        () => {
+          settledBeforeRelease = true;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(settledBeforeRelease).toBe(false);
+
+      sweep1.release();
+      const [signOutResult] = await Promise.all([signOutPromise, recovery1]);
+      expect(signOutResult.status).toBe("signed_out");
+      expect(store1.listDocuments()).toEqual([]);
+      expect(store1.getActiveSpaceId()).toBeNull();
+      expect(existsSync(mediaPath)).toBe(false);
+
+      seedSpace(SPACE_A);
+      const sweep2 = makeSweep();
+      const recovery2 = recoverMediaStorageOnStartup({
+        getStore: () => store1,
+        fileBackend: sweep2.backend,
+      });
+      await sweep2.entered;
+
+      const switchPromise = performMobileSpaceSwitch({
+        store: store2,
+        nextSpaceId: SPACE_B,
+        clearSessionKeys: false,
+        purgeLocalMedia: () => sweep2.backend.purgeAllMedia(),
+        clearProjectsSnapshot: async () => true,
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+      let switchSettledEarly = false;
+      void switchPromise.then(
+        () => {
+          switchSettledEarly = true;
+        },
+        () => {
+          switchSettledEarly = true;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(switchSettledEarly).toBe(false);
+
+      sweep2.release();
+      const [switchResult] = await Promise.all([switchPromise, recovery2]);
+      expect(switchResult.status).toBe("switched");
+      expect(store1.listDocuments()).toEqual([]);
+      expect(store1.getActiveSpaceId()).toBe(SPACE_B);
+      expect(existsSync(mediaPath)).toBe(false);
+
+      seedSpace(SPACE_B);
+      const sweep3 = makeSweep();
+      const recovery3 = recoverMediaStorageOnStartup({
+        getStore: () => store1,
+        fileBackend: sweep3.backend,
+      });
+      await sweep3.entered;
+
+      const abortController = new AbortController();
+      const abortedSwitch = performMobileSpaceSwitch({
+        store: store2,
+        nextSpaceId: SPACE_A,
+        clearSessionKeys: false,
+        signal: abortController.signal,
+        purgeLocalMedia: () => sweep3.backend.purgeAllMedia(),
+        clearProjectsSnapshot: async () => true,
+        wipeAppGroup: async () => true,
+        force: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      abortController.abort();
+      await expect(abortedSwitch).rejects.toBeInstanceOf(
+        MobileSyncAbortedError,
+      );
+
+      sweep3.release();
+      await recovery3;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(store1.listDocuments().map((doc) => doc.id)).toEqual([DOC_OLD]);
+      expect(store1.getActiveSpaceId()).toBe(SPACE_B);
+      expect(existsSync(mediaPath)).toBe(true);
+    } finally {
+      store2.close();
+      store1.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
