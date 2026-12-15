@@ -42,15 +42,29 @@ export interface NativeSelectionPayload {
 
 export interface NativeScrollProgressPayload {
   readonly progress: number;
+  readonly direction?: "forward" | "backward" | undefined;
+  readonly scrollable?: boolean | undefined;
 }
 
 export interface NativeRetryMediaPayload {
   readonly mediaId: string;
 }
 
+export interface NativeHighlightTapPayload {
+  readonly highlightId: string;
+  readonly startOffset: number;
+  readonly endOffset: number;
+}
+
+export interface NativeBackgroundTapPayload {
+  readonly x: number;
+  readonly y: number;
+}
+
 export interface NativeScrollJumpRequest {
   readonly offset: number;
   readonly requestId: number;
+  readonly progress?: number | undefined;
 }
 
 export interface AlmetiaReaderTextViewProps {
@@ -65,6 +79,8 @@ export interface AlmetiaReaderTextViewProps {
   readonly fontSize?: number | undefined;
   readonly lineHeightMultiple?: number | undefined;
   readonly fontFamily?: "sans" | "serif" | "mono" | undefined;
+  readonly horizontalMargin?: number | undefined;
+  readonly maxContentWidth?: number | undefined;
   readonly textColor?: string | undefined;
   readonly mutedColor?: string | undefined;
   readonly backgroundColorHex?: string | undefined;
@@ -80,6 +96,12 @@ export interface AlmetiaReaderTextViewProps {
     | undefined;
   readonly onRetryMedia?:
     | ((event: { readonly nativeEvent: NativeRetryMediaPayload }) => void)
+    | undefined;
+  readonly onHighlightTap?:
+    | ((event: { readonly nativeEvent: NativeHighlightTapPayload }) => void)
+    | undefined;
+  readonly onBackgroundTap?:
+    | ((event: { readonly nativeEvent: NativeBackgroundTapPayload }) => void)
     | undefined;
 }
 

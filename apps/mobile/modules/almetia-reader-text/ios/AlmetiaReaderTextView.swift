@@ -9,6 +9,7 @@ private struct ReaderBlockStyle: Equatable {
 }
 
 private struct ReaderHighlightSpan: Equatable {
+  let id: String
   let startOffset: Int
   let endOffset: Int
   let color: String
@@ -37,6 +38,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   let onHighlightAction = EventDispatcher()
   let onScrollProgress = EventDispatcher()
   let onRetryMedia = EventDispatcher()
+  let onHighlightTap = EventDispatcher()
+  let onBackgroundTap = EventDispatcher()
 
   private let textView: UITextView = {
     let view = UITextView(frame: .zero)
@@ -63,9 +66,15 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     attachmentPlainOffsets: []
   )
   private var lastLayoutWidth: CGFloat = 0.0
+  private var lastLayoutHeight: CGFloat = 0.0
+  private var hadActiveSelectionAtTapStart: Bool = false
   private var fontSize: CGFloat = 17.0
   private var lineHeightMultiple: CGFloat = 1.65
   private var fontFamily: String = "serif"
+  private var horizontalMargin: CGFloat = 20.0
+  private var maxContentWidth: CGFloat? = 680.0
+  private var lastContentSizeCategory: UIContentSizeCategory? = nil
+  private var lastObservedScrollOffsetY: CGFloat = 0.0
   private var textColor: UIColor = UIColor(red: 0.09, green: 0.09, blue: 0.09, alpha: 1.0)
   private var mutedColor: UIColor = UIColor(red: 0.40, green: 0.40, blue: 0.40, alpha: 1.0)
   private var surfaceBackgroundColor: UIColor = .clear
@@ -84,39 +93,133 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
 
   public func gestureRecognizer(
     _ gestureRecognizer: UIGestureRecognizer,
+    shouldReceive touch: UITouch
+  ) -> Bool {
+    hadActiveSelectionAtTapStart = textView.selectedRange.length > 0
+    return true
+  }
+
+  public func gestureRecognizer(
+    _ gestureRecognizer: UIGestureRecognizer,
     shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
   ) -> Bool {
     return true
   }
 
   @objc private func handleTextViewTap(_ recognizer: UITapGestureRecognizer) {
-    guard recognizer.state == .ended, !retryableMediaByNativeOffset.isEmpty else {
+    guard recognizer.state == .ended else {
       return
     }
-    var point = recognizer.location(in: textView)
-    point.x -= textView.textContainerInset.left
-    point.y -= textView.textContainerInset.top
-    let layoutManager = textView.layoutManager
-    let textContainer = textView.textContainer
-    var fraction: CGFloat = 0
-    let glyphIndex = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceThroughGlyph: &fraction)
-    guard glyphIndex < layoutManager.numberOfGlyphs else { return }
-    let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
-    guard glyphRect.contains(point) else { return }
-    let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
-    if let mediaId = retryableMediaByNativeOffset[charIndex] {
+    let rawLocation = recognizer.location(in: textView)
+    var retryMediaId: String? = nil
+    var tappedHighlight: (id: String, startOffset: Int, endOffset: Int)? = nil
+
+    if textView.attributedText.length > 0 {
+      var point = rawLocation
+      point.x -= textView.textContainerInset.left
+      point.y -= textView.textContainerInset.top
+      let layoutManager = textView.layoutManager
+      let textContainer = textView.textContainer
+      var fraction: CGFloat = 0
+      let glyphIndex = layoutManager.glyphIndex(
+        for: point,
+        in: textContainer,
+        fractionOfDistanceThroughGlyph: &fraction
+      )
+      if glyphIndex < layoutManager.numberOfGlyphs {
+        let glyphRect = layoutManager.boundingRect(
+          forGlyphRange: NSRange(location: glyphIndex, length: 1),
+          in: textContainer
+        )
+        if glyphRect.contains(point) {
+          let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+          if let mediaId = retryableMediaByNativeOffset[charIndex] {
+            retryMediaId = mediaId
+          } else {
+            let plainOffset = attachmentMapper.nativeOffsetToPlain(charIndex)
+            if let match = highlights.first(where: { span in
+              !span.id.isEmpty && plainOffset >= span.startOffset && plainOffset < span.endOffset
+            }) {
+              tappedHighlight = (id: match.id, startOffset: match.startOffset, endOffset: match.endOffset)
+            }
+          }
+        }
+      }
+    }
+
+    let hadSelection = hadActiveSelectionAtTapStart || textView.selectedRange.length > 0
+    hadActiveSelectionAtTapStart = false
+    let action = ReaderScrollRestoreState.resolveTapAction(
+      hasActiveSelection: hadSelection,
+      isDraggingOrDecelerating: textView.isDragging || textView.isDecelerating,
+      retryMediaId: retryMediaId,
+      tappedHighlight: tappedHighlight
+    )
+    switch action {
+    case .none:
+      break
+    case let .retryMedia(mediaId):
       onRetryMedia(["mediaId": mediaId])
+    case let .highlightTap(id, startOffset, endOffset):
+      onHighlightTap([
+        "highlightId": id,
+        "startOffset": startOffset,
+        "endOffset": endOffset,
+      ])
+    case .backgroundTap:
+      onBackgroundTap([
+        "x": Double(rawLocation.x),
+        "y": Double(rawLocation.y),
+      ])
     }
   }
 
   public override func layoutSubviews() {
     super.layoutSubviews()
-    textView.frame = bounds
-    if !media.isEmpty && bounds.width > 40.0 && abs(bounds.width - lastLayoutWidth) > 1.0 {
-      scrollRestore.onLayoutAffectingPropChanged()
+    let widthChanged = bounds.width > 40.0 && abs(bounds.width - lastLayoutWidth) > 1.0
+    let heightChanged =
+      bounds.height > 40.0 && lastLayoutHeight > 40.0 && abs(bounds.height - lastLayoutHeight) > 1.0
+    if widthChanged {
+      let anchor = captureTopVisiblePlainOffset()
+      scrollRestore.beginReflow(anchorPlainOffset: anchor)
+      isRenderingText = true
+      textView.frame = bounds
+      lastLayoutHeight = bounds.height
+      isRenderingText = false
       renderAttributedText(resetScroll: false)
+      if let restoredAnchor = scrollRestore.finishReflow() {
+        isRenderingText = true
+        scrollToPlainOffsetTop(restoredAnchor)
+        isRenderingText = false
+      }
+    } else if heightChanged {
+      let anchor = captureTopVisiblePlainOffset()
+      scrollRestore.beginReflow(anchorPlainOffset: anchor)
+      isRenderingText = true
+      textView.frame = bounds
+      lastLayoutHeight = bounds.height
+      if let restoredAnchor = scrollRestore.finishReflow() {
+        scrollToPlainOffsetTop(restoredAnchor)
+      }
+      isRenderingText = false
+    } else {
+      textView.frame = bounds
+      if bounds.height > 40.0 {
+        lastLayoutHeight = bounds.height
+      }
     }
     applyPendingInitialProgressIfReady()
+  }
+
+  public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+    super.traitCollectionDidChange(previousTraitCollection)
+    let nextCategory = traitCollection.preferredContentSizeCategory
+    if previousTraitCollection?.preferredContentSizeCategory != nextCategory || lastContentSizeCategory != nextCategory {
+      lastContentSizeCategory = nextCategory
+      if !plainText.isEmpty || !media.isEmpty {
+        renderWithReflowAnchorPreserved()
+      }
+    }
   }
 
   func setDocumentKey(_ value: String?) {
@@ -150,6 +253,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       contentHeight: Double(textView.contentSize.height)
     ) {
       textView.setContentOffset(CGPoint(x: 0.0, y: CGFloat(targetY)), animated: false)
+      lastObservedScrollOffsetY = CGFloat(targetY)
     }
     isRenderingText = false
   }
@@ -177,8 +281,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
         let start = Self.intValue(item["startOffset"]),
         let end = Self.intValue(item["endOffset"])
       else { return nil }
+      let id = (item["id"] as? String) ?? ""
       let color = (item["color"] as? String) ?? "amber"
-      return ReaderHighlightSpan(startOffset: start, endOffset: end, color: color)
+      return ReaderHighlightSpan(id: id, startOffset: start, endOffset: end, color: color)
     }
     if next == highlights { return }
     highlights = next
@@ -237,43 +342,61 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   func setScrollRequest(_ raw: [String: Any]?) {
     guard
       let raw = raw,
-      let offset = Self.intValue(raw["offset"]),
       let requestId = Self.intValue(raw["requestId"])
     else { return }
     let nativeLength = textView.attributedText.length
     guard scrollRestore.markScrollRequestHandled(requestId: requestId, hasContent: nativeLength > 0) else {
       return
     }
-    let mappedOffset = attachmentMapper.plainOffsetToNative(offset)
-    let safeOffset = max(0, min(mappedOffset, nativeLength - 1))
-    let range = NSRange(location: safeOffset, length: 1)
-    textView.scrollRangeToVisible(range)
+    if let progress = Self.doubleValue(raw["progress"]) {
+      let clamped = max(0.0, min(1.0, progress))
+      isRenderingText = true
+      textView.layoutIfNeeded()
+      let scrollableHeight = max(0.0, textView.contentSize.height - textView.bounds.height)
+      let targetY = scrollableHeight * CGFloat(clamped)
+      textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+      lastObservedScrollOffsetY = targetY
+      isRenderingText = false
+      return
+    }
+    guard let offset = Self.intValue(raw["offset"]) else { return }
+    isRenderingText = true
+    scrollToPlainOffsetTop(offset)
+    isRenderingText = false
   }
 
   func setFontSize(_ value: Double) {
-    let clamped = CGFloat(max(13.0, min(28.0, value)))
+    let clamped = CGFloat(max(12.0, min(32.0, value)))
     if abs(clamped - fontSize) < 0.01 { return }
     fontSize = clamped
-    scrollRestore.onLayoutAffectingPropChanged()
-    renderAttributedText(resetScroll: false)
-    applyPendingInitialProgressIfReady()
+    renderWithReflowAnchorPreserved()
   }
 
   func setLineHeightMultiple(_ value: Double) {
-    let clamped = CGFloat(max(1.2, min(2.2, value)))
+    let clamped = CGFloat(max(1.2, min(2.4, value)))
     if abs(clamped - lineHeightMultiple) < 0.01 { return }
     lineHeightMultiple = clamped
-    scrollRestore.onLayoutAffectingPropChanged()
-    renderAttributedText(resetScroll: false)
-    applyPendingInitialProgressIfReady()
+    renderWithReflowAnchorPreserved()
   }
 
   func setFontFamily(_ value: String) {
     if fontFamily == value { return }
     fontFamily = value
-    scrollRestore.onLayoutAffectingPropChanged()
-    renderAttributedText(resetScroll: false)
-    applyPendingInitialProgressIfReady()
+    renderWithReflowAnchorPreserved()
+  }
+
+  func setHorizontalMargin(_ value: Double) {
+    let clamped = CGFloat(max(8.0, min(64.0, value)))
+    if abs(clamped - horizontalMargin) < 0.01 { return }
+    horizontalMargin = clamped
+    renderWithReflowAnchorPreserved()
+  }
+
+  func setMaxContentWidth(_ value: Double?) {
+    let next: CGFloat? = value.flatMap { $0 > 120.0 ? CGFloat($0) : nil }
+    if next == maxContentWidth { return }
+    maxContentWidth = next
+    renderWithReflowAnchorPreserved()
   }
 
   func setTextColorHex(_ value: String) {
@@ -298,20 +421,77 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     }
   }
 
-  private func baseFont(size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+  private func effectiveHorizontalInset(for width: CGFloat) -> CGFloat {
+    if let maxWidth = maxContentWidth, width - horizontalMargin * 2.0 > maxWidth {
+      return max(horizontalMargin, (width - maxWidth) / 2.0)
+    }
+    return horizontalMargin
+  }
+
+  private func captureTopVisiblePlainOffset() -> Int? {
+    let nativeLength = textView.attributedText.length
+    guard nativeLength > 0, textView.bounds.height > 1.0 else { return nil }
+    let visibleY = max(0.0, textView.contentOffset.y - textView.textContainerInset.top)
+    let point = CGPoint(x: 0.0, y: visibleY)
+    let nativeIndex = textView.layoutManager.characterIndex(
+      for: point,
+      in: textView.textContainer,
+      fractionOfDistanceBetweenInsertionPoints: nil
+    )
+    return attachmentMapper.nativeOffsetToPlain(min(nativeIndex, nativeLength))
+  }
+
+  private func scrollToPlainOffsetTop(_ plainOffset: Int) {
+    let nativeLength = textView.attributedText.length
+    guard nativeLength > 0 else { return }
+    textView.layoutIfNeeded()
+    let mapped = attachmentMapper.plainOffsetToNative(plainOffset)
+    let safeChar = max(0, min(mapped, nativeLength - 1))
+    let glyphRange = textView.layoutManager.glyphRange(
+      forCharacterRange: NSRange(location: safeChar, length: 1),
+      actualCharacterRange: nil
+    )
+    let rect = textView.layoutManager.boundingRect(forGlyphRange: glyphRange, in: textView.textContainer)
+    let maxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
+    let targetY = max(0.0, min(maxOffsetY, rect.origin.y + textView.textContainerInset.top))
+    textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+    lastObservedScrollOffsetY = targetY
+  }
+
+  private func renderWithReflowAnchorPreserved() {
+    let anchor = captureTopVisiblePlainOffset()
+    scrollRestore.beginReflow(anchorPlainOffset: anchor)
+    renderAttributedText(resetScroll: false)
+    if let restoredAnchor = scrollRestore.finishReflow() {
+      isRenderingText = true
+      scrollToPlainOffsetTop(restoredAnchor)
+      isRenderingText = false
+    } else {
+      applyPendingInitialProgressIfReady()
+    }
+  }
+
+  private func baseFont(
+    size: CGFloat,
+    weight: UIFont.Weight = .regular,
+    textStyle: UIFont.TextStyle = .body
+  ) -> UIFont {
+    let rawFont: UIFont
     switch fontFamily {
     case "mono":
-      return UIFont.monospacedSystemFont(ofSize: size, weight: weight)
+      rawFont = UIFont.monospacedSystemFont(ofSize: size, weight: weight)
     case "serif":
       if let descriptor = UIFont.systemFont(ofSize: size, weight: weight)
         .fontDescriptor.withDesign(.serif)
       {
-        return UIFont(descriptor: descriptor, size: size)
+        rawFont = UIFont(descriptor: descriptor, size: size)
+      } else {
+        rawFont = UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
       }
-      return UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
     default:
-      return UIFont.systemFont(ofSize: size, weight: weight)
+      rawFont = UIFont.systemFont(ofSize: size, weight: weight)
     }
+    return UIFontMetrics(forTextStyle: textStyle).scaledFont(for: rawFont, compatibleWith: traitCollection)
   }
 
   private func renderAttributedText(resetScroll: Bool) {
@@ -352,7 +532,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
         headingParagraph.paragraphSpacing = fontSize * 0.3
         attributed.addAttributes(
           [
-            .font: baseFont(size: fontSize * scale, weight: .bold),
+            .font: baseFont(size: fontSize * scale, weight: .bold, textStyle: .title2),
             .paragraphStyle: headingParagraph,
           ],
           range: range
@@ -375,9 +555,13 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
         codeParagraph.lineHeightMultiple = 1.4
         codeParagraph.firstLineHeadIndent = 10
         codeParagraph.headIndent = 10
+        let codeFont = UIFontMetrics(forTextStyle: .footnote).scaledFont(
+          for: UIFont.monospacedSystemFont(ofSize: max(12.0, fontSize * 0.86), weight: .regular),
+          compatibleWith: traitCollection
+        )
         attributed.addAttributes(
           [
-            .font: UIFont.monospacedSystemFont(ofSize: max(12.0, fontSize * 0.86), weight: .regular),
+            .font: codeFont,
             .backgroundColor: textColor.withAlphaComponent(0.06),
             .paragraphStyle: codeParagraph,
           ],
@@ -418,7 +602,9 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     )
     let layoutWidth = bounds.width > 40.0 ? bounds.width : UIScreen.main.bounds.width
     lastLayoutWidth = bounds.width
-    let availableWidth = max(120.0, layoutWidth - 40.0)
+    let inset = effectiveHorizontalInset(for: layoutWidth)
+    textView.textContainerInset = UIEdgeInsets(top: 16, left: inset, bottom: 120, right: inset)
+    let availableWidth = max(120.0, layoutWidth - inset * 2.0)
     retryableMediaByNativeOffset = [:]
     if !media.isEmpty {
       let ordered = media.enumerated().sorted { lhs, rhs in
@@ -447,6 +633,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     textView.attributedText = attributed
     if resetScroll {
       textView.setContentOffset(.zero, animated: false)
+      lastObservedScrollOffsetY = 0.0
     } else {
       let maxOffsetY = max(0.0, textView.contentSize.height - textView.bounds.height)
       textView.contentOffset = CGPoint(x: 0.0, y: min(previousOffset.y, maxOffsetY))
@@ -582,17 +769,25 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   }
 
   public func scrollViewDidScroll(_ scrollView: UIScrollView) {
-    if isRenderingText { return }
+    if isRenderingText || scrollRestore.isReflowInProgress { return }
     guard scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking else {
       return
     }
+    let currentY = scrollView.contentOffset.y
+    let direction = currentY < lastObservedScrollOffsetY ? "backward" : "forward"
+    lastObservedScrollOffsetY = currentY
+    let scrollable = (scrollView.contentSize.height - scrollView.bounds.height) > 1.0
     if let rounded = scrollRestore.recordUserScroll(
-      contentOffsetY: Double(scrollView.contentOffset.y),
+      contentOffsetY: Double(currentY),
       contentHeight: Double(scrollView.contentSize.height),
       boundsHeight: Double(scrollView.bounds.height),
       attributedLength: textView.attributedText.length
     ) {
-      onScrollProgress(["progress": rounded])
+      onScrollProgress([
+        "progress": rounded,
+        "direction": direction,
+        "scrollable": scrollable,
+      ])
     }
   }
 

@@ -1334,6 +1334,156 @@ print("reader-scroll-restore: 5 scenarios passed")
     }
   });
 
+  test("[criterion:READ-6] [criterion:READ-7] [control:reading-s2-ios-swift] iOS Reader module enforces UIFontMetrics Dynamic Type, configurable margins, reflow UTF-16 anchor lock with zero writes, and exclusive tap routing", () => {
+    const readerTextView = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-reader-text/ios/AlmetiaReaderTextView.swift",
+      ),
+      "utf8",
+    );
+    const readerModule = readFileSync(
+      path.resolve(
+        import.meta.dir,
+        "../../modules/almetia-reader-text/ios/AlmetiaReaderTextModule.swift",
+      ),
+      "utf8",
+    );
+
+    expect(readerTextView).toContain("UIFontMetrics(");
+    expect(readerTextView).toContain("traitCollectionDidChange");
+    expect(readerTextView).toContain("setHorizontalMargin(");
+    expect(readerTextView).toContain("setMaxContentWidth(");
+    expect(readerTextView).toContain("beginReflow(");
+    expect(readerTextView).toContain("finishReflow()");
+    expect(readerTextView).toContain("resolveTapAction(");
+    expect(readerTextView).toContain("hadActiveSelectionAtTapStart");
+    expect(readerTextView).toContain("heightChanged");
+    expect(readerTextView).not.toContain("if !media.isEmpty && bounds.width");
+    expect(readerModule).toContain('"onHighlightTap"');
+    expect(readerModule).toContain('"onBackgroundTap"');
+    expect(readerModule).toContain('Prop("horizontalMargin")');
+    expect(readerModule).toContain('Prop("maxContentWidth")');
+
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const restoreStatePath = path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-reader-text/ios/ReaderScrollRestoreState.swift",
+    );
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "almetia-s2-reader-swift-"),
+    );
+    try {
+      const harnessPath = path.join(tmpDir, "main.swift");
+      const binPath = path.join(tmpDir, "reader-s2-swift-test");
+      fs.writeFileSync(
+        harnessPath,
+        `
+import Foundation
+
+func assertEq<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+  if actual != expected {
+    fputs("FAIL: \\(label) — got \\(actual), expected \\(expected)\\n", stderr)
+    exit(1)
+  }
+}
+
+var state = ReaderScrollRestoreState()
+_ = state.setDocumentKey("doc-reflow")
+_ = state.setInitialProgress(0.3)
+_ = state.computePendingTargetY(boundsHeight: 400, attributedLength: 1000, contentHeight: 2400)
+_ = state.recordUserScroll(contentOffsetY: 800, contentHeight: 2400, boundsHeight: 400, attributedLength: 1000)
+
+state.beginReflow(anchorPlainOffset: 420)
+assertEq(state.isReflowInProgress, true, "reflow active")
+assertEq(state.recordUserScroll(contentOffsetY: 950, contentHeight: 2800, boundsHeight: 400, attributedLength: 1000), nil, "zero progress writes during reflow")
+assertEq(state.finishReflow(), 420, "returns locked UTF-16 offset after reflow")
+assertEq(state.isReflowInProgress, false, "reflow finished")
+
+var initialState = ReaderScrollRestoreState()
+_ = initialState.setDocumentKey("doc-initial")
+_ = initialState.setInitialProgress(0.4)
+initialState.beginReflow(anchorPlainOffset: 10)
+assertEq(initialState.finishReflow(), nil, "keeps initial progress restore before first restore completes")
+
+var jumpedState = ReaderScrollRestoreState()
+_ = jumpedState.setDocumentKey("doc-jumped")
+_ = jumpedState.setInitialProgress(0.4)
+_ = jumpedState.markScrollRequestHandled(requestId: 1, hasContent: true)
+jumpedState.beginReflow(anchorPlainOffset: 780)
+assertEq(jumpedState.finishReflow(), 780, "preserves TOC or Highlight jump anchor across reflow without reverting to initial progress")
+
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: true,
+    isDraggingOrDecelerating: false,
+    retryMediaId: "m1",
+    tappedHighlight: (id: "h1", startOffset: 5, endOffset: 15)
+  ),
+  .none,
+  "active selection suppresses taps"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: true,
+    retryMediaId: nil,
+    tappedHighlight: nil
+  ),
+  .none,
+  "scrolling suppresses background tap"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: false,
+    retryMediaId: "m1",
+    tappedHighlight: (id: "h1", startOffset: 5, endOffset: 15)
+  ),
+  .retryMedia(mediaId: "m1"),
+  "media retry takes precedence over highlight and background"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: false,
+    retryMediaId: nil,
+    tappedHighlight: (id: "h1", startOffset: 5, endOffset: 15)
+  ),
+  .highlightTap(id: "h1", startOffset: 5, endOffset: 15),
+  "highlight tap takes precedence over background"
+)
+assertEq(
+  ReaderScrollRestoreState.resolveTapAction(
+    hasActiveSelection: false,
+    isDraggingOrDecelerating: false,
+    retryMediaId: nil,
+    tappedHighlight: nil
+  ),
+  .backgroundTap,
+  "plain tap toggles background chrome"
+)
+
+print("reader-s2-swift: passed")
+`,
+        "utf8",
+      );
+      const compile = spawnSync(
+        "xcrun",
+        ["swiftc", restoreStatePath, harnessPath, "-o", binPath],
+        { encoding: "utf8", timeout: 30_000 },
+      );
+      expect(compile.status).toBe(0);
+      const run = spawnSync(binPath, [], { encoding: "utf8", timeout: 15_000 });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("reader-s2-swift: passed");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   test("drains queued iOS passages with unparseable punycode sourceUrl by omitting attributedUrl while still quarantining non-http schemes", async () => {
     const driver = await openAutoSqlite(":memory:");
     const store = createLocalSpaceStore(driver);

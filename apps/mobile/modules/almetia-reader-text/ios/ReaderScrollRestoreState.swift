@@ -1,5 +1,12 @@
 import Foundation
 
+public enum ReaderTapAction: Equatable {
+  case none
+  case retryMedia(mediaId: String)
+  case highlightTap(id: String, startOffset: Int, endOffset: Int)
+  case backgroundTap
+}
+
 public struct ReaderScrollRestoreState: Equatable {
   public private(set) var documentKey: String? = nil
   public private(set) var initialProgress: Double = 0.0
@@ -7,6 +14,8 @@ public struct ReaderScrollRestoreState: Equatable {
   public private(set) var hasUserScrolled: Bool = false
   public private(set) var lastScrollRequestId: Int = -1
   public private(set) var lastReportedProgress: Double = -1.0
+  public private(set) var isReflowInProgress: Bool = false
+  public private(set) var reflowAnchorPlainOffset: Int? = nil
 
   public init() {}
 
@@ -33,6 +42,26 @@ public struct ReaderScrollRestoreState: Equatable {
     if !hasUserScrolled {
       pendingInitialProgressRestore = true
     }
+  }
+
+  public mutating func beginReflow(anchorPlainOffset: Int?) {
+    isReflowInProgress = true
+    if pendingInitialProgressRestore {
+      reflowAnchorPlainOffset = nil
+    } else {
+      reflowAnchorPlainOffset = anchorPlainOffset
+    }
+  }
+
+  public mutating func finishReflow() -> Int? {
+    isReflowInProgress = false
+    if pendingInitialProgressRestore {
+      reflowAnchorPlainOffset = nil
+      return nil
+    }
+    let anchor = reflowAnchorPlainOffset
+    reflowAnchorPlainOffset = nil
+    return anchor
   }
 
   public mutating func setInitialProgress(_ value: Double?) -> Bool {
@@ -77,7 +106,7 @@ public struct ReaderScrollRestoreState: Equatable {
     boundsHeight: Double,
     attributedLength: Int
   ) -> Double? {
-    if pendingInitialProgressRestore { return nil }
+    if pendingInitialProgressRestore || isReflowInProgress { return nil }
     hasUserScrolled = true
     let scrollableHeight = contentHeight - boundsHeight
     let rawProgress: Double
@@ -94,10 +123,30 @@ public struct ReaderScrollRestoreState: Equatable {
     return nil
   }
 
+  public static func resolveTapAction(
+    hasActiveSelection: Bool,
+    isDraggingOrDecelerating: Bool,
+    retryMediaId: String?,
+    tappedHighlight: (id: String, startOffset: Int, endOffset: Int)?
+  ) -> ReaderTapAction {
+    if hasActiveSelection || isDraggingOrDecelerating {
+      return .none
+    }
+    if let mediaId = retryMediaId, !mediaId.isEmpty {
+      return .retryMedia(mediaId: mediaId)
+    }
+    if let hl = tappedHighlight, !hl.id.isEmpty {
+      return .highlightTap(id: hl.id, startOffset: hl.startOffset, endOffset: hl.endOffset)
+    }
+    return .backgroundTap
+  }
+
   private mutating func resetForDocumentSwitch() {
     pendingInitialProgressRestore = true
     hasUserScrolled = false
     lastScrollRequestId = -1
     lastReportedProgress = initialProgress
+    isReflowInProgress = false
+    reflowAnchorPlainOffset = nil
   }
 }
