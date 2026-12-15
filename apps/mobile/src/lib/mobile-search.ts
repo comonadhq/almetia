@@ -131,14 +131,23 @@ async function fetchPage(
         return { ok: false, error: "http_error" };
     }
   }
-  let body: unknown;
+  let rawText: string;
   try {
-    body = await response.json();
+    rawText = await response.text();
   } catch (error) {
     return {
       ok: false,
-      error: isAbort(error) ? "aborted" : "malformed_response",
+      error: signal.aborted || isAbort(error) ? "aborted" : "transport",
     };
+  }
+  if (signal.aborted) {
+    return { ok: false, error: "aborted" };
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: "malformed_response" };
   }
   const parsed = LibrarySearchOutputSchema.safeParse(body);
   if (

@@ -2807,3 +2807,83 @@ console.log(JSON.stringify({
     requestId: 5,
   });
 });
+
+test("[criterion:SEARCH-2] falls back to FTS5 when the HTTP 200 socket drops mid-body while keeping complete broken JSON as malformed_response", async () => {
+  const { createServer } = await import("node:net");
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(spaceId, session.user.id);
+  try {
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [book],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    const runAgainstSocketServer = async (
+      onSocket: (sock: import("node:net").Socket) => void,
+    ) => {
+      const server = createServer(onSocket);
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        server.close();
+        throw new Error("Expected TCP address");
+      }
+      try {
+        const controller = createMobileSearchController({
+          getStore: () => store,
+          apiBaseUrl: `http://127.0.0.1:${String(address.port)}`,
+        });
+        return await controller.search({
+          session,
+          offline: false,
+          query: "Atlas",
+        });
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      }
+    };
+
+    const resetMidBody = await runAgainstSocketServer((sock) => {
+      sock.once("data", () => {
+        sock.write(
+          'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{"query":"Atlas',
+        );
+        setTimeout(() => sock.resetAndDestroy(), 10);
+      });
+    });
+    expect(resetMidBody.ok).toBe(true);
+    if (resetMidBody.ok) {
+      expect(resetMidBody.value.source).toBe("fts5");
+      expect(resetMidBody.value.hits.map((hit) => hit.id)).toEqual([book.id]);
+    }
+
+    const completeBrokenJson = await runAgainstSocketServer((sock) => {
+      sock.once("data", () => {
+        const body = "{broken";
+        sock.write(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${String(body.length)}\r\n\r\n${body}`,
+        );
+        sock.end();
+      });
+    });
+    expect(completeBrokenJson).toEqual({
+      ok: false,
+      error: "malformed_response",
+    });
+  } finally {
+    store.close();
+  }
+});
