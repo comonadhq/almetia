@@ -78,6 +78,14 @@ export interface RecordedWebViewInstance {
   readonly checkNavigation: (url: string) => boolean;
 }
 let activeWebViewInstance: RecordedWebViewInstance | null = null;
+type MockMeasureLayoutResolver = (testID: string) => {
+  readonly x?: number | undefined;
+  readonly y: number;
+  readonly width?: number | undefined;
+  readonly height: number;
+} | null;
+let activeMockMeasureLayoutResolver: MockMeasureLayoutResolver | null = null;
+const MOCK_SCROLL_INNER_VIEW = {};
 const viewLayoutHandlers = new Map<
   string,
   (event: {
@@ -193,6 +201,12 @@ export function getActiveMockWebView(): RecordedWebViewInstance | null {
   return activeWebViewInstance;
 }
 
+export function setMockMeasureLayoutResolver(
+  resolver: MockMeasureLayoutResolver | null,
+): void {
+  activeMockMeasureLayoutResolver = resolver;
+}
+
 export function resetMobileTestHarness(): void {
   testPlatformOs = "ios";
   testColorScheme = "light";
@@ -210,6 +224,7 @@ export function resetMobileTestHarness(): void {
   activeScrollViewBeginDragHandler = undefined;
   activeScrollViewScrollHandler = undefined;
   activeWebViewInstance = null;
+  activeMockMeasureLayoutResolver = null;
   viewLayoutHandlers.clear();
 }
 
@@ -425,10 +440,52 @@ function mapLayoutMetadata(style: unknown): Record<string, string> {
   return metadata;
 }
 
-function MockView(props: MockViewProps) {
+const MockView = React.forwardRef<
+  {
+    readonly measureLayout?: (
+      relativeToNativeNode: unknown,
+      onSuccess: (x: number, y: number, width: number, height: number) => void,
+      onFail?: () => void,
+    ) => void;
+  },
+  MockViewProps
+>(function MockView(props, ref) {
   if (props.testID !== undefined && props.onLayout !== undefined) {
     viewLayoutHandlers.set(props.testID, props.onLayout);
   }
+  React.useImperativeHandle(ref, () => {
+    if (
+      activeMockMeasureLayoutResolver === null ||
+      props.testID === undefined
+    ) {
+      return {};
+    }
+    const testID = props.testID;
+    return {
+      measureLayout: (
+        _relativeToNativeNode: unknown,
+        onSuccess: (
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+        ) => void,
+        onFail?: () => void,
+      ) => {
+        const measured = activeMockMeasureLayoutResolver?.(testID) ?? null;
+        if (measured === null) {
+          onFail?.();
+          return;
+        }
+        onSuccess(
+          measured.x ?? 0,
+          measured.y,
+          measured.width ?? 320,
+          measured.height,
+        );
+      },
+    };
+  });
   return React.createElement(
     "div",
     {
@@ -437,7 +494,7 @@ function MockView(props: MockViewProps) {
     },
     props.children,
   );
-}
+});
 
 interface MockScrollViewProps extends MockViewProps {
   readonly contentContainerStyle?: unknown;
@@ -456,7 +513,10 @@ interface MockScrollViewProps extends MockViewProps {
 }
 
 const MockScrollView = React.forwardRef<
-  { readonly scrollTo: (options: RecordedScrollToCall) => void },
+  {
+    readonly scrollTo: (options: RecordedScrollToCall) => void;
+    readonly getInnerViewRef: () => object | null;
+  },
   MockScrollViewProps
 >(function MockScrollView(props, ref) {
   if (props.onLayout !== undefined) {
@@ -474,6 +534,11 @@ const MockScrollView = React.forwardRef<
   React.useImperativeHandle(ref, () => ({
     scrollTo(options: RecordedScrollToCall) {
       recordedScrollCalls.push(options);
+    },
+    getInnerViewRef() {
+      return activeMockMeasureLayoutResolver !== null
+        ? MOCK_SCROLL_INNER_VIEW
+        : null;
     },
   }));
   const flattenedContent = flattenStyle(props.contentContainerStyle);
