@@ -58,6 +58,10 @@ function isActiveMediaWritePath(path: string): boolean {
   return (activeMediaWritePaths.get(path) ?? 0) > 0;
 }
 
+function hasOtherActiveMediaWritePath(path: string): boolean {
+  return (activeMediaWritePaths.get(path) ?? 0) > 1;
+}
+
 function listActiveMediaWritePaths(): readonly string[] {
   return [...activeMediaWritePaths.keys()];
 }
@@ -667,10 +671,6 @@ export async function ensureDocumentMediaCached(
     ) {
       return false;
     }
-    const pinned = isDocumentPinRequestedOrPinned(
-      liveStore,
-      options.documentId,
-    );
     const rawCandidates: LocalDocumentMediaRow[] = [];
     const prior = clearedRowsByMediaId.get(mediaId);
     if (prior !== undefined) {
@@ -694,8 +694,7 @@ export async function ensureDocumentMediaCached(
     }
     for (const candidate of candidates) {
       if (candidate.local_path === null) continue;
-      if (pinned && candidate.storage_root !== "document") continue;
-      const { stem } = parseCachedMediaFileName(
+      const { stem, extension } = parseCachedMediaFileName(
         candidate.local_path,
         candidate.mime_type,
       );
@@ -727,6 +726,133 @@ export async function ensureDocumentMediaCached(
         isDocumentPinRequestedOrPinned(postStore, options.documentId) &&
         candidate.storage_root !== "document"
       ) {
+        const copyFileVerified = options.fileBackend.copyFileVerified;
+        if (copyFileVerified === undefined) {
+          continue;
+        }
+        const documentPath = options.fileBackend.mediaFilePath(
+          options.spaceId,
+          stem,
+          extension,
+          "document",
+        );
+        const releaseDocumentPath = acquireActiveMediaWritePath(documentPath);
+        try {
+          await options.fileBackend.ensureSpaceMediaDir(
+            options.spaceId,
+            "document",
+          );
+          const cleanupUnreferencedDurableCopy = async (): Promise<void> => {
+            if (hasOtherActiveMediaWritePath(documentPath)) {
+              return;
+            }
+            const cleanupStore = options.getStore();
+            if (
+              cleanupStore.getActiveSpaceId() !== options.spaceId ||
+              cleanupStore.getVerifiedUserId() !== options.sessionUserId ||
+              cleanupStore.hasLiveMediaPathReference(documentPath)
+            ) {
+              return;
+            }
+            await deleteMediaPathQuietly(options.fileBackend, documentPath);
+          };
+          const verifyCopiedBytes = (bytes: Uint8Array): boolean =>
+            matchesExpectedMediaBytes(bytes, candidate.byte_size, stem);
+          const copied = await copyFileVerified(
+            candidate.local_path,
+            documentPath,
+            { verifyBytes: verifyCopiedBytes },
+          );
+          const copiedHashValid =
+            options.fileBackend.atomicCopyStaging === true ||
+            options.fileBackend.readFileBytes === undefined
+              ? true
+              : verifyCopiedBytes(
+                  (await options.fileBackend.readFileBytes(documentPath)) ??
+                    new Uint8Array(),
+                );
+          if (
+            copied.byteSize <= 0 ||
+            (candidate.byte_size > 0 &&
+              copied.byteSize !== candidate.byte_size) ||
+            !copiedHashValid
+          ) {
+            if (options.fileBackend.atomicCopyStaging !== true) {
+              await cleanupUnreferencedDurableCopy();
+            }
+            continue;
+          }
+          const commitStore = options.getStore();
+          if (
+            options.signal?.aborted ||
+            isMobileSyncInvalidated(startEpoch) ||
+            commitStore.getActiveSpaceId() !== options.spaceId ||
+            commitStore.getVerifiedUserId() !== options.sessionUserId
+          ) {
+            await cleanupUnreferencedDurableCopy();
+            return false;
+          }
+          commitStore.upsertDocumentMediaCache(
+            {
+              documentId: options.documentId,
+              mediaId,
+              spaceId: options.spaceId,
+              localPath: documentPath,
+              storageRoot: "document",
+              mimeType: candidate.mime_type,
+              byteSize:
+                candidate.byte_size > 0 ? candidate.byte_size : copied.byteSize,
+              width: candidate.width,
+              height: candidate.height,
+            },
+            { nowIso, pinDocument: true },
+          );
+          const restored = commitStore
+            .listDocumentMedia(options.documentId)
+            .find((row) => row.media_id.toLowerCase() === mediaId);
+          if (
+            restored !== undefined &&
+            restored.evicted_at === null &&
+            restored.local_path !== null
+          ) {
+            if (
+              restored.local_path === documentPath &&
+              !(await options.fileBackend.fileExists(documentPath))
+            ) {
+              commitStore.markDocumentMediaMissingOnDisk(
+                options.documentId,
+                [
+                  {
+                    mediaId,
+                    expectedLocalPath: documentPath,
+                    expectedRevision: restored.revision,
+                  },
+                ],
+                nowIso,
+              );
+              notifyMobileSpaceViewChange();
+              continue;
+            }
+            clearedRowsByMediaId.delete(mediaId);
+            notifyMobileSpaceViewChange();
+            return true;
+          }
+        } catch {
+          try {
+            const cleanupStore = options.getStore();
+            if (
+              options.fileBackend.atomicCopyStaging !== true &&
+              !hasOtherActiveMediaWritePath(documentPath) &&
+              cleanupStore.getActiveSpaceId() === options.spaceId &&
+              cleanupStore.getVerifiedUserId() === options.sessionUserId &&
+              !cleanupStore.hasLiveMediaPathReference(documentPath)
+            ) {
+              await deleteMediaPathQuietly(options.fileBackend, documentPath);
+            }
+          } catch {}
+        } finally {
+          releaseDocumentPath();
+        }
         continue;
       }
       postStore.upsertDocumentMediaCache(

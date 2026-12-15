@@ -5476,4 +5476,187 @@ try {
       store.close();
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] promotes a verified cache sibling into durable storage when pinning offline or when network fails", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([31, 41, 59, 26, 53, 58]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared image.\n\n![Map](almetia-media:${MEDIA_1})`;
+
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [DOC_OLD, DOC_NEW].map((id, index) => ({
+          id,
+          spaceId: SPACE_A,
+          kind: "web" as const,
+          title: `Doc ${index}`,
+          author: null,
+          canonicalUrl: `https://example.com/r10-f4-${index}`,
+          readingStatus: "inbox" as const,
+          brainStatus: "evergreen" as const,
+          fetchStatus: "ready" as const,
+          readingProgress: 0,
+          syncSeq: index + 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        })),
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      for (const [index, docId] of [DOC_OLD, DOC_NEW].entries()) {
+        store.upsertDocumentSnapshot(
+          {
+            id: `40000000-0000-4000-8000-00000000096${index}`,
+            spaceId: SPACE_A,
+            documentId: docId,
+            markdownContent: md,
+            extractedWith: "defuddle",
+            contentHash: `snap-r10-f4-${index}`,
+            syncSeq: index + 10,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          { nowIso: NOW_ISO, pinDocument: true },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(cachePath, new Uint8Array(validBytes));
+
+      store.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      let failCopy = false;
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Should not download");
+        },
+        atomicCopyStaging: true,
+        copyFileVerified: async (sourcePath, targetPath, opts) => {
+          if (failCopy) {
+            throw new Error("ENOSPC: no space left on device");
+          }
+          const bytes = files.get(sourcePath);
+          if (bytes === undefined) {
+            throw new Error("ENOENT");
+          }
+          if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+            throw new Error("Hash mismatch");
+          }
+          files.set(targetPath, new Uint8Array(bytes));
+          return { byteSize: bytes.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const pinResult = await applyReading({
+        kind: "pin_offline",
+        documentId: DOC_OLD,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+        fileBackend: backend,
+        apiBaseUrl: "https://api.example.com",
+        authToken: "token-1",
+        fetchFn: async () => {
+          throw new TypeError("network failed");
+        },
+        nowIso: NOW_ISO,
+      });
+
+      expect(pinResult.ok).toBe(true);
+      if (pinResult.ok) {
+        expect(pinResult.value.offlineReady).toBe(true);
+      }
+      const rowAfterPin = store.listDocumentMedia(DOC_OLD)[0];
+      expect(rowAfterPin?.local_path).toBe(docPath);
+      expect(rowAfterPin?.storage_root).toBe("document");
+      expect(files.has(docPath)).toBe(true);
+
+      store.markDocumentMediaMissingOnDisk(DOC_OLD, [MEDIA_1], NOW_ISO);
+      files.delete(docPath);
+      const projection = projectMarkdownToReaderText(md);
+      const offlineRetry = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => store,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+
+      expect(offlineRetry.kind).toBe("ok");
+      if (offlineRetry.kind === "ok") {
+        expect(offlineRetry.cachedCount).toBe(1);
+        expect(offlineRetry.failedCount).toBe(0);
+      }
+      const rowAfterOffline = store.listDocumentMedia(DOC_OLD)[0];
+      expect(rowAfterOffline?.local_path).toBe(docPath);
+      expect(rowAfterOffline?.storage_root).toBe("document");
+      expect(files.has(docPath)).toBe(true);
+
+      store.markDocumentMediaMissingOnDisk(DOC_OLD, [MEDIA_1], NOW_ISO);
+      files.delete(docPath);
+      failCopy = true;
+      const diskFullRetry = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.com",
+        authToken: "",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projection.media,
+        getStore: () => store,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+      });
+      expect(diskFullRetry.kind).toBe("auth_required");
+      expect(store.listDocumentMedia(DOC_OLD)[0]?.local_path).toBeNull();
+      expect(files.has(docPath)).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
 });
