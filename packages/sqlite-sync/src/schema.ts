@@ -93,6 +93,11 @@ export const localPendingMediaDeletes = sqliteTable("pending_media_deletes", {
   height: integer("height"),
 });
 
+export const localMediaPathCommits = sqliteTable("media_path_commits", {
+  localPath: text("local_path").primaryKey(),
+  commitSeq: integer("commit_seq").notNull().default(0),
+});
+
 export const LocalPendingMediaDeleteRowSchema = z.object({
   local_path: z.string().min(1),
   queued_at: z.string(),
@@ -642,6 +647,11 @@ create table if not exists pending_media_deletes (
   byte_size integer,
   width integer,
   height integer
+);
+
+create table if not exists media_path_commits (
+  local_path text primary key,
+  commit_seq integer not null default 0
 );
 
 create table if not exists highlights (

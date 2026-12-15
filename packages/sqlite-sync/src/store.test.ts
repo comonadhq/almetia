@@ -6109,4 +6109,107 @@ describe("Keep offline", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("media_path_commits increments across connections on commit and delete acknowledgement and resets on wipe", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-sqlite-commit-seq-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      const spaceId = "10000000-0000-4000-8000-000000000098";
+      storeA.setActiveSpaceOwner(spaceId, "user-seq");
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-seq-1",
+            spaceId,
+            kind: "web",
+            title: "Seq Doc",
+            author: null,
+            canonicalUrl: "https://example.com/seq",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: "2026-12-15T07:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "snap-seq-1",
+            documentId: "doc-seq-1",
+            spaceId,
+            markdownContent: "Body",
+            extractedWith: "defuddle",
+            contentHash: "h-seq-1",
+            capturedAt: "2026-12-15T07:00:00.000Z",
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      const cachePath = "/cache/seq.png";
+      const durablePath = "/document/seq.png";
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(0);
+      expect(storeA.getMediaPathCommitSeq(durablePath)).toBe(0);
+
+      storeB.upsertDocumentMediaCache({
+        documentId: "doc-seq-1",
+        mediaId: "media-seq-1",
+        spaceId,
+        localPath: cachePath,
+        storageRoot: "cache",
+        mimeType: "image/png",
+        byteSize: 8,
+      });
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(1);
+
+      expect(
+        storeB.updateDocumentMediaPath({
+          documentId: "doc-seq-1",
+          mediaId: "media-seq-1",
+          localPath: durablePath,
+          storageRoot: "document",
+          byteSize: 8,
+          nowIso: "2026-12-15T07:00:01.000Z",
+        }),
+      ).toBe(true);
+      expect(storeA.getMediaPathCommitSeq(durablePath)).toBe(1);
+
+      storeB.acknowledgeMediaDeletes(["/nonexistent/path.png"]);
+      expect(storeA.getMediaPathCommitSeq("/nonexistent/path.png")).toBe(0);
+
+      const pendingSeq = storeB.getPendingMediaDeleteEntrySeq(cachePath);
+      expect(pendingSeq).not.toBeNull();
+      storeB.acknowledgeMediaDeletes([
+        { localPath: cachePath, expectedEntrySeq: pendingSeq ?? -1 },
+      ]);
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(2);
+
+      const lockSeq = await storeA.withMediaWriteLock((tx) =>
+        tx.getMediaPathCommitSeq(durablePath),
+      );
+      expect(lockSeq).toBe(1);
+
+      storeA.wipe();
+      expect(storeA.getMediaPathCommitSeq(cachePath)).toBe(0);
+      expect(storeA.getMediaPathCommitSeq(durablePath)).toBe(0);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

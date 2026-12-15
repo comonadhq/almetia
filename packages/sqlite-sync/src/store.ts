@@ -761,6 +761,7 @@ export interface LocalMediaWriteLockTx {
   readonly getMediaPathDeleteGuardState: (
     localPath: string,
   ) => MediaPathDeleteGuardState;
+  readonly getMediaPathCommitSeq: (localPath: string) => number;
   readonly listAllLiveMediaPaths: () => readonly string[];
   readonly listPendingMediaDeletes: () => readonly string[];
   readonly listPendingMediaDeleteEntries: () => readonly LocalPendingMediaDeleteRow[];
@@ -886,6 +887,7 @@ export interface LocalSpaceStore {
   readonly getMediaPathDeleteGuardState: (
     localPath: string,
   ) => MediaPathDeleteGuardState;
+  readonly getMediaPathCommitSeq: (localPath: string) => number;
   readonly listPendingMediaDeletesForMedia: (
     spaceId: string,
     mediaId: string,
@@ -2514,6 +2516,33 @@ export function createLocalSpaceStore(
     entry_seq: z.number().int().nonnegative().nullable(),
   });
 
+  const MediaPathCommitSeqRowSchema = z.object({
+    commit_seq: z.number().int().nonnegative(),
+  });
+
+  function getMediaPathCommitSeq(localPath: string): number {
+    const [row] = driver.all(
+      `select commit_seq
+       from media_path_commits
+       where local_path = ?
+       limit 1`,
+      [localPath],
+    );
+    return row === undefined
+      ? 0
+      : MediaPathCommitSeqRowSchema.parse(row).commit_seq;
+  }
+
+  function bumpMediaPathCommitSeqInTx(localPath: string): void {
+    driver.run(
+      `insert into media_path_commits (local_path, commit_seq)
+       values (?, 1)
+       on conflict(local_path) do update set
+         commit_seq = media_path_commits.commit_seq + 1`,
+      [localPath],
+    );
+  }
+
   function getPendingMediaDeleteEntrySeq(localPath: string): number | null {
     const [row] = driver.all(
       `select entry_seq
@@ -2569,13 +2598,16 @@ export function createLocalSpaceStore(
     paths: readonly MediaDeleteAcknowledgement[],
   ): void {
     for (const entry of paths) {
+      const localPath = typeof entry === "string" ? entry : entry.localPath;
+      const existedBefore = getPendingMediaDeleteEntrySeq(localPath) !== null;
       if (typeof entry === "string") {
         driver.run("delete from pending_media_deletes where local_path = ?", [
           entry,
         ]);
-        continue;
-      }
-      if (entry.expectedEntrySeq !== undefined && entry.onlyIfLive === true) {
+      } else if (
+        entry.expectedEntrySeq !== undefined &&
+        entry.onlyIfLive === true
+      ) {
         driver.run(
           `delete from pending_media_deletes
            where local_path = ?
@@ -2592,6 +2624,9 @@ export function createLocalSpaceStore(
         driver.run("delete from pending_media_deletes where local_path = ?", [
           entry.localPath,
         ]);
+      }
+      if (existedBefore && getPendingMediaDeleteEntrySeq(localPath) === null) {
+        bumpMediaPathCommitSeqInTx(localPath);
       }
     }
   }
@@ -2677,6 +2712,7 @@ export function createLocalSpaceStore(
           getActiveSpaceId,
           getVerifiedUserId,
           getMediaPathDeleteGuardState,
+          getMediaPathCommitSeq,
           listAllLiveMediaPaths,
           listPendingMediaDeletes,
           listPendingMediaDeleteEntries,
@@ -3156,6 +3192,7 @@ export function createLocalSpaceStore(
         media.documentId,
         media.mediaId,
       );
+      bumpMediaPathCommitSeqInTx(media.localPath);
       const queuedSeq = reconcileMediaPathsInTx(
         previous,
         media.localPath,
@@ -3299,6 +3336,7 @@ export function createLocalSpaceStore(
         media.documentId,
         media.mediaId,
       );
+      bumpMediaPathCommitSeqInTx(media.localPath);
       reconcileMediaPathsInTx(
         previousPath,
         media.localPath,
@@ -4577,6 +4615,7 @@ export function createLocalSpaceStore(
     listPendingMediaDeleteEntries,
     getPendingMediaDeleteEntrySeq,
     getMediaPathDeleteGuardState,
+    getMediaPathCommitSeq,
     listPendingMediaDeletesForMedia,
     acknowledgeMediaDeletes,
     withMediaWriteLock,
@@ -5808,6 +5847,7 @@ export function createLocalSpaceStore(
         driver.run("delete from evicted_snapshots");
         driver.run("delete from document_media_cache");
         driver.run("delete from pending_media_deletes");
+        driver.run("delete from media_path_commits");
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");
