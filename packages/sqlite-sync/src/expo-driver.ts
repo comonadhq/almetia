@@ -188,6 +188,19 @@ function probeBunUnixSocketOnce(
 ): Promise<"alive" | "enoent" | "econnrefused" | "inconclusive"> {
   return new Promise((resolve) => {
     let settled = false;
+    let activeSocket: { terminate?: () => void; end?: () => void } | null =
+      null;
+    const destroyActiveSocket = () => {
+      if (activeSocket === null) return;
+      try {
+        if (typeof activeSocket.terminate === "function") {
+          activeSocket.terminate();
+        } else {
+          activeSocket.end?.();
+        }
+      } catch {}
+      activeSocket = null;
+    };
     const finish = (
       result: "alive" | "enoent" | "econnrefused" | "inconclusive",
     ) => {
@@ -197,11 +210,13 @@ function probeBunUnixSocketOnce(
       resolve(result);
     };
     const timeoutId = setTimeout(() => {
+      destroyActiveSocket();
       finish("inconclusive");
     }, LEASE_PROBE_TIMEOUT_MS);
     unrefHandleIfSupported(timeoutId);
 
     const handleError = (error: unknown) => {
+      destroyActiveSocket();
       const code = extractErrorCode(error);
       if (code === "ENOENT") {
         finish("enoent");
@@ -219,9 +234,8 @@ function probeBunUnixSocketOnce(
         unix: socketPath,
         socket: {
           open(socket) {
-            try {
-              socket.end();
-            } catch {}
+            activeSocket = socket;
+            destroyActiveSocket();
             finish("alive");
           },
           data() {},
@@ -281,9 +295,10 @@ export function createBunRuntimeLeaseLiveness(
             unix: socketPath,
             socket: {
               open(socket) {
+                unrefHandleIfSupported(socket);
                 const closeTimer = setTimeout(() => {
                   try {
-                    socket.end();
+                    socket.terminate();
                   } catch {}
                 }, LEASE_SERVER_IDLE_CLOSE_MS);
                 unrefHandleIfSupported(closeTimer);
@@ -439,7 +454,7 @@ function probeNodeUnixSocketOnce(
         "connect",
         () => {
           try {
-            callObjectMethod(client, "end");
+            callObjectMethod(client, "destroy");
           } catch {}
           finish("alive");
         },
@@ -503,10 +518,11 @@ export function createNodeRuntimeLeaseLiveness(
           >();
           const server: unknown = Reflect.apply(createServer, netModule, [
             (socket: unknown) => {
+              unrefHandleIfSupported(socket);
               acceptedSockets.add(socket);
               const closeTimer = setTimeout(() => {
                 try {
-                  callObjectMethod(socket, "end");
+                  callObjectMethod(socket, "destroy");
                 } catch {}
               }, LEASE_SERVER_IDLE_CLOSE_MS);
               unrefHandleIfSupported(closeTimer);

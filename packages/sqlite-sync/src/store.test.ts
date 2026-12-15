@@ -6706,4 +6706,125 @@ console.log(JSON.stringify({ eaccesAlive, ownerAlive }));`,
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Node wrapExpoSqlite recovery probe destroys the client socket and exits cleanly while the lease writer is suspended with SIGSTOP", async () => {
+    const tmpDir = mkdtempSync(join("/tmp", "almetia-r29-sigstop-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeModulePath = join(import.meta.dir, "store.ts");
+    const expoModulePath = join(import.meta.dir, "expo-driver.ts");
+    const builtBundle = await Bun.build({
+      entrypoints: [storeModulePath, expoModulePath],
+      outdir: tmpDir,
+      target: "node",
+      external: ["bun:sqlite"],
+      naming: "[name].mjs",
+    });
+    expect(builtBundle.success).toBe(true);
+    const storeMjsPath = join(tmpDir, "store.mjs");
+    const expoMjsPath = join(tmpDir, "expo-driver.mjs");
+
+    const openExpoSnippet = `
+import { DatabaseSync } from "node:sqlite";
+import { wrapExpoSqlite } from ${JSON.stringify(expoMjsPath)};
+import { createLocalSpaceStore } from ${JSON.stringify(storeMjsPath)};
+
+function openExpoStore(filePath) {
+  const raw = new DatabaseSync(filePath);
+  const driver = wrapExpoSqlite({
+    execSync(sql) { raw.exec(sql); },
+    runSync(sql, ...params) { return raw.prepare(sql).run(...params); },
+    getAllSync(sql, ...params) { return raw.prepare(sql).all(...params); },
+    withTransactionSync(fn) {
+      raw.exec("BEGIN");
+      try { fn(); raw.exec("COMMIT"); } catch (e) { try { raw.exec("ROLLBACK"); } catch {} throw e; }
+    },
+    closeSync() { raw.close(); },
+  });
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  return store;
+}
+`;
+
+    const writer = Bun.spawn(
+      [
+        "node",
+        "--input-type=module",
+        "-e",
+        `${openExpoSnippet}
+const store = openExpoStore(${JSON.stringify(dbPath)});
+store.acquireMediaWriteLease({
+  leaseId: "r29-sigstop-lease",
+  localPath: "/document/r29-sigstop.png",
+  ownerPid: null,
+  ownerInstanceId: "node-writer-1",
+  trackLiveness: true,
+});
+console.log("WRITER_READY");
+setInterval(() => {}, 10_000);`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+
+    let writerStopped = false;
+    try {
+      const readyChunk = await writer.stdout.getReader().read();
+      expect(new TextDecoder().decode(readyChunk.value)).toContain(
+        "WRITER_READY",
+      );
+
+      process.kill(writer.pid, "SIGSTOP");
+      writerStopped = true;
+
+      const reader = Bun.spawn(
+        [
+          "node",
+          "--input-type=module",
+          "-e",
+          `${openExpoSnippet}
+const store = openExpoStore(${JSON.stringify(dbPath)});
+const activePaths = await store.withMediaWriteLock((tx) =>
+  tx.listActiveMediaWriteLeasePaths({ staleAfterMs: 0 }),
+);
+store.close();
+console.log(JSON.stringify({ activePaths: [...activePaths] }));`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      try {
+        const exitedPromise: Promise<
+          | { readonly exited: true; readonly code: number }
+          | { readonly exited: false }
+        > = reader.exited.then((code) => ({ exited: true, code }));
+        const timeoutPromise: Promise<
+          | { readonly exited: true; readonly code: number }
+          | { readonly exited: false }
+        > = new Promise((resolve) => {
+          setTimeout(() => resolve({ exited: false }), 1500);
+        });
+        const outcome = await Promise.race([exitedPromise, timeoutPromise]);
+        expect(outcome).toEqual({ exited: true, code: 0 });
+        const readerOut = await new Response(reader.stdout).text();
+        expect(JSON.parse(readerOut.trim())).toEqual({
+          activePaths: ["/document/r29-sigstop.png"],
+        });
+      } finally {
+        try {
+          reader.kill(9);
+        } catch {}
+      }
+    } finally {
+      if (writerStopped) {
+        try {
+          process.kill(writer.pid, "SIGCONT");
+        } catch {}
+      }
+      try {
+        writer.kill(9);
+      } catch {}
+      await writer.exited;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
