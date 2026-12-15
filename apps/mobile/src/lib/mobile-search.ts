@@ -362,7 +362,7 @@ function overlayFor(
     const deleted = new Set<string>();
     const triage = new Map<string, { reading?: string; brain?: string }>();
     const anchors = new Map<string, HighlightAnchor>();
-    const added = new Set<string>();
+    const addedByHighlight = new Map<string, Set<string>>();
     const membershipChanges = new Set<string>();
     const deletedProjects = new Set<string>();
     for (const op of ops) {
@@ -376,12 +376,18 @@ function overlayFor(
       if (op.kind === "highlight.create" && op.anchor)
         anchors.set(op.clientOpId, op.anchor);
       if (op.kind === "project.delete") deletedProjects.add(op.id);
-      if (
-        op.kind === "highlight.standalone.create" &&
-        op.projectId &&
-        projectIds?.has(op.projectId)
-      )
-        added.add(op.clientOpId);
+      if (op.kind === "highlight.standalone.create" && op.projectId) {
+        const set = addedByHighlight.get(op.clientOpId) ?? new Set<string>();
+        set.add(op.projectId);
+        addedByHighlight.set(op.clientOpId, set);
+      }
+      if (op.kind === "project.items.remove") {
+        for (const item of op.items) {
+          if (item.kind === "highlight") {
+            addedByHighlight.get(item.highlightId)?.delete(op.projectId);
+          }
+        }
+      }
       if (
         (op.kind === "project.items.add" ||
           op.kind === "project.items.remove") &&
@@ -395,6 +401,17 @@ function overlayFor(
                 ? item.noteId
                 : item.highlightId;
           membershipChanges.add(id);
+        }
+      }
+    }
+    const added = new Set<string>();
+    if (projectIds !== undefined) {
+      for (const [highlightId, hlProjectIds] of addedByHighlight) {
+        for (const pid of hlProjectIds) {
+          if (projectIds.has(pid) && !deletedProjects.has(pid)) {
+            added.add(highlightId);
+            break;
+          }
         }
       }
     }

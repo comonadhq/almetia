@@ -2887,3 +2887,170 @@ test("[criterion:SEARCH-2] falls back to FTS5 when the HTTP 200 socket drops mid
     store.close();
   }
 });
+
+test("[criterion:SEARCH-5] excludes queued Standalone Highlights when their Project has a pending delete or removal while preserving non-deleted Project memberships", async () => {
+  const store = createLocalSpaceStore(await openAutoSqlite(":memory:"));
+  store.initSchema();
+  store.setActiveSpaceOwner(spaceId, session.user.id);
+  const projectA = "30000000-0000-4000-8000-0000000000a1";
+  const projectB = "30000000-0000-4000-8000-0000000000b2";
+  const hlA = "40000000-0000-4000-8000-0000000000a1";
+  const hlBRemoved = "40000000-0000-4000-8000-0000000000b2";
+  const hlAB = "40000000-0000-4000-8000-0000000000ab";
+  try {
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: projectA,
+          spaceId,
+          name: "Project Alpha",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 1,
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: projectB,
+          spaceId,
+          name: "Project Beta",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 1,
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+    });
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: hlA,
+        kind: "highlight.standalone.create",
+        text: "Quantum lattice passage alpha",
+        projectId: projectA,
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:01:00.000Z" },
+    );
+
+    const controller = createMobileSearchController({
+      getStore: () => store,
+      apiBaseUrl: "https://api.example.test",
+    });
+
+    const beforeDelete = await controller.search({
+      session,
+      offline: true,
+      query: "Quantum",
+      projectIds: [projectA],
+    });
+    expect(beforeDelete.ok).toBe(true);
+    if (beforeDelete.ok) {
+      expect(beforeDelete.value.hits.map((hit) => hit.id)).toEqual([hlA]);
+    }
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "50000000-0000-4000-8000-000000000001",
+        kind: "project.delete",
+        id: projectA,
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:02:00.000Z" },
+    );
+
+    const afterDelete = await controller.search({
+      session,
+      offline: true,
+      query: "Quantum",
+      projectIds: [projectA],
+    });
+    expect(afterDelete.ok).toBe(true);
+    if (afterDelete.ok) {
+      expect(afterDelete.value.hits).toEqual([]);
+    }
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: hlBRemoved,
+        kind: "highlight.standalone.create",
+        text: "Quantum removed passage beta",
+        projectId: projectB,
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:03:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "50000000-0000-4000-8000-000000000002",
+        kind: "project.items.remove",
+        projectId: projectB,
+        items: [{ kind: "highlight", highlightId: hlBRemoved }],
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:04:00.000Z" },
+    );
+
+    const afterRemove = await controller.search({
+      session,
+      offline: true,
+      query: "Quantum",
+      projectIds: [projectB],
+    });
+    expect(afterRemove.ok).toBe(true);
+    if (afterRemove.ok) {
+      expect(afterRemove.value.hits).toEqual([]);
+    }
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: hlAB,
+        kind: "highlight.standalone.create",
+        text: "Quantum surviving dual passage",
+        projectId: projectA,
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:05:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "50000000-0000-4000-8000-000000000003",
+        kind: "project.items.add",
+        projectId: projectB,
+        items: [{ kind: "highlight", highlightId: hlAB }],
+      },
+      { spaceId, createdAtIso: "2026-12-15T10:06:00.000Z" },
+    );
+
+    const dualInDeletedOnly = await controller.search({
+      session,
+      offline: true,
+      query: "Quantum",
+      projectIds: [projectA],
+    });
+    expect(dualInDeletedOnly.ok).toBe(true);
+    if (dualInDeletedOnly.ok) {
+      expect(dualInDeletedOnly.value.hits).toEqual([]);
+    }
+
+    const dualInBoth = await controller.search({
+      session,
+      offline: true,
+      query: "Quantum",
+      projectIds: [projectA, projectB],
+    });
+    expect(dualInBoth.ok).toBe(true);
+    if (dualInBoth.ok) {
+      expect(dualInBoth.value.hits.map((hit) => hit.id)).toEqual([hlAB]);
+    }
+  } finally {
+    store.close();
+  }
+});
