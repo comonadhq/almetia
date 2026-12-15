@@ -12945,4 +12945,203 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-4] migration never retries cleanup of a previously committed alternate path as uncommitted_write", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r23-f3-alt-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+
+      const validBytes = new Uint8Array([137, 80, 78, 71, 71, 72, 73, 74]);
+      const altValidBytes = new Uint8Array([137, 80, 78, 71, 75, 76, 77, 78]);
+      const altCorruptBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
+      const validHash = sha256BytesHex(validBytes);
+      const altHash = sha256BytesHex(altValidBytes);
+      const cachePath = `file:///cache/${SPACE_A}/${validHash}.png`;
+      const targetPath = `file:///document/${SPACE_A}/${validHash}.png`;
+      const altPath = `file:///document/${SPACE_A}/${altHash}.png`;
+      const DOC_ALT = "11111111-1111-4111-8111-111111119605";
+      const MEDIA_ALT = "22222222-2222-4222-8222-222222229603";
+      const nowIso = "2026-12-15T05:20:00.000Z";
+
+      storeA.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 2,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_ALT,
+            spaceId: SPACE_A,
+            kind: "web",
+            title: "Doc Alt",
+            author: null,
+            canonicalUrl: "https://example.com/r23-f3",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: nowIso,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "33333333-3333-4333-8333-333333339605",
+            documentId: DOC_ALT,
+            spaceId: SPACE_A,
+            markdownContent: `Doc Alt\n\n![Img](almetia-media:${MEDIA_ALT})`,
+            extractedWith: "defuddle",
+            contentHash: "snap-r23-f3",
+            capturedAt: nowIso,
+            syncSeq: 2,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+      });
+
+      storeA.upsertDocumentMediaCache(
+        {
+          documentId: DOC_ALT,
+          mediaId: MEDIA_ALT,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+          width: 10,
+          height: 10,
+        },
+        { nowIso: "2026-12-15T05:20:01.000Z" },
+      );
+
+      const files = new Map<string, Uint8Array>([
+        [cachePath, new Uint8Array(validBytes)],
+        [altPath, new Uint8Array(altCorruptBytes)],
+      ]);
+
+      let switchedToAlt = false;
+      let bumpedAltRev = false;
+      let repairedAltAfterRevert = false;
+      const storeAProxy: LocalSpaceStore = {
+        ...storeA,
+        updateDocumentMediaPath(input, options) {
+          if (
+            switchedToAlt &&
+            !bumpedAltRev &&
+            input.localPath === targetPath &&
+            input.expectedLocalPath === altPath
+          ) {
+            bumpedAltRev = true;
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_ALT,
+                mediaId: MEDIA_ALT,
+                spaceId: SPACE_A,
+                localPath: altPath,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: altValidBytes.byteLength,
+                width: 10,
+                height: 10,
+              },
+              { nowIso: "2026-12-15T05:20:03.000Z" },
+            );
+          }
+          const result = storeA.updateDocumentMediaPath(input, options);
+          if (
+            result &&
+            !switchedToAlt &&
+            input.localPath === targetPath &&
+            input.storageRoot === "document"
+          ) {
+            switchedToAlt = true;
+            storeB.updateDocumentMediaPath({
+              documentId: DOC_ALT,
+              mediaId: MEDIA_ALT,
+              localPath: altPath,
+              storageRoot: "document",
+              byteSize: altValidBytes.byteLength,
+              nowIso: "2026-12-15T05:20:02.000Z",
+            });
+          } else if (
+            result &&
+            bumpedAltRev &&
+            !repairedAltAfterRevert &&
+            input.localPath === cachePath &&
+            input.expectedLocalPath === altPath
+          ) {
+            repairedAltAfterRevert = true;
+            const seq = storeB.getPendingMediaDeleteEntrySeq(altPath);
+            if (seq !== null) {
+              storeB.acknowledgeMediaDeletes([
+                { localPath: altPath, expectedEntrySeq: seq },
+              ]);
+            }
+            files.set(altPath, new Uint8Array(altValidBytes));
+          }
+          return result;
+        },
+      };
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+          `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async () => {
+          throw new Error("Offline");
+        },
+        atomicCopyStaging: true,
+        copyFileVerified: async (src, dest, opts) => {
+          const b = files.get(src);
+          if (b === undefined) throw new Error("ENOENT");
+          if (opts?.verifyBytes !== undefined && !opts.verifyBytes(b)) {
+            throw new Error("Hash mismatch");
+          }
+          files.set(dest, new Uint8Array(b));
+          return { byteSize: b.byteLength };
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await migratePinnedDocumentMedia({
+        documentId: DOC_ALT,
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        getStore: () => storeAProxy,
+        fileBackend: backend,
+        nowIso,
+      });
+
+      expect(switchedToAlt).toBe(true);
+      expect(bumpedAltRev).toBe(true);
+      expect(repairedAltAfterRevert).toBe(true);
+      expect(result.kind).toBe("storage_error");
+      expect(files.has(altPath)).toBe(true);
+      expect(files.get(altPath)).toEqual(altValidBytes);
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
