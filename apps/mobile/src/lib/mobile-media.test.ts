@@ -13560,4 +13560,254 @@ try {
       }
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] Reader adoption, promotion, and pinned download preserve a concurrent alternate durable repair instead of overwriting or deleting it", async () => {
+    const oldBytes = new Uint8Array([137, 80, 78, 71, 41, 42, 43, 44]);
+    const repairBytes = new Uint8Array([137, 80, 78, 71, 55, 56, 57, 58]);
+    const oldHash = sha256BytesHex(oldBytes);
+    const repairHash = sha256BytesHex(repairBytes);
+    const cachePath = `file:///cache/${SPACE_A}/${oldHash}.png`;
+    const durablePath = `file:///document/${SPACE_A}/${oldHash}.png`;
+    const repairPath = `file:///document/${SPACE_A}/${repairHash}.png`;
+    const DOC_A = "11111111-1111-4111-8111-111111119701";
+    const DOC_B = "11111111-1111-4111-8111-111111119702";
+    const MEDIA_R24 = "22222222-2222-4222-8222-222222229701";
+    const nowIso = "2026-12-15T06:00:00.000Z";
+
+    for (const scenario of [
+      "adopt",
+      "adopt_durable",
+      "promote",
+      "pinned_download",
+    ] as const) {
+      const tmpDir = mkdtempSync(join(tmpdir(), `almetia-r24-f1-${scenario}-`));
+      const dbPath = join(tmpDir, "space.sqlite");
+      const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+      try {
+        storeA.initSchema();
+        storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+        storeA.applyDelta({
+          cursorXid: 1,
+          cursorSeq: 4,
+          hasMore: false,
+          documents: [
+            {
+              id: DOC_A,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc A",
+              author: null,
+              canonicalUrl: `https://example.com/r24-f1-${scenario}-a`,
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 1,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+            {
+              id: DOC_B,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Doc B",
+              author: null,
+              canonicalUrl: `https://example.com/r24-f1-${scenario}-b`,
+              readingStatus: "later",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              syncSeq: 2,
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+          ],
+          snapshots: [
+            {
+              id: "33333333-3333-4333-8333-333333339701",
+              documentId: DOC_A,
+              spaceId: SPACE_A,
+              markdownContent: `Doc A\n\n![Img](almetia-media:${MEDIA_R24})`,
+              extractedWith: "defuddle",
+              contentHash: "snap-r24-f1-a",
+              capturedAt: nowIso,
+              syncSeq: 3,
+              deletedAt: null,
+            },
+            {
+              id: "33333333-3333-4333-8333-333333339702",
+              documentId: DOC_B,
+              spaceId: SPACE_A,
+              markdownContent: `Doc B\n\n![Img](almetia-media:${MEDIA_R24})`,
+              extractedWith: "defuddle",
+              contentHash: "snap-r24-f1-b",
+              capturedAt: nowIso,
+              syncSeq: 4,
+              deletedAt: null,
+            },
+          ],
+          highlights: [],
+          recallCards: [],
+          notes: [],
+          projects: [],
+          projectItems: [],
+        });
+
+        const files = new Map<string, Uint8Array>([
+          [repairPath, new Uint8Array(repairBytes)],
+        ]);
+        if (
+          scenario === "adopt" ||
+          scenario === "adopt_durable" ||
+          scenario === "promote"
+        ) {
+          const seedPath =
+            scenario === "adopt_durable" ? durablePath : cachePath;
+          const seedRoot = scenario === "adopt_durable" ? "document" : "cache";
+          files.set(seedPath, new Uint8Array(oldBytes));
+          storeA.upsertDocumentMediaCache(
+            {
+              documentId: DOC_B,
+              mediaId: MEDIA_R24,
+              spaceId: SPACE_A,
+              localPath: seedPath,
+              storageRoot: seedRoot,
+              mimeType: "image/png",
+              byteSize: oldBytes.byteLength,
+              width: 10,
+              height: 10,
+            },
+            { nowIso: "2026-12-15T06:00:01.000Z" },
+          );
+          storeA.markDocumentMediaMissingOnDisk(
+            DOC_B,
+            [MEDIA_R24],
+            "2026-12-15T06:00:02.000Z",
+          );
+        }
+        if (scenario === "promote" || scenario === "pinned_download") {
+          storeA.pinDocumentOffline(DOC_A, SPACE_A, "2026-12-15T06:00:02.500Z");
+        }
+
+        let injectedRepair = false;
+        const storeAProxy: LocalSpaceStore = {
+          ...storeA,
+          upsertDocumentMediaCache(media, opts) {
+            if (!injectedRepair && media.documentId === DOC_A) {
+              injectedRepair = true;
+              storeB.upsertDocumentMediaCache(
+                {
+                  documentId: DOC_A,
+                  mediaId: MEDIA_R24,
+                  spaceId: SPACE_A,
+                  localPath: repairPath,
+                  storageRoot: "document",
+                  mimeType: "image/png",
+                  byteSize: repairBytes.byteLength,
+                  width: 10,
+                  height: 10,
+                },
+                { nowIso: "2026-12-15T06:00:03.000Z", pinDocument: true },
+              );
+            }
+            return storeA.upsertDocumentMediaCache(media, opts);
+          },
+        };
+
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, mimeType, root = "cache") =>
+            `file:///${root === "document" ? "document" : "cache"}/${spaceId}/${contentHash}.${mimeType === "image/png" || mimeType === "png" ? "png" : "bin"}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => files.has(path),
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          atomicDownloadStaging: true,
+          downloadToPath: async (_url, targetPath) => {
+            files.set(targetPath, new Uint8Array(oldBytes));
+          },
+          atomicCopyStaging: true,
+          copyFileVerified: async (src, dest) => {
+            const b = files.get(src);
+            if (b === undefined) throw new Error("ENOENT");
+            files.set(dest, new Uint8Array(b));
+            return { byteSize: b.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        const result = await ensureDocumentMediaCached({
+          apiBaseUrl: "https://api.example.com",
+          authToken: scenario === "pinned_download" ? "token-r24" : "",
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          documentId: DOC_A,
+          mediaSlots: [
+            {
+              id: "slot-1",
+              mediaId: MEDIA_R24,
+              anchorOffset: 0,
+              alt: "Img",
+              placement: "block",
+              blockId: "b-0",
+              afterBlockIndex: 0,
+            },
+          ],
+          getStore: () => storeAProxy,
+          fileBackend: backend,
+          nowIso,
+          ...(scenario === "pinned_download"
+            ? {
+                fetchFn: async () =>
+                  new Response(
+                    JSON.stringify({
+                      items: [
+                        {
+                          mediaId: MEDIA_R24,
+                          url: "https://cdn.example.com/r24.png",
+                          mimeType: "image/png",
+                          byteSize: oldBytes.byteLength,
+                          contentHash: oldHash,
+                          width: 10,
+                          height: 10,
+                          expiresAt: "2026-12-16T00:00:00.000Z",
+                        },
+                      ],
+                    }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+              }
+            : {}),
+        });
+
+        expect(injectedRepair).toBe(true);
+        expect(result.kind).toBe("ok");
+        const finalRow = storeA.listDocumentMedia(DOC_A)[0];
+        expect(finalRow?.local_path).toBe(repairPath);
+        expect(finalRow?.storage_root).toBe("document");
+        expect(finalRow?.evicted_at).toBeNull();
+        expect(files.has(repairPath)).toBe(true);
+        expect(files.get(repairPath)).toEqual(repairBytes);
+        expect(storeA.listPendingMediaDeletes()).not.toContain(repairPath);
+        if (scenario !== "adopt" && scenario !== "adopt_durable") {
+          expect(files.has(durablePath)).toBe(false);
+        }
+      } finally {
+        storeB.close();
+        storeA.close();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

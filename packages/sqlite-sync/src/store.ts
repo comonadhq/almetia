@@ -848,6 +848,7 @@ export interface LocalSpaceStore {
       readonly pinDocument?: boolean | undefined;
       readonly expectedRevision?: number | undefined;
       readonly onlyIfEvicted?: boolean | undefined;
+      readonly allowReplaceLiveRevision?: number | undefined;
       readonly onApplied?: () => void;
     },
   ) => SnapshotEvictionReport;
@@ -3193,6 +3194,7 @@ export function createLocalSpaceStore(
       readonly pinDocument?: boolean | undefined;
       readonly expectedRevision?: number | undefined;
       readonly onlyIfEvicted?: boolean | undefined;
+      readonly allowReplaceLiveRevision?: number | undefined;
       readonly onApplied?: () => void;
     },
   ): SnapshotEvictionReport {
@@ -3210,7 +3212,9 @@ export function createLocalSpaceStore(
       if (
         options?.onlyIfEvicted === true &&
         existing !== null &&
-        previousPath !== null
+        previousPath !== null &&
+        (options.allowReplaceLiveRevision === undefined ||
+          existing.revision !== options.allowReplaceLiveRevision)
       ) {
         return {
           evictedDocumentIds: [],

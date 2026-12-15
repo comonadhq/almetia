@@ -1046,6 +1046,7 @@ export async function ensureDocumentMediaCached(
 
   const nowIso = options.nowIso ?? new Date().toISOString();
   const missingIds: string[] = [];
+  const unreadableLiveRevisionByMediaId = new Map<string, number>();
   const clearedRowsByMediaId = new Map<string, LocalDocumentMediaRow>();
   const staleOnDiskEntries: {
     readonly mediaId: string;
@@ -1163,6 +1164,7 @@ export async function ensureDocumentMediaCached(
           break;
         }
         case "read_error":
+          unreadableLiveRevisionByMediaId.set(mediaId, row.revision);
           missingIds.push(mediaId);
           break;
         case "missing":
@@ -1231,6 +1233,12 @@ export async function ensureDocumentMediaCached(
         }
         if (repairedStatus === "verified" || repairedStatus === "read_error") {
           clearedAny = true;
+          if (repairedStatus === "read_error") {
+            unreadableLiveRevisionByMediaId.set(
+              entry.mediaId,
+              current.revision,
+            );
+          }
           clearedRowsByMediaId.set(entry.mediaId, current);
           missingIds.push(entry.mediaId);
         } else {
@@ -1490,6 +1498,7 @@ export async function ensureDocumentMediaCached(
               continue;
             }
             const commitStore = options.getStore();
+            const unreadableRev = unreadableLiveRevisionByMediaId.get(mediaId);
             commitStore.upsertDocumentMediaCache(
               {
                 documentId: options.documentId,
@@ -1505,7 +1514,14 @@ export async function ensureDocumentMediaCached(
                 width: candidate.width,
                 height: candidate.height,
               },
-              { nowIso, pinDocument: true },
+              {
+                nowIso,
+                pinDocument: true,
+                onlyIfEvicted: true,
+                ...(unreadableRev !== undefined
+                  ? { allowReplaceLiveRevision: unreadableRev }
+                  : {}),
+              },
             );
             const restored = commitStore
               .listDocumentMedia(options.documentId)
@@ -1672,6 +1688,7 @@ export async function ensureDocumentMediaCached(
             sawVanishedCandidate = true;
             continue;
           }
+          const unreadableRev = unreadableLiveRevisionByMediaId.get(mediaId);
           commitStore.upsertDocumentMediaCache(
             {
               documentId: options.documentId,
@@ -1684,7 +1701,14 @@ export async function ensureDocumentMediaCached(
               width: candidate.width,
               height: candidate.height,
             },
-            { nowIso, pinDocument: true },
+            {
+              nowIso,
+              pinDocument: true,
+              onlyIfEvicted: true,
+              ...(unreadableRev !== undefined
+                ? { allowReplaceLiveRevision: unreadableRev }
+                : {}),
+            },
           );
           const restored = commitStore
             .listDocumentMedia(options.documentId)
@@ -2491,6 +2515,8 @@ export async function ensureDocumentMediaCached(
                 const normalizedMediaId = item.mediaId.toLowerCase();
                 const commitDownloadedRow = ():
                   LocalDocumentMediaRow | undefined => {
+                  const unreadableRev =
+                    unreadableLiveRevisionByMediaId.get(normalizedMediaId);
                   options.getStore().upsertDocumentMediaCache(
                     {
                       documentId: options.documentId,
@@ -2503,12 +2529,21 @@ export async function ensureDocumentMediaCached(
                       width: item.width,
                       height: item.height,
                     },
-                    { nowIso, pinDocument: true },
+                    {
+                      nowIso,
+                      pinDocument: true,
+                      onlyIfEvicted: true,
+                      ...(unreadableRev !== undefined
+                        ? { allowReplaceLiveRevision: unreadableRev }
+                        : {}),
+                    },
                   );
                   return options
                     .getStore()
                     .listDocumentMedia(options.documentId)
-                    .find((row) => row.media_id === normalizedMediaId);
+                    .find(
+                      (row) => row.media_id.toLowerCase() === normalizedMediaId,
+                    );
                 };
                 let storedRow: LocalDocumentMediaRow | undefined;
                 for (
