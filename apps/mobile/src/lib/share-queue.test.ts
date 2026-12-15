@@ -1750,6 +1750,63 @@ struct ProbeMain {
       fputs("FAIL: media reflow drift before=\\(beforePara) after=\\(afterPara) events=\\(mediaView.onScrollProgress.events.count)\\n", stderr)
       exit(1)
     }
+
+    let galleryParas = ["Opening note before the gallery.", "Closing note after the gallery."]
+    let galleryText = galleryParas.joined(separator: "\\n\\n")
+    let galleryAnchorOffset = (galleryParas[0] as NSString).length
+    let galleryView = AlmetiaReaderTextView(appContext: nil)
+    galleryView.frame = CGRect(x: 0, y: 0, width: 375, height: 667)
+    func makeGalleryMedia(firstCached: Bool) -> [[String: Any]] {
+      return (0..<11).map { i in
+        let isCached = i > 0 || firstCached
+        var entry: [String: Any] = [
+          "id": "gslot-\\(i)",
+          "mediaId": "66666666-6666-4666-8666-\\(String(format: "%012d", i + 1))",
+          "anchorOffset": galleryAnchorOffset,
+          "alt": "",
+          "placement": "block",
+          "width": i == 0 ? 6000.0 : 96.0,
+          "height": i == 0 ? 4000.0 : 128.0,
+          "state": isCached ? "cached" : "missing",
+        ]
+        if isCached {
+          entry["localPath"] = "file://\\(pngPath)"
+        }
+        return entry
+      }
+    }
+    galleryView.setDocumentKey("doc-uikit-mixed-media-slot:snap-1")
+    galleryView.setPlainText(galleryText)
+    galleryView.setMedia(makeGalleryMedia(firstCached: false))
+    galleryView.layoutSubviews()
+    galleryView.setScrollRequest(["offset": 0, "requestId": 1])
+    galleryView.layoutSubviews()
+    guard let galleryTv = galleryView.subviews.first as? UITextView else {
+      fputs("FAIL: missing gallery UITextView\\n", stderr)
+      exit(1)
+    }
+    func gallerySlot5Rect() -> CGRect {
+      galleryTv.layoutManager.ensureLayout(for: galleryTv.textContainer)
+      let gr = galleryTv.layoutManager.glyphRange(
+        forCharacterRange: NSRange(location: galleryAnchorOffset + 5, length: 1),
+        actualCharacterRange: nil
+      )
+      return galleryTv.layoutManager.boundingRect(forGlyphRange: gr, in: galleryTv.textContainer)
+    }
+    let beforeSlot5 = gallerySlot5Rect()
+    let targetBeforeSlot5Y = beforeSlot5.minY + beforeSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    galleryTv.setContentOffset(CGPoint(x: 0, y: targetBeforeSlot5Y), animated: false)
+    galleryView.setMedia(makeGalleryMedia(firstCached: true))
+    galleryView.layoutSubviews()
+    let afterSlot5 = gallerySlot5Rect()
+    let expectedSlot5Y = min(
+      max(0.0, galleryTv.contentSize.height - galleryTv.bounds.height),
+      afterSlot5.minY + afterSlot5.height * 0.5 + galleryTv.textContainerInset.top
+    )
+    if abs(galleryTv.contentOffset.y - expectedSlot5Y) > 6.0 {
+      fputs("FAIL: mixed media slot reflow actual=\\(galleryTv.contentOffset.y) expected=\\(expectedSlot5Y)\\n", stderr)
+      exit(1)
+    }
     print("uikit-deep-jump: passed")
   }
 }

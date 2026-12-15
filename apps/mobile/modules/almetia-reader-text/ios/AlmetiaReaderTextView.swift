@@ -33,6 +33,11 @@ private struct ReaderMediaSlot: Equatable {
   let state: String
 }
 
+private struct ReaderMediaReflowAnchor {
+  let slotId: String
+  let fraction: CGFloat
+}
+
 public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestureRecognizerDelegate {
   let onSelectionChange = EventDispatcher()
   let onHighlightAction = EventDispatcher()
@@ -64,6 +69,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
   private var matches: [ReaderMatchSpan] = []
   private var media: [ReaderMediaSlot] = []
   private var retryableMediaByNativeOffset: [Int: String] = [:]
+  private var attachmentNativeOffsetsBySlotId: [String: Int] = [:]
+  private var attachmentSlotIdByNativeOffset: [Int: String] = [:]
   private var attachmentMapper = ReaderAttachmentOffsetMapper(
     plainTextLength: 0,
     attachmentPlainOffsets: []
@@ -185,6 +192,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       bounds.height > 40.0 && lastLayoutHeight > 40.0 && abs(bounds.height - lastLayoutHeight) > 1.0
     if widthChanged {
       let anchor = captureTopVisiblePlainOffset()
+      let mediaAnchor = captureTopVisibleMediaAnchor()
       let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
       scrollRestore.beginReflow(anchorPlainOffset: anchor)
       isRenderingText = true
@@ -194,7 +202,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       renderAttributedText(resetScroll: false)
       if let restoredAnchor = scrollRestore.finishReflow() {
         isRenderingText = true
-        if let ratio = fallbackFraction {
+        if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
+        } else if let ratio = fallbackFraction {
           restoreVisualScrollFraction(ratio)
         } else {
           scrollToPlainOffsetTop(restoredAnchor)
@@ -203,13 +212,15 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       }
     } else if heightChanged {
       let anchor = captureTopVisiblePlainOffset()
+      let mediaAnchor = captureTopVisibleMediaAnchor()
       let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
       scrollRestore.beginReflow(anchorPlainOffset: anchor)
       isRenderingText = true
       textView.frame = bounds
       lastLayoutHeight = bounds.height
       if let restoredAnchor = scrollRestore.finishReflow() {
-        if let ratio = fallbackFraction {
+        if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
+        } else if let ratio = fallbackFraction {
           restoreVisualScrollFraction(ratio)
         } else {
           scrollToPlainOffsetTop(restoredAnchor)
@@ -371,6 +382,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     }
     if next == blocks { return }
     let anchor = captureTopVisiblePlainOffset()
+    let mediaAnchor = captureTopVisibleMediaAnchor()
     let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     blocks = next
     scrollRestore.onLayoutAffectingPropChanged()
@@ -378,7 +390,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     renderAttributedText(resetScroll: false)
     if let restoredAnchor = scrollRestore.finishReflow() {
       isRenderingText = true
-      if let ratio = fallbackFraction {
+      if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
+      } else if let ratio = fallbackFraction {
         restoreVisualScrollFraction(ratio)
       } else {
         scrollToPlainOffsetTop(restoredAnchor)
@@ -459,6 +472,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       return
     }
     let anchor = captureTopVisiblePlainOffset()
+    let mediaAnchor = captureTopVisibleMediaAnchor()
     let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     media = next
     scrollRestore.onMediaChanged(switchedEmptyTextDocument: false)
@@ -466,7 +480,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     renderAttributedText(resetScroll: false)
     if let restoredAnchor = scrollRestore.finishReflow() {
       isRenderingText = true
-      if let ratio = fallbackFraction {
+      if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
+      } else if let ratio = fallbackFraction {
         restoreVisualScrollFraction(ratio)
       } else {
         scrollToPlainOffsetTop(restoredAnchor)
@@ -675,14 +690,80 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     lastObservedScrollOffsetY = targetY
   }
 
+  private func captureTopVisibleMediaAnchor() -> ReaderMediaReflowAnchor? {
+    let nativeLength = textView.attributedText.length
+    guard
+      nativeLength > 0,
+      textView.bounds.height > 1.0,
+      !attachmentSlotIdByNativeOffset.isEmpty
+    else {
+      return nil
+    }
+    textView.layoutManager.ensureLayout(for: textView.textContainer)
+    let visibleY = max(0.0, textView.contentOffset.y - textView.textContainerInset.top)
+    let nativeIndex = textView.layoutManager.characterIndex(
+      for: CGPoint(x: 0.0, y: visibleY),
+      in: textView.textContainer,
+      fractionOfDistanceBetweenInsertionPoints: nil
+    )
+    guard
+      nativeIndex < nativeLength,
+      let slotId = attachmentSlotIdByNativeOffset[nativeIndex]
+    else {
+      return nil
+    }
+    let glyphRange = textView.layoutManager.glyphRange(
+      forCharacterRange: NSRange(location: nativeIndex, length: 1),
+      actualCharacterRange: nil
+    )
+    let rect = textView.layoutManager.boundingRect(
+      forGlyphRange: glyphRange,
+      in: textView.textContainer
+    )
+    guard rect.height > 1.0, visibleY >= rect.minY - 1.0, visibleY <= rect.maxY + 1.0 else {
+      return nil
+    }
+    let fraction = max(0.0, min(1.0, (visibleY - rect.minY) / rect.height))
+    return ReaderMediaReflowAnchor(slotId: slotId, fraction: fraction)
+  }
+
+  private func restoreMediaReflowAnchor(_ mediaAnchor: ReaderMediaReflowAnchor) -> Bool {
+    let nativeLength = textView.attributedText.length
+    guard
+      nativeLength > 0,
+      let nativeOffset = attachmentNativeOffsetsBySlotId[mediaAnchor.slotId],
+      nativeOffset >= 0,
+      nativeOffset < nativeLength
+    else {
+      return false
+    }
+    let contentHeight = ensureFullTextLayoutHeight()
+    let glyphRange = textView.layoutManager.glyphRange(
+      forCharacterRange: NSRange(location: nativeOffset, length: 1),
+      actualCharacterRange: nil
+    )
+    let rect = textView.layoutManager.boundingRect(
+      forGlyphRange: glyphRange,
+      in: textView.textContainer
+    )
+    let maxOffsetY = max(0.0, contentHeight - textView.bounds.height)
+    let rawTargetY = rect.origin.y + mediaAnchor.fraction * rect.height + textView.textContainerInset.top
+    let targetY = max(0.0, min(maxOffsetY, rawTargetY))
+    textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+    lastObservedScrollOffsetY = targetY
+    return true
+  }
+
   private func renderWithReflowAnchorPreserved() {
     let anchor = captureTopVisiblePlainOffset()
+    let mediaAnchor = captureTopVisibleMediaAnchor()
     let fallbackFraction = plainText.isEmpty ? captureVisualScrollFraction() : nil
     scrollRestore.beginReflow(anchorPlainOffset: anchor)
     renderAttributedText(resetScroll: false)
     if let restoredAnchor = scrollRestore.finishReflow() {
       isRenderingText = true
-      if let ratio = fallbackFraction {
+      if let mediaAnchor = mediaAnchor, restoreMediaReflowAnchor(mediaAnchor) {
+      } else if let ratio = fallbackFraction {
         restoreVisualScrollFraction(ratio)
       } else {
         scrollToPlainOffsetTop(restoredAnchor)
@@ -830,6 +911,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
     textView.textContainerInset = UIEdgeInsets(top: 16, left: inset, bottom: 120, right: inset)
     let availableWidth = max(120.0, layoutWidth - inset * 2.0)
     retryableMediaByNativeOffset = [:]
+    attachmentNativeOffsetsBySlotId = [:]
+    attachmentSlotIdByNativeOffset = [:]
     if !media.isEmpty {
       let ordered = media.enumerated().sorted { lhs, rhs in
         let leftOffset = max(0, min(lhs.element.anchorOffset, totalLength))
@@ -842,6 +925,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate, UIGestur
       for (orderedIndex, entry) in ordered.enumerated().reversed() {
         let clampedOffset = max(0, min(entry.element.anchorOffset, totalLength))
         let nativeOffset = clampedOffset + orderedIndex
+        attachmentNativeOffsetsBySlotId[entry.element.id] = nativeOffset
+        attachmentSlotIdByNativeOffset[nativeOffset] = entry.element.id
         if entry.element.state == "missing" || entry.element.state == "evicted" {
           retryableMediaByNativeOffset[nativeOffset] = entry.element.mediaId
         }
