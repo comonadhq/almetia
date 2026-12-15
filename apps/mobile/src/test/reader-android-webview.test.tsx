@@ -740,9 +740,12 @@ describe("Android sandboxed WebView Reader [criterion:READ-3] [criterion:READ-4]
     expect(wv?.props.allowUniversalAccessFromFileURLs).toBe(false);
     expect(wv?.props.domStorageEnabled).toBe(false);
     expect(wv?.props.mixedContentMode).toBe("never");
-    expect(wv?.props.originWhitelist).toEqual(["about:blank", "about:srcdoc"]);
+    expect(wv?.props.originWhitelist).toEqual(["*"]);
     expect(wv?.checkNavigation("about:blank")).toBe(true);
+    expect(wv?.checkNavigation("about:srcdoc")).toBe(true);
     expect(wv?.checkNavigation("https://attacker.example")).toBe(false);
+    expect(wv?.checkNavigation("intent://scan/#Intent;end")).toBe(false);
+    expect(wv?.checkNavigation("file:///etc/passwd")).toBe(false);
 
     const initialSource = toRecord(wv?.props.source);
     const initialHtml =

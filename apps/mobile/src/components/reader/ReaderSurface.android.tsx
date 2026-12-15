@@ -29,7 +29,7 @@ import {
 export type { ReaderSurfaceProps } from "./reader-webview-html";
 export const MAX_NATIVE_RETRY_BAR_HEIGHT = 112;
 
-const ALLOWED_WEBVIEW_ORIGINS = ["about:blank", "about:srcdoc"];
+const INTERCEPT_ALL_WEBVIEW_ORIGINS = ["*"];
 const EMPTY_MEDIA: readonly NativeReaderMediaSlotProp[] = [];
 const EMPTY_MEDIA_SLOTS: readonly ReaderMediaSlot[] = [];
 
@@ -346,7 +346,7 @@ function AndroidWebViewReaderInstance(props: ReaderSurfaceProps) {
         ref={webViewRef}
         testID="android-reader-webview"
         source={webViewSource}
-        originWhitelist={ALLOWED_WEBVIEW_ORIGINS}
+        originWhitelist={INTERCEPT_ALL_WEBVIEW_ORIGINS}
         allowFileAccess={false}
         allowFileAccessFromFileURLs={false}
         allowUniversalAccessFromFileURLs={false}
