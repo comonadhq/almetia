@@ -1049,6 +1049,20 @@ export async function ensureDocumentMediaCached(
                     nowIso,
                   );
                   notifyMobileSpaceViewChange();
+                  if (restoredPath !== documentPath) {
+                    try {
+                      await cleanupUnreferencedMediaCopyInSpace({
+                        getStore: options.getStore,
+                        fileBackend: options.fileBackend,
+                        spaceId: options.spaceId,
+                        sessionUserId: options.sessionUserId,
+                        path: restoredPath,
+                      });
+                    } catch {}
+                    if (!isContextStillValidSync()) {
+                      return "cancelled";
+                    }
+                  }
                 }
                 if (restoredPath !== candidate.local_path) {
                   resetCandidateRetry();
@@ -1168,6 +1182,20 @@ export async function ensureDocumentMediaCached(
                   nowIso,
                 );
                 notifyMobileSpaceViewChange();
+                if (restoredPath !== candidate.local_path) {
+                  try {
+                    await cleanupUnreferencedMediaCopyInSpace({
+                      getStore: options.getStore,
+                      fileBackend: options.fileBackend,
+                      spaceId: options.spaceId,
+                      sessionUserId: options.sessionUserId,
+                      path: restoredPath,
+                    });
+                  } catch {}
+                  if (!isContextStillValidSync()) {
+                    return "cancelled";
+                  }
+                }
               }
               if (restoredPath !== candidate.local_path) {
                 resetCandidateRetry();
@@ -1675,6 +1703,26 @@ export async function ensureDocumentMediaCached(
                     nowIso,
                   );
                   notifyMobileSpaceViewChange();
+                  if (
+                    storedPath !== downloadPath &&
+                    storedPath !== durableCopy.path
+                  ) {
+                    try {
+                      await cleanupUnreferencedMediaCopyInSpace({
+                        getStore: options.getStore,
+                        fileBackend: options.fileBackend,
+                        spaceId: options.spaceId,
+                        sessionUserId: options.sessionUserId,
+                        path: storedPath,
+                      });
+                    } catch {}
+                    if (
+                      merged.signal.aborted ||
+                      isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+                    ) {
+                      return { kind: "cancelled" };
+                    }
+                  }
                   mediaCached = false;
                   if (storedPath === finalPath) {
                     break;

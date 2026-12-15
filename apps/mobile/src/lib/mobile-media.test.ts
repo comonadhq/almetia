@@ -3914,7 +3914,7 @@ try {
   mock.module("@/lib/auth/supabase", () => ({ DEFAULT_MOBILE_API_URL: "https://api.example.com" }));
   mock.module("@/lib/sync-active-space", () => ({
     confirmPendingSpaceSwitchChanges: async () => true,
-    syncActiveMobileSpace: async () => null,
+    syncActiveMobileSpace: async () => ({ ok: false, reason: "cancelled" }),
   }));
   mock.module("@/lib/local-db", () => ({ getMobileSpaceStore: () => storeA }));
   mock.module("@/theme/theme-context", () => ({ useMobileTheme: () => themeVal }));
@@ -8142,7 +8142,7 @@ try {
             id: "80000000-0000-4000-8000-000000000301",
             spaceId: SPACE_A,
             documentId: DOC_OLD,
-            markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
             contentHash: "snap-r13-f3",
             extractedWith: "readability",
             syncSeq: 1,
@@ -8283,7 +8283,7 @@ try {
             id: "80000000-0000-4000-8000-000000000302",
             spaceId: SPACE_A,
             documentId: DOC_OLD,
-            markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
             contentHash: "snap-r13-f2",
             extractedWith: "readability",
             syncSeq: 1,
@@ -8413,7 +8413,7 @@ try {
               id: "80000000-0000-4000-8000-000000000303",
               spaceId: SPACE_A,
               documentId: DOC_OLD,
-              markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+              markdownContent: `![Img](almetia-media:${MEDIA_1})`,
               contentHash: `snap-r13-f1-${mode}`,
               extractedWith: "readability",
               syncSeq: 1,
@@ -8553,7 +8553,7 @@ try {
           id: `80000000-0000-4000-8000-00000000040${idx + 1}`,
           spaceId: SPACE_A,
           documentId,
-          markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+          markdownContent: `![Img](almetia-media:${MEDIA_1})`,
           contentHash: `snap-r13-f4-${idx}`,
           extractedWith: "readability",
           syncSeq: 1,
@@ -8665,7 +8665,9 @@ try {
         sessionUserId: USER_ID,
         spaceId: SPACE_A,
         documentId: DOC_A,
-        mediaSlots: [{ mediaId: MEDIA_1, alt: "Img", anchorOffset: 0 }],
+        mediaSlots: projectMarkdownToReaderText(
+          `![Img](almetia-media:${MEDIA_1})`,
+        ).media,
         getStore: () => storeA,
         fileBackend: backend,
         nowIso: NOW_ISO,
@@ -8725,7 +8727,7 @@ try {
             id: "80000000-0000-4000-8000-000000000601",
             spaceId: SPACE_A,
             documentId: DOC_ARCHIVED,
-            markdownContent: `![Img](almetia-media://${MEDIA_1})`,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
             contentHash: "snap-r13-f6-archived",
             extractedWith: "readability",
             syncSeq: 1,
@@ -8826,7 +8828,9 @@ try {
         sessionUserId: USER_ID,
         spaceId: SPACE_A,
         documentId: DOC_ARCHIVED,
-        mediaSlots: [{ mediaId: MEDIA_1, alt: "Img", anchorOffset: 0 }],
+        mediaSlots: projectMarkdownToReaderText(
+          `![Img](almetia-media:${MEDIA_1})`,
+        ).media,
         getStore: () => storeA,
         fileBackend: backend,
         nowIso: NOW_ISO,
@@ -8837,6 +8841,176 @@ try {
       expect(rowAfter?.local_path ?? null).toBeNull();
       expect(files.has(cachePath)).toBe(false);
       expect(result.kind).toBe("auth_required");
+    } finally {
+      storeB.close();
+      storeA.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[criterion:CACHE-4] deletes unreferenced corrupt blocking durable files cleared during download commit retries", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "almetia-r13-f7-"));
+    const dbPath = join(tmpDir, "space.sqlite");
+    const storeA = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    const storeB = createLocalSpaceStore(await openAutoSqlite(dbPath));
+    try {
+      storeA.initSchema();
+      storeA.setActiveSpaceOwner(SPACE_A, USER_ID);
+      storeA.applyDelta({
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [
+          {
+            id: DOC_OLD,
+            spaceId: SPACE_A,
+            title: "Doc",
+            author: null,
+            canonicalUrl: "https://example.com/r13-f7",
+            kind: "article",
+            readingStatus: "later",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        snapshots: [
+          {
+            id: "80000000-0000-4000-8000-000000000701",
+            spaceId: SPACE_A,
+            documentId: DOC_OLD,
+            markdownContent: `![Img](almetia-media:${MEDIA_1})`,
+            contentHash: "snap-r13-f7",
+            extractedWith: "readability",
+            syncSeq: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      });
+
+      const validBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+      const validHash = createHash("sha256").update(validBytes).digest("hex");
+      const corruptBytes1 = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 9, 9, 9, 1,
+      ]);
+      const corruptBytes2 = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 9, 9, 9, 2,
+      ]);
+      const corruptHash1 = "a".repeat(64);
+      const corruptHash2 = "b".repeat(64);
+      const downloadPath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const corruptDurablePath1 = `file:///document/almetia-media/${SPACE_A}/${corruptHash1}.png`;
+      const corruptDurablePath2 = `file:///document/almetia-media/${SPACE_A}/${corruptHash2}.png`;
+
+      const files = new Map<string, Uint8Array>();
+      let upsertCalls = 0;
+      const wrappedStore: LocalSpaceStore = {
+        ...storeA,
+        upsertDocumentMediaCache(rawMedia, opts) {
+          upsertCalls += 1;
+          if (upsertCalls === 1) {
+            files.set(corruptDurablePath1, new Uint8Array(corruptBytes1));
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_OLD,
+                mediaId: MEDIA_1,
+                spaceId: SPACE_A,
+                localPath: corruptDurablePath1,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: corruptBytes1.byteLength,
+              },
+              { nowIso: NOW_ISO },
+            );
+          } else if (upsertCalls === 2) {
+            files.set(corruptDurablePath2, new Uint8Array(corruptBytes2));
+            storeB.upsertDocumentMediaCache(
+              {
+                documentId: DOC_OLD,
+                mediaId: MEDIA_1,
+                spaceId: SPACE_A,
+                localPath: corruptDurablePath2,
+                storageRoot: "document",
+                mimeType: "image/png",
+                byteSize: corruptBytes2.byteLength,
+              },
+              { nowIso: NOW_ISO },
+            );
+          }
+          return storeA.upsertDocumentMediaCache(rawMedia, opts);
+        },
+      };
+
+      const backend: MobileMediaFileBackend = {
+        mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+          `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+        ensureSpaceMediaDir: async () => {},
+        fileExists: async (path) => files.has(path),
+        getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+        readFileBytes: async (path) => {
+          const existing = files.get(path);
+          return existing === undefined ? null : new Uint8Array(existing);
+        },
+        downloadToPath: async (_url, targetPath) => {
+          files.set(targetPath, new Uint8Array(validBytes));
+        },
+        deleteFileIfExists: async (path) => {
+          files.delete(path);
+        },
+        purgeAllMedia: async () => {
+          files.clear();
+        },
+      };
+
+      const result = await ensureDocumentMediaCached({
+        apiBaseUrl: "https://api.example.test",
+        authToken: "token",
+        sessionUserId: USER_ID,
+        spaceId: SPACE_A,
+        documentId: DOC_OLD,
+        mediaSlots: projectMarkdownToReaderText(
+          `![Img](almetia-media:${MEDIA_1})`,
+        ).media,
+        getStore: () => wrappedStore,
+        fileBackend: backend,
+        nowIso: NOW_ISO,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  mediaId: MEDIA_1,
+                  mimeType: "image/png",
+                  byteSize: validBytes.byteLength,
+                  width: 100,
+                  height: 100,
+                  contentHash: validHash,
+                  url: "https://cdn.example.test/img.png",
+                  expiresAt: "2026-12-15T00:00:00.000Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      });
+
+      expect(upsertCalls).toBe(2);
+      expect(result.kind).toBe("ok");
+      if (result.kind === "ok") {
+        expect(result.cachedCount).toBe(0);
+        expect(result.failedCount).toBe(1);
+      }
+      const rowAfter = storeA.listDocumentMedia(DOC_OLD)[0] ?? null;
+      expect(rowAfter?.local_path ?? null).toBeNull();
+      expect(files.has(corruptDurablePath1)).toBe(false);
+      expect(files.has(corruptDurablePath2)).toBe(false);
+      expect(files.has(downloadPath)).toBe(false);
     } finally {
       storeB.close();
       storeA.close();
