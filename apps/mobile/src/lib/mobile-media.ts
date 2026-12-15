@@ -3662,6 +3662,7 @@ export async function migratePinnedDocumentMedia(
             afterLiveCheck !== undefined &&
             afterLiveCheck.evicted_at === null &&
             afterLiveCheck.local_path === liveNow.local_path &&
+            afterLiveCheck.revision === liveNow.revision &&
             afterLiveCheck.storage_root === "document"
           ) {
             return {
