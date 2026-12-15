@@ -7171,4 +7171,170 @@ try {
       store.close();
     }
   });
+
+  test("[criterion:CACHE-3] [criterion:CACHE-4] performs zero SQLite writes after abort during post-commit file verification in direct adoption and durable promotion", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    try {
+      store.initSchema();
+      store.setActiveSpaceOwner(SPACE_A, USER_ID);
+      const validBytes = new Uint8Array([111, 112, 113, 114, 115, 116]);
+      const validHash = sha256BytesHex(validBytes);
+      const md = `Shared.\n\n![Shared](almetia-media:${MEDIA_1})`;
+
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        hasMore: false,
+        documents: [DOC_OLD, DOC_NEW].map((id, index) => ({
+          id,
+          spaceId: SPACE_A,
+          kind: "web" as const,
+          title: `Doc ${index}`,
+          author: null,
+          canonicalUrl: `https://example.com/r11-f4-${index}`,
+          readingStatus: "inbox" as const,
+          brainStatus: "evergreen" as const,
+          fetchStatus: "ready" as const,
+          readingProgress: 0,
+          syncSeq: index + 1,
+          syncXid: 1,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        })),
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [],
+        projectItems: [],
+        captureEvents: [],
+        learningEnrolments: [],
+        reviewEvents: [],
+      });
+      for (const [index, docId] of [DOC_OLD, DOC_NEW].entries()) {
+        store.upsertDocumentSnapshot(
+          {
+            id: `40000000-0000-4000-8000-0000000009e${index}`,
+            spaceId: SPACE_A,
+            documentId: docId,
+            markdownContent: md,
+            extractedWith: "defuddle",
+            contentHash: `snap-r11-f4-${index}`,
+            syncSeq: index + 10,
+            syncXid: 1,
+            capturedAt: NOW_ISO,
+            deletedAt: null,
+          },
+          { nowIso: NOW_ISO, pinDocument: true },
+        );
+      }
+
+      const files = new Map<string, Uint8Array>();
+      const cachePath = `file:///cache/almetia-media/${SPACE_A}/${validHash}.png`;
+      const docPath = `file:///document/almetia-media/${SPACE_A}/${validHash}.png`;
+      files.set(cachePath, new Uint8Array(validBytes));
+      store.upsertDocumentMediaCache(
+        {
+          documentId: DOC_NEW,
+          mediaId: MEDIA_1,
+          spaceId: SPACE_A,
+          localPath: cachePath,
+          storageRoot: "cache",
+          mimeType: "image/png",
+          byteSize: validBytes.byteLength,
+        },
+        { nowIso: NOW_ISO, pinDocument: true },
+      );
+
+      const readTotalChanges = (): number => {
+        const row = driver.all("select total_changes() as c")[0];
+        return z.object({ c: z.number() }).parse(row).c;
+      };
+
+      const runCase = async (pinned: boolean): Promise<void> => {
+        let committed = false;
+        let abortedAtPostVerify = false;
+        let changesAtAbort = -1;
+        const controller = new AbortController();
+        const watchedStore: LocalSpaceStore = {
+          ...store,
+          upsertDocumentMediaCache(media, opts) {
+            const report = store.upsertDocumentMediaCache(media, opts);
+            if (media.documentId === DOC_OLD) {
+              committed = true;
+            }
+            return report;
+          },
+        };
+        const backend: MobileMediaFileBackend = {
+          mediaFilePath: (spaceId, contentHash, extension, root = "cache") =>
+            `file:///${root}/almetia-media/${spaceId}/${contentHash}.${extension}`,
+          ensureSpaceMediaDir: async () => {},
+          fileExists: async (path) => {
+            if (committed && !abortedAtPostVerify) {
+              abortedAtPostVerify = true;
+              files.delete(path);
+              controller.abort();
+              changesAtAbort = readTotalChanges();
+              return false;
+            }
+            return files.has(path);
+          },
+          getFileSize: async (path) => files.get(path)?.byteLength ?? null,
+          readFileBytes: async (path) => {
+            const existing = files.get(path);
+            return existing === undefined ? null : new Uint8Array(existing);
+          },
+          downloadToPath: async () => {
+            throw new Error("Should not download offline");
+          },
+          atomicCopyStaging: true,
+          copyFileVerified: async (sourcePath, targetPath, opts) => {
+            const bytes = files.get(sourcePath);
+            if (bytes === undefined) throw new Error("ENOENT");
+            if (opts?.verifyBytes !== undefined && !opts.verifyBytes(bytes)) {
+              throw new Error("Hash mismatch");
+            }
+            files.set(targetPath, new Uint8Array(bytes));
+            return { byteSize: bytes.byteLength };
+          },
+          deleteFileIfExists: async (path) => {
+            files.delete(path);
+          },
+          purgeAllMedia: async () => {
+            files.clear();
+          },
+        };
+
+        if (pinned) {
+          store.pinDocumentOffline(DOC_OLD, SPACE_A, NOW_ISO);
+        }
+        const projection = projectMarkdownToReaderText(md);
+        const result = await ensureDocumentMediaCached({
+          apiBaseUrl: "https://api.example.com",
+          authToken: "",
+          sessionUserId: USER_ID,
+          spaceId: SPACE_A,
+          documentId: DOC_OLD,
+          mediaSlots: projection.media,
+          getStore: () => watchedStore,
+          fileBackend: backend,
+          signal: controller.signal,
+          nowIso: NOW_ISO,
+        });
+        expect(abortedAtPostVerify).toBe(true);
+        expect(result.kind).toBe("cancelled");
+        expect(readTotalChanges()).toBe(changesAtAbort);
+      };
+
+      await runCase(false);
+      files.set(cachePath, new Uint8Array(validBytes));
+      files.delete(docPath);
+      store.markDocumentMediaMissingOnDisk(DOC_OLD, [MEDIA_1], NOW_ISO);
+      await runCase(true);
+    } finally {
+      store.close();
+    }
+  });
 });
