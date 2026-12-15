@@ -432,7 +432,14 @@ export type EnsureDocumentMediaCachedResult =
 export async function drainPendingMediaDeletes(
   store: LocalSpaceStore,
   fileBackend: MobileMediaFileBackend,
+  drainOptions?: {
+    readonly isStillValid?: () => boolean;
+  },
 ): Promise<readonly string[]> {
+  const isStillValid = drainOptions?.isStillValid;
+  if (isStillValid !== undefined && !isStillValid()) {
+    return [];
+  }
   const pending = store.listPendingMediaDeletes();
   if (pending.length === 0) {
     return [];
@@ -440,6 +447,9 @@ export async function drainPendingMediaDeletes(
   const removed: string[] = [];
   const skippedLive: string[] = [];
   for (const path of pending) {
+    if (isStillValid !== undefined && !isStillValid()) {
+      return removed;
+    }
     if (store.hasLiveMediaPathReference(path)) {
       skippedLive.push(path);
       continue;
@@ -449,8 +459,14 @@ export async function drainPendingMediaDeletes(
     }
     try {
       await fileBackend.deleteFileIfExists(path);
+      if (isStillValid !== undefined && !isStillValid()) {
+        return removed;
+      }
       removed.push(path);
     } catch {}
+  }
+  if (isStillValid !== undefined && !isStillValid()) {
+    return removed;
   }
   const acknowledged = [...removed, ...skippedLive];
   if (acknowledged.length > 0) {
@@ -531,10 +547,16 @@ export async function ensureDocumentMediaCached(
     }
   }
   if (uniqueMediaIds.length === 0) {
+    const isEmptyDrainValid = (): boolean =>
+      !options.signal?.aborted && !isMobileSyncInvalidated(startEpoch);
     const deletedPaths = await drainPendingMediaDeletes(
       options.getStore(),
       options.fileBackend,
+      { isStillValid: isEmptyDrainValid },
     );
+    if (!isEmptyDrainValid()) {
+      return { kind: "cancelled" };
+    }
     return {
       kind: "ok",
       cachedCount: 0,
@@ -1104,7 +1126,11 @@ export async function ensureDocumentMediaCached(
     const deletedPaths = await drainPendingMediaDeletes(
       options.getStore(),
       options.fileBackend,
+      { isStillValid: isContextStillValidSync },
     );
+    if (!isContextStillValidSync()) {
+      return { kind: "cancelled" };
+    }
     return {
       kind: "ok",
       cachedCount,
@@ -1617,10 +1643,27 @@ export async function ensureDocumentMediaCached(
           }
         }
 
+        const isRunDrainValid = (): boolean => {
+          if (
+            merged.signal.aborted ||
+            isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+          ) {
+            return false;
+          }
+          const liveStore = options.getStore();
+          return (
+            liveStore.getActiveSpaceId() === options.spaceId &&
+            liveStore.getVerifiedUserId() === options.sessionUserId
+          );
+        };
         const deletedPaths = await drainPendingMediaDeletes(
           options.getStore(),
           options.fileBackend,
+          { isStillValid: isRunDrainValid },
         );
+        if (!isRunDrainValid()) {
+          return { kind: "cancelled" };
+        }
         if (downloadedCount > 0 || deletedPaths.length > 0) {
           notifyMobileSpaceViewChange();
         }
@@ -1724,7 +1767,11 @@ export async function migratePinnedDocumentMedia(
     const deletedPaths = await drainPendingMediaDeletes(
       store,
       options.fileBackend,
+      { isStillValid },
     );
+    if (!isStillValid()) {
+      return { kind: "cancelled" };
+    }
     return { kind: "ok", migratedCount: 0, deletedPaths };
   }
 
@@ -2010,7 +2057,11 @@ export async function migratePinnedDocumentMedia(
   const deletedPaths = await drainPendingMediaDeletes(
     options.getStore(),
     options.fileBackend,
+    { isStillValid },
   );
+  if (!isStillValid()) {
+    return { kind: "cancelled" };
+  }
   if (migratedCount > 0 || deletedPaths.length > 0) {
     notifyMobileSpaceViewChange();
   }
