@@ -19,7 +19,14 @@ import {
   createNativeAppGroupBackend,
 } from "../../modules/almetia-app-group/src";
 
-import { serializeMobileSync } from "./sync-lifecycle";
+import {
+  getMobileSyncEpoch,
+  isMobileSyncInvalidated,
+  MobileSyncAbortedError,
+  raceMobileSyncWithAbort,
+  runWithMobileSyncAbort,
+  serializeMobileSync,
+} from "./sync-lifecycle";
 import type { ShareIntentImageFile } from "./share-intent-guard";
 
 export {
@@ -788,6 +795,9 @@ export async function stageImageShare(options: {
       return { status: "staged" };
     throw new Error("The pending image belongs to another capture.");
   }
+  if (options.isAuthorized?.() === false) {
+    throw new MobileSyncAbortedError();
+  }
   const path = PENDING_MEDIA_DIR + "/" + item.mediaFileName;
   try {
     await backend.writeBinaryFile(path, bytes);
@@ -798,8 +808,7 @@ export async function stageImageShare(options: {
       saved.some((byte, index) => byte !== bytes[index])
     )
       throw new Error("Could not verify the staged image.");
-    if (options.isAuthorized?.() === false)
-      throw new Error("The active Space changed.");
+    if (options.isAuthorized?.() === false) throw new MobileSyncAbortedError();
     await writePendingCaptureAtomic(backend, item);
     return { status: "staged" };
   } catch (error) {
@@ -1350,6 +1359,41 @@ function classifyApiHttpFailure(
   return { status: "transient_failure", reason };
 }
 
+function mergeAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  if (secondary === undefined) {
+    return { signal: primary, cleanup: () => undefined };
+  }
+  const controller = new AbortController();
+  const onAbort = () => {
+    controller.abort();
+  };
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => undefined };
+  }
+  primary.addEventListener("abort", onAbort, { once: true });
+  secondary.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      primary.removeEventListener("abort", onAbort);
+      secondary.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+function awaitWithOptionalAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return signal === undefined
+    ? promise
+    : raceMobileSyncWithAbort(promise, signal);
+}
+
 export async function uploadImageCapture(
   options: UploadImageCaptureOptions,
 ): Promise<UploadImageCaptureOutcome> {
@@ -1375,27 +1419,33 @@ export async function uploadImageCapture(
   try {
     let mediaId = options.mediaId;
     if (mediaId === undefined) {
-      const reserveResp = await fetchFn(`${base}/v1/media/uploads`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          mimeType: inspected.mimeType,
-          byteSize: inspected.byteSize,
-          origin: "share",
+      const reserveResp = await awaitWithOptionalAbort(
+        fetchFn(`${base}/v1/media/uploads`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            mimeType: inspected.mimeType,
+            byteSize: inspected.byteSize,
+            origin: "share",
+          }),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
         }),
-        ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      });
+        options.signal,
+      );
       if (options.signal?.aborted) {
         return { status: "aborted" };
       }
       if (!reserveResp.ok) {
         return classifyApiHttpFailure(
           reserveResp.status,
-          await readErrorMessage(reserveResp),
+          await awaitWithOptionalAbort(
+            readErrorMessage(reserveResp),
+            options.signal,
+          ),
         );
       }
       const reservedParsed = MediaCreateUploadResultSchema.safeParse(
-        await reserveResp.json(),
+        await awaitWithOptionalAbort(reserveResp.json(), options.signal),
       );
       if (!reservedParsed.success) {
         return {
@@ -1406,13 +1456,16 @@ export async function uploadImageCapture(
 
       const uploadCopy = new Uint8Array(options.bytes.byteLength);
       uploadCopy.set(options.bytes);
-      const putResp = await fetchFn(reservedParsed.data.uploadUrl, {
-        method: "PUT",
-        headers: { "Content-Type": inspected.mimeType },
-        body: uploadCopy.buffer,
-        credentials: "omit",
-        ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      });
+      const putResp = await awaitWithOptionalAbort(
+        fetchFn(reservedParsed.data.uploadUrl, {
+          method: "PUT",
+          headers: { "Content-Type": inspected.mimeType },
+          body: uploadCopy.buffer,
+          credentials: "omit",
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        }),
+        options.signal,
+      );
       if (options.signal?.aborted) {
         return { status: "aborted" };
       }
@@ -1423,30 +1476,39 @@ export async function uploadImageCapture(
         };
       }
 
-      const expectedSha256 = await computeOptionalSha256Hex(options.bytes);
+      const expectedSha256 = await awaitWithOptionalAbort(
+        computeOptionalSha256Hex(options.bytes),
+        options.signal,
+      );
       if (options.signal?.aborted) {
         return { status: "aborted" };
       }
-      const finalizeResp = await fetchFn(`${base}/v1/media/finalize`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          mediaId: reservedParsed.data.mediaId,
-          ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+      const finalizeResp = await awaitWithOptionalAbort(
+        fetchFn(`${base}/v1/media/finalize`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            mediaId: reservedParsed.data.mediaId,
+            ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
+          }),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
         }),
-        ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      });
+        options.signal,
+      );
       if (options.signal?.aborted) {
         return { status: "aborted" };
       }
       if (!finalizeResp.ok) {
         return classifyApiHttpFailure(
           finalizeResp.status,
-          await readErrorMessage(finalizeResp),
+          await awaitWithOptionalAbort(
+            readErrorMessage(finalizeResp),
+            options.signal,
+          ),
         );
       }
       const finalizedParsed = MediaFinalizeResultSchema.safeParse(
-        await finalizeResp.json(),
+        await awaitWithOptionalAbort(finalizeResp.json(), options.signal),
       );
       if (!finalizedParsed.success) {
         return {
@@ -1462,42 +1524,53 @@ export async function uploadImageCapture(
         return { status: "aborted" };
       }
       mediaId = finalizedParsed.data.media.id;
-      await options.onFinalized?.(mediaId);
+      if (options.onFinalized !== undefined) {
+        await awaitWithOptionalAbort(
+          options.onFinalized(mediaId),
+          options.signal,
+        );
+      }
     }
     if (options.signal?.aborted) return { status: "aborted" };
     const trimmedTitle = options.title?.trim() ?? "";
     const trimmedCaption = options.caption?.trim() ?? "";
-    const captureResp = await fetchFn(`${base}/v1/captures/image`, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({
-        provider: options.provider,
-        mediaId,
-        ...(trimmedTitle.length > 0
-          ? { title: trimmedTitle.slice(0, 500) }
-          : {}),
-        ...(trimmedCaption.length > 0
-          ? { caption: trimmedCaption.slice(0, 20_000) }
-          : {}),
-        ...(options.projectId !== undefined && options.projectId !== null
-          ? { projectId: options.projectId }
-          : {}),
-        fallbackToInbox: true,
-        idempotencyKey: options.idempotencyKey,
+    const captureResp = await awaitWithOptionalAbort(
+      fetchFn(`${base}/v1/captures/image`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          provider: options.provider,
+          mediaId,
+          ...(trimmedTitle.length > 0
+            ? { title: trimmedTitle.slice(0, 500) }
+            : {}),
+          ...(trimmedCaption.length > 0
+            ? { caption: trimmedCaption.slice(0, 20_000) }
+            : {}),
+          ...(options.projectId !== undefined && options.projectId !== null
+            ? { projectId: options.projectId }
+            : {}),
+          fallbackToInbox: true,
+          idempotencyKey: options.idempotencyKey,
+        }),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       }),
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    });
+      options.signal,
+    );
     if (options.signal?.aborted) {
       return { status: "aborted" };
     }
     if (!captureResp.ok) {
       return classifyApiHttpFailure(
         captureResp.status,
-        await readErrorMessage(captureResp),
+        await awaitWithOptionalAbort(
+          readErrorMessage(captureResp),
+          options.signal,
+        ),
       );
     }
     const captureParsed = ImageCaptureResultSchema.safeParse(
-      await captureResp.json(),
+      await awaitWithOptionalAbort(captureResp.json(), options.signal),
     );
     if (!captureParsed.success) {
       return {
@@ -1507,7 +1580,7 @@ export async function uploadImageCapture(
     }
     return { status: "uploaded", result: captureParsed.data };
   } catch (error) {
-    if (options.signal?.aborted) {
+    if (error instanceof MobileSyncAbortedError || options.signal?.aborted) {
       return { status: "aborted" };
     }
     return {
@@ -1585,57 +1658,110 @@ export async function submitImageShare(
     readonly spaceId: string;
     readonly createdAt: string;
     readonly backend?: ImageShareBackend;
+    readonly syncEpoch?: number;
     readonly verifyAuthorizedSpace: () => string | null;
   },
 ): Promise<UploadImageCaptureOutcome | { readonly status: "queued" }> {
+  const startEpoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+    return { status: "aborted" };
+  }
   return serializeMobileSync(async () => {
-    if (options.verifyAuthorizedSpace() !== options.spaceId)
+    if (
+      options.signal?.aborted ||
+      isMobileSyncInvalidated(startEpoch) ||
+      options.verifyAuthorizedSpace() !== options.spaceId
+    ) {
       return { status: "aborted" };
-    const backend = options.backend ?? resolveImageShareBackend();
-    if (backend === undefined) return uploadImageCapture(options);
-    const captureId = options.idempotencyKey;
-    const path = receiptPath(options.spaceId, captureId);
-    const receipt = await backend.readFile(path);
-    if (receipt !== null)
-      return {
-        status: "uploaded",
-        result: ImageCaptureResultSchema.parse(JSON.parse(receipt)),
-      };
-    const staged = await stageImageShare({
-      ...options,
-      backend,
-      captureId,
-      isAuthorized: () => options.verifyAuthorizedSpace() === options.spaceId,
-    });
-    if (staged.status === "invalid_media") return staged;
-    const result = await drainPendingImageShares({
-      ...options,
-      backend,
-      captureId,
-      authorizedSpaceId: options.spaceId,
-    });
-    if (result.aborted) return { status: "aborted" };
-    const saved = await backend.readFile(path);
-    if (saved !== null)
-      return {
-        status: "uploaded",
-        result: ImageCaptureResultSchema.parse(JSON.parse(saved)),
-      };
-    const first = result.items[0];
-    if (first?.status === "deferred") {
-      if (result.requiresSignIn)
-        return { status: "auth_required", reason: first.reason };
-      if (result.billingRequired)
-        return { status: "billing_required", reason: first.reason };
-      return { status: "queued" };
     }
-    return {
-      status: "permanent_failure",
-      reason:
-        first?.status === "quarantined"
-          ? first.reason
-          : "Could not save the image in this Space.",
-    };
+    try {
+      return await runWithMobileSyncAbort(
+        startEpoch,
+        async (lifecycleSignal) => {
+          const merged = mergeAbortSignals(lifecycleSignal, options.signal);
+          const isStillAuthorized = () =>
+            !merged.signal.aborted &&
+            !isMobileSyncInvalidated(startEpoch) &&
+            options.verifyAuthorizedSpace() === options.spaceId;
+          try {
+            if (!isStillAuthorized()) return { status: "aborted" };
+            const backend = options.backend ?? resolveImageShareBackend();
+            if (backend === undefined) {
+              return await uploadImageCapture({
+                ...options,
+                signal: merged.signal,
+              });
+            }
+            const captureId = options.idempotencyKey;
+            const path = receiptPath(options.spaceId, captureId);
+            const receipt = await raceMobileSyncWithAbort(
+              backend.readFile(path),
+              merged.signal,
+            );
+            if (!isStillAuthorized()) return { status: "aborted" };
+            if (receipt !== null)
+              return {
+                status: "uploaded",
+                result: ImageCaptureResultSchema.parse(JSON.parse(receipt)),
+              };
+            const staged = await stageImageShare({
+              ...options,
+              backend,
+              captureId,
+              isAuthorized: isStillAuthorized,
+            });
+            if (!isStillAuthorized()) return { status: "aborted" };
+            if (staged.status === "invalid_media") return staged;
+            const result = await drainPendingImageShares({
+              ...options,
+              backend,
+              captureId,
+              authorizedSpaceId: options.spaceId,
+              signal: merged.signal,
+            });
+            if (result.aborted || !isStillAuthorized()) {
+              return { status: "aborted" };
+            }
+            const saved = await raceMobileSyncWithAbort(
+              backend.readFile(path),
+              merged.signal,
+            );
+            if (!isStillAuthorized()) return { status: "aborted" };
+            if (saved !== null)
+              return {
+                status: "uploaded",
+                result: ImageCaptureResultSchema.parse(JSON.parse(saved)),
+              };
+            const first = result.items[0];
+            if (first?.status === "deferred") {
+              if (result.requiresSignIn)
+                return { status: "auth_required", reason: first.reason };
+              if (result.billingRequired)
+                return { status: "billing_required", reason: first.reason };
+              return { status: "queued" };
+            }
+            return {
+              status: "permanent_failure",
+              reason:
+                first?.status === "quarantined"
+                  ? first.reason
+                  : "Could not save the image in this Space.",
+            };
+          } finally {
+            merged.cleanup();
+          }
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof MobileSyncAbortedError ||
+        options.signal?.aborted ||
+        isMobileSyncInvalidated(startEpoch)
+      ) {
+        return { status: "aborted" };
+      }
+      throw error;
+    }
   });
 }
 
@@ -1808,8 +1934,7 @@ export async function drainPendingImageShares(
         expectedSpaceId: item.spaceId,
         ...(item.mediaId === undefined ? {} : { mediaId: item.mediaId }),
         async onFinalized(mediaId) {
-          if (isAuthorized() === false)
-            throw new Error("The active Space changed.");
+          if (isAuthorized() === false) throw new MobileSyncAbortedError();
           await writePendingCaptureAtomic(backend, { ...item, mediaId });
         },
         bytes,
@@ -1818,8 +1943,7 @@ export async function drainPendingImageShares(
         ...(item.caption !== undefined ? { caption: item.caption } : {}),
         ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
         async fetchFn(url, init) {
-          if (isAuthorized() === false)
-            throw new Error("The active Space changed.");
+          if (isAuthorized() === false) throw new MobileSyncAbortedError();
           return (options.fetchFn ?? fetch)(url, init);
         },
         ...(options.signal !== undefined ? { signal: options.signal } : {}),

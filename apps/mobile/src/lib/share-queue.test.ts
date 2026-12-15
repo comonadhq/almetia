@@ -33,6 +33,7 @@ import {
 } from "./share-queue";
 
 import * as queue from "./share-queue";
+import { withMobileSyncSuspended } from "./sync-lifecycle";
 
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const SPACE_B = "22222222-2222-4222-8222-222222222222";
@@ -1316,7 +1317,10 @@ print("reader-scroll-restore: 5 scenarios passed")
       const compile = spawnSync(
         "xcrun",
         ["swiftc", restoreStatePath, harnessPath, "-o", binPath],
-        { encoding: "utf8", timeout: 30_000 },
+        {
+          encoding: "utf8",
+          timeout: 30_000,
+        },
       );
       expect(compile.status).toBe(0);
       const run = spawnSync(binPath, [], {
@@ -1614,5 +1618,135 @@ test("[criterion:CAP-2] [criterion:CACHE-5] includes the document image share qu
     queue.setDefaultAppGroupBackendForTests(undefined);
     queue.setDefaultImageShareBackendForTests(undefined);
     store.close();
+  }
+});
+
+test("[criterion:CACHE-5] [criterion:CAP-2] sign-out cancels stalled serialized image uploads across all request stages without blocking wipe", async () => {
+  const mediaId = "99999999-9999-4999-8999-999999999911";
+  const documentId = "99999999-9999-4999-8999-999999999912";
+  const stages = ["reserve", "put", "finalize", "capture"] as const;
+
+  for (const useBackend of [true, false]) {
+    for (const stallStage of stages) {
+      const backend = createInMemoryAppGroupBackend();
+      queue.setDefaultImageShareBackendForTests(useBackend ? backend : null);
+      let releaseStalledFetch: ((resp: Response) => void) | undefined;
+      let stalledSignal: AbortSignal | undefined;
+      let markStalled: (() => void) | undefined;
+      const reachedStall = new Promise<void>((resolve) => {
+        markStalled = resolve;
+      });
+      let activeSpace: string | null = SPACE_A;
+
+      try {
+        const submitPromise = queue.submitImageShare({
+          apiBaseUrl: "https://api.example.test",
+          authToken: "token",
+          provider: "api",
+          spaceId: SPACE_A,
+          bytes: imageBytes,
+          idempotencyKey: captureId,
+          createdAt: "2026-12-14T10:00:00.000Z",
+          verifyAuthorizedSpace: () => activeSpace,
+          ...(useBackend ? { backend } : {}),
+          fetchFn: async (url, init) => {
+            const stage = url.endsWith("/v1/media/uploads")
+              ? "reserve"
+              : url === "https://uploads.example.test/put"
+                ? "put"
+                : url.endsWith("/v1/media/finalize")
+                  ? "finalize"
+                  : "capture";
+            if (stage === stallStage) {
+              stalledSignal = init?.signal ?? undefined;
+              markStalled?.();
+              return await new Promise<Response>((resolve) => {
+                releaseStalledFetch = resolve;
+              });
+            }
+            if (stage === "reserve") {
+              return new Response(
+                JSON.stringify({
+                  mediaId,
+                  storageKey: `${SPACE_A}/${mediaId}`,
+                  uploadUrl: "https://uploads.example.test/put",
+                  token: "tok",
+                  expiresAt: "2026-12-14T11:00:00.000Z",
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            if (stage === "put") {
+              return new Response(null, { status: 200 });
+            }
+            if (stage === "finalize") {
+              return new Response(
+                JSON.stringify({
+                  media: {
+                    id: mediaId,
+                    spaceId: SPACE_A,
+                    storageKey: `${SPACE_A}/${mediaId}`,
+                    contentHash: "a".repeat(64),
+                    mimeType: "image/gif",
+                    byteSize: imageBytes.byteLength,
+                    width: 2,
+                    height: 2,
+                    origin: "share",
+                    sourceUrl: null,
+                    status: "ready",
+                    expiresAt: null,
+                    createdAt: "2026-12-14T10:00:00.000Z",
+                    updatedAt: "2026-12-14T10:00:00.000Z",
+                  },
+                  deduplicated: false,
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                captureEventId: "88888888-8888-4888-8888-888888888840",
+                documentId,
+                snapshotId: "88888888-8888-4888-8888-888888888842",
+                mediaId,
+                duplicate: false,
+                resolvedToInbox: true,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+
+        await reachedStall;
+        activeSpace = null;
+        let wiped = false;
+        const suspendResult = await Promise.race([
+          withMobileSyncSuspended(async () => {
+            wiped = true;
+            return "wiped" as const;
+          }),
+          new Promise<"timed_out">((resolve) =>
+            setTimeout(() => resolve("timed_out"), 150),
+          ),
+        ]);
+
+        expect(suspendResult).toBe("wiped");
+        expect(wiped).toBe(true);
+        expect(stalledSignal?.aborted).toBe(true);
+        expect(await submitPromise).toEqual({ status: "aborted" });
+        expect(
+          [...backend.files.keys()].filter((k) => k.startsWith("receipts/")),
+        ).toEqual([]);
+      } finally {
+        releaseStalledFetch?.(new Response(null, { status: 500 }));
+        queue.setDefaultImageShareBackendForTests(undefined);
+      }
+    }
   }
 });

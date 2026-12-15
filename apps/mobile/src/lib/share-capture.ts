@@ -495,6 +495,7 @@ export async function saveSharedContent(
     const uploaded = await submitImageShare({
       spaceId,
       createdAt: nowIso,
+      syncEpoch: startEpoch,
       verifyAuthorizedSpace,
       ...(options.imageBackend ? { backend: options.imageBackend } : {}),
       apiBaseUrl: base,
